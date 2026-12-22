@@ -241,7 +241,8 @@ void map_logprobs(const json& j, json& b, bool raw_completions) {
 }
 
 std::string normalize_ollama_image_url(const std::string& img) {
-  if (img.rfind("data:", 0) == 0 || img.rfind("http://", 0) == 0 || img.rfind("https://", 0) == 0) {
+  if (img.rfind("data:", 0) == 0 || img.rfind("http://", 0) == 0 || img.rfind("https://", 0) == 0 ||
+      img.rfind("file://", 0) == 0) {
     return img;
   }
   return "data:image/png;base64," + img;
@@ -503,11 +504,14 @@ OllamaResult ollama_generate(Api& api, const std::string& body, const std::strin
   }
   try {
     if (!j.is_object()) return OllamaResult{err(400, "request body must be a JSON object"), nullptr, nullptr};
+    const bool stream = bool_opt(j, "stream", true);
+    const bool raw = bool_opt(j, "raw", false);
     std::vector<std::string> gen_images;
     if (j.contains("images") && !j["images"].is_null()) {
       if (!j["images"].is_array())
         return OllamaResult{err(400, "images must be an array of base64 strings"), nullptr, nullptr};
       if (!j["images"].empty()) {
+        if (raw) return OllamaResult{err(400, "images cannot be combined with raw=true"), nullptr, nullptr};
         if (!api.supports_vision())
           return OllamaResult{err(400, "multimodal/non-text content parts are not supported"), nullptr, nullptr};
         for (const auto& img : j["images"]) {
@@ -517,8 +521,6 @@ OllamaResult ollama_generate(Api& api, const std::string& body, const std::strin
         }
       }
     }
-    const bool stream = bool_opt(j, "stream", true);
-    const bool raw = bool_opt(j, "raw", false);
     std::string prompt;
     if (j.contains("prompt") && !j["prompt"].is_null()) {
       if (!j["prompt"].is_string()) return OllamaResult{err(400, "prompt must be a string"), nullptr, nullptr};

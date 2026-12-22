@@ -478,6 +478,48 @@ void test_mistral5_fused_collective_planner() {
   }
 }
 
+void test_ss4_bounds_and_ll16_default_parity() {
+  using namespace vx::multi;
+
+  // Shared SS4 row capacity (kSs4MaxRows == 512 on Volta) prevents g_q8s_ss4 OOB for R > kSs4MaxRows.
+  static_assert(kSs4MaxRows == 512, "kSs4MaxRows must match Volta g_q8s_ss4 row capacity");
+  CHECK(!ss4_rows_in_bounds(0, 1024));
+  CHECK(ss4_rows_in_bounds(1, 1024));
+  CHECK(ss4_rows_in_bounds(16, 1024));
+  CHECK(ss4_rows_in_bounds(512, 1024));
+  CHECK(!ss4_rows_in_bounds(513, 1024));
+  CHECK(!ss4_rows_in_bounds(1024, 1024));
+  CHECK(ss4_rows_in_bounds(4, 4));
+  CHECK(!ss4_rows_in_bounds(5, 4));
+
+  // VX_TP_LL16 canonical parser parity (Volta default = 1; unset == "" == "1"; "0" disables everywhere).
+  CHECK(parse_tp_ll16_env(nullptr));
+  CHECK(parse_tp_ll16_env(""));
+  CHECK(parse_tp_ll16_env("1"));
+  CHECK(!parse_tp_ll16_env("0"));
+  CHECK(parse_tp_ll16_f16_env(nullptr));
+  CHECK(parse_tp_ll16_f16_env(""));
+  CHECK(parse_tp_ll16_f16_env("1"));
+  CHECK(!parse_tp_ll16_f16_env("0"));
+
+  // Exact regression check: 2x NVLink, H=2560, HC=4, R=1 in Default and Lossless presets.
+  const auto t2nv = make_topo(2, CommLinkKind::NvLinkMesh, 80);
+  for (bool lossless : {false, true}) {
+    const auto p_unset = plan_tpep_collective(t2nv, 1, 2560, 4, false, 0, !lossless, lossless, false, false,
+                                              parse_tp_ll16_env(nullptr), parse_tp_ll16_f16_env(nullptr));
+    const auto p_one = plan_tpep_collective(t2nv, 1, 2560, 4, false, 0, !lossless, lossless, false, false,
+                                            parse_tp_ll16_env("1"), parse_tp_ll16_f16_env(nullptr));
+    const auto p_zero = plan_tpep_collective(t2nv, 1, 2560, 4, false, 0, !lossless, lossless, false, false,
+                                             parse_tp_ll16_env("0"), parse_tp_ll16_f16_env(nullptr));
+    CHECK(p_unset.path == p_one.path);
+    CHECK(p_unset.use_ll16_f16 == p_one.use_ll16_f16);
+    CHECK(p_unset.path == CollectivePath::NvLinkLl16Generic);
+    CHECK(p_unset.use_ll16_f16);
+    CHECK(p_zero.path == CollectivePath::HostMailbox);
+    CHECK(!p_zero.use_ll16_f16);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -485,6 +527,7 @@ int main() {
   test_topk64_lse_merge_and_boundaries();
   test_host_ram_ple_worker_and_sizing();
   test_mistral5_fused_collective_planner();
+  test_ss4_bounds_and_ll16_default_parity();
   std::printf("wave1b_policy_fixture: ALL %d CHECKS PASSED\n", g_checks);
   return 0;
 }

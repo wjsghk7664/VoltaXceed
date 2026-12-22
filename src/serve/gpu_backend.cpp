@@ -52,6 +52,7 @@
 #include "probe/probe.h"
 #include "serve/backend.h"
 #include "serve/cli.h"
+#include "serve/ds41_backend.h"
 #include "serve/engine_hooks.h"
 #include "serve/selection_opts.h"
 #include "serve/sha256.h"
@@ -2195,6 +2196,7 @@ class GpuBackend final : public Backend {
     info_.mode = mode;
     info_.embeddings = (mb.hp.n_embd > 0);
     info_.n_embd = mb.hp.n_embd;
+    info_.logprobs = true;
     refresh_lossy_info();
 #if defined(VX_ENABLE_TEST_HOOKS)
     refresh_test_hooks();
@@ -3764,7 +3766,7 @@ std::unique_ptr<Backend> make_gpu(const gguf::ModelFiles& mf, const model::Model
 }  // namespace
 
 const GpuHooks* gpu_hooks() {
-  static const GpuHooks h{&make_gpu, &probe::probe_gpus, &probe::probe_multi_topology};
+  static const GpuHooks h{&make_gpu, &probe::probe_gpus, &probe::probe_multi_topology, &make_ds41_backend};
   return &h;
 }
 

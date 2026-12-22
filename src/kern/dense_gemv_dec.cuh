@@ -866,6 +866,17 @@ __device__ __forceinline__ void ep_store_compact(const EP& ep, const GemvArgs& a
   }
 }
 
+// Release-ordered LL8 packet write (payload word first, then system-scope release sequence tag).
+__device__ __forceinline__ void ep_st_ll8_pkt(uint2* p, uint2 v) {
+  uint32_t* u = reinterpret_cast<uint32_t*>(p);
+  asm volatile("st.global.u32 [%0], %1;" ::"l"(u), "r"(v.x) : "memory");
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(u + 1), "r"(v.y) : "memory");
+#else
+  asm volatile("membar.sys;\n\tst.volatile.global.u32 [%0], %1;" ::"l"(u + 1), "r"(v.y) : "memory");
+#endif
+}
+
 // Direct-PUSH LL16-F16 epilogue: packs clamped FP16 + seq directly into peers' LL8/LL16 rings
 // from the GEMV epilogue (zero ybuf HBM write, zero __threadfence_system(), bit-symmetric FP16 across ranks!).
 struct EpDirectPushLL16 {
@@ -885,11 +896,11 @@ struct EpDirectPushLL16 {
     const uint2 pkt = make_uint2(h16, seq);
     if (host_flag && *host_flag != 0u) {
       uint2* dst = peer_ll8[rank];
-      if (dst) asm volatile("st.volatile.global.v2.u32 [%0], {%1, %2};" :: "l"(dst + off), "r"(pkt.x), "r"(pkt.y) : "memory");
+      if (dst) ep_st_ll8_pkt(dst + off, pkt);
     } else {
       for (int p = 0; p < world; ++p) {
         uint2* dst = peer_ll8[p];
-        if (dst) asm volatile("st.volatile.global.v2.u32 [%0], {%1, %2};" :: "l"(dst + off), "r"(pkt.x), "r"(pkt.y) : "memory");
+        if (dst) ep_st_ll8_pkt(dst + off, pkt);
       }
     }
   }

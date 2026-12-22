@@ -66,7 +66,9 @@ void Mistral5Engine::Impl::mtp_draft_batch_impl(const std::vector<int>& req_slot
   }
 
   const bool mtp_ar_can_fuse =
-      (r_end - r_s1 > 1) && (B <= kLl8MaxRows) && plan_fused_ar(M5CollectiveOp::MtpAdd2RmsNorm, B).is_fused();
+      (r_end - r_s1 > 1) && (B <= kLl8MaxRows) && ranks[static_cast<size_t>(r_s1)].mtp.shortcut_moe &&
+      ranks[static_cast<size_t>(r_s1)].mtp.moe.sc_norm != nullptr &&
+      plan_fused_ar(M5CollectiveOp::MtpAdd2RmsNorm, B).is_fused();
   run_mqa_dsa(B, max_kv_len, false, -1, 0, 1, 0, true, r_s1, r_end, 1, /*skip_ar=*/mtp_ar_can_fuse);
 
   bool mtp_fused_done = false;
@@ -82,7 +84,9 @@ void Mistral5Engine::Impl::mtp_draft_batch_impl(const std::vector<int>& req_slot
       VX_CK(cudaSetDevice(Rk.dev));
       kern::launch_m5_add2(Rk.d_mtp_res, Rk.d_mtp_x, Rk.d_ar_buf, nullptr, static_cast<int64_t>(B) * D, Rk.stream);
       kern::launch_m5_rmsnorm(Rk.d_mtp_res, Rk.mtp.moe.ffn_norm, rms_eps, Rk.d_x_ffn, B, D, Rk.stream);
-      kern::launch_m5_rmsnorm(Rk.d_mtp_x, Rk.mtp.moe.sc_norm, rms_eps, Rk.d_x_sc, B, D, Rk.stream);
+      if (Rk.mtp.shortcut_moe) {
+        kern::launch_m5_rmsnorm(Rk.d_mtp_x, Rk.mtp.moe.sc_norm, rms_eps, Rk.d_x_sc, B, D, Rk.stream);
+      }
     }
   }
 
@@ -1181,7 +1185,9 @@ int Mistral5Engine::Impl::replay_mtphid_from_d2tap_list(const std::string& list_
         VX_CK(cudaSetDevice(Rk.dev));
         kern::launch_m5_add2(Rk.d_mtp_res, Rk.d_mtp_x, Rk.d_ar_buf, nullptr, static_cast<int64_t>(cb) * D, Rk.stream);
         kern::launch_m5_rmsnorm(Rk.d_mtp_res, Rk.mtp.moe.ffn_norm, rms_eps, Rk.d_x_ffn, cb, D, Rk.stream);
-        kern::launch_m5_rmsnorm(Rk.d_mtp_x, Rk.mtp.moe.sc_norm, rms_eps, Rk.d_x_sc, cb, D, Rk.stream);
+        if (Rk.mtp.shortcut_moe) {
+          kern::launch_m5_rmsnorm(Rk.d_mtp_x, Rk.mtp.moe.sc_norm, rms_eps, Rk.d_x_sc, cb, D, Rk.stream);
+        }
       }
       run_latent_moe(cb, 0, /*is_mtp=*/true, r_s1, r_end, 1);
       for (int r = r_s1; r < r_end; ++r) {

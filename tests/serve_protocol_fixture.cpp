@@ -1,10 +1,14 @@
 #include "core/env_registry.h"
 #include "core/parse_util.h"
+#include "ds41/ds41_config.h"
+#include "ds41/vxds_format.h"
 #include "gguf/gguf.h"
 #include "mistral5/mistral5_cpu_moe.h"
 #include "mistral5/mistral5_env.h"
 #include "mistral5/mistral5_ep_aux.h"
+#include "mistral5/mistral5_remote_aux.h"
 #include "mistral5/mistral5_spec_plan.h"
+#include "probe/probe.h"
 #include "platform/platform.h"
 #include "quant/vtq.h"
 #include "serve/anthropic.h"
@@ -127,6 +131,7 @@ struct ScriptedBackend final : vx::serve::Backend {
     bi.eos = {eos_id};
     bi.max_slots = 4;
     bi.max_context = 4096;
+    bi.logprobs = true;
     bi.max_rows = 8;
     bi.mode = "default";
     pos_by_slot.assign(4, 0);
@@ -934,6 +939,20 @@ void test_parse_util_and_env_registry() {
       } else if (ev.name == "VX_M5_LL128") {
         const auto v = parse_m5_auto_nonneg_int_env(ev.name, def_s.c_str());
         check(v.has_value() && *v == 1, "VX_M5_LL128 default parses as 1");
+      } else if (ev.name == "VX_M5_REMOTE_AUX") {
+        std::string host;
+        uint16_t port = 0;
+        check(def_s.empty() && !parse_m5_remote_aux_spec(def_s, &host, &port),
+              "VX_M5_REMOTE_AUX default is empty (disabled)");
+        check(parse_m5_remote_aux_spec("10.254.42.2:19800", &host, &port) &&
+                  host == "10.254.42.2" && port == 19800u,
+              "VX_M5_REMOTE_AUX host:port parses cleanly");
+      } else if (ev.name == "VX_M5_REMOTE_AUX_TIMEOUT_MS") {
+        const auto v = parse_m5_auto_positive_int_env(ev.name, def_s.c_str());
+        check(v.has_value() && *v == 60000, "VX_M5_REMOTE_AUX_TIMEOUT_MS default parses as 60000");
+      } else if (ev.name == "VX_M5_REMOTE_AUX_SPIN_MS") {
+        const auto v = parse_m5_auto_nonneg_int_env(ev.name, def_s.c_str());
+        check(v.has_value() && *v == 25, "VX_M5_REMOTE_AUX_SPIN_MS default parses as 25");
       } else {
         const M5TriState ts = parse_m5_tristate_env(ev.name, def_s.c_str());
         check(ts == M5TriState::On || ts == M5TriState::Off || ts == M5TriState::Auto,
@@ -941,7 +960,7 @@ void test_parse_util_and_env_registry() {
       }
       ++m5_checked;
     }
-    check(m5_checked == 13, "all 13 public VX_M5_* env vars verified against real parsers");
+    check(m5_checked == 17, "all 17 public VX_M5_* env vars verified against real parsers");
     check(parse_m5_tristate_env("VX_M5_P2P", "AUTO") == M5TriState::Auto, "VX_M5_P2P uppercase AUTO");
     check(parse_m5_tristate_env("VX_M5_P2P", "0") == M5TriState::Off, "VX_M5_P2P 0 -> Off");
     check(parse_m5_tristate_env("VX_M5_P2P", "1") == M5TriState::On, "VX_M5_P2P 1 -> On");
@@ -4911,7 +4930,635 @@ void test_mistral5_ep_aux_nk_planner() {
   }
 }
 
-void test_v042_serve_protocol_thinking_tools_hardening() {
+void test_deepseek_v3_tokenizer_and_hf_loader() {
+  vx::serve::VocabData vd = make_test_vocab("");
+  vd.pre = "deepseek-v3";
+  vx::serve::Tokenizer tok(std::move(vd));
+
+  // Verified 1:1 against HuggingFace tokenizers on DeepSeek-V4.1-Flash-1214/tokenizer.json
+  {
+    const auto p = tok.pre_split("Hello, world! 1234567 89");
+    const std::vector<std::string> exp = {"Hello", ",", " world", "!", " ", "123", "456", "7", " ", "89"};
+    check(p == exp, "deepseek-v3 3-digit number split parity");
+  }
+  {
+    const auto p = tok.pre_split(" \xE6\xBC\xA2\xE5\xAD\x97\xE3\x81\xA8\xE3\x81\xB2\xE3\x82\x89\xE3\x81\x8C\xE3\x81\xAA\xE3\x81\xA8\xE3\x82\xAB\xE3\x82\xBF\xE3\x82\xAB\xE3\x83\x8A\xE3\x81\xA8\xED\x95\x9C\xEA\xB8\x80 mixed!");
+    const std::vector<std::string> exp = {
+        " ",
+        "\xE6\xBC\xA2\xE5\xAD\x97\xE3\x81\xA8\xE3\x81\xB2\xE3\x82\x89\xE3\x81\x8C\xE3\x81\xAA\xE3\x81\xA8\xE3\x82\xAB\xE3\x82\xBF\xE3\x82\xAB\xE3\x83\x8A\xE3\x81\xA8",
+        "\xED\x95\x9C\xEA\xB8\x80",
+        " mixed",
+        "!"};
+    check(p == exp, "deepseek-v3 CJK/Kana Stage-2 isolated split vs Hangul Stage-3 parity");
+  }
+  {
+    const auto p = tok.pre_split("123abc 1abc !abc @Def #123 $var _name");
+    const std::vector<std::string> exp = {
+        "123", "abc", " ", "1", "abc", " !", "abc", " @", "Def", " #", "123", " $", "var", " _", "name"};
+    check(p == exp, "deepseek-v3 ASCII punct+alpha vs space+punct precedence parity");
+  }
+  {
+    const auto p = tok.pre_split(std::string("\x00\x01 abc \x00 \x02", 10));
+    const std::vector<std::string> exp = {
+        std::string("\x00\x01", 2), " abc", " ", std::string("\x00", 1), " ", std::string("\x02", 1)};
+    check(p == exp, "deepseek-v3 unmatched control gap isolation parity");
+  }
+  {
+    const auto p = tok.pre_split("def binary_search(arr: list[int], x: int) -> int:\n    lo");
+    const std::vector<std::string> exp = {
+        "def", " binary", "_search", "(arr", ":", " list", "[int", "],", " x", ":", " int", ")", " ->", " int", ":\n", "   ", " lo"};
+    check(p == exp, "deepseek-v3 Python code pre-split parity");
+  }
+
+  // Test direct HuggingFace tokenizer.json directory loader (without vocab.json/merges.txt)
+  namespace fs = std::filesystem;
+  const fs::path tmp_dir = fs::temp_directory_path() / "vx_ds41_hf_tok_test";
+  std::error_code ec;
+  fs::remove_all(tmp_dir, ec);
+  fs::create_directories(tmp_dir);
+  {
+    nlohmann::json vocab_obj = nlohmann::json::object();
+    const auto& base_toks = tok.data().tokens;
+    for (int i = 0; i < 256; ++i) vocab_obj[base_toks[static_cast<size_t>(i)]] = i;
+    nlohmann::json tj = {
+        {"version", "1.0"},
+        {"pre_tokenizer", {{"type", "Sequence"}, {"pretokenizers", nlohmann::json::array({{{"type", "Split"}, {"pattern", {{"Regex", "\\p{N}{1,3}"}}}}})}}},
+        {"model", {{"type", "BPE"}, {"vocab", vocab_obj}, {"merges", nlohmann::json::array()}}},
+        {"added_tokens", nlohmann::json::array({
+            {{"id", 256}, {"content", "<\xEF\xBD\x9C" "begin\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C>"}, {"special", true}},
+            {{"id", 257}, {"content", "<\xEF\xBD\x9C" "end\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C>"}, {"special", true}},
+            {{"id", 258}, {"content", "<think>"}, {"special", false}},
+            {{"id", 259}, {"content", "</think>"}, {"special", false}},
+        })}
+    };
+    {
+      std::ofstream f(tmp_dir / "tokenizer.json", std::ios::binary);
+      f << tj.dump();
+    }
+    {
+      std::ofstream f(tmp_dir / "config.json", std::ios::binary);
+      f << R"({"model_type":"deepseek_v41","text_config":{"bos_token_id":256,"eos_token_id":257}})";
+    }
+    {
+      std::ofstream f(tmp_dir / "chat_template.jinja", std::ios::binary);
+      f << "{{ '<think>' }}";
+    }
+    const vx::serve::VocabData loaded = vx::serve::load_vocab_dir(tmp_dir);
+    check(loaded.pre == "deepseek-v3", "HF dir loader auto-detects deepseek-v3 pre-tokenizer");
+    check(loaded.bos == 256 && loaded.eos == 257, "HF dir loader reads text_config bos/eos ids");
+    check(loaded.chat_template == "{{ '<think>' }}", "HF dir loader loads chat_template.jinja");
+    vx::serve::Tokenizer hf_tok(loaded);
+    const auto ids_no_sp = hf_tok.encode("<\xEF\xBD\x9C" "begin\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C><think>123", false);
+    const auto ids_sp = hf_tok.encode("<\xEF\xBD\x9C" "begin\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C><think>123", true);
+    check(ids_sp.size() == 5 && ids_sp[0] == 256 && ids_sp[1] == 258, "CONTROL + USER_DEFINED match when parse_special=true");
+    check(ids_no_sp.size() > 5 && std::find(ids_no_sp.begin(), ids_no_sp.end(), 258) != ids_no_sp.end() &&
+              std::find(ids_no_sp.begin(), ids_no_sp.end(), 256) == ids_no_sp.end(),
+          "USER_DEFINED matches when parse_special=false while CONTROL does not");
+    check(vx::ds41::is_deepseek_v41_model_path(tmp_dir), "is_deepseek_v41_model_path detects deepseek_v41 directory");
+  }
+  fs::remove_all(tmp_dir, ec);
+
+  // Verify DeepSeek-V4.1 format descriptors & Raw HF Safetensors zero-copy TOC loader
+  check(vx::ds41::is_vtq_dtype(vx::ds41::DType::VTQ_T3) && !vx::ds41::is_vtq_dtype(vx::ds41::DType::MXFP4_BLK32),
+        "is_vtq_dtype recognizes VTQ_T2..T5");
+  check(vx::ds41::vtq_block_bytes_for(vx::ds41::DType::VTQ_T3) == 50 &&
+            vx::ds41::vtq_block_bytes_for(vx::ds41::DType::VTQ_T5) == 82,
+        "vtq_block_bytes_for matches 8x128 Quadpair block sizes");
+  check(std::string(vx::ds41::VxdsShard::dtype_name(vx::ds41::DType::VTQ_T3)) == "VTQ_T3", "VxdsShard::dtype_name VTQ_T3");
+  check(std::string(vx::ds41::VxdsShard::source_format_name(vx::ds41::SourceFormat::VtqGguf)) == "VTQ_GGUF" &&
+            std::string(vx::ds41::VxdsShard::source_format_name(vx::ds41::SourceFormat::RawSafetensors)) == "RAW_SAFETENSORS",
+        "VxdsShard::source_format_name labels");
+
+  // Verify Jinja `dict(mapping, **kwargs)`, `dict(d, **{k: v})`, and `str.split(sep, maxsplit)` used by DeepSeek-V4.1's chat_template.jinja
+  {
+    static constexpr const char* kDs41MiniTmpl =
+        "{%- set mns = namespace(list=[]) -%}"
+        "{%- for msg in messages -%}"
+        "{%- set mns.list = mns.list + [dict(msg, content_blocks=[{'type': 'text', 'text': msg.content}])] -%}"
+        "{%- endfor -%}"
+        "{%- set schema = namespace(d={}) -%}"
+        "{%- if tools -%}"
+        "{%- set fn = tools[0].function -%}"
+        "{%- for k, v in fn.items() if k != 'namespace' -%}{%- set schema.d = dict(schema.d, **{k: v}) -%}{%- endfor -%}"
+        "{%- set parts = fn.name.split('::', 1) -%}"
+        "{%- set schema.d = dict(schema.d, ns=parts[0], tail=parts[1]) -%}"
+        "{%- endif -%}"
+        "{{ mns.list[0].role }}:{{ mns.list[0].content_blocks[0].text }}|{{ schema.d.ns }}/{{ schema.d.tail }}";
+    vx::serve::ChatTemplate ds_tmpl(kDs41MiniTmpl, "", "");
+    const json msgs = json::array({json{{"role", "user"}, {"content", "hello ds41"}}});
+    const json tools = json::array(
+        {json{{"type", "function"}, {"function", {{"name", "pkg::sub::fn"}, {"description", "d"}, {"namespace", "drop"}}}}});
+    const std::string rendered = ds_tmpl.render(msgs, tools, true, json::object());
+    check(rendered == "user:hello ds41|pkg/sub::fn",
+          "Jinja dict(mapping, **kwargs), dict(d, **{k:v}), and split('::', 1) render DeepSeek-V4.1 constructs");
+  }
+
+  // Verify DeepSeek-V4.1 DSML tool-call parsing (string="true"/"false", attribute word boundary, and forced tool_choice GBNF)
+  {
+    static constexpr const char* kDsmlApiTmpl =
+        "{%- set DSML = '\xEF\xBD\x9C" "DSML\xEF\xBD\x9C' -%}"
+        "{%- for m in messages -%}"
+        "{%- if m.role == 'user' -%}<\xEF\xBD\x9C" "User\xEF\xBD\x9C>{{ m.content }}{%- endif -%}"
+        "{%- endfor -%}"
+        "{%- if add_generation_prompt -%}<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C><think>{%- endif -%}";
+    vx::serve::Tokenizer api_tok(make_test_vocab(kDsmlApiTmpl));
+    vx::serve::ChatTemplate api_tmpl(kDsmlApiTmpl, "", "");
+    auto trie = make_trie(api_tok);
+    ScriptedBackend backend(api_tok.n_vocab(), api_tok.data().eos);
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    vx::serve::Scheduler sched(backend, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "deepseek-v4.1-flash";
+    ac.thinking_default = true;
+    ac.reuse = false;
+    vx::serve::Api api(sched, api_tok, &api_tmpl, trie, ac);
+
+    const std::string dsml_reply =
+        "plan</think><\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>\n"
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke other_name=\"skip\" name=\"lookup\">\n"
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name=\"city\" string=\"true\">Seoul <b>KR</b></\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>\n"
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name=\"days\" string=\"false\">3</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>\n"
+        "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke>\n"
+        "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>";
+    auto dsml_ids = api_tok.encode(dsml_reply, true);
+    dsml_ids.push_back(api_tok.data().eos);
+    backend.set_script(dsml_ids);
+
+    const json tools_def = json::array({json{
+        {"type", "function"},
+        {"function",
+         {{"name", "lookup"},
+          {"parameters",
+           {{"type", "object"},
+            {"properties", {{"city", {{"type", "string"}}}, {"days", {{"type", "integer"}}}}},
+            {"required", json::array({"city", "days"})}}}}}}});
+    const std::string req_body = json{
+        {"model", "deepseek-v4.1-flash"},
+        {"messages", json::array({json{{"role", "user"}, {"content", "weather"}}})},
+        {"tools", tools_def},
+        {"tool_choice", "required"},
+        {"temperature", 0},
+        {"stream", false},
+    }.dump();
+    auto res = api.chat(req_body);
+    check(res.reply.status == 200, "DSML tool_choice=required request status 200");
+    const json rj = json::parse(res.reply.body);
+    check(rj["choices"][0]["message"]["reasoning_content"] == "plan", "DSML prefilled <think> reasoning parsed");
+    check(rj["choices"][0]["finish_reason"] == "tool_calls", "DSML finish_reason == tool_calls");
+    const auto& tcs = rj["choices"][0]["message"]["tool_calls"];
+    check(tcs.is_array() && tcs.size() == 1 && tcs[0]["function"]["name"] == "lookup",
+          "DSML invoke name parsed with attribute boundary guard");
+    const json parsed_args = json::parse(tcs[0]["function"]["arguments"].get<std::string>());
+    check(parsed_args["city"] == "Seoul <b>KR</b>" && parsed_args["days"] == 3,
+          "DSML string and non-string parameter values decoded accurately");
+  }
+}
+
+void test_ds41_r1_fixes_template_cli_and_replicas() {
+  namespace fs = std::filesystem;
+
+  // 1) End-to-end DeepSeek-V4.1 fallback chat template (tools + multi-turn tool_calls + role=tool + DSML GBNF)
+  {
+    // Mirrors default_deepseek_v41_chat_template() in src/serve/cli.cpp
+    static constexpr const char* kDs41FallbackTmpl =
+        "{{- bos_token -}}"
+        "{%- set ns = namespace(sys='', past_sys=false, in_tool_results=false) -%}"
+        "{%- for message in messages -%}"
+        "{%- if not ns.past_sys and (message['role'] == 'system' or message['role'] == 'developer') -%}"
+        "{%- if ns.sys and message['content'] -%}{%- set ns.sys = ns.sys + '\\n\\n' + message['content'] -%}"
+        "{%- elif message['content'] -%}{%- set ns.sys = message['content'] -%}{%- endif -%}"
+        "{%- else -%}{%- set ns.past_sys = true -%}{%- endif -%}"
+        "{%- endfor -%}"
+        "{{- ns.sys -}}"
+        "{%- if tools is defined and tools -%}"
+        "{%- if ns.sys -%}{{ '\\n\\n' }}{%- endif -%}"
+        "## Tools\nYou have access to the following tools:{{ '\\n' }}"
+        "{%- for tool in tools -%}"
+        "{%- set fn = tool['function'] if tool['function'] is defined and tool['function'] else tool -%}"
+        "{{ fn | tojson }}{{ '\\n' }}"
+        "{%- endfor -%}"
+        "To call a tool, respond with:\n"
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>\n"
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke name=\"TOOL_NAME\">\n"
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name=\"PARAM_NAME\" string=\"true\">VALUE</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>\n"
+        "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke>\n"
+        "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>"
+        "{%- endif -%}"
+        "{%- set ns.past_sys = false -%}"
+        "{%- for message in messages -%}"
+        "{%- if ns.past_sys or (message['role'] != 'system' and message['role'] != 'developer') -%}"
+        "{%- set ns.past_sys = true -%}"
+        "{%- if message['role'] == 'tool' -%}"
+        "{%- if not ns.in_tool_results -%}<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C function_results>{%- set ns.in_tool_results = true -%}{%- endif -%}"
+        "{{ '\\n' }}<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C result"
+        "{%- if message['name'] is defined and message['name'] -%}{{ ' ' }}name=\"{{ message['name'] }}\"{%- endif -%}"
+        "{%- if message['tool_call_id'] is defined and message['tool_call_id'] -%}{{ ' ' }}id=\"{{ message['tool_call_id'] }}\"{%- endif -%}"
+        ">{{ message['content'] }}</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C result>"
+        "{%- else -%}"
+        "{%- if ns.in_tool_results -%}{{ '\\n' }}</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C function_results>{%- set ns.in_tool_results = false -%}{%- endif -%}"
+        "{%- if message['role'] == 'system' or message['role'] == 'developer' -%}{{ '\\n\\n' }}{{ message['content'] }}"
+        "{%- elif message['role'] == 'user' -%}<\xEF\xBD\x9C" "User\xEF\xBD\x9C>{{ message['content'] }}"
+        "{%- elif message['role'] == 'assistant' -%}<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>"
+        "{%- if message['reasoning_content'] is defined and message['reasoning_content'] -%}<think>{{ message['reasoning_content'] }}</think>{%- else -%}</think>{%- endif -%}"
+        "{{- message['content'] if message['content'] is defined and message['content'] else '' -}}"
+        "{%- if message['tool_calls'] is defined and message['tool_calls'] -%}"
+        "{%- if message['content'] is defined and message['content'] -%}{{ '\\n' }}{%- endif -%}"
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>"
+        "{%- for tc in message['tool_calls'] -%}"
+        "{%- set fn = tc['function'] if tc['function'] is defined and tc['function'] else tc -%}"
+        "{{ '\\n' }}<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke name=\"{{ fn['name'] }}\">"
+        "{%- if fn['arguments'] is defined and fn['arguments'] is mapping -%}"
+        "{%- for k, v in fn['arguments'].items() -%}"
+        "{{ '\\n' }}<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name=\"{{ k }}\" string=\"{{ 'true' if v is string else 'false' }}\">"
+        "{%- if v is string -%}{{ v }}{%- else -%}{{ v | tojson }}{%- endif -%}"
+        "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>"
+        "{%- endfor -%}"
+        "{%- elif fn['arguments'] is defined and fn['arguments'] is string and fn['arguments'] -%}"
+        "{{ '\\n' }}<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name=\"_raw\" string=\"false\">{{ fn['arguments'] }}</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>"
+        "{%- endif -%}"
+        "{{ '\\n' }}</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke>"
+        "{%- endfor -%}"
+        "{{ '\\n' }}</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>"
+        "{%- endif -%}"
+        "<\xEF\xBD\x9C" "end\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C>"
+        "{%- endif -%}"
+        "{%- endif -%}"
+        "{%- endif -%}"
+        "{%- endfor -%}"
+        "{%- if ns.in_tool_results -%}{{ '\\n' }}</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C function_results>{%- endif -%}"
+        "{%- if add_generation_prompt -%}<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>"
+        "{%- if (thinking_mode is defined and thinking_mode == 'chat') or (thinking is defined and not thinking) or (enable_thinking is defined and not enable_thinking) -%}</think>"
+        "{%- else -%}<think>{%- endif -%}"
+        "{%- endif -%}";
+
+    vx::serve::VocabData vd = make_test_vocab(kDs41FallbackTmpl);
+    vd.pre = "deepseek-v3";
+    auto add_ds_sp = [&](const char* txt, vx::serve::TokenType tp) -> int32_t {
+      const int32_t id = static_cast<int32_t>(vd.tokens.size());
+      vd.tokens.emplace_back(txt);
+      vd.types.push_back(tp);
+      return id;
+    };
+    vd.bos = add_ds_sp("<\xEF\xBD\x9C" "begin\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C>", vx::serve::kTokControl);
+    vd.eos = add_ds_sp("<\xEF\xBD\x9C" "end\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C>", vx::serve::kTokControl);
+    (void)add_ds_sp("<\xEF\xBD\x9C" "User\xEF\xBD\x9C>", vx::serve::kTokControl);
+    (void)add_ds_sp("<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>", vx::serve::kTokControl);
+
+    vx::serve::Tokenizer tok(std::move(vd));
+    vx::serve::ChatTemplate tmpl(kDs41FallbackTmpl,
+                                 "<\xEF\xBD\x9C" "begin\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C>",
+                                 "<\xEF\xBD\x9C" "end\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C>");
+    auto trie = make_trie(tok);
+    ScriptedBackend backend(tok.n_vocab(), tok.data().eos);
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    vx::serve::Scheduler sched(backend, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "deepseek-v4.1-flash";
+    ac.thinking_default = true;
+    ac.reuse = false;
+    ac.share_system_prompt = true;
+    ac.temperature = 0.f;
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+    const json tools_def = json::array({
+        json{{"type", "function"},
+             {"function",
+              {{"name", "lookup"},
+               {"description", "Lookup weather"},
+               {"parameters",
+                {{"type", "object"},
+                 {"properties",
+                  {{"city", {{"type", "string"}}},
+                   {"days", {{"type", "integer"}}},
+                   {"exact", {{"type", "boolean"}}}}},
+                 {"required", json::array({"city", "days"})}}}}}},
+        json{{"type", "function"},
+             {"function",
+              {{"name", "ping"},
+               {"description", "Health check"},
+               {"parameters", {{"type", "object"}, {"properties", json::object()}}}}}},
+    });
+
+    const json multi_turn_req = {
+        {"model", "deepseek-v4.1-flash"},
+        {"tools", tools_def},
+        {"messages",
+         json::array({
+             json{{"role", "system"}, {"content", "Be helpful."}},
+             json{{"role", "user"}, {"content", "Weather in Seoul for 3 days?"}},
+             json{{"role", "assistant"},
+                  {"reasoning_content", "Call lookup and ping."},
+                  {"content", ""},
+                  {"tool_calls",
+                   json::array({
+                       json{{"id", "call_1"},
+                            {"type", "function"},
+                            {"function", {{"name", "lookup"}, {"arguments", R"({"city":"Seoul","days":3,"exact":true})"}}}},
+                       json{{"id", "call_2"},
+                            {"type", "function"},
+                            {"function", {{"name", "ping"}, {"arguments", "{}"}}}},
+                   })}},
+             json{{"role", "tool"}, {"tool_call_id", "call_1"}, {"name", "lookup"}, {"content", R"({"temp_c":21})"}},
+             json{{"role", "tool"}, {"tool_call_id", "call_2"}, {"name", "ping"}, {"content", "pong"}},
+         })},
+    };
+
+    const std::string rendered = api.render_chat(multi_turn_req.dump());
+    check(rendered.find("Be helpful.\n\n## Tools\n") != std::string::npos,
+          "DS41 fallback template renders system prompt + tools section");
+    check(rendered.find("\"name\": \"lookup\"") != std::string::npos &&
+              rendered.find("\"name\": \"ping\"") != std::string::npos,
+          "DS41 fallback template includes all declared tool schemas");
+    check(rendered.find("<think>Call lookup and ping.</think>") != std::string::npos,
+          "DS41 fallback template preserves assistant reasoning_content");
+    check(rendered.find("<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>\n"
+                        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke name=\"lookup\">\n"
+                        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name=\"city\" string=\"true\">Seoul</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>\n"
+                        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name=\"days\" string=\"false\">3</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>\n"
+                        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name=\"exact\" string=\"false\">true</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>\n"
+                        "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke>\n"
+                        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke name=\"ping\">\n"
+                        "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke>\n"
+                        "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>") != std::string::npos,
+          "DS41 fallback template renders multi-call assistant tool_calls with exact DSML syntax");
+    check(rendered.find("<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C function_results>\n"
+                        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C result name=\"lookup\" id=\"call_1\">{\"temp_c\":21}</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C result>\n"
+                        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C result name=\"ping\" id=\"call_2\">pong</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C result>\n"
+                        "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C function_results><\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C><think>") != std::string::npos,
+          "DS41 fallback template renders consecutive role=tool results inside DSML function_results before Assistant prompt");
+
+    // Verify tool declarations still render when no system message is present
+    const json no_sys_req = {
+        {"model", "deepseek-v4.1-flash"},
+        {"tools", tools_def},
+        {"enable_thinking", false},
+        {"messages", json::array({json{{"role", "user"}, {"content", "hi"}}})},
+    };
+    const std::string rendered_nosys = api.render_chat(no_sys_req.dump());
+    check(rendered_nosys.find("## Tools\n") != std::string::npos &&
+              rendered_nosys.find("<\xEF\xBD\x9C" "User\xEF\xBD\x9C>hi<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C></think>") != std::string::npos,
+          "DS41 fallback template renders tools even without system message and honors enable_thinking=false");
+
+    // Verify openai.cpp selects DSML forced tool-call grammar (NOT Qwen <tool_call>) for fallback template
+    const std::string dsml_gbnf = api.render_tool_gbnf(tools_def.dump(), "lookup", false);
+    check(dsml_gbnf.find("<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>") != std::string::npos &&
+              dsml_gbnf.find("<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke name=\\\"lookup\\\">") != std::string::npos &&
+              dsml_gbnf.find("<tool_call>") == std::string::npos &&
+              dsml_gbnf.find("<function=") == std::string::npos,
+          "openai.cpp selects DSML GBNF (not Qwen XML) for DS41 fallback template");
+
+    const std::string valid_dsml_call =
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>\n"
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke name=\"lookup\">\n"
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name=\"city\" string=\"true\">Seoul</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>\n"
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name=\"days\" string=\"false\">3</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>\n"
+        "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke>\n"
+        "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>";
+    const std::string qwen_call =
+        "<tool_call>\n<function=lookup>\n<parameter=city>\nSeoul\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>";
+    check(grammar_accepts_text(tok, trie, dsml_gbnf, valid_dsml_call),
+          "DS41 DSML tool_gbnf accepts valid DSML tool invocation");
+    check(!grammar_accepts_text(tok, trie, dsml_gbnf, qwen_call),
+          "DS41 DSML tool_gbnf rejects Qwen XML tool_call format");
+
+    // End-to-end forced tool_choice="required" chat with multi-turn tool_calls + role=tool
+    auto reply_ids = tok.encode("done</think>" + valid_dsml_call, true);
+    reply_ids.push_back(tok.data().eos);
+    backend.set_script(reply_ids);
+    json forced_req = multi_turn_req;
+    forced_req["tool_choice"] = "required";
+    forced_req["temperature"] = 0;
+    forced_req["stream"] = false;
+    auto fres = api.chat(forced_req.dump());
+    check(fres.reply.status == 200, "DS41 fallback template forced tool_choice=required returns 200");
+    const json fj = json::parse(fres.reply.body);
+    check(fj["choices"][0]["finish_reason"] == "tool_calls" &&
+              fj["choices"][0]["message"]["tool_calls"].size() == 1 &&
+              fj["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "lookup",
+          "DS41 fallback template forced tool_choice parses DSML tool call cleanly");
+
+    // Also verify openai.cpp selects unspaced <｜DSML｜function_calls> GBNF when template uses function_calls,
+    // and selects DSML GBNF for minimal DeepSeek <｜Assistant｜> templates lacking <tool_call>
+    static constexpr const char* kDsmlFuncCallsTmpl =
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "function_calls>{% for m in messages %}{{ m.content }}{% endfor %}";
+    vx::serve::ChatTemplate fc_tmpl(kDsmlFuncCallsTmpl, "", "");
+    vx::serve::Api fc_api(sched, tok, &fc_tmpl, trie, ac);
+    const std::string fc_gbnf = fc_api.render_tool_gbnf(tools_def.dump(), "lookup", false);
+    check(fc_gbnf.find("<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "function_calls>") != std::string::npos &&
+              fc_gbnf.find("<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "invoke name=\\\"lookup\\\">") != std::string::npos &&
+              fc_gbnf.find("<tool_call>") == std::string::npos,
+          "openai.cpp matches unspaced DSML function_calls dialect in tool_gbnf");
+
+    static constexpr const char* kMinimalDsTmpl =
+        "{% for m in messages %}<\xEF\xBD\x9C" "User\xEF\xBD\x9C>{{ m.content }}{% endfor %}<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C></think>";
+    vx::serve::ChatTemplate min_ds_tmpl(kMinimalDsTmpl, "", "");
+    vx::serve::Api min_ds_api(sched, tok, &min_ds_tmpl, trie, ac);
+    const std::string min_ds_gbnf = min_ds_api.render_tool_gbnf(tools_def.dump(), "lookup", false);
+    check(min_ds_gbnf.find("<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>") != std::string::npos &&
+              min_ds_gbnf.find("<tool_call>") == std::string::npos,
+          "openai.cpp detects DeepSeek Assistant template and avoids Qwen XML fallback");
+
+    sched.stop();
+  }
+
+  // 2) Real cli.cpp DS41 path: --replicas auto, --no-drafter / --drafter none|OFF|0, fallback template render,
+  //    and scheduler chunked prefill prompt_tokens propagation
+  {
+    const fs::path tmp_dir =
+        fs::temp_directory_path() / ("vx_ds41_cli_r1_test_" + std::to_string(vx::platform::now_ns()));
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir);
+
+    vx::serve::VocabData base_vd = make_test_vocab("");
+    nlohmann::json vocab_obj = nlohmann::json::object();
+    for (int i = 0; i < 256; ++i) vocab_obj[base_vd.tokens[static_cast<size_t>(i)]] = i;
+    nlohmann::json tj = {
+        {"version", "1.0"},
+        {"pre_tokenizer",
+         {{"type", "Sequence"},
+          {"pretokenizers", nlohmann::json::array({{{"type", "Split"}, {"pattern", {{"Regex", "\\p{N}{1,3}"}}}}})}}},
+        {"model", {{"type", "BPE"}, {"vocab", vocab_obj}, {"merges", nlohmann::json::array()}}},
+        {"added_tokens",
+         nlohmann::json::array({
+             {{"id", 256}, {"content", "<\xEF\xBD\x9C" "begin\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C>"}, {"special", true}},
+             {{"id", 257}, {"content", "<\xEF\xBD\x9C" "end\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C>"}, {"special", true}},
+             {{"id", 258}, {"content", "<think>"}, {"special", false}},
+             {{"id", 259}, {"content", "</think>"}, {"special", false}},
+             {{"id", 260}, {"content", "<\xEF\xBD\x9C" "User\xEF\xBD\x9C>"}, {"special", true}},
+             {{"id", 261}, {"content", "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>"}, {"special", true}},
+         })},
+    };
+    {
+      std::ofstream f(tmp_dir / "tokenizer.json", std::ios::binary);
+      f << tj.dump();
+    }
+    {
+      std::ofstream f(tmp_dir / "config.json", std::ios::binary);
+      f << R"({"model_type":"deepseek_v41","text_config":{"bos_token_id":256,"eos_token_id":257}})";
+    }
+    {
+      std::ofstream f(tmp_dir / "model.safetensors", std::ios::binary);
+      f << "{}";
+    }
+    const fs::path set_file = tmp_dir / "set.json";
+    {
+      std::ofstream f(set_file, std::ios::binary);
+      f << R"([{"id":"p1","kind":"en","p":"Hello DeepSeek V4.1 chunked prefill test with enough tokens to split cleanly across chunks."}])";
+    }
+
+    struct CaptureState {
+      int n_created = 0;
+      std::map<std::string, std::string> last_opt;
+      std::vector<int32_t> captured_prompt;
+      std::vector<std::pair<size_t, size_t>> prefill_chunks;  // (chunk_len, prompt_tokens)
+    };
+    static CaptureState* g_cap = nullptr;
+    CaptureState cap;
+    g_cap = &cap;
+
+    struct Ds41CaptureBackend final : vx::serve::Backend {
+      vx::serve::BackendInfo bi;
+      std::vector<int32_t> eos_ids;
+      int pos = 0;
+      bool open_flag = false;
+      explicit Ds41CaptureBackend(std::vector<int32_t> eos) : eos_ids(std::move(eos)) {
+        bi.name = "ds41-capture-mock";
+        bi.n_vocab = 262;
+        bi.eos = eos_ids.empty() ? std::vector<int32_t>{257} : eos_ids;
+        bi.max_slots = 1;
+        bi.max_context = 4096;
+        bi.max_rows = 8;
+        bi.prefill_rows = 16;
+        bi.mode = "default";
+      }
+      const vx::serve::BackendInfo& info() const override { return bi; }
+      int open() override {
+        if (open_flag) return -1;
+        open_flag = true;
+        pos = 0;
+        return 0;
+      }
+      void close(int) override {
+        open_flag = false;
+        pos = 0;
+      }
+      int position(int) const override { return pos; }
+      void prefill(std::vector<vx::serve::PrefillItem>& items) override {
+        for (auto& it : items) {
+          if (g_cap) {
+            g_cap->prefill_chunks.emplace_back(it.tokens.size(), it.prompt_tokens);
+            if (pos == 0) g_cap->captured_prompt.clear();
+            g_cap->captured_prompt.insert(g_cap->captured_prompt.end(), it.tokens.begin(), it.tokens.end());
+          }
+          pos += static_cast<int>(it.tokens.size());
+          if (it.want_logits) {
+            it.logits.assign(static_cast<size_t>(bi.n_vocab), -10.f);
+            it.logits[static_cast<size_t>(bi.eos[0])] = 20.f;
+          }
+        }
+      }
+      void decode(std::vector<vx::serve::DecodeItem>& items) override {
+        for (auto& it : items) {
+          pos += 1;
+          it.out = {bi.eos[0]};
+        }
+      }
+      vx::serve::BackendStats stats() const override { return {}; }
+    };
+
+    vx::serve::GpuHooks hooks;
+    hooks.probe_gpus = [](vx::probe::Result& r, const vx::probe::Options&) {
+      r.gpus.clear();
+      for (int i = 0; i < 4; ++i) {
+        vx::probe::GpuInfo g;
+        g.index = i;
+        g.name = "Tesla V100-SXM2-32GB";
+        g.cc_major = 7;
+        g.cc_minor = 0;
+        g.vram_total = 32ULL << 30;
+        g.vram_free = 30ULL << 30;
+        g.pcie_gen = 3;
+        g.pcie_width = 16;
+        g.pcie_gen_max = 3;
+        g.pcie_width_max = 16;
+        r.gpus.push_back(std::move(g));
+      }
+    };
+    hooks.make_ds41_backend = [](const std::string&, const std::vector<int32_t>& eos,
+                                 const std::map<std::string, std::string>& opt,
+                                 std::string& notes) -> std::unique_ptr<vx::serve::Backend> {
+      if (g_cap) {
+        ++g_cap->n_created;
+        g_cap->last_opt = opt;
+      }
+      notes = "ds41-capture-mock";
+      return std::make_unique<Ds41CaptureBackend>(eos);
+    };
+
+    auto run_ds41_bench = [&](std::vector<std::string> extra_args) -> int {
+      cap.n_created = 0;
+      cap.last_opt.clear();
+      cap.captured_prompt.clear();
+      cap.prefill_chunks.clear();
+      std::vector<std::string> args = {
+          "vx", "bench", vx::platform::path_to_utf8(tmp_dir),
+          "--backend", "gpu", "--no-probe", "--set", vx::platform::path_to_utf8(set_file),
+          "--max-tokens", "2"};
+      args.insert(args.end(), extra_args.begin(), extra_args.end());
+      std::vector<char*> argv;
+      argv.reserve(args.size());
+      for (auto& s : args) argv.push_back(s.data());
+      return vx::serve::command("bench", static_cast<int>(argv.size()), argv.data(), &hooks);
+    };
+
+    // P1-5: --replicas auto & --replicas AUTO resolve cleanly to 1 DS41 pipeline without parse_strict_int throw
+    check(run_ds41_bench({"--replicas", "auto", "--n", "1,2", "--chunk-max", "16"}) == 0,
+          "DS41 --replicas auto succeeds without parse_strict_int failure");
+    check(cap.n_created == 1, "DS41 --replicas auto resolves to 1 multi-GPU pipeline replica");
+    check(!cap.captured_prompt.empty() && cap.captured_prompt.front() == 256 &&
+              std::find(cap.captured_prompt.begin(), cap.captured_prompt.end(), 260) != cap.captured_prompt.end() &&
+              std::find(cap.captured_prompt.begin(), cap.captured_prompt.end(), 261) != cap.captured_prompt.end() &&
+              std::find(cap.captured_prompt.begin(), cap.captured_prompt.end(), 259) != cap.captured_prompt.end(),
+          "DS41 cli.cpp fallback template renders BOS, User, Assistant, and </think> tokens cleanly");
+    // P1-6: chunked prefill delivers full prompt_tokens on every chunk
+    check(cap.prefill_chunks.size() >= 2, "chunked prefill splits prompt into multiple chunks");
+    for (const auto& [ch_len, pt] : cap.prefill_chunks) {
+      check(ch_len > 0 && pt == cap.captured_prompt.size() && pt > 16,
+            "scheduler populates full prompt_tokens on every prefill chunk");
+    }
+
+    check(run_ds41_bench({"--replicas", "AUTO", "--n", "1"}) == 0 && cap.n_created == 1,
+          "DS41 --replicas AUTO (case-insensitive) resolves cleanly to 1 replica");
+
+    // P1-4: --no-drafter and --drafter none|OFF|0 all normalize cleanly to disable DSpark
+    check(run_ds41_bench({"--n", "1", "--no-drafter"}) == 0 &&
+              cap.last_opt.count("no-drafter") == 1 && cap.last_opt["no-drafter"] == "1" &&
+              cap.last_opt.count("drafter") == 0,
+          "DS41 --no-drafter sets no-drafter=1 and omits drafter");
+    for (const char* off_val : {"none", "NONE", "off", "OFF", "0"}) {
+      check(run_ds41_bench({"--n", "1", "--drafter", off_val}) == 0 &&
+                cap.last_opt.count("no-drafter") == 1 && cap.last_opt["no-drafter"] == "1" &&
+                cap.last_opt.count("drafter") == 0,
+            "DS41 --drafter none|off|0 (case-insensitive) normalizes to no-drafter=1");
+    }
+    check(run_ds41_bench({"--n", "1", "--drafter", "custom_dspark.gguf", "--no-drafter"}) == 0 &&
+              cap.last_opt.count("no-drafter") == 1 && cap.last_opt.count("drafter") == 0,
+          "DS41 trailing --no-drafter overrides earlier --drafter");
+    check(run_ds41_bench({"--n", "1", "--no-drafter", "--drafter", "custom_dspark.gguf"}) == 0 &&
+              cap.last_opt.count("no-drafter") == 0 && cap.last_opt["drafter"] == "custom_dspark.gguf",
+          "DS41 trailing --drafter <path> overrides earlier --no-drafter");
+
+    g_cap = nullptr;
+    fs::remove_all(tmp_dir, ec);
+  }
+}
+
+void test_track_a_serve_dsml_thinking_vision_fixes() {
   // 1) ProseState: reset(), fullwidth '｜' (U+FF5C) as pipe/symbol, and early structured/tool/XML/JSON/DSML guard
   {
     const std::vector<std::string> toks = {
@@ -5311,6 +5958,84 @@ void test_v042_serve_protocol_thinking_tools_hardening() {
       }.dump());
       check(r_eff.find("MODE_CHAT") != std::string::npos,
             "reasoning_effort='none'/'off' disables thinking on templates that only check enable_thinking/thinking_mode");
+    }
+
+    // Mistral v15 reasoning_effort template: --no-think and enable_thinking=false sync reasoning_effort="none"
+    {
+      static constexpr const char* kMistralReTmpl =
+          "{%- set effort = reasoning_effort if (reasoning_effort is defined and reasoning_effort is not none and reasoning_effort != '') else 'high' -%}"
+          "[MODEL_SETTINGS]{\"reasoning_effort\": \"{{ effort }}\"}[/MODEL_SETTINGS]"
+          "{%- for m in messages -%}[INST]{{ m['content'] }}[/INST]{%- endfor -%}";
+      vx::serve::Tokenizer tok_m(make_test_vocab(kMistralReTmpl));
+      vx::serve::ChatTemplate tmpl_m(kMistralReTmpl, "", "</s>");
+      auto trie_m = make_trie(tok_m);
+      vx::serve::Api api_m_nt(sched, tok_m, &tmpl_m, trie_m, ac_nothink);
+      const std::string r_m_nt = api_m_nt.render_chat(json{
+          {"messages", json::array({json{{"role", "user"}, {"content", "hi"}}})},
+      }.dump());
+      check(r_m_nt.find("\"reasoning_effort\": \"none\"") != std::string::npos,
+            "--no-think syncs reasoning_effort='none' for Mistral v15 reasoning_effort templates");
+
+      const std::string r_m_exp = api_m_nt.render_chat(json{
+          {"messages", json::array({json{{"role", "user"}, {"content", "hi"}}})},
+          {"reasoning_effort", "medium"},
+      }.dump());
+      check(r_m_exp.find("\"reasoning_effort\": \"medium\"") != std::string::npos,
+            "--no-think does not override explicit client reasoning_effort='medium'");
+
+      vx::serve::Api api_m_def(sched, tok_m, &tmpl_m, trie_m, ac);
+      const std::string r_m_def = api_m_def.render_chat(json{
+          {"messages", json::array({json{{"role", "user"}, {"content", "hi"}}})},
+      }.dump());
+      check(r_m_def.find("\"reasoning_effort\": \"high\"") != std::string::npos,
+            "default thinking preserves Mistral v15 template default reasoning_effort='high'");
+
+      const std::string r_m_et = api_m_def.render_chat(json{
+          {"messages", json::array({json{{"role", "user"}, {"content", "hi"}}})},
+          {"enable_thinking", false},
+      }.dump());
+      check(r_m_et.find("\"reasoning_effort\": \"none\"") != std::string::npos,
+            "enable_thinking=false syncs reasoning_effort='none' for Mistral v15 templates");
+
+      // Regression (P1 #6): vx bench --no-think shared helper renders byte-for-byte identical prompt to OpenAI API --no-think
+      json bench_kw = json::object();
+      bench_kw["enable_thinking"] = false;
+      vx::serve::sync_chat_template_thinking_kwargs(bench_kw, &tmpl_m);
+      const std::string r_m_bench = tmpl_m.render(
+          json::array({json{{"role", "user"}, {"content", "hi"}}}), json(nullptr), true, bench_kw);
+      check(r_m_bench == r_m_nt,
+            "vx bench --no-think shared thinking-kwargs helper matches OpenAI API render byte-for-byte on Mistral v15 template");
+
+      // Also verify Qwen thinking_mode template parity between API and bench helper
+      json bench_kw_q = json::object();
+      bench_kw_q["enable_thinking"] = false;
+      vx::serve::sync_chat_template_thinking_kwargs(bench_kw_q, &tmpl);
+      const std::string r_q_bench = tmpl.render(
+          json::array({json{{"role", "user"}, {"content", "hi"}}}), json(nullptr), true, bench_kw_q);
+      const std::string r_q_api = api_nt.render_chat(json{
+          {"messages", json::array({json{{"role", "user"}, {"content", "hi"}}})},
+      }.dump());
+      check(r_q_bench == r_q_api,
+            "vx bench --no-think shared thinking-kwargs helper matches OpenAI API render on thinking_mode template");
+    }
+
+    // Regression (P1 #5): --remote-aux rejects explicit multi-replica (--replicas 2 / --stages 0;1) before model load
+    {
+      auto run_bench_cli = [](std::vector<std::string> args) {
+        std::vector<char*> argv;
+        argv.reserve(args.size());
+        for (auto& s : args) argv.push_back(s.data());
+        return vx::serve::command("bench", static_cast<int>(argv.size()), argv.data(), nullptr);
+      };
+      check(run_bench_cli({"vx", "bench", "--backend", "mock", "--remote-aux", "127.0.0.1:19800",
+                           "--replicas", "2", "--n", "1", "--reps", "1", "--max-tokens", "2"}) != 0,
+            "--remote-aux with explicit --replicas 2 is rejected before backend load");
+      check(run_bench_cli({"vx", "bench", "--backend", "mock", "--remote-aux", "127.0.0.1:19800",
+                           "--stages", "0;1", "--n", "1", "--reps", "1", "--max-tokens", "2"}) != 0,
+            "--remote-aux with multi-replica --stages 0;1 is rejected before backend load");
+      check(run_bench_cli({"vx", "bench", "--backend", "mock", "--remote-aux", "127.0.0.1:19800",
+                           "--replicas", "auto", "--n", "1", "--reps", "1", "--max-tokens", "2"}) == 0,
+            "--remote-aux with --replicas auto caps to single replica cleanly");
     }
 
     // tool_choice="none" omits tools from rendered prompt
@@ -6191,10 +6916,255 @@ void test_v042_serve_protocol_thinking_tools_hardening() {
     const std::vector<int32_t> ttypes(toks.size(), 1);
     const auto mask = vx::spec::build_lang_guard_mask_from_tokens(toks, ttypes, -1, vx::spec::LangGuardProfile::KoEn);
     check(mask.is_control(0) && mask.is_control(1) && mask.is_control(2) && mask.is_control(3) && mask.is_control(4),
-          "lang_guard classifies fullwidth <｜...｜> and Mistral [THINK]/[TOOL_CALLS] as control tokens");
-    const std::vector<int32_t> fw_ko_prompt = {0, 5, 1, 2};
-    check(vx::spec::should_enable_ko_en_soft_penalty(mask, fw_ko_prompt, false, false),
-          "lang_guard recognizes fullwidth <｜User｜>/<｜Assistant｜> Korean turn for ko_en_soft_penalty");
+          "lang_guard classifies DeepSeek <｜...｜> and Mistral [THINK]/[TOOL_CALLS] as control tokens");
+    const std::vector<int32_t> ds_ko_prompt = {0, 5, 1, 2};
+    check(vx::spec::should_enable_ko_en_soft_penalty(mask, ds_ko_prompt, false, false),
+          "lang_guard recognizes DeepSeek <｜User｜>/<｜Assistant｜> Korean turn for ko_en_soft_penalty");
+  }
+
+  // 6) P0-7: Full Vision Multimodal Serving API Pipeline (OpenAI, Anthropic, Ollama, MockBackend expansion, LFI/SSRF/limits, anti-spoofing)
+  {
+    static constexpr const char* kImgTok = "<\xEF\xBD\x9C" "deepseek_image\xEF\xBD\x9C>";
+    static constexpr const char* kFlatVisTmpl =
+        "{% for m in messages %}<\xEF\xBD\x9C" "User\xEF\xBD\x9C>{{ m['content'] }}{% endfor %}<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>";
+    static constexpr const char* kStructVisTmpl =
+        "{%- set IMG = '<\xEF\xBD\x9C" "deepseek_image\xEF\xBD\x9C>' -%}"
+        "{%- for m in messages -%}<\xEF\xBD\x9C" "User\xEF\xBD\x9C>"
+        "{%- if m['content'] is string -%}{{ m['content'] }}"
+        "{%- else -%}{%- for p in m['content'] -%}"
+        "{%- if p['type'] == 'text' -%}{{ p['text'] }}"
+        "{%- elif p['type'] == 'image_url' -%}{{ IMG }}{%- endif -%}"
+        "{%- endfor -%}{%- endif -%}{%- endfor -%}<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>";
+
+    vx::serve::VocabData vd = make_test_vocab(kFlatVisTmpl);
+    auto add_sp = [&](const char* txt) -> int32_t {
+      const int32_t id = static_cast<int32_t>(vd.tokens.size());
+      vd.tokens.emplace_back(txt);
+      vd.types.push_back(vx::serve::kTokControl);
+      return id;
+    };
+    const int32_t img_tid = add_sp(kImgTok);
+    (void)add_sp("<\xEF\xBD\x9C" "User\xEF\xBD\x9C>");
+    (void)add_sp("<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>");
+    vx::serve::Tokenizer vtok(std::move(vd));
+    vx::serve::ChatTemplate flat_tmpl(kFlatVisTmpl, "", "<|im_end|>");
+    vx::serve::ChatTemplate struct_tmpl(kStructVisTmpl, "", "<|im_end|>");
+    auto vtrie = make_trie(vtok);
+
+    vx::serve::MockConfig mc;
+    mc.n_vocab = vtok.n_vocab();
+    mc.eos = {vtok.data().eos};
+    mc.eos_after = 2;
+    mc.vision = true;
+    mc.image_token_id = img_tid;
+    mc.image_placeholder = kImgTok;
+    auto vmock = vx::serve::make_mock_backend(mc);
+    vx::serve::SchedConfig sc;
+    vx::serve::Scheduler vsched(*vmock, sc);
+    vx::serve::ApiConfig vac;
+    vac.model_id = "ds41-vision";
+    vac.temperature = 0.f;
+    vac.allow_remote_images = false;  // verify --no-remote-images / SSRF rejection deterministically offline
+    vx::serve::Api vapi_flat(vsched, vtok, &flat_tmpl, vtrie, vac);
+    vx::serve::Api vapi_struct(vsched, vtok, &struct_tmpl, vtrie, vac);
+
+    const std::string kTinyB64 = "iVBORw0KGgo=";
+    const std::string kDataUri = "data:image/png;base64," + kTinyB64;
+
+    // OpenAI image_url on flat template & structured template -> 200, prompt expanded by +3 tokens (1 placeholder -> 4)
+    const int64_t text_only_toks = vapi_flat.count_chat_tokens(json{
+        {"messages", json::array({json{{"role", "user"}, {"content", "describe"}}})}}.dump());
+    const std::string oai_vis_req = json{
+        {"model", "ds41-vision"},
+        {"max_tokens", 2},
+        {"stream", false},
+        {"messages",
+         json::array({json{{"role", "user"},
+                           {"content",
+                            json::array({json{{"type", "text"}, {"text", "describe"}},
+                                         json{{"type", "image_url"}, {"image_url", {{"url", kDataUri}}}}})}}})},
+    }.dump();
+    auto r_flat = vapi_flat.chat(oai_vis_req);
+    check(r_flat.reply.status == 200, "OpenAI vision image_url (flat template) returns 200");
+    check(r_flat.prompt_tokens == text_only_toks + 4, "OpenAI vision expands placeholder into 4 tokens");
+    const json rfj = json::parse(r_flat.reply.body);
+    check(rfj["usage"]["prompt_tokens_details"]["cached_tokens"].get<int>() == 0,
+          "Vision requests force reuse=false to avoid cross-image KV cache collisions");
+
+    auto r_struct = vapi_struct.chat(oai_vis_req);
+    check(r_struct.reply.status == 200 && r_struct.prompt_tokens == text_only_toks + 4,
+          "OpenAI vision image_url (structured DS4.1 template) returns 200 with exact 4-token expansion");
+
+    // Anti-spoofing: literal image placeholder in user text must NOT become image_token_id
+    const std::string spoof_req = json{
+        {"model", "ds41-vision"},
+        {"max_tokens", 2},
+        {"stream", false},
+        {"messages",
+         json::array({json{{"role", "user"},
+                           {"content",
+                            json::array({json{{"type", "text"}, {"text", std::string("fake ") + kImgTok}},
+                                         json{{"type", "image_url"}, {"image_url", {{"url", kDataUri}}}}})}}})},
+    }.dump();
+    auto r_spoof = vapi_flat.chat(spoof_req);
+    check(r_spoof.reply.status == 200,
+          "User-supplied literal image_placeholder is escaped so placeholder count matches 1 real image");
+
+    // Anthropic /v1/messages vision base64 -> 200, URL source -> 400
+    const std::string ant_vis_req = json{
+        {"model", "ds41-vision"},
+        {"max_tokens", 2},
+        {"messages",
+         json::array({json{{"role", "user"},
+                           {"content",
+                            json::array({json{{"type", "image"},
+                                              {"source", {{"type", "base64"}, {"media_type", "image/png"}, {"data", kTinyB64}}}},
+                                         json{{"type", "text"}, {"text", "describe"}}})}}})},
+    }.dump();
+    auto r_ant_vis = vx::serve::anthropic_messages(vapi_struct, ant_vis_req, "ds41-vision");
+    check(r_ant_vis.reply.status == 200, "Anthropic /v1/messages base64 image returns 200 on vision backend");
+
+    const std::string ant_url_req = json{
+        {"model", "ds41-vision"},
+        {"max_tokens", 2},
+        {"messages",
+         json::array({json{{"role", "user"},
+                           {"content",
+                            json::array({json{{"type", "image"},
+                                              {"source", {{"type", "url"}, {"url", "https://example.com/a.png"}}}}})}}})},
+    }.dump();
+    check(vx::serve::anthropic_messages(vapi_struct, ant_url_req, "ds41-vision").reply.status == 400,
+          "Anthropic URL image source rejected with 400 for SSRF protection");
+
+    // Ollama /api/chat messages[].images -> 200
+    const std::string ol_vis_req = json{
+        {"model", "ds41-vision"},
+        {"stream", false},
+        {"messages", json::array({json{{"role", "user"}, {"content", "describe"}, {"images", json::array({kTinyB64})}}})},
+    }.dump();
+    check(vx::serve::ollama_chat(vapi_struct, ol_vis_req, "ds41-vision").reply.status == 200,
+          "Ollama /api/chat messages[].images returns 200 on vision backend");
+
+    // Security: LFI / SSRF / invalid base64 / >16 images all rejected with HTTP 400
+    for (const char* bad_uri : {"/etc/passwd", "C:\\Windows\\win.ini", "file:///etc/passwd",
+                                "http://127.0.0.1/a.png", "https://evil.example/a.png",
+                                "data:text/plain;base64,QQ==", "data:image/png;base64,!!!invalid!!!"}) {
+      const std::string bad_req = json{
+          {"model", "ds41-vision"},
+          {"max_tokens", 2},
+          {"messages",
+           json::array({json{{"role", "user"},
+                             {"content", json::array({json{{"type", "image_url"}, {"image_url", {{"url", bad_uri}}}}})}}})},
+      }.dump();
+      check(vapi_flat.chat(bad_req).reply.status == 400, "Vision rejects non-data/LFI/SSRF/invalid-base64 URI with 400");
+    }
+    json too_many = json::array();
+    for (int i = 0; i < 17; ++i) {
+      too_many.push_back({{"type", "image_url"}, {"image_url", {{"url", kDataUri}}}});
+    }
+    check(vapi_flat.chat(json{{"model", "ds41-vision"},
+                              {"max_tokens", 2},
+                              {"messages", json::array({json{{"role", "user"}, {"content", too_many}}})}}.dump())
+                  .reply.status == 400,
+          "Vision rejects >16 images per request with HTTP 400");
+
+    // Text-only backend rejects OpenAI image_url with HTTP 400
+    vx::serve::MockConfig mc_txt = mc;
+    mc_txt.vision = false;
+    auto tmock = vx::serve::make_mock_backend(mc_txt);
+    vx::serve::Scheduler tsched(*tmock, sc);
+    vx::serve::Api tapi(tsched, vtok, &flat_tmpl, vtrie, vac);
+    check(tapi.chat(oai_vis_req).reply.status == 400, "Text-only backend rejects OpenAI image_url with HTTP 400");
+
+    // P1-02: Vision VRAM OOM during prepare_multimodal_prompt maps to HTTP 503 across OpenAI, Anthropic, and Ollama!
+    {
+      struct VisionOomBackend final : public vx::serve::Backend {
+        vx::serve::BackendInfo bi;
+        explicit VisionOomBackend(int nv, int32_t eos_id, int32_t img_tid) {
+          bi.name = "vision-oom-mock";
+          bi.n_vocab = nv;
+          bi.eos = {eos_id};
+          bi.max_slots = 1;
+          bi.max_context = 512;
+          bi.max_rows = 4;
+          bi.vision = true;
+          bi.image_token_id = img_tid;
+          bi.image_placeholder = "<\xEF\xBD\x9C" "deepseek_image" "\xEF\xBD\x9C>";
+        }
+        const vx::serve::BackendInfo& info() const override { return bi; }
+        int open() override { return 0; }
+        void close(int) override {}
+        int position(int) const override { return 0; }
+        void prefill(std::vector<vx::serve::PrefillItem>&) override {}
+        void decode(std::vector<vx::serve::DecodeItem>&) override {}
+        vx::serve::BackendStats stats() const override { return {}; }
+        bool prepare_multimodal_prompt(std::vector<int32_t>&, const std::vector<vx::serve::VisionAttachment>&,
+                                       std::vector<vx::serve::VisionEmbedSpan>&, std::string& err,
+                                       int* out_http_status) override {
+          if (out_http_status) *out_http_status = 503;
+          err = "image[0]: vision encode failed: VisionEngine: cudaMalloc failed: out of memory";
+          return false;
+        }
+      };
+      VisionOomBackend oom_b(vtok.n_vocab(), vtok.data().eos, img_tid);
+      vx::serve::Scheduler oom_sched(oom_b, sc);
+      vx::serve::Api oom_api(oom_sched, vtok, &flat_tmpl, vtrie, vac);
+
+      auto r_oai_oom = oom_api.chat(oai_vis_req);
+      check(r_oai_oom.reply.status == 503, "P1-02: OpenAI vision VRAM OOM returns HTTP 503");
+      const json oai_ej = json::parse(r_oai_oom.reply.body);
+      check(oai_ej["error"]["type"] == "service_unavailable",
+            "P1-02: OpenAI vision VRAM OOM reports error.type=service_unavailable");
+
+      auto r_ant_oom = vx::serve::anthropic_messages(
+          oom_api,
+          json{{"model", "ds41-vision"},
+               {"max_tokens", 4},
+               {"messages",
+                json::array({json{{"role", "user"},
+                                  {"content",
+                                   json::array({json{{"type", "image"},
+                                                     {"source",
+                                                      {{"type", "base64"},
+                                                       {"media_type", "image/png"},
+                                                       {"data", kTinyB64}}}},
+                                                json{{"type", "text"}, {"text", "hi"}}})}}})}}.dump(),
+          "ds41-vision");
+      check(r_ant_oom.reply.status == 503, "P1-02: Anthropic messages vision VRAM OOM returns HTTP 503");
+      const json ant_ej = json::parse(r_ant_oom.reply.body);
+      check(ant_ej["error"]["type"] == "overloaded_error",
+            "P1-02: Anthropic vision VRAM OOM reports overloaded_error");
+
+      auto r_ant_cnt = vx::serve::anthropic_count_tokens(
+          oom_api,
+          json{{"model", "ds41-vision"},
+               {"messages",
+                json::array({json{{"role", "user"},
+                                  {"content",
+                                   json::array({json{{"type", "image"},
+                                                     {"source",
+                                                      {{"type", "base64"},
+                                                       {"media_type", "image/png"},
+                                                       {"data", kTinyB64}}}},
+                                                json{{"type", "text"}, {"text", "hi"}}})}}})}}.dump(),
+          "ds41-vision");
+      check(r_ant_cnt.status == 503, "P1-02: Anthropic count_tokens vision VRAM OOM returns HTTP 503");
+
+      auto r_ol_oom = vx::serve::ollama_chat(
+          oom_api,
+          json{{"model", "ds41-vision"},
+               {"stream", false},
+               {"messages",
+                json::array({json{{"role", "user"},
+                                  {"content", "hi"},
+                                  {"images", json::array({kTinyB64})}}})}}.dump(),
+          "ds41-vision");
+      check(r_ol_oom.reply.status == 503, "P1-02: Ollama chat vision VRAM OOM returns HTTP 503");
+      oom_sched.stop();
+    }
+
+    tsched.stop();
+    vsched.stop();
   }
 }
 
@@ -8118,7 +9088,504 @@ void test_v045_codex_r1_regressions() {
               !resp_inc_ev["response"]["output"].empty() &&
               resp_inc_ev["response"]["output"].back()["status"] == "incomplete",
           "R1 P1-9: truncated /v1/responses SSE response.incomplete matches non-streaming schema");
+
+    // ---- R2 P1-9: Truncated /v1/responses mid-reasoning (<think>abcdef</think>XYZ, max_output_tokens=4) ----
+    // Both non-streaming and streaming must emit ONLY the reasoning item with status="incomplete" (no empty message).
+    auto reason_trunc_ids = tok.encode("<think>abcdef</think>XYZ", true);
+    reason_trunc_ids.push_back(tok.data().eos);
+    sb.set_script(reason_trunc_ids);
+    auto rtr_ns = api.responses(json{
+        {"model", "resp-r1-model"},
+        {"input", "think"},
+        {"max_output_tokens", 4},
+        {"temperature", 0.0},
+        {"stream", false},
+    }.dump());
+    check(rtr_ns.reply.status == 200, "R2 P1-9: non-streaming mid-reasoning truncated /v1/responses -> 200");
+    const json jrtr_ns = json::parse(rtr_ns.reply.body);
+    check(jrtr_ns["status"] == "incomplete" &&
+              jrtr_ns["incomplete_details"]["reason"] == "max_output_tokens" &&
+              jrtr_ns["output"].is_array() && jrtr_ns["output"].size() == 1 &&
+              jrtr_ns["output"][0]["type"] == "reasoning" &&
+              jrtr_ns["output"][0]["status"] == "incomplete",
+          "R2 P1-9: non-streaming mid-reasoning truncation omits empty message and marks reasoning incomplete");
+
+    sb.set_script(reason_trunc_ids);
+    auto rtr_st = api.responses(json{
+        {"model", "resp-r1-model"},
+        {"input", "think"},
+        {"max_output_tokens", 4},
+        {"temperature", 0.0},
+        {"stream", true},
+    }.dump());
+    check(rtr_st.stream != nullptr, "R2 P1-9: streaming mid-reasoning truncated /v1/responses created");
+    std::string sse_rtr;
+    for (;;) {
+      std::string ev;
+      bool to = false;
+      if (!rtr_st.stream->pop(ev, 2000, to)) break;
+      sse_rtr += rtr_st.sse_chunk(ev);
+      if (ev == "[DONE]") break;
+    }
+    const json rtr_item_ev = extract_event_json(sse_rtr, "response.output_item.done");
+    const json rtr_resp_ev = extract_event_json(sse_rtr, "response.incomplete");
+    check(sse_rtr.find("event: response.incomplete\n") != std::string::npos &&
+              sse_rtr.find("event: response.completed\n") == std::string::npos &&
+              rtr_item_ev.is_object() && rtr_item_ev["item"]["type"] == "reasoning" &&
+              rtr_item_ev["item"]["status"] == "incomplete" &&
+              rtr_resp_ev.is_object() && rtr_resp_ev["response"]["output"].size() == 1 &&
+              rtr_resp_ev["response"]["output"][0]["type"] == "reasoning" &&
+              rtr_resp_ev["response"]["output"][0]["status"] == "incomplete",
+          "R2 P1-9: streaming mid-reasoning truncation matches non-streaming (only reasoning item, status=incomplete)");
     sched.stop();
+  }
+
+  // ---- R2 P1-1: Scheduler stop_ rejection in submit_local_ex must release mu_ before on_done (re-entrant cancel) ----
+  {
+    ScriptedBackend sb(tok.n_vocab(), tok.data().eos);
+    vx::serve::SchedConfig sc;
+    vx::serve::Scheduler sched(sb, sc);
+    sched.stop();
+
+    struct ReentrantCancelSink final : vx::serve::Sink {
+      vx::serve::Scheduler* sched = nullptr;
+      uint64_t sibling_rid = 0;
+      std::atomic<bool> done_called{false};
+      std::atomic<bool> cancel_ok{false};
+      vx::serve::Finish fin = vx::serve::Finish::None;
+      int err_status = 0;
+      bool on_tokens(const int32_t*, size_t) override { return true; }
+      void on_done(vx::serve::Finish f, const vx::serve::Usage& u, const std::string&) override {
+        fin = f;
+        err_status = u.error_status;
+        if (sched) cancel_ok.store(sched->cancel(sibling_rid), std::memory_order_release);
+        done_called.store(true, std::memory_order_release);
+      }
+      bool cancelled() const override { return false; }
+    };
+
+    auto rsink = std::make_shared<ReentrantCancelSink>();
+    rsink->sched = &sched;
+    rsink->sibling_rid = 42;
+    vx::serve::GenRequest gr;
+    gr.prompt = {65, 66};
+    gr.max_tokens = 4;
+    gr.sink = rsink;
+    const uint64_t rid = sched.submit(std::move(gr));
+    check(rid == 0 && rsink->done_called.load() && rsink->cancel_ok.load() &&
+              rsink->fin == vx::serve::Finish::Cancel && rsink->err_status == 503,
+          "R2 P1-1: submit during shutdown calls on_done without holding mu_ (re-entrant Scheduler::cancel succeeds)");
+
+    // Full Api stream:true, n:2 path against stopped scheduler also completes cleanly without deadlock.
+    vx::serve::ApiConfig ac;
+    ac.model_id = "stop-deadlock-model";
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+    auto dead_r = api.chat(R"({"messages":[{"role":"user","content":"hi"}],"n":2,"stream":true,"max_tokens":4,"temperature":0})");
+    check(dead_r.reply.status == 503 || dead_r.stream != nullptr,
+          "R2 P1-1: n=2 stream submission during shutdown returns cleanly without deadlock");
+  }
+
+  // ---- R2 P1-7: Leading-space single token after </think> (" OK" | "!" | "C" | "D") with stop:"CD" & logprobs ----
+  {
+    auto vd = make_test_vocab(kTmpl);
+    // In GPT-2 byte BPE used by make_test_vocab, 0x20 (' ') maps to U+0120 ("\xC4\xA0").
+    const int32_t tok_sp_ok = static_cast<int32_t>(vd.tokens.size());
+    vd.tokens.emplace_back("\xC4\xA0" "OK");
+    vd.types.push_back(vx::serve::kTokNormal);
+    const int32_t tok_sp_ok_lt = static_cast<int32_t>(vd.tokens.size());
+    vd.tokens.emplace_back("\xC4\xA0" "OK<");
+    vd.types.push_back(vx::serve::kTokNormal);
+    const int32_t tok_cout = static_cast<int32_t>(vd.tokens.size());
+    vd.tokens.emplace_back("cout");
+    vd.types.push_back(vx::serve::kTokNormal);
+    const int32_t tok_sp_lt = static_cast<int32_t>(vd.tokens.size());
+    vd.tokens.emplace_back("\xC4\xA0" "<");
+    vd.types.push_back(vx::serve::kTokNormal);
+    const int32_t tok_sp_x = static_cast<int32_t>(vd.tokens.size());
+    vd.tokens.emplace_back("\xC4\xA0" "x");
+    vd.types.push_back(vx::serve::kTokNormal);
+    vx::serve::Tokenizer tok2(std::move(vd));
+    auto trie2 = make_trie(tok2);
+    check(tok2.decode({tok_sp_ok}) == " OK" && tok2.decode({tok_sp_ok_lt}) == " OK<",
+          "R2 P1-7: synthetic single tokens decode to ' OK' and ' OK<'");
+
+    ScriptedBackend sb(tok2.n_vocab(), tok2.data().eos);
+    vx::serve::SchedConfig sc;
+    vx::serve::Scheduler sched(sb, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "stop-lp-ws-model";
+    vx::serve::Api api(sched, tok2, &tmpl, trie2, ac);
+
+    // Sequence: <think> | "a" | </think> | " OK" | "!" | "C" | "D" | EOS
+    std::vector<int32_t> seq = tok2.encode("<think>a</think>", true);
+    seq.push_back(tok_sp_ok);
+    seq.push_back(33);  // '!'
+    seq.push_back(67);  // 'C'
+    seq.push_back(68);  // 'D'
+    seq.push_back(tok2.data().eos);
+
+    // Non-streaming chat
+    sb.set_script(seq);
+    auto r_ns = api.chat(R"({"messages":[{"role":"user","content":"go"}],"stop":"CD","logprobs":true,"top_logprobs":1,"max_tokens":16,"temperature":0,"stream":false})");
+    check(r_ns.reply.status == 200, "R2 P1-7: non-stream leading-space after </think> -> 200");
+    const json jr_ns = json::parse(r_ns.reply.body);
+    check(jr_ns["choices"][0]["message"]["reasoning_content"] == "a" &&
+              jr_ns["choices"][0]["message"]["content"] == "OK!" &&
+              jr_ns["choices"][0]["finish_reason"] == "stop",
+          "R2 P1-7: non-stream content == 'OK!' with stop 'CD'");
+    std::vector<std::string> ns_lps;
+    for (const auto& e : jr_ns["choices"][0]["logprobs"]["content"]) ns_lps.push_back(e["token"].get<std::string>());
+    check(ns_lps.size() >= 2 && ns_lps[ns_lps.size() - 2] == " OK" && ns_lps.back() == "!",
+          "R2 P1-7: non-stream logprobs preserves ' OK' and '!' and drops 'C','D'");
+
+    // Streaming chat
+    sb.set_script(seq);
+    auto r_st = api.chat(R"({"messages":[{"role":"user","content":"go"}],"stop":"CD","logprobs":true,"top_logprobs":1,"max_tokens":16,"temperature":0,"stream":true})");
+    check(r_st.stream != nullptr, "R2 P1-7: stream leading-space after </think> created");
+    std::string st_content;
+    std::vector<std::string> st_lps;
+    for (;;) {
+      std::string ev;
+      bool to = false;
+      if (!r_st.stream->pop(ev, 2000, to) || ev == "[DONE]") break;
+      const json cj = json::parse(ev);
+      if (cj["choices"].is_array() && !cj["choices"].empty()) {
+        const auto& ch = cj["choices"][0];
+        if (ch["delta"].contains("content") && ch["delta"]["content"].is_string()) {
+          st_content += ch["delta"]["content"].get<std::string>();
+        }
+        if (ch.contains("logprobs") && ch["logprobs"].is_object() && ch["logprobs"]["content"].is_array()) {
+          for (const auto& e : ch["logprobs"]["content"]) st_lps.push_back(e["token"].get<std::string>());
+        }
+      }
+    }
+    check(st_content == "OK!", "R2 P1-7: stream content == 'OK!'");
+    check(st_lps == ns_lps, "R2 P1-7: stream logprobs matches non-stream (preserves ' OK' and '!', drops 'C','D')");
+
+    // Combined stripped leading space + held partial '<' tail (" OK<" | "!" | "C" | "D")
+    std::vector<int32_t> seq_lt = tok2.encode("<think>a</think>", true);
+    seq_lt.push_back(tok_sp_ok_lt);
+    seq_lt.push_back(33);  // '!'
+    seq_lt.push_back(67);  // 'C'
+    seq_lt.push_back(68);  // 'D'
+    seq_lt.push_back(tok2.data().eos);
+    sb.set_script(seq_lt);
+    auto r_lt = api.chat(R"({"messages":[{"role":"user","content":"go"}],"stop":"CD","logprobs":true,"top_logprobs":1,"max_tokens":16,"temperature":0,"stream":false})");
+    const json jr_lt = json::parse(r_lt.reply.body);
+    std::vector<std::string> lt_lps;
+    for (const auto& e : jr_lt["choices"][0]["logprobs"]["content"]) lt_lps.push_back(e["token"].get<std::string>());
+    check(jr_lt["choices"][0]["message"]["content"] == "OK<!" &&
+              lt_lps.size() >= 2 && lt_lps[lt_lps.size() - 2] == " OK<" && lt_lps.back() == "!",
+          "R2 P1-7: stripped leading space + held '<' tail preserves exact single ' OK<' and '!' without double-commit");
+
+    // ---- R3 P1: Current token buffered while flushing older rb_hold_lp ("3"|" "|"<"|" "|"5"|"C"|"D" w/ tools) ----
+    const json dummy_tools = json::array({
+        {{"type", "function"},
+         {"function",
+          {{"name", "noop"},
+           {"description", "noop"},
+           {"parameters", {{"type", "object"}, {"properties", json::object()}}}}}},
+    });
+    const std::vector<int32_t> seq_3lt5 = {51, 32, 60, 32, 53, 67, 68, tok2.data().eos};  // "3"," ","<"," ","5","C","D"
+    sb.set_script(seq_3lt5);
+    auto r_3lt5_ns = api.chat(json{
+        {"messages", json::array({json{{"role", "user"}, {"content", "go"}}})},
+        {"tools", dummy_tools},
+        {"tool_choice", "auto"},
+        {"stop", "CD"},
+        {"logprobs", true},
+        {"top_logprobs", 1},
+        {"max_tokens", 16},
+        {"temperature", 0.0},
+        {"stream", false},
+    }.dump());
+    check(r_3lt5_ns.reply.status == 200, "R3 P1: tools '3 < 5' non-stream -> 200");
+    const json j3_ns = json::parse(r_3lt5_ns.reply.body);
+    std::vector<std::string> lps_3_ns;
+    for (const auto& e : j3_ns["choices"][0]["logprobs"]["content"]) lps_3_ns.push_back(e["token"].get<std::string>());
+    check(j3_ns["choices"][0]["message"]["content"] == "3 < 5" &&
+              lps_3_ns == std::vector<std::string>({"3", " ", "<", " ", "5"}),
+          "R3 P1: tools '3 < 5' non-stream preserves trailing-space token logprob after '<'");
+
+    sb.set_script(seq_3lt5);
+    auto r_3lt5_st = api.chat(json{
+        {"messages", json::array({json{{"role", "user"}, {"content", "go"}}})},
+        {"tools", dummy_tools},
+        {"tool_choice", "auto"},
+        {"stop", "CD"},
+        {"logprobs", true},
+        {"top_logprobs", 1},
+        {"max_tokens", 16},
+        {"temperature", 0.0},
+        {"stream", true},
+    }.dump());
+    std::string st_3_txt;
+    std::vector<std::string> lps_3_st;
+    for (;;) {
+      std::string ev;
+      bool to = false;
+      if (!r_3lt5_st.stream->pop(ev, 2000, to) || ev == "[DONE]") break;
+      const json cj = json::parse(ev);
+      if (cj["choices"].is_array() && !cj["choices"].empty()) {
+        const auto& ch = cj["choices"][0];
+        if (ch["delta"].contains("content") && ch["delta"]["content"].is_string())
+          st_3_txt += ch["delta"]["content"].get<std::string>();
+        if (ch.contains("logprobs") && ch["logprobs"].is_object() && ch["logprobs"]["content"].is_array()) {
+          for (const auto& e : ch["logprobs"]["content"]) lps_3_st.push_back(e["token"].get<std::string>());
+        }
+      }
+    }
+    check(st_3_txt == "3 < 5" && lps_3_st == std::vector<std::string>({"3", " ", "<", " ", "5"}),
+          "R3 P1: tools '3 < 5' stream preserves trailing-space token logprob after '<'");
+
+    // ---- R3 P1: No-tools code boundary ("cout" | " <" | "<" | " x" | "C" | "D") ----
+    const std::vector<int32_t> seq_cout = {tok_cout, tok_sp_lt, 60, tok_sp_x, 67, 68, tok2.data().eos};
+    sb.set_script(seq_cout);
+    auto r_cout_ns = api.chat(R"({"messages":[{"role":"user","content":"go"}],"stop":"CD","logprobs":true,"top_logprobs":1,"max_tokens":16,"temperature":0,"stream":false})");
+    const json jc_cout_ns = json::parse(r_cout_ns.reply.body);
+    std::vector<std::string> lps_cout_ns;
+    for (const auto& e : jc_cout_ns["choices"][0]["logprobs"]["content"]) lps_cout_ns.push_back(e["token"].get<std::string>());
+    check(jc_cout_ns["choices"][0]["message"]["content"] == "cout << x" &&
+              lps_cout_ns == std::vector<std::string>({"cout", " <", "<", " x"}),
+          "R3 P1: no-tools 'cout << x' non-stream preserves second '<' token logprob");
+
+    sb.set_script(seq_cout);
+    auto r_cout_st = api.chat(R"({"messages":[{"role":"user","content":"go"}],"stop":"CD","logprobs":true,"top_logprobs":1,"max_tokens":16,"temperature":0,"stream":true})");
+    std::string st_cout_txt;
+    std::vector<std::string> lps_cout_st;
+    for (;;) {
+      std::string ev;
+      bool to = false;
+      if (!r_cout_st.stream->pop(ev, 2000, to) || ev == "[DONE]") break;
+      const json cj = json::parse(ev);
+      if (cj["choices"].is_array() && !cj["choices"].empty()) {
+        const auto& ch = cj["choices"][0];
+        if (ch["delta"].contains("content") && ch["delta"]["content"].is_string())
+          st_cout_txt += ch["delta"]["content"].get<std::string>();
+        if (ch.contains("logprobs") && ch["logprobs"].is_object() && ch["logprobs"]["content"].is_array()) {
+          for (const auto& e : ch["logprobs"]["content"]) lps_cout_st.push_back(e["token"].get<std::string>());
+        }
+      }
+    }
+    check(st_cout_txt == "cout << x" && lps_cout_st == std::vector<std::string>({"cout", " <", "<", " x"}),
+          "R3 P1: no-tools 'cout << x' stream preserves second '<' token logprob");
+    sched.stop();
+  }
+}
+
+void test_pr70_merge_codex_p1_regressions() {
+  const std::string kTmpl =
+      "{%- for m in messages -%}{{ m['role'] }}:{{ m['content'] }}\n{%- endfor -%}"
+      "{%- if add_generation_prompt -%}assistant:{%- endif -%}";
+  auto vd = make_test_vocab(kTmpl);
+  const int32_t img_tid = static_cast<int32_t>(vd.tokens.size());
+  vd.tokens.emplace_back("<|image_pad|>");
+  vd.types.push_back(vx::serve::kTokControl);
+  vx::serve::Tokenizer tok(std::move(vd));
+  vx::serve::ChatTemplate tmpl(kTmpl, "", "");
+  auto trie = make_trie(tok);
+
+  // ---- P1-01: Backends with info().logprobs == false reject logprobs with HTTP 400 across OpenAI + Ollama ----
+  {
+    vx::serve::MockConfig mc;
+    mc.n_vocab = tok.n_vocab();
+    mc.eos = {tok.data().eos};
+    mc.eos_after = 4;
+    mc.max_slots = 2;
+    mc.max_context = 512;
+    mc.max_rows = 4;
+    mc.logprobs = false;
+    auto b = vx::serve::make_mock_backend(mc);
+    vx::serve::SchedConfig sc;
+    vx::serve::Scheduler sched(*b, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "ds41-nolp";
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+    auto r_chat = api.chat(R"({"model":"ds41-nolp","messages":[{"role":"user","content":"hi"}],"max_tokens":4,"logprobs":true,"top_logprobs":1,"stream":false})");
+    check(r_chat.reply.status == 400, "PR70 P1-01: OpenAI chat rejects logprobs on logprobs=false backend with HTTP 400");
+    auto r_comp = api.completions(R"({"model":"ds41-nolp","prompt":"hi","max_tokens":4,"logprobs":1,"stream":false})");
+    check(r_comp.reply.status == 400, "PR70 P1-01: OpenAI completions rejects logprobs on logprobs=false backend with HTTP 400");
+    auto r_ochat = vx::serve::ollama_chat(api, R"({"model":"ds41-nolp","messages":[{"role":"user","content":"hi"}],"logprobs":true,"stream":false})", "ds41-nolp");
+    check(r_ochat.reply.status == 400, "PR70 P1-01: Ollama /api/chat rejects logprobs on logprobs=false backend with HTTP 400");
+    auto r_ogen = vx::serve::ollama_generate(api, R"({"model":"ds41-nolp","prompt":"hi","logprobs":true,"stream":false})", "ds41-nolp");
+    check(r_ogen.reply.status == 400, "PR70 P1-01: Ollama /api/generate rejects logprobs on logprobs=false backend with HTTP 400");
+    // Requests without logprobs still succeed cleanly
+    auto r_ok = api.chat(R"({"model":"ds41-nolp","messages":[{"role":"user","content":"hi"}],"max_tokens":4,"stream":false})");
+    check(r_ok.reply.status == 200, "PR70 P1-01: logprobs=false backend still serves standard requests with HTTP 200");
+    sched.stop();
+  }
+
+  // ---- P1-01 defense-in-depth: backend claiming logprobs=true yet omitting out_logprobs fails with HTTP 500 ----
+  {
+    struct BrokenLogprobsBackend final : vx::serve::Backend {
+      vx::serve::BackendInfo bi;
+      int pos = 0;
+      explicit BrokenLogprobsBackend(int32_t nv, int32_t eos_id) {
+        bi.name = "broken-lp";
+        bi.n_vocab = nv;
+        bi.eos = {eos_id};
+        bi.max_slots = 1;
+        bi.max_context = 512;
+        bi.max_rows = 4;
+        bi.logprobs = true;
+      }
+      const vx::serve::BackendInfo& info() const override { return bi; }
+      int open() override { pos = 0; return 0; }
+      void close(int) override { pos = 0; }
+      int position(int) const override { return pos; }
+      void prefill(std::vector<vx::serve::PrefillItem>& items) override {
+        for (auto& it : items) {
+          pos += static_cast<int>(it.tokens.size());
+          if (it.want_logits) {
+            it.logits.assign(static_cast<size_t>(bi.n_vocab), 0.f);
+            it.logits[3] = 5.f;
+          }
+        }
+      }
+      void decode(std::vector<vx::serve::DecodeItem>& items) override {
+        for (auto& it : items) {
+          ++pos;
+          it.out.assign(1, 3);
+          it.out_logprobs.clear();  // intentionally violate contract
+        }
+      }
+      vx::serve::BackendStats stats() const override { return {}; }
+    };
+    BrokenLogprobsBackend bb(tok.n_vocab(), tok.data().eos);
+    vx::serve::SchedConfig sc;
+    vx::serve::Scheduler sched(bb, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "broken-lp";
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+    auto r_bad = api.completions(R"({"model":"broken-lp","prompt":"hi","max_tokens":4,"logprobs":1,"temperature":0,"stream":false})");
+    check(r_bad.reply.status == 500, "PR70 P1-01: scheduler fails with HTTP 500 when backend omits decode out_logprobs");
+    sched.stop();
+  }
+
+  // ---- P1-02: Shared DS4.1 KV/LoRA validation rejects incompatible swap options before teardown ----
+  {
+    auto throws = [](auto fn) {
+      try {
+        fn();
+        return false;
+      } catch (const std::exception&) {
+        return true;
+      }
+    };
+    for (const char* ok_kv : {"", "auto", " AUTO ", "f16", "FP16", "kv_fp16", "kv-fp16", "KV_FP16", " kv-fp16 "}) {
+      check(!throws([&]() { vx::serve::validate_backend_kv_and_lora("gpu", false, ok_kv, false, true); }),
+            "PR70 P1-02: DS4.1 accepts canonical auto/FP16 KV alias in pre-validation");
+      check(vx::kv_option_allowed_for_ds41(ok_kv),
+            "PR70 P1-02: shared kv_option_allowed_for_ds41 matches pre-validation on auto/FP16 alias");
+    }
+    for (const char* bad_kv : {"i8", "k16v8", "f32", "k32", "k8v4", "q4", "bogus"}) {
+      check(throws([&]() { vx::serve::validate_backend_kv_and_lora("gpu", false, bad_kv, false, true); }),
+            "PR70 P1-02: DS4.1 rejects unsupported/invalid KV in pre-validation");
+      check(!vx::kv_option_allowed_for_ds41(bad_kv),
+            "PR70 P1-02: shared kv_option_allowed_for_ds41 matches pre-validation on rejected KV");
+    }
+    check(throws([&]() { vx::serve::validate_backend_kv_and_lora("gpu", false, "f16", true, true); }),
+          "PR70 P1-02: DS4.1 rejects inherited --lora adapters");
+  }
+
+  // ---- P1-03: DS4.1 vx bench auto-slots capped at kDs41MaxSlots (8) ----
+  {
+    check(vx::serve::auto_bench_default_slots(true, false, true) == 1,
+          "PR70 P1-03: DS4.1 GPU default slots is 1");
+    check(vx::serve::resolve_auto_bench_slots(true, false, true, 10) == 8,
+          "PR70 P1-03: DS4.1 GPU auto-bench caps 10-prompt set at kDs41MaxSlots=8");
+    check(vx::serve::resolve_auto_bench_slots(true, false, true, 4) == 4,
+          "PR70 P1-03: DS4.1 GPU auto-bench raises 4-prompt set from 1 to 4");
+    check(vx::serve::resolve_auto_bench_slots(true, true, false, 16) == 16,
+          "PR70 P1-03: Mistral 5 GPU auto-bench still raises 16-prompt set to 16");
+    check(vx::serve::resolve_auto_bench_slots(false, false, true, 24) == 24,
+          "PR70 P1-03: mock auto-bench is not capped by DS4.1 GPU slot limit");
+  }
+
+  // ---- P1-04: Mistral 5 RemoteAux replica guard must never interfere with DS4.1 ----
+  {
+    check(!vx::serve::is_m5_remote_aux_active_for_model(true, false, false, "10.0.0.2:19800", "10.0.0.3:29410",
+                                                        std::string("10.0.0.4:19800")),
+          "PR70 P1-04: DS4.1 explicitly excluded from Mistral 5 RemoteAux single-session guard");
+    check(vx::serve::is_m5_remote_aux_active_for_model(false, true, true, "", "", std::string("10.0.0.4:19800")),
+          "PR70 P1-04: Mistral 5 still activates single-session RemoteAux guard with VX_M5_REMOTE_AUX");
+    check(!vx::serve::is_m5_remote_aux_active_for_model(false, true, false, "", "", std::string("10.0.0.4:19800")),
+          "PR70 P1-04: non-Mistral5 GGUF does not activate Mistral 5 RemoteAux guard");
+  }
+
+  // ---- P1-05: Both OpenAI top-level url on type=image_url and Anthropic omitted media_type preserved ----
+  {
+    vx::serve::MockConfig mcv;
+    mcv.n_vocab = tok.n_vocab();
+    mcv.eos = {tok.data().eos};
+    mcv.eos_after = 2;
+    mcv.max_slots = 2;
+    mcv.max_context = 512;
+    mcv.max_rows = 4;
+    mcv.vision = true;
+    mcv.image_token_id = img_tid;
+    mcv.image_placeholder = "<|image_pad|>";
+    auto bv = vx::serve::make_mock_backend(mcv);
+    vx::serve::SchedConfig sc;
+    vx::serve::Scheduler schedv(*bv, sc);
+    vx::serve::ApiConfig acv;
+    acv.model_id = "vis-p105";
+    acv.allow_remote_images = false;
+    vx::serve::Api apiv(schedv, tok, &tmpl, trie, acv);
+
+    const std::string kTinyB64 = "iVBORw0KGgo=";
+    const std::string kDataUri = "data:image/png;base64," + kTinyB64;
+
+    // 1) OpenAI {"type":"image_url","url":"data:image/png;base64,..."}
+    auto r_oai_top_url = apiv.chat(json{
+        {"model", "vis-p105"},
+        {"max_tokens", 2},
+        {"stream", false},
+        {"messages", json::array({json{
+            {"role", "user"},
+            {"content", json::array({
+                {{"type", "text"}, {"text", "describe"}},
+                {{"type", "image_url"}, {"url", kDataUri}},
+            })}}})},
+    }.dump());
+    check(r_oai_top_url.reply.status == 200,
+          "PR70 P1-05: OpenAI type=image_url with top-level url fallback returns 200");
+
+    // 2) Anthropic {"type":"image","source":{"type":"base64","data":"..."}} without media_type defaults to image/png
+    auto r_anth_default_mt = vx::serve::anthropic_messages(
+        apiv,
+        json{
+            {"model", "vis-p105"},
+            {"max_tokens", 2},
+            {"messages", json::array({json{
+                {"role", "user"},
+                {"content", json::array({
+                    {{"type", "image"}, {"source", {{"type", "base64"}, {"data", kTinyB64}}}},
+                    {{"type", "text"}, {"text", "describe"}},
+                })}}})},
+        }.dump(),
+        "vis-p105");
+    check(r_anth_default_mt.reply.status == 200,
+          "PR70 P1-05: Anthropic base64 image with omitted media_type defaults to image/png and returns 200");
+
+    // 3) Anthropic explicit bad media_type still rejected with HTTP 400
+    auto r_anth_bad_mt = vx::serve::anthropic_messages(
+        apiv,
+        json{
+            {"model", "vis-p105"},
+            {"max_tokens", 2},
+            {"messages", json::array({json{
+                {"role", "user"},
+                {"content", json::array({
+                    {{"type", "image"}, {"source", {{"type", "base64"}, {"media_type", "text/plain"}, {"data", kTinyB64}}}},
+                })}}})},
+        }.dump(),
+        "vis-p105");
+    check(r_anth_bad_mt.reply.status == 400,
+          "PR70 P1-05: Anthropic base64 image with explicit non-image media_type still rejected with 400");
+
+    schedv.stop();
   }
 }
 
@@ -8153,9 +9620,12 @@ int main() {
   test_mistral5_cpu_moe_wave2_parity();
   test_mistral5_fused_batch_plan_and_adaptive_relax();
   test_mistral5_ep_aux_nk_planner();
-  test_v042_serve_protocol_thinking_tools_hardening();
+  test_deepseek_v3_tokenizer_and_hf_loader();
+  test_ds41_r1_fixes_template_cli_and_replicas();
+  test_track_a_serve_dsml_thinking_vision_fixes();
   test_v045_production_serving_complete();
   test_v045_codex_r1_regressions();
+  test_pr70_merge_codex_p1_regressions();
   std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";
   return 0;
 }

@@ -1217,9 +1217,9 @@ void selftest_engine_repairs(int device) {
         // (ii) Default (unset env -> EAGER=1, 3PEER=1, LL16_F16=1) -> symmetric LL16-F16 3-peer (288 threads).
         const char* env_eg = std::getenv("VX_VTQ_LL16_EAGER");
         const char* env_3p = std::getenv("VX_VTQ_LL16_3PEER");
-        const char* env_l16 = std::getenv("VX_TP_LL16");
+        const bool ll16_on = multi::parse_tp_ll16_env(std::getenv("VX_TP_LL16"));
         const char* env_f16 = std::getenv("VX_TP_LL16_F16");
-        if ((!env_eg || !*env_eg) && (!env_3p || !*env_3p) && (!env_l16 || std::atoi(env_l16) != 0) &&
+        if ((!env_eg || !*env_eg) && (!env_3p || !*env_3p) && ll16_on &&
             (!env_f16 || !*env_f16)) {
           s7track::tp_vtq_eager_test_override_ref() = -1;
           s7track::tp_ll16_3peer_test_override_ref() = -1;
@@ -1232,7 +1232,7 @@ void selftest_engine_repairs(int device) {
                     cm.mask == static_cast<uint32_t>(s7track::TpSs4CaptureBit::Ll16ThreePeer),
                 "zero-env default on published 4-GPU NVLink mesh must capture 288-thread symmetric LL16-F16 3-peer SS4 kernels");
         }
-        if (!env_l16 || std::atoi(env_l16) != 0) {
+        if (ll16_on) {
           s7track::tp_vtq_eager_test_override_ref() = 1;
           s7track::tp_ll16_3peer_test_override_ref() = 1;
           s7track::tp_ll16_f16_test_override_ref() = 1;
@@ -1385,12 +1385,12 @@ void selftest_engine_repairs(int device) {
 #if defined(CX_ARCH_PACK_VOLTA)
         const char* env_eg = std::getenv("VX_VTQ_LL16_EAGER");
         const char* env_3p = std::getenv("VX_VTQ_LL16_3PEER");
-        const char* env_l16 = std::getenv("VX_TP_LL16");
+        const bool ll16_on = multi::parse_tp_ll16_env(std::getenv("VX_TP_LL16"));
         const bool sm70_ss4 = (prop.major == 7 && prop.minor == 0) &&
                               kern::dense::p15::ss4_on() && kern::dense::p15::hc_q8s_on();
         if (sm70_ss4) {
           exp_host_bit = static_cast<uint32_t>(s7track::TpSs4CaptureBit::PcieHost);
-          if ((!env_eg || !*env_eg) && (!env_3p || !*env_3p) && (!env_l16 || std::atoi(env_l16) != 0)) {
+          if ((!env_eg || !*env_eg) && (!env_3p || !*env_3p) && ll16_on) {
             exp_nvl_bit = static_cast<uint32_t>(s7track::TpSs4CaptureBit::Ll16ThreePeer);
           }
         }

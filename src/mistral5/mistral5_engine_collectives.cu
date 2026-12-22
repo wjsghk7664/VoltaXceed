@@ -109,7 +109,10 @@ bool Mistral5Engine::Impl::try_eager_fused_ar_wide_res_to_next(int r_beg, int r_
   const int next_l = l + 1;
   const int l_end = ranks[static_cast<size_t>(r_beg)].layer_end;
   if (next_l >= l_end && next_l < hp.n_layer) return false;  // Stage 0 boundary (always sw==1 anyway)
-  const bool next_is_moe = (next_l < l_end) && (ffn_kinds[static_cast<size_t>(next_l)] == model::FfnKind::MoE);
+  const bool next_is_moe =
+      (next_l < l_end) && (ffn_kinds[static_cast<size_t>(next_l)] == model::FfnKind::MoE) &&
+      ranks[static_cast<size_t>(r_beg)].layers[static_cast<size_t>(next_l)].moe.shortcut_moe &&
+      (ranks[static_cast<size_t>(r_beg)].layers[static_cast<size_t>(next_l)].moe.sc_norm != nullptr);
   const M5CollectivePlan plan = plan_fused_ar(
       next_is_moe ? M5CollectiveOp::WideResDualNorm : M5CollectiveOp::WideResSingleNorm, R);
   if (!plan.is_fused()) return false;
@@ -190,6 +193,10 @@ bool Mistral5Engine::Impl::try_eager_fused_ar_mtp_add2_norm(int r_beg, int r_end
   if (pp_hybrid && stage_id == 0) return false;
   const int sw = r_end - r_beg;
   if (sw <= 1 || R <= 0 || R > kLl8MaxRows) return false;
+  if (!ranks[static_cast<size_t>(r_beg)].mtp.shortcut_moe ||
+      ranks[static_cast<size_t>(r_beg)].mtp.moe.sc_norm == nullptr) {
+    return false;
+  }
   const M5CollectivePlan plan = plan_fused_ar(M5CollectiveOp::MtpAdd2RmsNorm, R);
   if (!plan.is_fused()) return false;
   prof_begin();

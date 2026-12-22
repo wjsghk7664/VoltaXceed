@@ -220,4 +220,16 @@ inline constexpr bool kv_mode_supported_for_mistral5(KvMode m) {
   return m == KvMode::F16 || m == KvMode::F32 || m == KvMode::Int8 || m == KvMode::K16V8;
 }
 
+inline constexpr bool kv_mode_supported_for_ds41(KvMode m) {
+  return m == KvMode::F16;
+}
+
+// Single source of truth for DeepSeek-V4.1 --kv validation across CLI pre-validation,
+// /v1/models/swap, vx plan, vx-prefill, and Ds41Backend constructor.
+inline bool kv_option_allowed_for_ds41(std::string_view kv_raw) {
+  if (kv_mode_is_auto(kv_raw)) return true;
+  const std::optional<KvMode> parsed = parse_kv_mode(kv_raw);
+  return parsed.has_value() && kv_mode_supported_for_ds41(*parsed);
+}
+
 }  // namespace vx

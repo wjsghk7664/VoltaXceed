@@ -30,21 +30,23 @@ namespace {
 namespace fs = std::filesystem;
 
 // ---------------------------------------------------------------- code point classes
-// 7-class code point table serving both qwen35 (only \p{L}|\p{M}, \p{N}, \s) and Mistral Tekken v15
-// (which distinguishes Lu|Lt, Ll, Lm|Lo, M, N, \s, Other).
+// 8-class code point table serving qwen35/qwen4 (\p{L}|\p{M}, \p{N}, \s), Mistral Tekken v15
+// (Lu|Lt, Ll, Lm|Lo, M, N, \s, Other), and DeepSeek-V3/V4.1 (\p{P}|\p{S} separated as kPS).
 enum : uint8_t {
   kOther = 0,
-  kNum = 1,
-  kSpace = 2,
-  kMark = 3,
-  kLetterOther = 4,  // Lm | Lo
-  kLetterUpper = 5,  // Lu | Lt
-  kLetterLower = 6,  // Ll
+  kPS = 1,           // \p{P} | \p{S}
+  kNum = 2,
+  kSpace = 3,
+  kMark = 4,
+  kLetterOther = 5,  // Lm | Lo
+  kLetterUpper = 6,  // Lu | Lt
+  kLetterLower = 7,  // Ll
 };
 
-enum class PreKind : uint8_t { Qwen35, Tekken, TekkenNum3 };
+enum class PreKind : uint8_t { Qwen35, Tekken, TekkenNum3, DeepSeekV3 };
 
-constexpr uint16_t kFlagNumber = 0x0002, kFlagLetter = 0x0004, kFlagMark = 0x0010;  // llama.cpp unicode_cpt_flags
+constexpr uint16_t kFlagNumber = 0x0002, kFlagLetter = 0x0004, kFlagMark = 0x0010,
+                   kFlagPunct = 0x0020, kFlagSymbol = 0x0040;  // llama.cpp unicode_cpt_flags
 
 struct CpRange {
   uint32_t first, last;
@@ -127,10 +129,11 @@ const uint8_t* class_table() {
     const auto* r = unicode_ranges_flags.begin();
     for (size_t i = 0; i + 1 < unicode_ranges_flags.size(); ++i) {
       const uint16_t f = r[i].second;
-      const uint8_t k = (f & kFlagLetter)   ? kLetterOther
-                        : (f & kFlagMark)   ? kMark
-                        : (f & kFlagNumber) ? kNum
-                                            : kOther;
+      const uint8_t k = (f & kFlagLetter)                    ? kLetterOther
+                        : (f & kFlagMark)                    ? kMark
+                        : (f & kFlagNumber)                  ? kNum
+                        : (f & (kFlagPunct | kFlagSymbol))   ? kPS
+                                                             : kOther;
       const uint32_t end = std::min<uint32_t>(r[i + 1].first, MAX_CODEPOINTS);
       if (k != kOther && r[i].first < end) std::fill(t.begin() + r[i].first, t.begin() + end, k);
     }
@@ -151,10 +154,11 @@ const uint8_t* class_table() {
 }
 
 inline bool is_lm(uint8_t k) { return k >= kMark; }
+inline bool is_qwen_other(uint8_t k) { return k == kOther || k == kPS; }
 inline bool is_tekken_lead(uint32_t c, uint8_t k) { return c != '\r' && c != '\n' && k != kNum && k < kLetterOther; }
 inline bool is_tekken_upper(uint8_t k) { return k == kLetterUpper || k == kLetterOther || k == kMark; }
 inline bool is_tekken_lower(uint8_t k) { return k == kLetterLower || k == kLetterOther || k == kMark; }
-inline bool is_tekken_punct(uint8_t k) { return k == kOther || k == kMark; }
+inline bool is_tekken_punct(uint8_t k) { return k == kOther || k == kPS || k == kMark; }
 
 // ---------------------------------------------------------------- UTF-8
 // The well-formed sequence at s[0, avail) (avail > 0): returns its length and sets cp. Ill-formed: returns 0, `sub` = the
@@ -336,11 +340,11 @@ void split_qwen35(const uint32_t* cp, size_t n, const uint8_t* cls, F&& piece) {
       }
     }
     if (!e && k == kNum) e = i + 1;  // C
-    if (!e) {                        // D: the optional lead is U+0020 only
+    if (!e) {                        // D: the optional lead is U+0020 only; [^\s\p{L}\p{M}\p{N}] = kOther | kPS
       size_t j = i;
-      if (c == ' ' && i + 1 < n && cls[cp[i + 1]] == kOther) j = i + 1;
-      if (cls[cp[j]] == kOther) {
-        while (j < n && cls[cp[j]] == kOther) ++j;
+      if (c == ' ' && i + 1 < n && is_qwen_other(cls[cp[i + 1]])) j = i + 1;
+      if (is_qwen_other(cls[cp[j]])) {
+        while (j < n && is_qwen_other(cls[cp[j]])) ++j;
         while (j < n && (cp[j] == '\r' || cp[j] == '\n')) ++j;
         e = j;
       }
@@ -443,6 +447,116 @@ void split_tekken(const uint32_t* cp, size_t n, const uint8_t* cls, bool num3, F
   }
 }
 
+bool is_cjk_kana_ds(uint32_t c) {
+  return (c >= 0x4E00 && c <= 0x9FA5) || (c >= 0x3040 && c <= 0x30FF);
+}
+
+bool is_ascii_alpha_ds(uint32_t c) {
+  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+
+bool is_ascii_punct_sym_ds(uint32_t c) {
+  return (c >= 0x21 && c <= 0x2F) || (c >= 0x3A && c <= 0x40) ||
+         (c >= 0x5B && c <= 0x60) || (c >= 0x7B && c <= 0x7E);
+}
+
+// DeepSeek-V3 / DeepSeek-V4.1 3-stage Isolated Split sequence over code points cp[0, n):
+//   Stage 1: Split(Regex(R"(\p{N}{1,3})"), Isolated)
+//   Stage 2: Split(Regex(R"([一-龥぀-ゟ゠-ヿ]+)"), Isolated)
+//   Stage 3: Split(Regex(R"([!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)"), Isolated)
+template <class F>
+void split_deepseek_stage3(const uint32_t* cp, size_t a, size_t b, const uint8_t* cls, F&& piece) {
+  auto try_match = [&](size_t i) -> size_t {
+    const uint32_t c = cp[i];
+    const uint8_t k = cls[c];
+    // Alt 1: [!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+
+    if (is_ascii_punct_sym_ds(c) && i + 1 < b && is_ascii_alpha_ds(cp[i + 1])) {
+      size_t j = i + 2;
+      while (j < b && is_ascii_alpha_ds(cp[j])) ++j;
+      return j;
+    }
+    // Alt 2: [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
+    if (is_lm(k)) {
+      size_t j = i + 1;
+      while (j < b && is_lm(cls[cp[j]])) ++j;
+      return j;
+    }
+    if (c != '\r' && c != '\n' && k != kPS && i + 1 < b && is_lm(cls[cp[i + 1]])) {
+      size_t j = i + 2;
+      while (j < b && is_lm(cls[cp[j]])) ++j;
+      return j;
+    }
+    // Alt 3:  ?[\p{P}\p{S}]+[\r\n]*
+    if (k == kPS || (c == ' ' && i + 1 < b && cls[cp[i + 1]] == kPS)) {
+      size_t j = (k == kPS) ? (i + 1) : (i + 2);
+      while (j < b && cls[cp[j]] == kPS) ++j;
+      while (j < b && (cp[j] == '\r' || cp[j] == '\n')) ++j;
+      return j;
+    }
+    // Alt 4..6: \s*[\r\n]+ | \s+(?!\S) | \s+
+    if (k == kSpace) {
+      size_t j = i, nl = 0;
+      for (; j < b && cls[cp[j]] == kSpace; ++j) {
+        if (cp[j] == '\r' || cp[j] == '\n') nl = j + 1;
+      }
+      if (nl) return nl;
+      if (j - i >= 2 && j < b) return j - 1;
+      return j;
+    }
+    return 0;
+  };
+
+  size_t cur = a;
+  for (size_t i = a; i < b;) {
+    const size_t e = try_match(i);
+    if (!e) {
+      ++i;
+      continue;
+    }
+    if (i > cur) piece(cur, i);
+    piece(i, e);
+    cur = e;
+    i = e;
+  }
+  if (cur < b) piece(cur, b);
+}
+
+template <class F>
+void split_deepseek_stage2(const uint32_t* cp, size_t a, size_t b, const uint8_t* cls, F&& piece) {
+  size_t cur = a;
+  for (size_t i = a; i < b;) {
+    if (!is_cjk_kana_ds(cp[i])) {
+      ++i;
+      continue;
+    }
+    if (i > cur) split_deepseek_stage3(cp, cur, i, cls, piece);
+    size_t e = i + 1;
+    while (e < b && is_cjk_kana_ds(cp[e])) ++e;
+    split_deepseek_stage3(cp, i, e, cls, piece);
+    cur = e;
+    i = e;
+  }
+  if (cur < b) split_deepseek_stage3(cp, cur, b, cls, piece);
+}
+
+template <class F>
+void split_deepseek_v3(const uint32_t* cp, size_t n, const uint8_t* cls, F&& piece) {
+  size_t cur = 0;
+  for (size_t i = 0; i < n;) {
+    if (cls[cp[i]] != kNum) {
+      ++i;
+      continue;
+    }
+    if (i > cur) split_deepseek_stage2(cp, cur, i, cls, piece);
+    size_t e = i + 1;
+    while (e < n && e - i < 3 && cls[cp[e]] == kNum) ++e;
+    split_deepseek_stage2(cp, i, e, cls, piece);
+    cur = e;
+    i = e;
+  }
+  if (cur < n) split_deepseek_stage2(cp, cur, n, cls, piece);
+}
+
 // Decodes text for the pre-tokenizer into s.cp / s.off (byte offset of each code point, plus the end). An invalid byte
 // becomes U+DC80 + (byte - 0x80), one byte at a time - Python's surrogateescape - so it is "other" (D) as the reference
 // would see it, and keeps its own byte for BPE.
@@ -476,6 +590,9 @@ void split_text(std::string_view text, const uint8_t* cls, PreKind pre, Scratch&
       break;
     case PreKind::TekkenNum3:
       split_tekken(s.cp.data(), s.cp.size(), cls, true, emit);
+      break;
+    case PreKind::DeepSeekV3:
+      split_deepseek_v3(s.cp.data(), s.cp.size(), cls, emit);
       break;
   }
 }
@@ -764,8 +881,10 @@ Tokenizer::Tokenizer(VocabData v) : impl_(std::make_unique<Impl>()) {
     m.pre = PreKind::Tekken;
   } else if (d.pre == "tekken-num3") {
     m.pre = PreKind::TekkenNum3;
+  } else if (d.pre == "deepseek-v3" || d.pre == "deepseek3") {
+    m.pre = PreKind::DeepSeekV3;
   } else {
-    fail("tokenizer: pre-tokenizer '{}' is not implemented (qwen35/qwen4/tekken/tekken-num3 only)", d.pre);
+    fail("tokenizer: pre-tokenizer '{}' is not implemented (qwen35/qwen4/tekken/tekken-num3/deepseek-v3 only)", d.pre);
   }
   m.ignore_merges = d.ignore_merges || d.pre == "qwen4" || d.pre == "tekken" || d.pre == "tekken-num3";
   m.rank_bpe = (m.pre == PreKind::Tekken || m.pre == PreKind::TekkenNum3) && d.merges.empty();
@@ -1044,8 +1163,145 @@ std::string StreamDecoder::flush() {
 }
 
 // ---------------------------------------------------------------- loading
+namespace {
+
+VocabData load_vocab_hf_dir(const fs::path& dir) {
+  using nlohmann::json;
+  VocabData v;
+  const json tj = json::parse(read_file(dir / "tokenizer.json"));
+  if (!tj.is_object() || !tj.contains("model") || !tj["model"].is_object())
+    fail("tokenizer: {} is not a valid HuggingFace tokenizer.json", (dir / "tokenizer.json").string());
+  const json& mj = tj["model"];
+  const std::string mtype = mj.value("type", std::string("BPE"));
+  if (mtype != "BPE") fail("tokenizer: HuggingFace model.type '{}' is not BPE", mtype);
+  v.model = "gpt2";
+
+  // Auto-detect pre-tokenizer from tokenizer.json pre_tokenizer and optional config.json.
+  v.ignore_merges = mj.value("ignore_merges", false);
+  v.pre = v.ignore_merges ? "qwen4" : "qwen35";
+  if (tj.contains("pre_tokenizer")) {
+    const std::string pt_dump = tj["pre_tokenizer"].dump();
+    if (pt_dump.find("\\p{N}{1,3}") != std::string::npos || pt_dump.find("\xE4\xB8\x80-\xE9\xBE\xA5") != std::string::npos) {
+      v.pre = "deepseek-v3";
+    }
+  }
+  json cfg_j = json::object();
+  if (fs::exists(dir / "config.json")) {
+    cfg_j = json::parse(read_file(dir / "config.json"));
+    const std::string arch_t = cfg_j.value("model_type", std::string());
+    if (arch_t.starts_with("deepseek_v3") || arch_t.starts_with("deepseek_v4")) v.pre = "deepseek-v3";
+  }
+
+  if (!mj.contains("vocab") || !mj["vocab"].is_object())
+    fail("tokenizer: HuggingFace tokenizer.json missing model.vocab object");
+  const json& vj = mj["vocab"];
+  int64_t max_id = -1;
+  for (auto it = vj.begin(); it != vj.end(); ++it) {
+    const int64_t id = it.value().get<int64_t>();
+    if (id < 0 || id >= INT32_MAX) fail("tokenizer: invalid token id {} in tokenizer.json", id);
+    if (id > max_id) max_id = id;
+  }
+  if (tj.contains("added_tokens") && tj["added_tokens"].is_array()) {
+    for (const auto& a : tj["added_tokens"]) {
+      if (!a.is_object() || !a.contains("id")) continue;
+      const int64_t id = a["id"].get<int64_t>();
+      if (id < 0 || id >= INT32_MAX) fail("tokenizer: invalid added_token id {} in tokenizer.json", id);
+      if (id > max_id) max_id = id;
+    }
+  }
+  if (max_id < 0) fail("tokenizer: empty vocabulary in {}", (dir / "tokenizer.json").string());
+  const size_t n_tok = static_cast<size_t>(max_id + 1);
+  v.tokens.resize(n_tok);
+  v.types.assign(n_tok, kTokNormal);
+  std::vector<uint8_t> seen(n_tok, 0);
+
+  for (auto it = vj.begin(); it != vj.end(); ++it) {
+    const size_t id = static_cast<size_t>(it.value().get<int64_t>());
+    v.tokens[id] = it.key();
+    seen[id] = 1;
+  }
+  if (tj.contains("added_tokens") && tj["added_tokens"].is_array()) {
+    for (const auto& a : tj["added_tokens"]) {
+      if (!a.is_object() || !a.contains("id") || !a.contains("content")) continue;
+      const size_t id = static_cast<size_t>(a["id"].get<int64_t>());
+      v.tokens[id] = a["content"].get<std::string>();
+      v.types[id] = a.value("special", false) ? kTokControl : kTokUserDefined;
+      seen[id] = 1;
+    }
+  }
+  for (size_t i = 0; i < n_tok; ++i) {
+    if (!seen[i]) fail("tokenizer: missing token id {} in {}", i, (dir / "tokenizer.json").string());
+  }
+
+  if (!mj.contains("merges") || !mj["merges"].is_array())
+    fail("tokenizer: HuggingFace tokenizer.json missing model.merges array");
+  const json& mg = mj["merges"];
+  v.merges.reserve(mg.size());
+  for (size_t i = 0; i < mg.size(); ++i) {
+    if (mg[i].is_string()) {
+      v.merges.push_back(mg[i].get<std::string>());
+    } else if (mg[i].is_array() && mg[i].size() == 2 && mg[i][0].is_string() && mg[i][1].is_string()) {
+      v.merges.push_back(mg[i][0].get<std::string>() + " " + mg[i][1].get<std::string>());
+    } else {
+      fail("tokenizer: invalid merge entry {} in tokenizer.json", i);
+    }
+  }
+
+  // Resolve bos / eos / pad from config.json and/or tokenizer_config.json.
+  std::unordered_map<std::string_view, int32_t> tok2id;
+  tok2id.reserve(n_tok);
+  for (size_t i = 0; i < n_tok; ++i) tok2id.emplace(v.tokens[i], static_cast<int32_t>(i));
+
+  auto read_cfg_ids = [&](const json& cj) {
+    if (!cj.is_object()) return;
+    if (cj.contains("bos_token_id") && cj["bos_token_id"].is_number_integer()) v.bos = cj["bos_token_id"].get<int32_t>();
+    if (cj.contains("eos_token_id") && cj["eos_token_id"].is_number_integer()) v.eos = cj["eos_token_id"].get<int32_t>();
+    else if (cj.contains("eos_token_id") && cj["eos_token_id"].is_array() && !cj["eos_token_id"].empty() &&
+             cj["eos_token_id"][0].is_number_integer()) {
+      v.eos = cj["eos_token_id"][0].get<int32_t>();
+    }
+    if (cj.contains("pad_token_id") && cj["pad_token_id"].is_number_integer()) v.pad = cj["pad_token_id"].get<int32_t>();
+  };
+  if (cfg_j.contains("text_config") && cfg_j["text_config"].is_object()) read_cfg_ids(cfg_j["text_config"]);
+  read_cfg_ids(cfg_j);
+
+  json tcfg_j = json::object();
+  if (fs::exists(dir / "tokenizer_config.json")) {
+    tcfg_j = json::parse(read_file(dir / "tokenizer_config.json"));
+    if (tcfg_j.is_object()) {
+      v.add_bos = tcfg_j.value("add_bos_token", v.add_bos);
+      auto resolve_tok = [&](const char* key, int32_t& dst) {
+        if (dst >= 0 || !tcfg_j.contains(key)) return;
+        std::string s;
+        if (tcfg_j[key].is_string()) s = tcfg_j[key].get<std::string>();
+        else if (tcfg_j[key].is_object() && tcfg_j[key].contains("content") && tcfg_j[key]["content"].is_string())
+          s = tcfg_j[key]["content"].get<std::string>();
+        if (!s.empty()) {
+          auto it = tok2id.find(s);
+          if (it != tok2id.end()) dst = it->second;
+        }
+      };
+      resolve_tok("bos_token", v.bos);
+      resolve_tok("eos_token", v.eos);
+      resolve_tok("pad_token", v.pad);
+    }
+  }
+
+  if (fs::exists(dir / "chat_template.jinja")) {
+    v.chat_template = read_file(dir / "chat_template.jinja");
+  } else if (tcfg_j.is_object() && tcfg_j.contains("chat_template") && tcfg_j["chat_template"].is_string()) {
+    v.chat_template = tcfg_j["chat_template"].get<std::string>();
+  }
+  return v;
+}
+
+}  // namespace
+
 VocabData load_vocab_dir(const fs::path& dir) {
   using nlohmann::json;
+  if (!fs::exists(dir / "vocab.json") && fs::exists(dir / "tokenizer.json")) {
+    return load_vocab_hf_dir(dir);
+  }
   VocabData v;
   {
     const json vocab = json::parse(read_file(dir / "vocab.json"));

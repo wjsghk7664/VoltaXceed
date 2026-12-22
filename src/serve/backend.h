@@ -180,6 +180,7 @@ struct BackendInfo {
   int page_tokens = 64;            // KV page block size (tokens per physical page)
   bool embeddings = false;         // /v1/embeddings and /api/embed supported
   int n_embd = 0;                  // embedding dimension when embeddings == true
+  bool logprobs = false;           // per-token decode logprobs (`DecodeItem::out_logprobs`) supported
   bool vision = false;             // multimodal image inputs supported
   int32_t image_token_id = -1;     // placeholder token id expanded by prepare_multimodal_prompt()
   std::string image_placeholder;   // textual placeholder injected into chat messages for each image
@@ -198,8 +199,8 @@ struct PrefillItem {
   bool ko_en_penalty_force = false;     // true when request explicitly forces soft EN penalty regardless of prompt script
   // Scheduler context before its explicit/adaptive call cap. tokens.size() is only this call's length.
   size_t prompt_tokens = 0, prefix_tokens = 0, remaining_tokens = 0, segment_tokens = 0;
-  size_t chunk_start_pos = 0;  // absolute prompt token offset of tokens[0] within the full prompt
-  std::shared_ptr<const std::vector<VisionEmbedSpan>> vision_spans;
+  size_t chunk_start_pos = 0;      // absolute prompt token offset of tokens[0] within the full prompt
+  std::shared_ptr<const std::vector<VisionEmbedSpan>> vision_spans;  // optional pre-encoded multimodal spans
 };
 
 // One request's part of a decode window.
@@ -256,6 +257,23 @@ class Backend {
 
   // Prompt tokens as committed context. Items of different slots may run together.
   virtual void prefill(std::vector<PrefillItem>& items) = 0;
+
+  // Encodes attached images and expands single placeholder token IDs in `prompt` into full image spans.
+  // Called before scheduling so expanded prompt length participates in max_ctx checks and chunked prefill.
+  // Returns false with `err` (and optional HTTP status hint in `*out_http_status`: 400 client error,
+  // 503 CUDA/VRAM resource exhaustion, 500 internal error) on failure.
+  virtual bool prepare_multimodal_prompt(std::vector<int32_t>& prompt,
+                                         const std::vector<VisionAttachment>& images,
+                                         std::vector<VisionEmbedSpan>& out_spans,
+                                         std::string& err,
+                                         int* out_http_status = nullptr) {
+    (void)prompt;
+    out_spans.clear();
+    if (images.empty()) return true;
+    if (out_http_status) *out_http_status = 400;
+    err = "multimodal/image inputs are not supported by this backend";
+    return false;
+  }
 
   // Synchronizes `slot`'s language-guard policy for the full `prompt` and `has_grammar`, and
   // applies the active language-guard mask (if enabled) in place to raw host `logits` before
@@ -342,18 +360,6 @@ class Backend {
     return false;
   }
 
-  // Multimodal prompt preparation: expand image placeholder tokens and encode vision embeddings.
-  virtual bool prepare_multimodal_prompt(std::vector<int32_t>& prompt,
-                                         const std::vector<VisionAttachment>& images,
-                                         std::vector<VisionEmbedSpan>& out_spans,
-                                         std::string& err) {
-    (void)prompt;
-    out_spans.clear();
-    if (images.empty()) return true;
-    err = "multimodal/image inputs are not supported by this backend";
-    return false;
-  }
-
   // Extract a single L2-normalized embedding vector for `tokens`. Called serialized on the scheduler thread.
   virtual bool compute_embedding(const std::vector<int32_t>& tokens,
                                  std::vector<float>& out_vec,
@@ -392,8 +398,9 @@ struct MockConfig {
   std::vector<LoraAdapterState> lora_adapters;  // optional synthetic LoRA adapters for host serving tests
   std::function<bool(const std::string&, float)> lora_scale_hook;  // optional test override for set_lora_scale
   bool exact_prompt_reuse_only = false;  // simulate S4 pf_far exact-full-prompt-only cache contract
+  bool logprobs = true;                  // whether mock backend populates per-token DecodeItem::out_logprobs
   bool vision = false;                   // enable synthetic multimodal support in host serving tests
-  int32_t image_token_id = -1;           // placeholder token id when vision == true
+  int32_t image_token_id = -1;           // placeholder token id expanded in prepare_multimodal_prompt
   std::string image_placeholder;         // textual placeholder when vision == true
 };
 std::unique_ptr<Backend> make_mock_backend(const MockConfig& c);

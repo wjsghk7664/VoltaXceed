@@ -1,0 +1,2055 @@
+#include "ds41/ds41_remote_aux.h"
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+#include "ds41/ds41_cpu_moe.h"
+#include "ds41/ds41_expert_pool.h"
+#include "ds41/ds41_kernels.cuh"
+#include "ds41/ds41_qsfp.h"
+#include "quant/nvfp4.h"
+
+namespace vx::ds41 {
+
+namespace {
+
+inline constexpr uint32_t kAuxProtocolVer = 2u;
+
+struct alignas(8) AuxHelloReq {
+  uint32_t protocol_ver;
+  uint32_t expert_dtype;
+  int32_t dim;
+  int32_t inter_dim;
+  int32_t max_chunk;
+  uint32_t session_flags;  // bit 0: kAuxHelloFlagStrictLossless
+};
+static_assert(sizeof(AuxHelloReq) == 24, "AuxHelloReq must be 24 bytes");
+
+struct alignas(8) AuxCapsRespMsg {
+  int32_t status;
+  int32_t n_gpus;
+  int32_t sm_arch[kMaxRemoteAuxGpus];
+  uint64_t free_bytes[kMaxRemoteAuxGpus];
+  uint64_t total_bytes[kMaxRemoteAuxGpus];
+  int32_t max_slots[kMaxRemoteAuxGpus];
+};
+
+struct alignas(8) AuxLoadBeginMsg {
+  uint32_t expert_dtype;
+  int32_t dim;
+  int32_t inter_dim;
+  int32_t n_layers;
+  int32_t n_experts;
+  int32_t max_chunk;
+  int32_t total_assigned;
+  int32_t reserved0;
+  int32_t assigned_per_gpu[kMaxRemoteAuxGpus];
+  uint64_t arena_bytes_per_gpu[kMaxRemoteAuxGpus];  // Wave B.6: exact variable per-expert packed VRAM bytes!
+  uint64_t max_slab_bytes;                          // Largest expert slab across mixed tiers (e.g. VTQ_T3 + VTQ_T2)
+};
+
+struct alignas(8) AuxLoadBeginAckMsg {
+  int32_t status;
+  int32_t reserved0;
+};
+static_assert(sizeof(AuxLoadBeginAckMsg) == 8, "AuxLoadBeginAckMsg must be 8 bytes");
+
+struct alignas(8) AuxLoadSlabMeta {
+  int32_t gpu_idx;
+  int32_t layer;
+  int32_t expert;
+  uint32_t slab_dtype;
+  uint64_t slab_bytes;
+};
+static_assert(sizeof(AuxLoadSlabMeta) == 24, "AuxLoadSlabMeta must be 24 bytes");
+
+struct alignas(8) AuxLoadAckMsg {
+  int32_t status;
+  int32_t loaded_experts;
+  int32_t n_gpus;
+  int32_t reserved0;
+};
+static_assert(sizeof(AuxLoadAckMsg) == 16, "AuxLoadAckMsg must be 16 bytes");
+
+struct alignas(8) AuxExecReqMeta {
+  int32_t layer;
+  int32_t M;
+  int32_t n_assigns;
+  int32_t total_pairs;
+  uint32_t flags;  // bit 0: return_fp16, bit 1: allow_w2_q8, bit 2: strict_lossless
+  uint32_t reserved0;
+};
+static_assert(sizeof(AuxExecReqMeta) == 24, "AuxExecReqMeta must be 24 bytes");
+
+struct alignas(8) AuxAssignDesc {
+  int32_t expert;
+  int32_t tok_off;
+  int32_t n_tok;
+  int32_t reserved;
+};
+static_assert(sizeof(AuxAssignDesc) == 16, "AuxAssignDesc must be 16 bytes");
+
+struct alignas(8) AuxExecRespMeta {
+  int32_t status;
+  int32_t M;
+  uint32_t flags;  // bit 0: is_fp16
+  uint32_t reserved0;
+};
+static_assert(sizeof(AuxExecRespMeta) == 16, "AuxExecRespMeta must be 16 bytes");
+
+constexpr int kNumAuxBuckets = 8;
+constexpr DType kAuxBucketDtypes[kNumAuxBuckets] = {
+    DType::MXFP4_BLK32, DType::NVFP3_BLK32,
+    DType::VTQ_T2,      DType::VTQ_T25,
+    DType::VTQ_T3,      DType::VTQ_T35,
+    DType::VTQ_T4,      DType::VTQ_T5,
+};
+
+inline int aux_dtype_bucket(DType dt) {
+  switch (dt) {
+    case DType::MXFP4_BLK32: return 0;
+    case DType::NVFP3_BLK32: return 1;
+    case DType::VTQ_T2:      return 2;
+    case DType::VTQ_T25:     return 3;
+    case DType::VTQ_T3:      return 4;
+    case DType::VTQ_T35:     return 5;
+    case DType::VTQ_T4:      return 6;
+    case DType::VTQ_T5:      return 7;
+    default:                 return 0;
+  }
+}
+
+inline void cpu_pause_hint() {
+#if defined(__x86_64__) && !defined(_MSC_VER)
+  asm volatile("pause" ::: "memory");
+#endif
+}
+
+inline void advise_willneed_range(const uint8_t* ptr, size_t len) {
+#if defined(__linux__)
+  if (!ptr || len == 0) return;
+  static const size_t kPage = []() {
+    const long p = ::sysconf(_SC_PAGESIZE);
+    return (p > 0) ? static_cast<size_t>(p) : static_cast<size_t>(4096);
+  }();
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+  const uintptr_t aligned = addr & ~(static_cast<uintptr_t>(kPage) - 1u);
+  const size_t adj_len = static_cast<size_t>(addr - aligned) + len;
+  (void)::madvise(reinterpret_cast<void*>(aligned), adj_len, MADV_WILLNEED);
+#else
+  (void)ptr;
+  (void)len;
+#endif
+}
+
+inline void pack_raw_fp4_blocks_to_mxfp4_aux(const uint8_t* w_fp4x2, const uint8_t* s_ue8m0,
+                                             uint8_t* dst_mxfp4, size_t n_blks) {
+  for (size_t b = 0; b < n_blks; ++b) {
+    const uint8_t* src = w_fp4x2 + b * 16;
+    uint8_t* dst = dst_mxfp4 + b * vx::quant::nvfp::kMxfp4BlockBytes;
+    dst[0] = s_ue8m0[b];
+    for (int j = 0; j < 8; ++j) {
+      const uint8_t a = src[j];
+      const uint8_t c = src[j + 8];
+      dst[1 + 2 * j + 0] = static_cast<uint8_t>((a & 0x0Fu) | ((c & 0x0Fu) << 4));
+      dst[1 + 2 * j + 1] = static_cast<uint8_t>((a >> 4) | (c & 0xF0u));
+    }
+  }
+}
+
+int compute_worker_gpu_slots(size_t free_b, DType dt, int dim, int inter_dim, int max_chunk) {
+  const uint64_t sb = static_cast<uint64_t>(GpuExpertPool::slab_bytes_for_dtype(dt));
+  const uint64_t sb_al = (sb + 255ULL) & ~255ULL;
+  if (sb_al == 0) return 0;
+  const uint64_t reserve_b = remote_aux_gpu_reserve_bytes(dt, dim, inter_dim, max_chunk, sb);
+  const uint64_t usable = (free_b > reserve_b) ? (free_b - reserve_b) : 0ULL;
+  return static_cast<int>(usable / sb_al);
+}
+
+// =================================================================================================
+// Remote Worker Session State (runs on `epyc2`, zero disk needed!)
+// =================================================================================================
+
+struct WorkerGpuCtx {
+  int dev = 0;
+  int sm_arch = 70;
+  int assigned_cap = 0;
+  int next_slot = 0;
+  size_t slab_stride = 0;
+  size_t arena_bytes = 0;
+  size_t next_byte_off = 0;
+
+  uint8_t* vram_arena = nullptr;
+  cudaStream_t stream = nullptr;
+  cudaEvent_t done_ev = nullptr;
+  cudaEvent_t prof_start_ev = nullptr;
+  cudaEvent_t prof_end_ev = nullptr;
+
+  // Temporary double-buffered load staging (freed cleanly on AuxLoadEnd!)
+  cudaStream_t load_stream = nullptr;
+  uint8_t* h_load_stage[2] = {nullptr, nullptr};
+  uint8_t* d_load_raw[2] = {nullptr, nullptr};
+  cudaEvent_t load_ev[2] = {nullptr, nullptr};
+  bool load_ev_pending[2] = {false, false};
+  int load_buf = 0;
+
+  // Per-GPU MoE execution scratch
+  __half* d_x = nullptr;
+  float* d_y = nullptr;
+  float* h_y_pin = nullptr;
+  int max_m = 0;
+
+  float* d_scratch_inter = nullptr;
+  int32_t* d_tok_ids = nullptr;
+  float* d_tok_wts = nullptr;
+  int32_t* h_tok_ids_pin = nullptr;
+  float* h_tok_wts_pin = nullptr;
+  int max_tok_pairs = 0;
+  int max_scratch_toks = 0;
+
+  kern::HotExpertTask* d_tasks = nullptr;
+  kern::HotExpertTask* h_tasks_pin = nullptr;
+  int max_tasks = 0;
+
+  void free_load_staging() {
+    cudaSetDevice(dev);
+    if (load_stream) {
+      cudaStreamSynchronize(load_stream);
+      cudaStreamDestroy(load_stream);
+      load_stream = nullptr;
+    }
+    for (int i = 0; i < 2; ++i) {
+      if (load_ev[i]) { cudaEventDestroy(load_ev[i]); load_ev[i] = nullptr; }
+      if (h_load_stage[i]) { cudaFreeHost(h_load_stage[i]); h_load_stage[i] = nullptr; }
+      if (d_load_raw[i]) { cudaFree(d_load_raw[i]); d_load_raw[i] = nullptr; }
+      load_ev_pending[i] = false;
+    }
+    load_buf = 0;
+  }
+
+  void shutdown() {
+    free_load_staging();
+    if (vram_arena || d_x || stream) cudaSetDevice(dev);
+    if (stream) {
+      cudaStreamSynchronize(stream);
+      cudaStreamDestroy(stream);
+      stream = nullptr;
+    }
+    if (done_ev) { cudaEventDestroy(done_ev); done_ev = nullptr; }
+    if (prof_start_ev) { cudaEventDestroy(prof_start_ev); prof_start_ev = nullptr; }
+    if (prof_end_ev) { cudaEventDestroy(prof_end_ev); prof_end_ev = nullptr; }
+    if (vram_arena) { cudaFree(vram_arena); vram_arena = nullptr; }
+    if (d_x) { cudaFree(d_x); d_x = nullptr; }
+    if (d_y) { cudaFree(d_y); d_y = nullptr; }
+    if (h_y_pin) { cudaFreeHost(h_y_pin); h_y_pin = nullptr; }
+    if (d_scratch_inter) { cudaFree(d_scratch_inter); d_scratch_inter = nullptr; }
+    if (d_tok_ids) { cudaFree(d_tok_ids); d_tok_ids = nullptr; }
+    if (d_tok_wts) { cudaFree(d_tok_wts); d_tok_wts = nullptr; }
+    if (h_tok_ids_pin) { cudaFreeHost(h_tok_ids_pin); h_tok_ids_pin = nullptr; }
+    if (h_tok_wts_pin) { cudaFreeHost(h_tok_wts_pin); h_tok_wts_pin = nullptr; }
+    if (d_tasks) { cudaFree(d_tasks); d_tasks = nullptr; }
+    if (h_tasks_pin) { cudaFreeHost(h_tasks_pin); h_tasks_pin = nullptr; }
+    assigned_cap = next_slot = 0;
+    arena_bytes = next_byte_off = 0;
+    max_m = max_tok_pairs = max_scratch_toks = max_tasks = 0;
+  }
+
+  bool ensure_exec_caps(int need_m, int need_toks, int need_tasks, int dim, int inter_dim, int min_scratch_nt = 1) {
+    if (cudaSetDevice(dev) != cudaSuccess) return false;
+    if (need_m > max_m) {
+      const int new_m = (need_m >= 512) ? need_m : std::max(need_m, std::max(64, max_m * 2));
+      const size_t x_b = static_cast<size_t>(new_m) * static_cast<size_t>(dim) * sizeof(__half);
+      const size_t y_b = static_cast<size_t>(new_m) * static_cast<size_t>(dim) * sizeof(float);
+      __half* new_d_x = nullptr;
+      float* new_d_y = nullptr;
+      float* new_h_y_pin = nullptr;
+      auto try_alloc_xy = [&]() -> bool {
+        if (cudaMalloc(&new_d_x, x_b) == cudaSuccess && new_d_x &&
+            cudaMalloc(&new_d_y, y_b) == cudaSuccess && new_d_y &&
+            cudaMallocHost(&new_h_y_pin, y_b) == cudaSuccess && new_h_y_pin) {
+          return true;
+        }
+        (void)cudaGetLastError();
+        if (new_d_x) { cudaFree(new_d_x); new_d_x = nullptr; }
+        if (new_d_y) { cudaFree(new_d_y); new_d_y = nullptr; }
+        if (new_h_y_pin) { cudaFreeHost(new_h_y_pin); new_h_y_pin = nullptr; }
+        return false;
+      };
+      bool xy_ok = try_alloc_xy();
+      if (!xy_ok && (d_x != nullptr || d_y != nullptr || h_y_pin != nullptr)) {
+        // Retry after releasing previous x/y buffers so tight-VRAM growth never fails due to double-allocation.
+        if (stream) (void)cudaStreamSynchronize(stream);
+        if (d_x) { cudaFree(d_x); d_x = nullptr; }
+        if (d_y) { cudaFree(d_y); d_y = nullptr; }
+        if (h_y_pin) { cudaFreeHost(h_y_pin); h_y_pin = nullptr; }
+        max_m = 0;
+        xy_ok = try_alloc_xy();
+      }
+      if (!xy_ok) return false;
+      if (d_x || d_y || h_y_pin) {
+        if (stream) (void)cudaStreamSynchronize(stream);
+        if (d_x) cudaFree(d_x);
+        if (d_y) cudaFree(d_y);
+        if (h_y_pin) cudaFreeHost(h_y_pin);
+      }
+      d_x = new_d_x;
+      d_y = new_d_y;
+      h_y_pin = new_h_y_pin;
+      max_m = new_m;
+    }
+    if (need_toks > max_tok_pairs) {
+      const int new_pairs = (need_toks >= 1024) ? (need_toks + 256) : std::max(need_toks, std::max(256, max_tok_pairs * 2));
+      int32_t* new_d_tok_ids = nullptr;
+      float* new_d_tok_wts = nullptr;
+      int32_t* new_h_tok_ids_pin = nullptr;
+      float* new_h_tok_wts_pin = nullptr;
+      if (cudaMalloc(&new_d_tok_ids, static_cast<size_t>(new_pairs) * sizeof(int32_t)) != cudaSuccess ||
+          cudaMalloc(&new_d_tok_wts, static_cast<size_t>(new_pairs) * sizeof(float)) != cudaSuccess ||
+          cudaMallocHost(&new_h_tok_ids_pin, static_cast<size_t>(new_pairs) * sizeof(int32_t)) != cudaSuccess ||
+          cudaMallocHost(&new_h_tok_wts_pin, static_cast<size_t>(new_pairs) * sizeof(float)) != cudaSuccess ||
+          !new_d_tok_ids || !new_d_tok_wts || !new_h_tok_ids_pin || !new_h_tok_wts_pin) {
+        cudaGetLastError();
+        if (new_d_tok_ids) cudaFree(new_d_tok_ids);
+        if (new_d_tok_wts) cudaFree(new_d_tok_wts);
+        if (new_h_tok_ids_pin) cudaFreeHost(new_h_tok_ids_pin);
+        if (new_h_tok_wts_pin) cudaFreeHost(new_h_tok_wts_pin);
+        return false;
+      }
+      if (stream) (void)cudaStreamSynchronize(stream);
+      if (d_tok_ids) cudaFree(d_tok_ids);
+      if (d_tok_wts) cudaFree(d_tok_wts);
+      if (h_tok_ids_pin) cudaFreeHost(h_tok_ids_pin);
+      if (h_tok_wts_pin) cudaFreeHost(h_tok_wts_pin);
+      d_tok_ids = new_d_tok_ids;
+      d_tok_wts = new_d_tok_wts;
+      h_tok_ids_pin = new_h_tok_ids_pin;
+      h_tok_wts_pin = new_h_tok_wts_pin;
+      max_tok_pairs = new_pairs;
+    }
+    constexpr int kRemoteScratchSoftCap = 2048;
+    const int min_req = std::max(1, min_scratch_nt);
+    const int want_scr = std::max(min_req, std::min(need_toks, kRemoteScratchSoftCap));
+    if (want_scr > max_scratch_toks) {
+      int try_cap = (want_scr >= 1024) ? want_scr : std::max(want_scr, std::max(256, max_scratch_toks * 2));
+      if (try_cap > kRemoteScratchSoftCap && min_req <= kRemoteScratchSoftCap) try_cap = kRemoteScratchSoftCap;
+      float* new_d_scratch_inter = nullptr;
+      for (int attempt = 0; attempt < 2 && !new_d_scratch_inter; ++attempt) {
+        if (attempt == 1 && d_scratch_inter != nullptr) {
+          if (max_scratch_toks >= min_req) {
+            (void)cudaGetLastError();
+            break;
+          }
+          if (stream) (void)cudaStreamSynchronize(stream);
+          cudaFree(d_scratch_inter);
+          d_scratch_inter = nullptr;
+          max_scratch_toks = 0;
+        }
+        int c = try_cap;
+        while (c >= min_req) {
+          if (cudaMalloc(&new_d_scratch_inter, static_cast<size_t>(c) * static_cast<size_t>(inter_dim) * sizeof(float)) == cudaSuccess &&
+              new_d_scratch_inter != nullptr) {
+            try_cap = c;
+            break;
+          }
+          (void)cudaGetLastError();
+          new_d_scratch_inter = nullptr;
+          if (c == min_req) break;
+          c = std::max(min_req, c / 2);
+        }
+      }
+      if (new_d_scratch_inter != nullptr) {
+        if (stream) (void)cudaStreamSynchronize(stream);
+        if (d_scratch_inter) cudaFree(d_scratch_inter);
+        d_scratch_inter = new_d_scratch_inter;
+        max_scratch_toks = try_cap;
+      } else if (max_scratch_toks < min_req || d_scratch_inter == nullptr) {
+        return false;
+      }
+    }
+    if (need_tasks > max_tasks) {
+      const int new_tasks = std::max(need_tasks, std::max(384, max_tasks * 2));
+      kern::HotExpertTask* new_d_tasks = nullptr;
+      kern::HotExpertTask* new_h_tasks_pin = nullptr;
+      if (cudaMalloc(&new_d_tasks, static_cast<size_t>(new_tasks) * sizeof(kern::HotExpertTask)) != cudaSuccess ||
+          cudaMallocHost(&new_h_tasks_pin, static_cast<size_t>(new_tasks) * sizeof(kern::HotExpertTask)) != cudaSuccess ||
+          !new_d_tasks || !new_h_tasks_pin) {
+        cudaGetLastError();
+        if (new_d_tasks) cudaFree(new_d_tasks);
+        if (new_h_tasks_pin) cudaFreeHost(new_h_tasks_pin);
+        return false;
+      }
+      if (stream) (void)cudaStreamSynchronize(stream);
+      if (d_tasks) cudaFree(d_tasks);
+      if (h_tasks_pin) cudaFreeHost(h_tasks_pin);
+      d_tasks = new_d_tasks;
+      h_tasks_pin = new_h_tasks_pin;
+      max_tasks = new_tasks;
+    }
+    return true;
+  }
+};
+
+struct WorkerSession {
+  std::vector<int> devs;
+  std::vector<WorkerGpuCtx> gpus;
+  DType expert_dtype = DType::VTQ_T3;
+  int dim = Config::kDim;
+  int inter_dim = Config::kMoeInterDim;
+  int n_layers = Config::kNumLayers;
+  int n_experts = Config::kNumRoutedExperts;
+  size_t max_slab_bytes = 0;
+  size_t slab_stride = 0;
+  int loaded_count = 0;
+  bool strict_lossless = false;
+
+  // Flat [n_layers * n_experts] maps populated during AuxLoadSlab
+  std::vector<int8_t> slot_gpu;
+  std::vector<const uint8_t*> slot_ptr;
+  std::vector<DType> slot_dt;
+
+  // Reusable pinned RX buffer for x_fp16 (shared across all worker GPUs with zero memcpy!)
+  uint16_t* h_rx_x_pin = nullptr;
+  int h_rx_x_cap_m = 0;
+
+  // Coalesced 512 KiB pinned RX buffer for M <= 16 fast decode (single recv_payload, zero extra copies!)
+  static constexpr size_t kFastDecodeRxBytes = 512ULL * 1024ULL;
+  uint8_t* h_rx_fast_pin = nullptr;
+
+  // Reusable host buffers for AuxExecReq / AuxExecResp
+  std::vector<AuxAssignDesc> rx_descs;
+  std::vector<int32_t> rx_tok_ids;
+  std::vector<float> rx_tok_wts;
+  std::vector<float> tx_y_f32;
+  std::vector<uint16_t> tx_y_f16;
+
+  ~WorkerSession() { clear_vram(); }
+
+  void clear_vram() {
+    for (auto& g : gpus) g.shutdown();
+    gpus.clear();
+    if (h_rx_x_pin) {
+      cudaFreeHost(h_rx_x_pin);
+      h_rx_x_pin = nullptr;
+    }
+    if (h_rx_fast_pin) {
+      cudaFreeHost(h_rx_fast_pin);
+      h_rx_fast_pin = nullptr;
+    }
+    h_rx_x_cap_m = 0;
+    slot_gpu.clear();
+    slot_ptr.clear();
+    slot_dt.clear();
+    loaded_count = 0;
+  }
+
+  bool ensure_rx_x(int M) {
+    if (!h_rx_fast_pin) {
+      if (cudaMallocHost(&h_rx_fast_pin, kFastDecodeRxBytes) != cudaSuccess) {
+        h_rx_fast_pin = nullptr;
+        return false;
+      }
+    }
+    if (M <= h_rx_x_cap_m && h_rx_x_pin != nullptr) return true;
+    if (h_rx_x_pin) {
+      cudaFreeHost(h_rx_x_pin);
+      h_rx_x_pin = nullptr;
+      h_rx_x_cap_m = 0;
+    }
+    const int new_cap = std::max(M, std::max(64, h_rx_x_cap_m * 2));
+    if (cudaMallocHost(&h_rx_x_pin, static_cast<size_t>(new_cap) * static_cast<size_t>(dim) * sizeof(uint16_t)) != cudaSuccess ||
+        !h_rx_x_pin) {
+      h_rx_x_pin = nullptr;
+      h_rx_x_cap_m = 0;
+      return false;
+    }
+    h_rx_x_cap_m = new_cap;
+    return true;
+  }
+};
+
+}  // namespace
+
+bool parse_aux_peer_spec(const std::string& spec, std::string* out_host, uint16_t* out_port) {
+  if (spec.empty()) return false;
+  std::string s = spec;
+  while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.erase(s.begin());
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();
+  if (s.empty()) return false;
+  const size_t colon = s.rfind(':');
+  if (colon == std::string::npos) {
+    if (out_host) *out_host = s;
+    if (out_port) *out_port = 29410;
+    return true;
+  }
+  const std::string host = s.substr(0, colon);
+  const std::string port_s = s.substr(colon + 1);
+  if (host.empty() || port_s.empty()) return false;
+  const int p = std::atoi(port_s.c_str());
+  if (p <= 0 || p > 65535) return false;
+  if (out_host) *out_host = host;
+  if (out_port) *out_port = static_cast<uint16_t>(p);
+  return true;
+}
+
+bool run_remote_aux_worker(const RemoteAuxWorkerConfig& cfg, std::string* err) {
+  int n_dev = 0;
+  if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev <= 0) {
+    if (err) *err = "ds41-aux-worker: no CUDA GPUs available";
+    return false;
+  }
+  std::vector<int> devs = cfg.gpu_ids;
+  if (devs.empty()) {
+    for (int d = 0; d < n_dev; ++d) {
+      cudaDeviceProp prop {};
+      if (cudaGetDeviceProperties(&prop, d) == cudaSuccess && prop.major >= 7) {
+        devs.push_back(d);
+      }
+    }
+  } else {
+    for (int d : devs) {
+      if (d < 0 || d >= n_dev) {
+        if (err) *err = "ds41-aux-worker: invalid GPU id " + std::to_string(d);
+        return false;
+      }
+    }
+  }
+  if (devs.empty()) {
+    if (err) *err = "ds41-aux-worker: no sm_70+ GPUs found";
+    return false;
+  }
+  if (static_cast<int>(devs.size()) > kMaxRemoteAuxGpus) {
+    devs.resize(static_cast<size_t>(kMaxRemoteAuxGpus));
+  }
+
+  // Warm up CUDA contexts and print startup probe banner
+  std::fprintf(stderr, "[ds41-aux-worker] Probing %zu GPU(s) on %s:%u:\n",
+               devs.size(), cfg.bind_ip.c_str(), static_cast<unsigned>(cfg.port));
+  int est_vtq3_total = 0;
+  for (size_t i = 0; i < devs.size(); ++i) {
+    const int d = devs[i];
+    cudaSetDevice(d);
+    cudaDeviceProp prop {};
+    cudaGetDeviceProperties(&prop, d);
+    size_t fb = 0, tb = 0;
+    cudaMemGetInfo(&fb, &tb);
+    const int est_s = compute_worker_gpu_slots(fb, DType::VTQ_T3, Config::kDim, Config::kMoeInterDim, 512);
+    est_vtq3_total += est_s;
+    std::fprintf(stderr, "  GPU %d (%s, sm_%d%d): %.2f / %.2f GiB free (~%d VTQ_T3 slots)\n",
+                 d, prop.name, prop.major, prop.minor,
+                 static_cast<double>(fb) / static_cast<double>(1ULL << 30),
+                 static_cast<double>(tb) / static_cast<double>(1ULL << 30), est_s);
+  }
+  std::fprintf(stderr, "[ds41-aux-worker] Total estimated capacity: ~%d VTQ_T3 experts | listening on %s:%u ...\n",
+               est_vtq3_total, cfg.bind_ip.c_str(), static_cast<unsigned>(cfg.port));
+  std::fflush(stderr);
+
+  QsfpLink link;
+  if (!link.bind_and_listen(cfg.bind_ip, cfg.port, err)) {
+    return false;
+  }
+
+  bool shutdown_requested = false;
+  while (!shutdown_requested) {
+    std::string peer_ip;
+    std::string aerr;
+    if (!link.accept_next(&aerr, &peer_ip)) {
+      if (err) *err = aerr;
+      return false;
+    }
+    std::fprintf(stderr, "[ds41-aux-worker] Master connected from %s\n", peer_ip.empty() ? "peer" : peer_ip.c_str());
+    std::fflush(stderr);
+
+    WorkerSession sess;
+    sess.devs = devs;
+    uint64_t sess_execs = 0;
+    const bool worker_force_fp32 = remote_aux_force_fp32_env();
+    const int worker_rpc_tmo_ms = remote_aux_timeout_ms_env();
+    const int aux_prof_cfg = []() -> int {
+      if (const char* e = std::getenv("VXDS_AUX_PROFILE"); e && *e) return std::atoi(e);
+      return 0;
+    }();
+    double prof_tot_rx_ms = 0.0;
+    double prof_tot_gpu_ms[kMaxRemoteAuxGpus] = {};
+    double prof_tot_sum_ms = 0.0;
+    double prof_tot_tx_ms = 0.0;
+    double prof_tot_wall_ms = 0.0;
+    int prof_tot_layers = 0;
+    std::vector<uint8_t> scratch_payload;
+
+    while (true) {
+      FrameHeader hdr {};
+      std::string rerr;
+      // Idle wait between requests has no timeout (interruptible & wakes on disconnect),
+      // while mid-frame payload reads and replies are bounded by worker_rpc_tmo_ms.
+      link.set_io_timeout_ms(-1);
+      if (!link.recv_header(&hdr, &rerr)) {
+        std::fprintf(stderr, "[ds41-aux-worker] Master disconnected (%s) after %llu execs; releasing VRAM\n",
+                     rerr.c_str(), static_cast<unsigned long long>(sess_execs));
+        std::fflush(stderr);
+        break;
+      }
+      link.set_io_timeout_ms(worker_rpc_tmo_ms);
+      const MsgType mt = static_cast<MsgType>(hdr.type);
+
+      if (mt == MsgType::AuxPing || mt == MsgType::Ping) {
+        scratch_payload.resize(static_cast<size_t>(hdr.payload_bytes));
+        if (hdr.payload_bytes > 0 && !link.recv_payload(scratch_payload.data(), hdr.payload_bytes, &rerr)) break;
+        const MsgType reply = (mt == MsgType::AuxPing) ? MsgType::AuxPong : MsgType::Pong;
+        if (!link.send_frame(reply, scratch_payload.data(), hdr.payload_bytes, &rerr)) break;
+        continue;
+      }
+
+      if (mt == MsgType::AuxShutdown || mt == MsgType::Shutdown) {
+        if (hdr.payload_bytes > 0) {
+          scratch_payload.resize(static_cast<size_t>(hdr.payload_bytes));
+          (void)link.recv_payload(scratch_payload.data(), hdr.payload_bytes, &rerr);
+        }
+        (void)link.send_frame(MsgType::AuxPong, nullptr, 0, &rerr);
+        shutdown_requested = true;
+        std::fprintf(stderr, "[ds41-aux-worker] Shutdown requested by master\n");
+        std::fflush(stderr);
+        break;
+      }
+
+      if (mt == MsgType::AuxHello) {
+        if (hdr.payload_bytes != sizeof(AuxHelloReq)) {
+          std::fprintf(stderr, "[ds41-aux-worker] Invalid AuxHello size %llu\n",
+                       static_cast<unsigned long long>(hdr.payload_bytes));
+          break;
+        }
+        AuxHelloReq hreq {};
+        if (!link.recv_payload(&hreq, sizeof(hreq), &rerr)) break;
+        sess.clear_vram();
+        sess.strict_lossless = ((hreq.session_flags & kAuxHelloFlagStrictLossless) != 0u);
+        const DType req_dt = static_cast<DType>(hreq.expert_dtype);
+        AuxCapsRespMsg resp {};
+        resp.status = (hreq.protocol_ver == kAuxProtocolVer) ? 0 : -1;
+        resp.n_gpus = static_cast<int32_t>(devs.size());
+        for (size_t i = 0; i < devs.size(); ++i) {
+          cudaSetDevice(devs[i]);
+          cudaDeviceProp prop {};
+          cudaGetDeviceProperties(&prop, devs[i]);
+          size_t fb = 0, tb = 0;
+          cudaMemGetInfo(&fb, &tb);
+          resp.sm_arch[i] = prop.major * 10 + prop.minor;
+          resp.free_bytes[i] = static_cast<uint64_t>(fb);
+          resp.total_bytes[i] = static_cast<uint64_t>(tb);
+          resp.max_slots[i] = compute_worker_gpu_slots(fb, req_dt, hreq.dim, hreq.inter_dim, hreq.max_chunk);
+        }
+        if (!link.send_frame(MsgType::AuxCapsResp, &resp, sizeof(resp), &rerr)) break;
+        if (resp.status == 0 && resp.n_gpus > 0 && !link.is_rdma()) {
+          std::string rdma_detail;
+          (void)link.try_upgrade_rdma(/*is_server=*/true, &rdma_detail);
+          std::fprintf(stderr, "[ds41-aux-worker] Active transport: %s\n", link.transport_detail().c_str());
+          std::fflush(stderr);
+        }
+        continue;
+      }
+
+      if (mt == MsgType::AuxLoadBegin) {
+        if (hdr.payload_bytes != sizeof(AuxLoadBeginMsg)) break;
+        AuxLoadBeginMsg lbm {};
+        if (!link.recv_payload(&lbm, sizeof(lbm), &rerr)) break;
+
+        sess.clear_vram();
+        sess.expert_dtype = static_cast<DType>(lbm.expert_dtype);
+        sess.dim = lbm.dim;
+        sess.inter_dim = lbm.inter_dim;
+        sess.n_layers = lbm.n_layers;
+        sess.n_experts = lbm.n_experts;
+        sess.max_slab_bytes = std::max<size_t>(
+            GpuExpertPool::slab_bytes_for_dtype(sess.expert_dtype),
+            static_cast<size_t>(lbm.max_slab_bytes));
+        sess.slab_stride = (sess.max_slab_bytes + 255ULL) & ~255ULL;
+        const size_t total_keys = static_cast<size_t>(sess.n_layers) * static_cast<size_t>(sess.n_experts);
+        sess.slot_gpu.assign(total_keys, -1);
+        sess.slot_ptr.assign(total_keys, nullptr);
+        sess.slot_dt.assign(total_keys, sess.expert_dtype);
+
+        const int ng = static_cast<int>(devs.size());
+        sess.gpus.resize(static_cast<size_t>(ng));
+        const bool need_vtq_raw = is_vtq_dtype(sess.expert_dtype);
+
+        std::atomic<bool> alloc_ok{true};
+        std::vector<std::thread> init_ths;
+        init_ths.reserve(static_cast<size_t>(ng));
+        for (int g = 0; g < ng; ++g) {
+          init_ths.emplace_back([&, g]() {
+            auto& w = sess.gpus[static_cast<size_t>(g)];
+            w.dev = devs[static_cast<size_t>(g)];
+            w.assigned_cap = std::max(0, lbm.assigned_per_gpu[g]);
+            w.next_slot = 0;
+            w.slab_stride = sess.slab_stride;
+            w.arena_bytes = 0;
+            w.next_byte_off = 0;
+            if (cudaSetDevice(w.dev) != cudaSuccess) {
+              alloc_ok.store(false, std::memory_order_relaxed);
+              return;
+            }
+            if (cudaStreamCreateWithFlags(&w.stream, cudaStreamNonBlocking) != cudaSuccess ||
+                cudaEventCreateWithFlags(&w.done_ev, cudaEventDisableTiming) != cudaSuccess) {
+              alloc_ok.store(false, std::memory_order_relaxed);
+              return;
+            }
+            if (aux_prof_cfg > 0) {
+              (void)cudaEventCreate(&w.prof_start_ev);
+              (void)cudaEventCreate(&w.prof_end_ev);
+            }
+            if (w.assigned_cap > 0) {
+              // Wave B.6: Variable per-expert byte-stride arena (+47% VTQ_T2 capacity on mixed-tier checkpoints!)
+              const size_t arena_b = (lbm.arena_bytes_per_gpu[g] > 0ULL)
+                                         ? static_cast<size_t>(lbm.arena_bytes_per_gpu[g])
+                                         : (static_cast<size_t>(w.assigned_cap) * sess.slab_stride);
+              w.arena_bytes = arena_b;
+              if (cudaMalloc(&w.vram_arena, arena_b) != cudaSuccess) {
+                alloc_ok.store(false, std::memory_order_relaxed);
+                return;
+              }
+              if (cudaStreamCreateWithFlags(&w.load_stream, cudaStreamNonBlocking) != cudaSuccess) {
+                alloc_ok.store(false, std::memory_order_relaxed);
+                return;
+              }
+              for (int b = 0; b < 2; ++b) {
+                if (cudaMallocHost(&w.h_load_stage[b], sess.max_slab_bytes) != cudaSuccess ||
+                    (need_vtq_raw && cudaMalloc(&w.d_load_raw[b], sess.max_slab_bytes) != cudaSuccess) ||
+                    cudaEventCreateWithFlags(&w.load_ev[b], cudaEventDisableTiming) != cudaSuccess) {
+                  alloc_ok.store(false, std::memory_order_relaxed);
+                  return;
+                }
+              }
+              if (!w.ensure_exec_caps(std::max(lbm.max_chunk, 64), 256, 384, sess.dim, sess.inter_dim)) {
+                alloc_ok.store(false, std::memory_order_relaxed);
+                return;
+              }
+            }
+          });
+        }
+        for (auto& th : init_ths) th.join();
+        if (alloc_ok.load() && !sess.ensure_rx_x(std::max(lbm.max_chunk, 64))) {
+          alloc_ok.store(false);
+        }
+
+        AuxLoadBeginAckMsg ack {alloc_ok.load() ? 0 : -1, 0};
+        if (!link.send_frame(MsgType::AuxLoadBeginAck, &ack, sizeof(ack), &rerr)) break;
+        if (!alloc_ok.load()) {
+          std::fprintf(stderr, "[ds41-aux-worker] Failed to allocate VRAM arenas for %d assigned experts\n",
+                       lbm.total_assigned);
+          sess.clear_vram();
+        }
+        continue;
+      }
+
+      if (mt == MsgType::AuxLoadSlab) {
+        if (hdr.payload_bytes < sizeof(AuxLoadSlabMeta)) break;
+        AuxLoadSlabMeta sm {};
+        if (!link.recv_payload(&sm, sizeof(sm), &rerr)) break;
+        if (hdr.payload_bytes != sizeof(AuxLoadSlabMeta) + sm.slab_bytes) {
+          std::fprintf(stderr, "[ds41-aux-worker] Slab frame length mismatch\n");
+          break;
+        }
+        if (sm.gpu_idx < 0 || sm.gpu_idx >= static_cast<int>(sess.gpus.size()) ||
+            sm.layer < 0 || sm.layer >= sess.n_layers ||
+            sm.expert < 0 || sm.expert >= sess.n_experts ||
+            sm.slab_bytes > sess.max_slab_bytes) {
+          std::fprintf(stderr, "[ds41-aux-worker] Out-of-bounds AuxLoadSlab (gpu=%d L%d E%d bytes=%llu)\n",
+                       sm.gpu_idx, sm.layer, sm.expert, static_cast<unsigned long long>(sm.slab_bytes));
+          break;
+        }
+        auto& w = sess.gpus[static_cast<size_t>(sm.gpu_idx)];
+        const size_t sb_al = (static_cast<size_t>(sm.slab_bytes) + 255ULL) & ~255ULL;
+        if (w.next_slot >= w.assigned_cap || w.vram_arena == nullptr ||
+            w.next_byte_off + sb_al > w.arena_bytes) {
+          std::fprintf(stderr, "[ds41-aux-worker] Overflow on worker GPU %d (off=%zu+%zu > %zu)\n",
+                       w.dev, w.next_byte_off, sb_al, w.arena_bytes);
+          break;
+        }
+        const int b = w.load_buf;
+        if (cudaSetDevice(w.dev) != cudaSuccess) {
+          std::fprintf(stderr, "[ds41-aux-worker] cudaSetDevice(%d) failed during AuxLoadSlab\n", w.dev);
+          break;
+        }
+        if (w.load_ev_pending[b]) {
+          cudaError_t qce = cudaEventQuery(w.load_ev[b]);
+          if (qce == cudaErrorNotReady) qce = cudaEventSynchronize(w.load_ev[b]);
+          w.load_ev_pending[b] = false;
+          if (qce != cudaSuccess) {
+            std::fprintf(stderr, "[ds41-aux-worker] CUDA load sync failed on GPU %d: %s\n", w.dev, cudaGetErrorString(qce));
+            break;
+          }
+        }
+        // Zero-copy direct recv straight into 2-slot double-buffered pinned host staging!
+        if (!link.recv_payload(w.h_load_stage[b], sm.slab_bytes, &rerr)) break;
+
+        uint8_t* dst = w.vram_arena + w.next_byte_off;
+        const DType sdt = static_cast<DType>(sm.slab_dtype);
+        cudaError_t lce = cudaSuccess;
+        if (is_vtq_dtype(sdt) && w.d_load_raw[b] != nullptr) {
+          lce = cudaMemcpyAsync(w.d_load_raw[b], w.h_load_stage[b], static_cast<size_t>(sm.slab_bytes),
+                                cudaMemcpyHostToDevice, w.load_stream);
+          if (lce == cudaSuccess) lce = cudaEventRecord(w.load_ev[b], w.load_stream);
+          if (lce == cudaSuccess) {
+            kern::launch_vtq_canon_to_qp_expert_sm70(sdt, w.d_load_raw[b], dst,
+                                                     sess.dim, sess.inter_dim, w.load_stream);
+            lce = cudaGetLastError();
+          }
+        } else {
+          lce = cudaMemcpyAsync(dst, w.h_load_stage[b], static_cast<size_t>(sm.slab_bytes),
+                                cudaMemcpyHostToDevice, w.load_stream);
+          if (lce == cudaSuccess) lce = cudaEventRecord(w.load_ev[b], w.load_stream);
+        }
+        if (lce != cudaSuccess) {
+          std::fprintf(stderr, "[ds41-aux-worker] CUDA upload failed on GPU %d (L%d E%d): %s\n",
+                       w.dev, sm.layer, sm.expert, cudaGetErrorString(lce));
+          break;
+        }
+        w.next_byte_off += sb_al;
+        ++w.next_slot;
+        w.load_ev_pending[b] = true;
+        w.load_buf ^= 1;
+
+        const size_t key = static_cast<size_t>(sm.layer) * static_cast<size_t>(sess.n_experts) +
+                           static_cast<size_t>(sm.expert);
+        sess.slot_gpu[key] = static_cast<int8_t>(sm.gpu_idx);
+        sess.slot_ptr[key] = dst;
+        sess.slot_dt[key] = sdt;
+        ++sess.loaded_count;
+        continue;
+      }
+
+      if (mt == MsgType::AuxLoadEnd) {
+        if (hdr.payload_bytes > 0) {
+          scratch_payload.resize(static_cast<size_t>(hdr.payload_bytes));
+          if (!link.recv_payload(scratch_payload.data(), hdr.payload_bytes, &rerr)) break;
+        }
+        bool load_sync_ok = true;
+        for (auto& w : sess.gpus) {
+          if (w.load_stream) {
+            if (cudaSetDevice(w.dev) != cudaSuccess ||
+                cudaStreamSynchronize(w.load_stream) != cudaSuccess ||
+                cudaGetLastError() != cudaSuccess) {
+              load_sync_ok = false;
+            }
+          }
+          w.free_load_staging();
+        }
+        std::fprintf(stderr, "[ds41-aux-worker] Loaded %d experts across %zu GPU(s) via %s (sync=%s):",
+                     sess.loaded_count, sess.gpus.size(), link.transport_name(), load_sync_ok ? "OK" : "FAIL");
+        for (const auto& w : sess.gpus) {
+          std::fprintf(stderr, " GPU%d=%d", w.dev, w.next_slot);
+        }
+        std::fprintf(stderr, "\n");
+        std::fflush(stderr);
+        AuxLoadAckMsg ack {load_sync_ok ? 0 : -1, sess.loaded_count, static_cast<int32_t>(sess.gpus.size()), 0};
+        if (!link.send_frame(MsgType::AuxLoadAck, &ack, sizeof(ack), &rerr)) break;
+        if (!load_sync_ok) break;
+        continue;
+      }
+
+      if (mt == MsgType::AuxExecReq) {
+        if (hdr.payload_bytes < sizeof(AuxExecReqMeta)) break;
+        const bool do_aux_prof = (aux_prof_cfg > 0);
+        const auto t_req0 = do_aux_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        AuxExecReqMeta rm {};
+        const uint16_t* x_pin_ptr = nullptr;
+        const AuxAssignDesc* descs_ptr = nullptr;
+        const int32_t* tok_ids_ptr = nullptr;
+        const float* tok_wts_ptr = nullptr;
+        size_t x_bytes = 0;
+
+        // Fast M <= 16 decode path: coalesce entire AuxExecReq into 1 single recv_payload directly into
+        // pinned cudaMallocHost staging (eliminates 4 extra recv/setsockopt calls + copies + vector resizes).
+        if (hdr.payload_bytes <= WorkerSession::kFastDecodeRxBytes && sess.h_rx_fast_pin != nullptr) {
+          if (!link.recv_payload(sess.h_rx_fast_pin, hdr.payload_bytes, &rerr)) break;
+          std::memcpy(&rm, sess.h_rx_fast_pin, sizeof(rm));
+          if (rm.layer < 0 || rm.layer >= sess.n_layers || rm.M < 0 || rm.n_assigns < 0 || rm.total_pairs < 0) {
+            std::fprintf(stderr, "[ds41-aux-worker] Invalid AuxExecReq metadata\n");
+            break;
+          }
+          const uint64_t xb64 = static_cast<uint64_t>(rm.M) * static_cast<uint64_t>(sess.dim) * sizeof(uint16_t);
+          const uint64_t db64 = static_cast<uint64_t>(rm.n_assigns) * sizeof(AuxAssignDesc);
+          const uint64_t tidb64 = static_cast<uint64_t>(rm.total_pairs) * sizeof(int32_t);
+          const uint64_t twb64 = static_cast<uint64_t>(rm.total_pairs) * sizeof(float);
+          if (hdr.payload_bytes != sizeof(AuxExecReqMeta) + xb64 + db64 + tidb64 + twb64) {
+            std::fprintf(stderr, "[ds41-aux-worker] AuxExecReq payload size mismatch\n");
+            break;
+          }
+          x_bytes = static_cast<size_t>(xb64);
+          const uint8_t* p_x = sess.h_rx_fast_pin + sizeof(AuxExecReqMeta);
+          const uint8_t* p_d = p_x + xb64;
+          const uint8_t* p_tid = p_d + db64;
+          const uint8_t* p_tw = p_tid + tidb64;
+          x_pin_ptr = reinterpret_cast<const uint16_t*>(p_x);
+          if ((xb64 & 7u) == 0u) {
+            descs_ptr = reinterpret_cast<const AuxAssignDesc*>(p_d);
+            tok_ids_ptr = reinterpret_cast<const int32_t*>(p_tid);
+            tok_wts_ptr = reinterpret_cast<const float*>(p_tw);
+          } else {
+            sess.rx_descs.resize(static_cast<size_t>(rm.n_assigns));
+            sess.rx_tok_ids.resize(static_cast<size_t>(rm.total_pairs));
+            sess.rx_tok_wts.resize(static_cast<size_t>(rm.total_pairs));
+            if (db64 > 0) std::memcpy(sess.rx_descs.data(), p_d, static_cast<size_t>(db64));
+            if (tidb64 > 0) std::memcpy(sess.rx_tok_ids.data(), p_tid, static_cast<size_t>(tidb64));
+            if (twb64 > 0) std::memcpy(sess.rx_tok_wts.data(), p_tw, static_cast<size_t>(twb64));
+            descs_ptr = sess.rx_descs.data();
+            tok_ids_ptr = sess.rx_tok_ids.data();
+            tok_wts_ptr = sess.rx_tok_wts.data();
+          }
+        } else {
+          if (!link.recv_payload(&rm, sizeof(rm), &rerr)) break;
+          if (rm.layer < 0 || rm.layer >= sess.n_layers || rm.M < 0 || rm.n_assigns < 0 || rm.total_pairs < 0) {
+            std::fprintf(stderr, "[ds41-aux-worker] Invalid AuxExecReq metadata\n");
+            break;
+          }
+          const uint64_t xb64 = static_cast<uint64_t>(rm.M) * static_cast<uint64_t>(sess.dim) * sizeof(uint16_t);
+          const uint64_t db64 = static_cast<uint64_t>(rm.n_assigns) * sizeof(AuxAssignDesc);
+          const uint64_t tidb64 = static_cast<uint64_t>(rm.total_pairs) * sizeof(int32_t);
+          const uint64_t twb64 = static_cast<uint64_t>(rm.total_pairs) * sizeof(float);
+          if (hdr.payload_bytes != sizeof(AuxExecReqMeta) + xb64 + db64 + tidb64 + twb64) {
+            std::fprintf(stderr, "[ds41-aux-worker] AuxExecReq payload size mismatch\n");
+            break;
+          }
+          x_bytes = static_cast<size_t>(xb64);
+          if (!sess.ensure_rx_x(rm.M)) break;
+          if (xb64 > 0 && !link.recv_payload(sess.h_rx_x_pin, xb64, &rerr)) break;
+          sess.rx_descs.resize(static_cast<size_t>(rm.n_assigns));
+          sess.rx_tok_ids.resize(static_cast<size_t>(rm.total_pairs));
+          sess.rx_tok_wts.resize(static_cast<size_t>(rm.total_pairs));
+          if (db64 > 0 && !link.recv_payload(sess.rx_descs.data(), db64, &rerr)) break;
+          if (tidb64 > 0 && !link.recv_payload(sess.rx_tok_ids.data(), tidb64, &rerr)) break;
+          if (twb64 > 0 && !link.recv_payload(sess.rx_tok_wts.data(), twb64, &rerr)) break;
+          x_pin_ptr = sess.h_rx_x_pin;
+          descs_ptr = sess.rx_descs.data();
+          tok_ids_ptr = sess.rx_tok_ids.data();
+          tok_wts_ptr = sess.rx_tok_wts.data();
+        }
+        const auto t_rx_done = do_aux_prof ? std::chrono::steady_clock::now() : t_req0;
+        const double rx_ms = do_aux_prof
+                                 ? std::chrono::duration<double, std::milli>(t_rx_done - t_req0).count()
+                                 : 0.0;
+
+        const int ng = static_cast<int>(sess.gpus.size());
+        struct GpuJobBucket {
+          std::vector<int> by_dt[kNumAuxBuckets];
+          int pair_cnt = 0;
+          int task_cnt = 0;
+        };
+        thread_local std::vector<GpuJobBucket> gpu_jobs;
+        gpu_jobs.resize(static_cast<size_t>(ng));
+        for (int g = 0; g < ng; ++g) {
+          gpu_jobs[static_cast<size_t>(g)].pair_cnt = 0;
+          gpu_jobs[static_cast<size_t>(g)].task_cnt = 0;
+          for (int di = 0; di < kNumAuxBuckets; ++di) gpu_jobs[static_cast<size_t>(g)].by_dt[di].clear();
+        }
+        const size_t loff = static_cast<size_t>(rm.layer) * static_cast<size_t>(sess.n_experts);
+        for (int i = 0; i < rm.n_assigns; ++i) {
+          const auto& desc = descs_ptr[i];
+          if (desc.expert < 0 || desc.expert >= sess.n_experts || desc.n_tok <= 0 ||
+              desc.tok_off < 0 || desc.tok_off + desc.n_tok > rm.total_pairs) continue;
+          const size_t key = loff + static_cast<size_t>(desc.expert);
+          const int g = static_cast<int>(sess.slot_gpu[key]);
+          if (g < 0 || g >= ng || sess.slot_ptr[key] == nullptr) continue;
+          auto& gj = gpu_jobs[static_cast<size_t>(g)];
+          gj.by_dt[aux_dtype_bucket(sess.slot_dt[key])].push_back(i);
+          gj.pair_cnt += desc.n_tok;
+          ++gj.task_cnt;
+        }
+
+        const size_t y_elems = static_cast<size_t>(rm.M) * static_cast<size_t>(sess.dim);
+        const size_t y_bytes = y_elems * sizeof(float);
+        int active_gpus[kMaxRemoteAuxGpus] = {};
+        int n_active = 0;
+        bool exec_ok = true;
+        std::string exec_err;
+
+        // Enforce primary precision policy strictly: strict/lossless session forbids FP16 return and W2 Q8!
+        if (sess.strict_lossless &&
+            ((rm.flags & (kAuxExecFlagReturnFp16 | kAuxExecFlagAllowW2Q8)) != 0u)) {
+          exec_ok = false;
+          exec_err = "AuxExecReq flags conflict with strict_lossless session policy";
+        }
+        const bool eff_w2_q8 = remote_aux_worker_effective_w2_q8(
+            sess.strict_lossless, rm.flags, get_runtime_w2_q8());
+
+        // Fan out to ALL active worker GPUs concurrently; ANY GPU allocation/copy/kernel error fails the entire RPC!
+        for (int g = 0; exec_ok && g < ng; ++g) {
+          const auto& gj = gpu_jobs[static_cast<size_t>(g)];
+          if (gj.task_cnt <= 0) continue;
+          auto& w = sess.gpus[static_cast<size_t>(g)];
+          int max_single_nt = 1;
+          for (int di = 0; di < kNumAuxBuckets; ++di) {
+            for (int ai : gj.by_dt[di]) {
+              if (descs_ptr[ai].n_tok > max_single_nt) max_single_nt = descs_ptr[ai].n_tok;
+            }
+          }
+          if (!w.ensure_exec_caps(rm.M, gj.pair_cnt, gj.task_cnt, sess.dim, sess.inter_dim, max_single_nt)) {
+            exec_ok = false;
+            exec_err = "GPU " + std::to_string(w.dev) + " ensure_exec_caps OOM (M=" + std::to_string(rm.M) +
+                       " pairs=" + std::to_string(gj.pair_cnt) + " tasks=" + std::to_string(gj.task_cnt) + ")";
+            break;
+          }
+
+          cudaError_t ce = cudaSetDevice(w.dev);
+          if (ce == cudaSuccess && do_aux_prof && w.prof_start_ev) {
+            (void)cudaEventRecord(w.prof_start_ev, w.stream);
+          }
+          if (ce == cudaSuccess) ce = cudaMemcpyAsync(w.d_x, x_pin_ptr, x_bytes, cudaMemcpyHostToDevice, w.stream);
+          if (ce == cudaSuccess) ce = cudaMemsetAsync(w.d_y, 0, y_bytes, w.stream);
+          if (ce != cudaSuccess) {
+            exec_ok = false;
+            exec_err = "GPU " + std::to_string(w.dev) + " input H2D/memset failed: " + cudaGetErrorString(ce);
+            break;
+          }
+
+          struct AuxSubBatch { int off = 0, cnt = 0, inter = 0, max_m = 1; };
+          std::vector<AuxSubBatch> dt_batches[kNumAuxBuckets];
+          struct AuxCublasItem { const uint8_t* slab = nullptr; int pair_off = 0; int n_tok = 0; };
+          std::vector<AuxCublasItem> cublas_vtq[kNumAuxBuckets];
+          const int vtq_cublas_min = kern::vtq_cublas_min_nt();
+          const int scr_cap = std::max(1, w.max_scratch_toks);
+          int pair_cur = 0;
+          int task_cur = 0;
+
+          for (int di = 0; di < kNumAuxBuckets; ++di) {
+            const auto& lst = gj.by_dt[di];
+            if (lst.empty()) continue;
+            auto& out_b = dt_batches[di];
+            const bool is_vtq_dt = is_vtq_dtype(kAuxBucketDtypes[di]);
+            int max_nt_dt = 0;
+            for (int ai : lst) {
+              const auto& d = descs_ptr[ai];
+              if (is_vtq_dt && vtq_cublas_min > 0 && d.n_tok >= vtq_cublas_min) {
+                const uint8_t* slab = sess.slot_ptr[loff + static_cast<size_t>(d.expert)];
+                std::memcpy(w.h_tok_ids_pin + pair_cur, tok_ids_ptr + d.tok_off,
+                            static_cast<size_t>(d.n_tok) * sizeof(int32_t));
+                std::memcpy(w.h_tok_wts_pin + pair_cur, tok_wts_ptr + d.tok_off,
+                            static_cast<size_t>(d.n_tok) * sizeof(float));
+                cublas_vtq[di].push_back({slab, pair_cur, d.n_tok});
+                pair_cur += d.n_tok;
+                continue;
+              }
+              if (d.n_tok > max_nt_dt) max_nt_dt = d.n_tok;
+            }
+            const int merge_cap = is_vtq_dt ? 2 : 4;
+            auto emit_sub = [&](auto&& pred) {
+              AuxSubBatch cur {task_cur, 0, 0, 1};
+              for (int ai : lst) {
+                const auto& d = descs_ptr[ai];
+                if (is_vtq_dt && vtq_cublas_min > 0 && d.n_tok >= vtq_cublas_min) continue;
+                if (!pred(d.n_tok)) continue;
+                if (cur.cnt > 0 && cur.inter + d.n_tok > scr_cap) {
+                  out_b.push_back(cur);
+                  cur = {task_cur, 0, 0, 1};
+                }
+                const uint8_t* slab = sess.slot_ptr[loff + static_cast<size_t>(d.expert)];
+                std::memcpy(w.h_tok_ids_pin + pair_cur, tok_ids_ptr + d.tok_off,
+                            static_cast<size_t>(d.n_tok) * sizeof(int32_t));
+                std::memcpy(w.h_tok_wts_pin + pair_cur, tok_wts_ptr + d.tok_off,
+                            static_cast<size_t>(d.n_tok) * sizeof(float));
+                w.h_tasks_pin[task_cur++] = {slab, pair_cur, d.n_tok, cur.inter};
+                pair_cur += d.n_tok;
+                cur.inter += d.n_tok;
+                if (d.n_tok > cur.max_m) cur.max_m = d.n_tok;
+                ++cur.cnt;
+              }
+              if (cur.cnt > 0) out_b.push_back(cur);
+            };
+            if (max_nt_dt >= 2 && max_nt_dt <= merge_cap) {
+              emit_sub([](int) { return true; });
+            } else if (is_vtq_dt) {
+              // Wave G: Full 4-bucket nt bucketing ({1}, {2..8}, {9..16}, {17+}) matching GpuExpertPool so nt=2..8
+              // uses MAX_NTILES=1 (STACK:0) instead of wasting HMMA slots in MAX_NTILES=4!
+              auto nt_bucket = [](int nt) -> int {
+                if (nt <= 1) return 0;
+                if (nt <= 8) return 1;
+                if (nt <= 16) return 2;
+                return 3;
+              };
+              for (int bk = 0; bk < 4; ++bk) {
+                emit_sub([&](int nt) { return nt_bucket(nt) == bk; });
+              }
+            } else {
+              emit_sub([](int nt) { return nt == 1; });
+              emit_sub([](int nt) { return nt != 1; });
+            }
+          }
+
+          if (pair_cur > 0) {
+            ce = cudaMemcpyAsync(w.d_tok_ids, w.h_tok_ids_pin, static_cast<size_t>(pair_cur) * sizeof(int32_t),
+                                 cudaMemcpyHostToDevice, w.stream);
+            if (ce == cudaSuccess) {
+              ce = cudaMemcpyAsync(w.d_tok_wts, w.h_tok_wts_pin, static_cast<size_t>(pair_cur) * sizeof(float),
+                                   cudaMemcpyHostToDevice, w.stream);
+            }
+          }
+          if (ce == cudaSuccess && task_cur > 0) {
+            ce = cudaMemcpyAsync(w.d_tasks, w.h_tasks_pin, static_cast<size_t>(task_cur) * sizeof(kern::HotExpertTask),
+                                 cudaMemcpyHostToDevice, w.stream);
+          }
+          if (ce != cudaSuccess) {
+            exec_ok = false;
+            exec_err = "GPU " + std::to_string(w.dev) + " task H2D failed: " + cudaGetErrorString(ce);
+            break;
+          }
+
+          bool vtq_prequant_done = false;
+          bool launch_ok = true;
+          for (int di = 0; di < kNumAuxBuckets && launch_ok; ++di) {
+            if (gj.by_dt[di].empty()) continue;
+            const DType dt = kAuxBucketDtypes[di];
+            if (!is_vtq_dtype(dt) || !vtq_prequant_done) {
+              if (!kern::launch_moe_prequant_x_sm70(w.d_x, rm.M, sess.dim, dt, w.stream)) {
+                launch_ok = false;
+                break;
+              }
+              if (is_vtq_dtype(dt)) vtq_prequant_done = true;
+            }
+            for (const auto& sb : dt_batches[di]) {
+              if (sb.cnt <= 0) continue;
+              if (!kern::launch_moe_experts_batched_sm70(
+                      w.d_x, w.d_tok_ids, w.d_tok_wts,
+                      w.d_tasks + sb.off, sb.cnt, sb.max_m, dt,
+                      w.d_y, w.d_scratch_inter, sess.dim, sess.inter_dim,
+                      Config::kSwigluLimit, w.stream, sb.inter, 0,
+                      eff_w2_q8 ? 1 : 0)) {
+                launch_ok = false;
+                break;
+              }
+            }
+            for (const auto& ci : cublas_vtq[di]) {
+              if (!kern::launch_moe_expert_prequant_vtq_sm70(
+                      w.d_tok_ids + ci.pair_off, w.d_tok_wts + ci.pair_off, ci.n_tok,
+                      ci.slab, dt, w.d_y, w.d_scratch_inter,
+                      sess.dim, sess.inter_dim, Config::kSwigluLimit, w.stream)) {
+                launch_ok = false;
+                break;
+              }
+            }
+          }
+          ce = cudaGetLastError();
+          if (!launch_ok && ce == cudaSuccess) ce = cudaErrorLaunchFailure;
+          if (ce == cudaSuccess) ce = cudaMemcpyAsync(w.h_y_pin, w.d_y, y_bytes, cudaMemcpyDeviceToHost, w.stream);
+          if (ce == cudaSuccess && do_aux_prof && w.prof_end_ev) {
+            (void)cudaEventRecord(w.prof_end_ev, w.stream);
+          }
+          if (ce == cudaSuccess) ce = cudaEventRecord(w.done_ev, w.stream);
+          if (ce != cudaSuccess) {
+            exec_ok = false;
+            exec_err = "GPU " + std::to_string(w.dev) + " kernel/scratch/D2H/event failed: " + cudaGetErrorString(ce);
+            (void)cudaStreamSynchronize(w.stream);
+            break;
+          }
+          active_gpus[n_active++] = g;
+        }
+
+        // Wait & deterministically AVX2-sum partial outputs from all active GPUs.
+        // For M <= 16 decode, spin-poll cudaEventQuery (up to 2 ms) to avoid ~15-30 us CUDA driver wake latency.
+        const bool fast_decode = (rm.M <= 16);
+        auto wait_gpu_ev = [&](WorkerGpuCtx& wg, cudaError_t* out_ce) -> bool {
+          cudaError_t ce = cudaSetDevice(wg.dev);
+          if (ce != cudaSuccess) {
+            if (out_ce) *out_ce = ce;
+            return false;
+          }
+          if (fast_decode) {
+            const auto wt0 = std::chrono::steady_clock::now();
+            int iter = 0;
+            while (true) {
+              ce = cudaEventQuery(wg.done_ev);
+              if (ce == cudaSuccess) {
+                if (out_ce) *out_ce = cudaSuccess;
+                return true;
+              }
+              if (ce != cudaErrorNotReady) {
+                if (out_ce) *out_ce = ce;
+                return false;
+              }
+              cpu_pause_hint();
+              if ((++iter & 255) == 0) {
+                if (std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - wt0)
+                        .count() > 2000) {
+                  ce = cudaEventSynchronize(wg.done_ev);
+                  if (out_ce) *out_ce = ce;
+                  return ce == cudaSuccess;
+                }
+              }
+            }
+          }
+          ce = cudaEventSynchronize(wg.done_ev);
+          if (out_ce) *out_ce = ce;
+          return ce == cudaSuccess;
+        };
+
+        if (!exec_ok) {
+          for (int ai = 0; ai < n_active; ++ai) {
+            cudaError_t dummy = cudaSuccess;
+            (void)wait_gpu_ev(sess.gpus[static_cast<size_t>(active_gpus[ai])], &dummy);
+          }
+          std::fprintf(stderr, "[ds41-aux-worker] AuxExecReq failed on L%d: %s\n", rm.layer, exec_err.c_str());
+          std::fflush(stderr);
+          AuxExecRespMeta err_m {-1, rm.M, 0u, 0u};
+          if (!link.send_frame(MsgType::AuxExecResp, &err_m, sizeof(err_m), &rerr)) break;
+          continue;
+        }
+
+        const float* send_f32_ptr = nullptr;
+        double sum_ms = 0.0;
+        float gpu_ev_ms[kMaxRemoteAuxGpus] = {};
+        if (n_active == 0) {
+          sess.tx_y_f32.assign(y_elems, 0.0f);
+          send_f32_ptr = sess.tx_y_f32.data();
+        } else if (n_active == 1) {
+          auto& w0 = sess.gpus[static_cast<size_t>(active_gpus[0])];
+          cudaError_t wce = cudaSuccess;
+          if (!wait_gpu_ev(w0, &wce)) {
+            exec_ok = false;
+            exec_err = "GPU " + std::to_string(w0.dev) + " event sync failed: " + cudaGetErrorString(wce);
+          } else {
+            if (do_aux_prof && w0.prof_start_ev && w0.prof_end_ev) {
+              (void)cudaEventElapsedTime(&gpu_ev_ms[active_gpus[0]], w0.prof_start_ev, w0.prof_end_ev);
+            }
+            send_f32_ptr = w0.h_y_pin;
+          }
+        } else {
+          // Wave G + G.2: Sort active GPUs by ascending pair_cnt (tie-break task_cnt) so lighter 16GB V100s
+          // are waited & accumulated FIRST while heavier 32GB V100 finishes computing.
+          // Accumulate in-place directly into the lightest GPU's pinned `h_y_pin` (zero 40 MiB memcpy!)
+          // using multi-threaded AVX2 (`vec_add_f32_avx2_mt`) for large prefill payloads!
+          std::sort(active_gpus, active_gpus + n_active, [&](int ga, int gb) {
+            const auto& ja = gpu_jobs[static_cast<size_t>(ga)];
+            const auto& jb = gpu_jobs[static_cast<size_t>(gb)];
+            if (ja.pair_cnt != jb.pair_cnt) return ja.pair_cnt < jb.pair_cnt;
+            if (ja.task_cnt != jb.task_cnt) return ja.task_cnt < jb.task_cnt;
+            return ga < gb;
+          });
+          float* acc_ptr = nullptr;
+          for (int ai = 0; ai < n_active; ++ai) {
+            const int gidx = active_gpus[ai];
+            auto& wg = sess.gpus[static_cast<size_t>(gidx)];
+            cudaError_t wce = cudaSuccess;
+            if (!wait_gpu_ev(wg, &wce)) {
+              exec_ok = false;
+              if (exec_err.empty()) {
+                exec_err = "GPU " + std::to_string(wg.dev) + " event sync failed: " + cudaGetErrorString(wce);
+              }
+              continue;
+            }
+            if (!exec_ok) continue;
+            if (do_aux_prof && wg.prof_start_ev && wg.prof_end_ev) {
+              (void)cudaEventElapsedTime(&gpu_ev_ms[gidx], wg.prof_start_ev, wg.prof_end_ev);
+            }
+            if (ai == 0) {
+              acc_ptr = wg.h_y_pin;
+            } else {
+              const auto ts0 = do_aux_prof ? std::chrono::steady_clock::now() : t_req0;
+              vec_add_f32_avx2_mt(acc_ptr, wg.h_y_pin, y_elems);
+              if (do_aux_prof) {
+                sum_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+              }
+            }
+          }
+          send_f32_ptr = acc_ptr;
+        }
+
+        if (!exec_ok) {
+          std::fprintf(stderr, "[ds41-aux-worker] AuxExecReq sync failed on L%d: %s\n", rm.layer, exec_err.c_str());
+          std::fflush(stderr);
+          AuxExecRespMeta err_m {-1, rm.M, 0u, 0u};
+          if (!link.send_frame(MsgType::AuxExecResp, &err_m, sizeof(err_m), &rerr)) break;
+          continue;
+        }
+
+        // Overflow-proof FP16 return guard (+ VXDS_REMOTE_AUX_FP32=1 override):
+        // Transparently return exact FP32 if any element has !isfinite(v) || |v| > 32768.0f!
+        const auto t_tx0 = do_aux_prof ? std::chrono::steady_clock::now() : t_req0;
+        const bool req_fp16 = ((rm.flags & kAuxExecFlagReturnFp16) != 0u);
+        const bool req_strict = sess.strict_lossless || ((rm.flags & kAuxExecFlagStrictLossless) != 0u);
+        const bool want_fp16 = req_fp16 && !req_strict && !worker_force_fp32 && fp32_safe_for_fp16(send_f32_ptr, y_elems);
+        AuxExecRespMeta resp_m {0, rm.M, want_fp16 ? 1u : 0u, 0u};
+        if (want_fp16) {
+          sess.tx_y_f16.resize(y_elems);
+          vec_f32_to_f16_avx2(send_f32_ptr, sess.tx_y_f16.data(), y_elems);
+          const void* ptrs[2] = {&resp_m, sess.tx_y_f16.data()};
+          const uint64_t lens[2] = {sizeof(resp_m), y_elems * sizeof(uint16_t)};
+          if (!link.send_frame_iov(MsgType::AuxExecResp, ptrs, lens, 2, &rerr)) break;
+        } else {
+          const void* ptrs[2] = {&resp_m, send_f32_ptr};
+          const uint64_t lens[2] = {sizeof(resp_m), y_bytes};
+          if (!link.send_frame_iov(MsgType::AuxExecResp, ptrs, lens, 2, &rerr)) break;
+        }
+        if (do_aux_prof) {
+          const auto t_tx1 = std::chrono::steady_clock::now();
+          const double tx_ms = std::chrono::duration<double, std::milli>(t_tx1 - t_tx0).count();
+          const double tot_ms = std::chrono::duration<double, std::milli>(t_tx1 - t_req0).count();
+          if (rm.layer == 0) {
+            prof_tot_rx_ms = 0.0;
+            for (int g = 0; g < ng; ++g) prof_tot_gpu_ms[g] = 0.0;
+            prof_tot_sum_ms = 0.0;
+            prof_tot_tx_ms = 0.0;
+            prof_tot_wall_ms = 0.0;
+            prof_tot_layers = 0;
+          }
+          prof_tot_rx_ms += rx_ms;
+          for (int g = 0; g < ng; ++g) prof_tot_gpu_ms[g] += static_cast<double>(gpu_ev_ms[g]);
+          prof_tot_sum_ms += sum_ms;
+          prof_tot_tx_ms += tx_ms;
+          prof_tot_wall_ms += tot_ms;
+          ++prof_tot_layers;
+
+          const bool print_layer =
+              (aux_prof_cfg > 1)
+                  ? ((sess_execs % static_cast<uint64_t>(aux_prof_cfg)) == 0ULL)
+                  : ((rm.M >= 64)
+                         ? (rm.layer == 0 || rm.layer == 1 || rm.layer == 10 || rm.layer == 20 ||
+                            rm.layer == 30 || rm.layer == sess.n_layers - 1)
+                         : ((sess_execs % 40ULL) == 0ULL));
+          if (print_layer) {
+            std::fprintf(stderr, "[aux-prof] L%02d (M=%d pairs=%d fp16=%d): rx=%.2fms gpu=[",
+                         rm.layer, rm.M, rm.total_pairs, want_fp16 ? 1 : 0, rx_ms);
+            for (int g = 0; g < ng; ++g) {
+              std::fprintf(stderr, "%s%.2f", (g > 0) ? "," : "", static_cast<double>(gpu_ev_ms[g]));
+            }
+            std::fprintf(stderr, "]ms sum=%.2fms tx=%.2fms | tot=%.2fms\n", sum_ms, tx_ms, tot_ms);
+          }
+          if (rm.M >= 64 && rm.layer == sess.n_layers - 1 && prof_tot_layers > 0) {
+            std::fprintf(stderr, "[aux-prof] TOTAL (%d layers M=%d): rx=%.1fms gpu=[",
+                         prof_tot_layers, rm.M, prof_tot_rx_ms);
+            for (int g = 0; g < ng; ++g) {
+              std::fprintf(stderr, "%s%.1f", (g > 0) ? "," : "", prof_tot_gpu_ms[g]);
+            }
+            std::fprintf(stderr, "]ms sum=%.1fms tx=%.1fms | wall=%.1fms\n",
+                         prof_tot_sum_ms, prof_tot_tx_ms, prof_tot_wall_ms);
+            std::fflush(stderr);
+          }
+        }
+        ++sess_execs;
+        continue;
+      }
+
+      std::fprintf(stderr, "[ds41-aux-worker] Unexpected message type %u; closing session\n", hdr.type);
+      break;
+    }
+
+    sess.clear_vram();
+    link.close_client();
+    if (cfg.once) break;
+  }
+
+  link.close();
+  return true;
+}
+
+// =================================================================================================
+// Master RemoteAuxClient (persistent low-latency I/O thread!)
+// =================================================================================================
+
+struct RemoteAuxClient::Impl {
+  QsfpLink link;
+  RemoteAuxCaps caps{};
+  RemoteAuxStats stats{};
+  std::string peer_label;
+  DType expert_dtype = DType::VTQ_T3;
+  int dim = Config::kDim;
+  int inter_dim = Config::kMoeInterDim;
+  int max_chunk = 512;
+  int loaded_experts = 0;
+  bool ready = false;
+  bool strict_lossless = false;
+  bool allow_w2_q8 = false;
+  bool force_fp32 = false;
+  int rpc_timeout_ms = remote_aux_timeout_ms_env();
+  bool pending_error = false;
+  std::string pending_err_msg;
+
+  // Persistent I/O worker thread state (mirrors CpuDispatchThread's ~1 us spin-wake!)
+  std::thread io_thread;
+  std::mutex mu;
+  std::condition_variable cv;
+  std::mutex done_mu;
+  std::condition_variable done_cv;
+  std::atomic<int> sleeping{0};
+  std::atomic<bool> stop{false};
+  alignas(64) std::atomic<uint64_t> epoch{0};
+  alignas(64) std::atomic<uint64_t> done_ep{0};
+  uint64_t launched_ep = 0;
+  int spin_us = 50000;
+  bool inflight = false;
+
+  // Current request/response buffers owned by client
+  int req_layer = 0;
+  int req_M = 0;
+  bool req_return_fp16 = false;
+  const uint16_t* req_x_fp16 = nullptr;
+  std::vector<AuxAssignDesc> tx_descs;
+  std::vector<int32_t> tx_tok_ids;
+  std::vector<float> tx_tok_wts;
+
+  AuxExecRespMeta rx_meta{};
+  std::vector<uint8_t> rx_y_buf;
+  bool io_ok = true;
+  std::string io_err;
+
+  void start_io_thread() {
+    if (io_thread.joinable()) return;
+    stop.store(false, std::memory_order_relaxed);
+    epoch.store(0, std::memory_order_relaxed);
+    done_ep.store(0, std::memory_order_relaxed);
+    launched_ep = 0;
+    if (const char* e = std::getenv("VXDS_CPU_SPIN_MS")) {
+      const int ms = std::atoi(e);
+      if (ms >= 0 && ms <= 500) spin_us = ms * 1000;
+    }
+    io_thread = std::thread([this]() { io_loop(); });
+  }
+
+  void stop_io_thread() {
+    if (!io_thread.joinable()) return;
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      stop.store(true, std::memory_order_release);
+      epoch.fetch_add(1, std::memory_order_acq_rel);
+    }
+    // Interrupt any blocked TCP/RDMA send or recv BEFORE joining io_thread to prevent shutdown deadlock.
+    link.interrupt();
+    cv.notify_one();
+    io_thread.join();
+    {
+      std::lock_guard<std::mutex> dlk(done_mu);
+      done_ep.store(launched_ep, std::memory_order_release);
+    }
+    done_cv.notify_all();
+    inflight = false;
+  }
+
+  void io_loop() {
+    uint64_t my_ep = 0;
+    while (true) {
+      uint64_t cur = epoch.load(std::memory_order_acquire);
+      if (cur == my_ep && !stop.load(std::memory_order_acquire)) {
+        if (spin_us > 0) {
+          const auto t0 = std::chrono::steady_clock::now();
+          int it = 0;
+          while ((cur = epoch.load(std::memory_order_acquire)) == my_ep && !stop.load(std::memory_order_acquire)) {
+            cpu_pause_hint();
+            if ((++it & 255) == 0) {
+              if (std::chrono::duration_cast<std::chrono::microseconds>(
+                      std::chrono::steady_clock::now() - t0).count() >= spin_us) {
+                break;
+              }
+            }
+          }
+        }
+        if (cur == my_ep && !stop.load(std::memory_order_acquire)) {
+          std::unique_lock<std::mutex> lk(mu);
+          sleeping.fetch_add(1, std::memory_order_seq_cst);
+          cv.wait(lk, [&]() {
+            return stop.load(std::memory_order_seq_cst) || epoch.load(std::memory_order_seq_cst) != my_ep;
+          });
+          sleeping.fetch_sub(1, std::memory_order_seq_cst);
+          cur = epoch.load(std::memory_order_acquire);
+        }
+      }
+      if (stop.load(std::memory_order_acquire)) return;
+      my_ep = cur;
+
+      io_ok = true;
+      io_err.clear();
+      AuxExecReqMeta rm {};
+      rm.layer = req_layer;
+      rm.M = req_M;
+      rm.n_assigns = static_cast<int32_t>(tx_descs.size());
+      rm.total_pairs = static_cast<int32_t>(tx_tok_ids.size());
+      rm.flags = remote_aux_build_exec_flags(strict_lossless, force_fp32, allow_w2_q8, req_M);
+
+      const uint64_t x_bytes = static_cast<uint64_t>(req_M) * static_cast<uint64_t>(dim) * sizeof(uint16_t);
+      const uint64_t d_bytes = static_cast<uint64_t>(tx_descs.size()) * sizeof(AuxAssignDesc);
+      const uint64_t tid_bytes = static_cast<uint64_t>(tx_tok_ids.size()) * sizeof(int32_t);
+      const uint64_t tw_bytes = static_cast<uint64_t>(tx_tok_wts.size()) * sizeof(float);
+      const void* ptrs[5] = {&rm, req_x_fp16, tx_descs.data(), tx_tok_ids.data(), tx_tok_wts.data()};
+      const uint64_t lens[5] = {sizeof(rm), x_bytes, d_bytes, tid_bytes, tw_bytes};
+
+      const int tmo = rpc_timeout_ms;
+      const auto rpc_t0 = std::chrono::steady_clock::now();
+      auto rem_tmo_ms = [&]() -> int {
+        if (tmo < 0) return -1;
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - rpc_t0)
+                                 .count();
+        return static_cast<int>(std::max<int64_t>(0, static_cast<int64_t>(tmo) - elapsed));
+      };
+
+      link.set_io_timeout_ms(tmo);
+      if (!link.send_frame_iov(MsgType::AuxExecReq, ptrs, lens, 5, &io_err)) {
+        io_ok = false;
+      } else {
+        stats.tx_bytes += sizeof(FrameHeader) + sizeof(rm) + x_bytes + d_bytes + tid_bytes + tw_bytes;
+        FrameHeader hdr {};
+        link.set_io_timeout_ms(rem_tmo_ms());
+        if (!link.recv_header(&hdr, &io_err)) {
+          io_ok = false;
+        } else if (static_cast<MsgType>(hdr.type) != MsgType::AuxExecResp || hdr.payload_bytes < sizeof(AuxExecRespMeta)) {
+          io_ok = false;
+          io_err = "Unexpected response from remote aux worker";
+        } else {
+          // Coalesce AuxExecRespMeta + output tensor into 1 single recv_payload!
+          rx_y_buf.resize(static_cast<size_t>(hdr.payload_bytes));
+          link.set_io_timeout_ms(rem_tmo_ms());
+          if (!link.recv_payload(rx_y_buf.data(), hdr.payload_bytes, &io_err)) {
+            io_ok = false;
+          } else {
+            std::memcpy(&rx_meta, rx_y_buf.data(), sizeof(rx_meta));
+            stats.rx_bytes += sizeof(FrameHeader) + hdr.payload_bytes;
+          }
+        }
+      }
+      {
+        std::lock_guard<std::mutex> dlk(done_mu);
+        done_ep.store(my_ep, std::memory_order_release);
+      }
+      done_cv.notify_one();
+    }
+  }
+};
+
+RemoteAuxClient::RemoteAuxClient() : impl_(std::make_unique<Impl>()) {}
+RemoteAuxClient::~RemoteAuxClient() { shutdown(); }
+
+void RemoteAuxClient::shutdown() {
+  if (!impl_) return;
+  impl_->stop_io_thread();
+  impl_->link.close();
+  impl_->ready = false;
+  impl_->loaded_experts = 0;
+  impl_->pending_error = false;
+  impl_->pending_err_msg.clear();
+  impl_->stats.transport_name = "TCP";
+}
+
+void RemoteAuxClient::set_rpc_timeout_ms(int timeout_ms) {
+  if (!impl_) return;
+  impl_->rpc_timeout_ms = timeout_ms;
+  impl_->link.set_io_timeout_ms(timeout_ms);
+}
+
+int RemoteAuxClient::rpc_timeout_ms() const {
+  return impl_ ? impl_->rpc_timeout_ms : 30000;
+}
+
+void RemoteAuxClient::set_strict_lossless(bool strict) {
+  if (!impl_) return;
+  impl_->strict_lossless = strict;
+  if (strict) impl_->allow_w2_q8 = false;
+  impl_->force_fp32 = strict || remote_aux_force_fp32_env();
+}
+
+bool RemoteAuxClient::strict_lossless() const {
+  return impl_ && impl_->strict_lossless;
+}
+
+void RemoteAuxClient::set_allow_w2_q8(bool allow) {
+  if (!impl_) return;
+  impl_->allow_w2_q8 = (!impl_->strict_lossless) && allow;
+}
+
+bool RemoteAuxClient::allow_w2_q8() const {
+  return impl_ && impl_->allow_w2_q8;
+}
+
+bool RemoteAuxClient::is_connected() const { return impl_ && impl_->link.is_connected(); }
+bool RemoteAuxClient::is_ready() const { return impl_ && impl_->ready; }
+bool RemoteAuxClient::is_rdma() const { return impl_ && impl_->link.is_rdma(); }
+const char* RemoteAuxClient::transport_name() const { return impl_ ? impl_->link.transport_name() : "TCP"; }
+const RemoteAuxCaps& RemoteAuxClient::caps() const { return impl_->caps; }
+int RemoteAuxClient::loaded_experts() const { return impl_ ? impl_->loaded_experts : 0; }
+const std::string& RemoteAuxClient::peer_label() const { return impl_->peer_label; }
+const RemoteAuxStats& RemoteAuxClient::stats() const { return impl_->stats; }
+
+bool RemoteAuxClient::connect_and_probe(const std::string& host, uint16_t port,
+                                        DType expert_dtype, int dim, int inter_dim, int max_chunk,
+                                        std::string* err) {
+  shutdown();
+  impl_->peer_label = host + ":" + std::to_string(port);
+  impl_->expert_dtype = expert_dtype;
+  impl_->dim = dim;
+  impl_->inter_dim = inter_dim;
+  impl_->max_chunk = max_chunk;
+
+  const int conn_tmo = (impl_->rpc_timeout_ms > 0) ? std::min(15000, impl_->rpc_timeout_ms) : 15000;
+  if (!impl_->link.connect_to(host, port, conn_tmo, err)) return false;
+  impl_->link.set_io_timeout_ms(impl_->rpc_timeout_ms);
+
+  const uint32_t hello_flags = impl_->strict_lossless ? kAuxHelloFlagStrictLossless : 0u;
+  AuxHelloReq req {kAuxProtocolVer, static_cast<uint32_t>(expert_dtype), dim, inter_dim, max_chunk, hello_flags};
+  if (!impl_->link.send_frame(MsgType::AuxHello, &req, sizeof(req), err)) {
+    shutdown();
+    return false;
+  }
+  MsgType mt {};
+  std::vector<uint8_t> payload;
+  if (!impl_->link.recv_frame(&mt, &payload, err) || mt != MsgType::AuxCapsResp ||
+      payload.size() != sizeof(AuxCapsRespMsg)) {
+    if (err && err->empty()) *err = "Invalid AuxCapsResp from remote worker " + impl_->peer_label;
+    shutdown();
+    return false;
+  }
+  AuxCapsRespMsg resp {};
+  std::memcpy(&resp, payload.data(), sizeof(resp));
+  if (resp.status != 0 || resp.n_gpus <= 0 || resp.n_gpus > kMaxRemoteAuxGpus) {
+    if (err) *err = "Remote worker " + impl_->peer_label + " reported invalid GPU capabilities";
+    shutdown();
+    return false;
+  }
+  impl_->caps = RemoteAuxCaps{};
+  impl_->caps.n_gpus = resp.n_gpus;
+  for (int i = 0; i < resp.n_gpus; ++i) {
+    impl_->caps.sm_arch[i] = resp.sm_arch[i];
+    impl_->caps.free_bytes[i] = resp.free_bytes[i];
+    impl_->caps.total_bytes[i] = resp.total_bytes[i];
+    impl_->caps.max_slots[i] = resp.max_slots[i];
+  }
+  std::string rdma_detail;
+  (void)impl_->link.try_upgrade_rdma(/*is_server=*/false, &rdma_detail);
+  impl_->stats.transport_name = impl_->link.transport_name();
+  impl_->force_fp32 = impl_->strict_lossless || remote_aux_force_fp32_env();
+  impl_->tx_descs.reserve(384);
+  impl_->tx_tok_ids.reserve(512);
+  impl_->tx_tok_wts.reserve(512);
+  impl_->rx_y_buf.reserve(sizeof(AuxExecRespMeta) + 16ULL * static_cast<size_t>(dim) * sizeof(float));
+  return true;
+}
+
+bool RemoteAuxClient::load_experts(const VxdsShard& shard, int l_begin, int l_end,
+                                   DType expert_dtype, const std::vector<int8_t>& remote_gpu_of_expert,
+                                   std::string* err) {
+  if (!is_connected()) {
+    if (err) *err = "RemoteAuxClient not connected";
+    return false;
+  }
+  impl_->link.set_io_timeout_ms(impl_->rpc_timeout_ms);
+  const int n_layers = l_end - l_begin;
+  const int n_experts = Config::kNumRoutedExperts;
+  if (remote_gpu_of_expert.size() != static_cast<size_t>(n_layers) * static_cast<size_t>(n_experts)) {
+    if (err) *err = "remote_gpu_of_expert size mismatch";
+    return false;
+  }
+
+  struct SendItem {
+    int gpu_idx = 0;
+    int layer = 0;
+    int expert = 0;
+    DType dt = DType::VTQ_T3;
+    int kind = 0;  // 0=PackedVxds, 1=VtqCanonical, 2=RawSafetensorsFp4
+    const uint8_t* w1 = nullptr;
+    const uint8_t* w3 = nullptr;
+    const uint8_t* w2 = nullptr;
+    const uint8_t* s1 = nullptr;
+    const uint8_t* s3 = nullptr;
+    const uint8_t* s2 = nullptr;
+    size_t slab_bytes = 0;
+  };
+
+  AuxLoadBeginMsg lbm {};
+  lbm.expert_dtype = static_cast<uint32_t>(expert_dtype);
+  lbm.dim = impl_->dim;
+  lbm.inter_dim = impl_->inter_dim;
+  lbm.n_layers = n_layers;
+  lbm.n_experts = n_experts;
+  lbm.max_chunk = impl_->max_chunk;
+
+  std::vector<SendItem> items;
+  items.reserve(5000);
+  const size_t sz_mx4 = GpuExpertPool::slab_bytes_for_dtype(DType::MXFP4_BLK32);
+
+  for (int l = l_begin; l < l_end; ++l) {
+    const std::string prefix = "layers." + std::to_string(l) + ".ffn.experts.";
+    const size_t loff = static_cast<size_t>(l - l_begin) * static_cast<size_t>(n_experts);
+    for (int e = 0; e < n_experts; ++e) {
+      const int rg = static_cast<int>(remote_gpu_of_expert[loff + static_cast<size_t>(e)]);
+      if (rg < 0) continue;
+      if (rg >= impl_->caps.n_gpus) {
+        if (err) *err = "Remote GPU index out of range in waterfill";
+        return false;
+      }
+      const std::string base = prefix + std::to_string(e);
+      SendItem it {};
+      it.gpu_idx = rg;
+      it.layer = l - l_begin;
+      it.expert = e;
+      if (const TensorView* tv_p = shard.find(base + ".packed")) {
+        it.kind = 0;
+        it.dt = tv_p->dtype;
+        it.w1 = tv_p->ptr;
+        it.slab_bytes = tv_p->nbytes;
+      } else {
+        const TensorView* tv_w1 = shard.find(base + ".w1.weight");
+        const TensorView* tv_w3 = shard.find(base + ".w3.weight");
+        const TensorView* tv_w2 = shard.find(base + ".w2.weight");
+        if (!tv_w1 || !tv_w3 || !tv_w2) {
+          if (err) *err = "Missing expert tensors for remote aux " + base;
+          return false;
+        }
+        if (is_vtq_dtype(tv_w1->dtype)) {
+          if (tv_w3->dtype != tv_w1->dtype || tv_w2->dtype != tv_w1->dtype) {
+            if (err) {
+              *err = "Mismatched VTQ tier across w1/w2/w3 for remote aux " + base + " (" +
+                     VxdsShard::dtype_name(tv_w1->dtype) + "/" +
+                     VxdsShard::dtype_name(tv_w2->dtype) + "/" +
+                     VxdsShard::dtype_name(tv_w3->dtype) + ")";
+            }
+            return false;
+          }
+          const size_t sz_one = static_cast<size_t>(Config::kMoeInterDim) *
+                                static_cast<size_t>(Config::kDim / 128) *
+                                vtq_block_bytes_for(tv_w1->dtype);
+          if (tv_w1->nbytes != sz_one || tv_w3->nbytes != sz_one || tv_w2->nbytes != sz_one) {
+            if (err) *err = "VTQ expert tensor byte mismatch for remote aux " + base;
+            return false;
+          }
+          it.kind = 1;
+          it.dt = tv_w1->dtype;
+          it.w1 = tv_w1->ptr;
+          it.w3 = tv_w3->ptr;
+          it.w2 = tv_w2->ptr;
+          it.slab_bytes = 3ULL * sz_one;
+        } else if (tv_w1->dtype == DType::FP4_E2M1_X2) {
+          if (tv_w3->dtype != DType::FP4_E2M1_X2 || tv_w2->dtype != DType::FP4_E2M1_X2) {
+            if (err) {
+              *err = "Mismatched FP4 dtype across w1/w2/w3 for remote aux " + base + " (" +
+                     VxdsShard::dtype_name(tv_w1->dtype) + "/" +
+                     VxdsShard::dtype_name(tv_w2->dtype) + "/" +
+                     VxdsShard::dtype_name(tv_w3->dtype) + ")";
+            }
+            return false;
+          }
+          const TensorView* tv_s1 = shard.find(base + ".w1.scale");
+          const TensorView* tv_s3 = shard.find(base + ".w3.scale");
+          const TensorView* tv_s2 = shard.find(base + ".w2.scale");
+          if (!tv_s1 || !tv_s3 || !tv_s2) {
+            if (err) *err = "Missing scale tensors for remote aux " + base;
+            return false;
+          }
+          const size_t n_blks_one = static_cast<size_t>(Config::kMoeInterDim) * static_cast<size_t>(Config::kDim / 32);
+          if (tv_w1->nbytes != n_blks_one * 16 || tv_w3->nbytes != n_blks_one * 16 || tv_w2->nbytes != n_blks_one * 16 ||
+              tv_s1->nbytes != n_blks_one || tv_s3->nbytes != n_blks_one || tv_s2->nbytes != n_blks_one) {
+            if (err) *err = "Raw FP4/UE8M0 expert byte mismatch for remote aux " + base;
+            return false;
+          }
+          it.kind = 2;
+          it.dt = DType::MXFP4_BLK32;
+          it.w1 = tv_w1->ptr;
+          it.w3 = tv_w3->ptr;
+          it.w2 = tv_w2->ptr;
+          it.s1 = tv_s1->ptr;
+          it.s3 = tv_s3->ptr;
+          it.s2 = tv_s2->ptr;
+          it.slab_bytes = sz_mx4;
+        } else {
+          if (err) *err = "Unsupported expert dtype for remote aux " + base;
+          return false;
+        }
+      }
+      ++lbm.assigned_per_gpu[rg];
+      ++lbm.total_assigned;
+      const uint64_t sb_al = (static_cast<uint64_t>(it.slab_bytes) + 255ULL) & ~255ULL;
+      lbm.arena_bytes_per_gpu[rg] += sb_al;
+      if (it.slab_bytes > lbm.max_slab_bytes) lbm.max_slab_bytes = static_cast<uint64_t>(it.slab_bytes);
+      items.push_back(it);
+    }
+  }
+
+  // Sort by file offset so NVMe/SSD reads stream 100% sequentially over 40GbE!
+  std::sort(items.begin(), items.end(), [](const SendItem& a, const SendItem& b) { return a.w1 < b.w1; });
+
+  if (!impl_->link.send_frame(MsgType::AuxLoadBegin, &lbm, sizeof(lbm), err)) return false;
+  MsgType mt {};
+  std::vector<uint8_t> ack_pay;
+  if (!impl_->link.recv_frame(&mt, &ack_pay, err) || mt != MsgType::AuxLoadBeginAck ||
+      ack_pay.size() != sizeof(AuxLoadBeginAckMsg)) {
+    if (err && err->empty()) *err = "Invalid AuxLoadBeginAck from remote worker";
+    return false;
+  }
+  AuxLoadBeginAckMsg lba {};
+  std::memcpy(&lba, ack_pay.data(), sizeof(lba));
+  if (lba.status != 0) {
+    if (err) *err = "Remote worker failed to allocate VRAM arenas for " + std::to_string(lbm.total_assigned) + " experts";
+    return false;
+  }
+
+  const auto t0 = std::chrono::steady_clock::now();
+  uint64_t total_wire_bytes = 0;
+  std::vector<uint8_t> pack_buf;
+
+  const size_t n_blks_w1 = static_cast<size_t>(Config::kMoeInterDim) * (Config::kDim / 32);
+  const size_t n_blks_w2 = static_cast<size_t>(Config::kDim) * (Config::kMoeInterDim / 32);
+  auto prefetch_item = [&](const SendItem& it) {
+    if (it.kind == 0) {
+      advise_willneed_range(it.w1, it.slab_bytes);
+    } else if (it.kind == 1) {
+      const size_t sz_one = it.slab_bytes / 3;
+      advise_willneed_range(it.w1, sz_one);
+      advise_willneed_range(it.w3, sz_one);
+      advise_willneed_range(it.w2, sz_one);
+    } else {
+      advise_willneed_range(it.w1, n_blks_w1 * 16);
+      advise_willneed_range(it.w3, n_blks_w1 * 16);
+      advise_willneed_range(it.w2, n_blks_w2 * 16);
+      advise_willneed_range(it.s1, n_blks_w1);
+      advise_willneed_range(it.s3, n_blks_w1);
+      advise_willneed_range(it.s2, n_blks_w2);
+    }
+  };
+
+  // Prefetch next 8 experts via madvise(MADV_WILLNEED) so NVMe reads never stall the 40GbE wire!
+  constexpr size_t kPrefetchAhead = 8;
+  for (size_t p = 0; p < std::min(kPrefetchAhead, items.size()); ++p) {
+    prefetch_item(items[p]);
+  }
+
+  for (size_t idx = 0; idx < items.size(); ++idx) {
+    if (idx + kPrefetchAhead < items.size()) {
+      prefetch_item(items[idx + kPrefetchAhead]);
+    }
+    const auto& it = items[idx];
+    AuxLoadSlabMeta sm {it.gpu_idx, it.layer, it.expert, static_cast<uint32_t>(it.dt), static_cast<uint64_t>(it.slab_bytes)};
+    if (it.kind == 0) {
+      const void* ptrs[2] = {&sm, it.w1};
+      const uint64_t lens[2] = {sizeof(sm), static_cast<uint64_t>(it.slab_bytes)};
+      if (!impl_->link.send_frame_iov(MsgType::AuxLoadSlab, ptrs, lens, 2, err)) return false;
+    } else if (it.kind == 1) {
+      const uint64_t sz_one = static_cast<uint64_t>(it.slab_bytes / 3);
+      const void* ptrs[4] = {&sm, it.w1, it.w3, it.w2};
+      const uint64_t lens[4] = {sizeof(sm), sz_one, sz_one, sz_one};
+      if (!impl_->link.send_frame_iov(MsgType::AuxLoadSlab, ptrs, lens, 4, err)) return false;
+    } else {
+      pack_buf.resize(it.slab_bytes);
+      const size_t sz_w1 = it.slab_bytes / 3;
+      pack_raw_fp4_blocks_to_mxfp4_aux(it.w1, it.s1, pack_buf.data(), n_blks_w1);
+      pack_raw_fp4_blocks_to_mxfp4_aux(it.w3, it.s3, pack_buf.data() + sz_w1, n_blks_w1);
+      pack_raw_fp4_blocks_to_mxfp4_aux(it.w2, it.s2, pack_buf.data() + 2 * sz_w1, n_blks_w2);
+      const void* ptrs[2] = {&sm, pack_buf.data()};
+      const uint64_t lens[2] = {sizeof(sm), static_cast<uint64_t>(it.slab_bytes)};
+      if (!impl_->link.send_frame_iov(MsgType::AuxLoadSlab, ptrs, lens, 2, err)) return false;
+    }
+    total_wire_bytes += static_cast<uint64_t>(it.slab_bytes);
+  }
+
+  if (!impl_->link.send_frame(MsgType::AuxLoadEnd, nullptr, 0, err)) return false;
+  if (!impl_->link.recv_frame(&mt, &ack_pay, err) || mt != MsgType::AuxLoadAck ||
+      ack_pay.size() != sizeof(AuxLoadAckMsg)) {
+    if (err && err->empty()) *err = "Invalid AuxLoadAck from remote worker";
+    return false;
+  }
+  AuxLoadAckMsg ack {};
+  std::memcpy(&ack, ack_pay.data(), sizeof(ack));
+  if (ack.status != 0 || ack.loaded_experts != lbm.total_assigned) {
+    if (err) {
+      *err = "Remote worker load mismatch: expected " + std::to_string(lbm.total_assigned) +
+             ", got " + std::to_string(ack.loaded_experts);
+    }
+    return false;
+  }
+  const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  const double gbps = (sec > 1e-6) ? (static_cast<double>(total_wire_bytes) * 8.0 / (sec * 1e9)) : 0.0;
+  std::fprintf(stderr, "[ds41] Streamed %d experts (%.2f GiB) to RemoteAux(%s, %s) in %.2fs (%.1f Gbps)\n",
+               ack.loaded_experts, static_cast<double>(total_wire_bytes) / static_cast<double>(1ULL << 30),
+               impl_->peer_label.c_str(), impl_->link.transport_name(), sec, gbps);
+  std::fflush(stderr);
+
+  impl_->loaded_experts = ack.loaded_experts;
+  impl_->ready = true;
+  impl_->start_io_thread();
+  return true;
+}
+
+void RemoteAuxClient::dispatch_async(int layer, int M, const uint16_t* x_fp16,
+                                     const std::vector<RemoteExpertAssign>& assigns) {
+  if (!impl_) return;
+  impl_->pending_error = false;
+  impl_->pending_err_msg.clear();
+  if (assigns.empty() || M <= 0) {
+    impl_->inflight = false;
+    return;
+  }
+  bool has_any_tok = false;
+  for (const auto& a : assigns) {
+    if (a.n_tok() > 0) {
+      has_any_tok = true;
+      break;
+    }
+  }
+  if (!has_any_tok) {
+    impl_->inflight = false;
+    return;
+  }
+  if (!impl_->ready || !impl_->link.is_connected() || !impl_->io_thread.joinable()) {
+    impl_->inflight = false;
+    impl_->pending_error = true;
+    impl_->pending_err_msg = impl_->io_err.empty()
+                                 ? ("RemoteAux(" + impl_->peer_label + ") unavailable (not ready / disconnected)")
+                                 : ("RemoteAux(" + impl_->peer_label + ") unavailable: " + impl_->io_err);
+    return;
+  }
+  impl_->tx_descs.clear();
+  impl_->tx_tok_ids.clear();
+  impl_->tx_tok_wts.clear();
+  impl_->tx_descs.reserve(assigns.size());
+
+  int cursor = 0;
+  for (const auto& a : assigns) {
+    const int nt = a.n_tok();
+    if (nt <= 0) continue;
+    impl_->tx_descs.push_back({a.expert, cursor, nt, 0});
+    const int32_t* td = a.tok_data();
+    const float* wd = a.wt_data();
+    impl_->tx_tok_ids.insert(impl_->tx_tok_ids.end(), td, td + nt);
+    impl_->tx_tok_wts.insert(impl_->tx_tok_wts.end(), wd, wd + nt);
+    cursor += nt;
+    impl_->stats.lookups += static_cast<uint64_t>(nt);
+  }
+  if (impl_->tx_descs.empty()) {
+    impl_->inflight = false;
+    return;
+  }
+
+  impl_->req_layer = layer;
+  impl_->req_M = M;
+  impl_->req_return_fp16 = remote_aux_should_return_fp16(impl_->strict_lossless, impl_->force_fp32, M);
+  impl_->req_x_fp16 = x_fp16;
+  impl_->inflight = true;
+  ++impl_->stats.exec_calls;
+
+  const uint64_t next_ep = impl_->epoch.load(std::memory_order_relaxed) + 1;
+  impl_->launched_ep = next_ep;
+  impl_->epoch.store(next_ep, std::memory_order_seq_cst);
+  if (impl_->sleeping.load(std::memory_order_seq_cst) > 0) {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->cv.notify_one();
+  }
+}
+
+bool RemoteAuxClient::wait_and_accumulate(float* dst_f32, size_t n_elems, bool accumulate, std::string* err) {
+  if (!impl_) return true;
+  if (impl_->pending_error) {
+    if (err) *err = impl_->pending_err_msg;
+    impl_->pending_error = false;
+    return false;
+  }
+  if (!impl_->inflight) return true;
+  const auto t0 = std::chrono::steady_clock::now();
+  const uint64_t target = impl_->launched_ep;
+  bool safety_timed_out = false;
+  if (impl_->done_ep.load(std::memory_order_acquire) != target) {
+    int it = 0;
+    while (impl_->done_ep.load(std::memory_order_acquire) != target &&
+           !impl_->stop.load(std::memory_order_acquire)) {
+      cpu_pause_hint();
+      if ((++it & 255) == 0) {
+        if (std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t0).count() > 2000) {
+          std::unique_lock<std::mutex> lk(impl_->done_mu);
+          auto done_pred = [&]() {
+            return impl_->done_ep.load(std::memory_order_acquire) == target ||
+                   impl_->stop.load(std::memory_order_acquire);
+          };
+          if (impl_->rpc_timeout_ms > 0) {
+            const auto guard_dl = t0 + std::chrono::milliseconds(static_cast<int64_t>(impl_->rpc_timeout_ms) + 2000LL);
+            if (!impl_->done_cv.wait_until(lk, guard_dl, done_pred)) {
+              safety_timed_out = true;
+              lk.unlock();
+              impl_->link.interrupt();
+              lk.lock();
+              impl_->done_cv.wait_for(lk, std::chrono::milliseconds(1000), done_pred);
+            }
+          } else {
+            impl_->done_cv.wait(lk, done_pred);
+          }
+          break;
+        }
+      }
+    }
+  }
+  impl_->inflight = false;
+  impl_->stats.total_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+  if (safety_timed_out) {
+    // Guarantee io_thread has exited before caller releases `req_x_fp16` (e.g. SuperScratch::h_x_cpu).
+    impl_->stop_io_thread();
+    if (err) {
+      *err = "RemoteAux(" + impl_->peer_label + ") RPC timed out after " +
+             std::to_string(impl_->rpc_timeout_ms) + " ms";
+    }
+    impl_->io_err = err ? *err : "RPC timeout";
+    impl_->ready = false;
+    return false;
+  }
+  if (impl_->stop.load(std::memory_order_acquire)) {
+    if (err) *err = "RemoteAux(" + impl_->peer_label + ") RPC interrupted during shutdown";
+    impl_->ready = false;
+    return false;
+  }
+  if (!impl_->io_ok) {
+    if (err) *err = "RemoteAux(" + impl_->peer_label + ") RPC failed: " + impl_->io_err;
+    impl_->ready = false;
+    impl_->link.interrupt();
+    return false;
+  }
+  if (impl_->rx_meta.status != 0) {
+    if (err) *err = "RemoteAux(" + impl_->peer_label + ") returned status " + std::to_string(impl_->rx_meta.status);
+    return false;
+  }
+
+  const bool is_f16 = ((impl_->rx_meta.flags & 1u) != 0u);
+  if (is_f16 && (impl_->strict_lossless || !impl_->req_return_fp16)) {
+    if (err) *err = "RemoteAux(" + impl_->peer_label + ") returned FP16 payload when exact FP32 was required";
+    impl_->ready = false;
+    return false;
+  }
+  if (impl_->req_return_fp16 && !is_f16) {
+    ++impl_->stats.fp16_overflow_fallbacks;
+  }
+  if (impl_->rx_y_buf.size() < sizeof(AuxExecRespMeta)) {
+    if (err) *err = "RemoteAux short response header";
+    impl_->ready = false;
+    return false;
+  }
+  const size_t body_bytes = impl_->rx_y_buf.size() - sizeof(AuxExecRespMeta);
+  const uint8_t* body_ptr = impl_->rx_y_buf.data() + sizeof(AuxExecRespMeta);
+  if (is_f16) {
+    if (body_bytes < n_elems * sizeof(uint16_t)) {
+      if (err) *err = "RemoteAux short FP16 response";
+      impl_->ready = false;
+      return false;
+    }
+    const auto* src = reinterpret_cast<const uint16_t*>(body_ptr);
+    if (accumulate) vec_add_f16_to_f32_avx2(dst_f32, src, n_elems);
+    else vec_f16_to_f32_avx2(src, dst_f32, n_elems);
+  } else {
+    if (body_bytes < n_elems * sizeof(float)) {
+      if (err) *err = "RemoteAux short FP32 response";
+      impl_->ready = false;
+      return false;
+    }
+    const auto* src = reinterpret_cast<const float*>(body_ptr);
+    if (accumulate) vec_add_f32_avx2_mt(dst_f32, src, n_elems);
+    else std::memcpy(dst_f32, src, n_elems * sizeof(float));
+  }
+  return true;
+}
+
+}  // namespace vx::ds41

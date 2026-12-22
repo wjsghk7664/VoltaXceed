@@ -498,11 +498,69 @@ void test_pillar5d_kv_cow_and_2d_bt() {
   }
 }
 
+void test_pillar5b_ram_kv_validity_and_sharing() {
+  using namespace vx::spec;
+
+  // RAM offset 0 encodes as ~0 == -1 (< 0); decoding must recover offset 0 with is_ram=true.
+  const int64_t enc_ram0 = splitk_kv_encode_off(0, true);
+  const int64_t enc_ram256 = splitk_kv_encode_off(256, true);
+  const int64_t enc_vram0 = splitk_kv_encode_off(0, false);
+  check(enc_ram0 == -1 && enc_ram256 == ~int64_t{256} && enc_vram0 == 0,
+        "5B.3: kv_encode_off maps RAM offset 0 to ~0 == -1 and VRAM 0 to 0");
+
+  bool is_ram = false;
+  check(splitk_kv_decode_off(enc_ram0, true, is_ram) == 0 && is_ram,
+        "5B.3: kv_decode_off recovers RAM offset 0 from -1");
+  check(splitk_kv_decode_off(enc_ram256, true, is_ram) == 256 && is_ram,
+        "5B.3: kv_decode_off recovers RAM offset 256");
+  check(splitk_kv_decode_off(enc_vram0, true, is_ram) == 0 && !is_ram,
+        "5B.3: kv_decode_off keeps VRAM offset 0 non-RAM");
+
+  // Shared RAM KV tile (including enc_ram0 == -1) must compare as shared when valid masks match.
+  int64_t koff[4][8] = {};
+  uint8_t kvalid[4][8] = {};
+  uint8_t kpg[4][8] = {};
+  for (int rr = 0; rr < 2; ++rr) {
+    koff[rr][0] = enc_ram0;
+    kvalid[rr][0] = 1u;
+    kpg[rr][0] = 2u;
+    koff[rr][1] = enc_ram256;
+    kvalid[rr][1] = 1u;
+    kpg[rr][1] = 2u;
+    koff[rr][2] = 0;
+    kvalid[rr][2] = 0u;  // inactive tail slot
+    kpg[rr][2] = 255u;
+  }
+  check(splitk_tile_kv_shared_host<4, 8>(2, 3, koff, kvalid),
+        "5B.3: identical valid RAM offsets (incl. ~0 == -1) share KV tile");
+  check(splitk_tile_kv_shared_host<4, 8>(2, 3, koff, kvalid, kpg),
+        "5B.3: identical tree RAM offsets and tiers share KV tile");
+
+  // Validity mismatch MUST break sharing even if koff bits are equal (-1 vs -1).
+  koff[1][0] = enc_ram0;
+  kvalid[1][0] = 0u;
+  check(!splitk_tile_kv_shared_host<4, 8>(2, 3, koff, kvalid),
+        "5B.3: valid RAM offset -1 vs invalid slot (-1) does not falsely share KV");
+
+  // Restore validity, change RAM offset -> breaks sharing.
+  kvalid[1][0] = 1u;
+  koff[1][0] = enc_ram256;
+  check(!splitk_tile_kv_shared_host<4, 8>(2, 3, koff, kvalid),
+        "5B.3: distinct RAM offsets do not share KV");
+
+  // Restore offset, change tree tier (RAM vs VRAM/scratch) -> breaks sharing.
+  koff[1][0] = enc_ram0;
+  kpg[1][0] = 1u;
+  check(!splitk_tile_kv_shared_host<4, 8>(2, 3, koff, kvalid, kpg),
+        "5B.3: differing tree KV tiers break KV sharing");
+}
+
 }  // namespace
 
 int main() {
   test_pillar5a_sparse_qsa_union_and_policies();
   test_pillar5b_paged_attn_splitk();
+  test_pillar5b_ram_kv_validity_and_sharing();
   test_pillar5b_dcp_topology_and_lse();
   test_pillar5c_skinny_moe_policy_and_parity();
   test_pillar5d_buckets_and_cohorts();

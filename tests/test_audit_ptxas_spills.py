@@ -79,6 +79,44 @@ ptxas info    : Function properties for _ZN2vx8mistral547_GLOBAL__N__deadbeef_14
 ptxas info    : Used 140 registers, 16384 bytes smem, 384 bytes cmem[0]
 """
 
+SYNTHETIC_UNMEASURED_STUB_LOG = """
+ptxas info    : Compiling entry function '_ZN2vx4kern13unmeasured_fnEv' for 'sm_70'
+"""
+
+SYNTHETIC_MIXED_UNMEASURED_LOG = (
+    SYNTHETIC_CLEAN_LOG
+    + """
+ptxas info    : Compiling entry function '_ZN2vx4kern16truncated_kernelEv' for 'sm_70'
+ptxas info    : Function properties for _ZN2vx4kern16truncated_kernelEv
+"""
+)
+
+SYNTHETIC_DUP_TRUNCATED_SECOND_TU_LOG = """
+ptxas info    : Compiling entry function '_ZN2vx4kern9dup_k_oneEv' for 'sm_70'
+ptxas info    : Function properties for _ZN2vx4kern9dup_k_oneEv
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 64 registers, 16384 bytes smem, 384 bytes cmem[0]
+ptxas info    : Compiling entry function '_ZN2vx4kern9dup_k_oneEv' for 'sm_70'
+ptxas info    : Function properties for _ZN2vx4kern9dup_k_oneEv
+"""
+
+SYNTHETIC_MISSING_REGS_LINE_LOG = (
+    SYNTHETIC_CLEAN_LOG
+    + """
+ptxas info    : Compiling entry function '_ZN2vx4kern14high_reg_cleanEv' for 'sm_70'
+ptxas info    : Function properties for _ZN2vx4kern14high_reg_cleanEv
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+"""
+)
+
+SYNTHETIC_MISSING_SPILLS_LINE_LOG = (
+    SYNTHETIC_CLEAN_LOG
+    + """
+ptxas info    : Compiling entry function '_ZN2vx4kern15missing_spills_kEv' for 'sm_70'
+ptxas info    : Used 64 registers, 16384 bytes smem, 384 bytes cmem[0]
+"""
+)
+
 
 def run_audit(script: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
@@ -161,6 +199,38 @@ def main() -> int:
         assert expected_key in anon_data["allowlist"], f"expected normalized key {expected_key}, got {list(anon_data['allowlist'].keys())}"
         r9 = run_audit(script, str(anon_b), "--allowlist", str(anon_al), "--require-kernels")
         assert r9.returncode == 0, f"anon cross-path lookup failed: {r9.stderr}\n{r9.stdout}"
+
+        # 8. Unmeasured entry stubs (no Used N registers / stack frame line) must FAIL with exit 2 under --require-kernels.
+        unmeas_log = tmp / "unmeasured.log"
+        mixed_unmeas_log = tmp / "mixed_unmeasured.log"
+        unmeas_log.write_text(SYNTHETIC_UNMEASURED_STUB_LOG, encoding="utf-8")
+        mixed_unmeas_log.write_text(SYNTHETIC_MIXED_UNMEASURED_LOG, encoding="utf-8")
+        r10 = run_audit(script, str(unmeas_log), "--require-kernels")
+        assert r10.returncode == 2, f"expected rc=2 for unmeasured stub, got {r10.returncode}\n{r10.stdout}\n{r10.stderr}"
+        r11 = run_audit(script, str(mixed_unmeas_log), "--require-kernels")
+        assert r11.returncode == 2, f"expected rc=2 for mixed unmeasured entry, got {r11.returncode}\n{r11.stdout}\n{r11.stderr}"
+        assert "UNMEASURED" in r11.stderr and "truncated_kernel" in r11.stderr
+
+        # 9. Duplicate TU where the 2nd TU record lost its measurement lines MUST fail (OR-merge must not hide it).
+        dup_trunc_log = tmp / "dup_truncated_tu2.log"
+        dup_trunc_log.write_text(SYNTHETIC_DUP_TRUNCATED_SECOND_TU_LOG, encoding="utf-8")
+        r12 = run_audit(script, str(dup_trunc_log), "--require-kernels")
+        assert r12.returncode == 2, f"expected rc=2 for truncated 2nd duplicate TU, got {r12.returncode}\n{r12.stdout}\n{r12.stderr}"
+        assert "UNMEASURED" in r12.stderr and "dup_k_one" in r12.stderr
+
+        # 10. Entry kernel with its 'Used N registers' line stripped MUST fail under --require-kernels.
+        miss_regs_log = tmp / "missing_regs.log"
+        miss_regs_log.write_text(SYNTHETIC_MISSING_REGS_LINE_LOG, encoding="utf-8")
+        r13 = run_audit(script, str(miss_regs_log), "--require-kernels")
+        assert r13.returncode == 2, f"expected rc=2 for missing Used registers line, got {r13.returncode}\n{r13.stdout}\n{r13.stderr}"
+        assert "UNMEASURED" in r13.stderr and "missing_regs" in r13.stderr and "high_reg_clean" in r13.stderr
+
+        # 11. Entry kernel with 'Used N registers' but missing stack/spill line MUST fail under --require-kernels.
+        miss_spills_log = tmp / "missing_spills.log"
+        miss_spills_log.write_text(SYNTHETIC_MISSING_SPILLS_LINE_LOG, encoding="utf-8")
+        r14 = run_audit(script, str(miss_spills_log), "--require-kernels")
+        assert r14.returncode == 2, f"expected rc=2 for missing spill line, got {r14.returncode}\n{r14.stdout}\n{r14.stderr}"
+        assert "UNMEASURED" in r14.stderr and "missing_spills" in r14.stderr and "missing_spills_k" in r14.stderr
 
     print("PASS: test_audit_ptxas_spills offline parser, allowlist, and regression checks verified")
     return 0

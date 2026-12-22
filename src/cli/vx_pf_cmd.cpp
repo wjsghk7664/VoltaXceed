@@ -18,17 +18,25 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <format>
 #include <fstream>
 #include <iterator>
 #include <limits>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "core/error.h"
 #include "core/parse_util.h"
+#include "ds41/ds41_config.h"
+#include "ds41/vxds_format.h"
+#if defined(__linux__) && defined(__x86_64__)
+#include "ds41/ds41_engine.h"
+#endif
 #include "gguf/gguf.h"
 #include "gpu/engine.h"
 #include "kern/registry.h"
@@ -225,7 +233,7 @@ gpu::Config engine_config(const Opt& o, size_t longest, size_t n_prompts) {
   if (has(o, "kv")) {
     const std::string kv = get(o, "kv");
     const auto km = parse_kv_mode(kv);
-    if (!km && kv != "auto") fail("unknown --kv mode '{}': expected f16, k32, f32, k16v8, i8, k8v4, or q4", kv);
+    if (!km && !kv_mode_is_auto(kv)) fail("unknown --kv mode '{}': expected f16, k32, f32, k16v8, i8, k8v4, or q4", kv);
     c.kv_mode = km;
   }
   c.allow_hdd = has(o, "allow-hdd") && get(o, "allow-hdd", "1") != "0";
@@ -405,6 +413,285 @@ bool kl_ref_report(const std::string& ref_path, const std::string& prompt_name, 
 
 int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
   if (pos.empty() || !has(o, "prompts")) fail("usage: vx-prefill prefill <model.gguf> --prompts FILE[,FILE..] [options] (see src/cli/vx_pf_cmd.cpp)");
+#if defined(__linux__) && defined(__x86_64__)
+  if (ds41::is_deepseek_v41_model_path(platform::utf8_path(pos[0]))) {
+    // Reject unsupported verification / Qwen4-only options BEFORE loading the model so automation never sees a silent pass!
+    static constexpr const char* kUnsupportedDs41PrefillOpts[] = {
+        "kl-ref", "kl-dump", "logits-out", "check-chunks", "check-together",
+        "check-mixed", "check-window", "decode-check", "bits-ref", "single",
+        "warm-out", "auto-size"};
+    for (const char* uk : kUnsupportedDs41PrefillOpts) {
+      if (has(o, uk)) {
+        fail("deepseek_v41: vx-prefill does not support --{} yet (refusing to silently ignore verification/diagnostic option)", uk);
+      }
+    }
+    if (has(o, "kv")) {
+      const std::string kv_s = get(o, "kv");
+      if (!kv_option_allowed_for_ds41(kv_s)) {
+        fail("deepseek_v41: vx-prefill uses native CSA2 KV cache and does not support --kv {}", kv_s);
+      }
+    }
+    struct DsP {
+      std::string name;
+      std::vector<int32_t> ids;
+    };
+    std::vector<DsP> ds_ps;
+    size_t ds_longest = 0;
+    for (const auto& f : split(get(o, "prompts"), ',')) {
+      DsP p{f, read_ids(f)};
+      if (p.ids.empty()) fail("{}: no token ids", f);
+      for (int32_t tk : p.ids) {
+        if (tk < 0 || tk >= ds41::Config::kVocabSize) {
+          fail("{}: token id {} outside DeepSeek-V4.1 vocab [0, {})", f, tk, ds41::Config::kVocabSize);
+        }
+      }
+      ds_longest = std::max(ds_longest, p.ids.size());
+      ds_ps.push_back(std::move(p));
+    }
+    if (ds_ps.empty()) fail("prefill: no prompt files specified");
+
+    ds41::ResolvedDs41Paths rp;
+    std::string rerr;
+    const ds41::ResolveDs41Options pf_opts{/*discover_dspark=*/false, /*discover_engram=*/true,
+                                           /*discover_vision=*/false};
+    if (!ds41::resolve_deepseek_v41_paths(platform::utf8_path(pos[0]), &rp, &rerr, pf_opts)) {
+      fail("deepseek_v41: {}", rerr.empty() ? ("failed to resolve checkpoint paths for '" + pos[0] + "'") : rerr);
+    }
+    if (rp.core_paths.empty()) fail("deepseek_v41: no core shards found for '{}'", pos[0]);
+    const int req_ctx = has(o, "max-context")
+                            ? parse_strict_int(get(o, "max-context"), "--max-context")
+                            : static_cast<int>(std::max<size_t>(8192, ds_longest + 128));
+    if (static_cast<size_t>(req_ctx) < ds_longest || req_ctx > ds41::Config::kMaxPosEmbed) {
+      fail("deepseek_v41: --max-context {} cannot hold prompt length {} (max {})",
+           req_ctx, ds_longest, ds41::Config::kMaxPosEmbed);
+    }
+    const int chunk_sz = has(o, "chunk") ? std::clamp(parse_strict_int(get(o, "chunk"), "--chunk"), 64, 4096) : 512;
+    const int bench_reps = has(o, "bench") ? std::max(1, parse_strict_int(get(o, "bench"), "--bench")) : 1;
+
+    std::vector<int> gpu_ids;
+    const std::string st_str = has(o, "stages") ? get(o, "stages") : (has(o, "device") ? get(o, "device") : "");
+    if (!st_str.empty() && st_str != "auto") {
+      for (const auto& tok : split(st_str, ',')) {
+        const size_t colon = tok.find(':');
+        const std::string b = (colon == std::string::npos) ? tok : tok.substr(0, colon);
+        if (!b.empty()) gpu_ids.push_back(parse_strict_int(b, "--stages/--device"));
+      }
+    } else {
+      int nd = 0;
+      if (cudaGetDeviceCount(&nd) == cudaSuccess) {
+        for (int d = 0; d < nd; ++d) {
+          cudaDeviceProp prop {};
+          if (cudaGetDeviceProperties(&prop, d) != cudaSuccess || prop.major < 7) continue;
+          cudaSetDevice(d);
+          size_t fb = 0, tb = 0;
+          if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb >= (6ULL << 30)) gpu_ids.push_back(d);
+        }
+      }
+    }
+
+    Opt eff_o = o;
+    if (!has(eff_o, "mode")) {
+      if (const char* em = std::getenv("VX_MODE"); em && *em) eff_o["mode"] = em;
+      else if (const char* edm = std::getenv("VXDS_MODE"); edm && *edm) eff_o["mode"] = edm;
+    }
+    const kern::Selection ds_sel = serve::build_serve_selection(eff_o);
+    const bool ds_strict = (ds_sel.mode != kern::Mode::Default) || ds_sel.require_batch_invariance;
+    const bool ds_fast = !ds_strict && ds_sel.fast_preset;
+    const std::string ds_mode_name =
+        ds_sel.mode == kern::Mode::Exact
+            ? (ds_sel.lossless_preset ? "lossless" : "exact")
+            : ((ds_sel.mode == kern::Mode::Reproducible || ds_sel.require_batch_invariance)
+                   ? "reproducible"
+                   : (ds_sel.fast_preset ? "fast" : "default"));
+
+    auto parse_env_bool_opt = [](const char* name) -> std::optional<bool> {
+      return ds41::parse_env_bool(name);
+    };
+    const std::optional<bool> env_exact_head = parse_env_bool_opt("VX_DS41_EXACT_HEAD");
+    const std::optional<bool> env_fp8_lm_head = parse_env_bool_opt("VXDS_FP8_LM_HEAD");
+    const std::optional<bool> env_fp8_markov_head = parse_env_bool_opt("VXDS_FP8_MARKOV_HEAD");
+    const int smart_nv3_pct = []() -> int {
+      const char* raw = std::getenv("VXDS_SMART_VRAM_NV3");
+      if (!raw || !*raw) return 0;
+      const int v = std::atoi(raw);
+      if (v <= 0) return 0;
+      return (v > 100) ? 100 : v;
+    }();
+
+    ds41::PipelineConfig pcfg;
+    pcfg.l_begin = 0;
+    pcfg.l_end = ds41::Config::kNumLayers;
+    pcfg.max_ctx = req_ctx;
+    pcfg.max_chunk = std::min(chunk_sz, req_ctx);
+    pcfg.gpu_ids = std::move(gpu_ids);
+    pcfg.vxds_path = rp.core_paths.front();
+    if (rp.core_paths.size() > 1) {
+      pcfg.extra_vxds_paths.assign(rp.core_paths.begin() + 1, rp.core_paths.end());
+    }
+    pcfg.engram_meta_bin_path = rp.engram_meta_bin_path;
+    pcfg.engram_path = rp.engram_path;
+    pcfg.vision_path.clear();  // Pure text prefill benchmark omits unused ViT/DSpark VRAM reservations
+    pcfg.dspark_path.clear();
+    pcfg.embed_for_dspark_path.clear();
+    pcfg.popularity_path = has(o, "popularity") ? platform::utf8_path(get(o, "popularity")) : rp.popularity_path;
+    if (pcfg.popularity_path.empty()) {
+      pcfg.popularity_path = ds41::find_bundled_asset({}, "VXDS_POPULARITY", "deepseek_v41_popularity_L0_39.bin");
+    }
+    if (has(eff_o, "aux-peer")) {
+      pcfg.aux_peer = std::string(cli::trim_ascii(get(eff_o, "aux-peer")));
+    } else if (const char* eap = std::getenv("VXDS_AUX_PEER"); eap && *eap) {
+      pcfg.aux_peer = std::string(cli::trim_ascii(eap));
+    }
+    pcfg.pin_host_ram = true;
+    pcfg.strict_lossless = ds_strict;
+
+    if (ds_strict) {
+      if (env_exact_head.has_value() && !*env_exact_head) {
+        fail("deepseek_v41: VX_DS41_EXACT_HEAD=0 conflicts with {} mode (strict lossless FP16 head required)", ds_mode_name);
+      }
+      if (env_fp8_lm_head.has_value() && *env_fp8_lm_head) {
+        fail("deepseek_v41: VXDS_FP8_LM_HEAD=1 is lossy and cannot be used in {} mode", ds_mode_name);
+      }
+      if (env_fp8_markov_head.has_value() && *env_fp8_markov_head) {
+        fail("deepseek_v41: VXDS_FP8_MARKOV_HEAD=1 is lossy and cannot be used in {} mode", ds_mode_name);
+      }
+      if (!pcfg.aux_peer.empty()) {
+        if (const auto env_raux_fp32 = parse_env_bool_opt("VXDS_REMOTE_AUX_FP32"); env_raux_fp32.has_value() && !*env_raux_fp32) {
+          fail("deepseek_v41: VXDS_REMOTE_AUX_FP32=0 is lossy and cannot be used in {} mode", ds_mode_name);
+        }
+      }
+      if (smart_nv3_pct > 0) {
+        fail("deepseek_v41: VXDS_SMART_VRAM_NV3={} is lossy and cannot be used in {} mode", smart_nv3_pct, ds_mode_name);
+      }
+      if (const char* ets = std::getenv("VXDS_TAIL_SKIP"); ets && *ets && std::atoi(ets) > 0) {
+        fail("deepseek_v41: VXDS_TAIL_SKIP={} is lossy and cannot be used in {} mode", ets, ds_mode_name);
+      }
+      pcfg.exact_head = true;
+    } else {
+      bool use_fp8_lm = true;
+      if (env_exact_head.has_value()) use_fp8_lm = !*env_exact_head;
+      if (env_fp8_lm_head.has_value()) use_fp8_lm = *env_fp8_lm_head;
+      pcfg.exact_head = !use_fp8_lm;
+    }
+
+    if (has(eff_o, "ced-min")) pcfg.ced_min = (get(eff_o, "ced-min", "1") != "0");
+    else if (const auto ec = parse_env_bool_opt("VXDS_CED_MIN"); ec.has_value()) pcfg.ced_min = *ec;
+    else pcfg.ced_min = true;
+
+    const char* ef_ds = std::getenv("VXDS_PF_FAR_TOPK");
+    const char* ef_vx = std::getenv("VX_PF_FAR_TOPK");
+    if (ds_strict) {
+      if (ef_ds && *ef_ds && std::atoi(ef_ds) > 0) {
+        fail("deepseek_v41: VXDS_PF_FAR_TOPK={} is lossy and cannot be used in {} mode", ef_ds, ds_mode_name);
+      }
+      if (ef_vx && *ef_vx && std::atoi(ef_vx) > 0) {
+        fail("deepseek_v41: VXDS_PF_FAR_TOPK={} is lossy and cannot be used in {} mode", ef_vx, ds_mode_name);
+      }
+    }
+    if (ds_sel.pf_far_topk >= 0) pcfg.pf_far_topk = ds_sel.pf_far_topk;
+    else if (ef_ds && *ef_ds) pcfg.pf_far_topk = std::atoi(ef_ds);
+    else if (ef_vx && *ef_vx) pcfg.pf_far_topk = std::atoi(ef_vx);
+    else pcfg.pf_far_topk = (ds_fast && !ds_sel.has_disable("pf_far")) ? 2 : 0;
+    if (pcfg.pf_far_topk < 0 || pcfg.pf_far_topk >= ds41::Config::kNumExpertsPerTok) {
+      fail("deepseek_v41: --pf-far-topk {} outside [0, {})", pcfg.pf_far_topk, ds41::Config::kNumExpertsPerTok);
+    }
+    if (ds_strict && pcfg.pf_far_topk > 0) {
+      fail("deepseek_v41: --pf-far-topk {} cannot be used in {} mode", pcfg.pf_far_topk, ds_mode_name);
+    }
+
+    if (ds_sel.pf_far_near >= 0) pcfg.pf_far_near = ds_sel.pf_far_near;
+    else if (const char* en = std::getenv("VXDS_PF_FAR_NEAR"); en && *en) pcfg.pf_far_near = std::max(0, std::atoi(en));
+    else if (const char* en2 = std::getenv("VX_PF_FAR_KEEP"); en2 && *en2) pcfg.pf_far_near = std::max(0, std::atoi(en2));
+    else pcfg.pf_far_near = 4096;
+
+    if (const char* et = std::getenv("VXDS_ROUTE_TAU"); et && *et) {
+      const double tv = parse_strict_double(et, "VXDS_ROUTE_TAU");
+      if (!std::isfinite(tv) || tv < 0.0 || tv >= 1.0) fail("VXDS_ROUTE_TAU={}: expected in [0, 1)", et);
+      if (ds_strict && tv > 0.0) {
+        fail("deepseek_v41: VXDS_ROUTE_TAU={} is lossy and cannot be used in {} mode", et, ds_mode_name);
+      }
+      pcfg.route_tau = (ds_sel.route_tau > 0.0f || has(eff_o, "route-tau")) ? ds_sel.route_tau : static_cast<float>(tv);
+    } else if (ds_sel.route_tau > 0.0f || has(eff_o, "route-tau")) {
+      pcfg.route_tau = ds_sel.route_tau;
+    }
+    if (ds_strict && pcfg.route_tau > 0.0f) {
+      fail("deepseek_v41: --route-tau {} cannot be used in {} mode", pcfg.route_tau, ds_mode_name);
+    }
+
+    const std::optional<bool> env_w2_q8 = parse_env_bool_opt("VXDS_W2_Q8");
+    if (ds_strict && env_w2_q8.has_value() && *env_w2_q8) {
+      fail("deepseek_v41: VXDS_W2_Q8=1 is lossy and cannot be used in {} mode", ds_mode_name);
+    }
+    if (has(eff_o, "w2-q8")) pcfg.w2_q8 = (get(eff_o, "w2-q8", "0") != "0");
+    else if (env_w2_q8.has_value()) pcfg.w2_q8 = *env_w2_q8;
+    else pcfg.w2_q8 = false;
+    if (ds_strict && pcfg.w2_q8) fail("deepseek_v41: --w2-q8 1 cannot be used in {} mode", ds_mode_name);
+
+    const double t_load0 = now();
+    ds41::Ds41StagePipeline pipe;
+    std::string ierr;
+    if (!pipe.init(pcfg, &ierr)) {
+      fail("deepseek_v41 prefill init failed: {}", ierr.empty() ? "unknown initialization error" : ierr);
+    }
+    const bool actual_exact_lm_head = pipe.actual_exact_head();
+    std::printf("%sds41 prefill policy: mode=%s strict_lossless=%d exact_head=%d smart_nv3=%d ced_min=%d pf_far=%d@%d route_tau=%.2f w2_q8=%d%s%s\nload: %.2f s\n",
+                pipe.topology_summary().c_str(),
+                ds_mode_name.c_str(),
+                pcfg.strict_lossless ? 1 : 0,
+                actual_exact_lm_head ? 1 : 0, smart_nv3_pct, pcfg.ced_min ? 1 : 0, pcfg.pf_far_topk, pcfg.pf_far_near,
+                pcfg.route_tau, pcfg.w2_q8 ? 1 : 0,
+                pcfg.aux_peer.empty() ? "" : " aux_peer=",
+                pcfg.aux_peer.empty() ? "" : pcfg.aux_peer.c_str(),
+                now() - t_load0);
+
+    ds41::SamplingParams samp {};
+    samp.temperature = 0.0f;
+    samp.top_p = 1.0f;
+    samp.relax_r = 0.0f;
+
+    for (const auto& prm : ds_ps) {
+      const int n_tok = static_cast<int>(prm.ids.size());
+      const int total_runs = (bench_reps > 1) ? (1 + bench_reps) : 1;
+      double best_s = std::numeric_limits<double>::infinity();
+      std::vector<double> times_s;
+      int32_t next_tok = -1;
+      const int eff_chunk = std::max(1, pipe.max_chunk());
+      for (int r = 0; r < total_runs; ++r) {
+        pipe.reset_kv();
+        const double t0 = now();
+        int done = 0;
+        while (done < n_tok) {
+          const int ch = std::min(eff_chunk, n_tok - done);
+          int32_t n_acc = 0;
+          int32_t acc[ds41::Config::kMaxSpecWindow] = {};
+          float dconf[ds41::Config::kMaxSpecWindow] = {};
+          std::string ferr;
+          if (!pipe.forward_single_node(
+                  prm.ids.data() + done, ch, done,
+                  nullptr, nullptr, /*is_prefill=*/true, /*run_dspark=*/false, samp,
+                  nullptr, &n_acc, acc, nullptr, dconf, &ferr, nullptr, nullptr, nullptr, n_tok)) {
+            fail("deepseek_v41 prefill forward failed: {}", ferr);
+          }
+          next_tok = acc[0];
+          done += ch;
+        }
+        const double dt = now() - t0;
+        if (total_runs == 1 || r > 0) {
+          best_s = std::min(best_s, dt);
+          times_s.push_back(dt);
+        }
+      }
+      std::sort(times_s.begin(), times_s.end());
+      const double med_s = times_s[times_s.size() / 2];
+      const double peak_tps = static_cast<double>(n_tok) / std::max(1e-9, best_s);
+      const double med_tps = static_cast<double>(n_tok) / std::max(1e-9, med_s);
+      std::printf("prefill %s: %d tokens | best %.1f ms (%.1f tok/s) | median %.1f ms (%.1f tok/s) | next=%d\n",
+                  prm.name.c_str(), n_tok, best_s * 1e3, peak_tps, med_s * 1e3, med_tps, next_tok);
+      std::fflush(stdout);
+    }
+    return 0;
+  }
+#endif
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
   const auto mb = model::bind_model(mf);
   if (mb.hp.is_mistral5()) return mistral5::run_cli_prefill(mf, mb, o);

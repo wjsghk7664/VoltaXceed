@@ -488,13 +488,14 @@ inline void launch_direct(int mode, int cells, int n_embd, int n_ff, cudaStream_
                           const unsigned long long* ptr, const int* starts, const int* count,
                           const int* index, const VtqAct128* x, int64_t offset, float* out, float* up,
                           const int* ent_tok_opt = nullptr, const float* wts_opt = nullptr,
-                          float* ybuf_accum_opt = nullptr) {
+                          float* ybuf_accum_opt = nullptr, int gy_override = 0) {
   const int m_rows = Down ? n_embd : (2 * n_ff);
   const int total_tiles = m_rows >> 3;
   if (total_tiles <= 0) return;
   const int max_gy = (cells <= 160) ? 48 : ((cells <= 640) ? 64 : 128);
-  const dim3 grid(static_cast<unsigned>((total_tiles + 3) >> 2),
-                  static_cast<unsigned>(std::clamp(cells, 1, max_gy)));
+  const int eff_gy = (Down && gy_override > 0) ? std::clamp(gy_override, 1, std::max(1, cells))
+                                               : std::clamp(cells, 1, max_gy);
+  const dim3 grid(static_cast<unsigned>((total_tiles + 3) >> 2), static_cast<unsigned>(eff_gy));
   if (mode == 1) {
     vtq_direct_kernel<VTYPE, Down, false, 0, 0><<<grid, 128, 0, s>>>(
         ptr, starts, count, index, x, offset, n_embd, n_ff, out, up, ent_tok_opt, wts_opt, ybuf_accum_opt);

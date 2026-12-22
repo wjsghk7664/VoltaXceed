@@ -2663,12 +2663,13 @@ void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uin
 #if defined(CX_ARCH_PACK_VOLTA)
     if (fitq_sp_dn && ((d.H % 8) == 0) && ((d.ff % 128) == 0) && vtq_k::direct_mode(true)) {
       const int dm = vtq_k::direct_mode(true);
+      const int direct_gy = (dn_max_y_env < 0 && rows <= 16) ? static_cast<int>(dn_gy) : 0;
       switch (down_type) {
 #define XVQD_DIR(T)                                                                                                  \
   case T:                                                                                                            \
     vtq_k::launch_direct<T, true>(dm, cells, L.n_embd, L.n_ff, s, G->grp_ptr, G->grp_start, &G->n_groups,            \
                                   G->ent_dst, reinterpret_cast<const vtq_k::VtqAct128*>(sc.hq), L.down_off,          \
-                                  dbuf, nullptr, tok_opt, wts_opt, ybuf_opt);                                        \
+                                  dbuf, nullptr, tok_opt, wts_opt, ybuf_opt, direct_gy);                             \
     break;
         XVQD_DIR(T_VTQ_T2) XVQD_DIR(T_VTQ_T2P5) XVQD_DIR(T_VTQ_T3)
         XVQD_DIR(T_VTQ_T3P5) XVQD_DIR(T_VTQ_T4) XVQD_DIR(T_VTQ_T5)

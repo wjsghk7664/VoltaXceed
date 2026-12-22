@@ -682,8 +682,8 @@ vtq_hc3_gulop_fused_hq_kernel(const unsigned long long* __restrict__ grp_ptr, co
 #pragma unroll
                 for (int s_i = 0; s_i < SK; ++s_i) {
                   const int64_t sp_base = static_cast<int64_t>(s_i) * 2 * sk_max_cells * n_ff;
-                  gs += sk_buf[sp_base + static_cast<int64_t>(ec + t) * n_ff + b_ff * 128 + tid];
-                  us += sk_buf[sp_base + static_cast<int64_t>(sk_max_cells + ec + t) * n_ff + b_ff * 128 + tid];
+                  gs += __ldcg(&sk_buf[sp_base + static_cast<int64_t>(ec + t) * n_ff + b_ff * 128 + tid]);
+                  us += __ldcg(&sk_buf[sp_base + static_cast<int64_t>(sk_max_cells + ec + t) * n_ff + b_ff * 128 + tid]);
                 }
                 sm_h[t][tid] = silu_f(gs) * us;
               }

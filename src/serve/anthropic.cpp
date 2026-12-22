@@ -75,9 +75,15 @@ json convert_anthropic_image_block(const json& blk, bool vision_enabled) {
   const json& src = blk["source"];
   const std::string st = src.value("type", "");
   if (st == "base64") {
-    const std::string mt = src.value("media_type", "");
-    const std::string data = src.value("data", "");
-    if (mt.rfind("image/", 0) != 0 || data.empty()) {
+    std::string mt = "image/png";
+    if (src.contains("media_type") && !src["media_type"].is_null()) {
+      if (!src["media_type"].is_string()) {
+        throw std::runtime_error("base64 image source media_type must be a string");
+      }
+      mt = src["media_type"].get<std::string>();
+    }
+    const std::string data = (src.contains("data") && src["data"].is_string()) ? src["data"].get<std::string>() : std::string();
+    if (mt.rfind("image/", 0) != 0 || mt.size() <= 6 || data.empty()) {
       throw std::runtime_error("base64 image source requires image/* media_type and non-empty data");
     }
     return json{{"type", "image_url"}, {"image_url", {{"url", "data:" + mt + ";base64," + data}}}};

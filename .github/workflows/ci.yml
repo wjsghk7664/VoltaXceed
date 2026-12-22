@@ -143,6 +143,7 @@ jobs:
             -DVX_PTXAS_AUDIT=ON
 
       - name: Build Volta sm_70 binaries & capture ptxas diagnostics
+        shell: bash
         run: |
           set -o pipefail
           cmake --build build-volta -j 2>&1 | tee build-volta/ptxas_build.log

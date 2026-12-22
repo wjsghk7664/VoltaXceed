@@ -21,6 +21,7 @@
 
 #include "kern/dense_tc2_dispatch.cuh"
 #include "kern/dense_tc2_mma.cuh"
+#include "multi/collective_policy.h"
 
 namespace vx::kern::dense::p15 {
 
@@ -179,7 +180,7 @@ inline void pack_q8_to_q8s_up(const uint8_t* q8, uint8_t* q8s, int M, int K) {
 //    already produced at ~0 us cost inside C*R-CTA tp_ll8_allreduce_[moe_]inject_ss4_kernel!
 // =================================================================================================
 inline constexpr int kQ8sSlots = tc2v3::kTc2Slots;  // 6
-inline constexpr int kQ8sSs4MaxRows = 512;
+inline constexpr int kQ8sSs4MaxRows = vx::multi::kSs4MaxRows;  // 512
 inline constexpr size_t kQ8sSs4SlotElems = static_cast<size_t>(kQ8sSs4MaxRows) * 4 * 10;
 __device__ float g_q8s_ss4[kQ8sSlots][kQ8sSs4SlotElems];
 static __device__ float g_q8s_ss4_ffn[kQ8sSlots][kQ8sSs4SlotElems];

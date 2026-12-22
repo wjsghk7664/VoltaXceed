@@ -249,6 +249,18 @@ std::string base64_encode_bytes(const uint8_t* data, size_t n) {
   return out;
 }
 
+bool ascii_iequals(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    unsigned char ca = static_cast<unsigned char>(a[i]);
+    unsigned char cb = static_cast<unsigned char>(b[i]);
+    if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca - 'A' + 'a');
+    if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb - 'A' + 'a');
+    if (ca != cb) return false;
+  }
+  return true;
+}
+
 bool base64_decode_bytes(std::string_view src, size_t max_bytes, std::vector<uint8_t>& out, std::string& err) {
   out.clear();
   auto val = [](unsigned char c) -> int {
@@ -262,14 +274,18 @@ bool base64_decode_bytes(std::string_view src, size_t max_bytes, std::vector<uin
   out.reserve(std::min<size_t>((src.size() * 3u) / 4u + 4u, max_bytes));
   uint32_t acc = 0;
   int bits = 0;
-  bool seen_pad = false;
+  int pad = 0;
   for (unsigned char c : src) {
     if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
     if (c == '=') {
-      seen_pad = true;
+      if (pad >= 2) {
+        err = "invalid base64 padding in image data URI";
+        return false;
+      }
+      ++pad;
       continue;
     }
-    if (seen_pad) {
+    if (pad > 0) {
       err = "invalid base64 padding in image data URI";
       return false;
     }
@@ -289,6 +305,22 @@ bool base64_decode_bytes(std::string_view src, size_t max_bytes, std::vector<uin
       out.push_back(static_cast<uint8_t>((acc >> bits) & 0xFFu));
     }
   }
+  if (pad == 1) {
+    if (bits != 2 || (acc & 0x3u) != 0) {
+      err = "invalid base64 padding in image data URI";
+      return false;
+    }
+  } else if (pad == 2) {
+    if (bits != 4 || (acc & 0xFu) != 0) {
+      err = "invalid base64 padding in image data URI";
+      return false;
+    }
+  } else if (bits != 0) {
+    if (bits == 6 || (bits == 2 && (acc & 0x3u) != 0) || (bits == 4 && (acc & 0xFu) != 0)) {
+      err = "invalid base64 encoding in image data URI";
+      return false;
+    }
+  }
   if (out.empty()) {
     err = "image base64 payload decoded to zero bytes";
     return false;
@@ -296,38 +328,55 @@ bool base64_decode_bytes(std::string_view src, size_t max_bytes, std::vector<uin
   return true;
 }
 
+constexpr size_t kMaxVisionImageBytes = 32u * 1024u * 1024u;
+constexpr size_t kMaxVisionImagesPerReq = 16u;
+
 bool decode_vision_data_uri(std::string_view url, bool allow_remote,
                             std::vector<uint8_t>& out_bytes, std::string& err, int& out_status) {
   out_status = 400;
+  while (!url.empty() && (url.front() == ' ' || url.front() == '\t' || url.front() == '\r' || url.front() == '\n'))
+    url.remove_prefix(1);
+  while (!url.empty() && (url.back() == ' ' || url.back() == '\t' || url.back() == '\r' || url.back() == '\n'))
+    url.remove_suffix(1);
   if (url.empty()) {
     err = "image URL must not be empty";
     return false;
   }
-  if (url.size() >= 5 && (url.substr(0, 5) == "data:" || url.substr(0, 5) == "DATA:")) {
-    const size_t semi = url.find(";base64,");
-    if (semi == std::string_view::npos) {
-      err = "data URI image must use base64 encoding (data:image/...;base64,...)";
-      return false;
-    }
-    std::string mime(url.substr(5, semi - 5));
-    for (char& ch : mime) {
-      if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
-    }
-    if (mime.rfind("image/", 0) != 0) {
+  auto starts_ci = [](std::string_view s, std::string_view pfx) {
+    return s.size() >= pfx.size() && ascii_iequals(s.substr(0, pfx.size()), pfx);
+  };
+  if (starts_ci(url, "data:")) {
+    constexpr std::string_view kPrefix = "data:image/";
+    if (url.size() <= kPrefix.size() || !starts_ci(url, kPrefix)) {
       err = "data URI media type must be image/*";
       return false;
     }
-    return base64_decode_bytes(url.substr(semi + 8), kDefaultMaxRemoteImageBytes, out_bytes, err);
-  }
-  auto starts_ci = [](std::string_view s, std::string_view pfx) {
-    if (s.size() < pfx.size()) return false;
-    for (size_t i = 0; i < pfx.size(); ++i) {
-      char a = s[i];
-      if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
-      if (a != pfx[i]) return false;
+    const size_t comma = url.find(',', kPrefix.size());
+    if (comma == std::string_view::npos) {
+      err = "data URI image must use base64 encoding (data:image/...;base64,...)";
+      return false;
     }
-    return true;
-  };
+    const std::string_view meta = url.substr(kPrefix.size(), comma - kPrefix.size());
+    const size_t semi = meta.rfind(';');
+    if (semi == std::string_view::npos || semi == 0 || !ascii_iequals(meta.substr(semi), ";base64")) {
+      err = "data URI image must use base64 encoding (data:image/...;base64,...)";
+      return false;
+    }
+    const std::string_view subtype = meta.substr(0, meta.find(';'));
+    if (subtype.empty()) {
+      err = "data URI media type must be image/*";
+      return false;
+    }
+    for (unsigned char ch : subtype) {
+      const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+                      ch == '+' || ch == '-' || ch == '.';
+      if (!ok) {
+        err = "data URI media type must be image/*";
+        return false;
+      }
+    }
+    return base64_decode_bytes(url.substr(comma + 1), kMaxVisionImageBytes, out_bytes, err);
+  }
   if (starts_ci(url, "http://") || starts_ci(url, "https://")) {
     return fetch_remote_image_ssrf_safe(url, kDefaultMaxRemoteImageBytes, out_bytes, err, &out_status, allow_remote);
   }
@@ -480,6 +529,20 @@ size_t find_any(const std::string& hay, std::initializer_list<std::string_view> 
   return best;
 }
 
+int classify_multimodal_error_status(int backend_status, const std::string& mm_err) {
+  if (backend_status >= 400) return backend_status;
+  if (mm_err.find("cudaMalloc") != std::string::npos ||
+      mm_err.find("out of memory") != std::string::npos ||
+      mm_err.find("OutOfMemory") != std::string::npos ||
+      mm_err.find("CUDA encode failed") != std::string::npos ||
+      mm_err.find("cudaSetDevice") != std::string::npos ||
+      mm_err.find("H2D patch copy failed") != std::string::npos ||
+      mm_err.find("VRAM") != std::string::npos) {
+    return 503;
+  }
+  return 400;
+}
+
 // ---- generated text -> reasoning / content / tool calls ------------------------------------------------------------
 struct ToolCall {
   std::string id, name, args;  // args = JSON text
@@ -522,7 +585,11 @@ class Router {
 
   bool stopped() const { return stopped_; }
   bool has_stops() const { return !stops_.empty(); }
-  bool is_buffering_for_content() const { return state_ == State::ThinkProbe || state_ == State::Content; }
+  size_t content_buffered_bytes() const {
+    if (state_ == State::ThinkProbe) return think_ws_.size() + rb_.size();
+    if (state_ == State::Content) return rb_.size();
+    return 0;
+  }
   const std::string& matched_stop() const { return matched_stop_; }
 
   void flush(bool truncated = false) {
@@ -1625,10 +1692,7 @@ struct ApiSink final : Sink {
   std::deque<StopLpEntry> rb_hold_lp;
   std::vector<TokenLogprob> utf8_hold_lp;
   const TokenLogprob* cur_tok_lp = nullptr;
-  size_t cur_tok_stop_appended = 0;
-  bool cur_tok_entered_stop = false;
   bool cur_tok_pushed_to_stop = false;
-  bool cur_tok_non_stop_output = false;
   std::mutex mu;
   std::condition_variable cv;
   bool done = false;
@@ -1642,7 +1706,9 @@ struct ApiSink final : Sink {
     else gen_logprobs.push_back(lp);
   }
   void flush_held_non_stop_lps() {
-    for (const auto& e : rb_hold_lp) commit_lp(e.lp);
+    for (const auto& e : rb_hold_lp) {
+      if (!e.emitted_any) commit_lp(e.lp);
+    }
     rb_hold_lp.clear();
     for (const auto& lp : utf8_hold_lp) commit_lp(lp);
     utf8_hold_lp.clear();
@@ -1671,25 +1737,39 @@ struct ApiSink final : Sink {
     router.on_tool = [this](const ToolCall& tc) { on_tool(tc); };
     if (stop_lp_sync_active()) {
       router.on_stop_append = [this](size_t n_bytes) {
-        cur_tok_entered_stop = true;
         size_t avail = n_bytes;
-        for (auto& e : rb_hold_lp) {
-          const size_t take = std::min(e.bytes, avail);
-          avail -= take;
-          stop_lp_q.push_back(StopLpEntry{std::move(e.lp), take, e.emitted_any});
+        while (avail > 0 && !rb_hold_lp.empty()) {
+          auto& front = rb_hold_lp.front();
+          if (front.bytes <= avail) {
+            avail -= front.bytes;
+            stop_lp_q.push_back(StopLpEntry{std::move(front.lp), front.bytes, front.emitted_any});
+            rb_hold_lp.pop_front();
+          } else {
+            const bool was_emitted = front.emitted_any;
+            front.bytes -= avail;
+            front.emitted_any = true;
+            stop_lp_q.push_back(StopLpEntry{front.lp, avail, was_emitted});
+            avail = 0;
+          }
         }
-        rb_hold_lp.clear();
+        while (!rb_hold_lp.empty() && rb_hold_lp.front().bytes == 0) {
+          stop_lp_q.push_back(StopLpEntry{std::move(rb_hold_lp.front().lp), 0, rb_hold_lp.front().emitted_any});
+          rb_hold_lp.pop_front();
+        }
         for (auto& u : utf8_hold_lp) {
           stop_lp_q.push_back(StopLpEntry{std::move(u), 0, false});
         }
         utf8_hold_lp.clear();
-        cur_tok_stop_appended += avail;
-        if (cur_tok_lp) {
+        if (cur_tok_lp && avail > 0) {
           if (!cur_tok_pushed_to_stop) {
             stop_lp_q.push_back(StopLpEntry{*cur_tok_lp, avail, false});
             cur_tok_pushed_to_stop = true;
           } else if (!stop_lp_q.empty()) {
             stop_lp_q.back().bytes += avail;
+          } else {
+            // Token was already committed earlier in this feed() (e.g., Reasoning followed by Content in one token);
+            // track its stop-pending content bytes so on_stop_emit stays aligned without double-committing lp.
+            stop_lp_q.push_back(StopLpEntry{*cur_tok_lp, avail, true});
           }
         }
       };
@@ -1760,7 +1840,6 @@ struct ApiSink final : Sink {
   }
   void on_text(Part p, const std::string& s) {
     if (p == Part::Reasoning && stop_lp_sync_active()) {
-      cur_tok_non_stop_output = true;
       flush_held_non_stop_lps();
       if (cur_tok_lp && !cur_tok_pushed_to_stop) {
         commit_lp(*cur_tok_lp);
@@ -1776,7 +1855,6 @@ struct ApiSink final : Sink {
   }
   void on_tool_start(int idx, const std::string& tid, const std::string& name) {
     if (stop_lp_sync_active()) {
-      cur_tok_non_stop_output = true;
       flush_held_non_stop_lps();
       if (cur_tok_lp && !cur_tok_pushed_to_stop) {
         commit_lp(*cur_tok_lp);
@@ -1792,7 +1870,6 @@ struct ApiSink final : Sink {
   void on_tool_arg(int idx, const std::string& arg_delta) {
     if (arg_delta.empty()) return;
     if (stop_lp_sync_active()) {
-      cur_tok_non_stop_output = true;
       flush_held_non_stop_lps();
       if (cur_tok_lp && !cur_tok_pushed_to_stop) {
         commit_lp(*cur_tok_lp);
@@ -1832,10 +1909,7 @@ struct ApiSink final : Sink {
     }
     for (size_t i = 0; i < n; ++i) {
       cur_tok_lp = &lp[i];
-      cur_tok_stop_appended = 0;
-      cur_tok_entered_stop = false;
       cur_tok_pushed_to_stop = false;
-      cur_tok_non_stop_output = false;
       const std::string chunk = dec.push(t[i]);
       if (chunk.empty()) {
         utf8_hold_lp.push_back(lp[i]);
@@ -1848,22 +1922,53 @@ struct ApiSink final : Sink {
         clear_held_stop_lps();
         return false;
       }
-      if (cur_tok_entered_stop) {
-        if (cur_tok_stop_appended < chunk.size() && router.is_buffering_for_content() && !cur_tok_non_stop_output) {
-          // Tail bytes of this token remained in Router::rb_ (e.g., partial "<think>" prefix); track without double-commit.
-          rb_hold_lp.push_back(StopLpEntry{lp[i], chunk.size() - cur_tok_stop_appended, true});
+      // Track only the exact content-candidate bytes actually held inside Router (not stripped tags or
+      // leading whitespace dropped by ContentStart / tool delimiters) so stop_lp_q stays byte-aligned.
+      // Use cur_tok_pushed_to_stop (whether lp[i] itself entered stop_lp_q or was already committed) so a
+      // token whose feed() only flushed older rb_hold_lp entries still records emitted_any=false.
+      const size_t held_after = router.content_buffered_bytes();
+      size_t held_tracked = 0;
+      for (const auto& e : rb_hold_lp) held_tracked += e.bytes;
+      if (held_after == 0) {
+        if (!cur_tok_pushed_to_stop) {
+          flush_held_non_stop_lps();
+          commit_lp(lp[i]);
+        } else if (!rb_hold_lp.empty()) {
+          flush_held_non_stop_lps();
         }
-      } else if (!cur_tok_pushed_to_stop) {
-        if (router.is_buffering_for_content() && !cur_tok_non_stop_output) {
+      } else if (held_after > held_tracked) {
+        const size_t cur_held = held_after - held_tracked;
+        if (!cur_tok_pushed_to_stop) {
           for (auto& u : utf8_hold_lp) {
             rb_hold_lp.push_back(StopLpEntry{std::move(u), 0, false});
           }
           utf8_hold_lp.clear();
-          rb_hold_lp.push_back(StopLpEntry{lp[i], chunk.size(), false});
+          rb_hold_lp.push_back(StopLpEntry{lp[i], cur_held, false});
         } else {
-          flush_held_non_stop_lps();
+          rb_hold_lp.push_back(StopLpEntry{lp[i], cur_held, true});
+        }
+      } else if (held_after < held_tracked) {
+        size_t drop = held_tracked - held_after;
+        while (drop > 0 && !rb_hold_lp.empty()) {
+          auto& front = rb_hold_lp.front();
+          if (front.bytes <= drop) {
+            if (!front.emitted_any) commit_lp(front.lp);
+            drop -= front.bytes;
+            rb_hold_lp.pop_front();
+          } else {
+            if (!front.emitted_any) {
+              commit_lp(front.lp);
+              front.emitted_any = true;
+            }
+            front.bytes -= drop;
+            drop = 0;
+          }
+        }
+        if (!cur_tok_pushed_to_stop) {
           commit_lp(lp[i]);
         }
+      } else if (!cur_tok_pushed_to_stop) {
+        commit_lp(lp[i]);
       }
     }
     return !router.stopped();
@@ -1922,9 +2027,7 @@ struct ApiSink final : Sink {
     if (f != Finish::Cancel && f != Finish::Error) {
       try {
         cur_tok_lp = nullptr;
-        cur_tok_entered_stop = false;
         cur_tok_pushed_to_stop = false;
-        cur_tok_non_stop_output = false;
         if (!router.stopped()) {
           const std::string tail = dec.flush();
           if (!tail.empty()) (void)router.feed(tail);
@@ -2357,10 +2460,27 @@ struct EscapeState {
   const Tokenizer& tok;
   std::string prefix;
   std::vector<std::string> orig;
+  std::string extra_special;
 
   std::string escape_str(std::string_view sv, bool preserve_think_tags = false,
                          std::string_view open_think = {}, std::string_view close_think = {}) {
-    const auto spans = tok.find_special_spans(sv);
+    auto spans = tok.find_special_spans(sv);
+    if (!extra_special.empty()) {
+      size_t p = 0;
+      while ((p = sv.find(extra_special, p)) != std::string_view::npos) {
+        const size_t q = p + extra_special.size();
+        bool overlaps = false;
+        for (const auto& [a, b] : spans) {
+          if (p < b && q > a) {
+            overlaps = true;
+            break;
+          }
+        }
+        if (!overlaps) spans.emplace_back(p, q);
+        p = q;
+      }
+      if (spans.size() > 1) std::sort(spans.begin(), spans.end());
+    }
     if (spans.empty()) return std::string(sv);
     const bool keep_think =
         preserve_think_tags && !close_think.empty() && sv.find(close_think) != std::string_view::npos;
@@ -2626,6 +2746,9 @@ struct Api::Impl {
         throw ApiError(400, "top_logprobs is only supported on /v1/chat/completions; use integer logprobs (0..5) on /v1/completions",
                        "invalid_request_error", "top_logprobs");
       }
+    }
+    if (g.top_logprobs >= 0 && !s.backend().info().logprobs) {
+      throw ApiError(400, "logprobs is not supported by this backend", "invalid_request_error", "logprobs");
     }
     int mt = default_max;
     bool has_mt = false;
@@ -3290,37 +3413,13 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
         kw["enable_thinking"] = false;
       }
     }
-    // Server --no-think only applies when client did not explicitly pass enable_thinking / thinking / thinking_mode.
-    if (!has_client_et && !has_client_thinking && !has_client_tmode && !kw.contains("enable_thinking") && !c.thinking_default) {
+    const bool has_client_effort = kw.contains("reasoning_effort") && !kw["reasoning_effort"].is_null();
+    // Server --no-think only applies when client did not explicitly pass enable_thinking / thinking / thinking_mode / reasoning_effort.
+    if (!has_client_et && !has_client_thinking && !has_client_tmode && !has_client_effort && !kw.contains("enable_thinking") && !c.thinking_default) {
       kw["enable_thinking"] = false;
     }
-    // Synchronize enable_thinking <-> thinking_mode / thinking when the template references them.
-    std::optional<bool> resolved_et;
-    if (kw.contains("thinking_mode") && kw["thinking_mode"].is_string()) {
-      resolved_et = (kw["thinking_mode"].get<std::string>() == "thinking");
-    } else if (kw.contains("thinking") && kw["thinking"].is_boolean()) {
-      resolved_et = kw["thinking"].get<bool>();
-    } else if (kw.contains("enable_thinking") && kw["enable_thinking"].is_boolean()) {
-      resolved_et = kw["enable_thinking"].get<bool>();
-    }
-    if (resolved_et.has_value()) {
-      if (!kw.contains("enable_thinking") || kw["enable_thinking"].is_null()) {
-        kw["enable_thinking"] = *resolved_et;
-      }
-      if (tmpl) {
-        const std::string& src = tmpl->source();
-        if ((!kw.contains("thinking_mode") || kw["thinking_mode"].is_null()) &&
-            src.find("thinking_mode") != std::string::npos) {
-          kw["thinking_mode"] = *resolved_et ? "thinking" : "chat";
-        }
-        if ((!kw.contains("thinking") || kw["thinking"].is_null()) &&
-            (src.find("thinking is defined") != std::string::npos ||
-             src.find("not thinking") != std::string::npos ||
-             src.find("if thinking") != std::string::npos)) {
-          kw["thinking"] = *resolved_et;
-        }
-      }
-    }
+    // Synchronize enable_thinking <-> thinking_mode / thinking / reasoning_effort via shared helper.
+    sync_chat_template_thinking_kwargs(kw, tmpl);
     return kw;
   }
 
@@ -3366,12 +3465,27 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     const json tools = (tc_choice == "none") ? json(nullptr) : all_tools;
     const json kw = chat_kwargs(j);
     const BackendInfo& bi = s.backend().info();
+    const bool tmpl_handles_image_parts = tmpl->source().find("image_url") != std::string::npos;
     const std::string img_placeholder = !bi.image_placeholder.empty()
                                             ? bi.image_placeholder
                                             : (bi.vision && bi.image_token_id >= 0 ? tok.token_bytes(bi.image_token_id) : std::string());
-    std::string img_sentinel;
-    bool has_any_image = false;
+
+    std::vector<VisionAttachment> images;
+    std::string img_ph_sentinel;
+    bool used_img_sentinel = false;
     json msgs = j["messages"];
+    // Pre-scan for unique image placeholder sentinel only if any content part uses images on a flat template.
+    auto ensure_img_sentinel = [&]() -> const std::string& {
+      if (img_ph_sentinel.empty()) {
+        const std::string base_dump = j.dump(-1, ' ', false, json::error_handler_t::replace);
+        do {
+          img_ph_sentinel = "__VXI_" + random_hex(16) + "__";
+        } while (base_dump.find(img_ph_sentinel) != std::string::npos ||
+                 tmpl->source().find(img_ph_sentinel) != std::string::npos);
+      }
+      return img_ph_sentinel;
+    };
+
     for (auto& m : msgs) {
       if (!m.is_object()) throw ApiError(400, "each message must be an object", "invalid_request_error", "messages");
       if (!m.contains("role") || !m["role"].is_string() || m["role"].get<std::string>().empty())
@@ -3387,6 +3501,39 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
         // keep string content
       } else if (m["content"].is_array()) {
         std::string flat;
+        json structured = json::array();
+        bool msg_has_image = false;
+        auto push_image_uri = [&](std::string_view uri) {
+          if (!bi.vision) {
+            throw ApiError(400,
+                           "multimodal image inputs require starting the server with --vision on a vision-capable model",
+                           "invalid_request_error", "messages");
+          }
+          if (images.size() >= kMaxVisionImagesPerReq) {
+            throw ApiError(400, "too many images in request (maximum 16 images per request)",
+                           "invalid_request_error", "messages");
+          }
+          std::vector<uint8_t> bytes;
+          std::string ierr;
+          int istatus = 400;
+          if (!decode_vision_data_uri(uri, c.allow_remote_images, bytes, ierr, istatus)) {
+            throw ApiError(istatus, ierr, istatus >= 500 ? "server_error" : "invalid_request_error", "messages");
+          }
+          VisionAttachment va;
+          va.hash = fnv1a_bytes(bytes);
+          va.bytes = std::move(bytes);
+          images.push_back(std::move(va));
+          msg_has_image = true;
+          if (tmpl_handles_image_parts) {
+            structured.push_back({{"type", "image_url"}, {"image_url", {{"url", ""}}}});
+          } else {
+            if (img_placeholder.empty()) {
+              throw ApiError(500, "vision backend missing image_placeholder", "server_error");
+            }
+            flat += ensure_img_sentinel();
+            used_img_sentinel = true;
+          }
+        };
         for (const auto& part : m["content"]) {
           if (!part.is_object() || !part.contains("type") || !part["type"].is_string())
             throw ApiError(400, "message content part must be an object with a string type", "invalid_request_error", "messages");
@@ -3394,45 +3541,75 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
           if (ptype == "text") {
             if (!part.contains("text") || !part["text"].is_string())
               throw ApiError(400, "text content part must have a string text field", "invalid_request_error", "messages");
-            flat += part["text"].get<std::string>();
-          } else if (ptype == "image_url" || ptype == "image") {
-            if (!bi.vision) {
-              throw ApiError(400, "multimodal/non-text content parts are not supported", "invalid_request_error", "messages");
-            }
-            std::string url;
+            const std::string& t = part["text"].get_ref<const std::string&>();
+            flat += t;
+            if (tmpl_handles_image_parts) structured.push_back({{"type", "text"}, {"text", t}});
+          } else if (ptype == "image_url") {
+            std::string uri;
             if (part.contains("image_url")) {
-              if (part["image_url"].is_string()) url = part["image_url"].get<std::string>();
-              else if (part["image_url"].is_object() && part["image_url"].contains("url") && part["image_url"]["url"].is_string())
-                url = part["image_url"]["url"].get<std::string>();
-              else
-                throw ApiError(400, "image_url content part must contain string url", "invalid_request_error", "messages");
-            } else if (part.contains("url") && part["url"].is_string()) {
-              url = part["url"].get<std::string>();
-            } else {
-              throw ApiError(400, "image content part must contain image_url", "invalid_request_error", "messages");
-            }
-            if (out_images) {
-              std::vector<uint8_t> bytes;
-              std::string ierr;
-              int istatus = 400;
-              if (!decode_vision_data_uri(url, c.allow_remote_images, bytes, ierr, istatus)) {
-                throw ApiError(istatus, ierr, istatus >= 500 ? "server_error" : "invalid_request_error", "messages");
+              if (part["image_url"].is_object() &&
+                  part["image_url"].contains("url") && part["image_url"]["url"].is_string()) {
+                uri = part["image_url"]["url"].get<std::string>();
+              } else if (part["image_url"].is_string()) {
+                uri = part["image_url"].get<std::string>();
+              } else {
+                throw ApiError(400, "image_url content part must contain image_url.url string",
+                               "invalid_request_error", "messages");
               }
-              VisionAttachment va;
-              va.hash = fnv1a_bytes(bytes);
-              va.bytes = std::move(bytes);
-              out_images->push_back(std::move(va));
+            } else if (part.contains("url") && part["url"].is_string()) {
+              uri = part["url"].get<std::string>();
+            } else {
+              throw ApiError(400, "image_url content part must contain image_url.url string",
+                             "invalid_request_error", "messages");
             }
-            if (!has_any_image) {
-              has_any_image = true;
-              img_sentinel = "__VXIMG_" + random_hex(16) + "__";
+            push_image_uri(uri);
+          } else if (ptype == "image") {
+            std::string uri;
+            if (part.contains("source") && part["source"].is_object()) {
+              const json& src = part["source"];
+              const std::string stype = src.value("type", "");
+              if (stype == "base64") {
+                if (!src.contains("data") || !src["data"].is_string()) {
+                  throw ApiError(400, "image source requires string base64 data", "invalid_request_error", "messages");
+                }
+                std::string media = "image/png";
+                if (src.contains("media_type") && !src["media_type"].is_null()) {
+                  if (!src["media_type"].is_string()) {
+                    throw ApiError(400, "image source media_type must be a string", "invalid_request_error", "messages");
+                  }
+                  media = src["media_type"].get<std::string>();
+                }
+                uri = "data:" + media + ";base64," + src["data"].get<std::string>();
+              } else if (stype == "url") {
+                if (!src.contains("url") || !src["url"].is_string()) {
+                  throw ApiError(400, "image url source requires string url", "invalid_request_error", "messages");
+                }
+                uri = src["url"].get<std::string>();
+              } else {
+                throw ApiError(400, "image source.type must be 'base64' or 'url'",
+                               "invalid_request_error", "messages");
+              }
+            } else if (part.contains("image_url") && part["image_url"].is_object() &&
+                       part["image_url"].contains("url") && part["image_url"]["url"].is_string()) {
+              uri = part["image_url"]["url"].get<std::string>();
+            } else if (part.contains("image_url") && part["image_url"].is_string()) {
+              uri = part["image_url"].get<std::string>();
+            } else if (part.contains("url") && part["url"].is_string()) {
+              uri = part["url"].get<std::string>();
+            } else {
+              throw ApiError(400, "image content part must contain base64/url source or image_url",
+                             "invalid_request_error", "messages");
             }
-            flat += img_sentinel;
+            push_image_uri(uri);
           } else {
             throw ApiError(400, "multimodal/non-text content parts are not supported", "invalid_request_error", "messages");
           }
         }
-        m["content"] = std::move(flat);
+        if (msg_has_image && tmpl_handles_image_parts) {
+          m["content"] = std::move(structured);
+        } else {
+          m["content"] = std::move(flat);
+        }
       } else {
         throw ApiError(400, "message content must be a string, array of text parts, or null", "invalid_request_error", "messages");
       }
@@ -3480,11 +3657,13 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     do {
       pfx = "__VXS_" + random_hex(16) + "_";
     } while (raw_dump.find(pfx) != std::string::npos || tools_dump.find(pfx) != std::string::npos ||
-             kw_dump.find(pfx) != std::string::npos || tmpl->source().find(pfx) != std::string::npos);
+             kw_dump.find(pfx) != std::string::npos || tmpl->source().find(pfx) != std::string::npos ||
+             (!img_ph_sentinel.empty() && img_ph_sentinel.find(pfx) != std::string::npos) ||
+             (!img_placeholder.empty() && img_placeholder.find(pfx) != std::string::npos));
 
     const std::string_view open_tag = mistral_dialect ? "[THINK]" : "<think>";
     const std::string_view close_tag = mistral_dialect ? "[/THINK]" : "</think>";
-    EscapeState esc{tok, pfx, {}};
+    EscapeState esc{tok, pfx, {}, bi.vision ? img_placeholder : std::string()};
     for (auto& m : msgs) {
       const bool is_asst = m["role"].is_string() && m["role"].get_ref<const std::string&>() == "assistant";
       for (auto it = m.begin(); it != m.end(); ++it) {
@@ -3507,6 +3686,22 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     } catch (const std::exception& e) {
       throw ApiError(400, std::string("chat template: ") + e.what(), "invalid_request_error", "messages");
     }
+    if (used_img_sentinel && !img_ph_sentinel.empty()) {
+      std::string replaced;
+      replaced.reserve(rendered_raw.size() + images.size() * img_placeholder.size());
+      size_t pos = 0;
+      while (pos < rendered_raw.size()) {
+        const size_t p = rendered_raw.find(img_ph_sentinel, pos);
+        if (p == std::string::npos) {
+          replaced.append(rendered_raw, pos, rendered_raw.size() - pos);
+          break;
+        }
+        replaced.append(rendered_raw, pos, p - pos);
+        replaced += img_placeholder;
+        pos = p + img_ph_sentinel.size();
+      }
+      rendered_raw = std::move(replaced);
+    }
     // Inspect only the final assistant generation prompt suffix for an unclosed template-prefilled <think>/[THINK],
     // so earlier turns never cause a false positive.
     size_t tail_pos = std::string::npos;
@@ -3523,46 +3718,14 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     reasoning_start = o != std::string_view::npos && (cl == std::string_view::npos || cl < o);
     std::vector<std::pair<size_t, size_t>> literal_spans;
     std::string text = esc.unescape(rendered_raw, literal_spans);
-    if (has_any_image && !img_sentinel.empty()) {
-      // Substitute image sentinels with real special placeholder token text, shifting literal_spans cleanly.
-      std::string sub;
-      sub.reserve(text.size());
-      std::vector<std::pair<size_t, size_t>> shifted_spans;
-      shifted_spans.reserve(literal_spans.size());
-      size_t span_i = 0;
-      size_t pos = 0;
-      int64_t delta = 0;
-      while (pos < text.size()) {
-        const size_t p = text.find(img_sentinel, pos);
-        const size_t end_chunk = (p == std::string::npos) ? text.size() : p;
-        while (span_i < literal_spans.size() && literal_spans[span_i].second <= end_chunk) {
-          shifted_spans.emplace_back(
-              static_cast<size_t>(static_cast<int64_t>(literal_spans[span_i].first) + delta),
-              static_cast<size_t>(static_cast<int64_t>(literal_spans[span_i].second) + delta));
-          ++span_i;
-        }
-        sub.append(text, pos, end_chunk - pos);
-        if (p == std::string::npos) break;
-        sub.append(img_placeholder);
-        delta += static_cast<int64_t>(img_placeholder.size()) - static_cast<int64_t>(img_sentinel.size());
-        pos = p + img_sentinel.size();
-      }
-      while (span_i < literal_spans.size()) {
-        shifted_spans.emplace_back(
-            static_cast<size_t>(static_cast<int64_t>(literal_spans[span_i].first) + delta),
-            static_cast<size_t>(static_cast<int64_t>(literal_spans[span_i].second) + delta));
-        ++span_i;
-      }
-      text = std::move(sub);
-      literal_spans = std::move(shifted_spans);
-    }
     if (tokens) {
       *tokens = tok.encode_with_literal_spans(text, true, literal_spans);
       maybe_prepend_bos(*tokens);
     }
+    if (out_images) *out_images = std::move(images);
     if (shared_tokens && tokens) {
       *shared_tokens = 0;
-      if (c.share_system_prompt) {
+      if (c.share_system_prompt && (!out_images || out_images->empty())) {
         json sys = json::array();
         for (const auto& m : msgs) {
           const std::string role = m["role"].get<std::string>();
@@ -3830,15 +3993,20 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
       }
       std::vector<VisionEmbedSpan> spans;
       std::string mm_err;
-      if (!s.backend_mut().prepare_multimodal_prompt(g.prompt, images, spans, mm_err)) {
-        throw ApiError(400, mm_err.empty() ? "failed to prepare multimodal prompt" : mm_err,
-                       "invalid_request_error", "messages");
+      int mm_status = 0;
+      if (!s.backend_mut().prepare_multimodal_prompt(g.prompt, images, spans, mm_err, &mm_status)) {
+        const int st = classify_multimodal_error_status(mm_status, mm_err);
+        const std::string msg = mm_err.empty() ? "failed to prepare multimodal prompt" : mm_err;
+        const char* etype = (st == 503) ? "service_unavailable"
+                                        : (st >= 500 ? "server_error" : "invalid_request_error");
+        throw ApiError(st, msg, etype, "messages");
       }
       if (is_closed && is_closed()) {
         return Result{error_reply(499, "client closed request"), nullptr, 0, 0, nullptr};
       }
       g.vision_spans = std::make_shared<const std::vector<VisionEmbedSpan>>(std::move(spans));
       g.reuse = false;
+      shared = 0;
     }
     const int32_t max_v = active_vocab();
     for (int32_t tid : g.prompt) {
@@ -4594,8 +4762,9 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
         if (ch.value("finish_reason", "") == "length") status = "incomplete";
         if (ch.contains("message") && ch["message"].is_object()) {
           const json& msg = ch["message"];
-          if (msg.contains("reasoning_content") && msg["reasoning_content"].is_string() &&
-              !msg["reasoning_content"].get<std::string>().empty()) {
+          const bool has_reasoning = msg.contains("reasoning_content") && msg["reasoning_content"].is_string() &&
+                                     !msg["reasoning_content"].get<std::string>().empty();
+          if (has_reasoning) {
             output.push_back({{"id", "rs_" + random_hex(12)},
                               {"type", "reasoning"},
                               {"status", "completed"},
@@ -4605,7 +4774,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
           if (msg.contains("content") && msg["content"].is_string()) {
             output_text = msg["content"].get<std::string>();
           }
-          if (!output_text.empty() || !has_tools) {
+          if (!output_text.empty() || (!has_tools && !has_reasoning)) {
             output.push_back({{"id", "msg_" + random_hex(12)},
                               {"type", "message"},
                               {"status", "completed"},
@@ -5012,7 +5181,19 @@ std::string Api::render_chat(const std::string& body) const {
 int64_t Api::count_chat_tokens(const std::string& body) const {
   bool reasoning = false;
   std::vector<int32_t> toks;
-  (void)impl_->render(parse_json_bounded(body), reasoning, nullptr, &toks);
+  std::vector<VisionAttachment> images;
+  (void)impl_->render(parse_json_bounded(body), reasoning, nullptr, &toks, &images);
+  if (!images.empty()) {
+    std::vector<VisionEmbedSpan> spans;
+    std::string mm_err;
+    int mm_status = 0;
+    if (!impl_->s.backend_mut().prepare_multimodal_prompt(toks, images, spans, mm_err, &mm_status)) {
+      const int st = classify_multimodal_error_status(mm_status, mm_err);
+      const std::string msg = mm_err.empty() ? "failed to prepare multimodal prompt" : mm_err;
+      if (st == 503) throw ResourceExhaustedError(-1, msg);
+      throw RequestError(-1, msg, st);
+    }
+  }
   return static_cast<int64_t>(toks.size());
 }
 

@@ -61,4 +61,34 @@ inline PagedAttnSplitKPlan plan_paged_attn_splitk(const vx::multi::ExecTopologyD
   return out;
 }
 
+// Host mirror of kv_encode_off / kv_decode_off and the fused Split-K KV-sharing invariant.
+// RAM KV offsets are encoded via bitwise NOT (`~off < 0`, including `~0 == -1`), so token
+// validity MUST be tracked independently of offset sign in both load checks and KV-sharing tests.
+inline int64_t splitk_kv_encode_off(int64_t off, bool is_ram) noexcept {
+  return is_ram ? ~off : off;
+}
+
+inline int64_t splitk_kv_decode_off(int64_t enc, bool has_ram, bool& is_ram) noexcept {
+  is_ram = has_ram && (enc < 0);
+  return is_ram ? ~enc : enc;
+}
+
+template <int S_MAX, int MT>
+inline bool splitk_tile_kv_shared_host(int nr,
+                                       int mt,
+                                       const int64_t (&koff)[S_MAX][MT],
+                                       const uint8_t (&kvalid)[S_MAX][MT],
+                                       const uint8_t (*kpg)[MT] = nullptr) noexcept {
+  for (int rr = 1; rr < nr; ++rr) {
+    for (int u = 0; u < mt; ++u) {
+      if (kvalid[rr][u] != kvalid[0][u]) return false;
+      if (kvalid[rr][u] != 0u &&
+          (koff[rr][u] != koff[0][u] || (kpg != nullptr && kpg[rr][u] != kpg[0][u]))) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 }  // namespace vx::spec

@@ -78,6 +78,7 @@ class MockBackend final : public Backend {
     info_.exact_prompt_reuse_only = c_.exact_prompt_reuse_only;
     info_.embeddings = true;
     info_.n_embd = 64;
+    info_.logprobs = c_.logprobs;
     info_.vision = c_.vision;
     info_.image_token_id = c_.image_token_id;
     info_.image_placeholder = c_.image_placeholder;
@@ -131,6 +132,66 @@ class MockBackend final : public Backend {
     s = Slot{};
   }
   int position(int slot) const override { return static_cast<int>(slots_.at(static_cast<size_t>(slot)).ctx.size()); }
+
+  bool prepare_multimodal_prompt(std::vector<int32_t>& prompt,
+                                 const std::vector<VisionAttachment>& images,
+                                 std::vector<VisionEmbedSpan>& out_spans,
+                                 std::string& err,
+                                 int* out_http_status = nullptr) override {
+    out_spans.clear();
+    if (images.empty()) return true;
+    if (!info_.vision) {
+      if (out_http_status) *out_http_status = 400;
+      err = "multimodal/image inputs are not supported by this backend";
+      return false;
+    }
+    if (info_.image_token_id < 0 || info_.image_token_id >= c_.n_vocab) {
+      if (out_http_status) *out_http_status = 500;
+      err = "mock vision backend has invalid image_token_id";
+      return false;
+    }
+    size_t n_placeholders = 0;
+    for (int32_t tid : prompt) {
+      if (tid == info_.image_token_id) ++n_placeholders;
+    }
+    if (n_placeholders != images.size()) {
+      if (out_http_status) *out_http_status = 400;
+      err = std::format("vision placeholder count ({}) does not match image count ({})",
+                        n_placeholders, images.size());
+      return false;
+    }
+    constexpr size_t kMockImageTokens = 4;
+    std::vector<int32_t> expanded;
+    expanded.reserve(prompt.size() + images.size() * (kMockImageTokens - 1));
+    size_t img_i = 0;
+    for (int32_t tid : prompt) {
+      if (tid == info_.image_token_id) {
+        VisionEmbedSpan span;
+        span.start = expanded.size();
+        span.len = kMockImageTokens;
+        span.embeds_f16.resize(kMockImageTokens * static_cast<size_t>(std::max(1, info_.n_embd)));
+        uint64_t h = images[img_i].hash;
+        if (h == 0) {
+          h = 14695981039346656037ULL;
+          for (uint8_t b : images[img_i].bytes) {
+            h ^= b;
+            h *= 1099511628211ULL;
+          }
+        }
+        for (size_t j = 0; j < span.embeds_f16.size(); ++j) {
+          h = mix64(h ^ static_cast<uint64_t>(j));
+          span.embeds_f16[j] = static_cast<uint16_t>(0x3800u | (h & 0x03FFu));
+        }
+        for (size_t k = 0; k < kMockImageTokens; ++k) expanded.push_back(info_.image_token_id);
+        out_spans.push_back(std::move(span));
+        ++img_i;
+      } else {
+        expanded.push_back(tid);
+      }
+    }
+    prompt = std::move(expanded);
+    return true;
+  }
 
   void prefill(std::vector<PrefillItem>& items) override {
     const auto t0 = std::chrono::steady_clock::now();
@@ -412,62 +473,6 @@ class MockBackend final : public Backend {
     }
     return false;
   }
-  bool prepare_multimodal_prompt(std::vector<int32_t>& prompt,
-                                 const std::vector<VisionAttachment>& images,
-                                 std::vector<VisionEmbedSpan>& out_spans,
-                                 std::string& err) override {
-    out_spans.clear();
-    if (images.empty()) return true;
-    if (!info_.vision) {
-      err = "multimodal/image inputs are not supported by this backend";
-      return false;
-    }
-    if (info_.image_token_id < 0 || info_.image_token_id >= c_.n_vocab) {
-      err = "mock vision backend has invalid image_token_id";
-      return false;
-    }
-    std::vector<size_t> pos;
-    for (size_t i = 0; i < prompt.size(); ++i) {
-      if (prompt[i] == info_.image_token_id) pos.push_back(i);
-    }
-    if (pos.size() != images.size()) {
-      err = std::format("multimodal prompt placeholder count ({}) != image attachment count ({})",
-                        pos.size(), images.size());
-      return false;
-    }
-    constexpr size_t kMockImageTokens = 4;
-    std::vector<int32_t> expanded;
-    expanded.reserve(prompt.size() + images.size() * (kMockImageTokens - 1));
-    size_t img_i = 0;
-    for (size_t i = 0; i < prompt.size(); ++i) {
-      if (prompt[i] == info_.image_token_id) {
-        VisionEmbedSpan span;
-        span.start = expanded.size();
-        span.len = kMockImageTokens;
-        span.embeds_f16.resize(kMockImageTokens * static_cast<size_t>(info_.n_embd));
-        uint64_t h = images[img_i].hash;
-        if (h == 0) {
-          h = 14695981039346656037ULL;
-          for (uint8_t b : images[img_i].bytes) {
-            h ^= b;
-            h *= 1099511628211ULL;
-          }
-        }
-        for (size_t j = 0; j < span.embeds_f16.size(); ++j) {
-          h = mix64(h ^ static_cast<uint64_t>(j));
-          span.embeds_f16[j] = static_cast<uint16_t>(0x3800u | (h & 0x03FFu));
-        }
-        for (size_t k = 0; k < kMockImageTokens; ++k) expanded.push_back(info_.image_token_id);
-        out_spans.push_back(std::move(span));
-        ++img_i;
-      } else {
-        expanded.push_back(prompt[i]);
-      }
-    }
-    prompt = std::move(expanded);
-    return true;
-  }
-
   bool compute_embedding(const std::vector<int32_t>& tokens,
                          std::vector<float>& out_vec,
                          std::string& err) override {
@@ -549,7 +554,7 @@ class MockBackend final : public Backend {
           spec::PhiloxDecider dec(it.seed);
           const int32_t pos = static_cast<int32_t>(s.ctx.size());  // position of the token being drawn
           tok = p.tok[static_cast<size_t>(dec.pick(p, pos, 0, 0, spec::Draw::Plain))];
-          if (it.top_logprobs >= 0) {
+          if (c_.logprobs && it.top_logprobs >= 0) {
             lp = compute_sampling_logprob(eff_z, it.cfg->temperature, tok, it.top_logprobs);
           }
         } catch (const RequestError&) {
@@ -561,7 +566,7 @@ class MockBackend final : public Backend {
         }
         s.generated++;
         it.out.assign(1, tok);
-        if (it.top_logprobs >= 0) {
+        if (c_.logprobs && it.top_logprobs >= 0) {
           it.out_logprobs.assign(1, std::move(lp));
         }
         it.flags = 0;

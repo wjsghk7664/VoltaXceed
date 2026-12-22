@@ -36,6 +36,9 @@ struct GpuHooks {
   // Pairwise NVLink/PCIe topology probe for multi-GPU DP replica island grouping
   probe::MultiGpuProbe (*probe_multi_topology)(const std::vector<int>& devs, const std::vector<probe::GpuInfo>& inventory,
                                                const std::vector<double>& solo_h2d_gbs) = nullptr;
+  // DeepSeek-V4.1 Volta (`sm_70`) backend factory (VTQ GGUF v3, Raw HF Safetensors, `.vxds`)
+  std::unique_ptr<Backend> (*make_ds41_backend)(const std::string& model_path, const std::vector<int32_t>& eos_tokens,
+                                                const std::map<std::string, std::string>& opt, std::string& notes) = nullptr;
 };
 
 // Partition `devs` into `n_rep` equal-sized DP replica groups while preserving NVLink islands intact.
@@ -44,10 +47,20 @@ std::vector<std::vector<int>> group_dp_replicas_by_topology(
 
 // Validate backend-specific --kv and --lora options using the canonical KvMode parser.
 void validate_backend_kv_and_lora(const std::string& kind, bool is_mistral5,
-                                  const std::string& kv_raw, bool has_lora);
+                                  const std::string& kv_raw, bool has_lora,
+                                  bool is_ds41 = false);
 
 // Default slot count assumed by `vx bench` when sizing auto-concurrency for multi-item prompt sets.
-int auto_bench_default_slots(bool want_gpu, bool is_mistral5);
+int auto_bench_default_slots(bool want_gpu, bool is_mistral5, bool is_ds41 = false);
+
+// Resolved auto-raised slot count for `vx bench` when --slots/--n/--concurrency/--each-item are omitted (0 = keep default).
+int resolve_auto_bench_slots(bool want_gpu, bool is_mistral5, bool is_ds41, int max_auto_set_n);
+
+// True when Mistral 5 single-session RemoteAux replica guard applies to the active model.
+bool is_m5_remote_aux_active_for_model(bool is_ds41, bool has_mb, bool is_mistral5,
+                                       const std::string& cli_remote_aux,
+                                       const std::string& cli_aux_peer,
+                                       const std::optional<std::string>& env_m5_remote_aux);
 
 void usage();
 // -1 = not an S6 command

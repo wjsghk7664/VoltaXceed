@@ -189,6 +189,48 @@ for p in p4k.tok p16k.tok p32k.tok; do
 done
 ```
 
+### 2.6 `DeepSeek-V4.1-Flash` (`1214`, Multi-Tier `VTQ-Opt265`, Active `3.156 bpw`) Verified Pure-Stock Volta `sm_70` Benchmarks
+
+- **Architecture & Runtime**: `general.architecture == "deepseek_v41"` (`40` layers, `384`-expert routed MoE [`8` active + `1` shared], CSA2 compressed sparse attention, `Engram` pinned RAM sidecar on `L01`/`L14`, `DSpark-3L` + `TreeSpark` lossless speculative decoding, `S3-FIFO` dynamic expert cache) running across `NVLink 2.0 TP+EP-4` (`4× V100-SXM2-16GB`) + `Local PCIe EP-Aux` (`2× V100-SXM2-16GB`) + optional `40GbE/RoCEv2 RDMA RemoteAux` (`3× V100` on `epyc2`: `2× V100-SXM2-16GB + 1× V100-PCIE-32GB`, `vx ds41-aux-worker`). Includes Wave G.2 super-chunk `M=2048` prefill (`VXDS_PF_SUPER_CHUNK=2048` default, warm-VRAM gating, background `EngramPrefetchPool`, parallel per-rank `LocalAux` P2P overlap, calibrated cost-equilibrium `dyn_cpu_nt`, MT in-place AVX2 `RemoteAux` accumulation) and RAM-aware auto `Vtq2Fast40`/`Vtq3Fast` + single-dispatch mixed-tier VTQ (`VTQ_T2+VTQ_T3`) CPU cold execution.
+- **Measurement Protocol**: Pure factory stock (`300 W` V100-SXM2 / `250 W` V100-PCIe, `877.5 MHz` HBM2, `<= 1,530 MHz` SM, `ECC DBE = 0`), `--mode lossless --no-think --no-reuse`, `max_tokens = 256`, **10-domain bilingual `sparkDash` (EN) + `sparkDash-KO` (KO)** suite, warmup `#0` discarded + **Best-of-3** (`peak tok/s (E[τ])`). Pure prefill measured separately via `vx-prefill prefill --mode lossless --bench 3` (`4K / 16K / 32K`) with **100% exact `next` token parity** (`11490 / 40790 / 31783`) across both `9×` and `6×` topologies and vs `VXDS_PF_SUPER_CHUNK=0`.
+
+#### A. 100% Strict Lossless (`--mode lossless --no-think --no-reuse`) — Full 10-Domain Bilingual `T = 0.0` & `T = 0.7` (`peak tok/s (E[τ])`)
+
+| Topology (`VX-DeepSeek-V4.1-Flash-1214-VTQ-Opt265`) | Temp & 10-Dom Avg | EN Struct | EN Code | EN Prose | EN JSON Free | EN JSON Guided | KO Struct | KO Code | KO Prose | KO JSON Free | KO JSON Guided |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`9× V100` (`4+2+3R` RoCEv2 RDMA)**<br>*`72.4%` VRAM (`97.2%` hits)* | **`T = 0.0`** (**`143.83`**) | **`170.35`** (`6.56`) | **`173.41`** (`7.11`) | **`97.33`** (`3.71`) | **`131.29`** (`5.45`) | **`140.61`** (`5.82`) | **`170.12`** (`6.56`) | **`162.08`** (`6.56`) | **`82.27`** (`3.24`) | **`158.42`** (`6.74`) | **`152.45`** (`6.74`) |
+| **`9× V100` (`4+2+3R` RoCEv2 RDMA)**<br>*`72.4%` VRAM (`97.2%` hits)* | **`T = 0.7`** (**`140.41`**) | **`168.95`** (`6.56`) | **`163.42`** (`6.92`) | **`82.72`** (`3.32`) | **`136.76`** (`5.95`) | **`141.78`** (`6.10`) | **`168.50`** (`6.56`) | **`161.23`** (`6.56`) | **`87.61`** (`3.51`) | **`131.24`** (`5.69`) | **`161.86`** (`7.11`) |
+| **`6× V100-16GB` (`4+2` Local)**<br>*`32.1%` VRAM (`78.1%` hits, RAM offload)* | **`T = 0.0`** (**`101.51`**) | **`132.42`** (`6.56`) | **`108.93`** (`7.11`) | **`71.05`** (`3.56`) | **`93.35`** (`5.95`) | **`91.65`** (`5.69`) | **`137.04`** (`6.56`) | **`101.23`** (`6.74`) | **`68.68`** (`3.08`) | **`100.43`** (`6.74`) | **`110.29`** (`7.11`) |
+| **`6× V100-16GB` (`4+2` Local)**<br>*`32.1%` VRAM (`78.1%` hits, RAM offload)* | **`T = 0.7`** (**`96.62`**) | **`129.06`** (`6.56`) | **`93.66`** (`7.11`) | **`62.99`** (`3.46`) | **`86.64`** (`5.82`) | **`98.12`** (`5.95`) | **`129.76`** (`6.40`) | **`96.35`** (`6.24`) | **`66.35`** (`3.32`) | **`101.38`** (`7.11`) | **`101.86`** (`6.24`) |
+
+#### B. TTFT-Separated Pure `vx-prefill` (`4K / 16K / 32K`, `--mode lossless --bench 3`, `SC = 2048` default)
+
+| Topology | VRAM Residency | **`4K` (`4,096` tok)** | **`16K` (`16,384` tok)** | **`32K` (`32,768` tok)** | Exact `next` Token Parity (`4K / 16K / 32K`) |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| **`9× V100` (`4+2+3R` RoCEv2 RDMA)** | `76.2%` (`11,702 / 15,360`) | **`1,021.9 tok/s`** (`4,008.4 ms`) | **`1,360.0 tok/s`** (`12,047.3 ms`) | **`1,415.7 tok/s`** (`23,146.5 ms`) | `11490 / 40790 / 31783` (`100%` exact vs `SC=0`) |
+| **`6× V100-16GB` (`4+2` Local)** | `35.4%` (`5,436 / 15,360`) | **`933.4 tok/s`** (`4,388.4 ms`) | **`1,240.3 tok/s`** (`13,209.7 ms`) | **`1,284.9 tok/s`** (`25,501.8 ms`) | `11490 / 40790 / 31783` (`100%` exact vs `SC=0`) |
+
+```bash
+# Reproduce DeepSeek-V4.1-Flash Opt265 (9x V100 4+2+3R with RoCEv2 RemoteAux; omit VXDS_AUX_PEER for 6x local)
+# 0. Verify committed prompt digests (includes benchmarks/prompts/deepseek_v41/ds41_ctx_{4,16,32}k.tok):
+(cd benchmarks/prompts && sha256sum -c SHA256SUMS.txt)
+# 1. Start RemoteAux worker on peer node (3 GPUs on 40GbE/RoCEv2):
+./build-volta/vx ds41-aux-worker --bind 10.254.42.2 --port 29410 --gpus 0,1,2
+# 2. Pure prefill (4K / 16K / 32K, strict lossless, SC=2048 default):
+VXDS_AUX_PEER=10.254.42.2:29410 VXDS_AUX_BALANCE=1 ./build-volta/vx-prefill prefill \
+  /path/to/VX-DeepSeek-V4.1-Flash-1214-VTQ-Opt265 \
+  --prompts benchmarks/prompts/deepseek_v41/ds41_ctx_4k.tok,benchmarks/prompts/deepseek_v41/ds41_ctx_16k.tok,benchmarks/prompts/deepseek_v41/ds41_ctx_32k.tok \
+  --mode lossless --bench 3 --max-context 33024
+# 2b. Baseline SC=0 parity comparison (verifies 100% exact next-token match 11490 / 40790 / 31783 vs SC=2048):
+VXDS_PF_SUPER_CHUNK=0 VXDS_AUX_PEER=10.254.42.2:29410 VXDS_AUX_BALANCE=1 ./build-volta/vx-prefill prefill \
+  /path/to/VX-DeepSeek-V4.1-Flash-1214-VTQ-Opt265 \
+  --prompts benchmarks/prompts/deepseek_v41/ds41_ctx_4k.tok,benchmarks/prompts/deepseek_v41/ds41_ctx_16k.tok,benchmarks/prompts/deepseek_v41/ds41_ctx_32k.tok \
+  --mode lossless --bench 3 --max-context 33024
+# 3. Serve lossless decode (--no-think --no-reuse, benchmarked over sparkDash EN + sparkDash-KO):
+VXDS_AUX_PEER=10.254.42.2:29410 VXDS_AUX_BALANCE=1 ./build-volta/vx serve \
+  /path/to/VX-DeepSeek-V4.1-Flash-1214-VTQ-Opt265 --host 127.0.0.1 --port 8080 --mode lossless --no-think --no-reuse
+```
+
 ---
 
 ## 3. Supported Special Topologies & `6× V100` (`4+2`) `1,002.26 tok/s` Showcase

@@ -92,7 +92,7 @@ struct GenRequest {
   std::shared_ptr<const ThinkVocabInfo> think_vocab;      // optional per-token fence/newline classifier for mid-response <think>
   std::vector<int32_t> stop_tokens;    // besides the backend's EOS
   int top_logprobs = -1;               // -1 = disabled, 0 = sampled token logprob only, 1..20 = sampled + top-K
-  std::shared_ptr<const std::vector<VisionEmbedSpan>> vision_spans;
+  std::shared_ptr<const std::vector<VisionEmbedSpan>> vision_spans;  // optional pre-encoded image spans
   std::shared_ptr<Sink> sink;
 };
 
