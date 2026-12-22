@@ -618,10 +618,15 @@ class Ds41Backend final : public Backend {
               std::string& notes) {
     Opt eff_opt = opt;
     if (has_opt(eff_opt, "kv")) {
-      const std::string kv_raw = trim_ws(get_opt(eff_opt, "kv"));
-      const std::string kv_lo = to_lower_ascii(kv_raw);
-      if (!kv_lo.empty() && kv_lo != "auto" && kv_lo != "f16" && kv_lo != "fp16") {
-        fail("deepseek_v41: unsupported --kv '{}' (DeepSeek-V4.1 uses native CSA2 FP16/FP4 KV; omit --kv or pass --kv auto|f16)", kv_raw);
+      const std::string kv_raw = get_opt(eff_opt, "kv");
+      if (!kv_mode_is_auto(kv_raw)) {
+        const std::optional<KvMode> parsed = parse_kv_mode(kv_raw);
+        if (!parsed.has_value()) {
+          fail("--kv '{}': expected f16, k32, f32, k16v8, i8, k8v4, q4, or auto", kv_raw);
+        }
+        if (!kv_option_allowed_for_ds41(kv_raw)) {
+          fail("deepseek_v41: unsupported --kv '{}' (DeepSeek-V4.1 uses native CSA2 FP16/FP4 KV; omit --kv or pass --kv auto|f16)", kv_raw);
+        }
       }
     }
     if (has_opt(eff_opt, "lora") && !trim_ws(get_opt(eff_opt, "lora")).empty()) {

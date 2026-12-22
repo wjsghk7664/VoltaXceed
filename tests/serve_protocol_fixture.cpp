@@ -9473,20 +9473,18 @@ void test_pr70_merge_codex_p1_regressions() {
         return true;
       }
     };
-    check(!throws([&]() { vx::serve::validate_backend_kv_and_lora("gpu", false, "", false, true); }),
-          "PR70 P1-02: DS4.1 accepts empty/auto KV without LoRA");
-    check(!throws([&]() { vx::serve::validate_backend_kv_and_lora("gpu", false, "auto", false, true); }),
-          "PR70 P1-02: DS4.1 accepts --kv auto");
-    check(!throws([&]() { vx::serve::validate_backend_kv_and_lora("gpu", false, "f16", false, true); }),
-          "PR70 P1-02: DS4.1 accepts --kv f16");
-    check(!throws([&]() { vx::serve::validate_backend_kv_and_lora("gpu", false, "FP16", false, true); }),
-          "PR70 P1-02: DS4.1 accepts canonical alias --kv FP16");
-    check(throws([&]() { vx::serve::validate_backend_kv_and_lora("gpu", false, "i8", false, true); }),
-          "PR70 P1-02: DS4.1 rejects inherited Mistral 5 --kv i8");
-    check(throws([&]() { vx::serve::validate_backend_kv_and_lora("gpu", false, "k16v8", false, true); }),
-          "PR70 P1-02: DS4.1 rejects inherited Mistral 5 --kv k16v8");
-    check(throws([&]() { vx::serve::validate_backend_kv_and_lora("gpu", false, "f32", false, true); }),
-          "PR70 P1-02: DS4.1 rejects --kv f32");
+    for (const char* ok_kv : {"", "auto", " AUTO ", "f16", "FP16", "kv_fp16", "kv-fp16", "KV_FP16", " kv-fp16 "}) {
+      check(!throws([&]() { vx::serve::validate_backend_kv_and_lora("gpu", false, ok_kv, false, true); }),
+            "PR70 P1-02: DS4.1 accepts canonical auto/FP16 KV alias in pre-validation");
+      check(vx::kv_option_allowed_for_ds41(ok_kv),
+            "PR70 P1-02: shared kv_option_allowed_for_ds41 matches pre-validation on auto/FP16 alias");
+    }
+    for (const char* bad_kv : {"i8", "k16v8", "f32", "k32", "k8v4", "q4", "bogus"}) {
+      check(throws([&]() { vx::serve::validate_backend_kv_and_lora("gpu", false, bad_kv, false, true); }),
+            "PR70 P1-02: DS4.1 rejects unsupported/invalid KV in pre-validation");
+      check(!vx::kv_option_allowed_for_ds41(bad_kv),
+            "PR70 P1-02: shared kv_option_allowed_for_ds41 matches pre-validation on rejected KV");
+    }
     check(throws([&]() { vx::serve::validate_backend_kv_and_lora("gpu", false, "f16", true, true); }),
           "PR70 P1-02: DS4.1 rejects inherited --lora adapters");
   }

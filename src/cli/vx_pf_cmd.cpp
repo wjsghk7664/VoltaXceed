@@ -233,7 +233,7 @@ gpu::Config engine_config(const Opt& o, size_t longest, size_t n_prompts) {
   if (has(o, "kv")) {
     const std::string kv = get(o, "kv");
     const auto km = parse_kv_mode(kv);
-    if (!km && kv != "auto") fail("unknown --kv mode '{}': expected f16, k32, f32, k16v8, i8, k8v4, or q4", kv);
+    if (!km && !kv_mode_is_auto(kv)) fail("unknown --kv mode '{}': expected f16, k32, f32, k16v8, i8, k8v4, or q4", kv);
     c.kv_mode = km;
   }
   c.allow_hdd = has(o, "allow-hdd") && get(o, "allow-hdd", "1") != "0";
@@ -427,7 +427,7 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
     }
     if (has(o, "kv")) {
       const std::string kv_s = get(o, "kv");
-      if (!kv_s.empty() && kv_s != "auto" && kv_s != "f16") {
+      if (!kv_option_allowed_for_ds41(kv_s)) {
         fail("deepseek_v41: vx-prefill uses native CSA2 KV cache and does not support --kv {}", kv_s);
       }
     }

@@ -2496,10 +2496,7 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
       }
     }
     if (a.has("kv")) {
-      const std::string kv_s = a.get("kv");
-      if (!kv_s.empty() && kv_s != "auto" && kv_s != "f16") {
-        fail("deepseek_v41: uses native CSA2 KV cache and does not support --kv {}", kv_s);
-      }
+      validate_backend_kv_and_lora("gpu", false, a.get("kv"), false, true);
     }
 
     ds41::ResolvedDs41Paths rp;
@@ -4263,7 +4260,7 @@ void validate_backend_kv_and_lora(const std::string& kind, bool is_mistral5,
       if (!parsed.has_value()) {
         fail("--kv '{}': expected f16, k32, f32, k16v8, i8, k8v4, q4, or auto", kv_raw);
       }
-      if (*parsed != KvMode::F16) {
+      if (!kv_option_allowed_for_ds41(kv_raw)) {
         fail("deepseek_v41: uses native CSA2 KV cache and does not support --kv {}", kv_raw);
       }
     }

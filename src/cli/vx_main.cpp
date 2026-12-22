@@ -458,7 +458,7 @@ int cmd_plan(const Args& a) {
   std::optional<vx::KvMode> explicit_kv;
   if (a.has("kv")) {
     const std::string kv_str = a.get("kv");
-    if (!kv_str.empty() && kv_str != "auto") {
+    if (!vx::kv_mode_is_auto(kv_str)) {
       explicit_kv = vx::parse_kv_mode(kv_str);
       if (!explicit_kv.has_value()) {
         fail("--kv {}: expected f16, k32, f32, k16v8, i8, k8v4, q4, or auto", kv_str);
@@ -2377,7 +2377,7 @@ int main(int argc, char** argv) {
         }
       }
       if (const auto it = opt.find("kv"); it != opt.end()) {
-        if (!vx::parse_kv_mode(it->second) && it->second != "auto")
+        if (!vx::kv_mode_is_auto(it->second) && !vx::parse_kv_mode(it->second))
           fail("unknown --kv mode '{}': expected f16, k32, f32, k16v8, i8, k8v4, q4, or auto", it->second);
       }
       plan::normalize_cli_gpu_selection_opts(opt);
@@ -2415,7 +2415,7 @@ int main(int argc, char** argv) {
     }
     if (a.has("kv")) {
       const std::string kv_str = a.get("kv");
-      if (!kv_str.empty() && kv_str != "auto" && !vx::parse_kv_mode(kv_str).has_value()) {
+      if (!vx::kv_mode_is_auto(kv_str) && !vx::parse_kv_mode(kv_str).has_value()) {
         fail("--kv {}: expected f16, k32, f32, k16v8, i8, k8v4, q4, or auto", kv_str);
       }
     }
