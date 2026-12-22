@@ -1,21 +1,28 @@
 #pragma once
-// HTTP server front-end (cpp-httplib, MIT, third_party/httplib): routes OpenAI and Ollama endpoints to serve::Api,
-// streams SSE responses, and enforces API-key authentication. Bound to localhost by default; binding to any non-loopback
-// address requires an API key (start() refuses otherwise). Makes no outbound network connections; logs remain local.
+// HTTP server front-end (cpp-httplib, MIT, third_party/httplib): routes OpenAI, Anthropic, and Ollama endpoints to
+// serve::Api, streams SSE/NDJSON responses, serves the zero-CDN bilingual WebUI, and enforces API-key authentication.
+// Bound to localhost by default; binding to any non-loopback address requires an API key (start() refuses otherwise).
+// Makes no outbound network connections; logs remain local.
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
+
+#include "serve/openai.h"
 
 namespace vx::serve {
 
-class Api;
-struct HttpReply;
+struct HttpModelEntry {
+  std::string id;
+  ModelMeta meta;
+  bool loaded = false;
+};
 
 struct HttpConfig {
   std::string host = "127.0.0.1";
   int port = 8080;              // 0 = any free port (tests)
   std::string api_key;          // required unless host is a loopback address
-  std::string cors_allow_origin;  // "" = block cross-origin browser requests on unauthenticated localhost
+  std::string cors_allow_origin = "*";  // "*" by default; "" disables CORS headers & blocks cross-origin localhost
   int threads = 64;             // connection threads (each streaming request holds one)
   int keep_alive_timeout_sec = 60;  // HTTP/1.1 persistent connection idle timeout (seconds)
   int keep_alive_max_count = 1000;  // max HTTP/1.1 requests per keep-alive connection
@@ -31,17 +38,26 @@ bool is_loopback(const std::string& host);
 class HttpServer {
  public:
   HttpServer(Api& api, const HttpConfig& c);
+  HttpServer(Api* api, const HttpConfig& c);  // nullable for async startup / Router Mode
   ~HttpServer();
   HttpServer(const HttpServer&) = delete;
   HttpServer& operator=(const HttpServer&) = delete;
   void start();          // binds and serves on a thread; throws if the address is refused or busy
+  // Graceful shutdown: unpublishes new requests/swaps, invokes `cancel_active()` while active Api* stays pinned,
+  // then stops the HTTP server and joins all worker threads before the caller tears down Api/Scheduler.
+  void begin_shutdown(std::function<void()> cancel_active);
   void stop();
   int port() const;      // the bound port
   void wait();           // until stop()
-  // Live model hot-swap (`POST /v1/models/swap`). Handler receives the JSON body and a `publish(Api*)`
-  // callback invoked under exclusive lock once the old model has drained and the new model is ready.
+  // Async startup & Router Mode state management:
+  void set_loading_state(bool loading, std::string pending_model = {});
+  void publish_api(Api* api);
+  void set_model_catalog(std::vector<HttpModelEntry> catalog);
+  // Live model hot-swap / load (`POST /v1/models/swap`, `POST /v1/models/load`) & unload (`POST /v1/models/unload`).
   using SwapFn = std::function<HttpReply(const std::string& body, std::function<void(Api*)> publish)>;
+  using UnloadFn = std::function<HttpReply(std::function<void(Api*)> publish)>;
   void set_swap_handler(SwapFn fn);
+  void set_unload_handler(UnloadFn fn);
 
  private:
   struct Impl;

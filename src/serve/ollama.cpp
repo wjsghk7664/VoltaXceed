@@ -644,18 +644,26 @@ HttpReply ollama_embeddings(Api& api, const std::string& body, const std::string
 }
 
 HttpReply ollama_tags(const std::string& model_id, const ModelMeta& meta) {
-  const std::string family = meta.family.empty() ? "qwen4exp" : meta.family;
-  json m = {{"name", model_id},
-            {"model", model_id},
-            {"modified_at", now_iso()},
-            {"size", meta.size_bytes},
-            {"digest", ""},
-            {"details",
-             {{"format", "gguf"},
-              {"family", family},
-              {"parameter_size", meta.parameter_size},
-              {"quantization_level", meta.quantization_level}}}};
-  return HttpReply{200, "application/json", dumps(json{{"models", json::array({m})}})};
+  return ollama_tags_multi({{model_id, meta}});
+}
+
+HttpReply ollama_tags_multi(const std::vector<std::pair<std::string, ModelMeta>>& models) {
+  json arr = json::array();
+  const std::string ts = now_iso();
+  for (const auto& [model_id, meta] : models) {
+    const std::string family = meta.family.empty() ? "qwen4exp" : meta.family;
+    arr.push_back({{"name", model_id},
+                   {"model", model_id},
+                   {"modified_at", ts},
+                   {"size", meta.size_bytes},
+                   {"digest", ""},
+                   {"details",
+                    {{"format", "gguf"},
+                     {"family", family},
+                     {"parameter_size", meta.parameter_size},
+                     {"quantization_level", meta.quantization_level}}}});
+  }
+  return HttpReply{200, "application/json", dumps(json{{"models", std::move(arr)}})};
 }
 
 #ifndef VX_VERSION_STR

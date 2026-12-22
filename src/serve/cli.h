@@ -63,6 +63,8 @@ bool is_m5_remote_aux_active_for_model(bool is_ds41, bool has_mb, bool is_mistra
                                        const std::optional<std::string>& env_m5_remote_aux);
 
 void usage();
+// Parses serving CLI argv options (exposed for host unit tests validating real argv handling).
+std::map<std::string, std::string> parse_serve_argv(int argc, char** argv, int from = 0);
 // -1 = not an S6 command
 int command(const std::string& cmd, int argc, char** argv, const GpuHooks* gpu);
 

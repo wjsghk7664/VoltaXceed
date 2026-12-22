@@ -56,6 +56,7 @@
 #include "probe/probe.h"
 #include "quant/dequant.h"
 #include "ref/ref_model.h"
+#include "serve/bundle_discovery.h"
 #include "serve/cli.h"
 
 #include "multi/split_plan.h"
@@ -171,6 +172,12 @@ Args parse(int argc, char** argv, int from, const std::set<std::string>& flags) 
           fail("--{} needs a value", key);
         }
       } else {
+        std::vector<std::string> known_opts;
+        for (const auto& f : flags) known_opts.push_back("--" + f);
+        for (const auto& f : kMainBooleanOr01Flags) known_opts.push_back("--" + f);
+        for (const auto& f : kMainValueOpts) known_opts.push_back("--" + f);
+        const std::string sug = vx::serve::suggest_closest_option("--" + key, known_opts);
+        if (!sug.empty()) fail("unknown option --{} (did you mean '{}'?)", key, sug);
         fail("unknown option --{}", key);
       }
     } else {
@@ -2069,10 +2076,12 @@ void usage() {
       "  vx run <model.gguf> --prompts FILE[,..] [--gen N] [--batch] [--bench N] [--stages 0,1] [--kv f16|k32|f32|k16v8|i8|k8v4|q4]\n"
       "  vx prefill <model.gguf> --prompts FILE[,..] [--bench N] [--chunk C] [--sub S] [--kv f16|k32|f32|k16v8|i8|k8v4|q4]\n"
       "  vx gpu-kcheck [<model.gguf> | --synthetic] [--device D] [--rows N] [--timing]\n"
-      "  vx serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--drafter <vxd>] [--vision] [--kv f16|k32|f32|k16v8|i8|k8v4|q4] [--max-active N]\n"
+      "  vx serve [<model.gguf|dir>] [--models-dir DIR] [--config FILE.toml|.json] [--host 127.0.0.1] [--port 8080] [--ctx auto|N]\n"
       "  vx ds41-aux-worker [--bind 0.0.0.0] [--port 29410] [--gpus 0,1,2] [--once]\n"
       "  vx m5-aux-worker <model.gguf> [--listen 0.0.0.0:19800] [--gpus 0,1,2] [--vram-reserve-mb 384] [--load-threads N] [--once]\n"
-      "  vx chat <model.gguf> [--drafter <vxd>] [--kv f16|k32|f32|k16v8|i8|k8v4|q4] [--system <text>] [--max-tokens <N>]\n"
+      "  vx chat [<model.gguf|dir>] [--config FILE] [--drafter <vxd>] [--kv f16|k32|f32|k16v8|i8|k8v4|q4] [--system <text>] [--max-tokens <N>]\n"
+      "  vx list [--models-dir DIR] [--cache-dir DIR] [--json]\n"
+      "  vx rm <model_id> [--cache-dir DIR]\n"
       "  vx bench [<model.gguf> | --backend mock] [--n 1,2,4,8] [--max-tokens N] [--mode default|exact|reproducible]\n"
       "  vx ctl <status|sleep|wake|cancel ID|swap MODEL|lora [NAME SCALE]> [--url http://127.0.0.1:8080/v1] [--api-key K]\n"
       "  vx pull [<preset|owner/repo>] [--list] [--dir DIR] [--rev REV] [--yes] [--check] [--conns N] [--no-hf-token]\n"
@@ -2279,7 +2288,9 @@ int main(int argc, char** argv) {
     return 0;
   }
   {
-    bool s6 = cmd == "serve" || cmd == "chat" || cmd == "ctl" || cmd == "bench" || cmd == "pull" || cmd == "fetch-mtp" || cmd == "export-tokenizer";
+    bool s6 = cmd == "serve" || cmd == "chat" || cmd == "ctl" || cmd == "bench" || cmd == "pull" ||
+              cmd == "list" || cmd == "ls" || cmd == "rm" || cmd == "remove" ||
+              cmd == "fetch-mtp" || cmd == "export-tokenizer";
     bool plan_notice_on = false;
     bool plan_notice_invalid = false;
     bool probe_has_json_file = false;
@@ -2400,7 +2411,20 @@ int main(int argc, char** argv) {
 #endif
     };
     if (!known_cmds.count(cmd)) {
-      std::fprintf(stderr, "vx: unknown subcommand '%s'\n", cmd.c_str());
+      std::vector<std::string> all_cmds = {
+          "serve", "chat", "list", "ls", "rm", "remove", "pull", "ctl", "bench", "fetch-mtp",
+          "export-tokenizer", "inspect", "probe", "plan", "dequant", "ref", "sim", "env",
+          "version", "help", "ds41-aux-worker", "m5-aux-worker", "prefill", "pf-kcheck", "pf-oomtest"
+#if defined(VX_HAVE_CUDA)
+          , "split", "run", "gpu-kcheck", "stage-plan", "stage-trial"
+#endif
+      };
+      const std::string sug = vx::serve::suggest_closest_option(cmd, all_cmds, 2);
+      if (!sug.empty()) {
+        std::fprintf(stderr, "vx: unknown subcommand '%s' (did you mean '%s'?)\n", cmd.c_str(), sug.c_str());
+      } else {
+        std::fprintf(stderr, "vx: unknown subcommand '%s'\n", cmd.c_str());
+      }
       usage();
       return 1;
     }

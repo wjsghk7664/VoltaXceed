@@ -10,6 +10,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <thread>
@@ -207,6 +208,59 @@ HttpReply error_reply(int status, const std::string& msg, const std::string& typ
 std::string dumps_json(const json& j) {
   return j.dump(-1, ' ', false, json::error_handler_t::replace);
 }
+
+struct StoredResponseEntry {
+  std::string id;
+  json response_obj;
+  json history_messages;  // OpenAI Chat messages array including assistant turn
+};
+
+class ResponseStore {
+ public:
+  static constexpr size_t kMaxEntries = 256;
+
+  void put(const std::string& id, json response_obj, json history_messages) {
+    std::lock_guard lk(mu_);
+    auto it = map_.find(id);
+    if (it != map_.end()) {
+      it->second.response_obj = std::move(response_obj);
+      it->second.history_messages = std::move(history_messages);
+      auto oit = std::find(order_.begin(), order_.end(), id);
+      if (oit != order_.end()) order_.erase(oit);
+      order_.push_back(id);
+      return;
+    }
+    while (map_.size() >= kMaxEntries && !order_.empty()) {
+      const std::string oldest = std::move(order_.front());
+      order_.pop_front();
+      map_.erase(oldest);
+    }
+    map_.emplace(id, StoredResponseEntry{id, std::move(response_obj), std::move(history_messages)});
+    order_.push_back(id);
+  }
+
+  std::optional<StoredResponseEntry> get(const std::string& id) const {
+    std::lock_guard lk(mu_);
+    auto it = map_.find(id);
+    if (it == map_.end()) return std::nullopt;
+    return it->second;
+  }
+
+  bool erase(const std::string& id) {
+    std::lock_guard lk(mu_);
+    auto it = map_.find(id);
+    if (it == map_.end()) return false;
+    map_.erase(it);
+    auto oit = std::find(order_.begin(), order_.end(), id);
+    if (oit != order_.end()) order_.erase(oit);
+    return true;
+  }
+
+ private:
+  mutable std::mutex mu_;
+  std::unordered_map<std::string, StoredResponseEntry> map_;
+  std::deque<std::string> order_;
+};
 
 uint64_t fnv1a_bytes(const std::vector<uint8_t>& data) {
   uint64_t h = 14695981039346656037ULL;
@@ -2630,6 +2684,7 @@ struct Api::Impl {
   std::shared_ptr<const std::vector<uint8_t>> ws_tokens;
   std::shared_ptr<const ThinkVocabInfo> think_vocab;
   std::shared_ptr<ActiveGroupRegistry> active_groups = std::make_shared<ActiveGroupRegistry>();
+  std::shared_ptr<ResponseStore> resp_store = std::make_shared<ResponseStore>();
 
   void cancel_request(uint64_t id) {
     if (auto grp = active_groups->find(id)) {
@@ -4516,14 +4571,41 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
                                       ? j["model"].get<std::string>()
                                       : c.model_id;
     const bool stream = bool_field(j, "stream", false);
+    const bool store_resp = bool_field(j, "store", true);
     json metadata = (j.contains("metadata") && j["metadata"].is_object()) ? j["metadata"] : json::object();
 
+    std::string prev_id;
+    std::optional<StoredResponseEntry> prev_entry;
+    if (j.contains("previous_response_id") && !j["previous_response_id"].is_null()) {
+      if (!j["previous_response_id"].is_string()) {
+        throw ApiError(400, "previous_response_id must be a string", "invalid_request_error", "previous_response_id");
+      }
+      prev_id = j["previous_response_id"].get<std::string>();
+      if (!prev_id.empty()) {
+        prev_entry = resp_store->get(prev_id);
+        if (!prev_entry.has_value()) {
+          throw ApiError(400, "previous_response_id '" + prev_id + "' not found", "invalid_request_error", "previous_response_id");
+        }
+      }
+    }
+
     json msgs = json::array();
+    std::string new_inst;
     if (j.contains("instructions") && !j["instructions"].is_null()) {
       if (!j["instructions"].is_string())
         throw ApiError(400, "instructions must be a string", "invalid_request_error", "instructions");
-      const std::string inst = j["instructions"].get<std::string>();
-      if (!inst.empty()) msgs.push_back({{"role", "system"}, {"content", inst}});
+      new_inst = j["instructions"].get<std::string>();
+      if (!new_inst.empty()) msgs.push_back({{"role", "system"}, {"content", new_inst}});
+    }
+    if (prev_entry.has_value() && prev_entry->history_messages.is_array()) {
+      bool skipped_prev_sys = false;
+      for (const auto& pm : prev_entry->history_messages) {
+        if (!new_inst.empty() && !skipped_prev_sys && pm.is_object() && pm.value("role", "") == "system") {
+          skipped_prev_sys = true;
+          continue;
+        }
+        msgs.push_back(pm);
+      }
     }
 
     auto translate_content_parts = [](const json& content) -> json {
@@ -4673,6 +4755,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
       throw ApiError(400, "input must be a string or an array of items", "invalid_request_error", "input");
     }
 
+    json history_base = msgs;
     json cb = {{"model", req_model}, {"messages", std::move(msgs)}, {"stream", stream}};
     if (stream) cb["stream_options"] = {{"include_usage", true}};
     if (j.contains("max_output_tokens") && !j["max_output_tokens"].is_null()) cb["max_tokens"] = j["max_output_tokens"];
@@ -4756,6 +4839,8 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
       const json oj = parse_json_bounded(cr.reply.body);
       json output = json::array();
       std::string output_text;
+      std::string reasoning_text;
+      json assistant_tcs = json::array();
       std::string status = "completed";
       if (oj.contains("choices") && oj["choices"].is_array() && !oj["choices"].empty()) {
         const json& ch = oj["choices"][0];
@@ -4765,10 +4850,11 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
           const bool has_reasoning = msg.contains("reasoning_content") && msg["reasoning_content"].is_string() &&
                                      !msg["reasoning_content"].get<std::string>().empty();
           if (has_reasoning) {
+            reasoning_text = msg["reasoning_content"].get<std::string>();
             output.push_back({{"id", "rs_" + random_hex(12)},
                               {"type", "reasoning"},
                               {"status", "completed"},
-                              {"summary", json::array({json{{"type", "summary_text"}, {"text", msg["reasoning_content"]}}})}});
+                              {"summary", json::array({json{{"type", "summary_text"}, {"text", reasoning_text}}})}});
           }
           const bool has_tools = msg.contains("tool_calls") && msg["tool_calls"].is_array() && !msg["tool_calls"].empty();
           if (msg.contains("content") && msg["content"].is_string()) {
@@ -4784,6 +4870,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
                                                             {"annotations", json::array()}}})}});
           }
           if (has_tools) {
+            assistant_tcs = msg["tool_calls"];
             for (const auto& tc : msg["tool_calls"]) {
               if (!tc.is_object() || !tc.contains("function") || !tc["function"].is_object()) continue;
               const json& fn = tc["function"];
@@ -4816,6 +4903,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
                    {"status", status},
                    {"incomplete_details",
                     status == "incomplete" ? json{{"reason", "max_output_tokens"}} : json(nullptr)},
+                   {"previous_response_id", prev_id.empty() ? json(nullptr) : json(prev_id)},
                    {"model", req_model},
                    {"output", std::move(output)},
                    {"output_text", output_text},
@@ -4826,15 +4914,26 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
                      {"output_tokens", out_tok},
                      {"output_tokens_details", {{"reasoning_tokens", reason_tok}}},
                      {"total_tokens", in_tok + out_tok}}}};
+      if (store_resp) {
+        json amsg = {{"role", "assistant"}, {"content", output_text}};
+        if (!reasoning_text.empty()) amsg["reasoning_content"] = reasoning_text;
+        if (!assistant_tcs.empty()) amsg["tool_calls"] = std::move(assistant_tcs);
+        history_base.push_back(std::move(amsg));
+        resp_store->put(resp_id, resp, std::move(history_base));
+      }
       return ResponsesResult{HttpReply{200, "application/json", dumps_json(resp)}, nullptr, nullptr, cr.request};
     }
 
     // Streaming Responses API SSE state machine
     struct RespStreamState {
       std::string resp_id;
+      std::string prev_id;
       std::string model;
       int64_t created_at = 0;
       json metadata;
+      bool store_resp = true;
+      json history_base;
+      std::shared_ptr<ResponseStore> store;
       bool started = false;
       bool finished = false;
       int next_output_idx = 0;
@@ -4869,6 +4968,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
                     {"created_at", created_at},
                     {"status", st},
                     {"incomplete_details", is_inc ? json{{"reason", "max_output_tokens"}} : json(nullptr)},
+                    {"previous_response_id", prev_id.empty() ? json(nullptr) : json(prev_id)},
                     {"model", model},
                     {"output", output_arr},
                     {"output_text", output_text},
@@ -4893,6 +4993,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
           return (is_incomplete && out_idx == truncated_idx) ? "incomplete" : "completed";
         };
         json final_output = json::array();
+        json assistant_tcs = json::array();
         if (has_reasoning) {
           json ritem = {{"id", reasoning_id},
                         {"type", "reasoning"},
@@ -4936,6 +5037,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
           out += frame("response.output_item.done",
                        {{"type", "response.output_item.done"}, {"output_index", fc.output_index}, {"item", fitem}});
           final_output.push_back(std::move(fitem));
+          assistant_tcs.push_back({{"id", fc.call_id}, {"type", "function"}, {"function", {{"name", fc.name}, {"arguments", fc.args}}}});
         }
         json done_resp = base_response(status.c_str(), final_output);
         done_resp["usage"] = {{"input_tokens", in_tok},
@@ -4943,6 +5045,13 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
                               {"output_tokens", out_tok},
                               {"output_tokens_details", {{"reasoning_tokens", reason_tok}}},
                               {"total_tokens", in_tok + out_tok}};
+        if (store_resp && store) {
+          json amsg = {{"role", "assistant"}, {"content", output_text}};
+          if (!reasoning_text.empty()) amsg["reasoning_content"] = reasoning_text;
+          if (!assistant_tcs.empty()) amsg["tool_calls"] = std::move(assistant_tcs);
+          history_base.push_back(std::move(amsg));
+          store->put(resp_id, done_resp, std::move(history_base));
+        }
         const char* term_ev = is_incomplete ? "response.incomplete" : "response.completed";
         out += frame(term_ev, {{"type", term_ev}, {"response", std::move(done_resp)}});
       }
@@ -4950,9 +5059,13 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
 
     auto st = std::make_shared<RespStreamState>();
     st->resp_id = resp_id;
+    st->prev_id = prev_id;
     st->model = req_model;
     st->created_at = created_at;
     st->metadata = std::move(metadata);
+    st->store_resp = store_resp;
+    st->history_base = std::move(history_base);
+    st->store = resp_store;
     st->in_tok = cr.prompt_tokens;
 
     auto mapper = [st](const std::string& ev) -> std::string {
@@ -5134,6 +5247,22 @@ Api::ResponsesResult Api::responses(const std::string& body, std::function<bool(
   }
 }
 
+HttpReply Api::response_get(const std::string& id) const {
+  auto entry = impl_->resp_store->get(id);
+  if (!entry.has_value()) {
+    return error_reply(404, std::format("Response '{}' not found", id), "invalid_request_error", "response_id");
+  }
+  return HttpReply{200, "application/json", dumps_json(entry->response_obj)};
+}
+
+HttpReply Api::response_delete(const std::string& id) {
+  if (!impl_->resp_store->erase(id)) {
+    return error_reply(404, std::format("Response '{}' not found", id), "invalid_request_error", "response_id");
+  }
+  json out = {{"id", id}, {"object", "response.deleted"}, {"deleted", true}};
+  return HttpReply{200, "application/json", dumps_json(out)};
+}
+
 HttpReply Api::embeddings(const std::string& body, std::function<bool()> is_closed) {
   try {
     return impl_->embeddings(body, is_closed);
@@ -5235,6 +5364,30 @@ bool Api::supports_vision() const { return impl_->s.backend().info().vision; }
 #ifndef CX_BRAND_SLUG
 #define CX_BRAND_SLUG "cudaxceed"
 #endif
+HttpReply Api::props() const {
+  const BackendInfo& bi = impl_->s.backend().info();
+  const ApiConfig& cfg = impl_->c;
+  const int total_slots = std::max(1, bi.max_slots) * static_cast<int>(impl_->s.n_replicas());
+  json p = {
+      {"default_generation_settings",
+       {{"n_ctx", bi.max_context},
+        {"params",
+         {{"temperature", cfg.temperature},
+          {"top_p", cfg.top_p},
+          {"top_k", cfg.top_k},
+          {"min_p", cfg.min_p},
+          {"repeat_penalty", cfg.repeat_penalty},
+          {"dry_multiplier", cfg.dry_multiplier}}}}},
+      {"total_slots", total_slots},
+      {"chat_template", impl_->tmpl ? impl_->tmpl->source() : std::string()},
+      {"model_path", cfg.model_path},
+      {"model_alias", cfg.model_id},
+      {"modalities", {{"vision", bi.vision}, {"audio", false}}},
+      {"build_info", std::format("{} ({})", CX_BRAND_SLUG, bi.name)},
+  };
+  return HttpReply{200, "application/json", dumps_json(p)};
+}
+
 HttpReply Api::models() const {
   json m = {{"object", "list"},
             {"data", json::array({json{{"id", impl_->c.model_id}, {"object", "model"}, {"created", unix_now()}, {"owned_by", CX_BRAND_SLUG}}})}};

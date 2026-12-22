@@ -677,7 +677,9 @@ class Ds41Backend final : public Backend {
     // Only load VisionEngine (~1.2 GB on GPU 0, ~85 hot routed experts) when explicitly requested via
     // --vision / VX_DS41_VISION=1 / VXDS_VISION=1.
     bool want_vision = false;
-    if (has_opt(eff_opt, "vision")) {
+    if (has_opt(eff_opt, "no-vision")) {
+      want_vision = false;
+    } else if (has_opt(eff_opt, "vision")) {
       want_vision = (get_opt(eff_opt, "vision", "0") != "0");
     } else if (const auto b = ds41::parse_env_bool("VX_DS41_VISION"); b.has_value()) {
       want_vision = *b;
@@ -708,11 +710,11 @@ class Ds41Backend final : public Backend {
       rp.popularity_path = discover_default_popularity_asset();
     }
 
-    const int req_ctx = has_opt(eff_opt, "ctx")
-                            ? cli::parse_strict_int(get_opt(eff_opt, "ctx"), "--ctx")
-                            : (has_opt(eff_opt, "max-context")
-                                   ? cli::parse_strict_int(get_opt(eff_opt, "max-context"), "--max-context")
-                                   : 8192);
+    const std::string raw_ctx = has_opt(eff_opt, "ctx")
+                                    ? get_opt(eff_opt, "ctx")
+                                    : (has_opt(eff_opt, "max-context") ? get_opt(eff_opt, "max-context") : std::string());
+    const bool ctx_is_auto = raw_ctx.empty() || raw_ctx == "auto" || raw_ctx == "AUTO" || get_opt(eff_opt, "ctx-auto", "0") == "1";
+    const int req_ctx = ctx_is_auto ? 8192 : cli::parse_strict_int(raw_ctx, "--ctx");
     if (req_ctx < 64 || req_ctx > ds41::Config::kMaxPosEmbed) {
       fail("deepseek_v41: --ctx {} outside [64, {}]", req_ctx, ds41::Config::kMaxPosEmbed);
     }

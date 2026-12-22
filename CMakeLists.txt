@@ -88,6 +88,7 @@ set_source_files_properties(
   src/serve/openai.cpp
   src/serve/ollama.cpp
   src/serve/anthropic.cpp
+  src/serve/http_server.cpp
   src/serve/gpu_backend.cpp
   src/spec/vx_spec_main.cpp
   src/spec/vx_spec_gpu.cpp

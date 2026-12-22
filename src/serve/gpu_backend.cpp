@@ -280,7 +280,9 @@ class GpuBackend final : public Backend {
     plan::normalize_cli_gpu_selection_opts(eff_opts);
     gpu::Config c;
     const bool pin_slots = eff_opts.count("slots") > 0 || eff_opts.count("requests") > 0;
-    const bool pin_ctx = eff_opts.count("ctx") > 0 || eff_opts.count("max-context") > 0;
+    const std::string raw_ctx = get(eff_opts, "ctx", get(eff_opts, "max-context", ""));
+    const bool ctx_is_auto = (raw_ctx == "auto" || raw_ctx == "AUTO" || get(eff_opts, "ctx-auto", "0") == "1");
+    const bool pin_ctx = !ctx_is_auto && (eff_opts.count("ctx") > 0 || eff_opts.count("max-context") > 0);
     const bool pin_device = eff_opts.count("device") > 0;
     const bool pin_prefill = eff_opts.count("no-prefill") > 0 || eff_opts.count("prefill-ws-mb") > 0;
     constexpr int kMaxSlots = 4096;
@@ -290,7 +292,7 @@ class GpuBackend final : public Backend {
     const int initial_slots_req = slots;
     c.device = 0;
     c.max_requests = slots;
-    c.max_context = parse_strict_int(get(eff_opts, "ctx", get(eff_opts, "max-context", "8192")), "--ctx");
+    c.max_context = (ctx_is_auto || raw_ctx.empty()) ? 8192 : parse_strict_int(raw_ctx, "--ctx");
     if (c.max_context < 2) fail("--ctx {}: expected >= 2", c.max_context);
     const int initial_ctx_req = c.max_context;
     const bool explicit_rows = eff_opts.count("engine-rows") > 0 || eff_opts.count("rows") > 0;

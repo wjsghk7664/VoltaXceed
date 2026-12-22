@@ -46,6 +46,7 @@ struct ModelMeta {
 
 struct ApiConfig {
   std::string model_id = "qwen3.8-flash-next";
+  std::string model_path;
   ModelMeta model_meta;
   bool thinking_default = true;     // the template's own default (enable_thinking undefined = on)
   int default_max_tokens = -1;      // chat without max_tokens: until EOS or the context end
@@ -117,8 +118,11 @@ class Api {
   Result chat(const std::string& body, std::function<bool()> is_closed = {});
   Result completions(const std::string& body, std::function<bool()> is_closed = {});
   ResponsesResult responses(const std::string& body, std::function<bool()> is_closed = {});
+  HttpReply response_get(const std::string& id) const;
+  HttpReply response_delete(const std::string& id);
   HttpReply embeddings(const std::string& body, std::function<bool()> is_closed = {});
   HttpReply slots() const;
+  HttpReply props() const;
   HttpReply health() const;
   HttpReply models() const;
   HttpReply model_by_id(const std::string& id) const;

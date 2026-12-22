@@ -13,6 +13,7 @@
 #include "quant/vtq.h"
 #include "serve/anthropic.h"
 #include "serve/backend.h"
+#include "serve/bundle_discovery.h"
 #include "serve/chat_template.h"
 #include "serve/cli.h"
 #include "serve/grammar.h"
@@ -109,7 +110,7 @@ vx::serve::VocabData make_test_vocab(const std::string& tmpl) {
 }
 
 // Deterministic scripted backend: emits an exact sequence of token IDs one token per decode step.
-struct ScriptedBackend final : vx::serve::Backend {
+struct ScriptedBackend : vx::serve::Backend {
   vx::serve::BackendInfo bi;
   mutable std::mutex mu;
   std::vector<int32_t> script;
@@ -9589,6 +9590,331 @@ void test_pr70_merge_codex_p1_regressions() {
   }
 }
 
+void test_v040_usability_suite() {
+  namespace fs = std::filesystem;
+
+  // 1) Shared bundle_discovery, cache list/rm, TOML/JSON config, Damerau-Levenshtein + parse_serve_argv
+  {
+    const fs::path tmp = fs::temp_directory_path() / "vx_v040_usability_disc";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    const fs::path d_gguf = tmp / "qwen-split";
+    const fs::path d_fitq = tmp / "muse-fitq";
+    fs::create_directories(d_gguf, ec);
+    fs::create_directories(d_fitq, ec);
+    {
+      std::ofstream(d_gguf / "qwen-Q4_K_M-00001-of-00002.gguf", std::ios::binary) << std::string(1000, 'Q');
+      std::ofstream(d_gguf / "qwen-Q4_K_M-00002-of-00002.gguf", std::ios::binary) << std::string(1500, 'W');
+      std::ofstream(d_gguf / "qwen-mtp.vxd", std::ios::binary) << std::string(128, 'M');
+      std::ofstream(d_gguf / "qwen-mmproj.gguf", std::ios::binary) << std::string(256, 'V');
+      std::ofstream(d_fitq / "muse-FITQ_T3P5.fitq", std::ios::binary) << std::string(2048, 'F');
+    }
+
+    const auto b1 = vx::serve::discover_serve_bundle(d_gguf, false, false);
+    check(b1.model_path.filename() == "qwen-Q4_K_M-00001-of-00002.gguf" && b1.shard_count == 2 && b1.total_bytes == 2500,
+          "v040: discover_serve_bundle resolves split GGUF shard 1 and sums bytes");
+    check(b1.drafter_path.filename() == "qwen-mtp.vxd" && b1.vision_path.filename() == "qwen-mmproj.gguf",
+          "v040: discover_serve_bundle finds sibling .vxd drafter and mmproj");
+    const auto b1_no = vx::serve::discover_serve_bundle(d_gguf, true, true);
+    check(b1_no.drafter_path.empty() && b1_no.vision_path.empty(),
+          "v040: discover_serve_bundle respects no_drafter and no_vision");
+    const auto b2 = vx::serve::discover_serve_bundle(d_fitq, false, false);
+    check(b2.is_fitq && b2.model_path.filename() == "muse-FITQ_T3P5.fitq",
+          "v040: discover_serve_bundle detects .fitq");
+
+    const auto scanned = vx::serve::scan_serve_models_dir(tmp);
+    check(scanned.size() == 2, "v040: scan_serve_models_dir discovers 2 distinct bundles");
+
+    const auto listed = vx::serve::list_cached_serve_models({}, tmp);
+    check(listed.size() == 2, "v040: list_cached_serve_models finds 2 cached models");
+    std::string removed_id, rm_err;
+    check(vx::serve::remove_cached_serve_model("muse", removed_id, rm_err, tmp),
+          "v040: remove_cached_serve_model deletes matched bundle");
+    check(vx::serve::list_cached_serve_models({}, tmp).size() == 1,
+          "v040: 1 cached model remains after remove");
+
+    // TOML + JSON config loading + parse_serve_argv integration (`--config`, `--ctx auto`, `--cors-origin`, `--alias`, `--tensor-split`, typo hint)
+    const fs::path cfg_toml = tmp / "vx.toml";
+    const fs::path cfg_json = tmp / "vx.json";
+    {
+      std::ofstream(cfg_toml, std::ios::binary)
+          << "[serve]\nport = 8123\ncors_origin = \"https://ui.local\"\nctx = \"auto\"\nalias = \"cfg-model\"\ntensor_split = \"20,20\"\n";
+      std::ofstream(cfg_json, std::ios::binary)
+          << R"({"host":"127.0.0.1","port":8124,"no_vision":true,"models_dir":"./m"})";
+    }
+    std::map<std::string, std::string> kv;
+    std::string cerr;
+    check(vx::serve::load_serve_config_file(cfg_toml, kv, cerr) && kv["port"] == "8123" && kv["cors-origin"] == "https://ui.local",
+          "v040: load_serve_config_file parses TOML");
+    check(vx::serve::load_serve_config_file(cfg_json, kv, cerr) && kv["port"] == "8124" && kv["no-vision"] == "true",
+          "v040: load_serve_config_file parses JSON");
+
+    auto run_parse = [](std::vector<std::string> args) {
+      std::vector<char*> ptrs;
+      for (auto& s : args) ptrs.push_back(s.data());
+      return vx::serve::parse_serve_argv(static_cast<int>(ptrs.size()), ptrs.data(), 0);
+    };
+    const auto parsed = run_parse({"--config", cfg_toml.string(), "--port", "9001"});
+    check(parsed.at("port") == "9001" && parsed.at("cors-allow-origin") == "https://ui.local" &&
+              parsed.at("model-id") == "cfg-model" && parsed.at("split") == "20,20" &&
+              parsed.at("ctx-auto") == "1" && !parsed.count("ctx"),
+          "v040: parse_serve_argv loads --config, CLI overrides config, normalizes --ctx auto / --cors-origin / --alias / --tensor-split");
+
+    bool saw_typo_hint = false;
+    try {
+      (void)run_parse({"--prot", "8080"});
+    } catch (const std::exception& e) {
+      saw_typo_hint = std::string(e.what()).find("did you mean '--port'") != std::string::npos;
+    }
+    check(saw_typo_hint, "v040: parse_serve_argv emits Damerau-Levenshtein did-you-mean hint for unknown flag");
+    fs::remove_all(tmp, ec);
+  }
+
+  // 2) Live HTTP server tests:
+  //    - Async early startup (/health -> 503 {"status":"loading"} -> publish_api -> 200 {"status":"ok"})
+  //    - Content-negotiated GET / (HTML WebUI vs "Ollama is running") + unconditional GET /ui
+  //    - GET /props metadata
+  //    - OpenAI Responses API: POST /v1/responses (non-stream + SSE + reasoning + tool_calls + previous_response_id + store:false), GET/DELETE /v1/responses/{id}
+  //    - Ollama /api/embed (batch + dimensions) and /api/embeddings
+  //    - Router Mode: multi-model catalog on /v1/models & /api/tags, POST /v1/models/load & /v1/models/unload, default CORS `*` + DELETE
+  {
+    const std::string tmpl_src =
+        "{%- for m in messages -%}"
+        "<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n"
+        "{%- endfor -%}"
+        "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+    auto vd = make_test_vocab(tmpl_src);
+    vx::serve::Tokenizer tok(vd);
+    vx::serve::ChatTemplate tmpl(tmpl_src, "", "<|im_end|>");
+    auto trie = make_trie(tok);
+
+    struct EmbedScriptedBackend final : ScriptedBackend {
+      explicit EmbedScriptedBackend(int32_t n_vocab, int32_t eos_id) : ScriptedBackend(n_vocab, eos_id) {
+        bi.embeddings = true;
+        bi.n_embd = 8;
+      }
+      bool compute_embedding(const std::vector<int32_t>& tokens, std::vector<float>& out, std::string&) override {
+        out.assign(8, 0.0f);
+        double n2 = 0.0;
+        for (size_t i = 0; i < out.size(); ++i) {
+          out[i] = static_cast<float>((tokens.empty() ? 1 : tokens[i % tokens.size()]) + static_cast<int>(i) + 1);
+          n2 += static_cast<double>(out[i]) * static_cast<double>(out[i]);
+        }
+        const float inv = (n2 > 0.0) ? static_cast<float>(1.0 / std::sqrt(n2)) : 1.0f;
+        for (float& v : out) v *= inv;
+        return true;
+      }
+    };
+    EmbedScriptedBackend backend(tok.n_vocab(), tok.data().eos);
+    vx::serve::SchedConfig sc;
+    sc.max_active = 4;
+    sc.park_slots = 0;
+    vx::serve::Scheduler sched(backend, sc);
+
+    vx::serve::ApiConfig ac;
+    ac.model_id = "qwen4-usability";
+    ac.model_path = "/models/qwen4-usability.gguf";
+    ac.thinking_default = true;
+    ac.reuse = false;
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+    vx::serve::HttpConfig hc;
+    hc.host = "127.0.0.1";
+    hc.port = 0;
+    hc.threads = 8;
+
+    // Start server in async loading state (nullptr Api*)
+    vx::serve::HttpServer svr(static_cast<vx::serve::Api*>(nullptr), hc);
+    svr.set_loading_state(true, "qwen4-usability");
+    svr.set_model_catalog({
+        vx::serve::HttpModelEntry{"qwen4-usability", vx::serve::ModelMeta{}, false},
+        vx::serve::HttpModelEntry{"ds41-local", vx::serve::ModelMeta{}, false},
+    });
+    svr.set_swap_handler([&](const std::string& body, std::function<void(vx::serve::Api*)> publish) -> vx::serve::HttpReply {
+      const auto j = json::parse(body);
+      const std::string target = j.value("model", "");
+      if (target.empty()) return vx::serve::HttpReply{400, "application/json", R"({"error":{"message":"model required"}})"};
+      publish(&api);
+      return vx::serve::HttpReply{200, "application/json", json{{"status", "loaded"}, {"model", target}, {"loaded", true}}.dump()};
+    });
+    svr.set_unload_handler([&](std::function<void(vx::serve::Api*)> publish) -> vx::serve::HttpReply {
+      publish(nullptr);
+      return vx::serve::HttpReply{200, "application/json", R"({"status":"unloaded","loaded":false})"};
+    });
+    svr.start();
+
+    httplib::Client cli("127.0.0.1", svr.port());
+    cli.set_read_timeout(10);
+
+    // 2a. Early loading state -> /health returns 503 {"status":"loading","model":"qwen4-usability"} + default CORS * & DELETE
+    {
+      auto r = cli.Get("/health");
+      check(r && r->status == 503, "v040: /health returns 503 while loading");
+      const json hj = json::parse(r->body);
+      check(hj["status"] == "loading" && hj["model"] == "qwen4-usability", "v040: /health loading payload matches");
+      check(r->get_header_value("Access-Control-Allow-Origin") == "*", "v040: default CORS header is '*'");
+      check(r->get_header_value("Access-Control-Allow-Methods").find("DELETE") != std::string::npos,
+            "v040: CORS allows DELETE method");
+    }
+
+    // 2b. Content-negotiated GET / (HTML vs Ollama plain text) + unconditional GET /ui
+    {
+      auto r_plain = cli.Get("/");
+      check(r_plain && r_plain->status == 200 && r_plain->body == "Ollama is running",
+            "v040: GET / without text/html returns Ollama plain text");
+      auto r_html = cli.Get("/", httplib::Headers{{"Accept", "text/html,application/xhtml+xml"}});
+      check(r_html && r_html->status == 200 &&
+                r_html->get_header_value("Content-Type").find("text/html") != std::string::npos &&
+                r_html->body.find("VoltaXceed WebUI") != std::string::npos &&
+                r_html->body.find("I18N") != std::string::npos,
+            "v040: GET / with Accept: text/html serves VoltaXceed bilingual WebUI");
+      auto r_ui = cli.Get("/ui");
+      check(r_ui && r_ui->status == 200 &&
+                r_ui->get_header_value("Content-Type").find("text/html") != std::string::npos &&
+                r_ui->body.find("VoltaXceed WebUI") != std::string::npos,
+            "v040: GET /ui unconditionally serves VoltaXceed WebUI");
+    }
+
+    // 2c. Publish active API -> /health becomes 200 ok; /props, /v1/models & /api/tags work
+    svr.publish_api(&api);
+    {
+      auto r_h = cli.Get("/health");
+      check(r_h && r_h->status == 200 && json::parse(r_h->body)["status"] == "ok",
+            "v040: /health flips to 200 ok after publish_api");
+      auto r_p = cli.Get("/props");
+      check(r_p && r_p->status == 200, "v040: GET /props -> 200");
+      const json pj = json::parse(r_p->body);
+      check(pj["model_alias"] == "qwen4-usability" &&
+                pj["model_path"] == "/models/qwen4-usability.gguf" &&
+                pj["default_generation_settings"]["n_ctx"] == 4096 &&
+                pj["total_slots"] == 4,
+            "v040: GET /props returns expected model_alias, model_path, n_ctx, total_slots");
+      auto r_m = cli.Get("/v1/models");
+      check(r_m && r_m->status == 200, "v040: GET /v1/models -> 200");
+      const json mj = json::parse(r_m->body);
+      check(mj["data"].size() == 2 && mj["data"][0]["loaded"] == true && mj["data"][1]["loaded"] == false,
+            "v040: /v1/models lists full catalog with loaded state");
+      auto r_t = cli.Get("/api/tags");
+      check(r_t && r_t->status == 200 && json::parse(r_t->body)["models"].size() == 2,
+            "v040: /api/tags lists all catalog models");
+    }
+
+    // 2d. OpenAI Responses API: non-stream + previous_response_id + GET + DELETE + store:false + SSE
+    {
+      auto t1 = tok.encode("<think>step1</think>Answer One", true);
+      t1.push_back(tok.data().eos);
+      backend.set_script(t1);
+      auto r1 = cli.Post("/v1/responses",
+                         R"({"model":"qwen4-usability","instructions":"Be concise.","input":"First question","temperature":0})",
+                         "application/json");
+      check(r1 && r1->status == 200, "v040: POST /v1/responses non-stream -> 200");
+      const json j1 = json::parse(r1->body);
+      const std::string id1 = j1["id"].get<std::string>();
+      check(j1["object"] == "response" && j1["status"] == "completed" && j1["output_text"] == "Answer One",
+            "v040: /v1/responses returns canonical object + output_text");
+
+      // GET /v1/responses/{id}
+      auto rg = cli.Get(("/v1/responses/" + id1).c_str());
+      check(rg && rg->status == 200 && json::parse(rg->body)["id"] == id1,
+            "v040: GET /v1/responses/{id} retrieves stored response");
+
+      // Multi-turn continuation via previous_response_id
+      auto t2 = tok.encode("Answer Two", true);
+      t2.push_back(tok.data().eos);
+      backend.set_script(t2);
+      auto r2 = cli.Post("/v1/responses",
+                         json{{"model", "qwen4-usability"}, {"previous_response_id", id1}, {"input", "Follow up"}, {"temperature", 0}}.dump(),
+                         "application/json");
+      check(r2 && r2->status == 200, "v040: POST /v1/responses with previous_response_id -> 200");
+      const json j2 = json::parse(r2->body);
+      check(j2["previous_response_id"] == id1 && j2["output_text"] == "Answer Two",
+            "v040: previous_response_id echoes and continues turn");
+
+      // Unknown previous_response_id -> 400
+      auto r_bad_prev = cli.Post("/v1/responses",
+                                 R"({"model":"qwen4-usability","previous_response_id":"resp_nonexistent","input":"hi"})",
+                                 "application/json");
+      check(r_bad_prev && r_bad_prev->status == 400, "v040: unknown previous_response_id -> 400");
+
+      // DELETE /v1/responses/{id} -> 200 then GET -> 404
+      auto rd = cli.Delete(("/v1/responses/" + id1).c_str());
+      check(rd && rd->status == 200 && json::parse(rd->body)["deleted"] == true,
+            "v040: DELETE /v1/responses/{id} returns deleted=true");
+      auto rg404 = cli.Get(("/v1/responses/" + id1).c_str());
+      check(rg404 && rg404->status == 404, "v040: GET deleted response returns 404");
+
+      // store: false does not persist
+      auto t3 = tok.encode("Ephemeral", true);
+      t3.push_back(tok.data().eos);
+      backend.set_script(t3);
+      auto r3 = cli.Post("/v1/responses",
+                         R"({"model":"qwen4-usability","input":"temp","store":false,"temperature":0})",
+                         "application/json");
+      check(r3 && r3->status == 200, "v040: store:false -> 200");
+      const std::string id3 = json::parse(r3->body)["id"].get<std::string>();
+      auto rg3 = cli.Get(("/v1/responses/" + id3).c_str());
+      check(rg3 && rg3->status == 404, "v040: store:false response is not persisted");
+
+      // Streaming SSE /v1/responses with reasoning + text + tool_call
+      const std::string s_script =
+          "<think>plan</think>Hi\n<tool_call>\n<function=lookup>\n<parameter=q>\ntest\n</parameter>\n</function>\n</tool_call>";
+      auto ts = tok.encode(s_script, true);
+      ts.push_back(tok.data().eos);
+      backend.set_script(ts);
+      const json sreq = {
+          {"model", "qwen4-usability"},
+          {"input", "run tool"},
+          {"stream", true},
+          {"temperature", 0},
+          {"tools", json::array({json{{"type", "function"}, {"name", "lookup"},
+                                      {"parameters", {{"type", "object"}, {"properties", {{"q", {{"type", "string"}}}}}}}}})},
+      };
+      auto rs = cli.Post("/v1/responses", sreq.dump(), "application/json");
+      check(rs && rs->status == 200, "v040: POST /v1/responses stream=true -> 200");
+      check(rs->body.find("event: response.created\n") != std::string::npos &&
+                rs->body.find("event: response.reasoning_summary_text.delta\n") != std::string::npos &&
+                rs->body.find("event: response.output_text.delta\n") != std::string::npos &&
+                rs->body.find("event: response.function_call_arguments.delta\n") != std::string::npos &&
+                rs->body.find("event: response.completed\n") != std::string::npos,
+            "v040: /v1/responses SSE emits full lifecycle events");
+    }
+
+    // 2e. Ollama /api/embed (batch + dimensions) & /api/embeddings
+    {
+      auto re1 = cli.Post("/api/embed", R"({"model":"qwen4-usability","input":["hello","world"],"dimensions":4})", "application/json");
+      check(re1 && re1->status == 200, "v040: POST /api/embed batch -> 200");
+      const json ej1 = json::parse(re1->body);
+      check(ej1["embeddings"].is_array() && ej1["embeddings"].size() == 2 && ej1["embeddings"][0].size() == 4,
+            "v040: /api/embed returns 2 vectors truncated to dimensions=4");
+
+      auto re2 = cli.Post("/api/embeddings", R"({"model":"qwen4-usability","prompt":"hello"})", "application/json");
+      check(re2 && re2->status == 200, "v040: POST /api/embeddings -> 200");
+      const json ej2 = json::parse(re2->body);
+      check(ej2["embedding"].is_array() && ej2["embedding"].size() == 8,
+            "v040: /api/embeddings returns 8-dim vector");
+    }
+
+    // 2f. Router Mode POST /v1/models/unload -> /health 200 loaded:false -> POST /v1/models/load -> /health 200 ok
+    {
+      auto ru = cli.Post("/v1/models/unload", "{}", "application/json");
+      check(ru && ru->status == 200 && json::parse(ru->body)["loaded"] == false,
+            "v040: POST /v1/models/unload -> 200 unloaded");
+      auto rh_un = cli.Get("/health");
+      check(rh_un && rh_un->status == 200 && json::parse(rh_un->body)["loaded"] == false,
+            "v040: /health reports 200 loaded=false in idle Router Mode");
+      auto rl = cli.Post("/v1/models/load", R"({"model":"qwen4-usability"})", "application/json");
+      check(rl && rl->status == 200 && json::parse(rl->body)["loaded"] == true,
+            "v040: POST /v1/models/load reloads model");
+      auto rh_re = cli.Get("/health");
+      check(rh_re && rh_re->status == 200 && json::parse(rh_re->body)["status"] == "ok",
+            "v040: /health is 200 ok after reload");
+    }
+
+    sched.stop();
+    svr.stop();
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -9626,6 +9952,7 @@ int main() {
   test_v045_production_serving_complete();
   test_v045_codex_r1_regressions();
   test_pr70_merge_codex_p1_regressions();
+  test_v040_usability_suite();
   std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";
   return 0;
 }

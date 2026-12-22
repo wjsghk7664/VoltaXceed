@@ -9,6 +9,8 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "serve/openai.h"
 
@@ -25,6 +27,7 @@ OllamaResult ollama_generate(Api& api, const std::string& body, const std::strin
 HttpReply ollama_embed(Api& api, const std::string& body, const std::string& model_id, std::function<bool()> is_closed = {});
 HttpReply ollama_embeddings(Api& api, const std::string& body, const std::string& model_id, std::function<bool()> is_closed = {});
 HttpReply ollama_tags(const std::string& model_id, const ModelMeta& meta = {});
+HttpReply ollama_tags_multi(const std::vector<std::pair<std::string, ModelMeta>>& models);
 HttpReply ollama_version();
 HttpReply ollama_show(const std::string& model_id, const ModelMeta& meta = {}, bool vision = false);
 HttpReply ollama_ps(const std::string& model_id, bool sleeping, const ModelMeta& meta = {});

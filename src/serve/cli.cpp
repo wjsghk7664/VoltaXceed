@@ -64,6 +64,7 @@ extern char** environ;
 #include "plan/vram_plan_cli.h"
 #include "spec/drafter_file.h"
 #include "probe/probe.h"
+#include "serve/bundle_discovery.h"
 #include "serve/chat_template.h"
 #include "serve/grammar.h"
 #include "serve/http_server.h"
@@ -175,7 +176,8 @@ void parse_cpu_list(const std::string& cs, const char* flag, std::vector<int>& o
 const std::set<std::string> kFlags = {
     "remeasure", "no-reuse", "no-async-overlap", "no-think", "yes", "check", "check-invariance", "no-gpu",
     "show-reasoning", "no-share", "json", "probe", "no-probe", "stream", "verbose", "no-mem", "no-link",
-    "ignore-driver", "notice", "raw", "think", "each-item", "list", "all", "help", "no-remote-images"};
+    "ignore-driver", "notice", "raw", "think", "each-item", "list", "all", "help", "no-remote-images",
+    "no-vision"};
 
 const std::set<std::string> kBooleanOr01Flags = {
     "verify", "reproducible", "no-prefill", "no-drafter", "allow-hdd", "snapshots-off", "ple-map", "ple-direct",
@@ -202,7 +204,37 @@ const std::set<std::string> kValueOpts = {
     "url", "system", "max-tokens", "set", "relax",
     "relax-prose", "route-tau", "pf-far-topk", "pf-far-near", "tail-skip", "seed", "item-idx", "reps", "cancel-after", "turns",
     "turns-items", "out", "python", "conns", "tool", "dir", "rev", "ram", "mtp-gb", "bw-cpu", "cards", "what-if",
-    "storage", "plan-margin-gb", "plan-hit-threshold", "aux-peer", "remote-aux"};
+    "storage", "plan-margin-gb", "plan-hit-threshold", "aux-peer", "remote-aux",
+    "config", "models-dir", "cors-origin", "alias", "cache-dir", "tensor-split", "mmproj"};
+
+std::vector<std::string> all_serve_option_names() {
+  std::vector<std::string> out;
+  out.reserve(kFlags.size() + kBooleanOr01Flags.size() + kValueOpts.size());
+  for (const auto& s : kFlags) out.push_back("--" + s);
+  for (const auto& s : kBooleanOr01Flags) out.push_back("--" + s);
+  for (const auto& s : kValueOpts) out.push_back("--" + s);
+  return out;
+}
+
+std::string to_lower_copy(std::string_view sv) {
+  std::string out;
+  out.reserve(sv.size());
+  for (unsigned char ch : sv) out.push_back(static_cast<char>(std::tolower(ch)));
+  return out;
+}
+
+std::vector<std::string> split_lines(std::string_view s) {
+  std::vector<std::string> out;
+  size_t p = 0;
+  while (p < s.size()) {
+    size_t q = s.find('\n', p);
+    if (q == std::string_view::npos) q = s.size();
+    std::string part(s.substr(p, q - p));
+    if (!part.empty()) out.push_back(std::move(part));
+    p = q + 1;
+  }
+  return out;
+}
 
 bool is_auto_value(std::string_view raw) {
   std::string s(vx::cli::trim_ascii(raw));
@@ -224,10 +256,12 @@ bool is_drafter_disabled_opt(const std::map<std::string, std::string>& opt) {
 
 Args parse(int argc, char** argv, int from) {
   Args a;
+  std::set<std::string> explicit_keys;
   for (int k = from; k < argc; ++k) {
     std::string s = argv[k];
     if (s == "-h" || s == "--help") {
       a.opt["help"] = "1";
+      explicit_keys.insert("help");
       continue;
     }
     if (s.rfind("--", 0) == 0) {
@@ -238,16 +272,17 @@ Args parse(int argc, char** argv, int from) {
         key = key.substr(0, eq);
       }
       if (kFlags.count(key)) {
+        explicit_keys.insert(key);
         if (!eq_val.has_value()) {
           a.opt[key] = "1";
         } else {
-          std::string lv = *eq_val;
-          for (char& ch : lv) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+          const std::string lv = to_lower_copy(*eq_val);
           if (lv == "1" || lv == "true" || lv == "on") a.opt[key] = "1";
           else if (lv == "0" || lv == "false" || lv == "off") a.opt.erase(key);
           else fail("--{}: invalid boolean value '{}' (expected 1|0|true|false|on|off)", key, *eq_val);
         }
       } else if (kBooleanOr01Flags.count(key)) {
+        explicit_keys.insert(key);
         auto set_bool01 = [&](const std::string& v) {
           if (key == "no-drafter") {
             if (v == "0") {
@@ -274,6 +309,7 @@ Args parse(int argc, char** argv, int from) {
           set_bool01("1");
         }
       } else if (kValueOpts.count(key)) {
+        explicit_keys.insert(key);
         std::string val;
         if (eq_val.has_value()) {
           val = *eq_val;
@@ -284,6 +320,8 @@ Args parse(int argc, char** argv, int from) {
         }
         if (key == "lora" && a.opt.count(key) && !a.opt[key].empty()) {
           a.opt[key] += "," + val;
+        } else if (key == "models-dir" && a.opt.count(key) && !a.opt[key].empty()) {
+          a.opt[key] += "\n" + val;
         } else if (key == "drafter") {
           if (is_drafter_disabled_value(val)) {
             a.opt.erase("drafter");
@@ -296,14 +334,108 @@ Args parse(int argc, char** argv, int from) {
           a.opt[key] = std::move(val);
         }
       } else {
+        const std::string sug = suggest_closest_option("--" + key, all_serve_option_names());
+        if (!sug.empty()) {
+          fail("unknown option --{} (did you mean '{}'?)", key, sug);
+        }
         fail("unknown option --{}", key);
       }
     } else {
       a.pos.push_back(s);
     }
   }
+
+  // Load optional `--config <file.toml|.json>` defaults (CLI flags always take precedence).
+  std::string cfg_file = a.get("config", "");
+  if (cfg_file.empty()) {
+    if (const auto env_cfg = platform::env_utf8("VX_CONFIG"); env_cfg && !env_cfg->empty()) {
+      cfg_file = *env_cfg;
+    }
+  }
+  if (!cfg_file.empty()) {
+    std::map<std::string, std::string> cfg_kv;
+    std::string cfg_err;
+    if (!load_serve_config_file(utf8_path(cfg_file), cfg_kv, cfg_err)) {
+      fail("--config '{}': {}", cfg_file, cfg_err);
+    }
+    for (const auto& [raw_k, raw_v] : cfg_kv) {
+      std::string k = raw_k;
+      if (k == "cors-origin") k = "cors-allow-origin";
+      else if (k == "alias") k = "model-id";
+      else if (k == "tensor-split") k = "split";
+      if (explicit_keys.count(k) || a.opt.count(k)) continue;
+      if (k == "model" && !a.pos.empty()) continue;
+      if (k == "cors-allow-origin" && explicit_keys.count("cors-origin")) continue;
+      if (k == "model-id" && explicit_keys.count("alias")) continue;
+      if (k == "split" && explicit_keys.count("tensor-split")) continue;
+      if (kFlags.count(k)) {
+        const std::string lv = to_lower_copy(raw_v);
+        if (lv == "1" || lv == "true" || lv == "on") a.opt[k] = "1";
+      } else if (kBooleanOr01Flags.count(k)) {
+        if (auto nb = vx::cli::norm_bool01(raw_v)) {
+          if (!(k == "no-drafter" && *nb == "0")) a.opt[k] = *nb;
+        }
+      } else if (kValueOpts.count(k)) {
+        a.opt[k] = raw_v;
+      }
+    }
+  }
+
+  if (a.opt.count("cors-origin")) {
+    if (a.opt.count("cors-allow-origin") && a.opt["cors-allow-origin"] != a.opt["cors-origin"]) {
+      fail("conflicting options --cors-origin and --cors-allow-origin (use only one)");
+    }
+    a.opt["cors-allow-origin"] = a.opt["cors-origin"];
+    a.opt.erase("cors-origin");
+  }
+  if (a.opt.count("alias")) {
+    if (a.opt.count("model-id") && a.opt["model-id"] != a.opt["alias"]) {
+      fail("conflicting options --alias and --model-id (use only one)");
+    }
+    a.opt["model-id"] = a.opt["alias"];
+    a.opt.erase("alias");
+  }
+  if (a.opt.count("tensor-split")) {
+    if (!a.opt.count("split")) a.opt["split"] = a.opt["tensor-split"];
+    a.opt.erase("tensor-split");
+  }
+  if (a.opt.count("no-vision")) {
+    a.opt.erase("mmproj");
+    if (!a.opt.count("vision")) a.opt["vision"] = "0";
+  }
+  // Normalize `--ctx auto` / `--max-context auto` -> `ctx-auto = "1"` so auto-budget runs cleanly across all backends.
+  for (const char* ck : {"ctx", "max-context"}) {
+    if (a.opt.count(ck) && to_lower_copy(a.opt[ck]) == "auto") {
+      a.opt.erase("ctx");
+      a.opt.erase("max-context");
+      a.opt["ctx-auto"] = "1";
+      break;
+    }
+  }
   plan::normalize_cli_gpu_selection_opts(a.opt);
   return a;
+}
+
+void apply_serve_bundle_discovery(Args& a) {
+  const bool no_drafter = is_drafter_disabled_opt(a.opt);
+  const bool no_vision = a.has("no-vision");
+  if (no_vision) a.opt.erase("mmproj");
+  const std::string raw = a.has("model") ? a.get("model") : (!a.pos.empty() ? a.pos[0] : std::string());
+  if (raw.empty()) return;
+  const fs::path p = utf8_path(raw);
+  std::error_code ec;
+  if (!fs::exists(p, ec)) return;
+  const DiscoveredServeBundle b = discover_serve_bundle(p, no_drafter, no_vision);
+  if (b.model_path.empty()) return;
+  const std::string resolved = path_to_utf8(b.model_path);
+  if (a.has("model")) a.opt["model"] = resolved;
+  else if (!a.pos.empty()) a.pos[0] = resolved;
+  if (!no_drafter && !a.has("drafter") && !b.drafter_path.empty()) {
+    a.opt["drafter"] = path_to_utf8(b.drafter_path);
+  }
+  if (!no_vision && !a.has("mmproj") && !b.vision_path.empty()) {
+    a.opt["mmproj"] = path_to_utf8(b.vision_path);
+  }
 }
 
 kern::Selection parse_selection(const Args& a) {
@@ -1392,6 +1524,15 @@ ApiConfig api_config(const Args& a, const ModelCtx* m = nullptr) {
     }
   }
   c.model_id = a.get("model-id", def_model_id);
+  if (m && m->mf && !m->mf->shards().empty()) {
+    c.model_path = path_to_utf8(m->mf->shards().front().path);
+  } else if (m && m->is_ds41 && !m->ds41_model_path.empty()) {
+    c.model_path = m->ds41_model_path;
+  } else if (a.has("model")) {
+    c.model_path = a.get("model");
+  } else if (!a.pos.empty()) {
+    c.model_path = a.pos[0];
+  }
   c.thinking_default = !a.has("no-think");
   c.default_max_tokens = a.geti("default-max-tokens", -1);
   if (c.default_max_tokens != -1 && c.default_max_tokens < 1) {
@@ -1513,19 +1654,103 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
     std::unique_ptr<Api> api;
   };
   const bool want_gpu = a.get("backend", gpu && gpu->make_backend ? "gpu" : "mock") == "gpu";
-  // Allocate ServeRuntime on the heap BEFORE load_model/make_backends so GpuBackend::mf_/mb_
-  // always hold permanently address-stable pointers into rt->m (never a moved-from stack ModelCtx).
-  auto init_rt = std::make_unique<ServeRuntime>();
-  load_model(a, init_rt->m, want_gpu);
+
+  Args a_serve = a;
+  const bool no_drafter_cli = is_drafter_disabled_opt(a_serve.opt);
+  const bool no_vision_cli = a_serve.has("no-vision");
+  apply_serve_bundle_discovery(a_serve);
+
+  // Discover `--models-dir` Router Mode catalog (plus VX_MODELS_DIR if set).
+  std::vector<fs::path> models_dirs;
+  for (const auto& d : split_lines(a_serve.get("models-dir", ""))) {
+    models_dirs.push_back(utf8_path(d));
+  }
+  if (const auto env_md = platform::env_utf8("VX_MODELS_DIR"); env_md && !env_md->empty() && models_dirs.empty()) {
+    models_dirs.push_back(utf8_path(*env_md));
+  }
+  const bool has_explicit_model = !a_serve.pos.empty() || a_serve.has("model") || a_serve.has("tok-dir");
+  if (!has_explicit_model && models_dirs.empty() && want_gpu) {
+    const fs::path cache_dir = default_vx_cache_dir(a_serve.has("cache-dir") ? utf8_path(a_serve.get("cache-dir")) : fs::path{});
+    if (!scan_serve_models_dir(cache_dir, no_drafter_cli, no_vision_cli).empty()) {
+      models_dirs.push_back(cache_dir);
+    }
+  }
+  const bool has_initial_model =
+      has_explicit_model || (!want_gpu && models_dirs.empty() && a_serve.get("backend", "") == "mock");
+
+  std::map<std::string, DiscoveredServeBundle> catalog_map;
+  std::vector<HttpModelEntry> http_catalog;
+  for (const auto& md : models_dirs) {
+    auto found = scan_serve_models_dir(md, no_drafter_cli, no_vision_cli);
+    for (auto& b : found) {
+      if (catalog_map.count(b.model_id)) continue;
+      HttpModelEntry entry;
+      entry.id = b.model_id;
+      entry.meta.size_bytes = b.total_bytes;
+      entry.meta.quantization_level = b.quant_tag;
+      entry.loaded = false;
+      http_catalog.push_back(std::move(entry));
+      catalog_map.emplace(b.model_id, std::move(b));
+    }
+  }
+  if (!has_initial_model && catalog_map.empty()) {
+    fail("vx serve: specify a model path, directory, --tok-dir, or --models-dir <dir>");
+  }
+
+  // Parse & validate HTTP options BEFORE binding or loading model weights.
+  HttpConfig hc;
+  hc.host = a_serve.get("host", "127.0.0.1");
+  hc.port = a_serve.geti("port", 8080);
+  if (hc.port < 0 || hc.port > 65535) fail("--port {}: expected integer in [0, 65535]", hc.port);
+  hc.api_key = a_serve.get("api-key", std::getenv("VX_API_KEY") ? std::getenv("VX_API_KEY") : "");
+  std::string cors_val = a_serve.get("cors-allow-origin", "*");
+  if (const std::string lo = to_lower_copy(cors_val); lo == "none" || lo == "off") cors_val.clear();
+  hc.cors_allow_origin = std::move(cors_val);
+  const int est_slots = std::max(1, a_serve.geti("slots", a_serve.geti("requests", 8)));
+  int default_http_threads = std::clamp(std::max(64, est_slots * 4), 1, 1024);
+  if (const char* et = std::getenv("VX_HTTP_THREADS"); et && *et) {
+    default_http_threads = parse_strict_int(et, "VX_HTTP_THREADS");
+  }
+  if (a_serve.has("http-threads")) {
+    hc.threads = a_serve.geti("http-threads", default_http_threads);
+    if (hc.threads < 1 || hc.threads > 1024) fail("--http-threads {}: expected integer in [1, 1024]", hc.threads);
+    hc.threads_explicit = true;
+  } else if (a_serve.has("threads")) {
+    hc.threads = a_serve.geti("threads", default_http_threads);
+    if (hc.threads < 1 || hc.threads > 1024) fail("--threads {}: expected integer in [1, 1024]", hc.threads);
+    hc.threads_explicit = true;
+  } else {
+    hc.threads = std::clamp(default_http_threads, 1, 1024);
+  }
+  int default_ka_timeout = 60;
+  if (const char* ek = std::getenv("VX_HTTP_KEEP_ALIVE_TIMEOUT"); ek && *ek) {
+    default_ka_timeout = parse_strict_int(ek, "VX_HTTP_KEEP_ALIVE_TIMEOUT");
+  }
+  hc.keep_alive_timeout_sec = a_serve.geti("keep-alive-timeout", default_ka_timeout);
+  if (hc.keep_alive_timeout_sec < 1 || hc.keep_alive_timeout_sec > 86400) {
+    fail("--keep-alive-timeout {}: expected integer in [1, 86400]", hc.keep_alive_timeout_sec);
+  }
+  hc.keep_alive_timeout_explicit = a_serve.has("keep-alive-timeout");
+  int default_ka_max = 1000;
+  if (const char* em = std::getenv("VX_HTTP_KEEP_ALIVE_MAX"); em && *em) {
+    default_ka_max = parse_strict_int(em, "VX_HTTP_KEEP_ALIVE_MAX");
+  }
+  hc.keep_alive_max_count = a_serve.geti("keep-alive-max", default_ka_max);
+  if (hc.keep_alive_max_count < 1 || hc.keep_alive_max_count > 1000000) {
+    fail("--keep-alive-max {}: expected integer in [1, 1000000]", hc.keep_alive_max_count);
+  }
+  hc.keep_alive_max_explicit = a_serve.has("keep-alive-max");
+  hc.access_log = a_serve.get("access-log", "");
+
   bool cached = false;
   std::optional<probe::Result> pr;
-  const std::vector<int> serve_devs = want_gpu ? resolve_cli_probe_devices(a, gpu) : std::vector<int>{};
-  if (!a.has("no-probe")) pr = probe_cached(a, gpu, &cached, serve_devs);
+  const std::vector<int> serve_devs = want_gpu ? resolve_cli_probe_devices(a_serve, gpu) : std::vector<int>{};
+  if (!a_serve.has("no-probe") && has_initial_model) pr = probe_cached(a_serve, gpu, &cached, serve_devs);
   std::optional<probe::Result> active_pr = pr;
   if (active_pr && !active_pr->gpus.empty()) {
     std::set<int> sel_gpus(serve_devs.begin(), serve_devs.end());
     if (sel_gpus.empty()) {
-      const std::string dev_spec = a.has("device") ? a.get("device") : a.get("stages", "");
+      const std::string dev_spec = a_serve.has("device") ? a_serve.get("device") : a_serve.get("stages", "");
       if (!dev_spec.empty() && dev_spec != "auto") {
         std::stringstream gs(dev_spec);
         std::string grp;
@@ -1554,25 +1779,12 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       active_pr->links = std::move(fl);
     }
   }
-  if (want_gpu && !a.has("ignore-driver")) {
+  if (want_gpu && !a_serve.has("ignore-driver")) {
     const DriverVerdict dv = detect_driver(active_pr ? &*active_pr : nullptr);
     if (dv.level == DriverVerdict::Level::Refuse || dv.level == DriverVerdict::Level::Unsupported) {
       fail("driver check failed: {}", dv.message);
     }
   }
-  if (want_gpu && active_pr && active_pr->model_storage.kind == platform::StorageKind::Hdd && init_rt->m.mb) {
-    const plan::Inputs pin = plan_inputs(init_rt->m, &*active_pr, a, nullptr);
-    const plan::Result pres = plan::compute(pin);
-    if ((pres.expert_ssd > 0 || pres.ple_ssd > 0) && a.get("allow-hdd", "0") == "0") {
-      fail("storage check failed: model is on HDD ({}) and RAM cannot hold all offloaded weights (expert SSD {:.2f} GB, PLE SSD {:.2f} GB); "
-           "move the model to an SSD or pass --allow-hdd to force",
-           active_pr->model_storage.device, static_cast<double>(pres.expert_ssd) / 1e9, static_cast<double>(pres.ple_ssd) / 1e9);
-    } else if (pres.expert_ssd == 0 && pres.ple_ssd == 0) {
-      std::fprintf(stderr, "warning: model is on HDD (%s); initial load will be slow, but all offloaded weights fit in RAM\n",
-                   active_pr->model_storage.device.c_str());
-    }
-  }
-  Args a_serve = a;
   if (active_pr) {
     if (!a_serve.has("host-bw-gbs")) {
       double host_bw = 0.0;
@@ -1592,7 +1804,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       if (min_hbm > 0.0 && !a_serve.has("hbm-bw-gbs")) a_serve.opt["hbm-bw-gbs"] = std::to_string(min_hbm);
     }
   }
-  // Unified ServeRuntime builder used by initial startup, live hot-swap, and swap failure rollback.
+  // Unified ServeRuntime builder used by initial startup, live hot-swap/load, and swap failure rollback.
   auto build_runtime = [&](const Args& runtime_args,
                            std::unique_ptr<ServeRuntime> target,
                            bool model_loaded,
@@ -1617,88 +1829,34 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
     return target;
   };
 
-  ApiConfig serve_ac;
-  auto rt = build_runtime(
-      a_serve, std::move(init_rt), /*model_loaded=*/true,
-      [&](ServeRuntime& cur_rt, const std::string& notes) {
-        auto& backend = cur_rt.backends[0];
-        NoticeInput ni;
-        ni.probe = active_pr ? &*active_pr : nullptr;
-        ni.plan_in = plan_inputs(cur_rt.m, ni.probe, a, &backend->info());
-        ni.backend = &backend->info();
-        ni.backend_notes = notes;
-        ni.mtp_found = backend->info().drafter;
-        ni.mtp_path = a.get("drafter", backend->info().drafter_path);
-        ni.mode = backend->info().mode;
-        if (cur_rt.m.mb) {
-          const KvMode km = backend->info().kv_mode.has_value() ? *backend->info().kv_mode : resolve_cli_kv_mode(a, ni.mode);
-          plan::StateConfig sc;
-          sc.ctx = ni.plan_in.ctx;
-          sc.set_kv(km);
-          const plan::StateBytes sb = plan::state_bytes(plan::state_shape(*cur_rt.m.mb), sc);
-          uint64_t vram = 0;
-          for (const auto& c : ni.plan_in.cards) vram += c.vram;
-          const uint64_t eff_dense = ni.plan_in.dense;
-          if (vram > eff_dense) ni.max_requests = sb.max_requests((vram - eff_dense) / 2);  // half of the VRAM remaining after dense weights
-        }
-        const Notice n = startup_notice(ni);
-        std::printf("%s", n.text.c_str());
-        if (pr) std::printf("  probe     %s (%.2f s, fingerprint %s)\n", cached ? "from cache" : "measured", pr->seconds, pr->fingerprint.c_str());
-        if (n.refuse && want_gpu && !a.has("ignore-driver")) fail("driver check failed: {}", n.driver.message);
-      },
-      &serve_ac);
-  HttpConfig hc;
-  hc.host = a.get("host", "127.0.0.1");
-  hc.port = a.geti("port", 8080);
-  if (hc.port < 0 || hc.port > 65535) fail("--port {}: expected integer in [0, 65535]", hc.port);
-  hc.api_key = a.get("api-key", std::getenv("VX_API_KEY") ? std::getenv("VX_API_KEY") : "");
-  hc.cors_allow_origin = a.get("cors-allow-origin", "");
-  const int total_slots =
-      std::max(1, rt->backends[0]->info().max_slots) * static_cast<int>(rt->backends.size());
-  int default_http_threads = std::clamp(std::max(64, total_slots * 4), 1, 1024);
-  if (const char* et = std::getenv("VX_HTTP_THREADS"); et && *et) {
-    default_http_threads = parse_strict_int(et, "VX_HTTP_THREADS");
-  }
-  if (a.has("http-threads")) {
-    hc.threads = a.geti("http-threads", default_http_threads);
-    if (hc.threads < 1 || hc.threads > 1024) fail("--http-threads {}: expected integer in [1, 1024]", hc.threads);
-    hc.threads_explicit = true;
-  } else if (a.has("threads")) {
-    hc.threads = a.geti("threads", default_http_threads);
-    if (hc.threads < 1 || hc.threads > 1024) fail("--threads {}: expected integer in [1, 1024]", hc.threads);
-    hc.threads_explicit = true;
-  } else {
-    hc.threads = std::clamp(default_http_threads, 1, 1024);
-  }
-  int default_ka_timeout = 60;
-  if (const char* ek = std::getenv("VX_HTTP_KEEP_ALIVE_TIMEOUT"); ek && *ek) {
-    default_ka_timeout = parse_strict_int(ek, "VX_HTTP_KEEP_ALIVE_TIMEOUT");
-  }
-  hc.keep_alive_timeout_sec = a.geti("keep-alive-timeout", default_ka_timeout);
-  if (hc.keep_alive_timeout_sec < 1 || hc.keep_alive_timeout_sec > 86400) {
-    fail("--keep-alive-timeout {}: expected integer in [1, 86400]", hc.keep_alive_timeout_sec);
-  }
-  hc.keep_alive_timeout_explicit = a.has("keep-alive-timeout");
-  int default_ka_max = 1000;
-  if (const char* em = std::getenv("VX_HTTP_KEEP_ALIVE_MAX"); em && *em) {
-    default_ka_max = parse_strict_int(em, "VX_HTTP_KEEP_ALIVE_MAX");
-  }
-  hc.keep_alive_max_count = a.geti("keep-alive-max", default_ka_max);
-  if (hc.keep_alive_max_count < 1 || hc.keep_alive_max_count > 1000000) {
-    fail("--keep-alive-max {}: expected integer in [1, 1000000]", hc.keep_alive_max_count);
-  }
-  hc.keep_alive_max_explicit = a.has("keep-alive-max");
-  hc.access_log = a.get("access-log", "");
-  HttpServer http(*rt->api, hc);
-  // Live Model Hot-Swap (`POST /v1/models/swap`): pre-validate JSON + model load before tearing down `rt`,
-  // and roll back to `cur_args` if backend/scheduler/API construction fails after teardown.
+  // Construct HttpServer EARLY so `/health` immediately serves `503 {"status":"loading"}` while initial weights load,
+  // or `200 {"status":"ok","loaded":false}` immediately in Router Mode (`--models-dir` without initial model).
+  std::unique_ptr<ServeRuntime> rt;
   Args cur_args = a_serve;
+  std::atomic<bool> init_loading{has_initial_model};
+  std::string init_load_error;
+  ApiConfig serve_ac;
+
+  HttpServer http(nullptr, hc);
+  if (!http_catalog.empty()) http.set_model_catalog(http_catalog);
+  if (has_initial_model) {
+    const std::string pending_id = a_serve.has("model-id")
+                                       ? a_serve.get("model-id")
+                                       : (a_serve.has("model") ? path_to_utf8(utf8_path(a_serve.get("model")).stem())
+                                                               : (!a_serve.pos.empty() ? path_to_utf8(utf8_path(a_serve.pos[0]).stem()) : std::string("model")));
+    http.set_loading_state(true, pending_id);
+  }
+
+  // Live Model Hot-Swap & Router Mode Load (`POST /v1/models/swap` & `POST /v1/models/load`).
   http.set_swap_handler([&](const std::string& body, std::function<void(Api*)> publish) -> HttpReply {
     const auto t0 = std::chrono::steady_clock::now();
     auto swap_err = [](int status, const std::string& msg, const char* type) -> HttpReply {
       return HttpReply{status, "application/json",
                        json{{"error", {{"message", msg}, {"type", type}}}}.dump(-1, ' ', false, json::error_handler_t::replace)};
     };
+    if (init_loading.load(std::memory_order_acquire)) {
+      return swap_err(503, "initial model load is still in progress", "server_error");
+    }
     // Phase 1: Parse and pre-validate request JSON before touching the running server.
     json j;
     try {
@@ -1708,17 +1866,45 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       return swap_err(400, std::format("invalid JSON body: {}", e.what()), "invalid_request_error");
     }
     if (!j.is_object() || !j.contains("model") || !j["model"].is_string() || j["model"].get<std::string>().empty()) {
-      return swap_err(400, "swap requires non-empty string 'model'", "invalid_request_error");
+      return swap_err(400, "swap/load requires non-empty string 'model'", "invalid_request_error");
     }
-    const std::string new_model = j["model"].get<std::string>();
-    if (want_gpu && !fs::exists(utf8_path(new_model))) {
-      return swap_err(400, std::format("model file not found: {}", new_model), "invalid_request_error");
-    }
+    std::string new_model = j["model"].get<std::string>();
     Args next_a = cur_args;
     next_a.opt.erase("model");
+    next_a.opt.erase("model-id");
+    if (auto cat_it = catalog_map.find(new_model); cat_it != catalog_map.end()) {
+      // Trusted `--models-dir` catalog lookup by model ID
+      const auto& b = cat_it->second;
+      new_model = path_to_utf8(b.model_path);
+      next_a.opt["model-id"] = b.model_id;
+      if (!no_drafter_cli && !b.drafter_path.empty()) {
+        next_a.opt["drafter"] = path_to_utf8(b.drafter_path);
+        next_a.opt.erase("no-drafter");
+      } else {
+        next_a.opt.erase("drafter");
+      }
+      if (!no_vision_cli && !b.vision_path.empty()) {
+        next_a.opt["mmproj"] = path_to_utf8(b.vision_path);
+      } else {
+        next_a.opt.erase("mmproj");
+      }
+    } else if (want_gpu && !fs::exists(utf8_path(new_model))) {
+      return swap_err(400, std::format("model file not found: {}", new_model), "invalid_request_error");
+    } else if (fs::is_directory(utf8_path(new_model))) {
+      const DiscoveredServeBundle b = discover_serve_bundle(utf8_path(new_model), no_drafter_cli, no_vision_cli);
+      if (!b.model_path.empty()) {
+        new_model = path_to_utf8(b.model_path);
+        if (!no_drafter_cli && !b.drafter_path.empty()) {
+          next_a.opt["drafter"] = path_to_utf8(b.drafter_path);
+          next_a.opt.erase("no-drafter");
+        }
+        if (!no_vision_cli && !b.vision_path.empty()) {
+          next_a.opt["mmproj"] = path_to_utf8(b.vision_path);
+        }
+      }
+    }
     if (next_a.pos.empty()) next_a.pos.push_back(new_model);
     else next_a.pos[0] = new_model;
-    next_a.opt.erase("model-id");
     if (j.contains("model_id") && !j["model_id"].is_null()) {
       if (!j["model_id"].is_string() || j["model_id"].get<std::string>().empty()) {
         return swap_err(400, "'model_id' must be a non-empty string", "invalid_request_error");
@@ -1883,6 +2069,10 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
     }
 
     // Phase 3: Snapshot dynamic LoRA scales, drain and tear down old runtime to free 100% of VRAM & RAM, then swap with rollback.
+    if (g_stop.load(std::memory_order_relaxed)) {
+      return swap_err(503, "server is shutting down", "server_error");
+    }
+    const bool had_prev = (rt != nullptr);
     const std::vector<LoraAdapterState> prev_lora =
         (rt && rt->sched) ? rt->sched->lora_adapters_state() : std::vector<LoraAdapterState>{};
     publish(nullptr);
@@ -1897,63 +2087,153 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
     } catch (const std::exception& swap_ex) {
       next_rt.reset();
       std::string rollback_note;
-      try {
-        rt = build_runtime(cur_args, nullptr, /*model_loaded=*/false);
-        if (!prev_lora.empty()) {
-          std::vector<std::pair<std::string, float>> restore_updates;
-          restore_updates.reserve(prev_lora.size());
-          for (size_t i = 0; i < prev_lora.size(); ++i) {
-            restore_updates.emplace_back(std::to_string(i), prev_lora[i].scale);
+      if (had_prev) {
+        try {
+          rt = build_runtime(cur_args, nullptr, /*model_loaded=*/false);
+          if (!prev_lora.empty()) {
+            std::vector<std::pair<std::string, float>> restore_updates;
+            restore_updates.reserve(prev_lora.size());
+            for (size_t i = 0; i < prev_lora.size(); ++i) {
+              restore_updates.emplace_back(std::to_string(i), prev_lora[i].scale);
+            }
+            const LoraScaleStatus rst = rt->sched->set_lora_scales_batch(restore_updates);
+            if (rst != LoraScaleStatus::Ok) {
+              fail("failed to restore previous LoRA scales across replicas during swap rollback");
+            }
           }
-          const LoraScaleStatus rst = rt->sched->set_lora_scales_batch(restore_updates);
-          if (rst != LoraScaleStatus::Ok) {
-            fail("failed to restore previous LoRA scales across replicas during swap rollback");
-          }
+          publish(rt->api.get());
+          rollback_note = " (previous model restored)";
+        } catch (const std::exception& rb_ex) {
+          rt.reset();
+          publish(nullptr);
+          rollback_note = std::format(" (rollback failed: {})", rb_ex.what());
         }
-        publish(rt->api.get());
-        rollback_note = " (previous model restored)";
-      } catch (const std::exception& rb_ex) {
-        rt.reset();
-        publish(nullptr);
-        rollback_note = std::format(" (rollback failed: {})", rb_ex.what());
       }
       return swap_err(500, std::format("model swap failed: {}{}", swap_ex.what(), rollback_note), "server_error");
     }
     const double swap_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    json out = {{"status", "swapped"}, {"model", rt->api->model_id()}, {"swap_ms", swap_ms}};
+    json out = {{"status", "swapped"}, {"loaded", true}, {"model", rt->api->model_id()}, {"swap_ms", swap_ms}};
     return HttpReply{200, "application/json", out.dump(-1, ' ', false, json::error_handler_t::replace)};
   });
-  http.start();
-  std::printf("listening on http://%s:%d/v1 (%s)\n", hc.host.c_str(), http.port(), hc.api_key.empty() ? "no API key, localhost only" : "API key required");
-  if (want_gpu && !rt->backends[0]->info().drafter && !is_drafter_disabled_opt(a.opt) &&
-      a.get("reproducible", "0") == "0" && a.get("mode", "default") != "reproducible") {
-    std::printf("tip: running without MTP speculative drafter — run `vx fetch-mtp ./mtp`, then `vx-spec convert --mtp ./mtp --model <model.gguf> --out mtp.vxd`, and pass `--drafter mtp.vxd` for 2-3x faster decode\n");
-  }
-  {
-    const char* env_lg = std::getenv("VX_LANG_GUARD");
-    const bool lg_off = !a.has("lang-guard") && (!env_lg || !*env_lg || std::string_view(env_lg) == "off" || std::string_view(env_lg) == "0");
-    const bool unshaped_full_vocab =
-        serve_ac.temperature >= 0.99f && serve_ac.top_p >= 0.99f && serve_ac.top_k == 0 && serve_ac.min_p <= 0.0f;
-    if (want_gpu && (lg_off || unshaped_full_vocab)) {
-      std::printf(
-          "tip: for cleaner KO/EN quality (less foreign-script mixing / coined words), consider `--lang-guard auto "
-          "--temperature 0.6 --top-p 0.90 --top-k 30 --min-p 0.05` (see docs/QUALITY_GUIDE.ko.md)\n");
+
+  http.set_unload_handler([&](std::function<void(Api*)> publish) -> HttpReply {
+    if (init_loading.load(std::memory_order_acquire)) {
+      return HttpReply{503, "application/json",
+                       R"({"error":{"message":"initial model load is still in progress","type":"server_error"}})"};
     }
+    publish(nullptr);
+    if (rt) {
+      if (rt->sched) rt->sched->stop();
+      rt.reset();
+    }
+    return HttpReply{200, "application/json", R"({"status":"unloaded","loaded":false})"};
+  });
+
+  http.start();
+  const std::string display_host =
+      (hc.host.find(':') != std::string::npos && (hc.host.empty() || hc.host.front() != '['))
+          ? ("[" + hc.host + "]")
+          : hc.host;
+  std::printf("listening on http://%s:%d/v1 (%s)\n", display_host.c_str(), http.port(), hc.api_key.empty() ? "no API key, localhost only" : "API key required");
+  std::printf("webui     http://%s:%d/ui\n", display_host.c_str(), http.port());
+  if (!http_catalog.empty()) {
+    std::printf("router    %zu discovered model(s) ready for /v1/models/load & /v1/models/unload\n", http_catalog.size());
   }
-  if (a.has("port-file")) {
-    std::ofstream pf(utf8_path(a.get("port-file")));
-    if (!pf) fail("vx serve: cannot write --port-file '{}'", a.get("port-file"));
+  if (a_serve.has("port-file")) {
+    std::ofstream pf(utf8_path(a_serve.get("port-file")));
+    if (!pf) fail("vx serve: cannot write --port-file '{}'", a_serve.get("port-file"));
     pf << http.port() << "\n";
-    if (!pf) fail("vx serve: write failed for --port-file '{}'", a.get("port-file"));
+    if (!pf) fail("vx serve: write failed for --port-file '{}'", a_serve.get("port-file"));
   }
   std::fflush(stdout);
+
   g_stop.store(false, std::memory_order_relaxed);
   std::signal(SIGINT, on_signal);
   std::signal(SIGTERM, on_signal);
+
+  std::thread loader_thread;
+  if (has_initial_model) {
+    loader_thread = std::thread([&]() {
+      try {
+        // Allocate ServeRuntime on the heap BEFORE load_model/make_backends so GpuBackend::mf_/mb_
+        // always hold permanently address-stable pointers into rt->m.
+        auto init_rt = std::make_unique<ServeRuntime>();
+        load_model(a_serve, init_rt->m, want_gpu);
+        if (want_gpu && active_pr && active_pr->model_storage.kind == platform::StorageKind::Hdd && init_rt->m.mb) {
+          const plan::Inputs pin = plan_inputs(init_rt->m, &*active_pr, a_serve, nullptr);
+          const plan::Result pres = plan::compute(pin);
+          if ((pres.expert_ssd > 0 || pres.ple_ssd > 0) && a_serve.get("allow-hdd", "0") == "0") {
+            fail("storage check failed: model is on HDD ({}) and RAM cannot hold all offloaded weights (expert SSD {:.2f} GB, PLE SSD {:.2f} GB); "
+                 "move the model to an SSD or pass --allow-hdd to force",
+                 active_pr->model_storage.device, static_cast<double>(pres.expert_ssd) / 1e9, static_cast<double>(pres.ple_ssd) / 1e9);
+          } else if (pres.expert_ssd == 0 && pres.ple_ssd == 0) {
+            std::fprintf(stderr, "warning: model is on HDD (%s); initial load will be slow, but all offloaded weights fit in RAM\n",
+                         active_pr->model_storage.device.c_str());
+          }
+        }
+        rt = build_runtime(
+            a_serve, std::move(init_rt), /*model_loaded=*/true,
+            [&](ServeRuntime& cur_rt, const std::string& notes) {
+              auto& backend = cur_rt.backends[0];
+              NoticeInput ni;
+              ni.probe = active_pr ? &*active_pr : nullptr;
+              ni.plan_in = plan_inputs(cur_rt.m, ni.probe, a_serve, &backend->info());
+              ni.backend = &backend->info();
+              ni.backend_notes = notes;
+              ni.mtp_found = backend->info().drafter;
+              ni.mtp_path = a_serve.get("drafter", backend->info().drafter_path);
+              ni.mode = backend->info().mode;
+              if (cur_rt.m.mb) {
+                const KvMode km = backend->info().kv_mode.has_value() ? *backend->info().kv_mode : resolve_cli_kv_mode(a_serve, ni.mode);
+                plan::StateConfig sc;
+                sc.ctx = ni.plan_in.ctx;
+                sc.set_kv(km);
+                const plan::StateBytes sb = plan::state_bytes(plan::state_shape(*cur_rt.m.mb), sc);
+                uint64_t vram = 0;
+                for (const auto& c : ni.plan_in.cards) vram += c.vram;
+                const uint64_t eff_dense = ni.plan_in.dense;
+                if (vram > eff_dense) ni.max_requests = sb.max_requests((vram - eff_dense) / 2);
+              }
+              const Notice n = startup_notice(ni);
+              std::printf("%s", n.text.c_str());
+              if (pr) std::printf("  probe     %s (%.2f s, fingerprint %s)\n", cached ? "from cache" : "measured", pr->seconds, pr->fingerprint.c_str());
+              if (n.refuse && want_gpu && !a_serve.has("ignore-driver")) fail("driver check failed: {}", n.driver.message);
+            },
+            &serve_ac);
+        http.publish_api(rt->api.get());
+        init_loading.store(false, std::memory_order_release);
+        if (want_gpu && !rt->backends[0]->info().drafter && !is_drafter_disabled_opt(a_serve.opt) &&
+            a_serve.get("reproducible", "0") == "0" && a_serve.get("mode", "default") != "reproducible") {
+          std::printf("tip: running without MTP speculative drafter — run `vx fetch-mtp ./mtp`, then `vx-spec convert --mtp ./mtp --model <model.gguf> --out mtp.vxd`, and pass `--drafter mtp.vxd` for 2-3x faster decode\n");
+        }
+        {
+          const char* env_lg = std::getenv("VX_LANG_GUARD");
+          const bool lg_off = !a_serve.has("lang-guard") && (!env_lg || !*env_lg || std::string_view(env_lg) == "off" || std::string_view(env_lg) == "0");
+          const bool unshaped_full_vocab =
+              serve_ac.temperature >= 0.99f && serve_ac.top_p >= 0.99f && serve_ac.top_k == 0 && serve_ac.min_p <= 0.0f;
+          if (want_gpu && (lg_off || unshaped_full_vocab)) {
+            std::printf(
+                "tip: for cleaner KO/EN quality (less foreign-script mixing / coined words), consider `--lang-guard auto "
+                "--temperature 0.6 --top-p 0.90 --top-k 30 --min-p 0.05` (see docs/QUALITY_GUIDE.ko.md)\n");
+          }
+        }
+        std::fflush(stdout);
+      } catch (const std::exception& e) {
+        init_load_error = e.what();
+        http.set_loading_state(false, "");
+        init_loading.store(false, std::memory_order_release);
+        g_stop.store(true, std::memory_order_release);
+      }
+    });
+  }
+
   while (!g_stop) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  if (loader_thread.joinable()) loader_thread.join();
   std::printf("stopping\n");
-  if (rt && rt->sched) rt->sched->stop();  // cancel in-flight non-streaming requests first so HTTP workers unwind promptly
-  http.stop();
+  http.begin_shutdown([&]() {
+    if (rt && rt->sched) rt->sched->stop();
+  });
+  if (!init_load_error.empty()) fail("{}", init_load_error);
   return 0;
 }
 
@@ -2050,6 +2330,7 @@ int cmd_chat_direct(const Args& a, const GpuHooks* gpu) {
   if (max_tokens < 1) fail("--max-tokens {}: expected >= 1", max_tokens);
   const std::optional<int64_t> chat_seed = a.has("seed") ? std::optional<int64_t>(a.geti64("seed", -1)) : std::nullopt;
   Args a_chat = a;
+  apply_serve_bundle_discovery(a_chat);
   if (!a_chat.has("slots") && !a_chat.has("requests")) a_chat.opt["slots"] = "1";
   ModelCtx m;
   const bool want_gpu = a_chat.get("backend", gpu && gpu->make_backend ? "gpu" : "mock") == "gpu";
@@ -4108,16 +4389,78 @@ int cmd_export_tokenizer(const Args& a) {
   return 0;
 }
 
+int cmd_list(const Args& a) {
+  std::vector<fs::path> extra_dirs;
+  for (const auto& d : split_lines(a.get("models-dir", ""))) extra_dirs.push_back(utf8_path(d));
+  for (const auto& p : a.pos) extra_dirs.push_back(utf8_path(p));
+  {
+    std::error_code ec;
+    if (extra_dirs.empty() && fs::is_directory(fs::path("models"), ec)) {
+      extra_dirs.push_back(fs::path("models"));
+    }
+  }
+  const fs::path cache_override = a.has("cache-dir") ? utf8_path(a.get("cache-dir")) : fs::path{};
+  const auto items = list_cached_serve_models(extra_dirs, cache_override);
+  if (a.has("json")) {
+    json arr = json::array();
+    for (const auto& it : items) {
+      arr.push_back({{"id", it.id},
+                     {"quant", it.bundle.quant_tag},
+                     {"format", it.bundle.is_fitq ? "fitq" : (it.bundle.is_ds41_dir ? "ds41" : "gguf")},
+                     {"size_bytes", it.bundle.total_bytes},
+                     {"shards", it.bundle.shard_count},
+                     {"has_drafter", !it.bundle.drafter_path.empty()},
+                     {"has_vision", !it.bundle.vision_path.empty()},
+                     {"path", path_to_utf8(it.bundle.model_path)}});
+    }
+    std::printf("%s\n", arr.dump(2, ' ', false, json::error_handler_t::replace).c_str());
+    return 0;
+  }
+  if (items.empty()) {
+    std::printf("No local models found in %s\n", path_to_utf8(default_vx_cache_dir(cache_override)).c_str());
+    std::printf("Download a model with `vx pull` or pass `--models-dir <dir>`.\n");
+    return 0;
+  }
+  std::printf("%-36s  %-10s  %-10s  %-7s  %-6s  %s\n",
+              "MODEL ID", "QUANT", "SIZE", "DRAFTER", "VISION", "PATH");
+  for (const auto& it : items) {
+    std::printf("%-36s  %-10s  %-10s  %-7s  %-6s  %s\n",
+                it.id.c_str(),
+                it.bundle.quant_tag.empty() ? "-" : it.bundle.quant_tag.c_str(),
+                format_serve_bytes(it.bundle.total_bytes).c_str(),
+                it.bundle.drafter_path.empty() ? "no" : "yes",
+                it.bundle.vision_path.empty() ? "no" : "yes",
+                path_to_utf8(it.bundle.model_path).c_str());
+  }
+  return 0;
+}
+
+int cmd_rm(const Args& a) {
+  if (a.pos.empty()) fail("usage: vx rm <model_id> [--cache-dir DIR]");
+  const fs::path cache_override = a.has("cache-dir") ? utf8_path(a.get("cache-dir")) : fs::path{};
+  std::string removed_id, err;
+  if (!remove_cached_serve_model(a.pos[0], removed_id, err, cache_override)) {
+    fail("{}", err.empty() ? ("no cached model matched '" + a.pos[0] + "'") : err);
+  }
+  std::printf("Removed cached model '%s'\n", removed_id.c_str());
+  return 0;
+}
+
 }  // namespace
 
 #ifndef CX_BRAND_NAME
 #define CX_BRAND_NAME "CUDAXceed"
 #endif
+std::map<std::string, std::string> parse_serve_argv(int argc, char** argv, int from) {
+  return parse(argc, argv, from).opt;
+}
+
 void usage() {
   std::printf(
       CX_BRAND_NAME " serving\n"
-      "  vx serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--api-key K] [--cors-allow-origin O] [--model-id ID]\n"
-      "           [--stages auto|0,1,2,3] [--drafter <vxd>] [--slots N] [--ctx N] [--max-active N]\n"
+      "  vx serve [<model.gguf|model.fitq|dir>] [--models-dir DIR] [--config FILE.toml|.json] [--alias|--model-id ID]\n"
+      "           [--host 127.0.0.1] [--port 8080] [--api-key K] [--cors-origin O] [--no-vision] [--no-drafter]\n"
+      "           [--stages auto|0,1,2,3] [--split|--tensor-split S] [--drafter <vxd>] [--slots N] [--ctx auto|N] [--max-active N]\n"
       "           [--max-queue N] [--queue-timeout-s S] [--ram-guard-gb GB] [--repeat-stop 0] [--max-think-tokens N]\n"
       "           [--mix interleave|separate] [--decode-gap-ms 200] [--no-reuse] [--park N] [--snapshots N] [--idle-sleep S]\n"
       "           [--prefix-cache-dir DIR] [--prefix-cache-ram MB] [--prefix-cache-max-gb GB] [--lora FILE[:SCALE]]\n"
@@ -4128,10 +4471,12 @@ void usage() {
       "           [--disable LIST] [--opt-in LIST] [--parallel auto|pp|tp_ep|hybrid] [--kv f16|k32|f32|k16v8|i8|k8v4|q4]\n"
       "           [--http-threads N] [--keep-alive-timeout S] [--keep-alive-max N] [--no-remote-images]\n"
       "           [--remeasure] [--backend gpu|mock]\n"
-      "  vx chat <model.gguf> [--drafter <vxd>] [--kv f16|k32|f32|k16v8|i8|k8v4|q4] [--system TEXT] [--max-tokens N] [--no-think] [--show-reasoning]\n"
+      "  vx chat [<model.gguf|dir>] [--config FILE] [--drafter <vxd>] [--no-drafter] [--no-vision] [--ctx auto|N] [--kv f16|k32|f32|k16v8|i8|k8v4|q4] [--system TEXT] [--max-tokens N] [--no-think] [--show-reasoning]\n"
       "  vx chat [--url http://127.0.0.1:8080/v1] [--model-id ID] [--system TEXT] [--no-think] [--show-reasoning]\n"
+      "  vx list [--models-dir DIR] [--cache-dir DIR] [--json]\n"
+      "  vx rm <model_id> [--cache-dir DIR]\n"
       "  vx ctl status|sleep|wake|cancel ID|swap MODEL|lora [NAME SCALE] [--url ...]\n"
-      "  vx plan <model.gguf> [--notice] [--ctx N] [--slots N] [--kv f16|k32|f32|k16v8|i8|k8v4|q4] [--remeasure]\n"
+      "  vx plan <model.gguf> [--notice] [--ctx auto|N] [--slots N] [--kv f16|k32|f32|k16v8|i8|k8v4|q4] [--remeasure]\n"
       "  vx probe [--remeasure]\n"
       "  vx bench <model.gguf> --set FILE [--n 1,2,4,8] [--parallel auto|pp|tp_ep|hybrid] [--kv f16|k32|f32|k16v8|i8|k8v4|q4] [--max-tokens 128] [--temperature 0] [--check-invariance] [--cancel-after K] [--turns 2] [--out F]\n"
       "  vx pull [<preset|owner/repo>] [--list] [--dir DIR] [--rev REV] [--yes] [--check] [--conns N] [--no-hf-token]\n"
@@ -4301,7 +4646,8 @@ bool is_m5_remote_aux_active_for_model(bool is_ds41, bool has_mb, bool is_mistra
 }
 
 int command(const std::string& cmd, int argc, char** argv, const GpuHooks* gpu) {
-  static const std::set<std::string> mine = {"serve", "chat", "ctl", "plan", "probe", "bench", "pull", "fetch-mtp", "export-tokenizer"};
+  static const std::set<std::string> mine = {
+      "serve", "chat", "ctl", "plan", "probe", "bench", "pull", "list", "ls", "rm", "remove", "fetch-mtp", "export-tokenizer"};
   if (!mine.count(cmd)) return -1;
   try {
     const Args a = parse(argc, argv, 2);
@@ -4325,6 +4671,8 @@ int command(const std::string& cmd, int argc, char** argv, const GpuHooks* gpu) 
     if (cmd == "probe") return cmd_probe(a, gpu);
     if (cmd == "bench") return cmd_bench(a, gpu);
     if (cmd == "pull") return cmd_pull(a);
+    if (cmd == "list" || cmd == "ls") return cmd_list(a);
+    if (cmd == "rm" || cmd == "remove") return cmd_rm(a);
     if (cmd == "fetch-mtp") return cmd_fetch_mtp(a);
     if (cmd == "export-tokenizer") return cmd_export_tokenizer(a);
   } catch (const std::exception& e) {
