@@ -11734,7 +11734,7 @@ int main(int argc, char** argv) {
 
           // Codex R16 P1-01 regression: 48 MiB single-layer cap + 0-stored-checkpoint 2-buffer rolling bitset DP!
           // R15-P1-01 experts (178 KiB last expert, 2 KiB GCD) with RemoteAux=[16324, 16384, 17652] * 2 KiB
-          // (layer_bytes = 33,564,200 B = 32.01 MiB > 32 MiB, 2 rolling buffers = 64.02 MiB <= 96 MiB, max_ckpts = 0) -> 40/40 All-VRAM!
+          // (axis-swapped layer_bytes = 33,556,480 B = 32.002 MiB > 32 MiB, 2 rolling buffers = 64.004 MiB <= 96 MiB, max_ckpts = 0) -> 40/40 All-VRAM!
           {
             const uint64_t U2 = 2ULL << 10;
             std::vector<M5PlacementExpert> r16_p1_exps;
@@ -11778,10 +11778,10 @@ int main(int argc, char** argv) {
             check(pl.all_vram_2server && pl.remote_vram_count == 40u && pl.local_ram_count == 0u &&
                       gok && gb[0] <= r16_p1_rem[0] && gb[1] <= r16_p1_rem[1] && gb[2] <= r16_p1_rem[2] &&
                       (gb[0] + gb[1] + gb[2] == r16_p1_tot),
-                  "PASS 69 (P1-01 R16): 0-checkpoint 2-buffer rolling bitset DP (32.01 MiB/layer) solves [16324,16384,17652]*2KiB -> 40/40 All-VRAM");
+                  "PASS 69 (P1-01 R16): 0-checkpoint 2-buffer rolling bitset DP (32.002 MiB / 33,556,480 B) solves [16324,16384,17652]*2KiB -> 40/40 All-VRAM");
             const double r16_p1_ms =
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r16_p1).count();
-            std::printf("PASS 69 (P1-01 R16): 0-ckpt 32.01 MiB rolling 3D bitset solved in %.2f ms\n", r16_p1_ms);
+            std::printf("PASS 69 (P1-01 R16): 0-ckpt 32.002 MiB rolling 3D bitset solved in %.2f ms\n", r16_p1_ms);
           }
 
           // Codex R16 P1-02 regression: Real-scale 40L x E=512 (20L*2U + 20L*3U, shards [80,80,80,80,96,96],
@@ -12221,6 +12221,118 @@ int main(int argc, char** argv) {
             check(wfd_mismatch == 0 && prop_mismatch == 0,
                   "PASS 69 (P1-02 R17 Fuzz): 10,000-case O(ng*64) batch WFD & Proportional match scalar bit-for-bit (0 mismatches)");
             std::printf("PASS 69 (P1-02 R17 Fuzz): 10,000 WFD + 10,000 Prop cases verified (0 mismatches) in %.2f ms\n", fuzz_ms);
+          }
+
+          // Codex R18 P1-01 regression A: Real-scale 40L x E=512 (20L*3U + 20L*4U) with RemoteAux={19600, 20480, 22870}*U8!
+          // 2-size-class zero-waste modular upgrade (tmode==4) upgrades 2x 3U -> 2x 4U to eliminate the 2U stranded remainder,
+          // hitting exact global LB (1937 RAM, 7746*U8) in < 500 ms without ever entering 368 GiB dense 3D bitset DP!
+          {
+            const int shards[6] = {80, 80, 80, 80, 96, 96};
+            std::vector<M5PlacementExpert> r18_a_exps;
+            r18_a_exps.reserve(40u * 512u);
+            int g_base = 0;
+            for (int r = 0; r < 6; ++r) {
+              for (int l = 0; l < 40; ++l) {
+                const uint64_t mult = (l < 20) ? 3ULL : 4ULL;
+                const uint64_t sz = mult * U8;
+                for (int le = 0; le < shards[r]; ++le) {
+                  M5PlacementExpert e{};
+                  e.rank = r;
+                  e.layer = l;
+                  e.local_exp = le;
+                  e.global_exp = g_base + le;
+                  e.exp_ff = static_cast<int32_t>(mult * 512ULL);
+                  e.up_bytes = sz / 2;
+                  e.dn_bytes = sz / 2;
+                  e.prior_pop = 1.0f;
+                  r18_a_exps.push_back(e);
+                }
+              }
+              g_base += shards[r];
+            }
+            const std::vector<uint64_t> r18_a_static = {
+                248ULL * U8, 248ULL * U8, 248ULL * U8, 248ULL * U8, 0ULL, 0ULL};
+            const std::vector<uint8_t> r18_a_cs = {0u, 0u, 0u, 0u, 1u, 1u};
+            const std::vector<uint64_t> r18_a_rem = {19600ULL * U8, 20480ULL * U8, 22870ULL * U8};
+            const auto t_r18_a = std::chrono::steady_clock::now();
+            const M5ThreeTierPlan pl = plan_m5_3tier_experts(
+                r18_a_exps, r18_a_static, r18_a_static, 0.0, r18_a_rem, &r18_a_cs,
+                /*ffd_cannot_stage=*/true, /*preserve_cannot_stage_static=*/true);
+            const double r18_a_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r18_a).count();
+            uint64_t gb[3] = {0ULL, 0ULL, 0ULL};
+            bool gok = true;
+            uint32_t req_remote = 0u;
+            for (size_t i = 0; i < r18_a_exps.size(); ++i) {
+              if (pl.tier[i] == M5ExpertTier::RemoteAux) {
+                const int32_t g = pl.remote_gpu[i];
+                if (g < 0 || g >= 3) gok = false;
+                else gb[g] += r18_a_exps[i].aligned_pair_bytes();
+                if (r18_a_exps[i].rank >= 4) ++req_remote;
+              }
+            }
+            check(req_remote == 7680u && pl.local_ram_count == 1937u &&
+                      pl.local_ram_bytes == 7746ULL * U8 && gok &&
+                      gb[0] <= r18_a_rem[0] && gb[1] <= r18_a_rem[1] && gb[2] <= r18_a_rem[2] &&
+                      r18_a_ms < 500.0,
+                  "PASS 69 (P1-01 R18-A): 40L x E=512 (3U/4U) 2-class modular upgrade hits exact LB (1937 RAM, 7746*U8) in < 500 ms");
+            std::printf("PASS 69 (P1-01 R18-A): 40L x E=512 3U/4U exact LB solved in %.2f ms\n", r18_a_ms);
+          }
+
+          // Codex R18 P1-01 regression B: Real-scale 40L x E=512 with 3 distinct sizes (2U, 3U, 5U) and
+          // RemoteAux={19600, 20480, 22870}*U8: optional tail-refinement work cap prevents stall (< 500 ms)
+          // while placing 100% of mandatory experts (7680/7680) in RemoteAux!
+          {
+            const int shards[6] = {80, 80, 80, 80, 96, 96};
+            std::vector<M5PlacementExpert> r18_b_exps;
+            r18_b_exps.reserve(40u * 512u);
+            int g_base = 0;
+            for (int r = 0; r < 6; ++r) {
+              for (int l = 0; l < 40; ++l) {
+                const uint64_t mult = (l < 13) ? 2ULL : ((l < 27) ? 3ULL : 5ULL);
+                const uint64_t sz = mult * U8;
+                for (int le = 0; le < shards[r]; ++le) {
+                  M5PlacementExpert e{};
+                  e.rank = r;
+                  e.layer = l;
+                  e.local_exp = le;
+                  e.global_exp = g_base + le;
+                  e.exp_ff = static_cast<int32_t>(mult * 512ULL);
+                  e.up_bytes = sz / 2;
+                  e.dn_bytes = sz / 2;
+                  e.prior_pop = 1.0f;
+                  r18_b_exps.push_back(e);
+                }
+              }
+              g_base += shards[r];
+            }
+            const std::vector<uint64_t> r18_b_static = {
+                248ULL * U8, 248ULL * U8, 248ULL * U8, 248ULL * U8, 0ULL, 0ULL};
+            const std::vector<uint8_t> r18_b_cs = {0u, 0u, 0u, 0u, 1u, 1u};
+            const std::vector<uint64_t> r18_b_rem = {19600ULL * U8, 20480ULL * U8, 22870ULL * U8};
+            const auto t_r18_b = std::chrono::steady_clock::now();
+            const M5ThreeTierPlan pl = plan_m5_3tier_experts(
+                r18_b_exps, r18_b_static, r18_b_static, 0.0, r18_b_rem, &r18_b_cs,
+                /*ffd_cannot_stage=*/true, /*preserve_cannot_stage_static=*/true);
+            const double r18_b_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r18_b).count();
+            uint64_t gb[3] = {0ULL, 0ULL, 0ULL};
+            bool gok = true;
+            uint32_t req_remote = 0u;
+            for (size_t i = 0; i < r18_b_exps.size(); ++i) {
+              if (pl.tier[i] == M5ExpertTier::RemoteAux) {
+                const int32_t g = pl.remote_gpu[i];
+                if (g < 0 || g >= 3) gok = false;
+                else gb[g] += r18_b_exps[i].aligned_pair_bytes();
+                if (r18_b_exps[i].rank >= 4) ++req_remote;
+              }
+            }
+            check(req_remote == 7680u && gok &&
+                      gb[0] <= r18_b_rem[0] && gb[1] <= r18_b_rem[1] && gb[2] <= r18_b_rem[2] &&
+                      r18_b_ms < 500.0,
+                  "PASS 69 (P1-01 R18-B): 40L x E=512 (2U/3U/5U) bounded optional refinement finishes in < 500 ms with 7680/7680 mandatory remote");
+            std::printf("PASS 69 (P1-01 R18-B): 40L x E=512 2U/3U/5U solved in %.2f ms (ram=%u)\n",
+                        r18_b_ms, pl.local_ram_count);
           }
         }
       }

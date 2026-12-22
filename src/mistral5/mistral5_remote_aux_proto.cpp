@@ -1392,6 +1392,11 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
       const size_t n_tail_general = tail_score_idxs.size();
       const uint64_t tail_min_general_b =
           tail_seqs[1].need.empty() ? 0ULL : tail_seqs[1].need.front();
+      const bool tail_is_2class =
+          (tail_seqs[1].runs.size() == 2u) &&
+          (tail_seqs[1].runs[0].need > 0ULL) &&
+          (tail_seqs[1].runs[1].need > tail_seqs[1].runs[0].need) &&
+          (tail_seqs[1].runs[1].pb > tail_seqs[1].runs[0].pb);
 
       // Exact mathematically sound global lower bound on general-tail (ram_cnt, ram_bytes) when all
       // mandatory experts fit. Every spill expert's aligned_pair_bytes() is a multiple of spill_gcd,
@@ -1511,7 +1516,8 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
       // Unified stack-only general-tail packer: used by BOTH DP terminal scoring (emit_pack == false,
       // O(n_runs * ng) bit-exact run-aggregated scoring, zero heap allocations!) AND pack_tail_general()
       // (emit_pack == true). Evaluates proportional (mode 0), FFD (mode 1 on ord_desc/ord_asc),
-      // BFD (mode 2), and WFD (mode 3) across popularity (seq 0), size-asc (seq 1), and size-desc (seq 2).
+      // BFD (mode 2), WFD (mode 3), and exact 2-size-class zero-waste modular upgrade (mode 4) across
+      // popularity (seq 0), size-asc (seq 1), and size-desc (seq 2).
       auto pack_tail_unified = [&](const uint64_t* rem_in, size_t n_bins,
                                    bool emit_pack,
                                    std::vector<size_t>* picked_io,
@@ -1547,7 +1553,106 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
         int win_ord = 0;  // 0=id, 1=desc, 2=asc
         bool has_best = false;
 
+        // Exact 2-size-class zero-waste modular mix (mode 4): computes per-bin counts (k0[j], k1[j])
+        // by placing small s0 items (WFD / FFD-desc / FFD-asc), filling large s1 items, upgrading
+        // placed s0 -> unplaced s1 wherever leftover >= (s1 - s0) (zero count loss, strictly lower RAM
+        // bytes!), and re-filling any newly freed s0 into any bin with leftover >= s0.
+        auto compute_2class_counts = [&](int ord_kind,
+                                         std::array<size_t, 8>& k0_out,
+                                         std::array<size_t, 8>& k1_out,
+                                         uint32_t& rc_out,
+                                         uint64_t& rb_out) {
+          const uint64_t s0 = tail_seqs[1].runs[0].need;
+          const uint64_t pb0 = tail_seqs[1].runs[0].pb;
+          const size_t c0 = tail_seqs[1].runs[0].count;
+          const uint64_t s1 = tail_seqs[1].runs[1].need;
+          const uint64_t pb1 = tail_seqs[1].runs[1].pb;
+          const size_t c1 = tail_seqs[1].runs[1].count;
+          const uint64_t delta = s1 - s0;
+          const auto& tord = (ord_kind == 1) ? ord_desc : ((ord_kind == 2) ? ord_asc : ord_id);
+          std::array<uint64_t, 8> rem_t{};
+          k0_out.fill(0u);
+          k1_out.fill(0u);
+          for (size_t j = 0; j < n_bins; ++j) rem_t[j] = rem_in[j];
+          size_t rem_c0 = c0;
+          size_t rem_c1 = c1;
+
+          // Step 1: Place small s0 items across bins (ord_kind==0 -> WFD; 1/2 -> FFD in ord_desc/ord_asc).
+          if (ord_kind == 0) {
+            m5_batch_wfd_run(rem_t.data(), worker_gpu_budgets.data(), ord_desc.data(), n_bins, s0, rem_c0);
+            for (size_t j = 0; j < n_bins; ++j) {
+              k0_out[j] = static_cast<size_t>((rem_in[j] - rem_t[j]) / s0);
+            }
+          } else {
+            for (size_t oi = 0; oi < n_bins && rem_c0 > 0u; ++oi) {
+              const size_t j = tord[oi];
+              if (worker_gpu_budgets[j] == 0ULL || rem_t[j] < s0) continue;
+              const uint64_t cap = rem_t[j] / s0;
+              const size_t take = (cap >= rem_c0) ? rem_c0 : static_cast<size_t>(cap);
+              rem_t[j] -= static_cast<uint64_t>(take) * s0;
+              k0_out[j] = take;
+              rem_c0 -= take;
+            }
+          }
+          // Step 2: Fill remaining space with large s1 items.
+          for (size_t oi = 0; oi < n_bins && rem_c1 > 0u; ++oi) {
+            const size_t j = tord[oi];
+            if (worker_gpu_budgets[j] == 0ULL || rem_t[j] < s1) continue;
+            const uint64_t cap = rem_t[j] / s1;
+            const size_t take = (cap >= rem_c1) ? rem_c1 : static_cast<size_t>(cap);
+            rem_t[j] -= static_cast<uint64_t>(take) * s1;
+            k1_out[j] = take;
+            rem_c1 -= take;
+          }
+          // Step 3: Upgrade placed s0 -> unplaced s1 in each bin with leftover >= (s1 - s0).
+          // Preserves total placed count while strictly reducing RAM bytes by u * (pb1 - pb0)!
+          for (size_t oi = 0; oi < n_bins && rem_c1 > 0u; ++oi) {
+            const size_t j = tord[oi];
+            if (worker_gpu_budgets[j] == 0ULL || k0_out[j] == 0u || rem_t[j] < delta) continue;
+            const uint64_t max_up_rem = rem_t[j] / delta;
+            size_t up = std::min(k0_out[j], rem_c1);
+            if (max_up_rem < up) up = static_cast<size_t>(max_up_rem);
+            if (up > 0u) {
+              k0_out[j] -= up;
+              k1_out[j] += up;
+              rem_t[j] -= static_cast<uint64_t>(up) * delta;
+              rem_c0 += up;
+              rem_c1 -= up;
+            }
+          }
+          // Step 4: If Step 3 freed any s0 items, pack them into any bin with leftover >= s0!
+          if (rem_c0 > 0u) {
+            for (size_t oi = 0; oi < n_bins && rem_c0 > 0u; ++oi) {
+              const size_t j = tord[oi];
+              if (worker_gpu_budgets[j] == 0ULL || rem_t[j] < s0) continue;
+              const uint64_t cap = rem_t[j] / s0;
+              const size_t take = (cap >= rem_c0) ? rem_c0 : static_cast<size_t>(cap);
+              rem_t[j] -= static_cast<uint64_t>(take) * s0;
+              k0_out[j] += take;
+              rem_c0 -= take;
+            }
+          }
+          rc_out = static_cast<uint32_t>(rem_c0 + rem_c1);
+          rb_out = static_cast<uint64_t>(rem_c0) * pb0 + static_cast<uint64_t>(rem_c1) * pb1;
+        };
+
         auto run_one = [&](int seq_id, int tmode, int ord_kind) {
+          if (tmode == 4) {
+            std::array<size_t, 8> k0_tmp{}, k1_tmp{};
+            uint32_t rc = 0u;
+            uint64_t rb = 0ULL;
+            compute_2class_counts(ord_kind, k0_tmp, k1_tmp, rc, rb);
+            if (!has_best || rc < best_ev.ram_cnt ||
+                (rc == best_ev.ram_cnt && rb < best_ev.ram_bytes)) {
+              best_ev.ram_cnt = rc;
+              best_ev.ram_bytes = rb;
+              win_seq = 1;
+              win_mode = 4;
+              win_ord = ord_kind;
+              has_best = true;
+            }
+            return;
+          }
           const TailSeqData& sq = tail_seqs[seq_id];
           const auto& tord = (ord_kind == 1) ? ord_desc : ((ord_kind == 2) ? ord_asc : ord_id);
           std::array<uint64_t, 8> rem_t{};
@@ -1640,9 +1745,44 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
             if (hits_tail_lb(best_ev.ram_cnt, best_ev.ram_bytes)) break;
             run_one(sid, 0, 0);
           }
+          // 2-size-class zero-waste modular mix (WFD, FFD-desc, FFD-asc): eliminates stranded < s1 remainders!
+          if (tail_is_2class && !hits_tail_lb(best_ev.ram_cnt, best_ev.ram_bytes)) {
+            for (int okind : {0, 1, 2}) {
+              if (hits_tail_lb(best_ev.ram_cnt, best_ev.ram_bytes)) break;
+              run_one(1, 4, okind);
+            }
+          }
         }
 
         if (emit_pack && picked_io && gpu_io && ram_out) {
+          if (win_mode == 4) {
+            std::array<size_t, 8> k0_win{}, k1_win{};
+            uint32_t rc_chk = 0u;
+            uint64_t rb_chk = 0ULL;
+            compute_2class_counts(win_ord, k0_win, k1_win, rc_chk, rb_chk);
+            (void)rc_chk;
+            (void)rb_chk;
+            const auto& idxs1 = *tail_seqs[1].idxs;
+            const size_t c0 = tail_seqs[1].runs[0].count;
+            const size_t c1 = tail_seqs[1].runs[1].count;
+            size_t p0 = 0u;
+            for (size_t j = 0; j < n_bins; ++j) {
+              for (size_t t = 0; t < k0_win[j] && p0 < c0; ++t) {
+                picked_io->push_back(idxs1[p0++]);
+                gpu_io->push_back(static_cast<int32_t>(j));
+              }
+            }
+            while (p0 < c0) ram_out->push_back(idxs1[p0++]);
+            size_t p1 = 0u;
+            for (size_t j = 0; j < n_bins; ++j) {
+              for (size_t t = 0; t < k1_win[j] && p1 < c1; ++t) {
+                picked_io->push_back(idxs1[c0 + p1++]);
+                gpu_io->push_back(static_cast<int32_t>(j));
+              }
+            }
+            while (p1 < c1) ram_out->push_back(idxs1[c0 + p1++]);
+            return best_ev;
+          }
           const TailSeqData& sq = tail_seqs[win_seq];
           const auto& tord = (win_ord == 1) ? ord_desc : ((win_ord == 2) ? ord_asc : ord_id);
           std::array<uint64_t, 8> rem_t{};
@@ -1712,6 +1852,32 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
         pack_tail_unified(rem_in.data(), rem_in.size(), /*emit_pack=*/true,
                           &picked_io, &gpu_io, &ram_out);
       };
+
+      // Immediately refine the general-spill tail on the Stage A / initial mandatory placement using
+      // pack_tail_general() (including 2-class modular upgrade mode 4!) before entering Stage B.
+      if (cs_dropped == 0u && !is_globally_optimal() && ng <= 8 && n_tail_general > 0u &&
+          picked_for_remote.size() >= n_cs) {
+        std::vector<uint64_t> rem_cs = worker_gpu_budgets;
+        std::vector<size_t> cs_p(picked_for_remote.begin(),
+                                 picked_for_remote.begin() + static_cast<std::ptrdiff_t>(n_cs));
+        std::vector<int32_t> cs_g(picked_initial_gpu.begin(),
+                                  picked_initial_gpu.begin() + static_cast<std::ptrdiff_t>(n_cs));
+        bool cs_valid = true;
+        for (size_t k = 0; k < n_cs; ++k) {
+          const int32_t g = cs_g[k];
+          const uint64_t need = experts[cs_p[k]].aligned_pair_bytes();
+          if (g < 0 || static_cast<size_t>(g) >= ng || rem_cs[static_cast<size_t>(g)] < need) {
+            cs_valid = false;
+            break;
+          }
+          rem_cs[static_cast<size_t>(g)] -= need;
+        }
+        if (cs_valid) {
+          std::vector<size_t> tail_ram;
+          pack_tail_general(rem_cs, cs_p, cs_g, tail_ram);
+          consider_pack(cs_p, cs_g, tail_ram, 0u);
+        }
+      }
 
       // Stage B: Exact GPU-order-invariant multi-bin solver combining:
       //  1) 6-pass pruned canonical size-class DFS (4 canonical orders + 2 tight-residue-first passes)
@@ -2093,8 +2259,17 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
               };
 
               const bool has_tail = eval_general_tail && (n_tail_general > 0u);
+              const bool is_optional_tail_refine = eval_general_tail && (cs_dropped == 0u);
+              auto improves_best_tail = [&](const TailEvalResult& ev) -> bool {
+                if (!has_tail || cs_dropped > 0u) return true;
+                return (static_cast<size_t>(ev.ram_cnt) < ram_fallback.size()) ||
+                       (static_cast<size_t>(ev.ram_cnt) == ram_fallback.size() &&
+                        ev.ram_bytes < ram_fallback_bytes);
+              };
               static constexpr uint64_t kMaxBitsetTotalBytes = 96ULL << 20;
               static constexpr uint64_t kMaxSingleLayerBytes = kMaxBitsetTotalBytes / 2ULL;  // 48 MiB -> 2 rolling buffers <= 96 MiB!
+              static constexpr uint64_t kMaxOptionalRefineWorkBytes = 2ULL << 30;  // 2 GiB forward work cap ONLY for optional cs_dropped==0 tail refinement
+              static constexpr uint64_t kMaxOptionalTermStates = 2000000ULL;       // 2M all-or-nothing terminal popcount cap ONLY for optional refinement
               static constexpr size_t kMaxDistinctRem = 65536u;
               static constexpr size_t kMaxSparseLayerStates = 500000u;
               static constexpr size_t kMaxSparseTotalNodes = 24000000u;
@@ -2104,9 +2279,12 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
                 const uint64_t W0_u64 = (C0 / 64ULL) + 1ULL;
                 const bool single_fits_2d = (W0_u64 <= kMaxSingleLayerBytes / sizeof(uint64_t));
                 const uint64_t layer_bytes_2d = single_fits_2d ? (W0_u64 * sizeof(uint64_t)) : 0ULL;
+                const bool refine_work_ok_2d =
+                    !is_optional_tail_refine || (layer_bytes_2d == 0ULL) ||
+                    (static_cast<uint64_t>(N) <= kMaxOptionalRefineWorkBytes / layer_bytes_2d);
                 const bool use_direct_2d =
-                    single_fits_2d && (layer_bytes_2d <= kMaxBitsetTotalBytes / (N + 1ULL));
-                const bool use_ckpt_2d = !use_direct_2d && single_fits_2d;
+                    single_fits_2d && refine_work_ok_2d && (layer_bytes_2d <= kMaxBitsetTotalBytes / (N + 1ULL));
+                const bool use_ckpt_2d = !use_direct_2d && single_fits_2d && refine_work_ok_2d;
                 if (use_direct_2d || use_ckpt_2d) {
                   const size_t W0 = static_cast<size_t>(W0_u64);
                   auto advance_2d = [&](size_t item_i, const uint64_t* src_row, uint64_t* dst_row,
@@ -2155,13 +2333,24 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
                     last_row = cur_buf.data();
                   }
                   if (any_ok) {
+                    bool scan_term_2d = true;
+                    if (is_optional_tail_refine && has_tail) {
+                      uint64_t term_pop = 0ULL;
+                      for (size_t wk = 0; wk < W0; ++wk) {
+                        term_pop += static_cast<uint64_t>(std::popcount(last_row[wk]));
+                        if (term_pop > kMaxOptionalTermStates) {
+                          scan_term_2d = false;
+                          break;
+                        }
+                      }
+                    }
                     uint64_t best_u0 = 0ULL;
                     TailEvalResult best_ev{};
                     bool found_term = false;
                     std::unordered_set<std::array<uint64_t, 3>, RemKey3Hash> seen_rem;
                     const uint64_t bud0 = worker_gpu_budgets[dp_gpu_map[0]];
                     const uint64_t bud1 = worker_gpu_budgets[dp_gpu_map[1]];
-                    for (size_t wk = 0; wk < W0; ++wk) {
+                    for (size_t wk = 0; scan_term_2d && wk < W0; ++wk) {
                       uint64_t word = last_row[wk];
                       while (word != 0ULL) {
                         const unsigned bit = static_cast<unsigned>(std::countr_zero(word));
@@ -2174,9 +2363,13 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
                         }
                         const uint64_t rb0 = bud0 - u0 * g_norm;
                         const uint64_t rb1 = bud1 - (total_w - u0) * g_norm;
-                        if (found_term && tail_min_general_b > 0ULL) {
+                        if (tail_min_general_b > 0ULL && (found_term || cs_dropped == 0u)) {
                           const uint64_t max_fit = (rb0 / tail_min_general_b) + (rb1 / tail_min_general_b);
-                          const uint64_t need_fit = static_cast<uint64_t>(n_tail_general - best_ev.ram_cnt);
+                          const size_t rc_ref = found_term
+                                                    ? std::min<size_t>(best_ev.ram_cnt,
+                                                                       cs_dropped == 0u ? ram_fallback.size() : n_tail_general)
+                                                    : ram_fallback.size();
+                          const uint64_t need_fit = static_cast<uint64_t>(n_tail_general - rc_ref);
                           if (max_fit < need_fit) continue;
                         }
                         std::array<uint64_t, 3> ord_rem = {0ULL, 0ULL, 0ULL};
@@ -2195,7 +2388,7 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
                       }
                       if (found_term && (!has_tail || hits_tail_lb(best_ev.ram_cnt, best_ev.ram_bytes))) break;
                     }
-                    if (found_term) {
+                    if (found_term && improves_best_tail(best_ev)) {
                       std::vector<int32_t> assigned_gpus(N, -1);
                       uint64_t u0 = best_u0;
                       for (size_t i = N; i-- > 0;) {
@@ -2244,11 +2437,13 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
                       }
                       any_solved = true;
                       if (on_solution(item_idxs, assigned_gpus, rem_orig)) return true;
+                    } else if (found_term) {
+                      any_solved = true;
                     }
                   } else {
                     proven_infeasible = true;
                   }
-                } else if (!any_solved) {
+                } else if (!any_solved && refine_work_ok_2d) {
                   // Sparse fallback for huge C0 where single-layer bitset exceeds 48 MiB.
                   std::vector<uint64_t> suf_item_gcd(N + 1, 1ULL);
                   suf_item_gcd[N - 1] = items_w[N - 1];
@@ -2320,20 +2515,24 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
                         if (hits_tail_lb(best_ev.ram_cnt, best_ev.ram_bytes)) break;
                       }
                     }
-                    std::vector<int32_t> assigned_gpus(N, -1);
-                    size_t walk = best_idx;
-                    for (size_t i = N; i-- > 0;) {
-                      const uint32_t e = bt[i][walk];
-                      assigned_gpus[i] = static_cast<int32_t>(dp_gpu_map[static_cast<size_t>(e & 1u)]);
-                      walk = static_cast<size_t>(e >> 1u);
+                    if (found_term && improves_best_tail(best_ev)) {
+                      std::vector<int32_t> assigned_gpus(N, -1);
+                      size_t walk = best_idx;
+                      for (size_t i = N; i-- > 0;) {
+                        const uint32_t e = bt[i][walk];
+                        assigned_gpus[i] = static_cast<int32_t>(dp_gpu_map[static_cast<size_t>(e & 1u)]);
+                        walk = static_cast<size_t>(e >> 1u);
+                      }
+                      std::vector<uint64_t> rem_orig = worker_gpu_budgets;
+                      for (size_t i = 0; i < N; ++i) {
+                        rem_orig[static_cast<size_t>(assigned_gpus[i])] -=
+                            experts[item_idxs[i]].aligned_pair_bytes();
+                      }
+                      any_solved = true;
+                      if (on_solution(item_idxs, assigned_gpus, rem_orig)) return true;
+                    } else if (found_term) {
+                      any_solved = true;
                     }
-                    std::vector<uint64_t> rem_orig = worker_gpu_budgets;
-                    for (size_t i = 0; i < N; ++i) {
-                      rem_orig[static_cast<size_t>(assigned_gpus[i])] -=
-                          experts[item_idxs[i]].aligned_pair_bytes();
-                    }
-                    any_solved = true;
-                    if (on_solution(item_idxs, assigned_gpus, rem_orig)) return true;
                   } else if (!dp_capped) {
                     proven_infeasible = true;
                   }
@@ -2385,9 +2584,12 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
                 const uint64_t W1_u64 = (C1 / 64ULL) + 1ULL;
                 const uint64_t layer_words_u64 = single_layer_fits ? best_layer_words_u64 : 0ULL;
                 const uint64_t layer_bytes = layer_words_u64 * sizeof(uint64_t);
+                const bool refine_work_ok_3d =
+                    !is_optional_tail_refine || (layer_bytes == 0ULL) ||
+                    (static_cast<uint64_t>(N) <= kMaxOptionalRefineWorkBytes / layer_bytes);
                 const bool use_direct_3d =
-                    single_layer_fits && (layer_bytes <= kMaxBitsetTotalBytes / (N + 1ULL));
-                const bool use_ckpt_3d = !use_direct_3d && single_layer_fits;
+                    single_layer_fits && refine_work_ok_3d && (layer_bytes <= kMaxBitsetTotalBytes / (N + 1ULL));
+                const bool use_ckpt_3d = !use_direct_3d && single_layer_fits && refine_work_ok_3d;
                 if (use_direct_3d || use_ckpt_3d) {
                   const size_t W1 = static_cast<size_t>(W1_u64);
                   const size_t layer_words = static_cast<size_t>(layer_words_u64);
@@ -2488,6 +2690,19 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
 
                   if (any_ok) {
                     const uint64_t u0_max_end = std::min(C0, total_w);
+                    bool scan_term_3d = true;
+                    if (is_optional_tail_refine && has_tail) {
+                      uint64_t term_pop = 0ULL;
+                      for (uint64_t u0 = 0; u0 <= u0_max_end && term_pop <= kMaxOptionalTermStates; ++u0) {
+                        if (!row_active[static_cast<size_t>(u0)]) continue;
+                        const uint64_t* row = last_layer + static_cast<size_t>(u0) * W1;
+                        for (size_t wk = 0; wk < W1; ++wk) {
+                          term_pop += static_cast<uint64_t>(std::popcount(row[wk]));
+                          if (term_pop > kMaxOptionalTermStates) break;
+                        }
+                      }
+                      if (term_pop > kMaxOptionalTermStates) scan_term_3d = false;
+                    }
                     uint64_t best_u0 = 0ULL, best_u1 = 0ULL;
                     TailEvalResult best_ev{};
                     bool found_term = false;
@@ -2495,7 +2710,7 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
                     const uint64_t bud0 = worker_gpu_budgets[dp_gpu_map[0]];
                     const uint64_t bud1 = worker_gpu_budgets[dp_gpu_map[1]];
                     const uint64_t bud2 = worker_gpu_budgets[dp_gpu_map[2]];
-                    for (uint64_t u0 = 0; u0 <= u0_max_end; ++u0) {
+                    for (uint64_t u0 = 0; scan_term_3d && u0 <= u0_max_end; ++u0) {
                       if (!row_active[static_cast<size_t>(u0)]) continue;
                       const uint64_t* row = last_layer + static_cast<size_t>(u0) * W1;
                       const uint64_t rb0 = bud0 - u0 * g_norm;
@@ -2514,11 +2729,14 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
                           }
                           const uint64_t rb1 = bud1 - u1 * g_norm;
                           const uint64_t rb2 = bud2 - (total_w - u0 - u1) * g_norm;
-                          if (found_term && tail_min_general_b > 0ULL) {
+                          if (tail_min_general_b > 0ULL && (found_term || cs_dropped == 0u)) {
                             const uint64_t max_fit =
                                 s0 + (rb1 / tail_min_general_b) + (rb2 / tail_min_general_b);
-                            const uint64_t need_fit =
-                                static_cast<uint64_t>(n_tail_general - best_ev.ram_cnt);
+                            const size_t rc_ref = found_term
+                                                      ? std::min<size_t>(best_ev.ram_cnt,
+                                                                         cs_dropped == 0u ? ram_fallback.size() : n_tail_general)
+                                                      : ram_fallback.size();
+                            const uint64_t need_fit = static_cast<uint64_t>(n_tail_general - rc_ref);
                             if (max_fit < need_fit) continue;
                           }
                           std::array<uint64_t, 3> ord_rem = {0ULL, 0ULL, 0ULL};
@@ -2541,7 +2759,7 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
                       }
                       if (found_term && (!has_tail || hits_tail_lb(best_ev.ram_cnt, best_ev.ram_bytes))) break;
                     }
-                    if (found_term) {
+                    if (found_term && improves_best_tail(best_ev)) {
                       std::vector<int32_t> assigned_gpus(N, -1);
                       uint64_t u0 = best_u0, u1 = best_u1;
                       for (size_t i = N; i-- > 0;) {
@@ -2614,11 +2832,13 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
                       }
                       any_solved = true;
                       if (on_solution(item_idxs, assigned_gpus, rem_orig)) return true;
+                    } else if (found_term) {
+                      any_solved = true;
                     }
                   } else {
                     proven_infeasible = true;
                   }
-                } else if (!any_solved && C0 < (1ULL << 32) && C1 < (1ULL << 32)) {
+                } else if (!any_solved && refine_work_ok_3d && C0 < (1ULL << 32) && C1 < (1ULL << 32)) {
                   // Sparse fallback for huge C0*C1 where single-layer bitset exceeds 48 MiB.
                   std::vector<uint64_t> suf_item_gcd(N + 1, 1ULL);
                   suf_item_gcd[N - 1] = items_w[N - 1];
@@ -2702,20 +2922,24 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
                         if (hits_tail_lb(best_ev.ram_cnt, best_ev.ram_bytes)) break;
                       }
                     }
-                    std::vector<int32_t> assigned_gpus(N, -1);
-                    size_t walk = best_idx;
-                    for (size_t i = N; i-- > 0;) {
-                      const uint32_t e = bt[i][walk];
-                      assigned_gpus[i] = static_cast<int32_t>(dp_gpu_map[static_cast<size_t>(e & 3u)]);
-                      walk = static_cast<size_t>(e >> 2u);
+                    if (found_term && improves_best_tail(best_ev)) {
+                      std::vector<int32_t> assigned_gpus(N, -1);
+                      size_t walk = best_idx;
+                      for (size_t i = N; i-- > 0;) {
+                        const uint32_t e = bt[i][walk];
+                        assigned_gpus[i] = static_cast<int32_t>(dp_gpu_map[static_cast<size_t>(e & 3u)]);
+                        walk = static_cast<size_t>(e >> 2u);
+                      }
+                      std::vector<uint64_t> rem_orig = worker_gpu_budgets;
+                      for (size_t i = 0; i < N; ++i) {
+                        rem_orig[static_cast<size_t>(assigned_gpus[i])] -=
+                            experts[item_idxs[i]].aligned_pair_bytes();
+                      }
+                      any_solved = true;
+                      if (on_solution(item_idxs, assigned_gpus, rem_orig)) return true;
+                    } else if (found_term) {
+                      any_solved = true;
                     }
-                    std::vector<uint64_t> rem_orig = worker_gpu_budgets;
-                    for (size_t i = 0; i < N; ++i) {
-                      rem_orig[static_cast<size_t>(assigned_gpus[i])] -=
-                          experts[item_idxs[i]].aligned_pair_bytes();
-                    }
-                    any_solved = true;
-                    if (on_solution(item_idxs, assigned_gpus, rem_orig)) return true;
                   } else if (!dp_capped) {
                     proven_infeasible = true;
                   }
