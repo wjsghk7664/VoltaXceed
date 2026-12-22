@@ -1,0 +1,111 @@
+name: Announce VoltaXceed releases on X
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  announce:
+    if: github.repository == 'wjsghk7664/VoltaXceed'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      BUFFER_API_KEY: ${{ secrets.BUFFER_API_KEY }}
+      BUFFER_X_CHANNEL_ID: ${{ vars.BUFFER_X_CHANNEL_ID }}
+    steps:
+      - name: Preview or announce release through Buffer
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from urllib.parse import quote
+          from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+          REPO = "wjsghk7664/VoltaXceed"
+          BASE = "https://github.com/" + REPO
+          GRAPHQL = "https://api.buffer.com"
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          def graphql(query, variables, token):
+              req = Request(GRAPHQL, data=json.dumps({"query": query, "variables": variables}).encode(),
+                            headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+              try:
+                  with build_opener(NoRedirect()).open(req, timeout=30) as response:
+                      result = json.load(response)
+              except Exception:
+                  raise SystemExit("::error::Buffer request failed. Check Buffer before resending a post.") from None
+              if result.get("errors") or not isinstance(result.get("data"), dict):
+                  raise SystemExit("::error::Buffer rejected the request. Check credentials and channel.")
+              return result["data"]
+
+          def announcement(payload):
+              release = payload.get("release") or {}
+              tag = release.get("tag_name", "")
+              if (payload.get("action") != "published"
+                  or (payload.get("repository") or {}).get("full_name") != REPO
+                  or (payload.get("repository") or {}).get("private") is not False
+                  or release.get("draft") is not False
+                  or release.get("prerelease") is not False
+                  or not re.fullmatch(r"v?[0-9]{1,8}\.[0-9]{1,8}\.[0-9]{1,8}", tag)):
+                  return None
+              return f"VoltaXceed {tag} is out!\n\nRelease notes and downloads: {BASE}/releases/tag/{quote(tag, safe='')}"
+
+          def main(env=os.environ, call=graphql):
+              dry_run = env["GITHUB_EVENT_NAME"] == "workflow_dispatch"
+              if dry_run:
+                  message = announcement({"action": "published", "repository": {"full_name": REPO, "private": False},
+                                          "release": {"tag_name": "v0.0.0", "draft": False, "prerelease": False}})
+                  print("Preview only (no post):", message)
+              else:
+                  if env["GITHUB_EVENT_NAME"] != "release" or env["GITHUB_RUN_ATTEMPT"] != "1":
+                      print("Skipping unsupported event or re-run.")
+                      return
+                  with open(env["GITHUB_EVENT_PATH"], encoding="utf-8") as event:
+                      message = announcement(json.load(event))
+                  if message is None:
+                      print("Skipping non-public or non-stable release.")
+                      return
+
+              token = env.get("BUFFER_API_KEY", "").strip()
+              channel_id = env.get("BUFFER_X_CHANNEL_ID", "").strip()
+              if not token or not channel_id:
+                  if dry_run:
+                      print("Buffer not configured; preview generated without sending anything.")
+                      return
+                  raise SystemExit("::error::Set BUFFER_API_KEY and BUFFER_X_CHANNEL_ID before the next release.")
+
+              channel = call(
+                  """query CheckChannel($id: ChannelId!) {
+                    channel(input: { id: $id }) { service isDisconnected isLocked }
+                  }""", {"id": channel_id}, token).get("channel") or {}
+              if (channel.get("service") != "twitter" or channel.get("isDisconnected") is not False
+                  or channel.get("isLocked") is not False):
+                  raise SystemExit("::error::The configured Buffer channel is not a connected X account.")
+
+              if dry_run:
+                  print("Connected X channel verified. No post was created.")
+                  return
+
+              result = call(
+                  """mutation AnnounceRelease($input: CreatePostInput!) {
+                    createPost(input: $input) {
+                      ... on PostActionSuccess { post { id } }
+                    }
+                  }""", {"input": {"text": message, "channelId": channel_id,
+                                   "schedulingType": "automatic", "mode": "shareNow"}}, token)
+              post_id = ((result.get("createPost") or {}).get("post") or {}).get("id")
+              if not post_id:
+                  raise SystemExit("::error::Buffer did not confirm post creation. Check Buffer; do not blindly resend.")
+              print("Buffer accepted the post. Check Buffer Sent for final X delivery.")
+
+          if __name__ == "__main__":
+              main()
+          PY
