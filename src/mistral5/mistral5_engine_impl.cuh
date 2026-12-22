@@ -1183,10 +1183,13 @@ struct Mistral5Engine::Impl {
   struct VxpState {
     int max_layers = 0;
     int main_dev = -1;
-    int aux_dev = -1;
-    std::vector<cudaEvent_t> ev_beg;  // [max_layers * VxpGpuSlot::Count]
-    std::vector<cudaEvent_t> ev_end;  // [max_layers * VxpGpuSlot::Count]
-    std::vector<uint8_t> ev_used;     // [max_layers * VxpGpuSlot::Count]
+    std::vector<int> aux_devs;            // all ep_aux GPU devices (captures slowest straggler across 4+K!)
+    std::vector<cudaEvent_t> ev_beg;      // [max_layers * VxpGpuSlot::Count] (main_dev slots)
+    std::vector<cudaEvent_t> ev_end;      // [max_layers * VxpGpuSlot::Count] (main_dev slots)
+    std::vector<uint8_t> ev_used;         // [max_layers * VxpGpuSlot::Count]
+    std::vector<cudaEvent_t> aux_ev_beg;  // [max_layers * aux_devs.size()]
+    std::vector<cudaEvent_t> aux_ev_end;  // [max_layers * aux_devs.size()]
+    std::vector<uint8_t> aux_ev_used;     // [max_layers * aux_devs.size()]
     int cur_layer = -1;
     bool in_step = false;
     bool cur_is_prefill = false;
@@ -1208,6 +1211,7 @@ struct Mistral5Engine::Impl {
   bool ll8_enabled = false;
   bool ll8_is_host = false;
   int ll8_pack_mode = 0;  // 0 = FP32, 1 = FP16 pair, 2 = warp-scaled INT16 Q16, 3 = BF16 pair, 4 = LL128_BF16
+  bool ll128_force_ll8 = false;  // true when VX_M5_LL128=0 explicitly forces LL8 (blocks NVLink LL16 upgrade)
   multi::ExecTopologyDesc tp_topo{};  // Probed primary TP group topology for Pillar 2C adaptive collective dispatch
   int vtq_grouped_min_r = 9;  // R >= vtq_grouped_min_r uses HMMA grouped VTQ kernel (env VX_M5_VTQ_GROUPED_MIN_R)
   bool router_f16 = false;
@@ -1727,6 +1731,7 @@ struct Mistral5Engine::Impl {
   void vxp_begin_step(bool is_prefill);
   void vxp_rec_beg(int layer_idx, VxpGpuSlot slot);
   void vxp_rec_end(int layer_idx, VxpGpuSlot slot);
+  void vxp_rec_end_nothrow(int layer_idx, VxpGpuSlot slot) noexcept;
   void vxp_finish_step(const char* tag, int R, int n_layers, int n_moe_layers, bool is_prefill);
   void vxp_print_acc(const char* tag, VxpAcc& acc);
   void vxp_flush_all();

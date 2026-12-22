@@ -70,7 +70,8 @@ inline M5CollectivePlan plan_m5_fused_collective(const vx::multi::ExecTopologyDe
                                                  int ll8_pack_mode,
                                                  bool det_mode,
                                                  bool has_hier_bridge = false,
-                                                 bool env_fused_on = true) noexcept {
+                                                 bool env_fused_on = true,
+                                                 bool force_ll8 = false) noexcept {
   M5CollectivePlan plan{};
   if (topo.world <= 1 || topo.link_kind == vx::multi::CommLinkKind::SingleGpu) {
     plan.mode = M5FusedArMode::BypassSingleGpu;
@@ -98,13 +99,16 @@ inline M5CollectivePlan plan_m5_fused_collective(const vx::multi::ExecTopologyDe
 
   const int n_blocks = D / kM5Ll16BlockElems;
   const bool is_pcie = (topo.link_kind == vx::multi::CommLinkKind::PcieP2P);
+  // Honor explicit VX_M5_LL128=0 (`force_ll8`) and LL8-only pack mode (`ll8_pack_mode == 3`) by strictly
+  // selecting tear-free 8B LL8-BF16 instead of upgrading to 16B LL16-BF16 on NVLink.
+  const bool use_ll8 = is_pcie || force_ll8 || (ll8_pack_mode == 3);
   const int total_cta_budget = is_pcie ? std::max(1, topo.recommended_p2p_cta_cap())
                                        : ((topo.sm_count > 0) ? topo.sm_count : 80);
   const int per_row_budget = std::max(1, total_cta_budget / std::max(1, R));
 
-  plan.mode = is_pcie ? M5FusedArMode::FusedLl8Bf16PcieRowBar : M5FusedArMode::FusedLl16Bf16RowBar;
-  plan.use_ll16_bf16 = !is_pcie;
-  plan.use_ll8_bf16 = is_pcie;
+  plan.mode = use_ll8 ? M5FusedArMode::FusedLl8Bf16PcieRowBar : M5FusedArMode::FusedLl16Bf16RowBar;
+  plan.use_ll16_bf16 = !use_ll8;
+  plan.use_ll8_bf16 = use_ll8;
 
   if (op == M5CollectiveOp::MoeRoutedNorm) {
     // CTA 0 per row owns full D_lat (768 = 4*192 = 128 uint4 pkts, zero cross-CTA RowBar!);

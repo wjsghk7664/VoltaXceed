@@ -184,4 +184,74 @@ inline M5EpAuxShardPlan plan_m5_ep_aux_shards(int E, int n_nv, int min_nv_cap,
   return plan;
 }
 
+// Proportional VRAM-budget shard planner for 3-tier RemoteAux (NVLink + heterogeneous PCIe aux + RemoteAux).
+// Unlike `plan_m5_ep_aux_shards()` (which targets 100%-local fitting and falls back to equal splits when
+// `aux_tot > total_aux_cap`), this distributes [0..E) proportionally to each GPU's usable expert VRAM across
+// BOTH NVLink and PCIe aux ranks so heterogeneous local GPUs (e.g. 32 + 128) saturate 100% of their local VRAM
+// before overflowing the excess to RemoteAux.
+inline M5EpAuxShardPlan plan_m5_ep_aux_shards_proportional(int E,
+                                                           const std::vector<uint64_t>& nv_budgets,
+                                                           const std::vector<uint64_t>& aux_budgets,
+                                                           int explicit_aux_exps = -1) {
+  M5EpAuxShardPlan plan;
+  const int n_nv = static_cast<int>(nv_budgets.size());
+  const int n_aux = static_cast<int>(aux_budgets.size());
+  if (n_nv < 2 || n_aux < 1 || E < n_nv + n_aux) return plan;
+
+  uint64_t sum_nv = 0;
+  for (uint64_t b : nv_budgets) sum_nv += b;
+  uint64_t sum_aux = 0;
+  for (uint64_t b : aux_budgets) sum_aux += b;
+
+  int aux_tot = 0;
+  if (explicit_aux_exps >= 0) {
+    aux_tot = std::clamp(explicit_aux_exps, n_aux, E - n_nv);
+  } else if (sum_nv + sum_aux > 0) {
+    const double frac = static_cast<double>(sum_aux) / static_cast<double>(sum_nv + sum_aux);
+    aux_tot = std::clamp(static_cast<int>(static_cast<double>(E) * frac + 0.5), n_aux, E - n_nv);
+  } else {
+    aux_tot = default_m5_ep_aux_exps(E, n_nv, n_aux);
+  }
+  const int E_tp = E - aux_tot;
+
+  auto split_proportional = [](int beg, int end, const std::vector<uint64_t>& weights,
+                               std::vector<int>& out_e0, std::vector<int>& out_el, int& out_max) {
+    const int n = static_cast<int>(weights.size());
+    out_e0.assign(static_cast<size_t>(n), beg);
+    out_el.assign(static_cast<size_t>(n), 0);
+    out_max = 0;
+    const int span = end - beg;
+    uint64_t w_sum = 0;
+    for (uint64_t w : weights) w_sum += w;
+    int cur = beg;
+    uint64_t w_acc = 0;
+    for (int i = 0; i < n; ++i) {
+      out_e0[static_cast<size_t>(i)] = cur;
+      const int rem_ranks = n - 1 - i;
+      const int max_end = end - rem_ranks;
+      int nxt = end;
+      if (i < n - 1) {
+        w_acc += weights[static_cast<size_t>(i)];
+        if (w_sum > 0) {
+          const double target = static_cast<double>(beg) +
+                                (static_cast<double>(span) * static_cast<double>(w_acc)) / static_cast<double>(w_sum);
+          nxt = static_cast<int>(target + 0.5);
+        } else {
+          nxt = beg + ((i + 1) * span) / n;
+        }
+        nxt = std::clamp(nxt, cur + 1, max_end);
+      }
+      out_el[static_cast<size_t>(i)] = nxt - cur;
+      out_max = std::max(out_max, out_el[static_cast<size_t>(i)]);
+      cur = nxt;
+    }
+  };
+
+  plan.total_aux_exps = aux_tot;
+  split_proportional(0, E_tp, nv_budgets, plan.nv_e0, plan.nv_el, plan.nv_max_exps);
+  split_proportional(E_tp, E, aux_budgets, plan.aux_e0, plan.aux_el, plan.aux_max_exps);
+  plan.fits = true;
+  return plan;
+}
+
 }  // namespace vx::mistral5

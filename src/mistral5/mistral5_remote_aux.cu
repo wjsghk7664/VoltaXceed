@@ -827,7 +827,14 @@ bool run_m5_aux_worker(const M5AuxWorkerConfig& cfg, std::string* err) {
           std::fflush(stderr);
         } else if (rdma_want) {
           std::string rdma_detail;
-          (void)link.try_upgrade_rdma(/*is_server=*/true, /*rdma_allowed=*/true, &rdma_detail);
+          const M5RdmaUpgradeStatus ust =
+              link.try_upgrade_rdma(/*is_server=*/true, /*rdma_allowed=*/true, &rdma_detail);
+          if (ust == M5RdmaUpgradeStatus::Fatal) {
+            std::fprintf(stderr, "[m5-aux-worker] RDMA handshake fatal (%s); closing client session\n",
+                         rdma_detail.c_str());
+            std::fflush(stderr);
+            break;
+          }
           std::fprintf(stderr, "[m5-aux-worker] Active transport: %s%s\n",
                        link.transport_name(),
                        rdma_detail.empty() ? "" : (std::string(" [") + rdma_detail + "]").c_str());
@@ -1397,14 +1404,28 @@ bool run_m5_aux_worker(const M5AuxWorkerConfig& cfg, std::string* err) {
                 const int nc = w.h_starts[mp][k + 1] - c_off;
                 const int ff_e = w.h_g_ff[mp][k];
                 const auto* w_dn = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(w.h_ptrs_dn[mp][k]));
+                int done_cells = 0;
                 if (!kern::launch_m5_moe_vtq_cublas_down_f16(
                         &w.cublas, lm.vtype_dn, w_dn, ff_e, rm.d_lat,
                         w.d_exp_h_rot_f16 + static_cast<size_t>(c_off) * static_cast<size_t>(lff), lff,
-                        w.d_cell_row + c_off, w.d_cell_w + c_off, nc, w.d_z_out, w.stream)) {
-                  kern::launch_m5_moe_vtq_down_f16(lm.vtype_dn, 1, lff, rm.d_lat, true,
-                                                   w.d_ptrs_dn + k, w.d_starts + k, w.d_cell_row, w.d_cell_w,
-                                                   w.d_exp_h_rot_f16, w.d_z_out, w.stream, nullptr,
-                                                   d_g_ff ? (d_g_ff + k) : nullptr);
+                        w.d_cell_row + c_off, w.d_cell_w + c_off, nc, w.d_z_out, w.stream, &done_cells)) {
+                  if (done_cells < nc) {
+                    const int32_t* fb_starts = w.d_starts + k;
+                    if (done_cells > 0) {
+                      if (w.cublas.d_fallback_starts) {
+                        kern::launch_m5_set_i32_pair(w.cublas.d_fallback_starts, c_off + done_cells, c_off + nc,
+                                                     w.stream);
+                        fb_starts = w.cublas.d_fallback_starts;
+                      } else {
+                        // Ultra-rare fallback if 8B d_fallback_starts alloc failed: update d_starts[k] safely in-stream.
+                        kern::launch_m5_set_i32_pair(w.d_starts + k, c_off + done_cells, c_off + nc, w.stream);
+                      }
+                    }
+                    kern::launch_m5_moe_vtq_down_f16(lm.vtype_dn, 1, lff, rm.d_lat, true,
+                                                     w.d_ptrs_dn + k, fb_starts, w.d_cell_row, w.d_cell_w,
+                                                     w.d_exp_h_rot_f16, w.d_z_out, w.stream, nullptr,
+                                                     d_g_ff ? (d_g_ff + k) : nullptr);
+                  }
                 }
               }
             } else {

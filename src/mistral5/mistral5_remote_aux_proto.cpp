@@ -2703,12 +2703,21 @@ bool M5RemoteAuxLink::rdma_recv_bytes(void* dst, uint64_t nbytes, int timeout_ms
 #endif
 }
 
-bool M5RemoteAuxLink::try_upgrade_rdma(bool is_server, bool rdma_allowed, std::string* err) {
+M5RdmaUpgradeStatus M5RemoteAuxLink::try_upgrade_rdma(bool is_server, bool rdma_allowed, std::string* err) {
 #if !defined(__linux__)
   if (!is_connected()) {
     if (err) *err = "try_upgrade_rdma() called on disconnected link";
-    return false;
+    return M5RdmaUpgradeStatus::Fatal;
   }
+  const int saved_tmo = io_timeout_ms();
+  const int hs_tmo = (saved_tmo > 0) ? std::min(saved_tmo, 10000) : 10000;
+  set_io_timeout_ms(hs_tmo);
+  struct TmoGuard {
+    M5RemoteAuxLink* self;
+    int tmo;
+    ~TmoGuard() { self->set_io_timeout_ms(tmo); }
+  } tmo_guard{this, saved_tmo};
+
   // Exchange decline handshake on non-Linux hosts so cross-platform peers fall back cleanly to TCP.
   M5RaRdmaHandshakeMsg local_hs{};
   local_hs.magic = kM5RaRdmaHandshakeMagic;
@@ -2724,15 +2733,29 @@ bool M5RemoteAuxLink::try_upgrade_rdma(bool is_server, bool rdma_allowed, std::s
                          tcp_recv_frame(&mt, &pay, &xerr) && mt == M5RaMsgType::RdmaHandshake &&
                          pay.size() == sizeof(M5RaRdmaHandshakeMsg));
   (void)rdma_allowed;
-  if (err) *err = ok ? "RDMA requires Linux" : ("handshake TCP error: " + xerr);
-  return false;
+  if (!ok) {
+    teardown_rdma();
+    close_client();
+    if (err) *err = xerr.empty() ? "invalid peer RdmaHandshake frame" : ("handshake TCP error: " + xerr);
+    return M5RdmaUpgradeStatus::Fatal;
+  }
+  M5RaRdmaHandshakeMsg peer_hs{};
+  std::memcpy(&peer_hs, pay.data(), sizeof(peer_hs));
+  if (peer_hs.magic != kM5RaRdmaHandshakeMagic) {
+    teardown_rdma();
+    close_client();
+    if (err) *err = "invalid peer RdmaHandshake magic";
+    return M5RdmaUpgradeStatus::Fatal;
+  }
+  if (err) *err = "RDMA requires Linux";
+  return M5RdmaUpgradeStatus::NegotiatedTcp;
 #else
   const int fd = static_cast<int>(sock_.load(std::memory_order_acquire));
   if (fd < 0) {
     if (err) *err = "try_upgrade_rdma() called on disconnected link";
-    return false;
+    return M5RdmaUpgradeStatus::Fatal;
   }
-  if (is_rdma()) return true;
+  if (is_rdma()) return M5RdmaUpgradeStatus::RdmaActive;
 
   const int saved_tmo = io_timeout_ms();
   const int hs_tmo = (saved_tmo > 0) ? std::min(saved_tmo, 10000) : 10000;
@@ -2766,12 +2789,21 @@ bool M5RemoteAuxLink::try_upgrade_rdma(bool is_server, bool rdma_allowed, std::s
     return true;
   };
 
-  auto fallback = [&](const std::string& reason) -> bool {
+  auto negotiated_tcp = [&](const std::string& reason) -> M5RdmaUpgradeStatus {
     teardown_rdma();
     if (err) *err = reason;
     std::fprintf(stderr, "[m5-remote-aux] RDMA unavailable (%s); using TCP transport\n", reason.c_str());
     std::fflush(stderr);
-    return false;
+    return M5RdmaUpgradeStatus::NegotiatedTcp;
+  };
+
+  auto fatal_hs = [&](const std::string& reason) -> M5RdmaUpgradeStatus {
+    teardown_rdma();
+    close_client();
+    if (err) *err = reason;
+    std::fprintf(stderr, "[m5-remote-aux] RDMA handshake fatal (%s); closing tainted TCP connection\n", reason.c_str());
+    std::fflush(stderr);
+    return M5RdmaUpgradeStatus::Fatal;
   };
 
   const bool env_enabled = rdma_allowed && m5_ra_rdma_enabled_env();
@@ -2902,13 +2934,16 @@ bool M5RemoteAuxLink::try_upgrade_rdma(bool is_server, bool rdma_allowed, std::s
   M5RaRdmaHandshakeMsg peer_hs{};
   std::string xerr;
   if (!exchange_hs(local_hs, &peer_hs, &xerr)) {
-    return fallback("handshake phase1 TCP error: " + xerr);
+    return fatal_hs("handshake phase1 TCP error: " + xerr);
+  }
+  if (peer_hs.magic != kM5RaRdmaHandshakeMagic) {
+    return fatal_hs("handshake phase1 invalid peer magic");
   }
   if (local_hs.status != 0u) {
-    return fallback(local_reason.empty() ? "local RDMA init failed" : local_reason);
+    return negotiated_tcp(local_reason.empty() ? "local RDMA init failed" : local_reason);
   }
-  if (peer_hs.magic != kM5RaRdmaHandshakeMagic || peer_hs.status != 0u || peer_hs.buf_bytes != kM5RdmaRingBytes) {
-    return fallback("peer declined RDMA or buffer mismatch");
+  if (peer_hs.status != 0u || peer_hs.buf_bytes != kM5RdmaRingBytes) {
+    return negotiated_tcp("peer declined RDMA or buffer mismatch");
   }
 
   // Phase 2: Transition QP INIT -> RTR -> RTS and synchronize over TCP
@@ -2973,13 +3008,16 @@ bool M5RemoteAuxLink::try_upgrade_rdma(bool is_server, bool rdma_allowed, std::s
   local_p2.status = rts_ok ? 0u : 2u;
   M5RaRdmaHandshakeMsg peer_p2{};
   if (!exchange_hs(local_p2, &peer_p2, &xerr)) {
-    return fallback("handshake phase2 TCP error: " + xerr);
+    return fatal_hs("handshake phase2 TCP error: " + xerr);
+  }
+  if (peer_p2.magic != kM5RaRdmaHandshakeMagic) {
+    return fatal_hs("handshake phase2 invalid peer magic");
   }
   if (!rts_ok) {
-    return fallback(local_reason);
+    return negotiated_tcp(local_reason);
   }
-  if (peer_p2.magic != kM5RaRdmaHandshakeMagic || peer_p2.status != 0u) {
-    return fallback("peer QP transition to RTS failed");
+  if (peer_p2.status != 0u) {
+    return negotiated_tcp("peer QP transition to RTS failed");
   }
 
   // Phase 3: 16-byte wire connectivity probe (300 ms bounded) + TCP commit
@@ -3029,13 +3067,16 @@ bool M5RemoteAuxLink::try_upgrade_rdma(bool is_server, bool rdma_allowed, std::s
   local_p3.status = probe_ok ? 0u : 3u;
   M5RaRdmaHandshakeMsg peer_p3{};
   if (!exchange_hs(local_p3, &peer_p3, &xerr)) {
-    return fallback("handshake phase3 TCP error: " + xerr);
+    return fatal_hs("handshake phase3 TCP error: " + xerr);
+  }
+  if (peer_p3.magic != kM5RaRdmaHandshakeMagic) {
+    return fatal_hs("handshake phase3 invalid peer magic");
   }
   if (!probe_ok) {
-    return fallback("RoCEv2 probe failed: " + probe_err);
+    return negotiated_tcp("RoCEv2 probe failed: " + probe_err);
   }
-  if (peer_p3.magic != kM5RaRdmaHandshakeMagic || peer_p3.status != 0u) {
-    return fallback("peer RoCEv2 probe failed");
+  if (peer_p3.status != 0u) {
+    return negotiated_tcp("peer RoCEv2 probe failed");
   }
 
   r.active = true;
@@ -3046,7 +3087,7 @@ bool M5RemoteAuxLink::try_upgrade_rdma(bool is_server, bool rdma_allowed, std::s
   if (err) *err = r.detail;
   std::fprintf(stderr, "[m5-remote-aux] %s active (probe=%.1f us)\n", r.detail.c_str(), probe_us);
   std::fflush(stderr);
-  return true;
+  return M5RdmaUpgradeStatus::RdmaActive;
 #endif
 }
 
@@ -3414,6 +3455,7 @@ bool M5RemoteAuxClient::is_ready() const {
 }
 bool M5RemoteAuxClient::is_faulted() const { return impl_ && impl_->faulted.load(std::memory_order_acquire); }
 bool M5RemoteAuxClient::is_rdma() const { return impl_ && impl_->link.is_rdma(); }
+bool M5RemoteAuxClient::force_fp32_wire() const { return !impl_ || impl_->force_fp32; }
 const char* M5RemoteAuxClient::transport_name() const { return impl_ ? impl_->link.transport_name() : "TCP"; }
 std::string M5RemoteAuxClient::transport_detail() const { return impl_ ? impl_->link.transport_detail() : "TCP"; }
 double M5RemoteAuxClient::last_rpc_send_us() const { return impl_ ? impl_->last_send_us : 0.0; }
@@ -3439,78 +3481,102 @@ bool M5RemoteAuxClient::connect_and_hello(const std::string& host, uint16_t port
     if (err) *err = "Non-finite clamp_c for M5 RemoteAux HELLO";
     return false;
   }
-  impl_->peer_label = host + ":" + std::to_string(port);
-  impl_->force_fp32 = m5_ra_force_fp32_env();
-  impl_->next_seq = 1;
-  const int conn_tmo = (impl_->rpc_timeout_ms > 0) ? std::min(15000, impl_->rpc_timeout_ms) : 15000;
-  if (!impl_->link.connect_to(host, port, conn_tmo, err)) return false;
-  impl_->link.set_io_timeout_ms(impl_->rpc_timeout_ms);
+  const bool env_want_rdma = m5_ra_rdma_enabled_env();
+  auto attempt_connect = [&](bool allow_rdma, bool* out_rdma_fatal) -> bool {
+    if (out_rdma_fatal) *out_rdma_fatal = false;
+    shutdown();
+    impl_->peer_label = host + ":" + std::to_string(port);
+    impl_->force_fp32 = m5_ra_force_fp32_env();
+    impl_->next_seq = 1;
+    const int conn_tmo = (impl_->rpc_timeout_ms > 0) ? std::min(15000, impl_->rpc_timeout_ms) : 15000;
+    if (!impl_->link.connect_to(host, port, conn_tmo, err)) return false;
+    impl_->link.set_io_timeout_ms(impl_->rpc_timeout_ms);
 
-  const bool want_rdma = m5_ra_rdma_enabled_env();
-  const uint32_t req_caps = (want_rdma ? kM5RaCapRdma : 0u) | kM5RaCapWorkerUs;
-  M5RaHelloReq req{kM5RaProtoVer, n_layer, n_moe, n_expert, d_lat, max_rows, clamp_c, req_caps,
-                   checkpoint_fp.lo, checkpoint_fp.hi};
-  if (!impl_->link.send_frame(M5RaMsgType::Hello, &req, sizeof(req), err)) {
-    shutdown();
-    return false;
-  }
-  M5RaMsgType mt{};
-  std::vector<uint8_t> pay;
-  if (!impl_->link.recv_frame(&mt, &pay, err) || mt != M5RaMsgType::HelloAck ||
-      pay.size() != sizeof(M5RaHelloAck)) {
-    if (err && err->empty()) *err = "Invalid HelloAck from M5 RemoteAux worker " + impl_->peer_label;
-    shutdown();
-    return false;
-  }
-  M5RaHelloAck ack{};
-  std::memcpy(&ack, pay.data(), sizeof(ack));
-  const M5CheckpointFingerprint wfp{ack.checkpoint_fp_lo, ack.checkpoint_fp_hi};
-  if (ack.status != 0 || ack.n_gpus <= 0 || ack.n_gpus > kM5RaMaxGpus) {
-    if (err) {
-      if (ack.status == -2) {
+    const uint32_t req_caps = (allow_rdma ? kM5RaCapRdma : 0u) | kM5RaCapWorkerUs;
+    M5RaHelloReq req{kM5RaProtoVer, n_layer, n_moe, n_expert, d_lat, max_rows, clamp_c, req_caps,
+                     checkpoint_fp.lo, checkpoint_fp.hi};
+    if (!impl_->link.send_frame(M5RaMsgType::Hello, &req, sizeof(req), err)) {
+      shutdown();
+      return false;
+    }
+    M5RaMsgType mt{};
+    std::vector<uint8_t> pay;
+    if (!impl_->link.recv_frame(&mt, &pay, err) || mt != M5RaMsgType::HelloAck ||
+        pay.size() != sizeof(M5RaHelloAck)) {
+      if (err && err->empty()) *err = "Invalid HelloAck from M5 RemoteAux worker " + impl_->peer_label;
+      shutdown();
+      return false;
+    }
+    M5RaHelloAck ack{};
+    std::memcpy(&ack, pay.data(), sizeof(ack));
+    const M5CheckpointFingerprint wfp{ack.checkpoint_fp_lo, ack.checkpoint_fp_hi};
+    if (ack.status != 0 || ack.n_gpus <= 0 || ack.n_gpus > kM5RaMaxGpus) {
+      if (err) {
+        if (ack.status == -2) {
+          *err = "M5 RemoteAux worker " + impl_->peer_label +
+                 " rejected Hello: checkpoint fingerprint mismatch (primary=" +
+                 format_m5_checkpoint_fingerprint(checkpoint_fp) + ", worker=" +
+                 format_m5_checkpoint_fingerprint(wfp) + ")";
+        } else if (ack.status == -3) {
+          *err = "M5 RemoteAux worker " + impl_->peer_label +
+                 " rejected Hello: relu_sqr_clamp mismatch (primary=" + std::to_string(clamp_c) +
+                 ", worker=" + std::to_string(ack.clamp_c) + ")";
+        } else {
+          *err = "M5 RemoteAux worker " + impl_->peer_label + " rejected Hello (status=" + std::to_string(ack.status) +
+                 ", n_gpus=" + std::to_string(ack.n_gpus) + ")";
+        }
+      }
+      shutdown();
+      return false;
+    }
+    if (wfp != checkpoint_fp) {
+      if (err) {
         *err = "M5 RemoteAux worker " + impl_->peer_label +
-               " rejected Hello: checkpoint fingerprint mismatch (primary=" +
+               " HelloAck checkpoint fingerprint mismatch (primary=" +
                format_m5_checkpoint_fingerprint(checkpoint_fp) + ", worker=" +
                format_m5_checkpoint_fingerprint(wfp) + ")";
-      } else if (ack.status == -3) {
+      }
+      shutdown();
+      return false;
+    }
+    if (!std::isfinite(ack.clamp_c) || std::fabs(ack.clamp_c - clamp_c) > 1e-6f) {
+      if (err) {
         *err = "M5 RemoteAux worker " + impl_->peer_label +
-               " rejected Hello: relu_sqr_clamp mismatch (primary=" + std::to_string(clamp_c) +
+               " HelloAck relu_sqr_clamp mismatch (primary=" + std::to_string(clamp_c) +
                ", worker=" + std::to_string(ack.clamp_c) + ")";
-      } else {
-        *err = "M5 RemoteAux worker " + impl_->peer_label + " rejected Hello (status=" + std::to_string(ack.status) +
-               ", n_gpus=" + std::to_string(ack.n_gpus) + ")";
+      }
+      shutdown();
+      return false;
+    }
+    impl_->caps = ack;
+    if (allow_rdma && (ack.reserved0 & kM5RaCapRdma) != 0u) {
+      std::string rdma_info;
+      const M5RdmaUpgradeStatus ust =
+          impl_->link.try_upgrade_rdma(/*is_server=*/false, /*rdma_allowed=*/true, &rdma_info);
+      if (ust == M5RdmaUpgradeStatus::Fatal) {
+        std::fprintf(stderr,
+                     "[m5-remote-aux] RDMA handshake failed on control channel (%s); "
+                     "closing tainted socket and reconnecting with TCP-only HELLO\n",
+                     rdma_info.c_str());
+        std::fflush(stderr);
+        if (err) *err = "RDMA handshake failed: " + rdma_info;
+        shutdown();
+        if (out_rdma_fatal) *out_rdma_fatal = true;
+        return false;
       }
     }
-    shutdown();
-    return false;
+    impl_->stats.transport_name = impl_->link.transport_name();
+    if (out_ack) *out_ack = ack;
+    return true;
+  };
+
+  bool rdma_fatal = false;
+  if (attempt_connect(env_want_rdma, &rdma_fatal)) return true;
+  if (env_want_rdma && rdma_fatal) {
+    if (err) err->clear();
+    return attempt_connect(/*allow_rdma=*/false, nullptr);
   }
-  if (wfp != checkpoint_fp) {
-    if (err) {
-      *err = "M5 RemoteAux worker " + impl_->peer_label +
-             " HelloAck checkpoint fingerprint mismatch (primary=" +
-             format_m5_checkpoint_fingerprint(checkpoint_fp) + ", worker=" +
-             format_m5_checkpoint_fingerprint(wfp) + ")";
-    }
-    shutdown();
-    return false;
-  }
-  if (!std::isfinite(ack.clamp_c) || std::fabs(ack.clamp_c - clamp_c) > 1e-6f) {
-    if (err) {
-      *err = "M5 RemoteAux worker " + impl_->peer_label +
-             " HelloAck relu_sqr_clamp mismatch (primary=" + std::to_string(clamp_c) +
-             ", worker=" + std::to_string(ack.clamp_c) + ")";
-    }
-    shutdown();
-    return false;
-  }
-  impl_->caps = ack;
-  if (want_rdma && (ack.reserved0 & kM5RaCapRdma) != 0u) {
-    std::string rdma_info;
-    (void)impl_->link.try_upgrade_rdma(/*is_server=*/false, /*rdma_allowed=*/true, &rdma_info);
-  }
-  impl_->stats.transport_name = impl_->link.transport_name();
-  if (out_ack) *out_ack = ack;
-  return true;
+  return false;
 }
 
 bool M5RemoteAuxClient::assign_experts(const std::vector<M5RaAssignEntry>& entries, uint64_t expected_bytes,

@@ -290,6 +290,12 @@ M5ThreeTierPlan plan_m5_3tier_experts(const std::vector<M5PlacementExpert>& expe
 
 // ---- Low-Latency 40GbE RoCEv2 RDMA + TCP Transport (Linux ibverbs dlopen + POSIX / Windows Winsock2) ----
 
+enum class M5RdmaUpgradeStatus : uint8_t {
+  RdmaActive = 0,     // RoCEv2 RDMA verified and active on this link
+  NegotiatedTcp = 1,  // Both peers cleanly agreed to continue on the existing synchronized TCP socket
+  Fatal = 2,          // Control-channel I/O, timeout, or framing error; socket was closed and MUST NOT be reused
+};
+
 class M5RemoteAuxLink {
  public:
   struct RdmaState;
@@ -306,8 +312,9 @@ class M5RemoteAuxLink {
   bool connect_to(const std::string& host, uint16_t port, int timeout_ms = 10000, std::string* err = nullptr);
 
   // Attempts 3-phase TCP->RoCEv2 ibverbs RC QP upgrade + 16B wire probe.
-  // Returns true iff RDMA is active; returns false and keeps the TCP control socket cleanly usable on fallback.
-  bool try_upgrade_rdma(bool is_server, bool rdma_allowed = true, std::string* err = nullptr);
+  // Distinguishes clean peer refusal/unavailability (NegotiatedTcp, safe to continue on TCP) from
+  // control-channel I/O/framing/timeout errors (Fatal, socket closed to prevent transport desynchronization).
+  M5RdmaUpgradeStatus try_upgrade_rdma(bool is_server, bool rdma_allowed = true, std::string* err = nullptr);
   bool is_rdma() const;
   const char* transport_name() const;
   std::string transport_detail() const;
@@ -402,6 +409,7 @@ class M5RemoteAuxClient {
   bool is_ready() const;
   bool is_faulted() const;
   bool is_rdma() const;
+  bool force_fp32_wire() const;
   const char* transport_name() const;
   std::string transport_detail() const;
   double last_rpc_send_us() const;

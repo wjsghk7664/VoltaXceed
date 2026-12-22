@@ -113,6 +113,7 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
       ll8_pack_mode = 0;
     } else if (ll128_opt.has_value() && *ll128_opt == 0) {
       ll8_pack_mode = 3;
+      ll128_force_ll8 = true;
     } else {
       // Default in non-deterministic mode: Volta NVLink 128B LL128_BF16 on 4x NVLink (KL=0.0 vs LL8_BF16,
       // 2.13 B/elem), automatically falling back to Striped Hierarchical LL8_BF16 (8x less PCIe) on hybrid/PCIe!
@@ -1173,31 +1174,26 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
       }
     } else if (bytes_per_trunk_exp > 0) {
       int min_nv_cap = E;
-      uint64_t sum_nv_bud = 0;
-      for (int r = ar_beg; r < ar_end; ++r) {
-        const uint64_t b = rank_exp_budget(ranks[static_cast<size_t>(r)]);
-        sum_nv_bud += b;
+      std::vector<uint64_t> nv_bud(static_cast<size_t>(ar_w), 0);
+      for (int r = 0; r < ar_w; ++r) {
+        const uint64_t b = rank_exp_budget(ranks[static_cast<size_t>(ar_beg + r)]);
+        nv_bud[static_cast<size_t>(r)] = b;
         min_nv_cap = std::min(min_nv_cap, static_cast<int>(b / bytes_per_trunk_exp));
       }
       std::vector<int> aux_caps(static_cast<size_t>(ep_aux_count), 0);
+      std::vector<uint64_t> aux_bud(static_cast<size_t>(ep_aux_count), 0);
       int64_t total_aux_cap = 0;
-      uint64_t sum_aux_bud = 0;
       for (int a = 0; a < ep_aux_count; ++a) {
         const RankCtx& RA = ranks[static_cast<size_t>(ep_aux_beg() + a)];
         const uint64_t b = rank_exp_budget(RA);
-        sum_aux_bud += b;
+        aux_bud[static_cast<size_t>(a)] = b;
         aux_caps[static_cast<size_t>(a)] = static_cast<int>(b / bytes_per_trunk_exp);
         total_aux_cap += aux_caps[static_cast<size_t>(a)];
       }
-      int req_aux_exps = ep_aux_exps;
-      if (has_remote_aux_cfg && !ep_aux_exps_explicit && (sum_nv_bud + sum_aux_bud) > 0) {
-        req_aux_exps = std::clamp(
-            static_cast<int>(std::lround(static_cast<double>(E) * static_cast<double>(sum_aux_bud) /
-                                         static_cast<double>(sum_nv_bud + sum_aux_bud))),
-            ep_aux_count, std::max(ep_aux_count, E - ar_w));
-      }
       const M5EpAuxShardPlan splan =
-          plan_m5_ep_aux_shards(E, ar_w, min_nv_cap, aux_caps, req_aux_exps, ep_aux_exps_explicit || has_remote_aux_cfg);
+          has_remote_aux_cfg
+              ? plan_m5_ep_aux_shards_proportional(E, nv_bud, aux_bud, ep_aux_exps_explicit ? ep_aux_exps : -1)
+              : plan_m5_ep_aux_shards(E, ar_w, min_nv_cap, aux_caps, ep_aux_exps, ep_aux_exps_explicit);
       if (!splan.nv_e0.empty() && !splan.aux_e0.empty()) {
         ep_aux_exps = splan.total_aux_exps;
         for (int r = 0; r < ar_w; ++r) {

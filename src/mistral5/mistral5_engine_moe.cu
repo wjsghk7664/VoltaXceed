@@ -517,8 +517,9 @@ void Mistral5Engine::Impl::begin_sc_lookahead(int R, int layer_idx, int r_beg, i
   const bool use_route_stream = (R < 16) && !has_sc_lora;
   // On 2-server All-VRAM prefill (R >= 32, !has_cpu_pool), convert z_in -> FP16 with overflow check on GPU
   // for 2x smaller PCIe D2H and ZERO CPU FP32->FP16 conversion!
+  // Uses the session-cached `remote_aux->force_fp32_wire()` so GPU pre-conversion and EXEC wire flags never diverge.
   const bool use_gpu_f16_z = has_remote && !has_cpu_pool && !use_route_stream && (R >= 32) &&
-                             !m5_ra_force_fp32_env() && RL.d_z_in_f16 && RL.h_z_in_f16 &&
+                             !remote_aux->force_fp32_wire() && RL.d_z_in_f16 && RL.h_z_in_f16 &&
                              RL.d_z_in_f16_ovf && RL.h_z_in_f16_ovf;
   if (use_route_stream) {
     // Decode/Verify (R < 16): pure CUDA GEMV kernels on dedicated RL.route_stream (ZERO cuBLAS contention!)
@@ -985,8 +986,7 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
             aux_pf_f16 = ensure_vtq_f16_scratch(ranks[static_cast<size_t>(ar)]);
           }
         }
-        const bool aux_out_f16 = !det_reduce && (rb >= 64);
-        const bool use_2slice_pipe = (all_aux_p2p && aux_pf_f16 && aux_out_f16 && rb >= 256);
+        const bool use_2slice_pipe = (all_aux_p2p && aux_pf_f16 && !det_reduce && rb >= 256);
 
         if (use_2slice_pipe) {
           // 2-Slice Async P2P Prefill Pipeline across all K PCIe aux GPUs in parallel!
@@ -995,9 +995,11 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
           const size_t ids0_b = static_cast<size_t>(half) * K_top * sizeof(int32_t);
           const size_t w0_b = static_cast<size_t>(half) * K_top * sizeof(float);
           const size_t z0_b = static_cast<size_t>(half) * static_cast<size_t>(D_lat) * sizeof(__half);
+          const size_t out0_b = static_cast<size_t>(half) * static_cast<size_t>(D_lat) * sizeof(float);
           const size_t ids1_b = static_cast<size_t>(rem) * K_top * sizeof(int32_t);
           const size_t w1_b = static_cast<size_t>(rem) * K_top * sizeof(float);
           const size_t z1_b = static_cast<size_t>(rem) * static_cast<size_t>(D_lat) * sizeof(__half);
+          const size_t out1_b = static_cast<size_t>(rem) * static_cast<size_t>(D_lat) * sizeof(float);
 
           // Slice 0 on all NVLink owner ranks -> immediate parallel P2P kick to all K aux GPUs!
           for (int r = r_beg; r < r_end; ++r) {
@@ -1088,10 +1090,10 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
                                                RA.d_exp_ptrs_down, RA.d_exp_starts, RA.d_exp_cell_row, RA.d_exp_cell_w,
                                                RA.d_exp_h_rot_f16, RA.d_ar_buf, RA.stream, RA.d_exp_counts, aux_g_ff);
             }
-            kern::launch_m5_f32_to_f16(RA.d_ar_buf, RA.d_ar_f16[0], static_cast<int64_t>(half) * D_lat, RA.stream);
+            // Keep PCIe aux partial sums in exact FP32 to prevent FP16 >65504 overflow/Inf before cross-GPU summation.
             VX_CK(cudaEventRecord(RA.compute_done, RA.stream));
             VX_CK(cudaStreamWaitEvent(RA.copy_stream, RA.compute_done, 0));
-            VX_CK(cudaMemcpyPeerAsync(RA.d_ep_out_f16, RO.dev, RA.d_ar_f16[0], RA.dev, z0_b, RA.copy_stream));
+            VX_CK(cudaMemcpyPeerAsync(RA.d_ep_out_f32, RO.dev, RA.d_ar_buf, RA.dev, out0_b, RA.copy_stream));
             VX_CK(cudaEventRecord(RA.ep_out_done, RA.copy_stream));
 
             VX_CK(cudaStreamWaitEvent(RA.stream, RA.ep_owner_in_done2, 0));
@@ -1121,11 +1123,8 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
                                                RA.d_exp_h_rot_f16, RA.d_ar_buf + static_cast<size_t>(half) * D_lat,
                                                RA.stream, RA.d_exp_counts, aux_g_ff);
             }
-            kern::launch_m5_f32_to_f16(RA.d_ar_buf + static_cast<size_t>(half) * D_lat,
-                                       RA.d_ar_f16[0] + static_cast<size_t>(half) * D_lat,
-                                       static_cast<int64_t>(rem) * D_lat, RA.stream);
-            VX_CK(cudaMemcpyPeerAsync(RA.d_ep_out_f16 + static_cast<size_t>(half) * D_lat, RO.dev,
-                                      RA.d_ar_f16[0] + static_cast<size_t>(half) * D_lat, RA.dev, z1_b, RA.stream));
+            VX_CK(cudaMemcpyPeerAsync(RA.d_ep_out_f32 + static_cast<size_t>(half) * D_lat, RO.dev,
+                                      RA.d_ar_buf + static_cast<size_t>(half) * D_lat, RA.dev, out1_b, RA.stream));
             VX_CK(cudaEventRecord(RA.ep_out_done2, RA.stream));
           }
 
@@ -1176,7 +1175,7 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
             VX_CK(cudaSetDevice(RO.dev));
             VX_CK(cudaStreamWaitEvent(RO.stream, RA.ep_out_done, 0));
             VX_CK(cudaStreamWaitEvent(RO.stream, RA.ep_out_done2, 0));
-            kern::launch_m5_add_f16_inplace(ar_sub, RA.d_ep_out_f16, static_cast<int64_t>(rb) * D_lat, RO.stream);
+            kern::launch_m5_add_inplace(ar_sub, RA.d_ep_out_f32, static_cast<int64_t>(rb) * D_lat, RO.stream);
           }
           continue;
         }
@@ -1274,33 +1273,18 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
                 m_aux.is_ragged ? RA.d_exp_cell_nb : nullptr);
             enqueue_resident_moe_vtq_body(RA, m_aux, ar, 0, rb, det_reduce, aux_pf_f16);
           }
-          if (aux_out_f16) {
-            const size_t out_b = static_cast<size_t>(rb) * static_cast<size_t>(D_lat) * sizeof(__half);
-            kern::launch_m5_f32_to_f16(RA.d_ar_buf, RA.d_ar_f16[0], static_cast<int64_t>(rb) * D_lat, RA.stream);
-            if (RA.ep_aux_p2p) {
-              VX_CK(cudaMemcpyPeerAsync(RA.d_ep_out_f16, RO.dev, RA.d_ar_f16[0], RA.dev, out_b, RA.stream));
-              VX_CK(cudaEventRecord(RA.ep_out_done, RA.stream));
-            } else {
-              VX_CK(cudaMemcpyAsync(RA.h_ep_z_out, RA.d_ar_f16[0], out_b, cudaMemcpyDeviceToHost, RA.stream));
-              VX_CK(cudaEventRecord(RA.ep_out_done, RA.stream));
-              VX_CK(cudaSetDevice(RO.dev));
-              VX_CK(cudaStreamWaitEvent(RO.copy_stream, RA.ep_out_done, 0));
-              VX_CK(cudaMemcpyAsync(RA.d_ep_out_f16, RA.h_ep_z_out, out_b, cudaMemcpyHostToDevice, RO.copy_stream));
-              VX_CK(cudaEventRecord(RA.ep_owner_out_done, RO.copy_stream));
-            }
+          // Keep PCIe aux partial-sum transfer in exact FP32 (zero overflow risk, zero host sync).
+          const size_t out_b = static_cast<size_t>(rb) * static_cast<size_t>(D_lat) * sizeof(float);
+          if (RA.ep_aux_p2p) {
+            VX_CK(cudaMemcpyPeerAsync(RA.d_ep_out_f32, RO.dev, RA.d_ar_buf, RA.dev, out_b, RA.stream));
+            VX_CK(cudaEventRecord(RA.ep_out_done, RA.stream));
           } else {
-            const size_t out_b = static_cast<size_t>(rb) * static_cast<size_t>(D_lat) * sizeof(float);
-            if (RA.ep_aux_p2p) {
-              VX_CK(cudaMemcpyPeerAsync(RA.d_ep_out_f32, RO.dev, RA.d_ar_buf, RA.dev, out_b, RA.stream));
-              VX_CK(cudaEventRecord(RA.ep_out_done, RA.stream));
-            } else {
-              VX_CK(cudaMemcpyAsync(RA.h_ep_z_out, RA.d_ar_buf, out_b, cudaMemcpyDeviceToHost, RA.stream));
-              VX_CK(cudaEventRecord(RA.ep_out_done, RA.stream));
-              VX_CK(cudaSetDevice(RO.dev));
-              VX_CK(cudaStreamWaitEvent(RO.copy_stream, RA.ep_out_done, 0));
-              VX_CK(cudaMemcpyAsync(RA.d_ep_out_f32, RA.h_ep_z_out, out_b, cudaMemcpyHostToDevice, RO.copy_stream));
-              VX_CK(cudaEventRecord(RA.ep_owner_out_done, RO.copy_stream));
-            }
+            VX_CK(cudaMemcpyAsync(RA.h_ep_z_out, RA.d_ar_buf, out_b, cudaMemcpyDeviceToHost, RA.stream));
+            VX_CK(cudaEventRecord(RA.ep_out_done, RA.stream));
+            VX_CK(cudaSetDevice(RO.dev));
+            VX_CK(cudaStreamWaitEvent(RO.copy_stream, RA.ep_out_done, 0));
+            VX_CK(cudaMemcpyAsync(RA.d_ep_out_f32, RA.h_ep_z_out, out_b, cudaMemcpyHostToDevice, RO.copy_stream));
+            VX_CK(cudaEventRecord(RA.ep_owner_out_done, RO.copy_stream));
           }
         }
 
@@ -1337,11 +1321,7 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
           float* ar_sub = RO.d_ar_buf + static_cast<size_t>(r0) * D_lat;
           VX_CK(cudaSetDevice(RO.dev));
           VX_CK(cudaStreamWaitEvent(RO.stream, RA.ep_aux_p2p ? RA.ep_out_done : RA.ep_owner_out_done, 0));
-          if (aux_out_f16) {
-            kern::launch_m5_add_f16_inplace(ar_sub, RA.d_ep_out_f16, static_cast<int64_t>(rb) * D_lat, RO.stream);
-          } else {
-            kern::launch_m5_add_inplace(ar_sub, RA.d_ep_out_f32, static_cast<int64_t>(rb) * D_lat, RO.stream);
-          }
+          kern::launch_m5_add_inplace(ar_sub, RA.d_ep_out_f32, static_cast<int64_t>(rb) * D_lat, RO.stream);
         }
       }
     } else {
@@ -1457,7 +1437,7 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
     const MoeLayerWeights& m0 = is_mtp ? RL.mtp.moe : RL.layers[static_cast<size_t>(layer_idx)].moe;
     const float* x_routed0 = m0.shortcut_moe ? RL.d_x_sc : RL.d_x_ffn;
     step1_gpu_f16_z = need_cpu_z_in && layer_has_remote && !has_cpu_pool && !det_reduce && (R >= 32) &&
-                      !m5_ra_force_fp32_env() && RL.d_z_in_f16 && RL.h_z_in_f16 &&
+                      remote_aux && !remote_aux->force_fp32_wire() && RL.d_z_in_f16 && RL.h_z_in_f16 &&
                       RL.d_z_in_f16_ovf && RL.h_z_in_f16_ovf;
     if (prof_on && r_beg == s1_beg()) prof_begin();
     launch_linear(RL, m0.gate_inp, x_routed0, RL.d_router_logits, R, D, E, false, det_reduce, false);
@@ -1676,15 +1656,27 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
           const int nc = Rk.h_exp_starts[mp][k + 1] - c_off;
           const int ff_e = m.is_ragged ? Rk.h_exp_ff_active[mp][k] : lff;
           const auto* w_dn = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(Rk.h_exp_ptrs_down[mp][k]));
+          int done_cells = 0;
           if (!kern::launch_m5_moe_vtq_cublas_down_f16(
                   &Rk.cublas, m.vtype_down, w_dn, ff_e, D_lat,
                   Rk.d_exp_h_rot_f16 + static_cast<size_t>(c_off) * static_cast<size_t>(lff), lff,
-                  Rk.d_exp_cell_row + c_off, Rk.d_exp_cell_w + c_off, nc, Rk.d_ar_buf, Rk.stream)) {
-            kern::launch_m5_moe_vtq_down_f16(m.vtype_down, 1, lff, D_lat, true,
-                                             Rk.d_exp_ptrs_down + k, Rk.d_exp_starts + k,
-                                             Rk.d_exp_cell_row, Rk.d_exp_cell_w,
-                                             Rk.d_exp_h_rot_f16, Rk.d_ar_buf, Rk.stream, nullptr,
-                                             d_g_ff ? (d_g_ff + k) : nullptr);
+                  Rk.d_exp_cell_row + c_off, Rk.d_exp_cell_w + c_off, nc, Rk.d_ar_buf, Rk.stream, &done_cells)) {
+            if (done_cells < nc) {
+              const int32_t* fb_starts = Rk.d_exp_starts + k;
+              if (done_cells > 0) {
+                if (Rk.cublas.d_fallback_starts) {
+                  kern::launch_m5_set_i32_pair(Rk.cublas.d_fallback_starts, c_off + done_cells, c_off + nc, Rk.stream);
+                  fb_starts = Rk.cublas.d_fallback_starts;
+                } else {
+                  kern::launch_m5_set_i32_pair(Rk.d_exp_starts + k, c_off + done_cells, c_off + nc, Rk.stream);
+                }
+              }
+              kern::launch_m5_moe_vtq_down_f16(m.vtype_down, 1, lff, D_lat, true,
+                                               Rk.d_exp_ptrs_down + k, fb_starts,
+                                               Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+                                               Rk.d_exp_h_rot_f16, Rk.d_ar_buf, Rk.stream, nullptr,
+                                               d_g_ff ? (d_g_ff + k) : nullptr);
+            }
           }
         }
         return;
@@ -2458,40 +2450,23 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
     }
   }
 
-  // Fold PCIe EP-Aux partial sums into their owning NVLink ranks in parallel (zero host sync!).
+  // Fold PCIe EP-Aux partial sums into their owning NVLink ranks in exact FP32 (zero overflow, zero host sync!).
   if (use_ep_aux) {
-    const bool aux_out_f16 = !det_reduce && (R >= 64);
     for (int ar = ep_aux_beg(); ar < ep_aux_end(); ++ar) {
       if (!ra_ran[ar]) continue;
       RankCtx& RA = ranks[static_cast<size_t>(ar)];
       RankCtx& RO = ranks[static_cast<size_t>(RA.ep_owner_rank)];
       VX_CK(cudaSetDevice(RA.dev));
-      if (aux_out_f16) {
-        const size_t out_b = static_cast<size_t>(R) * static_cast<size_t>(D_lat) * sizeof(__half);
-        kern::launch_m5_f32_to_f16(RA.d_ar_buf, RA.d_ar_f16[0], static_cast<int64_t>(R) * D_lat, RA.stream);
-        if (RA.ep_aux_p2p) {
-          VX_CK(cudaMemcpyPeerAsync(RA.d_ep_out_f16, RO.dev, RA.d_ar_f16[0], RA.dev, out_b, RA.stream));
-          VX_CK(cudaEventRecord(RA.ep_out_done, RA.stream));
-        } else {
-          VX_CK(cudaMemcpyAsync(RA.h_ep_z_out, RA.d_ar_f16[0], out_b, cudaMemcpyDeviceToHost, RA.stream));
-          VX_CK(cudaEventRecord(RA.ep_out_done, RA.stream));
-          VX_CK(cudaSetDevice(RO.dev));
-          VX_CK(cudaStreamWaitEvent(RO.copy_stream, RA.ep_out_done, 0));
-          VX_CK(cudaMemcpyAsync(RA.d_ep_out_f16, RA.h_ep_z_out, out_b, cudaMemcpyHostToDevice, RO.copy_stream));
-          VX_CK(cudaEventRecord(RA.ep_owner_out_done, RO.copy_stream));
-        }
+      if (RA.ep_aux_p2p) {
+        VX_CK(cudaMemcpyPeerAsync(RA.d_ep_out_f32, RO.dev, RA.d_ar_buf, RA.dev, z_out_bytes, RA.stream));
+        VX_CK(cudaEventRecord(RA.ep_out_done, RA.stream));
       } else {
-        if (RA.ep_aux_p2p) {
-          VX_CK(cudaMemcpyPeerAsync(RA.d_ep_out_f32, RO.dev, RA.d_ar_buf, RA.dev, z_out_bytes, RA.stream));
-          VX_CK(cudaEventRecord(RA.ep_out_done, RA.stream));
-        } else {
-          VX_CK(cudaMemcpyAsync(RA.h_ep_z_out, RA.d_ar_buf, z_out_bytes, cudaMemcpyDeviceToHost, RA.stream));
-          VX_CK(cudaEventRecord(RA.ep_out_done, RA.stream));
-          VX_CK(cudaSetDevice(RO.dev));
-          VX_CK(cudaStreamWaitEvent(RO.copy_stream, RA.ep_out_done, 0));
-          VX_CK(cudaMemcpyAsync(RA.d_ep_out_f32, RA.h_ep_z_out, z_out_bytes, cudaMemcpyHostToDevice, RO.copy_stream));
-          VX_CK(cudaEventRecord(RA.ep_owner_out_done, RO.copy_stream));
-        }
+        VX_CK(cudaMemcpyAsync(RA.h_ep_z_out, RA.d_ar_buf, z_out_bytes, cudaMemcpyDeviceToHost, RA.stream));
+        VX_CK(cudaEventRecord(RA.ep_out_done, RA.stream));
+        VX_CK(cudaSetDevice(RO.dev));
+        VX_CK(cudaStreamWaitEvent(RO.copy_stream, RA.ep_out_done, 0));
+        VX_CK(cudaMemcpyAsync(RA.d_ep_out_f32, RA.h_ep_z_out, z_out_bytes, cudaMemcpyHostToDevice, RO.copy_stream));
+        VX_CK(cudaEventRecord(RA.ep_owner_out_done, RO.copy_stream));
       }
     }
     if (!is_mtp && vx_profile_on && vxp.in_step) {
@@ -2509,11 +2484,7 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
       }
       VX_CK(cudaSetDevice(RO.dev));
       VX_CK(cudaStreamWaitEvent(RO.stream, RA.ep_aux_p2p ? RA.ep_out_done : RA.ep_owner_out_done, 0));
-      if (aux_out_f16) {
-        kern::launch_m5_add_f16_inplace(RO.d_ar_buf, RA.d_ep_out_f16, static_cast<int64_t>(R) * D_lat, RO.stream);
-      } else {
-        kern::launch_m5_add_inplace(RO.d_ar_buf, RA.d_ep_out_f32, static_cast<int64_t>(R) * D_lat, RO.stream);
-      }
+      kern::launch_m5_add_inplace(RO.d_ar_buf, RA.d_ep_out_f32, static_cast<int64_t>(R) * D_lat, RO.stream);
     }
   }
 

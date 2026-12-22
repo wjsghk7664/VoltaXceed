@@ -42,44 +42,77 @@ void Mistral5Engine::Impl::vxp_init() {
   vxp_destroy();
   vxp.max_layers = std::max(1, hp.n_layer);
   vxp.main_dev = ranks[static_cast<size_t>(s1_beg())].dev;
-  vxp.aux_dev = ep_aux ? ranks[static_cast<size_t>(ep_aux_beg())].dev : -1;
+  vxp.aux_devs.clear();
+  if (ep_aux) {
+    for (int ar = ep_aux_beg(); ar < ep_aux_end(); ++ar) {
+      vxp.aux_devs.push_back(ranks[static_cast<size_t>(ar)].dev);
+    }
+  }
   const int n_slots = static_cast<int>(VxpGpuSlot::Count);
   const size_t total = static_cast<size_t>(vxp.max_layers) * static_cast<size_t>(n_slots);
   vxp.ev_beg.assign(total, nullptr);
   vxp.ev_end.assign(total, nullptr);
   vxp.ev_used.assign(total, 0u);
+  VX_CK(cudaSetDevice(vxp.main_dev));
   for (int l = 0; l < vxp.max_layers; ++l) {
     for (int s = 0; s < n_slots; ++s) {
+      if (s == static_cast<int>(VxpGpuSlot::PCIeAux)) continue;
       const size_t idx = static_cast<size_t>(l) * static_cast<size_t>(n_slots) + static_cast<size_t>(s);
-      if (s == static_cast<int>(VxpGpuSlot::PCIeAux)) {
-        if (vxp.aux_dev < 0) continue;
-        VX_CK(cudaSetDevice(vxp.aux_dev));
-      } else {
-        VX_CK(cudaSetDevice(vxp.main_dev));
-      }
       VX_CK(cudaEventCreate(&vxp.ev_beg[idx]));
       VX_CK(cudaEventCreate(&vxp.ev_end[idx]));
+    }
+  }
+  const size_t n_aux = vxp.aux_devs.size();
+  if (n_aux > 0) {
+    const size_t aux_total = static_cast<size_t>(vxp.max_layers) * n_aux;
+    vxp.aux_ev_beg.assign(aux_total, nullptr);
+    vxp.aux_ev_end.assign(aux_total, nullptr);
+    vxp.aux_ev_used.assign(aux_total, 0u);
+    for (size_t a = 0; a < n_aux; ++a) {
+      VX_CK(cudaSetDevice(vxp.aux_devs[a]));
+      for (int l = 0; l < vxp.max_layers; ++l) {
+        const size_t aidx = static_cast<size_t>(l) * n_aux + a;
+        VX_CK(cudaEventCreate(&vxp.aux_ev_beg[aidx]));
+        VX_CK(cudaEventCreate(&vxp.aux_ev_end[aidx]));
+      }
     }
   }
 }
 
 void Mistral5Engine::Impl::vxp_destroy() noexcept {
-  const int n_slots = static_cast<int>(VxpGpuSlot::Count);
-  for (size_t idx = 0; idx < vxp.ev_beg.size(); ++idx) {
-    const int s = static_cast<int>(idx % static_cast<size_t>(n_slots));
-    const int dev = (s == static_cast<int>(VxpGpuSlot::PCIeAux)) ? vxp.aux_dev : vxp.main_dev;
-    if (dev >= 0 && (vxp.ev_beg[idx] || vxp.ev_end[idx])) {
-      (void)cudaSetDevice(dev);
+  if (vxp.main_dev >= 0 && !vxp.ev_beg.empty()) {
+    (void)cudaSetDevice(vxp.main_dev);
+    for (size_t idx = 0; idx < vxp.ev_beg.size(); ++idx) {
       if (vxp.ev_beg[idx]) { cudaEventDestroy(vxp.ev_beg[idx]); vxp.ev_beg[idx] = nullptr; }
       if (vxp.ev_end[idx]) { cudaEventDestroy(vxp.ev_end[idx]); vxp.ev_end[idx] = nullptr; }
+    }
+  }
+  const size_t n_aux = vxp.aux_devs.size();
+  if (n_aux > 0 && !vxp.aux_ev_beg.empty()) {
+    for (size_t a = 0; a < n_aux; ++a) {
+      (void)cudaSetDevice(vxp.aux_devs[a]);
+      for (int l = 0; l < vxp.max_layers; ++l) {
+        const size_t aidx = static_cast<size_t>(l) * n_aux + a;
+        if (aidx < vxp.aux_ev_beg.size() && vxp.aux_ev_beg[aidx]) {
+          cudaEventDestroy(vxp.aux_ev_beg[aidx]);
+          vxp.aux_ev_beg[aidx] = nullptr;
+        }
+        if (aidx < vxp.aux_ev_end.size() && vxp.aux_ev_end[aidx]) {
+          cudaEventDestroy(vxp.aux_ev_end[aidx]);
+          vxp.aux_ev_end[aidx] = nullptr;
+        }
+      }
     }
   }
   vxp.ev_beg.clear();
   vxp.ev_end.clear();
   vxp.ev_used.clear();
+  vxp.aux_ev_beg.clear();
+  vxp.aux_ev_end.clear();
+  vxp.aux_ev_used.clear();
+  vxp.aux_devs.clear();
   vxp.max_layers = 0;
   vxp.main_dev = -1;
-  vxp.aux_dev = -1;
   vxp.in_step = false;
   vxp.cur_layer = -1;
 }
@@ -95,42 +128,83 @@ void Mistral5Engine::Impl::vxp_begin_step(bool is_prefill) {
   vxp.cur_ra_worker_us = 0.0;
   vxp.cur_host_sync_us = 0.0;
   std::fill(vxp.ev_used.begin(), vxp.ev_used.end(), static_cast<uint8_t>(0u));
+  std::fill(vxp.aux_ev_used.begin(), vxp.aux_ev_used.end(), static_cast<uint8_t>(0u));
 }
 
 void Mistral5Engine::Impl::vxp_rec_beg(int layer_idx, VxpGpuSlot slot) {
   if (!vx_profile_on || !vxp.in_step || layer_idx < 0 || layer_idx >= vxp.max_layers) return;
+  if (slot == VxpGpuSlot::PCIeAux) {
+    const size_t n_aux = vxp.aux_devs.size();
+    if (!ep_aux || n_aux == 0) return;
+    for (size_t a = 0; a < n_aux; ++a) {
+      const size_t aidx = static_cast<size_t>(layer_idx) * n_aux + a;
+      if (aidx >= vxp.aux_ev_beg.size() || !vxp.aux_ev_beg[aidx]) continue;
+      RankCtx& RA = ranks[static_cast<size_t>(ep_aux_beg()) + a];
+      VX_CK(cudaSetDevice(RA.dev));
+      VX_CK(cudaEventRecord(vxp.aux_ev_beg[aidx], RA.stream));
+      vxp.aux_ev_used[aidx] = 1u;
+    }
+    return;
+  }
   const int n_slots = static_cast<int>(VxpGpuSlot::Count);
   const size_t idx = static_cast<size_t>(layer_idx) * static_cast<size_t>(n_slots) + static_cast<size_t>(slot);
   if (idx >= vxp.ev_beg.size() || !vxp.ev_beg[idx]) return;
-  if (slot == VxpGpuSlot::PCIeAux) {
-    if (!ep_aux || vxp.aux_dev < 0) return;
-    RankCtx& RA = ranks[static_cast<size_t>(ep_aux_beg())];
-    VX_CK(cudaSetDevice(RA.dev));
-    VX_CK(cudaEventRecord(vxp.ev_beg[idx], RA.stream));
-  } else {
-    RankCtx& RL = ranks[static_cast<size_t>(s1_beg())];
-    VX_CK(cudaSetDevice(RL.dev));
-    VX_CK(cudaEventRecord(vxp.ev_beg[idx], RL.stream));
-  }
+  RankCtx& RL = ranks[static_cast<size_t>(s1_beg())];
+  VX_CK(cudaSetDevice(RL.dev));
+  VX_CK(cudaEventRecord(vxp.ev_beg[idx], RL.stream));
   vxp.ev_used[idx] = 1u;
 }
 
 void Mistral5Engine::Impl::vxp_rec_end(int layer_idx, VxpGpuSlot slot) {
   if (!vx_profile_on || !vxp.in_step || layer_idx < 0 || layer_idx >= vxp.max_layers) return;
+  if (slot == VxpGpuSlot::PCIeAux) {
+    const size_t n_aux = vxp.aux_devs.size();
+    if (!ep_aux || n_aux == 0) return;
+    for (size_t a = 0; a < n_aux; ++a) {
+      const size_t aidx = static_cast<size_t>(layer_idx) * n_aux + a;
+      if (aidx >= vxp.aux_ev_end.size() || !vxp.aux_ev_end[aidx] || vxp.aux_ev_used[aidx] == 0u) continue;
+      RankCtx& RA = ranks[static_cast<size_t>(ep_aux_beg()) + a];
+      VX_CK(cudaSetDevice(RA.dev));
+      VX_CK(cudaEventRecord(vxp.aux_ev_end[aidx], RA.stream));
+      vxp.aux_ev_used[aidx] = 2u;
+    }
+    return;
+  }
   const int n_slots = static_cast<int>(VxpGpuSlot::Count);
   const size_t idx = static_cast<size_t>(layer_idx) * static_cast<size_t>(n_slots) + static_cast<size_t>(slot);
   if (idx >= vxp.ev_end.size() || !vxp.ev_end[idx] || vxp.ev_used[idx] == 0u) return;
-  if (slot == VxpGpuSlot::PCIeAux) {
-    if (!ep_aux || vxp.aux_dev < 0) return;
-    RankCtx& RA = ranks[static_cast<size_t>(ep_aux_beg())];
-    VX_CK(cudaSetDevice(RA.dev));
-    VX_CK(cudaEventRecord(vxp.ev_end[idx], RA.stream));
-  } else {
-    RankCtx& RL = ranks[static_cast<size_t>(s1_beg())];
-    VX_CK(cudaSetDevice(RL.dev));
-    VX_CK(cudaEventRecord(vxp.ev_end[idx], RL.stream));
-  }
+  RankCtx& RL = ranks[static_cast<size_t>(s1_beg())];
+  VX_CK(cudaSetDevice(RL.dev));
+  VX_CK(cudaEventRecord(vxp.ev_end[idx], RL.stream));
   vxp.ev_used[idx] = 2u;
+}
+
+void Mistral5Engine::Impl::vxp_rec_end_nothrow(int layer_idx, VxpGpuSlot slot) noexcept {
+  if (!vx_profile_on || !vxp.in_step || layer_idx < 0 || layer_idx >= vxp.max_layers) return;
+  if (slot == VxpGpuSlot::PCIeAux) {
+    const size_t n_aux = vxp.aux_devs.size();
+    if (!ep_aux || n_aux == 0) return;
+    for (size_t a = 0; a < n_aux; ++a) {
+      const size_t aidx = static_cast<size_t>(layer_idx) * n_aux + a;
+      if (aidx >= vxp.aux_ev_end.size() || !vxp.aux_ev_end[aidx] || vxp.aux_ev_used[aidx] == 0u) continue;
+      RankCtx& RA = ranks[static_cast<size_t>(ep_aux_beg()) + a];
+      if (cudaSetDevice(RA.dev) == cudaSuccess && cudaEventRecord(vxp.aux_ev_end[aidx], RA.stream) == cudaSuccess) {
+        vxp.aux_ev_used[aidx] = 2u;
+      } else {
+        (void)cudaGetLastError();
+      }
+    }
+    return;
+  }
+  const int n_slots = static_cast<int>(VxpGpuSlot::Count);
+  const size_t idx = static_cast<size_t>(layer_idx) * static_cast<size_t>(n_slots) + static_cast<size_t>(slot);
+  if (idx >= vxp.ev_end.size() || !vxp.ev_end[idx] || vxp.ev_used[idx] == 0u) return;
+  RankCtx& RL = ranks[static_cast<size_t>(s1_beg())];
+  if (cudaSetDevice(RL.dev) == cudaSuccess && cudaEventRecord(vxp.ev_end[idx], RL.stream) == cudaSuccess) {
+    vxp.ev_used[idx] = 2u;
+  } else {
+    (void)cudaGetLastError();
+  }
 }
 
 void Mistral5Engine::Impl::vxp_print_acc(const char* tag, VxpAcc& acc) {
@@ -165,13 +239,16 @@ void Mistral5Engine::Impl::vxp_print_acc(const char* tag, VxpAcc& acc) {
 void Mistral5Engine::Impl::vxp_finish_step(const char* tag, int R, int n_layers, int n_moe_layers, bool is_prefill) {
   if (!vx_profile_on || !vxp.in_step) return;
   vxp.in_step = false;
-  bool any_aux = false;
   const int n_slots = static_cast<int>(VxpGpuSlot::Count);
-  if (ep_aux && vxp.aux_dev >= 0) {
+  const size_t n_aux = vxp.aux_devs.size();
+  std::vector<uint8_t> aux_active(n_aux, 0u);
+  if (ep_aux && n_aux > 0) {
     for (int l = 0; l < vxp.max_layers; ++l) {
-      if (vxp.ev_used[static_cast<size_t>(l) * static_cast<size_t>(n_slots) + static_cast<size_t>(VxpGpuSlot::PCIeAux)] == 2u) {
-        any_aux = true;
-        break;
+      for (size_t a = 0; a < n_aux; ++a) {
+        const size_t aidx = static_cast<size_t>(l) * n_aux + a;
+        if (aidx < vxp.aux_ev_used.size() && vxp.aux_ev_used[aidx] == 2u) {
+          aux_active[a] = 1u;
+        }
       }
     }
   }
@@ -180,8 +257,9 @@ void Mistral5Engine::Impl::vxp_finish_step(const char* tag, int R, int n_layers,
     VX_CK(cudaSetDevice(RL.dev));
     VX_CK(cudaStreamSynchronize(RL.stream));
   }
-  if (any_aux && ep_aux && vxp.aux_dev >= 0) {
-    RankCtx& RA = ranks[static_cast<size_t>(ep_aux_beg())];
+  for (size_t a = 0; a < n_aux; ++a) {
+    if (!aux_active[a]) continue;
+    RankCtx& RA = ranks[static_cast<size_t>(ep_aux_beg()) + a];
     VX_CK(cudaSetDevice(RA.dev));
     VX_CK(cudaStreamSynchronize(RA.stream));
   }
@@ -224,11 +302,25 @@ void Mistral5Engine::Impl::vxp_finish_step(const char* tag, int R, int n_layers,
       add_slot_us(l, VxpGpuSlot::LocalMoE, acc.local_moe_us);
     }
   }
-  if (any_aux && vxp.aux_dev >= 0) {
-    (void)cudaSetDevice(vxp.aux_dev);
-    for (int l = 0; l < vxp.max_layers; ++l) {
-      add_slot_us(l, VxpGpuSlot::PCIeAux, acc.pcie_aux_us);
+  if (ep_aux && n_aux > 0) {
+    // Take per-layer max across ALL PCIe aux GPUs so the critical-path straggler in 4+K rigs is always captured.
+    std::vector<double> layer_max_aux_us(static_cast<size_t>(vxp.max_layers), 0.0);
+    for (size_t a = 0; a < n_aux; ++a) {
+      if (!aux_active[a]) continue;
+      (void)cudaSetDevice(vxp.aux_devs[a]);
+      for (int l = 0; l < vxp.max_layers; ++l) {
+        const size_t aidx = static_cast<size_t>(l) * n_aux + a;
+        if (aidx >= vxp.aux_ev_used.size() || vxp.aux_ev_used[aidx] != 2u) continue;
+        float ms = 0.0f;
+        if (cudaEventElapsedTime(&ms, vxp.aux_ev_beg[aidx], vxp.aux_ev_end[aidx]) == cudaSuccess && ms >= 0.0f) {
+          layer_max_aux_us[static_cast<size_t>(l)] =
+              std::max(layer_max_aux_us[static_cast<size_t>(l)], static_cast<double>(ms) * 1000.0);
+        } else {
+          (void)cudaGetLastError();
+        }
+      }
     }
+    for (double us : layer_max_aux_us) acc.pcie_aux_us += us;
   }
 
   if (is_prefill || acc.steps >= 16) {
@@ -262,7 +354,8 @@ M5CollectivePlan Mistral5Engine::Impl::plan_fused_ar(M5CollectiveOp op, int R) c
   }
   const bool has_hier = (ll8_peers.n_bridge > 0);
   return plan_m5_fused_collective(tp_topo, op, R, D, D_lat, ll8_enabled, ll8_is_host,
-                                  ll8_pack_mode, det_mode(), has_hier, /*env_fused_on=*/true);
+                                  ll8_pack_mode, det_mode(), has_hier, /*env_fused_on=*/true,
+                                  /*force_ll8=*/ll128_force_ll8);
 }
 
 
@@ -455,10 +548,20 @@ void Mistral5Engine::Impl::allreduce_ar_buf(int64_t n_elems, bool force_f32, int
     Impl* self;
     int l;
     VxpGpuSlot slot;
-    ~VxpArScope() {
-      if (l >= 0) self->vxp_rec_end(l, slot);
+    bool active;
+    void finish() {
+      if (active && l >= 0) {
+        active = false;
+        self->vxp_rec_end(l, slot);
+      }
     }
-  } vxp_ar_guard{this, vxp_l, vxp_ar_slot};
+    ~VxpArScope() noexcept {
+      if (active && l >= 0) {
+        active = false;
+        self->vxp_rec_end_nothrow(l, slot);
+      }
+    }
+  } vxp_ar_guard{this, vxp_l, vxp_ar_slot, vxp_l >= 0};
   prof_begin();
   if (can_use_ll8(n_elems)) {
     if (cur_sync_id >= 256) {
@@ -474,6 +577,7 @@ void Mistral5Engine::Impl::allreduce_ar_buf(int64_t n_elems, bool force_f32, int
                                     Rk.d_ar_buf, n_elems, Rk.stream, force_f32 ? 0 : ll8_pack_mode);
     }
     prof_end(prof.allreduce);
+    vxp_ar_guard.finish();
     return;
   }
   const bool use_f32 = force_f32 || cfg.exact_mode || cfg.reproducible;
@@ -541,6 +645,7 @@ void Mistral5Engine::Impl::allreduce_ar_buf(int64_t n_elems, bool force_f32, int
       }
       ar_buf_in_use[p] = true;
       prof_end(prof.allreduce);
+      vxp_ar_guard.finish();
       return;
     }
 
@@ -559,6 +664,7 @@ void Mistral5Engine::Impl::allreduce_ar_buf(int64_t n_elems, bool force_f32, int
     }
     ar_buf_in_use[p] = true;
     prof_end(prof.allreduce);
+    vxp_ar_guard.finish();
     return;
   }
 
@@ -602,6 +708,7 @@ void Mistral5Engine::Impl::allreduce_ar_buf(int64_t n_elems, bool force_f32, int
       kern::launch_m5_p2p_allreduce_f16(bp, 0, 1, Rk.d_ar_buf, n_elems, Rk.stream);
     }
     prof_end(prof.allreduce);
+    vxp_ar_guard.finish();
     return;
   }
 
@@ -626,6 +733,7 @@ void Mistral5Engine::Impl::allreduce_ar_buf(int64_t n_elems, bool force_f32, int
     VX_CK(cudaEventRecord(Rk.host_ar_h2d_done, Rk.stream));
   }
   prof_end(prof.allreduce);
+  vxp_ar_guard.finish();
 }
 
 

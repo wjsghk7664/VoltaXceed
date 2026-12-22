@@ -172,7 +172,7 @@ inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_M5_REMOTE_AUX_TIMEOUT_MS", "60000", "mistral5", "Per-RPC socket timeout in milliseconds for Mistral 5 RemoteAux links (1..3600000; initial ASSIGN always allows >= 1800000 ms)."},
     {"VX_M5_REMOTE_AUX_SPIN_MS", "25", "mistral5", "Busy-spin wait window in milliseconds on the Mistral 5 RemoteAux client I/O thread before sleeping on CV (0..500)."},
     {"VX_M5_RDMA", "1", "mistral5", "Enable zero-copy RoCEv2 ibverbs RDMA upgrade for Mistral 5 RemoteAux (dlopen libibverbs.so.1 with automatic TCP fallback; 0 forces TCP)."},
-    {"VX_M5_PROFILE", "0", "mistral5", "Enable zero-overhead deferred microsecond per-phase profiler for Mistral 5 decode and prefill (1 enables; keeps sc_lookahead and ep_aux active)."},
+    {"VX_M5_PROFILE", "0", "mistral5", "Enable deferred per-step microsecond per-phase profiler for Mistral 5 decode and prefill (1 enables; disables trunk CUDA Graph and syncs streams once at step end, keeping sc_lookahead, ep_aux, and MTP graphs active)."},
     {"VX_M5_VTQ_CUBLAS_MIN_NC", "24", "mistral5", "Minimum active cells per expert to route ragged VTQ prefill through Volta Tensor Core cuBLAS GEMM instead of double-buffered HMMA (0 disables cuBLAS VTQ)."},
 });
 

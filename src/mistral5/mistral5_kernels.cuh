@@ -27,6 +27,7 @@ struct CublasCtx {
   size_t x_cap = 0;  // in __half elements
   float* moe_out_f32 = nullptr;
   size_t moe_out_cap = 0;  // in float elements (scratch for cuBLAS VTQ Down scatter-add)
+  int32_t* d_fallback_starts = nullptr;  // [2] device pair for exact partial-tile HMMA fallback [c0+done, c0+nc)
 };
 
 void cublas_init(CublasCtx& ctx, int dev, cudaStream_t s);
@@ -265,7 +266,9 @@ bool launch_m5_moe_vtq_cublas_up_f16(CublasCtx* cb, int vtype, const uint8_t* w_
 bool launch_m5_moe_vtq_cublas_down_f16(CublasCtx* cb, int vtype, const uint8_t* w_qp, int ff_e, int D_lat,
                                        const __half* h_rot_f16_seg, int ld_h,
                                        const int32_t* d_cell_row_seg, const float* d_cell_w_seg, int nc,
-                                       float* d_z_out, cudaStream_t s);
+                                       float* d_z_out, cudaStream_t s, int* out_done_cells = nullptr);
+// Stream-ordered 2-int write for partial cuBLAS Down fallback start/end bounds (0 sync, 0 host lifetime dependency).
+void launch_m5_set_i32_pair(int32_t* d_pair, int32_t a, int32_t b, cudaStream_t s);
 // Overflow-checked GPU FP32 -> FP16 conversion (sets *d_overflow_flag = 1 if any element is non-finite or |v| > 32768).
 void launch_m5_f32_to_f16_checked(const float* src, __half* dst, uint32_t* d_overflow_flag, int64_t n, cudaStream_t s);
 void launch_m5_moe_vtq_up_f16(int vtype, int ng_max, int K, int M,

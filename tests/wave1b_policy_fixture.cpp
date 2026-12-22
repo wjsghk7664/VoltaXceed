@@ -514,6 +514,18 @@ void test_mistral5_fused_collective_planner() {
     const auto thm = make_topo(4, CommLinkKind::HostMailbox, 80);
     CHECK(plan_m5_fused_collective(thm, M5CollectiveOp::WideResSingleNorm, 4, D, D_lat, true, false, 3, false).mode ==
           M5FusedArMode::FallbackUnfused);
+
+    // 5. P1-02: Explicit VX_M5_LL128=0 (`force_ll8=true` and/or `ll8_pack_mode=3`) on 4x NVLink MUST select
+    //    LL8-BF16 and NEVER silently upgrade to LL16-BF16.
+    const auto p_ll8_mode3 = plan_m5_fused_collective(t4, M5CollectiveOp::WideResSingleNorm, 1, D, D_lat,
+                                                      true, false, /*ll8_pack_mode=*/3, false);
+    CHECK(p_ll8_mode3.mode == M5FusedArMode::FusedLl8Bf16PcieRowBar);
+    CHECK(p_ll8_mode3.use_ll8_bf16 && !p_ll8_mode3.use_ll16_bf16);
+    const auto p_ll8_forced = plan_m5_fused_collective(t4, M5CollectiveOp::WideResSingleNorm, 1, D, D_lat,
+                                                       true, false, /*ll8_pack_mode=*/4, false, false, true,
+                                                       /*force_ll8=*/true);
+    CHECK(p_ll8_forced.mode == M5FusedArMode::FusedLl8Bf16PcieRowBar);
+    CHECK(p_ll8_forced.use_ll8_bf16 && !p_ll8_forced.use_ll16_bf16);
   }
 }
 

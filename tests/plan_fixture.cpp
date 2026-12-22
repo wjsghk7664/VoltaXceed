@@ -27,8 +27,11 @@
 #include "gguf/gguf.h"
 #include "model/qwen4exp.h"
 #include "multi/exec_topology.h"
+#include "mistral5/mistral5_collective_plan.h"
 #include "mistral5/mistral5_cpu_moe.h"
+#include "mistral5/mistral5_ep_aux.h"
 #include "mistral5/mistral5_remote_aux.h"
+#include "mistral5/mistral5_vtq_cublas_plan.h"
 #include "multi/split_plan.h"
 #include "prefill/host_plan.h"
 #include "multi/numa_policy.h"
@@ -9893,7 +9896,7 @@ int main(int argc, char** argv) {
               "PASS 69: legacy flags without kM5RaFlagHasWorkerUs return false without modifying out_us");
       }
 
-      // 2. 4-case try_upgrade_rdma handshake matrix + sequential multi-session reuse & large frame roundtrip
+      // 2. 4-case try_upgrade_rdma handshake matrix (NegotiatedTcp) + sequential multi-session reuse & large frame roundtrip
       {
         M5RemoteAuxLink srv;
         std::string berr;
@@ -9907,8 +9910,8 @@ int main(int argc, char** argv) {
             std::string se;
             if (!srv.accept_next(&se)) { srv_ok.store(false); return; }
             std::string rdma_e;
-            (void)srv.try_upgrade_rdma(/*is_server=*/true, /*rdma_allowed=*/cases[ci][0], &rdma_e);
-            if (srv.is_rdma()) { srv_ok.store(false); return; }  // loopback must cleanly fall back to TCP
+            const M5RdmaUpgradeStatus sst = srv.try_upgrade_rdma(/*is_server=*/true, /*rdma_allowed=*/cases[ci][0], &rdma_e);
+            if (sst != M5RdmaUpgradeStatus::NegotiatedTcp || srv.is_rdma()) { srv_ok.store(false); return; }
             const uint64_t szs[4] = {0ULL, 64ULL, 256ULL, 262144ULL};
             for (uint64_t sz : szs) {
               M5RaMsgType mt{};
@@ -9932,9 +9935,9 @@ int main(int argc, char** argv) {
           std::string ce;
           check(cli.connect_to("127.0.0.1", port, 3000, &ce), "PASS 69: matrix client connect succeeds");
           std::string rdma_e;
-          const bool upg = cli.try_upgrade_rdma(/*is_server=*/false, /*rdma_allowed=*/cases[ci][1], &rdma_e);
-          check(!upg && !cli.is_rdma() && std::string(cli.transport_name()) == "TCP",
-                "PASS 69: loopback try_upgrade_rdma transparently falls back to TCP without breaking socket");
+          const M5RdmaUpgradeStatus cst = cli.try_upgrade_rdma(/*is_server=*/false, /*rdma_allowed=*/cases[ci][1], &rdma_e);
+          check(cst == M5RdmaUpgradeStatus::NegotiatedTcp && !cli.is_rdma() && std::string(cli.transport_name()) == "TCP",
+                "PASS 69: loopback try_upgrade_rdma returns NegotiatedTcp without breaking socket");
           const uint64_t szs[4] = {0ULL, 64ULL, 256ULL, 262144ULL};
           for (uint64_t sz : szs) {
             std::vector<uint8_t> tx(static_cast<size_t>(sz));
@@ -9951,8 +9954,109 @@ int main(int argc, char** argv) {
         check(srv_ok.load(), "PASS 69: 4-case RDMA handshake & multi-session server reuse succeeded");
       }
 
-      // 3. M5RemoteAuxClient RDMA capability negotiation + pre-converted z_in_f16 zero-CPU-conv path + worker_us telemetry
+      // 2b. P0-02 asymmetric / corrupted RDMA handshake -> Fatal closes tainted socket; client cleanly reconnects TCP-only!
       {
+        // Direct link test: corrupted peer handshake frame -> Fatal + disconnected
+        M5RemoteAuxLink srv;
+        std::string berr;
+        check(srv.bind_and_listen("127.0.0.1", 0, &berr), "PASS 69 (P0-02): bad-hs listener bind succeeds");
+        const uint16_t port = srv.local_listen_port();
+        std::thread bad_srv([&]() {
+          std::string e;
+          if (!srv.accept_next(&e)) return;
+          M5RaMsgType mt{};
+          std::vector<uint8_t> pay;
+          (void)srv.recv_frame(&mt, &pay, &e);
+          // Send wrong message type instead of RdmaHandshake to corrupt control channel
+          const uint32_t bogus = 0xDEADBEEFu;
+          (void)srv.send_frame(M5RaMsgType::Pong, &bogus, sizeof(bogus), &e);
+          srv.close_client();
+          srv.close();
+        });
+        M5RemoteAuxLink cli;
+        std::string ce;
+        check(cli.connect_to("127.0.0.1", port, 3000, &ce), "PASS 69 (P0-02): direct client connect succeeds");
+        std::string re;
+        const M5RdmaUpgradeStatus st = cli.try_upgrade_rdma(/*is_server=*/false, /*rdma_allowed=*/true, &re);
+        check(st == M5RdmaUpgradeStatus::Fatal && !cli.is_connected() && !cli.is_rdma(),
+              "PASS 69 (P0-02): corrupted RDMA handshake returns Fatal and closes tainted socket");
+        bad_srv.join();
+      }
+      {
+        // Client auto-recovery test: session 1 drops socket during RDMA handshake -> client reconnects cleanly with TCP-only HELLO!
+        ScopedEnv env_rdma("VX_M5_RDMA", "1");
+        M5RemoteAuxLink srv;
+        std::string berr;
+        check(srv.bind_and_listen("127.0.0.1", 0, &berr), "PASS 69 (P0-02): reconnect mock worker bind succeeds");
+        const uint16_t port = srv.local_listen_port();
+        const M5CheckpointFingerprint fp{0x0A0B0C0D0E0F1011ULL, 0x2122232425262728ULL};
+        std::atomic<bool> saw_sess1_rdma{false};
+        std::atomic<bool> saw_sess2_tcp_only{false};
+        std::atomic<bool> srv_ok{true};
+
+        std::thread st([&]() {
+          std::string e;
+          // Session 1: advertise kM5RaCapRdma then abruptly close socket during RDMA handshake
+          if (!srv.accept_next(&e)) { srv_ok.store(false); return; }
+          M5RaMsgType mt{};
+          std::vector<uint8_t> pl;
+          if (!srv.recv_frame(&mt, &pl, &e) || mt != M5RaMsgType::Hello || pl.size() != sizeof(M5RaHelloReq)) {
+            srv_ok.store(false); srv.close(); return;
+          }
+          M5RaHelloReq rq{};
+          std::memcpy(&rq, pl.data(), sizeof(rq));
+          saw_sess1_rdma.store((rq.reserved0 & kM5RaCapRdma) != 0u, std::memory_order_relaxed);
+          M5RaHelloAck ak{};
+          ak.status = 0; ak.n_gpus = 1; ak.n_layer = rq.n_layer; ak.n_expert = rq.n_expert; ak.d_lat = rq.d_lat;
+          ak.clamp_c = rq.clamp_c; ak.checkpoint_fp_lo = rq.checkpoint_fp_lo; ak.checkpoint_fp_hi = rq.checkpoint_fp_hi;
+          ak.reserved0 = kM5RaCapRdma | kM5RaCapWorkerUs;
+          ak.usable_bytes[0] = 16ULL << 30; ak.total_usable_bytes = 16ULL << 30;
+          if (!srv.send_frame(M5RaMsgType::HelloAck, &ak, sizeof(ak), &e)) { srv_ok.store(false); srv.close(); return; }
+          // Receive client's phase-1 RdmaHandshake, then kill socket to trigger Fatal!
+          (void)srv.recv_frame(&mt, &pl, &e);
+          srv.close_client();
+
+          // Session 2: expect fresh TCP-only HELLO without kM5RaCapRdma, then serve ASSIGN + Shutdown!
+          if (!srv.accept_next(&e)) { srv_ok.store(false); srv.close(); return; }
+          while (srv.recv_frame(&mt, &pl, &e)) {
+            if (mt == M5RaMsgType::Hello && pl.size() == sizeof(M5RaHelloReq)) {
+              std::memcpy(&rq, pl.data(), sizeof(rq));
+              saw_sess2_tcp_only.store((rq.reserved0 & kM5RaCapRdma) == 0u, std::memory_order_relaxed);
+              ak.reserved0 = kM5RaCapWorkerUs;
+              if (!srv.send_frame(M5RaMsgType::HelloAck, &ak, sizeof(ak), &e)) { srv_ok.store(false); break; }
+            } else if (mt == M5RaMsgType::Assign) {
+              M5RaAssignAck aak{}; aak.status = 0; aak.n_gpus = 1; aak.loaded_experts = 1;
+              if (!srv.send_frame(M5RaMsgType::AssignAck, &aak, sizeof(aak), &e)) { srv_ok.store(false); break; }
+            } else if (mt == M5RaMsgType::Shutdown) {
+              (void)srv.send_frame(M5RaMsgType::Pong, nullptr, 0, &e);
+              break;
+            }
+          }
+          srv.close();
+        });
+
+        M5RemoteAuxClient cl;
+        M5RaHelloAck hack{};
+        std::string cerr;
+        check(cl.connect_and_hello("127.0.0.1", port, 40, 40, 512, 16, 64, 16.0f, fp, &hack, &cerr),
+              "PASS 69 (P0-02): client recovers from Fatal RDMA handshake by reconnecting cleanly with TCP-only HELLO");
+        check(!cl.is_rdma() && std::string(cl.transport_name()) == "TCP",
+              "PASS 69 (P0-02): recovered session runs cleanly on TCP");
+        std::vector<M5RaAssignEntry> ents = {{0, 10, 128, vx::quant::vtq::kVTQ_T4, vx::quant::vtq::kVTQ_T4, 0}};
+        M5RaAssignAck aack{};
+        check(cl.assign_experts(ents, 1024ULL, &aack, &cerr),
+              "PASS 69 (P0-02): ASSIGN succeeds on clean TCP-only reconnected session");
+        cl.shutdown();
+        st.join();
+        check(srv_ok.load() && saw_sess1_rdma.load() && saw_sess2_tcp_only.load(),
+              "PASS 69 (P0-02): verified session 1 advertised RDMA and session 2 reconnected with kM5RaCapRdma cleared");
+      }
+
+      // 3. M5RemoteAuxClient RDMA capability negotiation (saw_rdma_cap asserted) + pre-converted z_in_f16 zero-CPU-conv
+      //    + worker_us telemetry + P1-03 session-cached force_fp32_wire() stability across mid-session env mutation
+      {
+        ScopedEnv env_rdma("VX_M5_RDMA", "1");
+        ScopedEnv env_fp32("VX_M5_REMOTE_AUX_FP32", "0");
         M5RemoteAuxLink srv;
         std::string berr;
         check(srv.bind_and_listen("127.0.0.1", 0, &berr), "PASS 69: RDMA-cap mock worker bind succeeds");
@@ -9989,7 +10093,10 @@ int main(int argc, char** argv) {
               if (!srv.send_frame(M5RaMsgType::HelloAck, &ak, sizeof(ak), &e)) { srv_ok.store(false); break; }
               if ((ak.reserved0 & kM5RaCapRdma) != 0u) {
                 std::string re;
-                (void)srv.try_upgrade_rdma(/*is_server=*/true, /*rdma_allowed=*/true, &re);
+                if (srv.try_upgrade_rdma(/*is_server=*/true, /*rdma_allowed=*/true, &re) == M5RdmaUpgradeStatus::Fatal) {
+                  srv_ok.store(false);
+                  break;
+                }
               }
             } else if (mt == M5RaMsgType::Assign && pl.size() >= sizeof(M5RaAssignHdr)) {
               M5RaAssignAck ak{};
@@ -10030,6 +10137,13 @@ int main(int argc, char** argv) {
         check(cl.connect_and_hello("127.0.0.1", port, 40, 40, 512, 16, 64, 16.0f, fp, &hack, &cerr),
               "PASS 69: RDMA-cap client connect_and_hello succeeds with automatic TCP fallback");
         check(std::string(cl.transport_name()) == "TCP", "PASS 69: loopback transport_name reports TCP");
+        check(!cl.force_fp32_wire(), "PASS 69 (P1-03): force_fp32_wire() captures session-start VX_M5_REMOTE_AUX_FP32=0");
+        {
+          // Mutate env mid-session and confirm cached wire policy does NOT drift!
+          ScopedEnv env_fp32_mut("VX_M5_REMOTE_AUX_FP32", "1");
+          check(!cl.force_fp32_wire(),
+                "PASS 69 (P1-03): force_fp32_wire() stays pinned to session-start value despite mid-session env flip");
+        }
         std::vector<M5RaAssignEntry> ents = {{0, 10, 128, vx::quant::vtq::kVTQ_T4, vx::quant::vtq::kVTQ_T4, 0}};
         M5RaAssignAck aack{};
         check(cl.assign_experts(ents, 1024ULL, &aack, &cerr), "PASS 69: RDMA-cap client ASSIGN succeeds");
@@ -10056,40 +10170,95 @@ int main(int argc, char** argv) {
               "PASS 69: per-RPC worker_us/send_us/wait_us telemetry reported accurately");
         cl.shutdown();
         st.join();
-        check(srv_ok.load() && saw_f16_in.load(),
-              "PASS 69: mock worker verified FP16 wire payload and clean RDMA-cap negotiation");
+        check(srv_ok.load() && saw_rdma_cap.load() && saw_f16_in.load(),
+              "PASS 69: mock worker verified saw_rdma_cap, FP16 wire payload, and clean RDMA-cap negotiation");
       }
 
-      // 4. 9-GPU 3-tier placement: 4x NVLink (11 GiB each) + 2x PCIe EP-Aux (28 GiB each) + 3x epyc2 (14+14+28 GiB) = 156 GiB
+      // 4. End-to-end heterogeneous 3-tier shard decision + placement (P0-04 regression):
+      //    E=512 uniform experts, NVLink={64,64,64,64}, heterogeneous PCIe aux={32,128}, RemoteAux={36,36,36}.
+      //    Proportional sharding MUST assign aux={39,158} so local fills all 416 and remote takes 96 <= 108 (0 LocalRam!).
       {
-        const uint64_t GiB = 1ULL << 30;
-        const std::vector<uint64_t> local_buds = {11 * GiB, 11 * GiB, 11 * GiB, 11 * GiB, 28 * GiB, 28 * GiB};
-        const std::vector<uint64_t> remote_buds = {14 * GiB, 14 * GiB, 28 * GiB};
+        const uint64_t unit = 1ULL << 30;  // 1 GiB per trunk expert
+        const std::vector<uint64_t> nv_buds = {64 * unit, 64 * unit, 64 * unit, 64 * unit};
+        const std::vector<uint64_t> aux_buds = {32 * unit, 128 * unit};
+        const std::vector<uint64_t> remote_buds = {36 * unit, 36 * unit, 36 * unit};
+        const M5EpAuxShardPlan sp = plan_m5_ep_aux_shards_proportional(512, nv_buds, aux_buds);
+        check(sp.fits && sp.nv_el.size() == 4 && sp.aux_el.size() == 2 && sp.total_aux_exps == 197 &&
+                  sp.aux_el[0] == 39 && sp.aux_el[1] == 158,
+              "PASS 69 (P0-04): proportional shard planner allocates heterogeneous PCIe aux 32:128 as 39:158 (not equal 98:99)");
+
+        std::vector<uint64_t> local_buds = nv_buds;
+        local_buds.insert(local_buds.end(), aux_buds.begin(), aux_buds.end());
         std::vector<M5PlacementExpert> exps;
-        // 150 experts x 1 GiB distributed proportionally to local budgets (44% NVL, 56% PCIe aux) -> 100% 2-server All-VRAM!
-        const int per_rank[6] = {17, 17, 16, 16, 42, 42};  // total = 150 GiB <= 156 GiB
-        int ge = 0;
-        for (int r = 0; r < 6; ++r) {
-          for (int le = 0; le < per_rank[r]; ++le) {
+        exps.reserve(512);
+        for (int r = 0; r < 4; ++r) {
+          for (int le = 0; le < sp.nv_el[static_cast<size_t>(r)]; ++le) {
             M5PlacementExpert ex{};
-            ex.rank = r;
-            ex.layer = le % 40;
-            ex.local_exp = le;
-            ex.global_exp = ge++;
-            ex.exp_ff = 2048;
-            ex.up_bytes = 512ULL << 20;
-            ex.dn_bytes = 512ULL << 20;
-            ex.prior_pop = 1.0f + 0.01f * static_cast<float>(le);
+            ex.rank = r; ex.layer = 0; ex.local_exp = le; ex.global_exp = sp.nv_e0[static_cast<size_t>(r)] + le;
+            ex.exp_ff = 2048; ex.up_bytes = unit / 2; ex.dn_bytes = unit / 2; ex.prior_pop = 1.0f;
             exps.push_back(ex);
           }
         }
-        const M5ThreeTierPlan p9 = plan_m5_3tier_experts(exps, local_buds, local_buds, 0.0, remote_buds);
-        check(p9.all_vram_2server && p9.local_ram_count == 0u &&
-                  p9.local_vram_count == 100u && p9.remote_vram_count == 50u,
-              "PASS 69: 9-GPU 4+2+3 placement packs 100 GiB locally (44 NVL + 56 PCIe aux) + 50 GiB on epyc2 = 100% All-VRAM");
+        for (int a = 0; a < 2; ++a) {
+          for (int le = 0; le < sp.aux_el[static_cast<size_t>(a)]; ++le) {
+            M5PlacementExpert ex{};
+            ex.rank = 4 + a; ex.layer = 0; ex.local_exp = le; ex.global_exp = sp.aux_e0[static_cast<size_t>(a)] + le;
+            ex.exp_ff = 2048; ex.up_bytes = unit / 2; ex.dn_bytes = unit / 2; ex.prior_pop = 1.0f;
+            exps.push_back(ex);
+          }
+        }
+        check(exps.size() == 512, "PASS 69 (P0-04): shard plan covers all 512 experts");
+        const M5ThreeTierPlan p_het = plan_m5_3tier_experts(exps, local_buds, local_buds, 0.0, remote_buds);
+        check(p_het.all_vram_2server && p_het.local_vram_count == 416u &&
+                  p_het.remote_vram_count == 96u && p_het.local_ram_count == 0u,
+              "PASS 69 (P0-04): end-to-end heterogeneous 4+2+3 fills all 416 local VRAM + 96 remote = 100% All-VRAM");
       }
 
-      // 5. Public env registry & defaults for VX_M5_RDMA, VX_M5_PROFILE, VX_M5_VTQ_CUBLAS_MIN_NC
+      // 5. P1-01 cuBLAS VTQ small-expert allocation & P0-01 partial-tile down-projection zero double-accumulation!
+      {
+        // P1-01: small fresh-context experts (< 4M elems) MUST try exact requested size first (never skipped!)
+        const auto s_95b = m5_vtq_cublas_w_alloc_try_sizes(768ULL * 4096ULL);   // 3,145,728 elems
+        check(s_95b.size() == 1 && s_95b[0] == 3145728ULL,
+              "PASS 69 (P1-01): D_lat=768, ff_e=4096 (3.14M elems) attempts exact allocation on fresh context");
+        const auto s_422b_small = m5_vtq_cublas_w_alloc_try_sizes(1536ULL * 2048ULL);  // 3,145,728 elems
+        check(s_422b_small.size() == 1 && s_422b_small[0] == 3145728ULL,
+              "PASS 69 (P1-01): D_lat=1536, ff_e=2048 (3.14M elems) attempts exact allocation on fresh context");
+        const auto s_422b_lg = m5_vtq_cublas_w_alloc_try_sizes(1536ULL * 4096ULL);  // 6,291,456 elems
+        check(s_422b_lg.size() == 2 && s_422b_lg[0] == 6291456ULL && s_422b_lg[1] == 4194304ULL,
+              "PASS 69 (P1-01): 6.29M request tries exact size first then shrinks to 4M floor");
+        const auto s_cap = m5_vtq_cublas_w_alloc_try_sizes(64ULL << 20);
+        check(s_cap.size() == 4 && s_cap[0] == (32ULL << 20) && s_cap[3] == (4ULL << 20),
+              "PASS 69 (P1-01): 64M request caps at 32M and shrinks by halving down to 4M");
+
+        // P0-01: inject tile-2 GEMM failure at nc=700 (tile=512) and verify EVERY cell is accumulated EXACTLY ONCE!
+        constexpr int kNc = 700;
+        constexpr int kTile = 512;
+        std::vector<int> acc_count(kNc, 0);
+        int gemm_calls = 0;
+        int done_cells = -1;
+        const bool ok = m5_vtq_cublas_down_exec_tiles(
+            kNc, kTile,
+            [&](int c0, int /*cb_n*/) -> bool {
+              ++gemm_calls;
+              return c0 == 0;  // Tile 0 ([0..512)) succeeds; Tile 1 ([512..700)) fails!
+            },
+            [&](int c0, int cb_n) {
+              for (int i = c0; i < c0 + cb_n; ++i) acc_count[static_cast<size_t>(i)] += 1;
+            },
+            &done_cells);
+        check(!ok && gemm_calls == 2 && done_cells == 512,
+              "PASS 69 (P0-01): mid-expert GEMM failure reports exact done_cells=512 without scattering failed tile");
+        // Caller fallback runs ONLY [done_cells .. kNc):
+        for (int i = done_cells; i < kNc; ++i) acc_count[static_cast<size_t>(i)] += 1;
+        bool all_exact_once = true;
+        for (int c : acc_count) {
+          if (c != 1) { all_exact_once = false; break; }
+        }
+        check(all_exact_once,
+              "PASS 69 (P0-01): partial cuBLAS down + remaining-range HMMA fallback accumulates every cell exactly 1x");
+      }
+
+      // 6. Public env registry & defaults for VX_M5_RDMA, VX_M5_PROFILE, VX_M5_VTQ_CUBLAS_MIN_NC
       {
         auto has_pub_env = [](std::string_view key) {
           for (const auto& e : vx::kPublicEnvVars) {
@@ -10101,7 +10270,7 @@ int main(int argc, char** argv) {
               "PASS 69: VX_M5_RDMA, VX_M5_PROFILE, and VX_M5_VTQ_CUBLAS_MIN_NC registered in vx::kPublicEnvVars");
       }
 
-      std::puts("PASS 69 Mistral 5 Extreme Squeeze (RoCEv2 RDMA upgrade/fallback matrix, zero-CPU-conv FP16, worker_us telemetry, 9-GPU 4+2+3 placement, env registry) verified");
+      std::puts("PASS 69 Mistral 5 Extreme Squeeze (3-state RDMA upgrade/Fatal reconnect, zero-CPU-conv FP16, force_fp32_wire, heterogeneous 4+2+3 sharding, cuBLAS VTQ P0-01/P1-01) verified");
     }
     std::puts("ALL_PLAN_FIXTURE_PASS: host ledger, planner, registry, and configuration checks verified");
     return 0;

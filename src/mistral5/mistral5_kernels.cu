@@ -18,6 +18,7 @@
 #include "kern/kcommon.cuh"
 #include "kern/lora_ops.cuh"
 #include "mistral5/mistral5_vtq.cuh"
+#include "mistral5/mistral5_vtq_cublas_plan.h"
 
 namespace vx::mistral5::kern {
 
@@ -4228,17 +4229,41 @@ __device__ __forceinline__ uint32_t m5_ld_ll8_payload(const uint2* p) {
   asm volatile("ld.global.cv.u32 %0, [%1];" : "=r"(val) : "l"(u) : "memory");
   return val;
 }
+__device__ __forceinline__ uint32_t m5_atom_add_u32_acq_rel_gpu(uint32_t* p, uint32_t v) {
+  uint32_t old;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+  asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;" : "=r"(old) : "l"(p), "r"(v) : "memory");
+#else
+  __threadfence();
+  old = atomicAdd(p, v);
+  __threadfence();
+#endif
+  return old;
+}
+__device__ __forceinline__ void m5_st_u32_rel_gpu(uint32_t* p, uint32_t v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+  asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+#else
+  __threadfence();
+  asm volatile("st.volatile.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+#endif
+}
+__device__ __forceinline__ uint32_t m5_ld_u32_acq_gpu(const uint32_t* p) {
+  uint32_t v;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+  asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+#else
+  asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+  __threadfence();
+#endif
+  return v;
+}
 __device__ __forceinline__ void m5_st_u32_vol(uint32_t* p, uint32_t v) {
   asm volatile("st.volatile.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
 }
 __device__ __forceinline__ uint32_t m5_ld_u32_vol(const uint32_t* p) {
   uint32_t v;
   asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
-  return v;
-}
-__device__ __forceinline__ float m5_ld_f32_vol(const float* p) {
-  float v;
-  asm volatile("ld.volatile.global.f32 %0, [%1];" : "=f"(v) : "l"(p) : "memory");
   return v;
 }
 // Release/acquire LL16 packet helpers (PTX ISA memory consistency):
@@ -4934,7 +4959,7 @@ __device__ __forceinline__ uint3 m5_ll16_spin_wait(const uint4* mp, uint32_t seq
 __device__ __forceinline__ void m5_rowbar_wait(const uint32_t* p_seq, uint32_t seq, unsigned long long& t_end) {
   constexpr unsigned long long kTimeoutNs = 15ULL * 1000ULL * 1000ULL * 1000ULL;
   uint32_t spins = 0u;
-  while (m5_ld_u32_vol(p_seq) != seq) {
+  while (m5_ld_u32_acq_gpu(p_seq) != seq) {
     if ((++spins & 16383u) == 0u) {
       if (!t_end) t_end = m5_gtime() + kTimeoutNs;
       else if (m5_gtime() > t_end) {
@@ -5163,28 +5188,29 @@ __device__ __forceinline__ void m5_rowbar_finalize(
       M5RowBar& bar = d_row_bars[r];
       bar.partial_a[cta_id] = cta_a;
       if constexpr (DUAL_BAR) bar.partial_b[cta_id] = cta_b;
-      __threadfence();
-      const uint32_t arrived = atomicAdd(&bar.cnt, 1u) + 1u;
+      // Device-scope acq_rel arrival: releases this CTA's partial_a/b and acquires all prior CTAs' partial_a/b
+      // for the last arriving CTA (PTX ISA release-sequence semantics on bar.cnt).
+      const uint32_t arrived = m5_atom_add_u32_acq_rel_gpu(&bar.cnt, 1u) + 1u;
       if (arrived == static_cast<uint32_t>(C)) {
         float full_a = 0.0f;
         float full_b = 0.0f;
         for (int c = 0; c < C; ++c) {
-          full_a += m5_ld_f32_vol(&bar.partial_a[c]);
-          if constexpr (DUAL_BAR) full_b += m5_ld_f32_vol(&bar.partial_b[c]);
+          full_a += bar.partial_a[c];
+          if constexpr (DUAL_BAR) full_b += bar.partial_b[c];
         }
         const float ia = rsqrtf(full_a / static_cast<float>(D) + eps);
         const float ib = DUAL_BAR ? rsqrtf(full_b / static_cast<float>(D) + eps) : 0.0f;
         bar.cnt = 0u;
         bar.inv_a = ia;
         if constexpr (DUAL_BAR) bar.inv_b = ib;
-        __threadfence();
-        m5_st_u32_vol(&bar.seq, seq);
+        // Release store of seq pairs with waiting CTAs' ld.acquire.gpu in m5_rowbar_wait().
+        m5_st_u32_rel_gpu(&bar.seq, seq);
         wsum_a[0] = ia;
         if constexpr (DUAL_BAR) wsum_b[0] = ib;
       } else {
         m5_rowbar_wait(&bar.seq, seq, t_end);
-        wsum_a[0] = m5_ld_f32_vol(&bar.inv_a);
-        if constexpr (DUAL_BAR) wsum_b[0] = m5_ld_f32_vol(&bar.inv_b);
+        wsum_a[0] = bar.inv_a;
+        if constexpr (DUAL_BAR) wsum_b[0] = bar.inv_b;
       }
     }
   }
@@ -6227,6 +6253,10 @@ void cublas_init(CublasCtx& ctx, int dev, cudaStream_t s) {
   if (s != nullptr) {
     (void)m5_cublas_bind_stream(ctx, s);
   }
+  if (cudaMalloc(&ctx.d_fallback_starts, 2 * sizeof(int32_t)) != cudaSuccess) {
+    (void)cudaGetLastError();
+    ctx.d_fallback_starts = nullptr;
+  }
   ctx.usable = true;
 }
 
@@ -6238,6 +6268,7 @@ void cublas_destroy(CublasCtx& ctx) {
   if (ctx.w_f16) cudaFree(ctx.w_f16);
   if (ctx.x_f16) cudaFree(ctx.x_f16);
   if (ctx.moe_out_f32) cudaFree(ctx.moe_out_f32);
+  if (ctx.d_fallback_starts) cudaFree(ctx.d_fallback_starts);
   ctx = {};
 }
 
@@ -7120,8 +7151,10 @@ int m5_vtq_cublas_min_nc() {
 }
 
 static bool m5_vtq_cublas_ensure_w_f16(CublasCtx& cb, size_t want_elems, cudaStream_t s) {
-  constexpr size_t kMaxElems = 32ULL * 1024ULL * 1024ULL;  // 64 MB cap
+  constexpr size_t kMaxElems = 32ULL * 1024ULL * 1024ULL;     // 64 MB cap
+  constexpr size_t kShrinkFloor = 4ULL * 1024ULL * 1024ULL;   // 8 MB shrink floor for large requests
   const size_t target = std::min(want_elems, kMaxElems);
+  if (target == 0) return false;
   if (cb.w_f16 && cb.w_cap >= target) return true;
   if (cb.w_f16) {
     (void)cudaStreamSynchronize(s);
@@ -7129,14 +7162,13 @@ static bool m5_vtq_cublas_ensure_w_f16(CublasCtx& cb, size_t want_elems, cudaStr
     cb.w_f16 = nullptr;
     cb.w_cap = 0;
   }
-  size_t try_elems = target;
-  while (try_elems >= 4ULL * 1024ULL * 1024ULL) {
+  const auto try_sizes = vx::mistral5::m5_vtq_cublas_w_alloc_try_sizes(want_elems, kMaxElems, kShrinkFloor);
+  for (size_t try_elems : try_sizes) {
     if (cudaMalloc(&cb.w_f16, try_elems * sizeof(__half)) == cudaSuccess) {
       cb.w_cap = try_elems;
       return true;
     }
     (void)cudaGetLastError();
-    try_elems >>= 1;
   }
   return false;
 }
@@ -7220,10 +7252,24 @@ bool launch_m5_moe_vtq_cublas_up_f16(CublasCtx* cb, int vtype, const uint8_t* w_
   return true;
 }
 
+static __global__ void __launch_bounds__(32) m5_set_i32_pair_kernel(
+    int32_t* __restrict__ d_pair, int32_t a, int32_t b) {
+  if (threadIdx.x == 0 && blockIdx.x == 0) {
+    d_pair[0] = a;
+    d_pair[1] = b;
+  }
+}
+
+void launch_m5_set_i32_pair(int32_t* d_pair, int32_t a, int32_t b, cudaStream_t s) {
+  if (!d_pair) return;
+  m5_set_i32_pair_kernel<<<1, 32, 0, s>>>(d_pair, a, b);
+}
+
 bool launch_m5_moe_vtq_cublas_down_f16(CublasCtx* cb, int vtype, const uint8_t* w_qp, int ff_e, int D_lat,
                                        const __half* h_rot_f16_seg, int ld_h,
                                        const int32_t* d_cell_row_seg, const float* d_cell_w_seg, int nc,
-                                       float* d_z_out, cudaStream_t s) {
+                                       float* d_z_out, cudaStream_t s, int* out_done_cells) {
+  if (out_done_cells) *out_done_cells = 0;
   if (!cb || !cb->usable || !w_qp || ff_e <= 0 || D_lat <= 0 || nc <= 0 ||
       (D_lat & 7) != 0 || (ff_e & 127) != 0 || ld_h < ff_e) {
     return false;
@@ -7259,47 +7305,51 @@ bool launch_m5_moe_vtq_cublas_down_f16(CublasCtx* cb, int vtype, const uint8_t* 
   const float alpha = 0.125f;
   const float beta = 0.0f;
 
+  auto scatter_tile = [&](int c0, int cb_n) {
+    vx::mistral5::vtq::launch_m5_vtq_scatter_weighted_add_f32(
+        cb->moe_out_f32, d_cell_row_seg + c0, d_cell_w_seg + c0, d_z_out, cb_n, D_lat, s);
+  };
+
   // Fast path: whole expert W_down fits in cb->w_f16 -> decode W_down ONCE across all nc tiles!
   if (D_lat <= max_n_dn) {
     vx::mistral5::vtq::launch_m5_vtq_dequant_qp_to_f16(vtype, w_qp, cb->w_f16, D_lat, ff_e, s);
-    for (int c0 = 0; c0 < nc; c0 += nc_tile) {
-      const int cb_n = std::min(nc_tile, nc - c0);
-      const int rc = g_cb_api.gemm_ex_fn(
-          cb->handle, M5CublasApi::OP_T, M5CublasApi::OP_N,
-          D_lat, cb_n, ff_e, &alpha,
-          cb->w_f16, M5CublasApi::R_16F, ff_e,
-          h_rot_f16_seg + static_cast<size_t>(c0) * static_cast<size_t>(ld_h), M5CublasApi::R_16F, ld_h,
-          &beta,
-          cb->moe_out_f32, M5CublasApi::R_32F, D_lat,
-          M5CublasApi::COMPUTE_32F, M5CublasApi::GEMM_DEFAULT_TC);
-      if (rc != 0) return false;
-      vx::mistral5::vtq::launch_m5_vtq_scatter_weighted_add_f32(
-          cb->moe_out_f32, d_cell_row_seg + c0, d_cell_w_seg + c0, d_z_out, cb_n, D_lat, s);
-    }
-    return true;
+    return vx::mistral5::m5_vtq_cublas_down_exec_tiles(
+        nc, nc_tile,
+        [&](int c0, int cb_n) -> bool {
+          const int rc = g_cb_api.gemm_ex_fn(
+              cb->handle, M5CublasApi::OP_T, M5CublasApi::OP_N,
+              D_lat, cb_n, ff_e, &alpha,
+              cb->w_f16, M5CublasApi::R_16F, ff_e,
+              h_rot_f16_seg + static_cast<size_t>(c0) * static_cast<size_t>(ld_h), M5CublasApi::R_16F, ld_h,
+              &beta,
+              cb->moe_out_f32, M5CublasApi::R_32F, D_lat,
+              M5CublasApi::COMPUTE_32F, M5CublasApi::GEMM_DEFAULT_TC);
+          return rc == 0;
+        },
+        scatter_tile, out_done_cells);
   }
 
-  for (int c0 = 0; c0 < nc; c0 += nc_tile) {
-    const int cb_n = std::min(nc_tile, nc - c0);
-    const __half* h_sub = h_rot_f16_seg + static_cast<size_t>(c0) * static_cast<size_t>(ld_h);
-    for (int n0 = 0; n0 < D_lat; n0 += max_n_dn) {
-      const int n_ch = std::min(max_n_dn, D_lat - n0);
-      const uint8_t* w_sub = w_qp + static_cast<size_t>(n0 >> 3) * static_cast<size_t>(nb_dn) * tile_bytes;
-      vx::mistral5::vtq::launch_m5_vtq_dequant_qp_to_f16(vtype, w_sub, cb->w_f16, n_ch, ff_e, s);
-      const int rc = g_cb_api.gemm_ex_fn(
-          cb->handle, M5CublasApi::OP_T, M5CublasApi::OP_N,
-          n_ch, cb_n, ff_e, &alpha,
-          cb->w_f16, M5CublasApi::R_16F, ff_e,
-          h_sub, M5CublasApi::R_16F, ld_h,
-          &beta,
-          cb->moe_out_f32 + n0, M5CublasApi::R_32F, D_lat,
-          M5CublasApi::COMPUTE_32F, M5CublasApi::GEMM_DEFAULT_TC);
-      if (rc != 0) return false;
-    }
-    vx::mistral5::vtq::launch_m5_vtq_scatter_weighted_add_f32(
-        cb->moe_out_f32, d_cell_row_seg + c0, d_cell_w_seg + c0, d_z_out, cb_n, D_lat, s);
-  }
-  return true;
+  return vx::mistral5::m5_vtq_cublas_down_exec_tiles(
+      nc, nc_tile,
+      [&](int c0, int cb_n) -> bool {
+        const __half* h_sub = h_rot_f16_seg + static_cast<size_t>(c0) * static_cast<size_t>(ld_h);
+        for (int n0 = 0; n0 < D_lat; n0 += max_n_dn) {
+          const int n_ch = std::min(max_n_dn, D_lat - n0);
+          const uint8_t* w_sub = w_qp + static_cast<size_t>(n0 >> 3) * static_cast<size_t>(nb_dn) * tile_bytes;
+          vx::mistral5::vtq::launch_m5_vtq_dequant_qp_to_f16(vtype, w_sub, cb->w_f16, n_ch, ff_e, s);
+          const int rc = g_cb_api.gemm_ex_fn(
+              cb->handle, M5CublasApi::OP_T, M5CublasApi::OP_N,
+              n_ch, cb_n, ff_e, &alpha,
+              cb->w_f16, M5CublasApi::R_16F, ff_e,
+              h_sub, M5CublasApi::R_16F, ld_h,
+              &beta,
+              cb->moe_out_f32 + n0, M5CublasApi::R_32F, D_lat,
+              M5CublasApi::COMPUTE_32F, M5CublasApi::GEMM_DEFAULT_TC);
+          if (rc != 0) return false;
+        }
+        return true;
+      },
+      scatter_tile, out_done_cells);
 }
 
 static __global__ void __launch_bounds__(256) m5_f32_to_f16_checked_kernel(
