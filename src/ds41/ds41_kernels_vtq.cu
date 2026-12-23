@@ -380,6 +380,11 @@ struct Ds41CublasApi {
   Status (*gemm_ex_fn)(Handle, int, int, int, int, int, const void*,
                        const void*, int, int, const void*, int, int,
                        const void*, void*, int, int, int, int) = nullptr;
+  Status (*gemm_strided_batched_ex_fn)(Handle, int, int, int, int, int, const void*,
+                                       const void*, int, int, long long,
+                                       const void*, int, int, long long,
+                                       const void*, void*, int, int, long long,
+                                       int, int, int) = nullptr;
   Status (*sgemm_fn)(Handle, int, int, int, int, int, const float*,
                      const float*, int, const float*, int,
                      const float*, float*, int) = nullptr;
@@ -406,6 +411,8 @@ struct Ds41CublasApi {
     set_math_fn = reinterpret_cast<decltype(set_math_fn)>(sym("cublasSetMathMode"));
     set_ws_fn = reinterpret_cast<decltype(set_ws_fn)>(sym("cublasSetWorkspace_v2"));
     gemm_ex_fn = reinterpret_cast<decltype(gemm_ex_fn)>(sym("cublasGemmEx"));
+    gemm_strided_batched_ex_fn =
+        reinterpret_cast<decltype(gemm_strided_batched_ex_fn)>(sym("cublasGemmStridedBatchedEx"));
     sgemm_fn = reinterpret_cast<decltype(sgemm_fn)>(sym("cublasSgemm_v2"));
     const bool ok = (create_fn && set_stream_fn && gemm_ex_fn);
     if (!ok) {
@@ -1125,6 +1132,39 @@ static bool try_cublas_blockdiag_woa_q8p(const __half* o, const int8_t* wo_a_i8,
   const int ldc = n_groups * o_lora_rank;
   const dim3 blk(32, 4);
   const unsigned grd_y = static_cast<unsigned>(((grp_in >> 4) + 31) / 32);
+
+  // Wave 6C.1: Batch multiple contiguous groups into ONE Q8P->FP16 dequant + ONE cublasGemmStridedBatchedEx!
+  // Cuts TP4 (n_groups=2) 4->2 launches, TP2 (n_groups=4) 8->4 launches, TP1 (n_groups=8) 16->6 launches
+  // and saturates all 80 Volta SMs concurrently across batched groups with ZERO extra VRAM!
+  const int max_g_tile = (max_n_tile >= o_lora_rank) ? std::min(n_groups, max_n_tile / o_lora_rank) : 0;
+  if (max_g_tile >= 2 && g_ds41_cublas_api.gemm_strided_batched_ex_fn != nullptr) {
+    const long long stride_a = static_cast<long long>(o_lora_rank) * static_cast<long long>(grp_in);
+    const long long stride_b = static_cast<long long>(grp_in);
+    const long long stride_c = static_cast<long long>(o_lora_rank);
+    for (int g = 0; g < n_groups; g += max_g_tile) {
+      const int bg = std::min(max_g_tile, n_groups - g);
+      const int nc_tot = bg * o_lora_rank;
+      const size_t r_off = static_cast<size_t>(g) * static_cast<size_t>(o_lora_rank);
+      const dim3 grd(static_cast<unsigned>((nc_tot + 3) / 4), grd_y);
+      k_dequant_q8p_to_f16_sm70<<<grd, blk, 0, stream>>>(
+          wo_a_i8 + r_off * static_cast<size_t>(grp_in),
+          wo_a_s + r_off * static_cast<size_t>(k_blks),
+          lease.slot->w_f16, nc_tot, grp_in);
+      const __half* o_g = o + static_cast<size_t>(g) * static_cast<size_t>(grp_in);
+      __half* out_g = out + r_off;
+      const int rc = g_ds41_cublas_api.gemm_strided_batched_ex_fn(
+          lease.slot->handle, Ds41CublasApi::kOpT, Ds41CublasApi::kOpN,
+          o_lora_rank, M, grp_in, &alpha,
+          lease.slot->w_f16, Ds41CublasApi::kR16F, grp_in, stride_a,
+          o_g, Ds41CublasApi::kR16F, ldb, stride_b,
+          &beta,
+          out_g, Ds41CublasApi::kR16F, ldc, stride_c,
+          bg, Ds41CublasApi::kCompute32F, Ds41CublasApi::kGemmDefaultTC);
+      if (rc != 0) return false;
+    }
+    return true;
+  }
+
   for (int g = 0; g < n_groups; ++g) {
     const int row_base = g * o_lora_rank;
     const __half* o_g = o + static_cast<size_t>(g) * static_cast<size_t>(grp_in);
@@ -4371,6 +4411,20 @@ bool ds41_try_cublas_blockdiag_woa_f16(const __half* o, const __half* wo_a, __ha
   const float beta = 0.0f;
   const int ldb = n_groups * grp_in;
   const int ldc = n_groups * o_lora_rank;
+  if (n_groups >= 2 && g_ds41_cublas_api.gemm_strided_batched_ex_fn != nullptr) {
+    const long long stride_a = static_cast<long long>(o_lora_rank) * static_cast<long long>(grp_in);
+    const long long stride_b = static_cast<long long>(grp_in);
+    const long long stride_c = static_cast<long long>(o_lora_rank);
+    const int rc = g_ds41_cublas_api.gemm_strided_batched_ex_fn(
+        lease.slot->handle, Ds41CublasApi::kOpT, Ds41CublasApi::kOpN,
+        o_lora_rank, M, grp_in, &alpha,
+        wo_a, Ds41CublasApi::kR16F, grp_in, stride_a,
+        o, Ds41CublasApi::kR16F, ldb, stride_b,
+        &beta,
+        out, Ds41CublasApi::kR16F, ldc, stride_c,
+        n_groups, Ds41CublasApi::kCompute32F, Ds41CublasApi::kGemmDefaultTC);
+    return rc == 0;
+  }
   for (int g = 0; g < n_groups; ++g) {
     const __half* wo_g = wo_a + static_cast<size_t>(g) * static_cast<size_t>(o_lora_rank) * static_cast<size_t>(grp_in);
     const __half* o_g = o + static_cast<size_t>(g) * static_cast<size_t>(grp_in);

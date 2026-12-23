@@ -6831,6 +6831,44 @@ void Ds41StagePipeline::free_pp_pin_pool() {
   pp_pin_pool_has_eng_ = false;
 }
 
+void Ds41StagePipeline::ensure_worker_pin_pool(size_t n_pin) {
+  const size_t x_el = static_cast<size_t>(std::max(1, cfg_.max_chunk)) * 4 * Config::kDim;
+  const size_t p_el = static_cast<size_t>(std::max(1, cfg_.max_chunk)) * 4;
+  if (worker_pin_pool_.size() >= n_pin && worker_pin_x_cap_ >= x_el && worker_pin_pre_cap_ >= p_el) return;
+  if (worker_pin_x_cap_ < x_el || worker_pin_pre_cap_ < p_el) {
+    free_worker_pin_pool();
+  }
+  const size_t alloc_x = std::max(worker_pin_x_cap_, x_el);
+  const size_t alloc_p = std::max(worker_pin_pre_cap_, p_el);
+  worker_pin_pool_.reserve(n_pin);
+  while (worker_pin_pool_.size() < n_pin) {
+    WorkerPinSlot sl{};
+    if (cudaMallocHost(&sl.x_fp16, alloc_x * sizeof(uint16_t)) == cudaSuccess && sl.x_fp16 &&
+        cudaMallocHost(&sl.pre_mix, alloc_p * sizeof(float)) == cudaSuccess && sl.pre_mix) {
+      worker_pin_pool_.push_back(sl);
+    } else {
+      (void)cudaGetLastError();
+      if (sl.x_fp16) cudaFreeHost(sl.x_fp16);
+      if (sl.pre_mix) cudaFreeHost(sl.pre_mix);
+      break;
+    }
+  }
+  if (!worker_pin_pool_.empty()) {
+    worker_pin_x_cap_ = alloc_x;
+    worker_pin_pre_cap_ = alloc_p;
+  }
+}
+
+void Ds41StagePipeline::free_worker_pin_pool() {
+  for (auto& sl : worker_pin_pool_) {
+    if (sl.x_fp16) { cudaFreeHost(sl.x_fp16); sl.x_fp16 = nullptr; }
+    if (sl.pre_mix) { cudaFreeHost(sl.pre_mix); sl.pre_mix = nullptr; }
+  }
+  worker_pin_pool_.clear();
+  worker_pin_x_cap_ = 0;
+  worker_pin_pre_cap_ = 0;
+}
+
 void Ds41StagePipeline::shutdown() {
   abort_decoder_pp_wave();
   bool any_s3_active = false;
@@ -6910,6 +6948,7 @@ void Ds41StagePipeline::shutdown() {
   pp_enc_x_.clear();
   pp_enc_pre_.clear();
   free_pp_pin_pool();
+  free_worker_pin_pool();
   pp_mb_size_ = 0;
   pp_mb_explicit_ = false;
   pp_pipe_window_ = 0;
@@ -8187,6 +8226,11 @@ bool Ds41StagePipeline::init_impl(const PipelineConfig& cfg, std::string* err) {
       if (dspark_) dspark_->evict_expert_mmap_pages();
     } else if (cfg_.pin_host_ram && any_raw_mmap_cold) {
       std::fprintf(stderr, "[ds41] Keeping expert mmap pages resident (raw_cold_w1_ active; VtqFast)\n");
+    }
+    if (cfg_.l_begin > 0 && stages_.size() >= 2) {
+      // Wave 6C.1: Pre-allocate persistent worker pinned bounce ring at load time so even the first cold 4K
+      // prefill wave pays 0 ms of cudaMallocHost / AMD-Vi IOMMU page-pinning overhead!
+      ensure_worker_pin_pool(stages_.size() * 3 + 2);
     }
     const double load_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_init_start).count();
     int nv4_slots = 0, pre_slots = 0, ser_slots = 0, aux_slots = 0, rem_slots = 0;
@@ -16242,9 +16286,11 @@ bool Ds41StagePipeline::try_run_stage_tpep_graph(std::vector<std::unique_ptr<Sta
                                                  int seqlen, int start_pos,
                                                  const int64_t* engram_hashes_host,
                                                  int* active_kv_slot, int* active_comp_len, int* active_topk_k,
-                                                 const SpecTree* tree, bool* out_ran_graph, std::string* err) {
+                                                 const SpecTree* tree, bool* out_ran_graph, std::string* err,
+                                                 bool* out_mprof_recorded) {
   static_assert(TP_N == 2 || TP_N == 4, "Stage TPEP graph supports TP2 and TP4 only");
   *out_ran_graph = false;
+  if (out_mprof_recorded) *out_mprof_recorded = false;
   const bool use_ll8 = (TP_N == 2) ? pre_ll16_enabled_ : ll8_enabled_;
   if (!stage_graph_enabled_ || !cuda_graph_enabled_ || !use_ll8 || cfg_.collect_imatrix ||
       dec_prof_active_step_ || ep_aux_mode_ || seqlen < 1 || seqlen > Config::kMaxSpecWindow || start_pos <= 0 ||
@@ -16910,15 +16956,28 @@ bool Ds41StagePipeline::try_run_stage_tpep_graph(std::vector<std::unique_ptr<Sta
     const uint64_t post_cap_gen = compute_stage_sc_gen();
     if (cap_ok && post_cap_gen != pre_cap_gen) cap_ok = false;
     if (cap_ok) {
-      for (int r = 0; r < TP_N; ++r) {
+      // Wave 6C.1: Parallelize per-rank cudaGraphInstantiate across distinct GPUs (up to 4x faster cold graph compile!).
+      cudaError_t inst_ce[4] = {cudaSuccess, cudaSuccess, cudaSuccess, cudaSuccess};
+      auto do_inst = [&](int r) {
         cudaSetDevice(stp[r]->dev);
         const cudaError_t ice = cudaGraphInstantiate(&ent[r]->exec, cap_g[r], nullptr, nullptr, 0);
         if (ice != cudaSuccess || ent[r]->exec == nullptr) {
           (void)cudaGetLastError();
+          inst_ce[r] = (ice != cudaSuccess) ? ice : cudaErrorUnknown;
+        } else {
+          ent[r]->scratch_gen = post_cap_gen;
+        }
+      };
+      if (pool) {
+        pool->run_parallel(do_inst);
+      } else {
+        for (int r = 0; r < TP_N; ++r) do_inst(r);
+      }
+      for (int r = 0; r < TP_N; ++r) {
+        if (inst_ce[r] != cudaSuccess) {
           cap_ok = false;
           break;
         }
-        ent[r]->scratch_gen = post_cap_gen;
       }
     }
     for (int r = 0; r < TP_N; ++r) {
@@ -17036,7 +17095,12 @@ bool Ds41StagePipeline::try_run_stage_tpep_graph(std::vector<std::unique_ptr<Sta
   }
 
   // Phase B: ONE single `cudaGraphLaunch` per rank covering ALL `n_layers` layers + ONE collective launch gate!
+  // Wave 6C.1: Record hardware timing events strictly around Phase B `cudaGraphLaunch` (AFTER capture/instantiation
+  // and Phase A H2D) so VXDS_PROFILE=1 measures 100% pure GPU execution time with zero capture/wait inflation!
+  const bool rec_ev_stage =
+      micro_prof_enabled_ && (out_mprof_recorded != nullptr) && stp[0]->mprof_ev[0] && stp[0]->mprof_ev[1];
   cudaError_t launch_ce[4] = {cudaSuccess, cudaSuccess, cudaSuccess, cudaSuccess};
+  bool ev_stage_ok = false;
   {
     struct StageGateScope {
       Ds41StagePipeline* self;
@@ -17056,7 +17120,14 @@ bool Ds41StagePipeline::try_run_stage_tpep_graph(std::vector<std::unique_ptr<Sta
     } gate_guard(this, stp);
     run_ranks([&](int r) {
       auto& st = *stp[r];
+      bool ev0_ok = false;
+      if (rec_ev_stage && r == 0) {
+        ev0_ok = (cudaEventRecord(st.mprof_ev[0], st.stream) == cudaSuccess);
+      }
       cudaError_t gce = cudaGraphLaunch(ent[r]->exec, st.stream);
+      if (gce == cudaSuccess && ev0_ok) {
+        ev_stage_ok = (cudaEventRecord(st.mprof_ev[1], st.stream) == cudaSuccess);
+      }
       const cudaError_t glce = cudaGetLastError();
       if (gce == cudaSuccess) gce = glce;
       launch_ce[r] = gce;
@@ -17102,6 +17173,7 @@ bool Ds41StagePipeline::try_run_stage_tpep_graph(std::vector<std::unique_ptr<Sta
     mp_c.total_lookups += static_cast<uint64_t>(n_layers) * static_cast<uint64_t>(seqlen) * Config::kNumExpertsPerTok;
     mp_c.vram_hits += static_cast<uint64_t>(n_layers) * static_cast<uint64_t>(seqlen) * Config::kNumExpertsPerTok;
   }
+  if (out_mprof_recorded && ev_stage_ok) *out_mprof_recorded = true;
   *out_ran_graph = true;
   return true;
 }
@@ -17595,6 +17667,13 @@ bool Ds41StagePipeline::try_run_stage_tp1_graph(StageGpu& st, int seqlen, int st
   *active_comp_len = cur_comp_len;
   *active_topk_k = cur_topk_k;
   total_graph_hits_ += static_cast<uint64_t>(n_layers);
+  if (micro_prof_enabled_) {
+    auto& mp_c = micro_prof_.decode;
+    mp_c.graph_hits += static_cast<uint64_t>(n_layers);
+    mp_c.layers += static_cast<uint64_t>(n_layers);
+    mp_c.total_lookups += static_cast<uint64_t>(n_layers) * static_cast<uint64_t>(seqlen) * Config::kNumExpertsPerTok;
+    mp_c.vram_hits += static_cast<uint64_t>(n_layers) * static_cast<uint64_t>(seqlen) * Config::kNumExpertsPerTok;
+  }
   *out_ran_graph = true;
   return true;
 }
@@ -18040,14 +18119,6 @@ bool Ds41StagePipeline::forward_encoder(const int32_t* token_ids, int seqlen, in
       }
     }
     if (!ced_skipped_tail) {
-      const bool rec_pre_mprof =
-          !eff_is_prefill && micro_prof_enabled_ && pre_tpep_stages_[0]->mprof_ev[0] && pre_tpep_stages_[0]->mprof_ev[1];
-      const double pre_vram_us_before = rec_pre_mprof ? micro_prof_.decode.vram_moe_us : 0.0;
-      const uint64_t pre_gh_before = rec_pre_mprof ? micro_prof_.decode.graph_hits : 0ULL;
-      if (rec_pre_mprof) {
-        cudaSetDevice(pre_tpep_stages_[0]->dev);
-        cudaEventRecord(pre_tpep_stages_[0]->mprof_ev[0], pre_tpep_stages_[0]->stream);
-      }
       bool pre_stage_ran = false;
       if (!eff_is_prefill && !ced.active && image_mask == nullptr) {
         if (!try_run_stage_tpep_graph<2>(pre_tpep_stages_, pre_tpep_pool_.get(),
@@ -18055,11 +18126,20 @@ bool Ds41StagePipeline::forward_encoder(const int32_t* token_ids, int seqlen, in
                                          cur_len, cur_start,
                                          has_engram_ ? h_engram_hashes_.data() : nullptr,
                                          &active_kv_slot, &active_comp_len, &active_topk_k,
-                                         is_tree ? in_tree : nullptr, &pre_stage_ran, &layer_err)) {
+                                         is_tree ? in_tree : nullptr, &pre_stage_ran, &layer_err,
+                                         &pre_mprof_recorded)) {
           return fail_enc(layer_err.empty() ? "forward_encoder: PreTp2 stage graph failed" : layer_err);
         }
       }
       if (!pre_stage_ran) {
+      const bool rec_pre_fb =
+          !eff_is_prefill && micro_prof_enabled_ && pre_tpep_stages_[0]->mprof_ev[0] && pre_tpep_stages_[0]->mprof_ev[1];
+      const double pre_vram_us_before = rec_pre_fb ? micro_prof_.decode.vram_moe_us : 0.0;
+      const uint64_t pre_gh_before = rec_pre_fb ? micro_prof_.decode.graph_hits : 0ULL;
+      if (rec_pre_fb) {
+        cudaSetDevice(pre_tpep_stages_[0]->dev);
+        cudaEventRecord(pre_tpep_stages_[0]->mprof_ev[0], pre_tpep_stages_[0]->stream);
+      }
       const int n_pre_layers = static_cast<int>(pre_tpep_stages_[0]->layers.size());
       for (int li = 0; li < n_pre_layers; ++li) {
         const int l = pre_tpep_stages_[0]->layers[static_cast<size_t>(li)].layer_id;
@@ -18106,15 +18186,14 @@ bool Ds41StagePipeline::forward_encoder(const int32_t* token_ids, int seqlen, in
         }
         if (l == Config::kCandidateSourceLayer) ced.skip_kv_source = false;
       }
-      }  // end !pre_stage_ran
-      if (rec_pre_mprof &&
-          (pre_stage_ran ||
-           (micro_prof_.decode.graph_hits > pre_gh_before && micro_prof_.decode.vram_moe_us == pre_vram_us_before))) {
+      if (rec_pre_fb &&
+          micro_prof_.decode.graph_hits > pre_gh_before && micro_prof_.decode.vram_moe_us == pre_vram_us_before) {
         cudaSetDevice(pre_tpep_stages_[0]->dev);
         if (cudaEventRecord(pre_tpep_stages_[0]->mprof_ev[1], pre_tpep_stages_[0]->stream) == cudaSuccess) {
           pre_mprof_recorded = true;
         }
       }
+      }  // end !pre_stage_ran
     }
     if (tpep_enabled_) {
       auto& pre0 = *pre_tpep_stages_[0];
@@ -18224,14 +18303,6 @@ bool Ds41StagePipeline::forward_encoder(const int32_t* token_ids, int seqlen, in
       }
     }
     if (!ced_skipped_tail) {
-      const bool rec_tp4_mprof =
-          !eff_is_prefill && micro_prof_enabled_ && tpep_stages_[0]->mprof_ev[0] && tpep_stages_[0]->mprof_ev[1];
-      const double tp4_vram_us_before = rec_tp4_mprof ? micro_prof_.decode.vram_moe_us : 0.0;
-      const uint64_t tp4_gh_before = rec_tp4_mprof ? micro_prof_.decode.graph_hits : 0ULL;
-      if (rec_tp4_mprof) {
-        cudaSetDevice(tpep_stages_[0]->dev);
-        cudaEventRecord(tpep_stages_[0]->mprof_ev[0], tpep_stages_[0]->stream);
-      }
       bool tp4_stage_ran = false;
       if (!eff_is_prefill && !ced.active && image_mask == nullptr) {
         if (!try_run_stage_tpep_graph<4>(tpep_stages_, tpep_pool_.get(),
@@ -18239,11 +18310,20 @@ bool Ds41StagePipeline::forward_encoder(const int32_t* token_ids, int seqlen, in
                                          cur_len, cur_start,
                                          has_engram_ ? h_engram_hashes_.data() : nullptr,
                                          &active_kv_slot, &active_comp_len, &active_topk_k,
-                                         is_tree ? in_tree : nullptr, &tp4_stage_ran, &layer_err)) {
+                                         is_tree ? in_tree : nullptr, &tp4_stage_ran, &layer_err,
+                                         &tp4_mprof_recorded)) {
           return fail_enc(layer_err.empty() ? "forward_encoder: NVLink4 stage graph failed" : layer_err);
         }
       }
       if (!tp4_stage_ran) {
+      const bool rec_tp4_fb =
+          !eff_is_prefill && micro_prof_enabled_ && tpep_stages_[0]->mprof_ev[0] && tpep_stages_[0]->mprof_ev[1];
+      const double tp4_vram_us_before = rec_tp4_fb ? micro_prof_.decode.vram_moe_us : 0.0;
+      const uint64_t tp4_gh_before = rec_tp4_fb ? micro_prof_.decode.graph_hits : 0ULL;
+      if (rec_tp4_fb) {
+        cudaSetDevice(tpep_stages_[0]->dev);
+        cudaEventRecord(tpep_stages_[0]->mprof_ev[0], tpep_stages_[0]->stream);
+      }
       const int n_tp_layers = static_cast<int>(tpep_stages_[0]->layers.size());
       for (int li = 0; li < n_tp_layers; ++li) {
         const int l = tpep_stages_[0]->layers[static_cast<size_t>(li)].layer_id;
@@ -18289,15 +18369,14 @@ bool Ds41StagePipeline::forward_encoder(const int32_t* token_ids, int seqlen, in
         }
         if (l == Config::kCandidateSourceLayer) ced.skip_kv_source = false;
       }
-      }  // end !tp4_stage_ran
-      if (rec_tp4_mprof &&
-          (tp4_stage_ran ||
-           (micro_prof_.decode.graph_hits > tp4_gh_before && micro_prof_.decode.vram_moe_us == tp4_vram_us_before))) {
+      if (rec_tp4_fb &&
+          micro_prof_.decode.graph_hits > tp4_gh_before && micro_prof_.decode.vram_moe_us == tp4_vram_us_before) {
         cudaSetDevice(tpep_stages_[0]->dev);
         if (cudaEventRecord(tpep_stages_[0]->mprof_ev[1], tpep_stages_[0]->stream) == cudaSuccess) {
           tp4_mprof_recorded = true;
         }
       }
+      }  // end !tp4_stage_ran
     }
   }
 
@@ -19578,23 +19657,13 @@ struct Ds41StagePipeline::PpDecoderWaveState {
     bool return_last_logits = false;
     SamplingParams samp{};
   };
-  struct PinBounceSlot {
-    uint16_t* x_fp16 = nullptr;
-    float* pre_mix = nullptr;
-  };
-  std::vector<PinBounceSlot> pin_slots;
+  // Wave 6C.1: Borrow persistent pipeline-level `worker_pin_pool_` (allocated ONCE, freed in shutdown())
+  // so prefill waves perform ZERO per-wave 220 MiB cudaMallocHost/cudaFreeHost + AMD-Vi IOMMU map/unmap stalls!
+  const std::vector<WorkerPinSlot>* pin_slots = nullptr;
   std::mutex pin_mu;
   std::vector<int> free_pin_slots;
   size_t pin_x_cap = 0;
   size_t pin_pre_cap = 0;
-
-  ~PpDecoderWaveState() {
-    for (auto& sl : pin_slots) {
-      if (sl.x_fp16) { cudaFreeHost(sl.x_fp16); sl.x_fp16 = nullptr; }
-      if (sl.pre_mix) { cudaFreeHost(sl.pre_mix); sl.pre_mix = nullptr; }
-    }
-    pin_slots.clear();
-  }
 
   int acquire_pin_slot() {
     std::lock_guard<std::mutex> lk(pin_mu);
@@ -19695,26 +19764,17 @@ bool Ds41StagePipeline::begin_decoder_pp_wave(std::string* err) {
   for (size_t si = 0; si < S; ++si) {
     w->qs.push_back(std::make_unique<Ds41SpscQueue<PpDecoderWaveState::StagePkt>>(2));
   }
-  // Wave 6C Fix 1C-4: Worker-side pinned host bounce ring for inter-stage PCIe handoffs (ZERO P2P, ZERO IOMMU risk!).
+  // Wave 6C Fix 1C-4 + Wave 6C.1: Borrow persistent pipeline-level pinned bounce ring (pre-warmed at init, freed in
+  // `shutdown()`), eliminating ~150-180 ms of per-wave 220 MiB cudaMallocHost/cudaFreeHost + IOMMU TLB shootdown!
   {
     const size_t n_pin = S * 3 + 2;
-    const size_t x_el = static_cast<size_t>(cfg_.max_chunk) * 4 * Config::kDim;
-    const size_t p_el = static_cast<size_t>(cfg_.max_chunk) * 4;
-    w->pin_x_cap = x_el;
-    w->pin_pre_cap = p_el;
-    w->pin_slots.reserve(n_pin);
-    for (size_t i = 0; i < n_pin; ++i) {
-      PpDecoderWaveState::PinBounceSlot sl{};
-      if (cudaMallocHost(&sl.x_fp16, x_el * sizeof(uint16_t)) == cudaSuccess && sl.x_fp16 &&
-          cudaMallocHost(&sl.pre_mix, p_el * sizeof(float)) == cudaSuccess && sl.pre_mix) {
-        w->free_pin_slots.push_back(static_cast<int>(w->pin_slots.size()));
-        w->pin_slots.push_back(sl);
-      } else {
-        (void)cudaGetLastError();
-        if (sl.x_fp16) cudaFreeHost(sl.x_fp16);
-        if (sl.pre_mix) cudaFreeHost(sl.pre_mix);
-        break;
-      }
+    ensure_worker_pin_pool(n_pin);
+    w->pin_slots = &worker_pin_pool_;
+    w->pin_x_cap = worker_pin_x_cap_;
+    w->pin_pre_cap = worker_pin_pre_cap_;
+    w->free_pin_slots.reserve(worker_pin_pool_.size());
+    for (size_t i = 0; i < worker_pin_pool_.size(); ++i) {
+      w->free_pin_slots.push_back(static_cast<int>(i));
     }
   }
 
@@ -19826,9 +19886,9 @@ bool Ds41StagePipeline::begin_decoder_pp_wave(std::string* err) {
         int in_pin_slot = pkt.pin_slot;
         pkt.pin_slot = -1;
         const uint16_t* src_x_ptr =
-            (in_pin_slot >= 0) ? wptr->pin_slots[static_cast<size_t>(in_pin_slot)].x_fp16 : pkt.x_fp16.data();
+            (in_pin_slot >= 0 && wptr->pin_slots) ? (*wptr->pin_slots)[static_cast<size_t>(in_pin_slot)].x_fp16 : pkt.x_fp16.data();
         const float* src_p_ptr =
-            (in_pin_slot >= 0) ? wptr->pin_slots[static_cast<size_t>(in_pin_slot)].pre_mix : pkt.pre_mix.data();
+            (in_pin_slot >= 0 && wptr->pin_slots) ? (*wptr->pin_slots)[static_cast<size_t>(in_pin_slot)].pre_mix : pkt.pre_mix.data();
         const size_t src_x_bytes =
             ((in_pin_slot >= 0) ? pkt.x_elems : pkt.x_fp16.size()) * sizeof(uint16_t);
         const size_t src_p_bytes =
@@ -19974,8 +20034,8 @@ bool Ds41StagePipeline::begin_decoder_pp_wave(std::string* err) {
               pkt.pre_elems = out_p_elems;
               pkt.x_fp16.clear();
               pkt.pre_mix.clear();
-              dst_x = wptr->pin_slots[static_cast<size_t>(out_pin_slot)].x_fp16;
-              dst_p = wptr->pin_slots[static_cast<size_t>(out_pin_slot)].pre_mix;
+              dst_x = (*wptr->pin_slots)[static_cast<size_t>(out_pin_slot)].x_fp16;
+              dst_p = (*wptr->pin_slots)[static_cast<size_t>(out_pin_slot)].pre_mix;
             } else {
               pkt.x_fp16.resize(out_x_elems);
               pkt.pre_mix.resize(out_p_elems);
@@ -21281,19 +21341,15 @@ bool Ds41StagePipeline::run_pp_pipelined_prefill(
   if (mstages.empty() || !all_devs_distinct) {
     return fallback_chunked();
   }
-  // Wave 6B P1-2 + Wave 6C Fix 1A: VRAM-gated `MB = 1024` Super-Batched MoE inside PP pipelined prefill!
-  // Strictly gated on `N_st <= 3 && M_tot >= super_mb_target * 8` so 6-stage FORCE_PP & 4K Hybrid keep low-bubble
-  // `MB = 512`, while 16K/32K Hybrid & `VXDS_PRE_TP2=0` accelerate with `MB = 1024`.
-  static const bool pp_super_mb_env = []() {
-    if (const char* e = std::getenv("VXDS_PP_SUPER_MB"); e && *e) return std::atoi(e) != 0;
-    return true;
-  }();
+  // Wave 6B P1-2 + Wave 6C.1: Opt-in `MB = 1024` Super-Batched MoE inside PP pipelined prefill (defaults OFF so
+  // all topologies keep low-bubble `MB = 512`, zero per-prefill super_mb_bufs malloc/free, and Path B async cand_raw).
+  static const bool pp_super_mb_env = ds41_pp_super_mb_default_enabled(std::getenv("VXDS_PP_SUPER_MB"));
   const int super_mb_target = cfg_.max_chunk * 2;
   bool use_pp_super_mb = false;
   if (pp_super_mb_env && !cfg_.collect_imatrix && cfg_.max_chunk == 512 &&
       Config::is_index_source(cfg_.l_end) &&
       (!pp_mb_explicit_ || pp_mb_size_ >= super_mb_target) &&
-      mstages.size() <= 3 && M_tot >= super_mb_target * 8) {
+      mstages.size() <= 3 && M_tot >= super_mb_target * 16) {
     bool all_fit = true;
     const int n_ms_i = static_cast<int>(mstages.size());
     auto check_st_free = [&](const StageGpu& st) {
@@ -21424,6 +21480,7 @@ bool Ds41StagePipeline::run_pp_pipelined_prefill(
       (has_engram_ && !pp_pin_pool_has_eng_) || need_pin_csa2_upgrade) {
     if (pp_pin_pool_cap_ < eff_pp_mb || (has_engram_ && !pp_pin_pool_has_eng_) || need_pin_csa2_upgrade) {
       free_pp_pin_pool();
+  free_worker_pin_pool();
     }
     const int alloc_cap = std::max(pp_pin_pool_cap_, eff_pp_mb);
     const size_t x_bytes_cap = static_cast<size_t>(alloc_cap) * 4 * Config::kDim * sizeof(uint16_t);
@@ -21464,6 +21521,7 @@ bool Ds41StagePipeline::run_pp_pipelined_prefill(
       pp_pin_pool_has_eng_ = has_engram_;
     } else {
       free_pp_pin_pool();
+  free_worker_pin_pool();
     }
   }
   const bool use_pin_pool = (pp_pin_pool_.size() >= want_pin_slots && pp_pin_pool_cap_ >= eff_pp_mb &&

@@ -775,9 +775,16 @@ inline bool ds41_dspark_fp8_head_enabled(const char* env_val, bool has_f16_head,
   return free_bytes >= (min_reserve_bytes + extra_main_need + kDsparkFp8HeadNeedBytes);
 }
 
-// Wave 6B P1-2 + Wave 6C Fix 1A: Per-stage VRAM requirement & eligibility gate for `MB = 1024` Super-Batched MoE
-// inside `run_pp_pipelined_prefill`. Strictly gated on `n_master_stages <= 3 && m_tot >= super_mb * 8` so 6-stage
-// FORCE_PP (`N_st=6`) and 4K Hybrid keep low-bubble `MB=512`, while 16K/32K Hybrid & `VXDS_PRE_TP2=0` use `MB=1024`.
+// Wave 6B P1-2 + Wave 6C.1: Per-stage VRAM requirement & eligibility gate for opt-in `MB = 1024` Super-Batched MoE
+// inside `run_pp_pipelined_prefill`. Defaults OFF (`VXDS_PP_SUPER_MB=0`) because `MB = 512` already fills Volta
+// HMMA.884 tiles (`512*6/384 = 8.0` tok/expert) with half the pipeline fill/drain bubble, zero per-prefill
+// `super_mb_bufs` cudaMalloc/cudaFree, and full Path B async `cand_raw` overlap on 32K Hybrid / PRE_TP2=0.
+// When explicitly opted in (`VXDS_PP_SUPER_MB=1`), strictly requires `1 <= n_master_stages <= 3 && m_tot >= 16*super_mb`.
+inline bool ds41_pp_super_mb_default_enabled(const char* env_val) {
+  if (env_val != nullptr && *env_val != '\0') return std::atoi(env_val) != 0;
+  return false;
+}
+
 inline constexpr uint64_t ds41_pp_super_mb_stage_need_bytes(int super_mb, int tp_size, bool strict_det_slots) {
   const uint64_t m = (super_mb > 0) ? static_cast<uint64_t>(super_mb) : 0ULL;
   const uint64_t tp = (tp_size > 1) ? static_cast<uint64_t>(tp_size) : 1ULL;
@@ -796,7 +803,7 @@ inline constexpr bool ds41_pp_super_mb_vram_eligible(uint64_t stage_free_bytes, 
                                                      int m_tot, bool env_enabled, bool strict_det_slots,
                                                      int n_master_stages = 2) {
   if (!env_enabled || super_mb < 1024 || n_master_stages <= 0 || n_master_stages > 3) return false;
-  if (m_tot < super_mb * 8) return false;
+  if (m_tot < super_mb * 16) return false;
   return stage_free_bytes >= ds41_pp_super_mb_stage_need_bytes(super_mb, tp_size, strict_det_slots);
 }
 

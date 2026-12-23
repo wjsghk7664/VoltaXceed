@@ -6407,12 +6407,12 @@ void test_wave6b_regressions() {
     const uint64_t need_tp1_nodet = ds41_pp_super_mb_stage_need_bytes(1024, 1, false);
     require_true(need_tp4 < need_tp2 && need_tp2 < need_tp1 && need_tp1_nodet < need_tp1,
                  "Wave 6B P1-2: compacted det_y_slots scales inversely with TP size (TP4 < TP2 < TP1)");
-    require_true(ds41_pp_super_mb_vram_eligible(need_tp4, 1024, 4, 8192, true, true, 2) &&
-                     !ds41_pp_super_mb_vram_eligible(need_tp4 - kMiB, 1024, 4, 8192, true, true, 2) &&
-                     !ds41_pp_super_mb_vram_eligible(need_tp1 + (512ULL << 20), 1024, 1, 4096, true, true, 2) &&
-                     !ds41_pp_super_mb_vram_eligible(need_tp1 + (512ULL << 20), 1024, 1, 8192, false, true, 2) &&
-                     !ds41_pp_super_mb_vram_eligible(need_tp1 + (512ULL << 20), 512, 1, 8192, true, true, 2),
-                 "Wave 6B/6C P1-2: ds41_pp_super_mb_vram_eligible enforces VRAM, N_st<=3, M_tot>=8*super_mb, super_mb>=1024, env");
+    require_true(ds41_pp_super_mb_vram_eligible(need_tp4, 1024, 4, 16384, true, true, 2) &&
+                     !ds41_pp_super_mb_vram_eligible(need_tp4 - kMiB, 1024, 4, 16384, true, true, 2) &&
+                     !ds41_pp_super_mb_vram_eligible(need_tp1 + (512ULL << 20), 1024, 1, 8192, true, true, 2) &&
+                     !ds41_pp_super_mb_vram_eligible(need_tp1 + (512ULL << 20), 1024, 1, 16384, false, true, 2) &&
+                     !ds41_pp_super_mb_vram_eligible(need_tp1 + (512ULL << 20), 512, 1, 16384, true, true, 2),
+                 "Wave 6B/6C.1 P1-2: ds41_pp_super_mb_vram_eligible enforces VRAM, N_st<=3, M_tot>=16*super_mb, super_mb>=1024, env");
   }
 
   std::printf("[PASS] Wave 6B regressions (2-regime split-K, tree bucket default off, DSpark B<=8 & FP8 drafter head, 82%% S3-FIFO, MB=1024 VRAM gate) verified\n");
@@ -6423,18 +6423,23 @@ void test_wave6c_regressions() {
   constexpr uint64_t kMiB = 1ULL << 20;
   constexpr uint64_t kGiB = 1ULL << 30;
 
-  // 1) Fix 1A: Gate MB=1024 strictly to `n_master_stages <= 3 && m_tot >= super_mb * 8`
+  // 1) Fix 1A + Wave 6C.1: VXDS_PP_SUPER_MB defaults OFF (MB=512 default), and opt-in MB=1024 requires N_st<=3 && M_tot>=16*super_mb
   {
     const uint64_t huge_free = 4ULL * kGiB;
+    require_true(!ds41_pp_super_mb_default_enabled(nullptr) &&
+                     !ds41_pp_super_mb_default_enabled("") &&
+                     !ds41_pp_super_mb_default_enabled("0") &&
+                     ds41_pp_super_mb_default_enabled("1"),
+                 "Wave 6C.1: ds41_pp_super_mb_default_enabled defaults false (MB=512) and honors explicit VXDS_PP_SUPER_MB=1");
     require_true(!ds41_pp_super_mb_vram_eligible(huge_free, 1024, 1, 32768, true, true, /*n_master_stages=*/6) &&
                      !ds41_pp_super_mb_vram_eligible(huge_free, 1024, 1, 32768, true, true, /*n_master_stages=*/4) &&
                      !ds41_pp_super_mb_vram_eligible(huge_free, 1024, 4, 4096, true, true, /*n_master_stages=*/2) &&
-                     !ds41_pp_super_mb_vram_eligible(huge_free, 1024, 4, 7680, true, true, /*n_master_stages=*/2) &&
-                     ds41_pp_super_mb_vram_eligible(huge_free, 1024, 4, 8192, true, true, /*n_master_stages=*/2) &&
+                     !ds41_pp_super_mb_vram_eligible(huge_free, 1024, 4, 8192, true, true, /*n_master_stages=*/2) &&
+                     !ds41_pp_super_mb_vram_eligible(huge_free, 1024, 4, 15360, true, true, /*n_master_stages=*/2) &&
                      ds41_pp_super_mb_vram_eligible(huge_free, 1024, 4, 16384, true, true, /*n_master_stages=*/2) &&
                      ds41_pp_super_mb_vram_eligible(huge_free, 1024, 4, 32768, true, true, /*n_master_stages=*/3) &&
                      !ds41_pp_super_mb_vram_eligible(huge_free, 1024, 4, 32768, true, true, /*n_master_stages=*/0),
-                 "Wave 6C Fix 1A: MB=1024 strictly gated on 1<=N_st<=3 and M_tot>=8*super_mb (keeps FORCE_PP 6-stage & 4K Hybrid at MB=512)");
+                 "Wave 6C.1 Fix 1A: opt-in MB=1024 strictly gated on 1<=N_st<=3 and M_tot>=16*super_mb");
   }
 
   // 2) Fix 1C-1: Default pp_pipe_window_ raised to min(max_ctx, 32768)

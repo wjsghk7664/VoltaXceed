@@ -1504,7 +1504,8 @@ class Ds41StagePipeline {
                                 int seqlen, int start_pos,
                                 const int64_t* engram_hashes_host,
                                 int* active_kv_slot, int* active_comp_len, int* active_topk_k,
-                                const SpecTree* tree, bool* out_ran_graph, std::string* err);
+                                const SpecTree* tree, bool* out_ran_graph, std::string* err,
+                                bool* out_mprof_recorded = nullptr);
   bool try_run_stage_tp1_graph(StageGpu& st, int seqlen, int start_pos,
                                int* active_kv_slot, int* active_comp_len, int* active_topk_k,
                                const SpecTree* tree, bool* out_ran_graph, std::string* err);
@@ -1640,6 +1641,15 @@ class Ds41StagePipeline {
   int pp_pin_pool_cap_ = 0;
   bool pp_pin_pool_has_eng_ = false;
   void free_pp_pin_pool();
+  struct WorkerPinSlot {
+    uint16_t* x_fp16 = nullptr;
+    float* pre_mix = nullptr;
+  };
+  std::vector<WorkerPinSlot> worker_pin_pool_;
+  size_t worker_pin_x_cap_ = 0;
+  size_t worker_pin_pre_cap_ = 0;
+  void ensure_worker_pin_pool(size_t n_pin);
+  void free_worker_pin_pool();
   struct PpDecoderWaveState;
   std::unique_ptr<PpDecoderWaveState> pp_dec_wave_;
   bool ep_aux_mode_ = false;
