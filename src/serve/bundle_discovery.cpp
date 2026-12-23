@@ -564,6 +564,16 @@ bool collect_ds41_bundle_files(const fs::path& dir,
           }
           owned_st_filenames.insert(sfn);
         }
+        // R7 P1-1: Verify EVERY shard referenced in `weight_map` actually exists on disk!
+        if (index_valid && !owned_st_filenames.empty()) {
+          for (const auto& sfn : owned_st_filenames) {
+            std::error_code sec;
+            if (!fs::is_regular_file(dir / vx::platform::utf8_path(sfn), sec) || sec) {
+              index_valid = false;
+              break;
+            }
+          }
+        }
       }
     } catch (const std::exception&) {
       index_valid = false;
@@ -573,9 +583,10 @@ bool collect_ds41_bundle_files(const fs::path& dir,
       ds41_st_uses_index = true;
     } else {
       owned_st_filenames.clear();
-      // Protect any dir with corrupt/invalid index, missing `config.json` alongside an index,
-      // DS41 config with bad index, OR corrupt `config.json` alongside DS41 manifest/evidence (R6 P0-4)!
-      if (!index_valid || !has_cfg_file || cfg_identifies_ds41 || (cfg_corrupt && has_ds41_evidence)) {
+      // R7 P0-3 & P1-1: Protect ANY dir with corrupt/invalid index, missing referenced shard,
+      // missing `config.json` alongside an index, corrupt/truncated `config.json` alongside an index
+      // (EVEN WITHOUT `manifest.json` or `.vxds`!), or DS41 config with bad index!
+      if (!index_valid || !has_cfg_file || cfg_corrupt || cfg_identifies_ds41) {
         damaged_raw_safetensors = true;
       }
     }
@@ -588,8 +599,10 @@ bool collect_ds41_bundle_files(const fs::path& dir,
       ds41_st_uses_index = false;
       owned_st_filenames.insert("model.safetensors");
     }
-  } else if (has_ds41_evidence && (cfg_corrupt || (!has_cfg_file && has_split_safetensors))) {
-    // R6 P0-4: Corrupt `config.json` or missing `config.json` + split safetensors alongside DS41 evidence!
+  } else if (cfg_corrupt && (has_ds41_evidence || has_split_safetensors || has_single_st)) {
+    // R6 P0-4 & R7 P0-3: Corrupt/truncated `config.json` alongside raw `.safetensors` weights or DS41 evidence!
+    damaged_raw_safetensors = true;
+  } else if (has_ds41_evidence && !has_cfg_file && has_split_safetensors) {
     damaged_raw_safetensors = true;
   }
 
@@ -1137,6 +1150,28 @@ struct UnifiedScannedBundle {
   DiscoveredServeBundle bundle;
 };
 
+// R7 P0-4: Shared root-label computation used identically by `scan_serve_models_dirs_unified()` (`list`)
+// and `remove_cached_serve_model()` (`rm`), including relative roots like `.` or `..` (even after contents disappear)!
+std::string compute_root_label(const fs::path& dir, size_t fallback_index_1based = 0) {
+  std::error_code ec;
+  fs::path resolved = resolve_existing_dir_canonical(dir);
+  if (resolved.empty()) {
+    fs::path abs_p = fs::weakly_canonical(dir, ec);
+    if (ec || abs_p.empty()) {
+      ec.clear();
+      abs_p = fs::absolute(dir, ec);
+      if (!ec && !abs_p.empty()) abs_p = abs_p.lexically_normal();
+    }
+    resolved = strip_trailing_separators(abs_p);
+  }
+  std::string lbl = vx::platform::path_to_utf8(resolved.filename());
+  if (lbl.empty() || lbl == "." || lbl == "..") {
+    if (fallback_index_1based > 0) return "dir" + std::to_string(fallback_index_1based);
+    return {};
+  }
+  return lbl;
+}
+
 // P0-2 & P1-5: Single unified multi-root catalog scanner shared by `scan_serve_models_dirs()`,
 // `list_cached_serve_models()`, and `remove_cached_serve_model()` so final disambiguated IDs, physical paths,
 // cache membership, and rejected cache entries are NEVER recomputed inconsistently!
@@ -1154,13 +1189,15 @@ std::vector<UnifiedScannedBundle> scan_serve_models_dirs_unified(
   for (size_t ri = 0; ri < dirs.size(); ++ri) {
     const fs::path root = resolve_existing_dir_canonical(dirs[ri]);
     if (root.empty()) continue;
-    std::string rlabel = vx::platform::path_to_utf8(root.filename());
-    if (rlabel.empty() || rlabel == "." || rlabel == "..") rlabel = "dir" + std::to_string(ri + 1);
-    const bool collect_cache_rejected = (ri == 0 && cache_canon_root != nullptr);
+    const std::string rlabel = compute_root_label(root, ri + 1);
+    // R7 P0-5: Collect rejected DS41/split entries across EVERY search root whose canonical path lies inside cache!
+    const bool root_in_cache =
+        (cache_canon_root != nullptr && !cache_canon_root->empty() &&
+         path_has_canonical_prefix(root, *cache_canon_root, /*allow_equal=*/true));
     auto found = scan_serve_models_dir_impl(
         root, no_drafter, no_vision,
-        collect_cache_rejected ? cache_rejected_splits : nullptr,
-        collect_cache_rejected ? cache_rejected_ds41 : nullptr);
+        root_in_cache ? cache_rejected_splits : nullptr,
+        root_in_cache ? cache_rejected_ds41 : nullptr);
     for (auto& b : found) {
       std::error_code cec;
       const fs::path cp = strip_trailing_separators(fs::weakly_canonical(b.model_path, cec));
@@ -1355,19 +1392,17 @@ bool remove_cached_serve_model(std::string_view query,
   std::vector<RejectedDs41Dir> rejected_ds41;
   const auto unified = scan_serve_models_dirs_unified(
       scan_roots, false, false, &root, &rejected_splits, &rejected_ds41);
-  const std::string cache_root_label = vx::platform::path_to_utf8(root.filename());
-  // R4 P0-2: Collect ALL configured root labels (cache root + every extra dir, even if an external root
-  // was unmounted/disappeared) so a root-prefixed disambiguated query like `models/m` is NEVER reinterpreted
-  // as a shortened split-GGUF alias (`models/models/m-00001-of-00002.gguf`)!
+  const std::string cache_root_label = compute_root_label(root, 1);
+  // R4 P0-2 & R7 P0-4: Collect ALL configured root labels via shared `compute_root_label()` (including relative
+  // roots like `--models-dir .` or `..` and unmounted/disappeared dirs) so a root-prefixed disambiguated query
+  // like `mirror/m` or `models/m.gguf` is NEVER reinterpreted as a cache alias!
   std::set<std::string> root_labels_ci;
-  auto record_root_label = [&](const fs::path& p) {
-    const fs::path clean = strip_trailing_separators(p);
-    const std::string lbl = vx::platform::path_to_utf8(clean.filename());
-    if (!lbl.empty() && lbl != "." && lbl != "..") root_labels_ci.insert(to_lower_ascii(lbl));
+  auto record_root_label = [&](const fs::path& p, size_t idx_1based) {
+    const std::string lbl = compute_root_label(p, idx_1based);
+    if (!lbl.empty()) root_labels_ci.insert(to_lower_ascii(lbl));
   };
-  record_root_label(root);
-  for (const auto& ed : extra_dirs) {
-    if (!ed.empty()) record_root_label(ed);
+  for (size_t ri = 0; ri < scan_roots.size(); ++ri) {
+    record_root_label(scan_roots[ri], ri + 1);
   }
   // R5 P0-3: Preserve the default implicit `./models` search root label even when `./models` is currently absent/unmounted!
   if (extra_dirs.empty()) {
@@ -1712,9 +1747,18 @@ bool remove_cached_serve_model(std::string_view query,
       }
     };
 
-    // P0-1: For DS41 bundle directories, NEVER call `fs::remove_all()`!
-    // Delete ONLY the verified files owned by this DS41 bundle, then prune the directory ONLY if now empty.
+    // P0-1 & R7 P0-5: For DS41 bundle directories, NEVER call `fs::remove_all()`, AND always re-validate the
+    // target directory directly before deleting so damaged raw safetensors/config discovered via ANY root are refused!
     if (target->is_ds41_dir) {
+      std::vector<fs::path> recheck_files;
+      uint64_t recheck_bytes = 0;
+      bool target_damaged = false;
+      (void)collect_ds41_bundle_files(target->model_path, recheck_files, recheck_bytes, &target_damaged, nullptr);
+      if (target_damaged) {
+        err_out = "refusing to delete DS41 bundle '" + target->model_id +
+                  "': damaged or incomplete raw safetensors/config in directory";
+        return false;
+      }
       if (target->shard_paths.empty()) {
         err_out = "refusing to remove DS41 bundle '" + target->model_id + "': no owned bundle files identified";
         return false;

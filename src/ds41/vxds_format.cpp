@@ -1047,6 +1047,87 @@ bool is_dir_metadata_json_filename(const std::filesystem::path& p) {
   return fn == "config.json" || fn == "manifest.json";
 }
 
+// R7 P1-2: Structural `config.json` inspection matching `bundle_discovery.cpp` so Case 3 (`RawSafetensors`)
+// NEVER hijacks a mixed directory containing valid DS41 `.vxds` cores alongside a non-DS41 (e.g. Qwen / DeepSeek-V3)
+// `config.json` + `model.safetensors`!
+bool json_obj_is_ds41_config(JsonCur& cur) {
+  if (!cur.consume('{')) return false;
+  if (cur.consume('}')) return false;
+  bool found_ds41 = false;
+  while (true) {
+    std::string key;
+    if (!cur.parse_string(&key) || !cur.consume(':')) return false;
+    if (key == "engram_layer_ids" || key == "csa_kv_source_layer_ids") {
+      found_ds41 = true;
+      if (!cur.skip_value()) return false;
+    } else if (key == "model_type") {
+      cur.ws();
+      if (cur.p < cur.end && *cur.p == '"') {
+        std::string val;
+        if (!cur.parse_string(&val)) return false;
+        if (starts_with(to_lower_ascii(val), "deepseek_v4")) found_ds41 = true;
+      } else {
+        if (!cur.skip_value()) return false;
+      }
+    } else if (key == "architectures") {
+      cur.ws();
+      if (cur.consume('[')) {
+        if (!cur.consume(']')) {
+          while (true) {
+            cur.ws();
+            if (cur.p < cur.end && *cur.p == '"') {
+              std::string a;
+              if (!cur.parse_string(&a)) return false;
+              const std::string al = to_lower_ascii(a);
+              if (starts_with(al, "deepseekv4") || starts_with(al, "deepseek_v4")) found_ds41 = true;
+            } else {
+              if (!cur.skip_value()) return false;
+            }
+            if (cur.consume(']')) break;
+            if (!cur.consume(',')) return false;
+          }
+        }
+      } else {
+        if (!cur.skip_value()) return false;
+      }
+    } else if (key == "text_config") {
+      cur.ws();
+      if (cur.p < cur.end && *cur.p == '{') {
+        if (json_obj_is_ds41_config(cur)) found_ds41 = true;
+      } else {
+        if (!cur.skip_value()) return false;
+      }
+    } else {
+      if (!cur.skip_value()) return false;
+    }
+    if (cur.consume('}')) return found_ds41;
+    if (!cur.consume(',')) return false;
+  }
+}
+
+bool dir_has_vxds_core_file(const std::filesystem::path& dir) {
+  std::error_code ec;
+  for (const auto& ent : std::filesystem::directory_iterator(dir, ec)) {
+    if (!ent.is_regular_file(ec)) continue;
+    const std::string fn = to_lower_ascii(path_u8(ent.path().filename()));
+    if (ends_with(fn, ".vxds") && fn.find("dspark") == std::string::npos) return true;
+  }
+  return false;
+}
+
+bool config_json_allows_ds41_raw_safetensors(const std::filesystem::path& dir) {
+  std::error_code ec;
+  const auto cfg_path = dir / "config.json";
+  if (!std::filesystem::is_regular_file(cfg_path, ec)) {
+    // Preserve raw-safetensors-only directories without config.json, but prefer `.vxds` cores if present.
+    return !dir_has_vxds_core_file(dir);
+  }
+  const std::string txt = read_small_file_text(cfg_path, 1ULL << 20);
+  if (txt.empty()) return false;
+  JsonCur cur{txt.data(), txt.data() + txt.size()};
+  return json_obj_is_ds41_config(cur);
+}
+
 }  // namespace
 
 bool is_deepseek_v41_model_path(const std::filesystem::path& path) {
@@ -1206,8 +1287,11 @@ bool resolve_deepseek_v41_paths(const std::filesystem::path& input_path,
   }
 
   // Case 3: 0-Conversion Raw HuggingFace Safetensors directory
-  if (std::filesystem::is_regular_file(dir / "model.safetensors.index.json", ec) ||
-      std::filesystem::is_regular_file(dir / "model.safetensors", ec)) {
+  // R7 P1-2: Only select RawSafetensors for directory resolution when `config.json` structurally belongs to DS41
+  // (never hijacking a co-located Qwen / DeepSeek-V3 `model.safetensors` over a valid DS41 `core.vxds`!).
+  if ((std::filesystem::is_regular_file(dir / "model.safetensors.index.json", ec) ||
+       std::filesystem::is_regular_file(dir / "model.safetensors", ec)) &&
+      config_json_allows_ds41_raw_safetensors(dir)) {
     const std::filesystem::path st_entry =
         std::filesystem::is_regular_file(dir / "model.safetensors.index.json", ec)
             ? (dir / "model.safetensors.index.json")

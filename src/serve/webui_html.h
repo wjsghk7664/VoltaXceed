@@ -299,6 +299,8 @@ let editingState = null;  // { chatId, msgId, index, tailMsgIds, sessionId }
 let editSessionSeq = 0;
 let activeEditSessionId = 0;
 const canceledEditSessions = new Set();
+const inFlightEditDrafts = new Map();
+const pendingEditRestore = new Map();
 let abortCtrl = null;
 let sendingPending = false;
 let draftEpoch = 0;
@@ -430,12 +432,9 @@ function commitStreamResult(spec, msgSnapshot){
       }
     }
     const saved = persistMergedChats(nextChats, baseDeleted);
-    if (!saved && committed) {
-      chats = baseChats;
-      deletedTombstones = baseDeleted;
-      if (!chats.some(c => c.id === activeChatId)) activeChatId = chats[0].id;
-      return false;
-    }
+    // R7 P0-1: On normal/regenerate assistant responses, if localStorage hits QuotaExceededError,
+    // keep `nextChats` (with incremented `rev`) in live memory so the generated reply stays visible,
+    // copyable, and automatically merged & persisted on the next turn once space is freed!
     chats = nextChats;
     deletedTombstones = baseDeleted;
     if (!chats.some(c => c.id === activeChatId)) activeChatId = chats[0].id;
@@ -494,9 +493,40 @@ function commitEditStreamResult(editCommit, spec, msgSnapshot){
     return { ok: true };
   });
 }
+)HTML";
+
+    static constexpr std::string_view kPart3 = R"HTML(function clearSavedEditForChat(chatId, sessionId){
+  const cur = inFlightEditDrafts.get(chatId);
+  if (cur && (!sessionId || cur.editSpec.sessionId === sessionId)) inFlightEditDrafts.delete(chatId);
+  const pr = pendingEditRestore.get(chatId);
+  if (pr && (!sessionId || pr.editSpec.sessionId === sessionId)) pendingEditRestore.delete(chatId);
+}
+function parkFailedEditDraft(chatId, sessionId){
+  const saved = inFlightEditDrafts.get(chatId);
+  if (!saved || (sessionId && saved.editSpec.sessionId !== sessionId)) return;
+  inFlightEditDrafts.delete(chatId);
+  if (canceledEditSessions.has(saved.editSpec.sessionId)) return;
+  if (!chats.some(x => x.id === chatId)) return;
+  if (activeChatId === chatId) {
+    if (!editingState) {
+      editingState = Object.assign({}, saved.editSpec);
+      activeEditSessionId = editingState.sessionId;
+      renderEditBanner();
+    }
+    if (!promptEl.value && !pendingImages.length) {
+      draftEpoch++;
+      promptEl.value = saved.text;
+      pendingImages = saved.images.slice();
+      renderImageStrip();
+    }
+  } else {
+    pendingEditRestore.set(chatId, saved);
+  }
+}
 function clearEditMode(resetDraft = false, explicitCancel = true){
-  if (explicitCancel && editingState && editingState.sessionId) {
-    canceledEditSessions.add(editingState.sessionId);
+  if (explicitCancel && editingState) {
+    if (editingState.sessionId) canceledEditSessions.add(editingState.sessionId);
+    clearSavedEditForChat(editingState.chatId, editingState.sessionId);
   }
   editingState = null;
   activeEditSessionId = 0;
@@ -542,9 +572,8 @@ function showEditMode(chatId, idx, msgId){
   editingState = { chatId, msgId: resolvedId, index: idx, tailMsgIds: tailIds, sessionId: sid };
   renderEditBanner();
 }
-)HTML";
 
-    static constexpr std::string_view kPart3 = R"HTML(function applyI18n(){
+function applyI18n(){
   $("newChatBtn").textContent = t("newChat");
   $("settingsBtn").textContent = t("settings");
   $("promptBox").placeholder = t("placeholder");
@@ -673,6 +702,7 @@ function renderSidebar(){
     del.onclick = e => {
       e.stopPropagation();
       const deletingEdited = Boolean(editingState && editingState.chatId === c.id);
+      clearSavedEditForChat(c.id);
       if (deletingEdited || c.id === activeChatId) {
         clearEditMode(deletingEdited, deletingEdited);
       }
@@ -684,10 +714,21 @@ function renderSidebar(){
     };
     item.onclick = () => {
       draftEpoch++;
-      // R6 P1-1: Switching chats clears the UI edit banner/draft for the new view WITHOUT canceling an in-flight submitted edit!
+      // R6 P1-1 & R7 P0-2: Switching chats clears the UI edit banner/draft for the new view WITHOUT canceling
+      // an in-flight submitted edit, and restores any parked failed-edit draft/images when returning to its chat!
       if (editingState && editingState.chatId !== c.id) clearEditMode(true, false);
       else if (c.id !== activeChatId) clearEditMode(Boolean(editingState), false);
       activeChatId = c.id;
+      const restored = pendingEditRestore.get(c.id);
+      if (restored && !canceledEditSessions.has(restored.editSpec.sessionId)) {
+        pendingEditRestore.delete(c.id);
+        editingState = Object.assign({}, restored.editSpec);
+        activeEditSessionId = editingState.sessionId;
+        promptEl.value = restored.text;
+        pendingImages = restored.images.slice();
+        renderImageStrip();
+        renderEditBanner();
+      }
       $("sidebar").classList.remove("open");
       renderSidebar(); renderChat();
     };
@@ -1288,6 +1329,7 @@ async function ensureModelLoaded(modelId){
       finishReason !== "error" && finishReason !== "content_filter" && hasFinalOutput;
     if (editCommit){
       if (!cleanComplete){
+        parkFailedEditDraft(streamChatId, editCommit.editSpec.sessionId);
         const editErr = streamError || (!aborted
           ? "Stream ended before completion; original conversation and edit draft preserved."
           : "");
@@ -1300,6 +1342,7 @@ async function ensureModelLoaded(modelId){
       } else {
         const cres = await commitEditStreamResult(editCommit, streamSpec, aMsg);
         if (cres && cres.ok){
+          clearSavedEditForChat(streamChatId, editCommit.editSpec.sessionId);
           if (editingState && editingState.sessionId === editCommit.editSpec.sessionId) {
             clearEditMode(false, false);
           }
@@ -1312,6 +1355,11 @@ async function ensureModelLoaded(modelId){
           }
           renderSidebar(); renderChat(); pollStatus();
         } else {
+          if (cres && (cres.reason === "canceled" || cres.reason === "chat_deleted")) {
+            clearSavedEditForChat(streamChatId, editCommit.editSpec.sessionId);
+          } else {
+            parkFailedEditDraft(streamChatId, editCommit.editSpec.sessionId);
+          }
           if (cres && cres.reason && cres.reason !== "canceled" && cres.reason !== "storage_full"){
             stickyErrorBanner = true;
             const b = $("loadBanner");
@@ -1387,6 +1435,14 @@ async function ensureModelLoaded(modelId){
   const sentDraftEpoch = draftEpoch;
   const sentPromptText = promptEl.value;
   const requestedModel = getSelectedRealModelId();
+  if (curEdit) {
+    pendingEditRestore.delete(targetChatId);
+    inFlightEditDrafts.set(targetChatId, {
+      editSpec: Object.assign({}, curEdit),
+      text: sentPromptText,
+      images: imgsCopy.slice()
+    });
+  }
   sendingPending = true;
   sendBtn.disabled = true;
   let chosenModel = "";
@@ -1394,6 +1450,7 @@ async function ensureModelLoaded(modelId){
     // R4 P0-3: Verify model readiness & target model BEFORE mutating/truncating chat history or persisting user msg!
     chosenModel = await ensureModelLoaded(requestedModel);
   } catch (e) {
+    if (curEdit) parkFailedEditDraft(targetChatId, curEdit.sessionId);
     sendingPending = false;
     sendBtn.disabled = false;
     stickyErrorBanner = true;
@@ -1403,6 +1460,7 @@ async function ensureModelLoaded(modelId){
   }
   // R5 P0-5 & R6 P1-1: Abort only if the user explicitly canceled this edit session while waiting for model load!
   if (curEdit && canceledEditSessions.has(curEdit.sessionId)){
+    clearSavedEditForChat(targetChatId, curEdit.sessionId);
     sendingPending = false;
     sendBtn.disabled = false;
     return;
@@ -1412,23 +1470,30 @@ async function ensureModelLoaded(modelId){
   try {
     commitRes = await withStoreLock(() => {
       const merged = mergeChats(chats, readStoredChats(), deletedTombstones, readDeletedTombstones());
-      chats = merged.chats.length ? merged.chats : [newChatObj()];
-      deletedTombstones = merged.deleted;
+      const baseChats = merged.chats.length ? merged.chats : [newChatObj()];
+      const baseDeleted = merged.deleted;
       if (curEdit && canceledEditSessions.has(curEdit.sessionId)){
+        chats = baseChats;
+        deletedTombstones = baseDeleted;
         return { ok: false, reason: "canceled" };
       }
-      const live = chats.find(x => x.id === targetChatId);
-      if (!live || isChatDeleted(targetChatId, live.updatedAt, deletedTombstones)){
+      const liveIdx = baseChats.findIndex(x => x.id === targetChatId);
+      const live = liveIdx >= 0 ? baseChats[liveIdx] : null;
+      if (!live || isChatDeleted(targetChatId, live.updatedAt, baseDeleted)){
+        chats = baseChats;
+        deletedTombstones = baseDeleted;
         if (!chats.some(x => x.id === activeChatId)) activeChatId = chats[0].id;
-        persistMergedChats();
+        persistMergedChats(chats, deletedTombstones);
         return { ok: false, reason: "chat_deleted" };
       }
       if (curEdit){
+        chats = baseChats;
+        deletedTombstones = baseDeleted;
         const mIdx = curEdit.msgId
           ? live.messages.findIndex(m => m && m.id === curEdit.msgId)
           : (curEdit.index >= 0 && curEdit.index < live.messages.length ? curEdit.index : -1);
         if (mIdx < 0){
-          persistMergedChats();
+          persistMergedChats(chats, deletedTombstones);
           return { ok: false, reason: "msg_deleted" };
         }
         // R4 P0-4: Abort edit if another tab added/changed messages after the edited message!
@@ -1437,7 +1502,7 @@ async function ensureModelLoaded(modelId){
         const tailChanged = expTailIds !== null &&
           (liveTailIds.length !== expTailIds.length || liveTailIds.some((id, i) => id !== expTailIds[i]));
         if (tailChanged){
-          persistMergedChats();
+          persistMergedChats(chats, deletedTombstones);
           return { ok: false, reason: "tail_changed" };
         }
         // R5 P0-4: Non-destructive edit — build outgoing snapshot WITHOUT truncating `live.messages` or clearing draft yet!
@@ -1446,13 +1511,27 @@ async function ensureModelLoaded(modelId){
         const startedAt = Math.max(Date.now(), Number(live.updatedAt) || 0);
         return { ok: true, isEdit: true, chatId: live.id, messages: editSnap, startedAt };
       }
-      if (!live.title) live.title = (text || "Image chat").slice(0, 34);
-      live.messages.push(userMsg);
-      touchChat(live);
-      const msgSnap = live.messages.map(m => Object.assign({}, m));
-      const startedAt = Math.max(Date.now(), Number(live.updatedAt) || 0);
-      persistMergedChats();
-      return { ok: true, isEdit: false, chatId: live.id, messages: msgSnap, startedAt };
+      // R7 P0-1: Build outgoing user question on a clone and require `persistMergedChats()` to succeed
+      // BEFORE clearing the composer or firing `/v1/chat/completions`!
+      const nextChat = Object.assign({}, live, {
+        title: live.title || (text || "Image chat").slice(0, 34),
+        messages: live.messages.concat([userMsg])
+      });
+      touchChat(nextChat);
+      const nextChats = baseChats.slice();
+      nextChats[liveIdx] = nextChat;
+      if (!persistMergedChats(nextChats, baseDeleted)){
+        chats = baseChats;
+        deletedTombstones = baseDeleted;
+        if (!chats.some(x => x.id === activeChatId)) activeChatId = chats[0].id;
+        return { ok: false, reason: "storage_full" };
+      }
+      chats = nextChats;
+      deletedTombstones = baseDeleted;
+      if (!chats.some(x => x.id === activeChatId)) activeChatId = chats[0].id;
+      const msgSnap = nextChat.messages.map(m => Object.assign({}, m));
+      const startedAt = Math.max(Date.now(), Number(nextChat.updatedAt) || 0);
+      return { ok: true, isEdit: false, chatId: nextChat.id, messages: msgSnap, startedAt };
     });
   } finally {
     sendingPending = false;
@@ -1460,7 +1539,11 @@ async function ensureModelLoaded(modelId){
   }
   if (!commitRes || !commitRes.ok){
     const r = commitRes ? commitRes.reason : "chat_deleted";
-    if (r !== "canceled"){
+    if (curEdit) {
+      if (r === "canceled" || r === "chat_deleted") clearSavedEditForChat(targetChatId, curEdit.sessionId);
+      else parkFailedEditDraft(targetChatId, curEdit.sessionId);
+    }
+    if (r !== "canceled" && r !== "storage_full"){
       stickyErrorBanner = true;
       const b = $("loadBanner");
       if (b){

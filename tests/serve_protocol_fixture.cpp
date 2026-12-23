@@ -11419,8 +11419,10 @@ void test_v040_usability_suite() {
                   html.find("const canceledEditSessions = new Set();") != std::string::npos &&
                   html.find("id=\"storageBanner\"") != std::string::npos &&
                   html.find("reason: \"storage_full\"") != std::string::npos &&
-                  html.find("if (editCommit){\n      if (!cleanComplete){") != std::string::npos,
-              "codex-r6 WebUI: edit cleanComplete, clone-first storage_full, canceledEditSessions & dedicated storageBanner present");
+                  html.find("if (editCommit){\n      if (!cleanComplete){") != std::string::npos &&
+                  html.find("const inFlightEditDrafts = new Map();") != std::string::npos &&
+                  html.find("function parkFailedEditDraft(") != std::string::npos,
+              "codex-r7 WebUI: edit cleanComplete, clone-first storage_full, canceledEditSessions, dedicated storageBanner & inFlightEditDrafts present");
         check(html.find("rIdx === nextIdx && rIdx === live.messages.length - 1") != std::string::npos,
               "codex-r3 P0-4: WebUI Regenerate refuses retroactive overwrite when follow-up turns exist");
         check(html.find("let loadedModel = targetId;") != std::string::npos &&
@@ -11835,6 +11837,152 @@ void test_v040_usability_suite() {
     }
 
     fs::remove_all(r6base, ec);
+  }
+
+  // 13. Codex Round 7 regression suite:
+  //     - P0-3: Corrupt `config.json` + valid `model.safetensors.index.json` (NO `manifest.json`) registers in `rejected_ds41`
+  //     - P0-4: Relative `--models-dir .` shares `compute_root_label()` across `list` and `rm` (preserves nested split shards)
+  //     - P0-5: Damaged DS41 discovered via additional root `--models-dir cache/org/repo` still refused on deletion
+  //     - P1-1: Missing shard referenced in `model.safetensors.index.json` `weight_map` neither servable nor deletable
+  //     - P1-2: `vx::ds41::resolve_deepseek_v41_paths()` on mixed dir (`core.vxds` + Qwen/DeepSeek-V3 `config.json` + `model.safetensors`) selects `SourceFormat::Vxds`!
+  {
+    const fs::path r7base = fs::temp_directory_path() / "vx_r7_regressions";
+    std::error_code ec;
+    fs::remove_all(r7base, ec);
+
+    // 13a. R7 P0-3: Corrupt/truncated `config.json` + valid index + shard WITHOUT `manifest.json` or `.vxds`
+    {
+      const fs::path cache = r7base / "p03_nomani_cache";
+      const fs::path dsdir = cache / "ds41";
+      const fs::path other = cache / "other";
+      fs::create_directories(dsdir, ec);
+      fs::create_directories(other, ec);
+
+      { std::ofstream f(dsdir / "config.json"); f << R"({"model_type":"deepseek_v41",)"; }
+      { std::ofstream f(dsdir / "model.safetensors.index.json"); f << R"({"weight_map":{"w":"model-00001-of-00001.safetensors"}})"; }
+      { std::ofstream f(dsdir / "model-00001-of-00001.safetensors"); f << "st-shard"; }
+      { std::ofstream f(other / "ds41.gguf"); f << "other-gguf"; }
+
+      std::string rm_id, rm_err;
+      check(!vx::serve::remove_cached_serve_model("ds41", rm_id, rm_err, cache) &&
+                fs::exists(other / "ds41.gguf"),
+            "codex-r7 P0-3: corrupt config.json + valid index without manifest.json refused before alias fallback (other/ds41.gguf preserved)");
+    }
+
+    // 13b. R7 P0-4: Relative `--models-dir .` from inside `mirror/` shares `compute_root_label()` with `list`!
+    {
+      const fs::path work = r7base / "p04_rel";
+      const fs::path mirror = work / "mirror";
+      const fs::path cache = work / "cache";
+      const fs::path nested = cache / "mirror";
+      fs::create_directories(mirror, ec);
+      fs::create_directories(nested, ec);
+
+      { std::ofstream f(mirror / "m.gguf"); f << "ext-m"; }
+      { std::ofstream f(cache / "m.gguf"); f << "cache-m"; }
+      { std::ofstream f(nested / "m-00001-of-00002.gguf"); f << "split1"; }
+      { std::ofstream f(nested / "m-00002-of-00002.gguf"); f << "split2"; }
+
+      const fs::path saved_cwd = fs::current_path(ec);
+      fs::current_path(mirror, ec);
+      const auto listed = vx::serve::list_cached_serve_models({fs::path(".")}, fs::path("../cache"));
+      bool has_mirror_m = false;
+      for (const auto& it : listed) {
+        if (it.id == "mirror/m") has_mirror_m = true;
+      }
+      // External mirror/m.gguf disappears, then `vx rm mirror/m --cache-dir ../cache --models-dir .` runs!
+      fs::remove(mirror / "m.gguf", ec);
+      std::string rm_id, rm_err;
+      const bool rm_ok = vx::serve::remove_cached_serve_model("mirror/m", rm_id, rm_err, fs::path("../cache"), {fs::path(".")});
+      fs::current_path(saved_cwd, ec);
+
+      check(has_mirror_m && !rm_ok &&
+                fs::exists(nested / "m-00001-of-00002.gguf") &&
+                fs::exists(nested / "m-00002-of-00002.gguf"),
+            "codex-r7 P0-4: relative '--models-dir .' resolves root label 'mirror' and protects nested cache/mirror split shards");
+    }
+
+    // 13c. R7 P0-5: Deep damaged DS41 discovered via additional root `--models-dir cache/org/repo` MUST be refused!
+    {
+      const fs::path cache = r7base / "p05_deep_cache";
+      const fs::path extra_root = cache / "org" / "repo";
+      const fs::path d_deep = extra_root / "ds41";
+      fs::create_directories(d_deep, ec);
+      { std::ofstream f(d_deep / "core.vxds"); f << "vxds-core-valid"; }
+      { std::ofstream f(d_deep / "tokenizer.json"); f << R"({"version":"1.0"})"; }
+      { std::ofstream f(d_deep / "config.json"); f << R"({"model_type":"deepseek_v41"})"; }
+      { std::ofstream f(d_deep / "model-00001-of-00002.safetensors"); f << "incomplete-st"; }
+
+      std::string rm_id, rm_err;
+      check(!vx::serve::remove_cached_serve_model("ds41", rm_id, rm_err, cache, {extra_root}) &&
+                fs::exists(d_deep / "core.vxds") &&
+                fs::exists(d_deep / "model-00001-of-00002.safetensors"),
+            "codex-r7 P0-5: damaged DS41 discovered via extra root cache/org/repo refused on rm and core.vxds preserved");
+    }
+
+    // 13d. R7 P1-1: Valid 2-shard `model.safetensors.index.json` missing shard 2 on disk -> NOT servable AND NOT deletable!
+    {
+      const fs::path cache = r7base / "p11_missing_shard";
+      const fs::path dsdir = cache / "ds_partial";
+      const fs::path other = cache / "other";
+      fs::create_directories(dsdir, ec);
+      fs::create_directories(other, ec);
+
+      { std::ofstream f(dsdir / "config.json"); f << R"({"model_type":"deepseek_v41"})"; }
+      { std::ofstream f(dsdir / "model.safetensors.index.json");
+        f << R"({"weight_map":{"a":"model-00001-of-00002.safetensors","b":"model-00002-of-00002.safetensors"}})"; }
+      { std::ofstream f(dsdir / "model-00001-of-00002.safetensors"); f << "only-shard-1"; }
+      { std::ofstream f(other / "ds_partial.gguf"); f << "other-partial"; }
+
+      const auto scanned = vx::serve::scan_serve_models_dirs({cache});
+      bool advertised = false;
+      for (const auto& b : scanned) {
+        if (b.model_id == "ds_partial") advertised = true;
+      }
+      std::string rm_id, rm_err;
+      check(!advertised &&
+                !vx::serve::remove_cached_serve_model("ds_partial", rm_id, rm_err, cache) &&
+                fs::exists(dsdir / "model-00001-of-00002.safetensors") &&
+                fs::exists(other / "ds_partial.gguf"),
+            "codex-r7 P1-1: 2-shard index missing shard 2 is NOT advertised as servable and refused safely on rm");
+    }
+
+    // 13e. R7 P1-2: Mixed dir (`core.vxds` + DS41 `manifest.json` + Qwen/DeepSeek-V3 `config.json` + `model.safetensors`)
+    //      resolves cleanly to `SourceFormat::Vxds` (`core.vxds`) in `vx::ds41::resolve_deepseek_v41_paths()`!
+    {
+      const fs::path d_qwen = r7base / "p12_qwen_mix";
+      const fs::path d_v3 = r7base / "p12_v3_mix";
+      fs::create_directories(d_qwen, ec);
+      fs::create_directories(d_v3, ec);
+
+      { std::ofstream f(d_qwen / "core.vxds"); f << "vxds-core"; }
+      { std::ofstream f(d_qwen / "manifest.json"); f << R"({"format":"deepseek_v41","version":1})"; }
+      { std::ofstream f(d_qwen / "config.json"); f << R"({"model_type":"qwen3_moe","_name_or_path":"D:/models/ds41"})"; }
+      { std::ofstream f(d_qwen / "model.safetensors"); f << "qwen-st"; }
+      { std::ofstream f(d_qwen / "tokenizer.json"); f << R"({"version":"1.0"})"; }
+
+      { std::ofstream f(d_v3 / "core.vxds"); f << "vxds-core"; }
+      { std::ofstream f(d_v3 / "manifest.json"); f << R"({"format":"deepseek_v41","version":1})"; }
+      { std::ofstream f(d_v3 / "config.json"); f << R"({"model_type":"deepseek_v3","architectures":["DeepseekV3ForCausalLM"]})"; }
+      { std::ofstream f(d_v3 / "model.safetensors"); f << "v3-st"; }
+      { std::ofstream f(d_v3 / "tokenizer.json"); f << R"({"version":"1.0"})"; }
+
+      vx::ds41::ResolvedDs41Paths rp_qwen, rp_v3;
+      std::string err_q, err_v3;
+      const vx::ds41::ResolveDs41Options core_only{false, false, false};
+      check(vx::ds41::resolve_deepseek_v41_paths(d_qwen, &rp_qwen, &err_q, core_only) &&
+                rp_qwen.format == vx::ds41::SourceFormat::Vxds &&
+                rp_qwen.core_paths.size() == 1 &&
+                rp_qwen.core_paths[0].filename() == "core.vxds",
+            "codex-r7 P1-2: mixed dir with Qwen config.json + model.safetensors resolves to SourceFormat::Vxds (core.vxds)");
+      check(vx::ds41::resolve_deepseek_v41_paths(d_v3, &rp_v3, &err_v3, core_only) &&
+                rp_v3.format == vx::ds41::SourceFormat::Vxds &&
+                rp_v3.core_paths.size() == 1 &&
+                rp_v3.core_paths[0].filename() == "core.vxds",
+            "codex-r7 P1-2: mixed dir with DeepSeek-V3 config.json + model.safetensors resolves to SourceFormat::Vxds (core.vxds)");
+    }
+
+    fs::remove_all(r7base, ec);
   }
 }
 
