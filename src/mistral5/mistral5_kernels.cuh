@@ -350,6 +350,9 @@ void launch_m5_moe_vtq_quant_act_from_f16(const __half* x_f16, VtqAct128* dst, i
 void launch_m5_moe_vtq_rot_f16_from_f16(const __half* x_f16, __half* dst_qp_f16, int n_rows, int K, cudaStream_t s);
 // Threshold nc >= min_nc for Volta Tensor Core cuBLAS VTQ prefill (env VX_M5_VTQ_CUBLAS_MIN_NC, default 48; 0 disables).
 int m5_vtq_cublas_min_nc();
+// Wave 6C-2.1: Optional opt-in threshold nc >= min_nc for Neuron-Major VTQ_NM W_dn cuBLAS prefill
+// (env VX_M5_VTQ_NM_CUBLAS_MIN_NC, default 0 = disabled, uses fused NM_QP HMMA; set >= 2 to opt in).
+int m5_vtq_nm_cublas_min_nc();
 // Volta Tensor Core cuBLAS VTQ Up/Down GEMM for ragged pad128 hot experts (zero extra weight VRAM; returns false on fallback).
 bool launch_m5_moe_vtq_cublas_up_f16(CublasCtx* cb, int vtype, const uint8_t* w_qp, int ff_e, int D_lat,
                                      const __half* z_rot_f16, const int32_t* d_cell_row_seg, int nc,
@@ -381,6 +384,8 @@ void launch_m5_moe_reduce_cells(const float* cell_out, const int* cell_row, int 
                                 const int* d_counts = nullptr);
 void launch_m5_moe_vtq_swizzle_raw_to_qp(int vtype, const uint8_t* d_raw, uint8_t* d_qp,
                                          int M, int K, cudaStream_t s);
+void launch_m5_moe_vtq_swizzle_nm_row(int vtype, const uint8_t* d_raw, uint8_t* d_nm_qp,
+                                      int n_rows, int D_lat, cudaStream_t s);
 void launch_m5_add_inplace(float* dst, const float* src, int64_t n, cudaStream_t s);
 void launch_m5_add_f16_inplace(float* dst, const __half* src, int64_t n, cudaStream_t s);
 

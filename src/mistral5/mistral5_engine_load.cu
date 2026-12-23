@@ -3143,7 +3143,7 @@ void Mistral5Engine::Impl::swizzle_experts_parallel(const gguf::ModelFiles& src_
       const int64_t rs_dn = static_cast<int64_t>(nb_dn) * quant::vtq::block_bytes(m.vtype_down);
       quant::vtq::pack_vtq_matrix_qp(m.vtype_up, su, rs_up, du, lff, nb_up);
       if (m.w_dn_neuron_major) {
-        std::memcpy(dd, sd, m.down_exp_bytes);
+        m5_pack_vtq_nm_to_qp_host(m.vtype_down, sd, dd, lff, D_lat >> 7);
       } else {
         quant::vtq::pack_vtq_matrix_qp(m.vtype_down, sd, rs_dn, dd, D_lat, nb_dn);
       }
@@ -3181,7 +3181,7 @@ void Mistral5Engine::Impl::swizzle_experts_list_parallel(const gguf::ModelFiles&
       const int64_t rs_dn = static_cast<int64_t>(nb_dn) * quant::vtq::block_bytes(m.vtype_down);
       quant::vtq::pack_vtq_matrix_qp(m.vtype_up, su, rs_up, du, ffe, nb_up);
       if (m.w_dn_neuron_major) {
-        std::memcpy(dd, sd, m.exp_dn_bytes_loc(le));
+        m5_pack_vtq_nm_to_qp_host(m.vtype_down, sd, dd, ffe, D_lat >> 7);
       } else {
         quant::vtq::pack_vtq_matrix_qp(m.vtype_down, sd, rs_dn, dd, D_lat, nb_dn);
       }

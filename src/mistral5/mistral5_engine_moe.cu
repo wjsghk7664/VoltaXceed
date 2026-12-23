@@ -50,7 +50,8 @@ void Mistral5Engine::Impl::start_promo_worker() {
                                   : (m.d_down_slab + static_cast<size_t>(job.vic_slot) * m.down_exp_bytes);
             kern::launch_m5_moe_vtq_swizzle_raw_to_qp(m.vtype_up, Rk.d_promo_raw_up, dst_up, ffe, D_lat, Rk.promo_stream);
             if (m.w_dn_neuron_major) {
-              ce = cudaMemcpyAsync(dst_dn, Rk.d_promo_raw_down, db, cudaMemcpyDeviceToDevice, Rk.promo_stream);
+              kern::launch_m5_moe_vtq_swizzle_nm_row(m.vtype_down, Rk.d_promo_raw_down, dst_dn, ffe, D_lat, Rk.promo_stream);
+              ce = cudaGetLastError();
             } else {
               kern::launch_m5_moe_vtq_swizzle_raw_to_qp(m.vtype_down, Rk.d_promo_raw_down, dst_dn, D_lat, ffe, Rk.promo_stream);
               ce = cudaGetLastError();
@@ -2282,19 +2283,52 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
     const bool use_pf_f16 = rank_pf_f16[Rk.rank];
     const int cublas_min_nc = use_pf_f16 ? kern::m5_vtq_cublas_min_nc() : 0;
     const bool split_cublas = use_pf_f16 && (cublas_min_nc > 0) && Rk.cublas.usable;
+    const int nm_cublas_min_nc =
+        (!det_reduce && !cfg.exact_mode && m.w_dn_neuron_major && Rk.cublas.usable && (use_pf_f16 || R >= 16))
+            ? kern::m5_vtq_nm_cublas_min_nc()
+            : 0;
     const void* z_act = cfg.exact_mode ? static_cast<const void*>(Rk.d_z_rot_f32)
                                        : static_cast<const void*>(Rk.d_z_xq);
     const int32_t* d_g_ff = m.is_ragged ? Rk.d_exp_ff_active : nullptr;
     const int32_t* d_c_nb = m.is_ragged ? Rk.d_exp_cell_nb : nullptr;
 
-    auto run_sub_batch = [&](int sub_ng, int sub_cells, int n_cold, int mp) {
+    auto run_nm_cublas_one = [&](int k, int mp) {
+      const int c_off = Rk.h_exp_starts[mp][k];
+      const int nc = Rk.h_exp_starts[mp][k + 1] - c_off;
+      const int ff_e = m.is_ragged ? Rk.h_exp_ff_active[mp][k] : lff;
+      const auto* w_dn = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(Rk.h_exp_ptrs_down[mp][k]));
+      int done_cells = 0;
+      if (!kern::launch_m5_moe_vtq_nm_cublas_down_f16(
+              &Rk.cublas, m.vtype_down, w_dn, ff_e, D_lat,
+              Rk.d_exp_h + static_cast<size_t>(c_off) * static_cast<size_t>(lff), lff, clamp_c,
+              Rk.d_exp_cell_row + c_off, Rk.d_exp_cell_w + c_off, nc, Rk.d_ar_buf, Rk.stream, &done_cells)) {
+        if (done_cells < nc) {
+          const int32_t* fb_starts = Rk.d_exp_starts + k;
+          if (done_cells > 0) {
+            if (Rk.cublas.d_fallback_starts) {
+              kern::launch_m5_set_i32_pair(Rk.cublas.d_fallback_starts, c_off + done_cells, c_off + nc, Rk.stream);
+              fb_starts = Rk.cublas.d_fallback_starts;
+            } else {
+              kern::launch_m5_set_i32_pair(Rk.d_exp_starts + k, c_off + done_cells, c_off + nc, Rk.stream);
+            }
+          }
+          kern::launch_m5_moe_vtq_nm_down(m.vtype_down, 1, lff, D_lat, clamp_c, true,
+                                          Rk.d_exp_ptrs_down + k, fb_starts,
+                                          Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+                                          Rk.d_exp_h, Rk.d_ar_buf, Rk.stream, nullptr, false,
+                                          d_g_ff ? (d_g_ff + k) : nullptr);
+        }
+      }
+    };
+
+    auto run_sub_batch = [&](int sub_ng, int sub_cells, int n_mid, int n_cold_up, int mp) {
       if (use_pf_f16) {
-        if (n_cold > 0) {
-          kern::launch_m5_moe_vtq_up_f16(m.vtype_up, n_cold, D_lat, lff,
+        if (n_cold_up > 0) {
+          kern::launch_m5_moe_vtq_up_f16(m.vtype_up, n_cold_up, D_lat, lff,
                                          Rk.d_exp_ptrs_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
                                          Rk.d_z_rot_f16, Rk.d_exp_h, Rk.stream, nullptr, d_g_ff);
         }
-        for (int k = n_cold; k < sub_ng; ++k) {
+        for (int k = n_cold_up; k < sub_ng; ++k) {
           const int c_off = Rk.h_exp_starts[mp][k];
           const int nc = Rk.h_exp_starts[mp][k + 1] - c_off;
           const int ff_e = m.is_ragged ? Rk.h_exp_ff_active[mp][k] : lff;
@@ -2310,33 +2344,31 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
           }
         }
         if (m.w_dn_neuron_major) {
-          if (n_cold > 0) {
-            kern::launch_m5_moe_vtq_nm_down(m.vtype_down, n_cold, lff, D_lat, clamp_c, true,
-                                            Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+          if (nm_cublas_min_nc == 0) {
+            // Default: dispatch ALL sub_ng experts (cold + hot W_up) in ONE batched fused NM_QP HMMA launch!
+            kern::launch_m5_moe_vtq_nm_down(m.vtype_down, sub_ng, lff, D_lat, clamp_c, true,
+                                            Rk.d_exp_ptrs_down, Rk.d_exp_starts,
+                                            Rk.d_exp_cell_row, Rk.d_exp_cell_w,
                                             Rk.d_exp_h, Rk.d_ar_buf, Rk.stream, nullptr, false, d_g_ff);
-          }
-          for (int k = n_cold; k < sub_ng; ++k) {
-            const int c_off = Rk.h_exp_starts[mp][k];
-            const int nc = Rk.h_exp_starts[mp][k + 1] - c_off;
-            const int ff_e = m.is_ragged ? Rk.h_exp_ff_active[mp][k] : lff;
-            const auto* w_dn = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(Rk.h_exp_ptrs_down[mp][k]));
-            int done_cells = 0;
-            if (!kern::launch_m5_moe_vtq_nm_cublas_down_f16(
-                    &Rk.cublas, m.vtype_down, w_dn, ff_e, D_lat,
-                    Rk.d_exp_h + static_cast<size_t>(c_off) * static_cast<size_t>(lff), lff, clamp_c,
-                    Rk.d_exp_cell_row + c_off, Rk.d_exp_cell_w + c_off, nc, Rk.d_ar_buf, Rk.stream, &done_cells)) {
-              if (done_cells < nc) {
-                const int32_t* fb_starts = Rk.d_exp_starts + k;
-                if (done_cells > 0) {
-                  if (Rk.cublas.d_fallback_starts) {
-                    kern::launch_m5_set_i32_pair(Rk.cublas.d_fallback_starts, c_off + done_cells, c_off + nc, Rk.stream);
-                    fb_starts = Rk.cublas.d_fallback_starts;
-                  } else {
-                    kern::launch_m5_set_i32_pair(Rk.d_exp_starts + k, c_off + done_cells, c_off + nc, Rk.stream);
-                  }
-                }
+          } else {
+            const int n_dn_cold = n_cold_up - n_mid;
+            if (n_dn_cold > 0) {
+              kern::launch_m5_moe_vtq_nm_down(m.vtype_down, n_dn_cold, lff, D_lat, clamp_c, true,
+                                              Rk.d_exp_ptrs_down + n_mid, Rk.d_exp_starts + n_mid,
+                                              Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+                                              Rk.d_exp_h, Rk.d_ar_buf, Rk.stream, nullptr, false,
+                                              d_g_ff ? (d_g_ff + n_mid) : nullptr);
+            }
+            for (int k = 0; k < n_mid; ++k) {
+              run_nm_cublas_one(k, mp);
+            }
+            for (int k = n_cold_up; k < sub_ng; ++k) {
+              const int nc = Rk.h_exp_starts[mp][k + 1] - Rk.h_exp_starts[mp][k];
+              if (nc >= nm_cublas_min_nc) {
+                run_nm_cublas_one(k, mp);
+              } else {
                 kern::launch_m5_moe_vtq_nm_down(m.vtype_down, 1, lff, D_lat, clamp_c, true,
-                                                Rk.d_exp_ptrs_down + k, fb_starts,
+                                                Rk.d_exp_ptrs_down + k, Rk.d_exp_starts + k,
                                                 Rk.d_exp_cell_row, Rk.d_exp_cell_w,
                                                 Rk.d_exp_h, Rk.d_ar_buf, Rk.stream, nullptr, false,
                                                 d_g_ff ? (d_g_ff + k) : nullptr);
@@ -2347,12 +2379,12 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
         }
         kern::launch_m5_moe_vtq_rot_f16(Rk.d_exp_h, Rk.d_exp_h_rot_f16, sub_cells, lff, true, clamp_c,
                                         Rk.stream, nullptr, d_c_nb);
-        if (n_cold > 0) {
-          kern::launch_m5_moe_vtq_down_f16(m.vtype_down, n_cold, lff, D_lat, true,
+        if (n_cold_up > 0) {
+          kern::launch_m5_moe_vtq_down_f16(m.vtype_down, n_cold_up, lff, D_lat, true,
                                            Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
                                            Rk.d_exp_h_rot_f16, Rk.d_ar_buf, Rk.stream, nullptr, d_g_ff);
         }
-        for (int k = n_cold; k < sub_ng; ++k) {
+        for (int k = n_cold_up; k < sub_ng; ++k) {
           const int c_off = Rk.h_exp_starts[mp][k];
           const int nc = Rk.h_exp_starts[mp][k + 1] - c_off;
           const int ff_e = m.is_ragged ? Rk.h_exp_ff_active[mp][k] : lff;
@@ -2393,9 +2425,17 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
           kern::launch_m5_moe_reduce_cells(Rk.d_exp_cell_out, Rk.d_exp_cell_row, sub_cells, R, D_lat,
                                            Rk.d_ar_buf, Rk.stream);
         } else {
-          kern::launch_m5_moe_vtq_nm_down(m.vtype_down, sub_ng, lff, D_lat, clamp_c, true,
-                                          Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
-                                          Rk.d_exp_h, Rk.d_ar_buf, Rk.stream, nullptr, decode_fast, d_g_ff);
+          const int n_dn_cold = sub_ng - n_mid;
+          if (n_dn_cold > 0) {
+            kern::launch_m5_moe_vtq_nm_down(m.vtype_down, n_dn_cold, lff, D_lat, clamp_c, true,
+                                            Rk.d_exp_ptrs_down + n_mid, Rk.d_exp_starts + n_mid,
+                                            Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+                                            Rk.d_exp_h, Rk.d_ar_buf, Rk.stream, nullptr, decode_fast,
+                                            d_g_ff ? (d_g_ff + n_mid) : nullptr);
+          }
+          for (int k = 0; k < n_mid; ++k) {
+            run_nm_cublas_one(k, mp);
+          }
         }
       } else {
         const void* h_act = nullptr;
@@ -2460,8 +2500,11 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
           }
           VX_CK(cudaEventRecord(Rk.meta_done[mp], Rk.stream));
           Rk.meta_inflight[mp] = true;
-          const int n_cold = (split_cublas && cn >= cublas_min_nc) ? 0 : 1;
-          run_sub_batch(1, cn, n_cold, mp);
+          const bool hot_up = split_cublas && cn >= cublas_min_nc;
+          const bool hot_dn_mid = !hot_up && (nm_cublas_min_nc > 0) && (cn >= nm_cublas_min_nc);
+          const int n_mid = hot_dn_mid ? 1 : 0;
+          const int n_cold_up = hot_up ? 0 : 1;
+          run_sub_batch(1, cn, n_mid, n_cold_up, mp);
         }
         g0 = g0 + 1;
         continue;
@@ -2477,20 +2520,42 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
       }
 
       int out_ng = sub_ng;
-      int n_cold = sub_ng;
-      if (use_pf_f16 && !det_reduce) {
-        // Wave 3.4 + Wave 6B Rank #8: Zero-alloc persistent packing workspace; split cold experts with cn > 32
-        // into balanced <=32-cell virtual groups and sort in LPT order to eliminate tail-wave stragglers!
+      int n_mid = 0;
+      int n_cold_up = sub_ng;
+      if ((use_pf_f16 || nm_cublas_min_nc > 0) && !det_reduce) {
+        // Wave 3.4 + Wave 6B Rank #8 + Wave 6C-2.1: Zero-alloc persistent packing workspace.
+        // Decouples W_dn VTQ_NM cuBLAS cutoff (default 8) from W_up Quadpair cuBLAS cutoff (default 48)
+        // while preserving heaviest-first LPT order across [mid (8..47) | cold (1..7)] for W_up!
+        s3_vtq_mid.clear();
         s3_vtq_cold.clear();
         s3_vtq_hot.clear();
-        int extra_budget = std::max(0, E - sub_ng);
+        int extra_budget = use_pf_f16 ? std::max(0, E - sub_ng) : 0;
         for (int g = g0; g < g1; ++g) {
           const int s0 = starts[static_cast<size_t>(g)];
           const int cn = starts[static_cast<size_t>(g + 1)] - s0;
           const int ff_e = m.is_ragged ? g_ff_vec[static_cast<size_t>(g)] : lff;
           if (split_cublas && cn >= cublas_min_nc) {
             s3_vtq_hot.push_back({g, 0, s0, cn, ff_e});
-          } else if (cn > 32 && extra_budget > 0) {
+          } else if (nm_cublas_min_nc > 0 && cn >= nm_cublas_min_nc) {
+            if (use_pf_f16 && cn > 32 && extra_budget > 0) {
+              const int n_chunks = std::min((cn + 31) / 32, 1 + extra_budget);
+              if (cn / n_chunks >= nm_cublas_min_nc) {
+                extra_budget -= (n_chunks - 1);
+                const int base_sz = cn / n_chunks;
+                const int rem_sz = cn % n_chunks;
+                int cur_s = s0;
+                for (int ci = 0; ci < n_chunks; ++ci) {
+                  const int csz = base_sz + (ci < rem_sz ? 1 : 0);
+                  s3_vtq_mid.push_back({g, 0, cur_s, csz, ff_e});
+                  cur_s += csz;
+                }
+              } else {
+                s3_vtq_mid.push_back({g, 0, s0, cn, ff_e});
+              }
+            } else {
+              s3_vtq_mid.push_back({g, 0, s0, cn, ff_e});
+            }
+          } else if (use_pf_f16 && cn > 32 && extra_budget > 0) {
             const int n_chunks = std::min((cn + 31) / 32, 1 + extra_budget);
             extra_budget -= (n_chunks - 1);
             const int base_sz = cn / n_chunks;
@@ -2505,15 +2570,18 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
             s3_vtq_cold.push_back({g, 0, s0, cn, ff_e});
           }
         }
-        std::sort(s3_vtq_cold.begin(), s3_vtq_cold.end(), [](const VtqPackItem& a, const VtqPackItem& b) {
+        auto lpt_cmp = [](const VtqPackItem& a, const VtqPackItem& b) {
           const int64_t wa = static_cast<int64_t>(a.ff) * static_cast<int64_t>((a.nc + 7) >> 3);
           const int64_t wb = static_cast<int64_t>(b.ff) * static_cast<int64_t>((b.nc + 7) >> 3);
           if (wa != wb) return wa > wb;
           if (a.nc != b.nc) return a.nc > b.nc;
           return a.le < b.le;
-        });
-        n_cold = static_cast<int>(s3_vtq_cold.size());
-        out_ng = n_cold + static_cast<int>(s3_vtq_hot.size());
+        };
+        if (s3_vtq_mid.size() > 1) std::sort(s3_vtq_mid.begin(), s3_vtq_mid.end(), lpt_cmp);
+        if (use_pf_f16 && s3_vtq_cold.size() > 1) std::sort(s3_vtq_cold.begin(), s3_vtq_cold.end(), lpt_cmp);
+        n_mid = static_cast<int>(s3_vtq_mid.size());
+        n_cold_up = n_mid + static_cast<int>(s3_vtq_cold.size());
+        out_ng = n_cold_up + static_cast<int>(s3_vtq_hot.size());
         int dst_k = 0;
         int cpos = 0;
         Rk.h_exp_starts[mp][0] = 0;
@@ -2531,6 +2599,7 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
           ++dst_k;
           Rk.h_exp_starts[mp][dst_k] = cpos;
         };
+        for (const auto& it : s3_vtq_mid) emit_item(it);
         for (const auto& it : s3_vtq_cold) emit_item(it);
         for (const auto& it : s3_vtq_hot) emit_item(it);
       } else {
@@ -2564,7 +2633,7 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
       VX_CK(cudaEventRecord(Rk.meta_done[mp], Rk.stream));
       Rk.meta_inflight[mp] = true;
 
-      run_sub_batch(out_ng, sub_cells, n_cold, mp);
+      run_sub_batch(out_ng, sub_cells, n_mid, n_cold_up, mp);
       g0 = g1;
     }
   };
@@ -3207,10 +3276,9 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
             const uint8_t* sd = Rk.d_stage_raw_down[b] + s3_st_dn_off[static_cast<size_t>(k)];
             uint8_t* du = Rk.d_stage_up[b] + s3_st_up_off[static_cast<size_t>(k)];
             uint8_t* dd = Rk.d_stage_down[b] + s3_st_dn_off[static_cast<size_t>(k)];
-          kern::launch_m5_moe_vtq_swizzle_raw_to_qp(m.vtype_up, su, du, ffe, D_lat, Rk.stream);
+            kern::launch_m5_moe_vtq_swizzle_raw_to_qp(m.vtype_up, su, du, ffe, D_lat, Rk.stream);
             if (m.w_dn_neuron_major) {
-              const size_t db_k = static_cast<size_t>(ffe >> 7) * m.dn_blk_bytes;
-              VX_CK(cudaMemcpyAsync(dd, sd, db_k, cudaMemcpyDeviceToDevice, Rk.stream));
+              kern::launch_m5_moe_vtq_swizzle_nm_row(m.vtype_down, sd, dd, ffe, D_lat, Rk.stream);
             } else {
               kern::launch_m5_moe_vtq_swizzle_raw_to_qp(m.vtype_down, sd, dd, D_lat, ffe, Rk.stream);
             }
@@ -3254,7 +3322,7 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
             uint8_t* dd = Rk.d_stage_down[b] + static_cast<size_t>(k) * m.down_exp_bytes;
             kern::launch_m5_moe_vtq_swizzle_raw_to_qp(m.vtype_up, su, du, lff, D_lat, Rk.stream);
             if (m.w_dn_neuron_major) {
-              VX_CK(cudaMemcpyAsync(dd, sd, m.down_exp_bytes, cudaMemcpyDeviceToDevice, Rk.stream));
+              kern::launch_m5_moe_vtq_swizzle_nm_row(m.vtype_down, sd, dd, lff, D_lat, Rk.stream);
             } else {
               kern::launch_m5_moe_vtq_swizzle_raw_to_qp(m.vtype_down, sd, dd, D_lat, lff, Rk.stream);
             }

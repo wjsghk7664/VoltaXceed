@@ -1309,6 +1309,7 @@ struct Mistral5Engine::Impl {
     int ff = 0;
   };
   std::vector<VtqPackItem> s3_vtq_cold;
+  std::vector<VtqPackItem> s3_vtq_mid;
   std::vector<VtqPackItem> s3_vtq_hot;
   std::vector<int> s3_rank_res_les[kMaxWorld];
   std::vector<int> s3_rank_off_les[kMaxWorld];

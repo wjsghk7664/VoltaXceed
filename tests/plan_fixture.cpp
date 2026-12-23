@@ -14128,11 +14128,43 @@ int main(int argc, char** argv) {
         check(m5_vtq_nm_down_exp_bytes(50, 0, 1536) == 0ULL &&
                   m5_vtq_nm_down_exp_bytes(50, 100, 1536) == 0ULL &&
                   m5_vtq_nm_choose_ks(4096, 24, false, true) == 1 &&
-                  m5_vtq_nm_choose_ks(4096, 24, true, true) == 4 &&
-                  m5_vtq_nm_choose_ks(1024, 24, true, true) == 2 &&
+                  m5_vtq_nm_choose_ks(4096, 16, true, true) == 20 &&
+                  m5_vtq_nm_choose_ks(4096, 24, true, true) == 10 &&
+                  m5_vtq_nm_choose_ks(1024, 24, true, true) == 5 &&
                   m5_vtq_nm_choose_ks(4096, 128, true, false) == 1 &&
+                  m5_vtq_nm_choose_ks(4096, 8, true, false) == 10 &&
+                  m5_vtq_nm_choose_ks(4096, 16, true, false) == 5 &&
                   m5_vtq_nm_choose_ks(4096, 32, true, false) == 2,
-              "PASS 75A: VTQ_NM byte-size guards and Split-N KS policy verified");
+              "PASS 75A: VTQ_NM byte-size guards and NM_QP Split-N KS policy verified");
+
+        // 75D: Load-time NM_QP SoA-per-row layout exact 0 B overhead + bit-exact host pack/unpack round-trip
+        //      across ALL 6 tiers T2..T5 and nb_out in {3, 6 (D_lat=768), 12 (D_lat=1536)}!
+        {
+          const int test_nbs[3] = {3, 6, 12};
+          uint32_t r_nm = 0x13579BDFu;
+          for (int vt : all_vt) {
+            const size_t bb = static_cast<size_t>(block_bytes(vt));
+            for (int nb : test_nbs) {
+              const auto lay = m5_vtq_nm_qp_row_layout(vt, nb);
+              check(lay.row_bytes == static_cast<size_t>(nb) * bb && lay.d_off + static_cast<size_t>(nb) * 2ULL == lay.row_bytes,
+                    "PASS 75D: NM_QP row_bytes == nb_out * block_bytes (0 B extra VRAM)");
+              if (nb == 12) {
+                check((lay.row_bytes % 8ULL) == 0ULL && (lay.p0_off % 8ULL) == 0ULL && (lay.p1_off % 8ULL) == 0ULL,
+                      "PASS 75D: D_lat=1536 (nb=12) NM_QP planes and rows are 8B-aligned for LDG.E.64");
+              }
+              constexpr int kRows = 7;
+              std::vector<uint8_t> raw(static_cast<size_t>(kRows) * lay.row_bytes);
+              for (uint8_t& b : raw) {
+                r_nm ^= r_nm << 13; r_nm ^= r_nm >> 17; r_nm ^= r_nm << 5;
+                b = static_cast<uint8_t>(r_nm & 0xFFu);
+              }
+              std::vector<uint8_t> qp(raw.size(), 0u), back(raw.size(), 0u);
+              m5_pack_vtq_nm_to_qp_host(vt, raw.data(), qp.data(), kRows, nb);
+              m5_unpack_vtq_nm_qp_to_canon_host(vt, qp.data(), back.data(), kRows, nb);
+              check(back == raw, "PASS 75D: NM_QP pack <-> unpack is 100% bit-exact lossless across T2..T5 & nb=3,6,12");
+            }
+          }
+        }
       }
 
       // 75B: Exact WHT-domain linearity identity across ALL 6 VTQ types (T2..T5), D_lat=1536, 50% ReLU^2 sparsity:

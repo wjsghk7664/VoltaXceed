@@ -11452,6 +11452,16 @@ int m5_vtq_cublas_min_nc() {
   return kVal;
 }
 
+int m5_vtq_nm_cublas_min_nc() {
+  static const int kVal = []() -> int {
+    const char* e = std::getenv("VX_M5_VTQ_NM_CUBLAS_MIN_NC");
+    if (!e || !*e) return 0;  // Wave 6C-2.1: default 0 (fused NM_QP HMMA is 3-6x faster than NM_cuBLAS on nc<=64!)
+    const int v = std::atoi(e);
+    return (v <= 0) ? 0 : std::clamp(v, 2, 4096);
+  }();
+  return kVal;
+}
+
 static bool m5_vtq_cublas_ensure_w_f16(CublasCtx& cb, size_t want_elems, cudaStream_t s) {
   constexpr size_t kMaxElems = 32ULL * 1024ULL * 1024ULL;     // 64 MB cap
   constexpr size_t kShrinkFloor = 4ULL * 1024ULL * 1024ULL;   // 8 MB shrink floor for large requests
@@ -11811,6 +11821,11 @@ void launch_m5_moe_reduce_cells(const float* cell_out, const int* cell_row, int 
 void launch_m5_moe_vtq_swizzle_raw_to_qp(int vtype, const uint8_t* d_raw, uint8_t* d_qp,
                                          int M, int K, cudaStream_t s) {
   vx::mistral5::vtq::launch_m5_vtq_swizzle_raw_to_qp(vtype, d_raw, d_qp, M, K, s);
+}
+
+void launch_m5_moe_vtq_swizzle_nm_row(int vtype, const uint8_t* d_raw, uint8_t* d_nm_qp,
+                                      int n_rows, int D_lat, cudaStream_t s) {
+  vx::mistral5::vtq::launch_m5_vtq_swizzle_nm_row(vtype, d_raw, d_nm_qp, n_rows, D_lat, s);
 }
 
 void launch_m5_add_inplace(float* dst, const float* src, int64_t n, cudaStream_t s) {

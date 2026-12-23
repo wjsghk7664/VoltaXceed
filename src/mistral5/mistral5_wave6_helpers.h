@@ -554,14 +554,152 @@ inline float m5_clamped_relu2_host(float x, float clamp_c) noexcept {
   return x * x;
 }
 
-// Pure-host Split-N grid.z chooser for m5_vtq_nm_down_sparse_kernel:
+// ---- Wave 6C-2.1: Load-Time NM_QP Neuron-Row SoA Layout (0 B Extra VRAM, Zero Disk Reconversion!) ----
+//
+// For a Neuron-Major W_dn row of `nb_out = D_lat / 128` blocks (`S = 4 * nb_out` slices, `s = bo * 4 + q`):
+//   T2   (64, BB=34): lo[S] (u64) | d[B] (u16)                                    = 8S + 2B = 34B
+//   T2P5 (65, BB=42): lo[S] (u64) | hp[S] (u16) | d[B] (u16)                      = 10S + 2B = 42B
+//   T3   (66, BB=50): lo[S] (u64) | hi[S] (u32) | d[B] (u16)                      = 12S + 2B = 50B
+//   T3P5 (67, BB=58): lo[S] (u64) | mid[S] (u32) | hp[S] (u16) | d[B] (u16)       = 14S + 2B = 58B
+//   T4   (68, BB=66): w01[S] (u64) | w23[S] (u64) | d[B] (u16)                    = 16S + 2B = 66B
+//   T5   (69, BB=82): w01[S] (u64) | w23[S] (u64) | hp[S] (u32) | d[B] (u16)      = 20S + 2B = 82B
+// For D_lat=1536 (B=12, S=48): row_bytes in {408,504,600,696,792,984} (ALL 8B-aligned!),
+// and 16 contiguous slices (4 blocks) of lo/w01/w23 = EXACTLY 128 B (1 full Volta HBM2 cache line)!
+struct M5VtqNmQpRowLayout {
+  size_t p0_off = 0;     // lo[S] (T2..T3P5) or w01[S] (T4..T5), 8 bytes/slice
+  size_t p1_off = 0;     // hp[S] (T2P5), hi/mid[S] (T3/T3P5), w23[S] (T4/T5); 0 if unused (T2)
+  size_t p2_off = 0;     // hp[S] (T3P5 u16, T5 u32); 0 if unused
+  size_t d_off = 0;      // d[nb_out] (u16 FP16 scales)
+  size_t row_bytes = 0;  // == nb_out * block_bytes(vtype) (exact 0 B overhead!)
+};
+
+inline constexpr M5VtqNmQpRowLayout m5_vtq_nm_qp_row_layout(int vtype, int nb_out) noexcept {
+  if (nb_out <= 0) return {};
+  const size_t B = static_cast<size_t>(nb_out);
+  const size_t S = B * 4ULL;
+  switch (vtype) {
+    case 64:  // kVTQ_T2 (34 B/blk)
+      return {0ULL, 0ULL, 0ULL, 8ULL * S, 8ULL * S + 2ULL * B};
+    case 65:  // kVTQ_T2P5 (42 B/blk)
+      return {0ULL, 8ULL * S, 0ULL, 10ULL * S, 10ULL * S + 2ULL * B};
+    case 66:  // kVTQ_T3 (50 B/blk)
+      return {0ULL, 8ULL * S, 0ULL, 12ULL * S, 12ULL * S + 2ULL * B};
+    case 67:  // kVTQ_T3P5 (58 B/blk)
+      return {0ULL, 8ULL * S, 12ULL * S, 14ULL * S, 14ULL * S + 2ULL * B};
+    case 68:  // kVTQ_T4 (66 B/blk)
+      return {0ULL, 8ULL * S, 0ULL, 16ULL * S, 16ULL * S + 2ULL * B};
+    case 69:  // kVTQ_T5 (82 B/blk)
+      return {0ULL, 8ULL * S, 16ULL * S, 20ULL * S, 20ULL * S + 2ULL * B};
+    default:
+      return {};
+  }
+}
+
+// Host-side canonical VTQ_NM [n_rows, nb_out] -> NM_QP SoA-per-row packer (0 B extra memory, bit-exact).
+inline void m5_pack_vtq_nm_to_qp_host(int vtype, const uint8_t* src, uint8_t* dst,
+                                      int n_rows, int nb_out) noexcept {
+  if (n_rows <= 0 || nb_out <= 0) return;
+  const M5VtqNmQpRowLayout lay = m5_vtq_nm_qp_row_layout(vtype, nb_out);
+  if (lay.row_bytes == 0ULL) return;
+  const size_t bb = lay.row_bytes / static_cast<size_t>(nb_out);
+  for (int r = 0; r < n_rows; ++r) {
+    const uint8_t* srow = src + static_cast<size_t>(r) * lay.row_bytes;
+    uint8_t* drow = dst + static_cast<size_t>(r) * lay.row_bytes;
+    uint8_t* dp0 = drow + lay.p0_off;
+    uint8_t* dp1 = drow + lay.p1_off;
+    uint8_t* dp2 = drow + lay.p2_off;
+    uint8_t* dd  = drow + lay.d_off;
+    for (int bo = 0; bo < nb_out; ++bo) {
+      const uint8_t* blk = srow + static_cast<size_t>(bo) * bb;
+      std::memcpy(dd + static_cast<size_t>(bo) * 2ULL, blk, 2ULL);
+      const uint8_t* pay = blk + 2ULL;
+      for (int q = 0; q < 4; ++q) {
+        const size_t s = static_cast<size_t>(bo) * 4ULL + static_cast<size_t>(q);
+        if (vtype == 64) {  // T2
+          std::memcpy(dp0 + s * 8ULL, pay + static_cast<size_t>(q) * 8ULL, 8ULL);
+        } else if (vtype == 65) {  // T2P5
+          std::memcpy(dp0 + s * 8ULL, pay + static_cast<size_t>(q) * 8ULL, 8ULL);
+          std::memcpy(dp1 + s * 2ULL, pay + 32ULL + static_cast<size_t>(q) * 2ULL, 2ULL);
+        } else if (vtype == 66) {  // T3
+          std::memcpy(dp0 + s * 8ULL, pay + static_cast<size_t>(q) * 8ULL, 8ULL);
+          std::memcpy(dp1 + s * 4ULL, pay + 32ULL + static_cast<size_t>(q) * 4ULL, 4ULL);
+        } else if (vtype == 67) {  // T3P5
+          std::memcpy(dp0 + s * 8ULL, pay + static_cast<size_t>(q) * 8ULL, 8ULL);
+          std::memcpy(dp1 + s * 4ULL, pay + 32ULL + static_cast<size_t>(q) * 4ULL, 4ULL);
+          std::memcpy(dp2 + s * 2ULL, pay + 48ULL + static_cast<size_t>(q) * 2ULL, 2ULL);
+        } else if (vtype == 68) {  // T4
+          std::memcpy(dp0 + s * 8ULL, pay + static_cast<size_t>(q) * 16ULL, 8ULL);
+          std::memcpy(dp1 + s * 8ULL, pay + static_cast<size_t>(q) * 16ULL + 8ULL, 8ULL);
+        } else {  // T5
+          std::memcpy(dp0 + s * 8ULL, pay + static_cast<size_t>(q) * 16ULL, 8ULL);
+          std::memcpy(dp1 + s * 8ULL, pay + static_cast<size_t>(q) * 16ULL + 8ULL, 8ULL);
+          std::memcpy(dp2 + s * 4ULL, pay + 64ULL + static_cast<size_t>(q) * 4ULL, 4ULL);
+        }
+      }
+    }
+  }
+}
+
+// Host-side inverse NM_QP -> canonical VTQ_NM unpacker (for exact round-trip verification in unit tests).
+inline void m5_unpack_vtq_nm_qp_to_canon_host(int vtype, const uint8_t* src, uint8_t* dst,
+                                              int n_rows, int nb_out) noexcept {
+  if (n_rows <= 0 || nb_out <= 0) return;
+  const M5VtqNmQpRowLayout lay = m5_vtq_nm_qp_row_layout(vtype, nb_out);
+  if (lay.row_bytes == 0ULL) return;
+  const size_t bb = lay.row_bytes / static_cast<size_t>(nb_out);
+  for (int r = 0; r < n_rows; ++r) {
+    const uint8_t* srow = src + static_cast<size_t>(r) * lay.row_bytes;
+    uint8_t* drow = dst + static_cast<size_t>(r) * lay.row_bytes;
+    const uint8_t* sp0 = srow + lay.p0_off;
+    const uint8_t* sp1 = srow + lay.p1_off;
+    const uint8_t* sp2 = srow + lay.p2_off;
+    const uint8_t* sd  = srow + lay.d_off;
+    for (int bo = 0; bo < nb_out; ++bo) {
+      uint8_t* blk = drow + static_cast<size_t>(bo) * bb;
+      std::memcpy(blk, sd + static_cast<size_t>(bo) * 2ULL, 2ULL);
+      uint8_t* pay = blk + 2ULL;
+      for (int q = 0; q < 4; ++q) {
+        const size_t s = static_cast<size_t>(bo) * 4ULL + static_cast<size_t>(q);
+        if (vtype == 64) {  // T2
+          std::memcpy(pay + static_cast<size_t>(q) * 8ULL, sp0 + s * 8ULL, 8ULL);
+        } else if (vtype == 65) {  // T2P5
+          std::memcpy(pay + static_cast<size_t>(q) * 8ULL, sp0 + s * 8ULL, 8ULL);
+          std::memcpy(pay + 32ULL + static_cast<size_t>(q) * 2ULL, sp1 + s * 2ULL, 2ULL);
+        } else if (vtype == 66) {  // T3
+          std::memcpy(pay + static_cast<size_t>(q) * 8ULL, sp0 + s * 8ULL, 8ULL);
+          std::memcpy(pay + 32ULL + static_cast<size_t>(q) * 4ULL, sp1 + s * 4ULL, 4ULL);
+        } else if (vtype == 67) {  // T3P5
+          std::memcpy(pay + static_cast<size_t>(q) * 8ULL, sp0 + s * 8ULL, 8ULL);
+          std::memcpy(pay + 32ULL + static_cast<size_t>(q) * 4ULL, sp1 + s * 4ULL, 4ULL);
+          std::memcpy(pay + 48ULL + static_cast<size_t>(q) * 2ULL, sp2 + s * 2ULL, 2ULL);
+        } else if (vtype == 68) {  // T4
+          std::memcpy(pay + static_cast<size_t>(q) * 16ULL, sp0 + s * 8ULL, 8ULL);
+          std::memcpy(pay + static_cast<size_t>(q) * 16ULL + 8ULL, sp1 + s * 8ULL, 8ULL);
+        } else {  // T5
+          std::memcpy(pay + static_cast<size_t>(q) * 16ULL, sp0 + s * 8ULL, 8ULL);
+          std::memcpy(pay + static_cast<size_t>(q) * 16ULL + 8ULL, sp1 + s * 8ULL, 8ULL);
+          std::memcpy(pay + 64ULL + static_cast<size_t>(q) * 4ULL, sp2 + s * 4ULL, 4ULL);
+        }
+      }
+    }
+  }
+}
+
+// Pure-host Split-N grid.z chooser for VTQ_NM NM_QP v2 kernels:
 //   - Deterministic (!atomic_out): strictly KS = 1 (zero atomic non-determinism).
-//   - Decode/verify (atomic_out && decode_fast): KS = 4 for K >= 2048, KS = 2 for K >= 1024 -> saturates all 80 V100 SMs!
-//   - Prefill cold batch (atomic_out && !decode_fast): KS = 2 for K >= 2048 when ng_max <= 64, else KS = 1.
+//   - Decode/verify (atomic_out && decode_fast, gx=6, 32t = 1 warp/CTA, 24 CTAs/SM = 1920 slots):
+//       ng<=16 -> ks=20 (1920 CTAs = EXACTLY 24.0 CTAs/SM, 24 warps/SM, ZERO wave tail, ZERO BAR.SYNC!).
+//   - Prefill HMMA (atomic_out && !decode_fast, gx=6, 256t, 3 CTAs/SM = 240 slots):
+//       ng<=8 -> ks=10, ng<=16 -> ks=5 (480 CTAs = EXACTLY 6.0 CTAs/SM, 2 full waves, ZERO SM tail imbalance!).
 inline constexpr int m5_vtq_nm_choose_ks(int K, int ng_max, bool atomic_out, bool decode_fast) noexcept {
-  if (!atomic_out || K < 1024) return 1;
-  if (decode_fast) return (K >= 2048) ? 4 : 2;
-  return (K >= 2048 && ng_max <= 64) ? 2 : 1;
+  if (!atomic_out || K < 512) return 1;
+  if (decode_fast) {
+    if (K >= 2048) return (ng_max <= 16) ? 20 : ((ng_max <= 32) ? 10 : ((ng_max <= 64) ? 5 : 2));
+    if (K >= 1024) return (ng_max <= 16) ? 10 : ((ng_max <= 32) ? 5 : 2);
+    return (ng_max <= 16) ? 5 : 2;
+  }
+  if (K >= 2048) return (ng_max <= 8) ? 10 : ((ng_max <= 16) ? 5 : ((ng_max <= 32) ? 2 : 1));
+  return 1;
 }
 
 }  // namespace vx::mistral5
