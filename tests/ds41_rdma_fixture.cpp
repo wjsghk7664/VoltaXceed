@@ -5488,18 +5488,21 @@ void test_pp_phase2_protocol_and_memory_shard() {
                  "PP Phase2: parse_pp_peer_spec rejects invalid inputs");
   }
 
-  // 3) Auto split layer planner (epyc-server 6x16G=96G + epyc2 16+16+32=64G -> L24!)
+  // 3) Auto split layer planner (epyc-server 6x16G=96G + epyc2 16+16+32=64G:
+  //    prefill without DSpark -> L24 [100% All-VRAM 24L + 16L, 0B topk];
+  //    serve/VL with VTQ-T2 DSpark -> L25 [100% All-VRAM 4+4+7=15L + DSpark on epyc2, zero S3-FIFO!])
   {
     constexpr uint64_t kGiB = 1ULL << 30;
     const int s_prefill = ds41_choose_pp_split_layer(96ULL * kGiB, 64ULL * kGiB, /*dspark=*/false, /*vis=*/false);
     const int s_serve = ds41_choose_pp_split_layer(96ULL * kGiB, 64ULL * kGiB, /*dspark=*/true, /*vis=*/false);
     const int s_vl = ds41_choose_pp_split_layer(96ULL * kGiB, 64ULL * kGiB, /*dspark=*/true, /*vis=*/true);
-    require_true(s_prefill == 24 && s_serve == 24 && s_vl == 24,
-                 "PP Phase2: 96G+64G snaps cleanly to L24 (is_index_source(24)==true) across prefill/serve/VL");
+    require_true(s_prefill == 24 && s_serve == 25 && s_vl == 25,
+                 "PP Phase2: 96G+64G chooses L24 for prefill (no DSpark) and L25 for VTQ-T2 DSpark (100% All-VRAM 4+4+7)");
     const int s_sym = ds41_choose_pp_split_layer(64ULL * kGiB, 64ULL * kGiB, /*dspark=*/false, /*vis=*/false);
     require_true(Config::is_index_source(s_sym) && (s_sym == 20 || s_sym == 24),
                  "PP Phase2: 64G+64G snaps to index-source boundary L20/L24");
-    require_true(ds41_choose_pp_split_layer(96ULL * kGiB, 64ULL * kGiB, true, false, 28) == 28,
+    require_true(ds41_choose_pp_split_layer(96ULL * kGiB, 64ULL * kGiB, true, false, 24) == 24 &&
+                     ds41_choose_pp_split_layer(96ULL * kGiB, 64ULL * kGiB, true, false, 28) == 28,
                  "PP Phase2: explicit split override honored");
   }
 
@@ -5985,6 +5988,128 @@ void test_pp_phase3_pipelined_wave_loopback() {
 }
 #endif
 
+void test_gate2a_iommu_p2p_vram_and_sort() {
+  using namespace vx::ds41;
+
+  // 1) Strict Linux IOMMU cmdline detection (exact token matching, no false substring matches!)
+  require_true(!ds41_cmdline_has_iommu_passthrough(""),
+               "Gate2A P0-1: empty cmdline is NOT passthrough");
+  require_true(!ds41_cmdline_has_iommu_passthrough("BOOT_IMAGE=/vmlinuz root=/dev/nvme0n1 amd_iommu=on quiet"),
+               "Gate2A P0-1: amd_iommu=on without iommu=pt is strict IOMMU");
+  require_true(!ds41_cmdline_has_iommu_passthrough("my_iommu=pt_fake iommu=strict"),
+               "Gate2A P0-1: substring match must NOT trigger passthrough");
+  require_true(ds41_cmdline_has_iommu_passthrough("quiet iommu=pt splash"),
+               "Gate2A P0-1: iommu=pt recognized");
+  require_true(ds41_cmdline_has_iommu_passthrough("iommu.passthrough=1"),
+               "Gate2A P0-1: iommu.passthrough=1 recognized");
+  require_true(ds41_cmdline_has_iommu_passthrough("amd_iommu=off") &&
+                   ds41_cmdline_has_iommu_passthrough("intel_iommu=off") &&
+                   ds41_cmdline_has_iommu_passthrough("iommu=off"),
+               "Gate2A P0-1: *_iommu=off recognized");
+
+  // 2) VXDS_P2P=auto|0|1 parsing + legacy VXDS_DISABLE_P2P_HANDOFF fallback
+  require_true(ds41_parse_p2p_policy(nullptr, nullptr) == Ds41P2pPolicy::Auto,
+               "Gate2A P0-1: default P2P policy is Auto");
+  require_true(ds41_parse_p2p_policy("auto", "1") == Ds41P2pPolicy::Auto,
+               "Gate2A P0-1: explicit VXDS_P2P=auto overrides legacy handoff disable");
+  require_true(ds41_parse_p2p_policy("0", nullptr) == Ds41P2pPolicy::ForceOff &&
+                   ds41_parse_p2p_policy("OFF", nullptr) == Ds41P2pPolicy::ForceOff &&
+                   ds41_parse_p2p_policy("false", nullptr) == Ds41P2pPolicy::ForceOff,
+               "Gate2A P0-1: VXDS_P2P=0/off/false -> ForceOff");
+  require_true(ds41_parse_p2p_policy("1", nullptr) == Ds41P2pPolicy::ForceOn &&
+                   ds41_parse_p2p_policy("on", nullptr) == Ds41P2pPolicy::ForceOn &&
+                   ds41_parse_p2p_policy("true", nullptr) == Ds41P2pPolicy::ForceOn,
+               "Gate2A P0-1: VXDS_P2P=1/on/true -> ForceOn");
+  require_true(ds41_parse_p2p_policy(nullptr, "1") == Ds41P2pPolicy::ForceOff &&
+                   ds41_parse_p2p_policy(nullptr, "0") == Ds41P2pPolicy::Auto,
+               "Gate2A P0-1: legacy VXDS_DISABLE_P2P_HANDOFF honored cleanly");
+
+  // 3) P2P pair permission matrix:
+  //    - Strict IOMMU (epyc2!) blocks NODE PCIe P2P (nat=false) while keeping NVLink (nat=true) ON!
+  //    - Non-strict IOMMU (epyc-server iommu=pt!) keeps PIX PCIe P2P (nat=false) ON!
+  require_true(!ds41_p2p_pair_allowed(Ds41P2pPolicy::Auto, /*strict_iommu=*/true, /*same=*/false,
+                                      /*driver_can=*/true, /*nat=*/false),
+               "Gate2A P0-1: strict IOMMU disables non-NVLink PCIe P2P under Auto");
+  require_true(ds41_p2p_pair_allowed(Ds41P2pPolicy::Auto, /*strict_iommu=*/true, /*same=*/false,
+                                     /*driver_can=*/true, /*nat=*/true),
+               "Gate2A P0-1: strict IOMMU preserves NVLink (native_atomic=true) under Auto");
+  require_true(ds41_p2p_pair_allowed(Ds41P2pPolicy::Auto, /*strict_iommu=*/false, /*same=*/false,
+                                     /*driver_can=*/true, /*nat=*/false),
+               "Gate2A P0-1: iommu=pt preserves PIX/PCIe P2P under Auto");
+  require_true(ds41_p2p_pair_allowed(Ds41P2pPolicy::ForceOn, /*strict_iommu=*/true, /*same=*/false,
+                                     /*driver_can=*/true, /*nat=*/false),
+               "Gate2A P0-1: VXDS_P2P=1 overrides strict IOMMU when driver reports peer access");
+  require_true(!ds41_p2p_pair_allowed(Ds41P2pPolicy::ForceOff, /*strict_iommu=*/false, /*same=*/false,
+                                      /*driver_can=*/true, /*nat=*/true),
+               "Gate2A P0-1: VXDS_P2P=0 blocks all cross-device P2P");
+  require_true(ds41_p2p_pair_allowed(Ds41P2pPolicy::ForceOff, /*strict_iommu=*/true, /*same=*/true,
+                                     /*driver_can=*/false, /*nat=*/false),
+               "Gate2A P0-1: same-device always allowed");
+
+  // 4) Gate 2A P0-3: epyc2 (15.46G + 15.46G + 31.43G) VTQ-T2 DSpark reserve prevents 5-layer spill onto 16G GPU 0!
+  {
+    constexpr uint64_t kMiB = 1ULL << 20;
+    const std::vector<uint64_t> epyc2_free = {15831ULL * kMiB, 15831ULL * kMiB, 32184ULL * kMiB};
+    const uint64_t vtq_t2_res = ds41_est_dspark_terminal_reserve_bytes(DType::VTQ_T2, /*exact_head=*/true);
+    const auto c15 = ds41_compute_weighted_pp_layer_counts(3, epyc2_free, 25, 40, /*has_dspark=*/true,
+                                                           /*has_vision=*/false, vtq_t2_res);
+    require_true(c15.size() == 3 && c15[0] == 4 && c15[1] == 4 && c15[2] == 7,
+                 "Gate2A P0-3: epyc2 L25..39 + VTQ-T2 DSpark allocates exact 4+4+7 (100% All-VRAM on all 3 GPUs)");
+    const auto c16 = ds41_compute_weighted_pp_layer_counts(3, epyc2_free, 24, 40, /*has_dspark=*/true,
+                                                           /*has_vision=*/false, vtq_t2_res);
+    require_true(c16.size() == 3 && c16[0] == 4 && c16[1] == 4 && c16[2] == 8,
+                 "Gate2A P0-3: epyc2 L24..39 + VTQ-T2 DSpark never dumps 5 layers onto 16G GPU 0 (4+4+8)");
+  }
+
+  // 5) Gate 2A PERF #4: Sequential cold-disk streaming sort by (target_shard, fd, file_offset)
+  {
+    std::vector<Ds41PpStreamOrderKey> keys = {
+        {1u, 3, 4096ULL},
+        {0u, 5, 1024ULL},
+        {0u, 4, 9000ULL},
+        {0u, 4, 2048ULL},
+        {1u, 3, 512ULL},
+        {0u, 5, 256ULL},
+    };
+    std::sort(keys.begin(), keys.end(), ds41_pp_stream_order_less);
+    require_true(keys[0].target_shard == 0u && keys[0].fd == 4 && keys[0].file_offset == 2048ULL &&
+                     keys[1].target_shard == 0u && keys[1].fd == 4 && keys[1].file_offset == 9000ULL &&
+                     keys[2].target_shard == 0u && keys[2].fd == 5 && keys[2].file_offset == 256ULL &&
+                     keys[3].target_shard == 0u && keys[3].fd == 5 && keys[3].file_offset == 1024ULL &&
+                     keys[4].target_shard == 1u && keys[4].fd == 3 && keys[4].file_offset == 512ULL &&
+                     keys[5].target_shard == 1u && keys[5].fd == 3 && keys[5].file_offset == 4096ULL,
+                 "Gate2A PERF #4: streamed items sorted monotonically by (target_shard, fd, file_offset)");
+  }
+
+  // 6) Gate 2A P0-2: Owned embed copy + DSpark cold pointer retention across memory-backed shard release
+  {
+    VxdsShard sh;
+    sh.open_memory_begin(SourceFormat::VtqGguf, ShardKind::Node1Decoder, "<gate2a-embed-test>");
+    const int64_t s_emb[4] = {16, 1, 1, 1};
+    std::vector<uint8_t> emb_bytes(32, 0x3Cu);
+    std::vector<uint8_t> mtp_cold(64, 0x7Eu);
+    require_true(sh.add_memory_tensor("embed.weight", DType::F16, 1, s_emb, std::move(emb_bytes)) &&
+                     sh.add_memory_tensor("mtp.0.ffn.experts.0.w1.weight", DType::VTQ_T2, 1, s_emb, std::move(mtp_cold)),
+                 "Gate2A P0-2: build memory shard with embed + mtp expert");
+    sh.open_memory_finish();
+    const TensorView* tv_emb = sh.find("embed.weight");
+    const TensorView* tv_mtp = sh.find("mtp.0.ffn.experts.0.w1.weight");
+    require_true(tv_emb && tv_emb->ptr && tv_mtp && tv_mtp->ptr, "Gate2A P0-2: tensors live before release");
+    std::vector<uint16_t> owned_emb(
+        reinterpret_cast<const uint16_t*>(tv_emb->ptr),
+        reinterpret_cast<const uint16_t*>(tv_emb->ptr) + 16);
+    std::unordered_set<const uint8_t*> keep{tv_mtp->ptr};
+    sh.release_memory_buffers(&keep);
+    require_true(sh.find("embed.weight")->ptr == nullptr && owned_emb[0] == 0x3C3Cu &&
+                     sh.find("mtp.0.ffn.experts.0.w1.weight")->ptr != nullptr &&
+                     sh.find("mtp.0.ffn.experts.0.w1.weight")->ptr[0] == 0x7Eu,
+                 "Gate2A P0-2: owned embed + DSpark keep_ptrs survive release_memory_buffers cleanly");
+    sh.close();
+  }
+
+  std::printf("[PASS] Gate 2A P0/PERF regressions (strict IOMMU P2P guard + DSpark VRAM split + embed UAF + seq stream sort) verified\n");
+}
+
 }  // namespace
 
 int main() {
@@ -6001,6 +6126,7 @@ int main() {
   test_pp_phase1_allvram_overlay_and_handoff();
   test_pp_phase2_protocol_and_memory_shard();
   test_pp_phase3_pipeline_and_graphs();
+  test_gate2a_iommu_p2p_vram_and_sort();
   test_codex_r1_extreme_squeeze_regressions();
   test_codex_r2_regressions();
   test_codex_r4_regressions();

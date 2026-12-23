@@ -16,6 +16,10 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#ifdef __linux__
+#include <dirent.h>
+#include <fstream>
+#endif
 
 namespace vx::ds41 {
 
@@ -1692,6 +1696,111 @@ inline constexpr bool ds41_single_dspark_graph_eligible(bool cuda_graph_enabled,
          (last_pos >= Config::kSlidingWindow) &&
          (B >= 1 && B <= Config::kMaxDsparkBlock) &&
          has_graph_args;
+}
+
+// ============================================================================================================
+// Gate 2A P0-1: Strict Linux IOMMU P2P Guard & `VXDS_P2P=auto|0|1` Policy (Pure-Host, Testable)
+// ============================================================================================================
+// On Linux systems with strict IOMMU translation enabled (AMD-Vi / Intel VT-d without `iommu=pt` / `iommu=off`),
+// NVIDIA's driver may still report `cudaDeviceCanAccessPeer == 1` across separate PCIe root complexes (`NODE`),
+// causing fatal `AMD-Vi: IO_PAGE_FAULT` + `Xid 31 (CE6)` + `Xid 154` on the first `cudaMemcpyPeerAsync` or
+// peer BAR1 access. Under `Auto` + strict IOMMU, allow P2P ONLY on links with hardware native atomics
+// (NVLink 2.0) and cleanly bounce all non-NVLink PCIe transfers via pinned host memory.
+enum class Ds41P2pPolicy : uint8_t {
+  Auto = 0,
+  ForceOff = 1,
+  ForceOn = 2,
+};
+
+inline bool ds41_cmdline_has_iommu_passthrough(std::string_view cmdline) {
+  size_t i = 0;
+  const size_t n = cmdline.size();
+  while (i < n) {
+    while (i < n && std::isspace(static_cast<unsigned char>(cmdline[i]))) ++i;
+    if (i >= n) break;
+    const size_t start = i;
+    while (i < n && !std::isspace(static_cast<unsigned char>(cmdline[i]))) ++i;
+    const std::string_view tok = cmdline.substr(start, i - start);
+    if (tok == "iommu=pt" || tok == "iommu.passthrough=1" || tok == "iommu=off" ||
+        tok == "amd_iommu=off" || tok == "intel_iommu=off") {
+      return true;
+    }
+  }
+  return false;
+}
+
+inline Ds41P2pPolicy ds41_parse_p2p_policy(const char* vxds_p2p_env,
+                                           const char* legacy_disable_handoff_env = nullptr) {
+  if (vxds_p2p_env && *vxds_p2p_env) {
+    std::string s;
+    for (const char* p = vxds_p2p_env; *p; ++p) {
+      if (!std::isspace(static_cast<unsigned char>(*p))) {
+        s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
+      }
+    }
+    if (s == "0" || s == "off" || s == "false" || s == "no") return Ds41P2pPolicy::ForceOff;
+    if (s == "1" || s == "on" || s == "true" || s == "yes") return Ds41P2pPolicy::ForceOn;
+    if (s == "auto") return Ds41P2pPolicy::Auto;
+  }
+  if (legacy_disable_handoff_env && *legacy_disable_handoff_env) {
+    std::string s;
+    for (const char* p = legacy_disable_handoff_env; *p; ++p) {
+      if (!std::isspace(static_cast<unsigned char>(*p))) {
+        s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
+      }
+    }
+    if (s != "0" && s != "false" && s != "off" && s != "no") {
+      return Ds41P2pPolicy::ForceOff;
+    }
+  }
+  return Ds41P2pPolicy::Auto;
+}
+
+inline constexpr bool ds41_p2p_pair_allowed(Ds41P2pPolicy policy,
+                                            bool strict_iommu,
+                                            bool same_dev,
+                                            bool driver_can_peer,
+                                            bool native_atomic_supported) {
+  if (same_dev) return true;
+  if (!driver_can_peer) return false;
+  if (policy == Ds41P2pPolicy::ForceOff) return false;
+  if (policy == Ds41P2pPolicy::ForceOn) return true;
+  return strict_iommu ? native_atomic_supported : true;
+}
+
+inline bool ds41_host_iommu_strict_pcie() {
+#ifdef __linux__
+  static const bool strict = []() -> bool {
+    auto dir_has_entries = [](const char* path) -> bool {
+      DIR* d = opendir(path);
+      if (!d) return false;
+      bool found = false;
+      while (struct dirent* e = readdir(d)) {
+        if (e->d_name[0] != '.') {
+          found = true;
+          break;
+        }
+      }
+      closedir(d);
+      return found;
+    };
+    const bool has_iommu = dir_has_entries("/sys/class/iommu") || dir_has_entries("/sys/kernel/iommu_groups");
+    if (!has_iommu) return false;
+    std::ifstream f("/proc/cmdline");
+    if (!f) return true;
+    std::string line;
+    std::getline(f, line);
+    return !ds41_cmdline_has_iommu_passthrough(line);
+  }();
+  return strict;
+#else
+  return false;
+#endif
+}
+
+inline Ds41P2pPolicy ds41_runtime_p2p_policy(bool is_handoff = false) {
+  return ds41_parse_p2p_policy(std::getenv("VXDS_P2P"),
+                               is_handoff ? std::getenv("VXDS_DISABLE_P2P_HANDOFF") : nullptr);
 }
 
 }  // namespace vx::ds41

@@ -343,22 +343,59 @@ inline bool parse_pp_peer_spec(const std::string& spec, std::string* out_host,
   return true;
 }
 
+// Pure-host sequential disk-read order key for 1-hop PP tensor streaming:
+// Sorting by `(target_shard, fd, file_offset)` guarantees monotonic forward OS readahead on cold SATA/NVMe disks
+// (`500 MB/s..3+ GB/s` instead of random 4K seeks!).
+struct Ds41PpStreamOrderKey {
+  uint32_t target_shard = 0u;
+  int fd = -1;
+  uint64_t file_offset = 0ULL;
+};
+
+inline constexpr bool ds41_pp_stream_order_less(const Ds41PpStreamOrderKey& a,
+                                                const Ds41PpStreamOrderKey& b) {
+  if (a.target_shard != b.target_shard) return a.target_shard < b.target_shard;
+  if (a.fd != b.fd) return a.fd < b.fd;
+  return a.file_offset < b.file_offset;
+}
+
 // Pure-host automatic 2-node split layer planner:
 // Computes VRAM-weighted layer boundary between local master and remote worker (accounting for lm_head + DSpark
-// on worker and optional Vision tower on master) and snaps to a `Config::is_index_source(l)` boundary so
-// `topk_idxs` handoff across the 40GbE hop is 0 B!
-// For `epyc-server` (6x16G = 96 GiB) + `epyc2` (16+16+32 = 64 GiB), cleanly selects L24 (L0..23 / L24..39).
+// on worker and optional Vision tower on master). Prefers a `Config::is_index_source(l)` boundary (0 B `topk_idxs`
+// handoff), and when DSpark pushes the remote worker just over 100% All-VRAM at that boundary (e.g., `epyc-server`
+// 96G + `epyc2` 64G with VTQ-T2 + DSpark: 16L+DSpark = 64.6 GiB > 64G vs 15L+DSpark = 61.0 GiB <= 64G), advances
+// `best_l` by 1 (`L24 -> L25`) so the remote worker stays 100.0% All-VRAM with zero S3-FIFO spills!
 inline int ds41_choose_pp_split_layer(uint64_t local_total_vram_bytes,
                                       uint64_t remote_total_vram_bytes,
                                       bool has_dspark,
                                       bool has_vision,
-                                      int explicit_split_opt = 0) {
+                                      int explicit_split_opt = 0,
+                                      DType expert_dtype = DType::VTQ_T2,
+                                      bool exact_head = true) {
   if (explicit_split_opt > 0) {
     return std::clamp(explicit_split_opt, 1, Config::kNumLayers - 1);
   }
   constexpr uint64_t kGiB = 1ULL << 30;
   const uint64_t local_fixed = has_vision ? (2560ULL << 20) : 0ULL;
-  const uint64_t remote_fixed = (1536ULL << 20) + (has_dspark ? (2200ULL << 20) : 0ULL);
+  uint64_t dspark_b = 0ULL;
+  uint64_t est_layer_b = 3835ULL << 20;  // VTQ-T2: 384 * 9.40 MB experts + ~215 MiB dense = ~3.57 GiB/layer
+  switch (expert_dtype) {
+    case DType::VTQ_T2:
+      dspark_b = 4500ULL << 20;
+      est_layer_b = 3658ULL << 20;  // 3.572 GiB
+      break;
+    case DType::VTQ_T3:
+    case DType::NVFP3_BLK32:
+      dspark_b = 6100ULL << 20;
+      est_layer_b = 5274ULL << 20;  // 5.15 GiB
+      break;
+    default:
+      dspark_b = 7000ULL << 20;
+      est_layer_b = 6502ULL << 20;  // 6.35 GiB
+      break;
+  }
+  const uint64_t head_b = exact_head ? (1300ULL << 20) : (700ULL << 20);
+  const uint64_t remote_fixed = head_b + (has_dspark ? dspark_b : 0ULL);
   const double loc_eff = static_cast<double>(
       (local_total_vram_bytes > local_fixed + kGiB) ? (local_total_vram_bytes - local_fixed) : kGiB);
   const double rem_eff = static_cast<double>(
@@ -376,6 +413,18 @@ inline int ds41_choose_pp_split_layer(uint64_t local_total_vram_bytes,
     if (d + 1e-6 < best_dist || (std::fabs(d - best_dist) <= 1e-6 && cand == 24)) {
       best_dist = d;
       best_l = cand;
+    }
+  }
+  // If DSpark causes the remote worker to overflow 100% All-VRAM by <= 1 layer at `best_l`, bump `best_l -> best_l + 1`
+  // when `best_l + 1` makes the remote worker fit 100% All-VRAM cleanly (tiny 32 KB decode `topk_idxs` vs 340+ cold misses!).
+  if (has_dspark && best_l < Config::kNumLayers - 1 && est_layer_b > 0ULL) {
+    const uint64_t rem_runtime = 1800ULL << 20;  // ~600 MiB/GPU runtime + KV reserve across 3 worker GPUs
+    const uint64_t need_at_best =
+        static_cast<uint64_t>(Config::kNumLayers - best_l) * est_layer_b + remote_fixed + rem_runtime;
+    const uint64_t need_at_next =
+        static_cast<uint64_t>(Config::kNumLayers - (best_l + 1)) * est_layer_b + remote_fixed + rem_runtime;
+    if (need_at_best > remote_total_vram_bytes && need_at_next <= remote_total_vram_bytes) {
+      best_l += 1;
     }
   }
   return std::clamp(best_l, 1, Config::kNumLayers - 1);

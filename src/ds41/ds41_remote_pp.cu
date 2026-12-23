@@ -13,6 +13,9 @@
 #include <mutex>
 #include <type_traits>
 #include <unordered_set>
+#if defined(__linux__) && defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 namespace vx::ds41 {
 
@@ -282,6 +285,13 @@ bool RemotePpClient::load_remote_stage(const PipelineConfig& master_cfg, int l_s
         }
       }
     }
+    // PERF #4: Sort streamed tensors strictly by (target_shard, fd, file_offset) so cold disk reads hit
+    // 100% monotonic sequential OS readahead (500 MB/s..3+ GB/s instead of random seeks!).
+    std::sort(items.begin(), items.end(), [](const StreamItem& a, const StreamItem& b) {
+      return ds41_pp_stream_order_less(
+          Ds41PpStreamOrderKey{a.target_shard, a.tv->fd, a.tv->file_offset},
+          Ds41PpStreamOrderKey{b.target_shard, b.tv->fd, b.tv->file_offset});
+    });
   }
 
   DType primary_dt = DType::VTQ_T2;
@@ -1194,6 +1204,13 @@ bool run_remote_pp_worker(const RemotePpWorkerConfig& cfg, std::string* err) {
           const bool ov_fit = ((lb.flags & kPpLoadFlagOverlayFitVram) != 0u);
           init_ok = pipe.init_with_shards(wcfg, std::move(rx_core), std::move(rx_overlay),
                                           std::move(rx_pop), want_dspark, ov_fit, &ierr);
+          rx_core.close();
+          rx_overlay.close();
+          rx_pop.clear();
+          rx_pop.shrink_to_fit();
+#if defined(__linux__) && defined(__GLIBC__)
+          (void)malloc_trim(0);
+#endif
         } else {
           wcfg.vxds_path = local_rp.core_paths.front();
           if (local_rp.core_paths.size() > 1) {
@@ -1607,7 +1624,10 @@ bool run_remote_pp_worker(const RemotePpWorkerConfig& cfg, std::string* err) {
     pipe.abort_decoder_pp_wave();
     pipe.shutdown();
     link.close_client();
-    std::fprintf(stderr, "[ds41-pp-worker] Session %s cleaned up (VRAM released)\n", peer_ip.c_str());
+#if defined(__linux__) && defined(__GLIBC__)
+    (void)malloc_trim(0);
+#endif
+    std::fprintf(stderr, "[ds41-pp-worker] Session %s cleaned up (VRAM + host heap released)\n", peer_ip.c_str());
     std::fflush(stderr);
   } while (!cfg.once);
 

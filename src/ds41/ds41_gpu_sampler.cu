@@ -1950,6 +1950,8 @@ struct GpuSamplerWorkspace::Impl {
     VerifyWalkOut* h_walk_out = nullptr;
     PureTempCdfPlan* h_cdf_plans = nullptr;
     SingleCdfOut* h_single_out = nullptr;
+    ShardRowTopK* h_stage_shard[4] = {};
+    ShardPureTempRow* h_stage_pure[4] = {};
   };
 
   struct UploadedStage1Meta {
@@ -2008,6 +2010,10 @@ struct GpuSamplerWorkspace::Impl {
     if (pin.h_walk_out) cudaFreeHost(pin.h_walk_out);
     if (pin.h_cdf_plans) cudaFreeHost(pin.h_cdf_plans);
     if (pin.h_single_out) cudaFreeHost(pin.h_single_out);
+    for (int r = 0; r < 4; ++r) {
+      if (pin.h_stage_shard[r]) cudaFreeHost(pin.h_stage_shard[r]);
+      if (pin.h_stage_pure[r]) cudaFreeHost(pin.h_stage_pure[r]);
+    }
     pin = HostPin{};
   }
 
@@ -2088,16 +2094,27 @@ struct GpuSamplerWorkspace::Impl {
       return false;
     }
     merge.p2p_ok[0] = true;
+    const Ds41P2pPolicy p2p_policy = ds41_runtime_p2p_policy(/*is_handoff=*/false);
+    const bool strict_iommu = ds41_host_iommu_strict_pcie();
     for (int r = 1; r < n_shards; ++r) {
       int can = 0;
       if (devs[r] == devs[0]) {
         can = 1;
       } else if (cudaDeviceCanAccessPeer(&can, devs[0], devs[r]) == cudaSuccess && can == 1) {
-        cudaError_t pe = cudaDeviceEnablePeerAccess(devs[r], 0);
-        if (pe == cudaErrorPeerAccessAlreadyEnabled) {
+        int nat = 0;
+        if (cudaDeviceGetP2PAttribute(&nat, cudaDevP2PAttrNativeAtomicSupported, devs[0], devs[r]) != cudaSuccess) {
           (void)cudaGetLastError();
-        } else if (pe != cudaSuccess) {
-          (void)cudaGetLastError();
+          nat = 0;
+        }
+        if (ds41_p2p_pair_allowed(p2p_policy, strict_iommu, false, true, nat != 0)) {
+          cudaError_t pe = cudaDeviceEnablePeerAccess(devs[r], 0);
+          if (pe == cudaErrorPeerAccessAlreadyEnabled) {
+            (void)cudaGetLastError();
+          } else if (pe != cudaSuccess) {
+            (void)cudaGetLastError();
+            can = 0;
+          }
+        } else {
           can = 0;
         }
       } else {
@@ -2107,7 +2124,9 @@ struct GpuSamplerWorkspace::Impl {
       merge.p2p_ok[r] = (can == 1);
       if (!merge.p2p_ok[r]) {
         if (cudaMalloc(&merge.d_stage_shard[r], static_cast<size_t>(kMaxRows) * sizeof(ShardRowTopK)) != cudaSuccess ||
-            cudaMalloc(&merge.d_stage_pure[r], static_cast<size_t>(kMaxRows) * sizeof(ShardPureTempRow)) != cudaSuccess) {
+            cudaMalloc(&merge.d_stage_pure[r], static_cast<size_t>(kMaxRows) * sizeof(ShardPureTempRow)) != cudaSuccess ||
+            cudaHostAlloc(&pin.h_stage_shard[r], static_cast<size_t>(kMaxRows) * sizeof(ShardRowTopK), cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc(&pin.h_stage_pure[r], static_cast<size_t>(kMaxRows) * sizeof(ShardPureTempRow), cudaHostAllocDefault) != cudaSuccess) {
           (void)cudaGetLastError();
           destroy_all();
           return false;
@@ -2317,12 +2336,17 @@ struct GpuSamplerWorkspace::Impl {
     cudaStream_t sm0 = streams[0];
     const ShardRowTopK* shard_ptrs[4] = {ranks[0].d_shard, nullptr, nullptr, nullptr};
     for (int r = 1; r < n_shards; ++r) {
-      if (cudaStreamWaitEvent(sm0, ranks[r].shard_ev, 0) != cudaSuccess) return false;
       if (merge.p2p_ok[r]) {
+        if (cudaStreamWaitEvent(sm0, ranks[r].shard_ev, 0) != cudaSuccess) return false;
         shard_ptrs[r] = ranks[r].d_shard;
       } else {
-        if (cudaMemcpyPeerAsync(merge.d_stage_shard[r], devs[0], ranks[r].d_shard, devs[r],
-                                static_cast<size_t>(n_eval) * sizeof(ShardRowTopK), sm0) != cudaSuccess) {
+        const size_t bytes = static_cast<size_t>(n_eval) * sizeof(ShardRowTopK);
+        if (cudaSetDevice(devs[r]) != cudaSuccess ||
+            cudaMemcpyAsync(pin.h_stage_shard[r], ranks[r].d_shard, bytes, cudaMemcpyDeviceToHost, streams[r]) != cudaSuccess ||
+            cudaStreamSynchronize(streams[r]) != cudaSuccess ||
+            cudaSetDevice(devs[0]) != cudaSuccess ||
+            cudaMemcpyAsync(merge.d_stage_shard[r], pin.h_stage_shard[r], bytes, cudaMemcpyHostToDevice, sm0) != cudaSuccess) {
+          (void)cudaGetLastError();
           return false;
         }
         shard_ptrs[r] = merge.d_stage_shard[r];
@@ -2392,15 +2416,19 @@ struct GpuSamplerWorkspace::Impl {
     cudaStream_t sm0 = streams[0];
     const ShardPureTempRow* pure_ptrs[4] = {ranks[0].d_pure, nullptr, nullptr, nullptr};
     for (int r = 1; r < n_shards; ++r) {
-      if (cudaStreamWaitEvent(sm0, ranks[r].shard_ev, 0) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return false;
-      }
       if (merge.p2p_ok[r]) {
+        if (cudaStreamWaitEvent(sm0, ranks[r].shard_ev, 0) != cudaSuccess) {
+          (void)cudaGetLastError();
+          return false;
+        }
         pure_ptrs[r] = ranks[r].d_pure;
       } else {
-        if (cudaMemcpyPeerAsync(merge.d_stage_pure[r], devs[0], ranks[r].d_pure, devs[r],
-                                static_cast<size_t>(n_eval) * sizeof(ShardPureTempRow), sm0) != cudaSuccess) {
+        const size_t bytes = static_cast<size_t>(n_eval) * sizeof(ShardPureTempRow);
+        if (cudaSetDevice(devs[r]) != cudaSuccess ||
+            cudaMemcpyAsync(pin.h_stage_pure[r], ranks[r].d_pure, bytes, cudaMemcpyDeviceToHost, streams[r]) != cudaSuccess ||
+            cudaStreamSynchronize(streams[r]) != cudaSuccess ||
+            cudaSetDevice(devs[0]) != cudaSuccess ||
+            cudaMemcpyAsync(merge.d_stage_pure[r], pin.h_stage_pure[r], bytes, cudaMemcpyHostToDevice, sm0) != cudaSuccess) {
           (void)cudaGetLastError();
           return false;
         }
@@ -2550,15 +2578,19 @@ struct GpuSamplerWorkspace::Impl {
     cudaStream_t sm0 = streams[0];
     const ShardPureTempRow* pure_ptrs[4] = {ranks[0].d_pure, nullptr, nullptr, nullptr};
     for (int r = 1; r < n_shards; ++r) {
-      if (cudaStreamWaitEvent(sm0, ranks[r].shard_ev, 0) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return 0;
-      }
       if (merge.p2p_ok[r]) {
+        if (cudaStreamWaitEvent(sm0, ranks[r].shard_ev, 0) != cudaSuccess) {
+          (void)cudaGetLastError();
+          return 0;
+        }
         pure_ptrs[r] = ranks[r].d_pure;
       } else {
-        if (cudaMemcpyPeerAsync(merge.d_stage_pure[r], devs[0], ranks[r].d_pure, devs[r],
-                                static_cast<size_t>(n_eval) * sizeof(ShardPureTempRow), sm0) != cudaSuccess) {
+        const size_t bytes = static_cast<size_t>(n_eval) * sizeof(ShardPureTempRow);
+        if (cudaSetDevice(devs[r]) != cudaSuccess ||
+            cudaMemcpyAsync(pin.h_stage_pure[r], ranks[r].d_pure, bytes, cudaMemcpyDeviceToHost, streams[r]) != cudaSuccess ||
+            cudaStreamSynchronize(streams[r]) != cudaSuccess ||
+            cudaSetDevice(devs[0]) != cudaSuccess ||
+            cudaMemcpyAsync(merge.d_stage_pure[r], pin.h_stage_pure[r], bytes, cudaMemcpyHostToDevice, sm0) != cudaSuccess) {
           (void)cudaGetLastError();
           return 0;
         }

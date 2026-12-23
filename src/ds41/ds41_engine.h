@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -604,6 +605,9 @@ class DsparkEngine {
   bool snapshot_kv(DsparkKvSnapshot* out, std::string* err = nullptr) const;
   bool restore_kv(const DsparkKvSnapshot& snap, std::string* err = nullptr);
   void evict_expert_mmap_pages() const { shard_.evict_expert_mmap_pages(); }
+  void set_embed_host_f16(const uint16_t* p) { embed_host_f16_ = p; }
+  bool has_raw_mmap_cold_refs() const;
+  void collect_raw_cold_ptrs(std::unordered_set<const uint8_t*>* out) const;
   void set_default_tree_max_m(int m) { default_tree_max_m_ = std::clamp(m, 4, Config::kMaxSpecWindow); }
   void set_use_ll128(bool en) {
     use_ll128_ = en;
@@ -1117,6 +1121,12 @@ class Ds41StagePipeline {
     float* h_router_w_pin = nullptr;
     uint16_t* h_x_pin = nullptr;
     int h_x_pin_cap = 0;
+    // Gate 2A P0-1/P0-2: Per-stage pinned decode handoff bounce buffers (fast & race-free under strict IOMMU non-P2P!)
+    uint16_t* h_handoff_x_pin = nullptr;
+    float* h_handoff_pre_pin = nullptr;
+    int32_t* h_handoff_topk_pin = nullptr;
+    cudaEvent_t handoff_rx_done_ev = nullptr;
+    bool handoff_rx_pending = false;
     std::vector<void*> dev_allocs;
     std::vector<DenseLayerDev> layers;
     GpuExpertPool expert_pool;
@@ -1477,6 +1487,7 @@ class Ds41StagePipeline {
   std::vector<uint16_t> pp_enc_x_;
   std::vector<float> pp_enc_pre_;
   int pp_mb_size_ = 0;
+  bool pp_mb_explicit_ = false;
   int pp_pipe_window_ = 0;
   struct PpDecoderWaveState;
   std::unique_ptr<PpDecoderWaveState> pp_dec_wave_;
