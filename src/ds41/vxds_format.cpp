@@ -1180,13 +1180,19 @@ TokenizerJsonVerdict inspect_ds41_tokenizer_json(const std::filesystem::path& di
     }
     out.parsed = true;
     // Format A: VoltaXceed exported tokenizer (`pre` + `vocab_size`, requires `vocab.json` & `merges.txt`).
-    // R13 P1-2 & P1-3: Require BOTH `vocab.json` & `merges.txt` AND inspect actual `vocab.json` entries for
-    // vocab upper bound and non-DS41 special token conflicts (matching HF `tokenizer.json` protection!).
+    // R13 P1-2/P1-3 & R14 P1-3: Require FULL export consistency (`vocab.json` exact count & contiguous 0..vocab_size-1,
+    // `token_type.json` length when present, `merges.txt` count == declared `n_merges`, zero non-DS41 special token
+    // conflicts) before auto-selecting — otherwise `exported_ok = false` so VTQ GGUF falls back cleanly to embedded vocab!
     if (tj.contains("pre") && tj["pre"].is_string() && tj.contains("vocab_size") && tj["vocab_size"].is_number_integer() &&
         (!tj.contains("model") || !tj["model"].is_object())) {
       out.is_exported = true;
       const std::string pre = tj["pre"].get<std::string>();
       const int64_t vsz = tj["vocab_size"].get<int64_t>();
+      if (tj.contains("model") && tj["model"].is_string() && tj["model"].get<std::string>() != "gpt2") {
+        out.has_conflict = true;
+        out.reason = "exported tokenizer model is not gpt2";
+        return out;
+      }
       if (!is_deepseek_v3_pre_name(pre) || vsz <= 0 || vsz > Config::kVocabSize) {
         out.has_conflict = true;
         out.vocab_too_large = vsz > Config::kVocabSize;
@@ -1214,6 +1220,17 @@ TokenizerJsonVerdict inspect_ds41_tokenizer_json(const std::filesystem::path& di
           out.reason = "vocab.json is not a non-empty JSON object";
           return out;
         }
+        if (static_cast<int64_t>(vj.size()) > Config::kVocabSize) {
+          out.vocab_too_large = true;
+          out.has_conflict = true;
+          out.reason = "exported vocab.json size exceeds DS41 kVocabSize";
+          return out;
+        }
+        if (static_cast<int64_t>(vj.size()) != vsz) {
+          out.reason = "exported vocab.json entry count does not match declared vocab_size";
+          return out;
+        }
+        std::vector<uint8_t> seen(static_cast<size_t>(vsz), 0);
         for (auto it = vj.begin(); it != vj.end(); ++it) {
           if (!it.value().is_number_integer()) {
             out.has_conflict = true;
@@ -1225,12 +1242,16 @@ TokenizerJsonVerdict inspect_ds41_tokenizer_json(const std::filesystem::path& di
             out.vocab_too_large = true;
             out.has_conflict = true;
           }
+          if (id < 0 || id >= vsz || seen[static_cast<size_t>(id)]) {
+            out.reason = "exported vocab.json token ids are not contiguous 0..vocab_size-1";
+            return out;
+          }
+          seen[static_cast<size_t>(id)] = 1;
           if (id > out.max_id) out.max_id = id;
           if (!out.has_deepseek_identity && has_deepseek_special_token(it.key())) out.has_deepseek_identity = true;
           if (has_non_ds41_special_token(it.key())) out.has_conflict = true;
         }
-        if (out.vocab_too_large || out.max_id < 0 || (out.max_id + 1) > Config::kVocabSize ||
-            static_cast<int64_t>(vj.size()) > Config::kVocabSize) {
+        if (out.vocab_too_large || out.max_id < 0 || (out.max_id + 1) > Config::kVocabSize) {
           out.vocab_too_large = true;
           out.has_conflict = true;
           out.reason = "exported vocab.json size exceeds DS41 kVocabSize";
@@ -1240,11 +1261,59 @@ TokenizerJsonVerdict inspect_ds41_tokenizer_json(const std::filesystem::path& di
           out.reason = "conflicting non-DS41 special tokens detected in exported vocab.json";
           return out;
         }
+        // R14 P1-3: Validate optional `token_type.json` array length matches `vocab_size` (or empty).
+        const auto tt_path = dir / "token_type.json";
+        if (std::filesystem::is_regular_file(tt_path, ec)) {
+          const std::string raw_tt = read_small_file_text(tt_path, 16ULL << 20);
+          const std::string_view sv_tt = strip_utf8_bom_sv(raw_tt);
+          if (sv_tt.empty()) {
+            out.reason = "empty token_type.json in exported tokenizer";
+            return out;
+          }
+          const auto ttj = nlohmann::json::parse(sv_tt.begin(), sv_tt.end());
+          if (!ttj.is_array() || (!ttj.empty() && static_cast<int64_t>(ttj.size()) != vsz)) {
+            out.reason = "exported token_type.json length does not match vocab_size";
+            return out;
+          }
+          for (const auto& el : ttj) {
+            if (!el.is_number_integer()) {
+              out.reason = "non-integer entry in exported token_type.json";
+              return out;
+            }
+          }
+        }
+        // R14 P1-3: Validate `merges.txt` is readable and matches declared `n_merges` (exact tokenizer.cpp rules).
+        {
+          std::ifstream mf(merges_path, std::ios::binary);
+          if (!mf) {
+            out.reason = "cannot open merges.txt in exported tokenizer";
+            return out;
+          }
+          if (tj.contains("n_merges")) {
+            if (!tj["n_merges"].is_number_integer() || tj["n_merges"].get<int64_t>() < 0) {
+              out.reason = "invalid n_merges in exported tokenizer.json";
+              return out;
+            }
+            const int64_t expected_merges = tj["n_merges"].get<int64_t>();
+            int64_t actual_merges = 0;
+            std::string line;
+            while (std::getline(mf, line)) {
+              if (!line.empty() && line.back() == '\r') line.pop_back();
+              if (!line.empty() && !(actual_merges == 0 && starts_with(line, "#version"))) {
+                ++actual_merges;
+              }
+            }
+            if (actual_merges != expected_merges) {
+              out.reason = "exported merges.txt rule count does not match declared n_merges";
+              return out;
+            }
+          }
+        }
         out.exported_ok = true;
         out.has_deepseek_identity = true;
       } catch (const std::exception&) {
         out.has_conflict = true;
-        out.reason = "invalid JSON in exported vocab.json";
+        out.reason = "invalid JSON in exported tokenizer files";
       }
       return out;
     }

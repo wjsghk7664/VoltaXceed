@@ -12806,6 +12806,207 @@ void test_v040_usability_suite() {
 
     fs::remove_all(r13base, ec);
   }
+
+  // 20. Codex Round 14 regressions:
+  //     - P1-3: Exported `deepseek3` dir with mismatched `vocab_size` vs `vocab.json`, non-contiguous IDs,
+  //             mismatched `token_type.json` length, or truncated `merges.txt` (`!= n_merges`) MUST set
+  //             `exported_ok = false` and fall back cleanly to embedded VTQ GGUF vocabulary!
+  //     - P1-4: DS41 model with `LlamaTokenizerFast` + `[INST]` in `tokenizer_config.json` AND exported DS41
+  //             with `[INST]` in `chat_template.jinja` MUST reject `[INST]` & conflicting-class templates,
+  //             while a normal non-DS41 HF BPE model MUST still preserve its `[INST]` template!
+  //     - P1-5: Pre-set `config.json` `bos_token_id=256, eos_token_id=257` where DeepSeek BOS/EOS live inside
+  //             `model.vocab` (NOT `added_tokens`) MUST still promote `v.bos`/`v.eos` to `kTokControl` so
+  //             rendering & encoding the DS41 prompt emits single BOS token ID 256!
+  //     - P1-6: Optional `"tokenizer_class": null` (and null optional fields) in normal HF BPE `tokenizer_config.json`
+  //             MUST load cleanly without throwing `nlohmann::json::type_error.302`!
+  {
+    const fs::path r14base = fs::temp_directory_path() / "vx_r14_regressions";
+    std::error_code ec;
+    fs::remove_all(r14base, ec);
+    const vx::ds41::ResolveDs41Options core_only{false, false, false};
+
+    auto write_ds41_gguf = [](const fs::path& p) {
+      std::ofstream f(p, std::ios::binary | std::ios::trunc);
+      auto put_u32 = [&](uint32_t v) { f.write(reinterpret_cast<const char*>(&v), 4); };
+      auto put_u64 = [&](uint64_t v) { f.write(reinterpret_cast<const char*>(&v), 8); };
+      auto put_str = [&](std::string_view s) {
+        put_u64(static_cast<uint64_t>(s.size()));
+        f.write(s.data(), static_cast<std::streamsize>(s.size()));
+      };
+      put_u32(0x46554747u);
+      put_u32(3u);
+      put_u64(0u);
+      put_u64(1u);
+      put_str("general.architecture");
+      put_u32(static_cast<uint32_t>(vx::gguf::ValueType::STRING));
+      put_str("deepseek_v41");
+    };
+
+    // 20a. R14 P1-3: Exported tokenizer consistency checks -> fall back cleanly to VTQ GGUF embedded vocab!
+    {
+      // Case 1: declared vocab_size (4) != vocab.json count (2)
+      const fs::path d1 = r14base / "p13_vocab_size_mismatch";
+      fs::create_directories(d1, ec);
+      write_ds41_gguf(d1 / "model.gguf");
+      { std::ofstream f(d1 / "tokenizer.json", std::ios::binary); f << R"({"model":"gpt2","pre":"deepseek3","vocab_size":4,"n_merges":0})"; }
+      { std::ofstream f(d1 / "vocab.json", std::ios::binary); f << R"({"a":0,"b":1})"; }
+      { std::ofstream f(d1 / "token_type.json", std::ios::binary); f << R"([1,1,1,1])"; }
+      { std::ofstream f(d1 / "merges.txt", std::ios::binary); f << ""; }
+      vx::ds41::ResolvedDs41Paths rp1;
+      std::string e1;
+      check(vx::ds41::resolve_deepseek_v41_paths(d1, &rp1, &e1, core_only) &&
+                rp1.format == vx::ds41::SourceFormat::VtqGguf &&
+                rp1.tokenizer_path == rp1.core_paths.front(),
+            "codex-r14 P1-3a: exported vocab_size mismatch falls back to VTQ GGUF embedded vocab");
+
+      // Case 2: non-contiguous IDs in vocab.json (0, 2 instead of 0, 1)
+      const fs::path d2 = r14base / "p13_noncontiguous_ids";
+      fs::create_directories(d2, ec);
+      write_ds41_gguf(d2 / "model.gguf");
+      { std::ofstream f(d2 / "tokenizer.json", std::ios::binary); f << R"({"model":"gpt2","pre":"deepseek3","vocab_size":2,"n_merges":0})"; }
+      { std::ofstream f(d2 / "vocab.json", std::ios::binary); f << R"({"a":0,"b":2})"; }
+      { std::ofstream f(d2 / "merges.txt", std::ios::binary); f << ""; }
+      vx::ds41::ResolvedDs41Paths rp2;
+      std::string e2;
+      check(vx::ds41::resolve_deepseek_v41_paths(d2, &rp2, &e2, core_only) &&
+                rp2.tokenizer_path == rp2.core_paths.front(),
+            "codex-r14 P1-3b: non-contiguous exported vocab.json IDs fall back to VTQ GGUF embedded vocab");
+
+      // Case 3: token_type.json length (3) != vocab_size (2)
+      const fs::path d3 = r14base / "p13_tokentype_mismatch";
+      fs::create_directories(d3, ec);
+      write_ds41_gguf(d3 / "model.gguf");
+      { std::ofstream f(d3 / "tokenizer.json", std::ios::binary); f << R"({"model":"gpt2","pre":"deepseek3","vocab_size":2,"n_merges":0})"; }
+      { std::ofstream f(d3 / "vocab.json", std::ios::binary); f << R"({"a":0,"b":1})"; }
+      { std::ofstream f(d3 / "token_type.json", std::ios::binary); f << R"([1,1,1])"; }
+      { std::ofstream f(d3 / "merges.txt", std::ios::binary); f << ""; }
+      vx::ds41::ResolvedDs41Paths rp3;
+      std::string e3;
+      check(vx::ds41::resolve_deepseek_v41_paths(d3, &rp3, &e3, core_only) &&
+                rp3.tokenizer_path == rp3.core_paths.front(),
+            "codex-r14 P1-3c: mismatched exported token_type.json length falls back to VTQ GGUF embedded vocab");
+
+      // Case 4: truncated merges.txt (1 merge != declared n_merges 3)
+      const fs::path d4 = r14base / "p13_merges_truncated";
+      fs::create_directories(d4, ec);
+      write_ds41_gguf(d4 / "model.gguf");
+      { std::ofstream f(d4 / "tokenizer.json", std::ios::binary); f << R"({"model":"gpt2","pre":"deepseek3","vocab_size":2,"n_merges":3})"; }
+      { std::ofstream f(d4 / "vocab.json", std::ios::binary); f << R"({"a":0,"b":1})"; }
+      { std::ofstream f(d4 / "merges.txt", std::ios::binary); f << "#version: 0.2\na b\n"; }
+      vx::ds41::ResolvedDs41Paths rp4;
+      std::string e4;
+      check(vx::ds41::resolve_deepseek_v41_paths(d4, &rp4, &e4, core_only) &&
+                rp4.tokenizer_path == rp4.core_paths.front(),
+            "codex-r14 P1-3d: truncated merges.txt (count != n_merges) falls back to VTQ GGUF embedded vocab");
+    }
+
+    // 20b. R14 P1-4: DS41 rejects `[INST]` & conflicting-class templates; normal HF BPE keeps `[INST]`!
+    {
+      // HF DS41 + LlamaTokenizerFast + [INST] template in tokenizer_config.json -> rejected!
+      const fs::path d_ds_inst = r14base / "p14_ds41_llama_inst";
+      fs::create_directories(d_ds_inst, ec);
+      { std::ofstream f(d_ds_inst / "config.json", std::ios::binary); f << R"({"model_type":"deepseek_v41"})"; }
+      { std::ofstream f(d_ds_inst / "tokenizer.json", std::ios::binary);
+        f << R"({"model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]},"added_tokens":[{"id":2,"content":"<｜begin▁of▁sentence｜>","special":true},{"id":3,"content":"<｜end▁of▁sentence｜>","special":true}]})"; }
+      { std::ofstream f(d_ds_inst / "tokenizer_config.json", std::ios::binary);
+        f << R"({"tokenizer_class":"LlamaTokenizerFast","chat_template":"{% for m in messages %}[INST]{{ m.content }}[/INST]{% endfor %}"})"; }
+      const vx::serve::VocabData v_ds = vx::serve::load_vocab_dir(d_ds_inst);
+      check(v_ds.pre == "deepseek-v3" && v_ds.chat_template.empty() && v_ds.bos == 2 && v_ds.eos == 3,
+            "codex-r14 P1-4a: DS41 rejects LlamaTokenizerFast [INST] chat_template in tokenizer_config.json");
+
+      // Exported DS41 + standalone [INST] chat_template.jinja -> rejected!
+      const fs::path d_exp_inst = r14base / "p14_exp_ds41_inst";
+      fs::create_directories(d_exp_inst, ec);
+      { std::ofstream f(d_exp_inst / "tokenizer.json", std::ios::binary); f << R"({"model":"gpt2","pre":"deepseek3","vocab_size":2,"n_merges":0})"; }
+      { std::ofstream f(d_exp_inst / "vocab.json", std::ios::binary); f << R"({"a":0,"b":1})"; }
+      { std::ofstream f(d_exp_inst / "merges.txt", std::ios::binary); f << ""; }
+      { std::ofstream f(d_exp_inst / "chat_template.jinja", std::ios::binary); f << "{% for m in messages %}[INST]{{ m.content }}[/INST]{% endfor %}"; }
+      const vx::serve::VocabData v_exp = vx::serve::load_vocab_dir(d_exp_inst);
+      check(v_exp.pre == "deepseek3" && v_exp.chat_template.empty(),
+            "codex-r14 P1-4b: exported DS41 rejects standalone [INST] chat_template.jinja");
+
+      // Normal non-DS41 HF BPE with [INST] template -> STILL PRESERVED!
+      const fs::path d_norm_inst = r14base / "p14_norm_bpe_inst";
+      fs::create_directories(d_norm_inst, ec);
+      { std::ofstream f(d_norm_inst / "tokenizer.json", std::ios::binary);
+        f << R"({"model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]}})"; }
+      { std::ofstream f(d_norm_inst / "tokenizer_config.json", std::ios::binary);
+        f << R"({"tokenizer_class":"LlamaTokenizerFast","chat_template":"{% for m in messages %}[INST]{{ m.content }}[/INST]{% endfor %}"})"; }
+      const vx::serve::VocabData v_norm = vx::serve::load_vocab_dir(d_norm_inst);
+      check(v_norm.chat_template.find("[INST]") != std::string::npos,
+            "codex-r14 P1-4c: normal non-DS41 HF BPE preserves [INST] chat_template");
+    }
+
+    // 20c. R14 P1-5: Pre-set config.json bos_token_id=256 / eos_token_id=257 when tokens are in model.vocab (NOT added_tokens)
+    // MUST still promote v.bos/v.eos to kTokControl so rendering & encoding emits single BOS ID 256!
+    {
+      const fs::path d_mv = r14base / "p15_bos_in_model_vocab";
+      fs::create_directories(d_mv, ec);
+      vx::serve::VocabData base_vd = make_test_vocab("");
+      nlohmann::json vocab_obj = nlohmann::json::object();
+      for (int i = 0; i < 256; ++i) vocab_obj[base_vd.tokens[static_cast<size_t>(i)]] = i;
+      const int32_t kBosId = 256;
+      const int32_t kEosId = 257;
+      // Place BOS & EOS directly in `model.vocab` (NOT `added_tokens`)!
+      vocab_obj["<\xEF\xBD\x9C" "begin\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>"] = kBosId;
+      vocab_obj["<\xEF\xBD\x9C" "end\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>"] = kEosId;
+      nlohmann::json tj = {
+          {"version", "1.0"},
+          {"model", {{"type", "BPE"}, {"vocab", vocab_obj}, {"merges", nlohmann::json::array()}}},
+          {"added_tokens", nlohmann::json::array({
+              {{"id", 258}, {"content", "<\xEF\xBD\x9C" "User\xEF\xBD\x9C>"}, {"special", true}},
+              {{"id", 259}, {"content", "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>"}, {"special", true}},
+          })}
+      };
+      { std::ofstream f(d_mv / "config.json", std::ios::binary);
+        f << R"({"model_type":"deepseek_v41","bos_token_id":256,"eos_token_id":257})"; }
+      { std::ofstream f(d_mv / "tokenizer.json", std::ios::binary); f << tj.dump(); }
+      const vx::serve::VocabData loaded = vx::serve::load_vocab_dir(d_mv);
+      check(loaded.bos == kBosId && loaded.eos == kEosId &&
+                loaded.types.size() > static_cast<size_t>(kEosId) &&
+                loaded.types[static_cast<size_t>(kBosId)] == vx::serve::kTokControl &&
+                loaded.types[static_cast<size_t>(kEosId)] == vx::serve::kTokControl,
+            "codex-r14 P1-5a: pre-set config.json BOS/EOS in model.vocab promoted to kTokControl");
+      vx::serve::Tokenizer ds_tok(loaded);
+      vx::serve::ChatTemplate ds_tmpl(
+          "{{- bos_token -}}{%- for m in messages -%}<\xEF\xBD\x9C" "User\xEF\xBD\x9C>{{ m['content'] }}{%- endfor -%}<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>",
+          ds_tok.token_bytes(kBosId), ds_tok.token_bytes(kEosId));
+      nlohmann::ordered_json msgs = nlohmann::ordered_json::array({nlohmann::ordered_json{{"role", "user"}, {"content", "hi"}}});
+      const auto ids = ds_tok.encode(ds_tmpl.render(msgs, nullptr, true, nlohmann::ordered_json::object()), true);
+      check(!ids.empty() && ids[0] == kBosId && ids.size() >= 2 && ids[1] == 258,
+            "codex-r14 P1-5b: encoded prompt starts with single BOS token ID 256");
+    }
+
+    // 20d. R14 P1-6: Optional `"tokenizer_class": null` (and null optional fields) loads cleanly without throwing!
+    {
+      const fs::path d_null = r14base / "p16_null_tokenizer_class";
+      fs::create_directories(d_null, ec);
+      { std::ofstream f(d_null / "config.json", std::ios::binary); f << R"({"model_type":null})"; }
+      { std::ofstream f(d_null / "tokenizer.json", std::ios::binary);
+        f << R"({"model":{"type":"BPE","ignore_merges":null,"vocab":{"a":0,"b":1},"merges":[]}})"; }
+      { std::ofstream f(d_null / "tokenizer_config.json", std::ios::binary);
+        f << R"({"tokenizer_class":null,"add_bos_token":null,"chat_template":null})"; }
+      bool threw = false;
+      vx::serve::VocabData v_null;
+      try {
+        v_null = vx::serve::load_vocab_dir(d_null);
+      } catch (const std::exception&) {
+        threw = true;
+      }
+      check(!threw && v_null.tokens.size() == 2,
+            "codex-r14 P1-6: null tokenizer_class/model_type/add_bos_token/chat_template loads without type_error.302");
+    }
+
+    // 20e. WebUI R14 structural markers
+    {
+      const std::string& html = vx::serve::webui_playground_html();
+      check(html.find("applyInvalidatedEditConversion") != std::string::npos &&
+                html.find("mismatchKind === \"tail_changed\"") != std::string::npos,
+            "codex-r14 WebUI structural markers present");
+    }
+
+    fs::remove_all(r14base, ec);
+  }
 }
 
 }  // namespace

@@ -1166,16 +1166,34 @@ std::string StreamDecoder::flush() {
 // ---------------------------------------------------------------- loading
 namespace {
 
-// R10 P1-3, R11 P1-5, R12 P1-5 & R13 P1-3/P1-4: Shared DS41 template conflict filter & BOS/EOS backfill helpers
-// used identically by BOTH HuggingFace (`load_vocab_hf_dir`) and exported (`load_vocab_dir`) tokenizers!
+// R10 P1-3, R11 P1-5, R12 P1-5, R13 P1-3/P1-4 & R14 P1-4/P1-5/P1-6:
+// Null-safe JSON helpers, shared DS41 template conflict filter (including `[INST]`/`[/INST]` strictly on DS41!),
+// and decoupled DS41 BOS/EOS resolution + `kTokControl` promotion used identically by HF & exported loaders!
+std::string json_opt_str(const nlohmann::json& j, const char* key, std::string def = {}) {
+  if (j.is_object() && j.contains(key) && j[key].is_string()) return j[key].get<std::string>();
+  return def;
+}
+bool json_opt_bool(const nlohmann::json& j, const char* key, bool def) {
+  if (j.is_object() && j.contains(key) && j[key].is_boolean()) return j[key].get<bool>();
+  return def;
+}
+int32_t json_opt_i32(const nlohmann::json& j, const char* key, int32_t def) {
+  if (j.is_object() && j.contains(key) && j[key].is_number_integer()) {
+    const int64_t val = j[key].get<int64_t>();
+    if (val >= INT32_MIN && val <= INT32_MAX) return static_cast<int32_t>(val);
+  }
+  return def;
+}
+
 bool is_chat_template_compatible_for_vocab(
     std::string_view tmpl, bool is_deepseek_model,
     const std::unordered_map<std::string_view, int32_t>& tok2id) {
   if (tmpl.empty()) return false;
   if (!is_deepseek_model) return true;
   static constexpr std::string_view kNonDsSpecialDelims[] = {
-      "<|im_start|>", "<|im_end|>", "<|begin_of_text|>", "<|eot_id|>",
-      "<|start_header_id|>", "<|end_header_id|>", "<start_of_turn>", "<end_of_turn>",
+      "<|im_start|>", "<|im_end|>", "[INST]", "[/INST]",
+      "<|begin_of_text|>", "<|eot_id|>", "<|start_header_id|>", "<|end_header_id|>",
+      "<start_of_turn>", "<end_of_turn>",
   };
   for (std::string_view m : kNonDsSpecialDelims) {
     if (tmpl.find(m) != std::string_view::npos && tok2id.find(m) == tok2id.end()) {
@@ -1188,6 +1206,22 @@ bool is_chat_template_compatible_for_vocab(
 void fill_missing_ds41_bos_eos(VocabData& v, bool is_deepseek_model,
                                const std::unordered_map<std::string_view, int32_t>& tok2id) {
   if (!is_deepseek_model) return;
+  static constexpr std::string_view kDsBosTokens[] = {
+      "<\xEF\xBD\x9C" "begin\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>",
+      "<\xEF\xBD\x9C" "begin_of_sentence\xEF\xBD\x9C>",
+      "<|begin_of_sentence|>",
+  };
+  static constexpr std::string_view kDsEosTokens[] = {
+      "<\xEF\xBD\x9C" "end\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>",
+      "<\xEF\xBD\x9C" "end_of_sentence\xEF\xBD\x9C>",
+      "<|end_of_sentence|>",
+  };
+  auto matches_any = [](std::string_view s, const auto& arr) -> bool {
+    for (std::string_view cand : arr) {
+      if (s == cand) return true;
+    }
+    return false;
+  };
   auto mark_special_if_normal = [&](int32_t id) {
     if (id < 0 || static_cast<size_t>(id) >= v.tokens.size()) return;
     if (v.types.size() < v.tokens.size()) v.types.resize(v.tokens.size(), kTokNormal);
@@ -1196,34 +1230,32 @@ void fill_missing_ds41_bos_eos(VocabData& v, bool is_deepseek_model,
     }
   };
   if (v.bos < 0) {
-    static constexpr std::string_view kDsBosTokens[] = {
-        "<\xEF\xBD\x9C" "begin\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>",
-        "<\xEF\xBD\x9C" "begin_of_sentence\xEF\xBD\x9C>",
-        "<|begin_of_sentence|>",
-    };
     for (std::string_view tok : kDsBosTokens) {
       auto it = tok2id.find(tok);
       if (it != tok2id.end()) {
         v.bos = it->second;
-        mark_special_if_normal(v.bos);
         break;
       }
     }
   }
   if (v.eos < 0) {
-    static constexpr std::string_view kDsEosTokens[] = {
-        "<\xEF\xBD\x9C" "end\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>",
-        "<\xEF\xBD\x9C" "end_of_sentence\xEF\xBD\x9C>",
-        "<|end_of_sentence|>",
-    };
     for (std::string_view tok : kDsEosTokens) {
       auto it = tok2id.find(tok);
       if (it != tok2id.end()) {
         v.eos = it->second;
-        mark_special_if_normal(v.eos);
         break;
       }
     }
+  }
+  // R14 P1-5: Decouple special-token promotion from discovery so pre-set BOS/EOS IDs (e.g. from `config.json`
+  // when BOS/EOS live in `model.vocab` rather than `added_tokens`) are ALWAYS promoted to `kTokControl`!
+  if (v.bos >= 0 && static_cast<size_t>(v.bos) < v.tokens.size() &&
+      matches_any(v.tokens[static_cast<size_t>(v.bos)], kDsBosTokens)) {
+    mark_special_if_normal(v.bos);
+  }
+  if (v.eos >= 0 && static_cast<size_t>(v.eos) < v.tokens.size() &&
+      matches_any(v.tokens[static_cast<size_t>(v.eos)], kDsEosTokens)) {
+    mark_special_if_normal(v.eos);
   }
 }
 
@@ -1267,14 +1299,14 @@ VocabData load_vocab_hf_dir(const fs::path& dir) {
   if (!tj.is_object() || !tj.contains("model") || !tj["model"].is_object())
     fail("tokenizer: {} is not a valid HuggingFace tokenizer.json", (dir / "tokenizer.json").string());
   const json& mj = tj["model"];
-  const std::string mtype = mj.value("type", std::string("BPE"));
+  const std::string mtype = json_opt_str(mj, "type", "BPE");
   if (mtype != "BPE") fail("tokenizer: HuggingFace model.type '{}' is not BPE", mtype);
   v.model = "gpt2";
 
   // R9 P1-1 & R12 P1-5: Identify DeepSeek/DS41 directly from the actual `tokenizer.json` vocabulary
   // (`is_ds41_vocab_tokenizer_json(dir)`) so a stale `tokenizer_config.json` (`tokenizer_class: "Qwen2Tokenizer"`)
   // NEVER clears `tok_is_deepseek` or disables stale template delimiter filtering!
-  v.ignore_merges = mj.value("ignore_merges", false);
+  v.ignore_merges = json_opt_bool(mj, "ignore_merges", false);
   v.pre = v.ignore_merges ? "qwen4" : "qwen35";
   const bool vocab_is_deepseek = vx::ds41::is_ds41_vocab_tokenizer_json(dir);
   if (vocab_is_deepseek) {
@@ -1290,7 +1322,7 @@ VocabData load_vocab_hf_dir(const fs::path& dir) {
     try {
       cfg_j = parse_json_file(dir / "config.json");
       if (cfg_j.is_object()) {
-        const std::string arch_t = cfg_j.value("model_type", std::string());
+        const std::string arch_t = json_opt_str(cfg_j, "model_type");
         if (ds41_cfg.identifies_ds41 || arch_t.starts_with("deepseek_v3") || arch_t.starts_with("deepseek_v4")) {
           v.pre = "deepseek-v3";
         } else if (vocab_is_deepseek && !arch_t.empty()) {
@@ -1315,7 +1347,7 @@ VocabData load_vocab_hf_dir(const fs::path& dir) {
   }
   if (tj.contains("added_tokens") && tj["added_tokens"].is_array()) {
     for (const auto& a : tj["added_tokens"]) {
-      if (!a.is_object() || !a.contains("id")) continue;
+      if (!a.is_object() || !a.contains("id") || !a["id"].is_number_integer()) continue;
       const int64_t id = a["id"].get<int64_t>();
       if (id < 0 || id >= INT32_MAX) fail("tokenizer: invalid added_token id {} in tokenizer.json", id);
       if (id > max_id) max_id = id;
@@ -1334,10 +1366,11 @@ VocabData load_vocab_hf_dir(const fs::path& dir) {
   }
   if (tj.contains("added_tokens") && tj["added_tokens"].is_array()) {
     for (const auto& a : tj["added_tokens"]) {
-      if (!a.is_object() || !a.contains("id") || !a.contains("content")) continue;
+      if (!a.is_object() || !a.contains("id") || !a["id"].is_number_integer() ||
+          !a.contains("content") || !a["content"].is_string()) continue;
       const size_t id = static_cast<size_t>(a["id"].get<int64_t>());
       v.tokens[id] = a["content"].get<std::string>();
-      v.types[id] = a.value("special", false) ? kTokControl : kTokUserDefined;
+      v.types[id] = json_opt_bool(a, "special", false) ? kTokControl : kTokUserDefined;
       seen[id] = 1;
     }
   }
@@ -1383,13 +1416,15 @@ VocabData load_vocab_hf_dir(const fs::path& dir) {
   }
 
   json tcfg_j = json::object();
+  bool tcfg_family_mismatched = false;
   if (fs::exists(dir / "tokenizer_config.json")) {
     tcfg_j = parse_json_file(dir / "tokenizer_config.json");
     if (tcfg_j.is_object()) {
-      const std::string tcls = tcfg_j.value("tokenizer_class", std::string());
-      const bool tcfg_family_mismatched = is_deepseek_model && tokenizer_class_conflicts_with_ds41(tcls);
+      // R14 P1-6: Null-safe `is_string()` check so `"tokenizer_class": null` NEVER throws `type_error.302`!
+      const std::string tcls = json_opt_str(tcfg_j, "tokenizer_class");
+      tcfg_family_mismatched = is_deepseek_model && tokenizer_class_conflicts_with_ds41(tcls);
       if (!tcfg_family_mismatched) {
-        v.add_bos = tcfg_j.value("add_bos_token", v.add_bos);
+        v.add_bos = json_opt_bool(tcfg_j, "add_bos_token", v.add_bos);
         auto resolve_tok = [&](const char* key, int32_t& dst) {
           if (dst >= 0 || !tcfg_j.contains(key)) return;
           std::string s;
@@ -1407,15 +1442,16 @@ VocabData load_vocab_hf_dir(const fs::path& dir) {
       }
     }
   }
-  // R13 P1-4: Backfill undetermined DS41 BOS/EOS directly from the loaded DeepSeek vocabulary tokens so
-  // `default_deepseek_v41_chat_template()`'s `{{ bos_token }}` never resolves to empty string!
+  // R13 P1-4 & R14 P1-5: Backfill undetermined DS41 BOS/EOS AND promote pre-set DS41 BOS/EOS to `kTokControl`!
   fill_missing_ds41_bos_eos(v, is_deepseek_model, tok2id);
 
   if (fs::exists(dir / "chat_template.jinja")) {
     const std::string cand = read_file(dir / "chat_template.jinja");
     if (is_chat_template_compatible_for_vocab(cand, is_deepseek_model, tok2id)) v.chat_template = cand;
   }
-  if (v.chat_template.empty() && tcfg_j.is_object() && tcfg_j.contains("chat_template") && tcfg_j["chat_template"].is_string()) {
+  // R14 P1-4: NEVER adopt `chat_template` from a conflicting non-DS41 `tokenizer_config.json`!
+  if (v.chat_template.empty() && !tcfg_family_mismatched && tcfg_j.is_object() &&
+      tcfg_j.contains("chat_template") && tcfg_j["chat_template"].is_string()) {
     const std::string cand = tcfg_j["chat_template"].get<std::string>();
     if (is_chat_template_compatible_for_vocab(cand, is_deepseek_model, tok2id)) v.chat_template = cand;
   }
@@ -1487,15 +1523,15 @@ VocabData load_vocab_dir(const fs::path& dir) {
   }
   if (fs::exists(dir / "tokenizer.json")) {
     const json cfg = json::parse(strip_utf8_bom_copy(read_file(dir / "tokenizer.json")));
-    v.model = cfg.value("model", v.model);
-    v.pre = cfg.value("pre", v.pre);
-    v.add_bos = cfg.value("add_bos_token", v.add_bos);
-    v.ignore_merges = cfg.value("ignore_merges", v.ignore_merges);
-    if (cfg.contains("special_ids") && cfg["special_ids"].is_object()) {
+    v.model = json_opt_str(cfg, "model", v.model);
+    v.pre = json_opt_str(cfg, "pre", v.pre);
+    v.add_bos = json_opt_bool(cfg, "add_bos_token", v.add_bos);
+    v.ignore_merges = json_opt_bool(cfg, "ignore_merges", v.ignore_merges);
+    if (cfg.is_object() && cfg.contains("special_ids") && cfg["special_ids"].is_object()) {
       const json& sp = cfg["special_ids"];
-      v.bos = sp.value("tokenizer.ggml.bos_token_id", v.bos);
-      v.eos = sp.value("tokenizer.ggml.eos_token_id", v.eos);
-      v.pad = sp.value("tokenizer.ggml.padding_token_id", v.pad);
+      v.bos = json_opt_i32(sp, "tokenizer.ggml.bos_token_id", v.bos);
+      v.eos = json_opt_i32(sp, "tokenizer.ggml.eos_token_id", v.eos);
+      v.pad = json_opt_i32(sp, "tokenizer.ggml.padding_token_id", v.pad);
     }
   }
   std::unordered_map<std::string_view, int32_t> tok2id;
