@@ -813,6 +813,23 @@ void GpuExpertPool::release_prefill_det_scratch() {
   }
 }
 
+void GpuExpertPool::release_unused_all_vram_dispatch_scratch() {
+  if (dev_ < 0) return;
+  cudaSetDevice(dev_);
+  if (scratch_inter_dev_) { cudaFree(scratch_inter_dev_); scratch_inter_dev_ = nullptr; }
+  if (tok_ids_dev_) { cudaFree(tok_ids_dev_); tok_ids_dev_ = nullptr; }
+  if (tok_slots_dev_) { cudaFree(tok_slots_dev_); tok_slots_dev_ = nullptr; }
+  if (tok_weights_dev_) { cudaFree(tok_weights_dev_); tok_weights_dev_ = nullptr; }
+  if (tok_ids_pin_) { cudaFreeHost(tok_ids_pin_); tok_ids_pin_ = nullptr; }
+  if (tok_slots_pin_) { cudaFreeHost(tok_slots_pin_); tok_slots_pin_ = nullptr; }
+  if (tok_weights_pin_) { cudaFreeHost(tok_weights_pin_); tok_weights_pin_ = nullptr; }
+  if (hot_tasks_dev_) { cudaFree(hot_tasks_dev_); hot_tasks_dev_ = nullptr; }
+  if (hot_tasks_pin_) { cudaFreeHost(hot_tasks_pin_); hot_tasks_pin_ = nullptr; }
+  max_scratch_toks_ = 0;
+  max_tok_pairs_ = 0;
+  max_hot_tasks_ = 0;
+}
+
 bool GpuExpertPool::init(int device_id, int l_begin, int l_end, const VxdsShard& shard,
                          uint64_t vram_budget_bytes, DType expert_dtype,
                          const std::vector<uint32_t>* popularity_order,
@@ -1100,9 +1117,9 @@ bool GpuExpertPool::init(int device_id, int l_begin, int l_end, const VxdsShard&
     }
   }
 
-  // Wave 6A P0-1: Pre-size hot-expert task/scratch buffers to prefill chunk capacity BEFORE probing live free VRAM
-  // so zero runtime `cudaMalloc` reallocations trigger at M >= 52 on 100%-packed GPUs!
-  const int eff_chunk = std::max(1, init_max_chunk);
+  // Wave 6A P0-1 + Wave 6C Fix 2C: Pre-size hot-expert task/scratch buffers to prefill chunk capacity BEFORE probing
+  // live free VRAM (and cap DSpark pools at kMaxSpecWindow so drafter never reserves 19 MiB of prefill scratch!).
+  const int eff_chunk = (l_begin >= Config::kNumLayers) ? Config::kMaxSpecWindow : std::max(1, init_max_chunk);
   max_tok_pairs_ = vram_only_aux_ ? 256 : std::max(256, std::min(eff_chunk * Config::kNumExpertsPerTok, 3072));
   max_scratch_toks_ = vram_only_aux_ ? 256 : std::max(256, std::min(eff_chunk * Config::kNumExpertsPerTok, 2048));
   max_hot_tasks_ = 384;
@@ -2409,8 +2426,9 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
     const size_t need_rows = static_cast<size_t>(total_pairs);
     if (need_rows > det_y_slots_cap_) {
       size_t f_now = 0, t_now = 0;
-      // Add modest 12.5% headroom when growing on TP>1 so minor router-imbalance variations avoid realloc churn.
-      const size_t try_rows = std::min<size_t>(total_slots, need_rows + (need_rows >> 3) + size_t{64});
+      // Wave 6C Fix 1C-3: Allocate +25% + 128 rows headroom on initial growth so router imbalance across
+      // micro-batches never triggers mid-prefill cudaStreamSynchronize + realloc churn!
+      const size_t try_rows = std::min<size_t>(total_slots, need_rows + (need_rows >> 2) + size_t{128});
       const size_t try_bytes = try_rows * static_cast<size_t>(Config::kDim) * sizeof(float);
       const size_t min_bytes = need_rows * static_cast<size_t>(Config::kDim) * sizeof(float);
       const size_t cur_bytes = det_y_slots_cap_ * static_cast<size_t>(Config::kDim) * sizeof(float);

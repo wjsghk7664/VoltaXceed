@@ -520,6 +520,7 @@ struct DenseLayerDev {
   bool wq_a_q8p = false;
   bool wq_b_q8p = false;
   bool wkv_q8p = false;
+  bool wo_a_q8p = false;
   bool wo_b_q8p = false;
   bool idx_wqb_q8p = false;
   bool eng_wkv_q8p = false;
@@ -542,7 +543,8 @@ struct DenseLayerDev {
   uint8_t* wq_b_w = nullptr; uint8_t* wq_b_s = nullptr;
   uint8_t* wkv_w = nullptr;  uint8_t* wkv_s = nullptr;
   float* kv_norm = nullptr;
-  __half* wo_a_w = nullptr;  // dequantized FP16 [(8/tp)*1024, 4096]
+  __half* wo_a_w = nullptr;  // dequantized FP16 [(8/tp)*1024, 4096] (used when wo_a_q8p == false)
+  uint8_t* wo_a_q8p_w = nullptr; uint8_t* wo_a_q8p_s = nullptr;  // Wave 6C Lever 3: Native Q8P_BLK32 wo_a (100% lossless on GGUF Q8_0)
   uint8_t* wo_b_w = nullptr; uint8_t* wo_b_s = nullptr;
   // Optional Compressor (L2, 8, 14, 20)
   float* comp_wkv = nullptr;
@@ -608,7 +610,10 @@ class DsparkEngine {
             uint64_t max_vram_budget_opt = 0,
             uint64_t min_free_reserve_opt = 0,
             DsparkLoadError* out_err_kind = nullptr,
-            bool strict_lossless = false);
+            bool strict_lossless = false,
+            uint64_t main_stage_full_need_bytes = 0ULL,
+            bool sharded_pp_head_active = false,
+            const VxdsShard* head_shard_opt = nullptr);
   bool load_tpep4(const std::filesystem::path& dspark_vxds, const int devs[4],
                   const cudaStream_t streams[4],
                   const uint8_t* const lm_head_fp8_w[4], const uint8_t* const lm_head_fp8_s[4],
@@ -1249,10 +1254,15 @@ class Ds41StagePipeline {
     uint8_t* d_lm_head_fp8_s = nullptr;
     float* d_logits = nullptr;
     __half* d_main_hiddens = nullptr;
+    int lm_head_row_begin = 0;
     int lm_head_vocab_rows = 0;
     kern::VerifyShardPart* d_verify_part = nullptr;
+    Ds41ShardedArgmaxPart* d_sharded_argmax = nullptr;
+    Ds41ShardedArgmaxPart* h_sharded_argmax_pin = nullptr;
+    __half* h_eval_x_pin = nullptr;
     cudaEvent_t lm_head_ready_ev = nullptr;
     cudaEvent_t verify_part_ready_ev = nullptr;
+    cudaEvent_t mprof_ev[2] = {nullptr, nullptr};
     int32_t* h_draft_next_pin = nullptr;
     int32_t* h_target_toks_pin = nullptr;
     float* h_eval_logits_pin = nullptr;  // Pinned fallback host logits [kMaxSpecWindow, kVocabSize] for Track 6/host_verify_cb
@@ -1381,6 +1391,37 @@ class Ds41StagePipeline {
     std::vector<Tp1LayerGraphEntry> tp1_layer_graphs;
     std::vector<Tp1LayerGraphEntry> tp1_pre_moe_graphs;
     std::vector<Tp1LayerGraphEntry> tp1_moe_post_graphs;
+
+    // Wave 6C Lever 4: Multi-layer Stage-level CUDA Graphs (1 graph for L0..7, 1 for L8..23, 1 for L24..27/L28..31).
+    static constexpr int kMaxStageGraphLayers = 24;
+    static constexpr int kStageGraphArgsRing = 8;
+    kern::BackboneLayerGraphArgs* d_stage_graph_args = nullptr;      // [kMaxStageGraphLayers] contiguous on device
+    kern::BackboneLayerGraphArgs* h_stage_graph_args_ring = nullptr; // [kStageGraphArgsRing * kMaxStageGraphLayers] pinned
+    cudaEvent_t stage_graph_args_ev[kStageGraphArgsRing] = {};
+    bool stage_graph_args_in_use[kStageGraphArgsRing] = {};
+    int stage_graph_args_cursor = 0;
+    struct StageGraphKey {
+      int seqlen = 0;
+      uint32_t attn_sk_hash = 0;
+      uint32_t comp_cap_hash = 0;
+      uint32_t flags_hash = 0;
+      uint8_t coll_mode = 0;
+      uintptr_t h4_ptr = 0;
+      uintptr_t pre_ptr = 0;
+      bool operator==(const StageGraphKey& o) const {
+        return seqlen == o.seqlen && attn_sk_hash == o.attn_sk_hash && comp_cap_hash == o.comp_cap_hash &&
+               flags_hash == o.flags_hash && coll_mode == o.coll_mode &&
+               h4_ptr == o.h4_ptr && pre_ptr == o.pre_ptr;
+      }
+    };
+    struct StageGraphEntry {
+      StageGraphKey key;
+      bool failed = false;
+      uint64_t s3_gen = 0;
+      uint64_t scratch_gen = 0;
+      cudaGraphExec_t exec = nullptr;
+    };
+    std::vector<StageGraphEntry> stage_graphs;
   };
 
   struct LocalAuxGpu {
@@ -1437,7 +1478,9 @@ class Ds41StagePipeline {
   bool init_stage_gpu(StageGpu& st, int dev, int l_begin, int l_end, int tp_rank, int tp_size,
                       bool is_first_stage, bool is_terminal_stage,
                       const std::vector<uint32_t>* pop_ptr, std::string* err,
-                      bool defer_expert_pool = false);
+                      bool defer_expert_pool = false,
+                      int sharded_head_row_begin = -1,
+                      int sharded_head_vocab_rows = 0);
   uint64_t vision_runtime_reserve_bytes(int dev) const;
   uint64_t super_chunk_stage_reserve_bytes() const;
   uint64_t compute_stage_reserve_bytes(int dev = -1, bool runtime_prewarmed = false) const;
@@ -1446,7 +1489,25 @@ class Ds41StagePipeline {
   bool handle_dspark_load_failure(DsparkLoadError err_kind, const std::string& ds_err,
                                   const std::string& where_label, std::string* err);
   bool try_load_dspark_single_gpu(const StageGpu& st, uint64_t main_expert_reserve_bytes,
-                                  const char* topo_label, std::string* err);
+                                  const char* topo_label, std::string* err,
+                                  uint64_t main_stage_full_need_bytes = 0ULL);
+  void commit_spec_tree_subset(int start_pos, const SpecTree& tree,
+                               const int8_t* accepted_nodes, const int32_t* accepted_ids,
+                               int n_accepted, bool commit_engram,
+                               bool terminal_only, bool non_terminal_only);
+  bool run_pp_sharded_lm_head_eval(const __half* term_eval_x, int n_eval, bool need_full_logits,
+                                   float* h_full_logits_out, int32_t* out_greedy_toks,
+                                   std::string* err);
+  template <int TP_N>
+  bool try_run_stage_tpep_graph(std::vector<std::unique_ptr<StageGpu>>& group, TpepLaunchPool* pool,
+                                bool ar_attn[2], bool ar_ffn[2],
+                                int seqlen, int start_pos,
+                                const int64_t* engram_hashes_host,
+                                int* active_kv_slot, int* active_comp_len, int* active_topk_k,
+                                const SpecTree* tree, bool* out_ran_graph, std::string* err);
+  bool try_run_stage_tp1_graph(StageGpu& st, int seqlen, int start_pos,
+                               int* active_kv_slot, int* active_comp_len, int* active_topk_k,
+                               const SpecTree* tree, bool* out_ran_graph, std::string* err);
   bool try_load_dspark_tpep4(const int nv4[4], std::string* err);
   bool init_stage_expert_pool(StageGpu& st, const std::vector<uint32_t>* pop_ptr, std::string* err,
                               const std::vector<uint8_t>* custom_owner_mask = nullptr,
@@ -1572,6 +1633,8 @@ class Ds41StagePipeline {
     uint16_t* comp_kv = nullptr;               // [cap * kHeadDim] pinned CSA2 compressed KV handoff
     uint16_t* idx_k = nullptr;                 // [cap * kIndexHeadDim] pinned CSA2 index K handoff
     int32_t* topk_idxs = nullptr;              // [cap * kIndexTopK] pinned CSA2 topk handoff
+    uint8_t* cand_raw = nullptr;               // Wave 6C Fix 1C-2: pinned raw cand_mask for async Path B + net bitpack
+    size_t cand_raw_cap = 0;
   };
   std::vector<PpPinSlot> pp_pin_pool_;
   int pp_pin_pool_cap_ = 0;
@@ -1599,6 +1662,8 @@ class Ds41StagePipeline {
   bool pre_ll16_enabled_ = false;
   Ds41CollectiveMode collective_mode_ = Ds41CollectiveMode::Ll16;
   bool cuda_graph_enabled_ = true;
+  bool stage_graph_enabled_ = true;
+  bool pp_sharded_head_ = false;
   bool split_graphs_enabled_ = false;
   std::unique_ptr<kern::GpuSamplerWorkspace> gpu_sampler_;
   Ds41CollLaunchGate* h_coll_gate_ = nullptr;

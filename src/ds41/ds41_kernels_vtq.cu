@@ -878,6 +878,279 @@ void dispatch_linear_q8p_sm70(const __half* A, const int8_t* W, const __half* S,
   }
 }
 
+// ---- Wave 6C Lever 3: Native Q8P_BLK32 Block-Diagonal `attn.wo_a` (100% Lossless on GGUF Q8_0!) ----
+// o: [M, n_groups, grp_in] FP16, W: [n_groups * o_lora_rank, grp_in] int8, S: [n_groups * o_lora_rank, grp_in/32] FP16
+// out: [M, n_groups, o_lora_rank] FP16. Exact 0-spill sm_70 mirror of k_linear_q8p_{m1,tc,tc_splitk}_sm70!
+
+template <int WARPS>
+__global__ void __launch_bounds__(WARPS * 32, 8)
+k_blockdiag_woa_q8p_m1_sm70(const __half* __restrict__ o,
+                            const int8_t* __restrict__ W,
+                            const __half* __restrict__ S,
+                            __half* __restrict__ out,
+                            int n_groups, int o_lora_rank, int grp_in) {
+  const int wid = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int N_tot = n_groups * o_lora_rank;
+  const int row = static_cast<int>(blockIdx.x) * WARPS + wid;
+  if (row >= N_tot) return;
+
+  const int g = row / o_lora_rank;
+  const int k_blks = grp_in >> 5;
+  const int k16_cnt = grp_in >> 4;
+  const uint4* w16 = reinterpret_cast<const uint4*>(W + static_cast<size_t>(row) * static_cast<size_t>(grp_in));
+  const uint4* a8 = reinterpret_cast<const uint4*>(o + static_cast<size_t>(g) * static_cast<size_t>(grp_in));
+  const __half* srow = S + static_cast<size_t>(row) * static_cast<size_t>(k_blks);
+
+  float acc = 0.0f;
+  for (int c16 = lane; c16 < k16_cnt; c16 += 32) {
+    const uint4 wv = __ldg(w16 + c16);
+    const uint4 a0 = __ldg(a8 + c16 * 2 + 0);
+    const uint4 a1 = __ldg(a8 + c16 * 2 + 1);
+    const float sc = __half2float(__ldg(srow + (c16 >> 1)));
+    acc = fmaf(dot_s8x16_f16x16_div256_f32(wv, a0, a1), sc, acc);
+  }
+  acc = warp_sum_v(acc) * 256.0f;
+  if (lane == 0) {
+    out[row] = __float2half(acc);
+  }
+}
+
+template <int WARPS, int NP>
+__global__ void __launch_bounds__(WARPS * 32, (NP == 1) ? ((WARPS >= 4) ? 6 : 8) : 4)
+k_blockdiag_woa_q8p_tc_sm70(const __half* __restrict__ o,
+                            const int8_t* __restrict__ W,
+                            const __half* __restrict__ S,
+                            __half* __restrict__ out,
+                            int M_total, int m_base,
+                            int n_groups, int o_lora_rank, int grp_in) {
+  const int wid = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int qp = (lane & 15) >> 2;
+  const int t4 = lane & 3;
+  const int h = lane >> 4;
+  const int N_tot = n_groups * o_lora_rank;
+  const int row0 = (static_cast<int>(blockIdx.x) * WARPS + wid) * 8;
+  if (row0 >= N_tot) return;
+
+  const int g = row0 / o_lora_rank;
+  const int my_row = (row0 + t4 + 4 * h < N_tot) ? (row0 + t4 + 4 * h) : (N_tot - 1);
+  const int my_tok = t4 + 4 * h;
+  const int rr = 4 * qp + (lane & 1) + (lane & 16);
+  const int k_blks = grp_in >> 5;
+  const int k_blks_round = (k_blks + 3) & ~3;
+  const uint4* w16 = reinterpret_cast<const uint4*>(W + static_cast<size_t>(my_row) * static_cast<size_t>(grp_in));
+  const __half* srow = S + static_cast<size_t>(my_row) * static_cast<size_t>(k_blks);
+  const size_t o_stride = static_cast<size_t>(n_groups) * static_cast<size_t>(grp_in);
+  const size_t g_off = static_cast<size_t>(g) * static_cast<size_t>(grp_in);
+
+  float acc[NP][8];
+#pragma unroll
+  for (int p = 0; p < NP; ++p) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc[p][i] = 0.0f;
+  }
+
+  for (int kb0 = 0; kb0 < k_blks_round; kb0 += 4) {
+    const int kb = kb0 + qp;
+    const bool valid = (kb < k_blks);
+    const uint4 wlo = valid ? __ldg(w16 + kb * 2 + 0) : make_uint4(0u, 0u, 0u, 0u);
+    const uint4 whi = valid ? __ldg(w16 + kb * 2 + 1) : make_uint4(0u, 0u, 0u, 0u);
+    const float d_my = valid ? __half2float(__ldg(srow + kb)) : 0.0f;
+    const float sa = __shfl_sync(0xffffffffu, d_my, rr);
+    const float sb = __shfl_sync(0xffffffffu, d_my, rr + 2);
+
+    float cs[NP][8];
+#pragma unroll
+    for (int p = 0; p < NP; ++p) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) cs[p][i] = 0.0f;
+    }
+    auto mma_pair = [&](uint32_t wa, uint32_t wb, int c) {
+      uint32_t a0, a1, a2, a3;
+      vx::kern::vtq_k::s8x4_to_half2x2(static_cast<int32_t>(wa), a0, a1);
+      vx::kern::vtq_k::s8x4_to_half2x2(static_cast<int32_t>(wb), a2, a3);
+#pragma unroll
+      for (int p = 0; p < NP; ++p) {
+        const int t = m_base + 8 * p + my_tok;
+        const uint4 bv = (valid && t < M_total)
+                             ? __ldg(reinterpret_cast<const uint4*>(o + static_cast<size_t>(t) * o_stride + g_off) +
+                                     kb * 4 + c)
+                             : make_uint4(0u, 0u, 0u, 0u);
+        hmma884_q8p(cs[p], a0, a1, bv.x, bv.y);
+        hmma884_q8p(cs[p], a2, a3, bv.z, bv.w);
+      }
+    };
+    mma_pair(wlo.x, wlo.y, 0);
+    mma_pair(wlo.z, wlo.w, 1);
+    mma_pair(whi.x, whi.y, 2);
+    mma_pair(whi.z, whi.w, 3);
+
+#pragma unroll
+    for (int p = 0; p < NP; ++p) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        acc[p][i] = fmaf(cs[p][i], ((i & 2) == 0) ? sa : sb, acc[p][i]);
+      }
+    }
+  }
+
+#pragma unroll
+  for (int p = 0; p < NP; ++p) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      acc[p][i] += __shfl_xor_sync(0xffffffffu, acc[p][i], 4);
+      acc[p][i] += __shfl_xor_sync(0xffffffffu, acc[p][i], 8);
+    }
+  }
+
+  if (qp == 0) {
+#pragma unroll
+    for (int p = 0; p < NP; ++p) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int r = row0 + (lane & 1) + (i & 2) + 4 * h;
+        const int t = m_base + 8 * p + (i & 4) + (lane & 2) + (i & 1);
+        if (t < M_total && r < N_tot) {
+          out[static_cast<size_t>(t) * static_cast<size_t>(N_tot) + r] = __float2half(acc[p][i]);
+        }
+      }
+    }
+  }
+}
+
+template <int SPLIT_K>
+__global__ void __launch_bounds__(SPLIT_K * 32, (SPLIT_K <= 4) ? 8 : 4)
+k_blockdiag_woa_q8p_tc_splitk_sm70(const __half* __restrict__ o,
+                                   const int8_t* __restrict__ W,
+                                   const __half* __restrict__ S,
+                                   __half* __restrict__ out,
+                                   int M_total, int m_base,
+                                   int n_groups, int o_lora_rank, int grp_in) {
+  static_assert(SPLIT_K == 4 || SPLIT_K == 8, "SPLIT_K must be 4 or 8");
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wid = tid >> 5;
+  const int lane = tid & 31;
+  const int qp = (lane & 15) >> 2;
+  const int t4 = lane & 3;
+  const int h = lane >> 4;
+  const int N_tot = n_groups * o_lora_rank;
+  const int row0 = static_cast<int>(blockIdx.x) * 8;
+  if (row0 >= N_tot) return;
+
+  const int g = row0 / o_lora_rank;
+  const int my_row = (row0 + t4 + 4 * h < N_tot) ? (row0 + t4 + 4 * h) : (N_tot - 1);
+  const int my_tok = t4 + 4 * h;
+  const int rr = 4 * qp + (lane & 1) + (lane & 16);
+  const int k_blks = grp_in >> 5;
+  const int k_blks_round = (k_blks + 3) & ~3;
+  const uint4* w16 = reinterpret_cast<const uint4*>(W + static_cast<size_t>(my_row) * static_cast<size_t>(grp_in));
+  const __half* srow = S + static_cast<size_t>(my_row) * static_cast<size_t>(k_blks);
+  const int t_act = m_base + my_tok;
+  const size_t o_stride = static_cast<size_t>(n_groups) * static_cast<size_t>(grp_in);
+  const size_t g_off = static_cast<size_t>(g) * static_cast<size_t>(grp_in);
+  const uint4* a16 =
+      (t_act < M_total) ? reinterpret_cast<const uint4*>(o + static_cast<size_t>(t_act) * o_stride + g_off) : nullptr;
+
+  float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  for (int kb0 = wid * 4; kb0 < k_blks_round; kb0 += SPLIT_K * 4) {
+    const int kb = kb0 + qp;
+    const bool valid = (kb < k_blks);
+    const uint4 wlo = valid ? __ldg(w16 + kb * 2 + 0) : make_uint4(0u, 0u, 0u, 0u);
+    const uint4 whi = valid ? __ldg(w16 + kb * 2 + 1) : make_uint4(0u, 0u, 0u, 0u);
+    const float d_my = valid ? __half2float(__ldg(srow + kb)) : 0.0f;
+    const float sa = __shfl_sync(0xffffffffu, d_my, rr);
+    const float sb = __shfl_sync(0xffffffffu, d_my, rr + 2);
+
+    float cs[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    q8p_hmma_chunk_m8(cs, wlo.x, wlo.y, a16, kb, 0, valid);
+    q8p_hmma_chunk_m8(cs, wlo.z, wlo.w, a16, kb, 1, valid);
+    q8p_hmma_chunk_m8(cs, whi.x, whi.y, a16, kb, 2, valid);
+    q8p_hmma_chunk_m8(cs, whi.z, whi.w, a16, kb, 3, valid);
+
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      acc[i] = fmaf(cs[i], ((i & 2) == 0) ? sa : sb, acc[i]);
+    }
+  }
+
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    acc[i] += __shfl_xor_sync(0xffffffffu, acc[i], 4);
+    acc[i] += __shfl_xor_sync(0xffffffffu, acc[i], 8);
+  }
+
+  __shared__ float smem[SPLIT_K][65];
+  if (qp == 0) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int r_loc = (lane & 1) + (i & 2) + 4 * h;
+      const int t_loc = (i & 4) + (lane & 2) + (i & 1);
+      smem[wid][t_loc * 8 + r_loc] = acc[i];
+    }
+  }
+  __syncthreads();
+
+  if (tid < 64) {
+    const int t_loc = tid >> 3;
+    const int r_loc = tid & 7;
+    const int t = m_base + t_loc;
+    const int r = row0 + r_loc;
+    if (t < M_total && r < N_tot) {
+      float s = smem[0][tid];
+#pragma unroll
+      for (int w = 1; w < SPLIT_K; ++w) s += smem[w][tid];
+      out[static_cast<size_t>(t) * static_cast<size_t>(N_tot) + r] = __float2half(s);
+    }
+  }
+}
+
+static bool try_cublas_blockdiag_woa_q8p(const __half* o, const int8_t* wo_a_i8, const __half* wo_a_s,
+                                         __half* out, int M, int n_groups, int o_lora_rank, int grp_in,
+                                         cudaStream_t stream) {
+  if (M < 64 || n_groups <= 0 || o_lora_rank <= 0 || grp_in <= 0 || (grp_in & 31) != 0) return false;
+  if ((reinterpret_cast<uintptr_t>(wo_a_i8) & 15u) != 0u) return false;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) return false;
+  Ds41CublasLease lease;
+  if (!acquire_ds41_cublas_lease(dev, stream, true, lease)) return false;
+
+  const int max_n_tile = static_cast<int>(lease.slot->w_f16_elems / static_cast<size_t>(grp_in)) & ~7;
+  if (max_n_tile < 8) return false;
+
+  const float alpha = 1.0f;
+  const float beta = 0.0f;
+  const int k_blks = grp_in >> 5;
+  const int ldb = n_groups * grp_in;
+  const int ldc = n_groups * o_lora_rank;
+  const dim3 blk(32, 4);
+  const unsigned grd_y = static_cast<unsigned>(((grp_in >> 4) + 31) / 32);
+  for (int g = 0; g < n_groups; ++g) {
+    const int row_base = g * o_lora_rank;
+    const __half* o_g = o + static_cast<size_t>(g) * static_cast<size_t>(grp_in);
+    for (int n0 = 0; n0 < o_lora_rank; n0 += max_n_tile) {
+      const int nc = std::min(max_n_tile, o_lora_rank - n0);
+      const size_t r_off = static_cast<size_t>(row_base + n0);
+      const dim3 grd(static_cast<unsigned>((nc + 3) / 4), grd_y);
+      k_dequant_q8p_to_f16_sm70<<<grd, blk, 0, stream>>>(
+          wo_a_i8 + r_off * static_cast<size_t>(grp_in),
+          wo_a_s + r_off * static_cast<size_t>(k_blks),
+          lease.slot->w_f16, nc, grp_in);
+      __half* out_ptr = out + r_off;
+      const int rc = g_ds41_cublas_api.gemm_ex_fn(
+          lease.slot->handle, Ds41CublasApi::kOpT, Ds41CublasApi::kOpN,
+          nc, M, grp_in, &alpha,
+          lease.slot->w_f16, Ds41CublasApi::kR16F, grp_in,
+          o_g, Ds41CublasApi::kR16F, ldb,
+          &beta,
+          out_ptr, Ds41CublasApi::kR16F, ldc,
+          Ds41CublasApi::kCompute32F, Ds41CublasApi::kGemmDefaultTC);
+      if (rc != 0) return false;
+    }
+  }
+  return true;
+}
+
 __global__ void __launch_bounds__(128, 8)
 k_fused_gate_up_swiglu_q8p_m1_sm70(const __half* __restrict__ A,
                                    const int8_t* __restrict__ Wg, const __half* __restrict__ Sg,
@@ -4016,6 +4289,74 @@ void launch_linear_q8p_to_f32_sm70(const __half* A, const int8_t* W_i8, const __
                                    float* C, int M, int N, int K, cudaStream_t stream,
                                    bool allow_cublas, bool* cublas_failed_out) {
   dispatch_linear_q8p_sm70<true>(A, W_i8, S_f16, C, M, N, K, stream, allow_cublas, cublas_failed_out);
+}
+
+void launch_blockdiag_woa_q8p_sm70(const __half* o, const int8_t* wo_a_i8, const __half* wo_a_s, __half* out,
+                                   int M, int n_groups, int o_lora_rank, int grp_in, cudaStream_t stream,
+                                   bool allow_cublas, bool* cublas_failed_out) {
+  if (M <= 0 || n_groups <= 0 || o_lora_rank <= 0 || grp_in <= 0 || !o || !wo_a_i8 || !wo_a_s || !out) return;
+  if (allow_cublas && ds41_cublas_available() && M >= 64) {
+    if (try_cublas_blockdiag_woa_q8p(o, wo_a_i8, wo_a_s, out, M, n_groups, o_lora_rank, grp_in, stream)) return;
+    if (cublas_failed_out != nullptr) {
+      *cublas_failed_out = true;
+      return;
+    }
+  }
+  const int N_tot = n_groups * o_lora_rank;
+  if (M == 1 && (grp_in & 31) == 0) {
+    if (N_tot <= 2048) {
+      const int grd = (N_tot + 3) / 4;
+      k_blockdiag_woa_q8p_m1_sm70<4><<<grd, 128, 0, stream>>>(o, wo_a_i8, wo_a_s, out, n_groups, o_lora_rank, grp_in);
+    } else {
+      const int grd = (N_tot + 7) / 8;
+      k_blockdiag_woa_q8p_m1_sm70<8><<<grd, 256, 0, stream>>>(o, wo_a_i8, wo_a_s, out, n_groups, o_lora_rank, grp_in);
+    }
+    return;
+  }
+  if ((o_lora_rank & 7) == 0 && (grp_in & 31) == 0) {
+    if (M >= 2 && M <= 16 && N_tot <= 2048 && grp_in >= 1024) {
+      const int grd = (N_tot + 7) / 8;
+      for (int mb = 0; mb < M; mb += 8) {
+        k_blockdiag_woa_q8p_tc_splitk_sm70<4><<<grd, 128, 0, stream>>>(
+            o, wo_a_i8, wo_a_s, out, M, mb, n_groups, o_lora_rank, grp_in);
+      }
+      return;
+    }
+    auto launch_w = [&]<int kWarps>() {
+      const int grd = (N_tot + kWarps * 8 - 1) / (kWarps * 8);
+      if (M <= 8) {
+        k_blockdiag_woa_q8p_tc_sm70<kWarps, 1><<<grd, kWarps * 32, 0, stream>>>(
+            o, wo_a_i8, wo_a_s, out, M, 0, n_groups, o_lora_rank, grp_in);
+      } else {
+        for (int mb = 0; mb < M; mb += 16) {
+          if (M - mb <= 8) {
+            k_blockdiag_woa_q8p_tc_sm70<kWarps, 1><<<grd, kWarps * 32, 0, stream>>>(
+                o, wo_a_i8, wo_a_s, out, M, mb, n_groups, o_lora_rank, grp_in);
+          } else {
+            k_blockdiag_woa_q8p_tc_sm70<kWarps, 2><<<grd, kWarps * 32, 0, stream>>>(
+                o, wo_a_i8, wo_a_s, out, M, mb, n_groups, o_lora_rank, grp_in);
+          }
+        }
+      }
+    };
+    if (N_tot >= 8192) {
+      launch_w.template operator()<4>();
+    } else if (N_tot >= 4096) {
+      launch_w.template operator()<2>();
+    } else {
+      launch_w.template operator()<1>();
+    }
+    return;
+  }
+  // Generic fallback for non-multiple-of-8 o_lora_rank (unused by DS4.1 where o_lora_rank=1024, grp_in=4096).
+  for (int m = 0; m < M; ++m) {
+    const int grd = (N_tot + 3) / 4;
+    k_blockdiag_woa_q8p_m1_sm70<4><<<grd, 128, 0, stream>>>(
+        o + static_cast<size_t>(m) * static_cast<size_t>(n_groups) * static_cast<size_t>(grp_in),
+        wo_a_i8, wo_a_s,
+        out + static_cast<size_t>(m) * static_cast<size_t>(N_tot),
+        n_groups, o_lora_rank, grp_in);
+  }
 }
 
 bool ds41_try_cublas_blockdiag_woa_f16(const __half* o, const __half* wo_a, __half* out,

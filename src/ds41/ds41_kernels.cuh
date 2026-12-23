@@ -152,6 +152,11 @@ void launch_blockdiag_woa_f16_sm70(const __half* o, const __half* wo_a, __half* 
                                    int M, int n_groups, int o_lora_rank, int grp_in, cudaStream_t stream,
                                    bool allow_cublas = true, bool* cublas_failed_out = nullptr);
 
+// Wave 6C Lever 3: Native Q8P_BLK32 block-diagonal wo_a (100% lossless on GGUF Q8_0 weights; 2x less HBM2 traffic!).
+void launch_blockdiag_woa_q8p_sm70(const __half* o, const int8_t* wo_a_i8, const __half* wo_a_s, __half* out,
+                                   int M, int n_groups, int o_lora_rank, int grp_in, cudaStream_t stream,
+                                   bool allow_cublas = true, bool* cublas_failed_out = nullptr);
+
 // Runtime dlopen("libcublas.so.12") FP16 Tensor-Core prefill GEMM helper for block-diagonal wo_a (M >= 64).
 bool ds41_try_cublas_blockdiag_woa_f16(const __half* o, const __half* wo_a, __half* out,
                                        int M, int n_groups, int o_lora_rank, int grp_in, cudaStream_t stream);
@@ -996,5 +1001,10 @@ void launch_reduce_moe_slots_masked_f32(const float* det_y_slots, const uint8_t*
 
 void launch_reduce_moe_slots_indexed_f32(const float* det_y_slots, const int32_t* slot_to_row,
                                          float* y_accum, int M, int topk, int dim, cudaStream_t stream);
+
+// Wave 6C Fix 2B: Zero-P2P local-shard FP32 argmax for 2..4 GPU serial-PP sharded Target FP16 lm_head (epyc2).
+[[nodiscard]] bool launch_sharded_argmax_local_f32(const float* local_logits, int row_begin, int local_rows,
+                                                   int n_eval, Ds41ShardedArgmaxPart* out_parts_dev,
+                                                   cudaStream_t stream);
 
 }  // namespace vx::ds41::kern

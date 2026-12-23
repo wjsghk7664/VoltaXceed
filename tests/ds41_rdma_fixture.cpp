@@ -6407,15 +6407,179 @@ void test_wave6b_regressions() {
     const uint64_t need_tp1_nodet = ds41_pp_super_mb_stage_need_bytes(1024, 1, false);
     require_true(need_tp4 < need_tp2 && need_tp2 < need_tp1 && need_tp1_nodet < need_tp1,
                  "Wave 6B P1-2: compacted det_y_slots scales inversely with TP size (TP4 < TP2 < TP1)");
-    require_true(ds41_pp_super_mb_vram_eligible(need_tp4, 1024, 4, 4096, true, true) &&
-                     !ds41_pp_super_mb_vram_eligible(need_tp4 - kMiB, 1024, 4, 4096, true, true) &&
-                     !ds41_pp_super_mb_vram_eligible(need_tp1 + (512ULL << 20), 1024, 1, 1536, true, true) &&
-                     !ds41_pp_super_mb_vram_eligible(need_tp1 + (512ULL << 20), 1024, 1, 4096, false, true) &&
-                     !ds41_pp_super_mb_vram_eligible(need_tp1 + (512ULL << 20), 512, 1, 4096, true, true),
-                 "Wave 6B P1-2: ds41_pp_super_mb_vram_eligible enforces VRAM, M_tot>=2*super_mb, super_mb>=1024, env");
+    require_true(ds41_pp_super_mb_vram_eligible(need_tp4, 1024, 4, 8192, true, true, 2) &&
+                     !ds41_pp_super_mb_vram_eligible(need_tp4 - kMiB, 1024, 4, 8192, true, true, 2) &&
+                     !ds41_pp_super_mb_vram_eligible(need_tp1 + (512ULL << 20), 1024, 1, 4096, true, true, 2) &&
+                     !ds41_pp_super_mb_vram_eligible(need_tp1 + (512ULL << 20), 1024, 1, 8192, false, true, 2) &&
+                     !ds41_pp_super_mb_vram_eligible(need_tp1 + (512ULL << 20), 512, 1, 8192, true, true, 2),
+                 "Wave 6B/6C P1-2: ds41_pp_super_mb_vram_eligible enforces VRAM, N_st<=3, M_tot>=8*super_mb, super_mb>=1024, env");
   }
 
   std::printf("[PASS] Wave 6B regressions (2-regime split-K, tree bucket default off, DSpark B<=8 & FP8 drafter head, 82%% S3-FIFO, MB=1024 VRAM gate) verified\n");
+}
+
+void test_wave6c_regressions() {
+  using namespace vx::ds41;
+  constexpr uint64_t kMiB = 1ULL << 20;
+  constexpr uint64_t kGiB = 1ULL << 30;
+
+  // 1) Fix 1A: Gate MB=1024 strictly to `n_master_stages <= 3 && m_tot >= super_mb * 8`
+  {
+    const uint64_t huge_free = 4ULL * kGiB;
+    require_true(!ds41_pp_super_mb_vram_eligible(huge_free, 1024, 1, 32768, true, true, /*n_master_stages=*/6) &&
+                     !ds41_pp_super_mb_vram_eligible(huge_free, 1024, 1, 32768, true, true, /*n_master_stages=*/4) &&
+                     !ds41_pp_super_mb_vram_eligible(huge_free, 1024, 4, 4096, true, true, /*n_master_stages=*/2) &&
+                     !ds41_pp_super_mb_vram_eligible(huge_free, 1024, 4, 7680, true, true, /*n_master_stages=*/2) &&
+                     ds41_pp_super_mb_vram_eligible(huge_free, 1024, 4, 8192, true, true, /*n_master_stages=*/2) &&
+                     ds41_pp_super_mb_vram_eligible(huge_free, 1024, 4, 16384, true, true, /*n_master_stages=*/2) &&
+                     ds41_pp_super_mb_vram_eligible(huge_free, 1024, 4, 32768, true, true, /*n_master_stages=*/3) &&
+                     !ds41_pp_super_mb_vram_eligible(huge_free, 1024, 4, 32768, true, true, /*n_master_stages=*/0),
+                 "Wave 6C Fix 1A: MB=1024 strictly gated on 1<=N_st<=3 and M_tot>=8*super_mb (keeps FORCE_PP 6-stage & 4K Hybrid at MB=512)");
+  }
+
+  // 2) Fix 1C-1: Default pp_pipe_window_ raised to min(max_ctx, 32768)
+  {
+    require_true(ds41_default_pp_pipe_window(4096) == 4096 &&
+                     ds41_default_pp_pipe_window(16384) == 16384 &&
+                     ds41_default_pp_pipe_window(32768) == 32768 &&
+                     ds41_default_pp_pipe_window(65536) == 32768 &&
+                     ds41_default_pp_pipe_window(131072) == 32768,
+                 "Wave 6C Fix 1C-1: ds41_default_pp_pipe_window returns min(max_ctx, 32768)");
+  }
+
+  // 3) Fix 2B: 3-GPU Serial-PP Sharded Target FP16 lm_head planner + deterministic tie-break argmax merge
+  {
+    const int counts3[3] = {4, 4, 8};
+    const uint64_t free3[3] = {15500ULL * kMiB, 15500ULL * kMiB, 31500ULL * kMiB};
+    const uint64_t exp_per_l = 2850ULL * kMiB;  // ~384 * 7.42 MiB VTQ_T2
+    const uint64_t dense_per_l = 200ULL * kMiB;
+    const Ds41ShardedLmHeadPlan p3 = ds41_plan_pp_sharded_lm_head(
+        3, counts3, free3, exp_per_l, dense_per_l, /*is_exact_f16_head=*/true, /*has_dspark=*/true, nullptr, nullptr);
+    require_true(p3.enabled && p3.n_stages == 3 &&
+                     p3.row_begin[0] == 0 && p3.vocab_rows[0] == 43104 &&
+                     p3.row_begin[1] == 43104 && p3.vocab_rows[1] == 43104 &&
+                     p3.row_begin[2] == 86208 && p3.vocab_rows[2] == 43072 &&
+                     (p3.vocab_rows[0] + p3.vocab_rows[1] + p3.vocab_rows[2]) == Config::kVocabSize &&
+                     (p3.vocab_rows[0] % 32) == 0 && (p3.vocab_rows[1] % 32) == 0 && (p3.vocab_rows[2] % 32) == 0,
+                 "Wave 6C Fix 2B: 3-GPU epyc2 sharded FP16 lm_head partitions 129280 into 43104+43104+43072 (32-aligned)");
+
+    // Reject if non-terminal GPU has tight VRAM (zero-evict protection on GPU 0/1!)
+    const uint64_t tight_free3[3] = {12000ULL * kMiB, 15500ULL * kMiB, 31500ULL * kMiB};
+    require_true(!ds41_plan_pp_sharded_lm_head(3, counts3, tight_free3, exp_per_l, dense_per_l, true, true, nullptr, nullptr).enabled,
+                 "Wave 6C Fix 2B: sharded lm_head rejects tight non-terminal GPU VRAM to avoid evicting GPU 0/1 experts");
+    // Respect explicit env disable & DSpark FP8 head disable & non-FP16 head & invalid stage counts
+    require_true(!ds41_plan_pp_sharded_lm_head(3, counts3, free3, exp_per_l, dense_per_l, true, true, "0", nullptr).enabled &&
+                     !ds41_plan_pp_sharded_lm_head(3, counts3, free3, exp_per_l, dense_per_l, true, true, nullptr, "0").enabled &&
+                     ds41_plan_pp_sharded_lm_head(3, counts3, free3, exp_per_l, dense_per_l, true, false, nullptr, "0").enabled &&
+                     !ds41_plan_pp_sharded_lm_head(3, counts3, free3, exp_per_l, dense_per_l, false, true, nullptr, nullptr).enabled &&
+                     !ds41_plan_pp_sharded_lm_head(1, counts3, free3, exp_per_l, dense_per_l, true, true, nullptr, nullptr).enabled &&
+                     !ds41_plan_pp_sharded_lm_head(5, counts3, free3, exp_per_l, dense_per_l, true, true, nullptr, nullptr).enabled,
+                 "Wave 6C Fix 2B: sharded lm_head honors VXDS_SHARDED_PP_HEAD, VXDS_DSPARK_FP8_HEAD=0 w/ DSpark, exact_f16, stage bounds");
+
+    // Deterministic argmax tie-break: higher value wins; exact tie picks lower global index!
+    const Ds41ShardedArgmaxPart parts_hi[3] = {{1.5f, 100}, {2.75f, 45000}, {2.25f, 90000}};
+    const Ds41ShardedArgmaxPart m_hi = ds41_merge_sharded_argmax_parts(parts_hi, 3);
+    require_true(m_hi.max_idx == 45000 && m_hi.max_val == 2.75f,
+                 "Wave 6C Fix 2B: sharded argmax picks strictly highest logit shard");
+    const Ds41ShardedArgmaxPart parts_tie[3] = {{3.0f, 87000}, {3.0f, 1234}, {3.0f, 45000}};
+    const Ds41ShardedArgmaxPart m_tie = ds41_merge_sharded_argmax_parts(parts_tie, 3);
+    require_true(m_tie.max_idx == 1234 && m_tie.max_val == 3.0f,
+                 "Wave 6C Fix 2B: sharded argmax tie-breaks deterministically toward smallest global vocab index");
+  }
+
+  // 4) Fix 2A: Zero-evict gate for DSpark private FP8 lm_head (auto vs explicit override vs sharded-head surplus)
+  {
+    const uint64_t main_need = 22000ULL * kMiB;
+    const uint64_t reserve = 512ULL * kMiB;
+    // Unsharded GPU 2 without enough slack -> auto OFF (prevents evicting main experts into cpu_cold!)
+    require_true(!ds41_dspark_fp8_head_enabled(nullptr, true, false, 23000ULL * kMiB, reserve, main_need, false) &&
+                     // Unsharded GPU 2 with slack >= reserve + main_need + 660 MiB -> auto ON
+                     ds41_dspark_fp8_head_enabled(nullptr, true, false, 23200ULL * kMiB, reserve, main_need, false) &&
+                     // Explicit VXDS_DSPARK_FP8_HEAD=1 overrides zero-evict (still checks reserve + 660 MiB)
+                     ds41_dspark_fp8_head_enabled("1", true, false, 1200ULL * kMiB, reserve, main_need, false) &&
+                     // Explicit VXDS_DSPARK_FP8_HEAD=0 always OFF
+                     !ds41_dspark_fp8_head_enabled("0", true, false, 30000ULL * kMiB, reserve, main_need, true) &&
+                     // Sharded target FP16 head active (`has_f16_head=false`, `sharded_pp_head_active=true`) -> auto ON!
+                     ds41_dspark_fp8_head_enabled(nullptr, false, false, 24000ULL * kMiB, reserve, main_need, true),
+                 "Wave 6C Fix 2A: DSpark private FP8 head enforces zero-evict auto gate & supports sharded target head");
+  }
+
+  // 5) Lever 3: Native Q8P block-diagonal `attn.wo_a` toggle + CPU Q8_0 planar Q8P_BLK32 exact math parity
+  {
+    require_true(ds41_woa_q8p_enabled(nullptr) &&
+                     ds41_woa_q8p_enabled("") &&
+                     ds41_woa_q8p_enabled("1") &&
+                     !ds41_woa_q8p_enabled("0"),
+                 "Wave 6C Lever 3: ds41_woa_q8p_enabled defaults ON and honors VXDS_WOA_Q8P=0");
+
+    // Verify block-diagonal Q8P_BLK32 dot product matches FP16-dequantized weight block-diagonal GEMM exactly.
+    constexpr int kM = 3;
+    constexpr int kG = 4;
+    constexpr int kRank = 16;
+    constexpr int kGrpIn = 64;
+    constexpr int kBlks = kGrpIn / 32;
+    constexpr int kNtot = kG * kRank;
+    std::vector<int8_t> w_q8(static_cast<size_t>(kNtot) * kGrpIn);
+    std::vector<float> s_f32(static_cast<size_t>(kNtot) * kBlks);
+    std::vector<float> w_deq(static_cast<size_t>(kNtot) * kGrpIn);
+    for (int r = 0; r < kNtot; ++r) {
+      for (int b = 0; b < kBlks; ++b) {
+        const float sc = 0.0078125f * static_cast<float>(1 + ((r * 3 + b * 5) & 7));  // exact FP16 power-of-2 multiples
+        s_f32[static_cast<size_t>(r) * kBlks + b] = sc;
+        for (int j = 0; j < 32; ++j) {
+          const int c = b * 32 + j;
+          const int8_t q = static_cast<int8_t>(((r * 17 + c * 13) % 251) - 125);
+          w_q8[static_cast<size_t>(r) * kGrpIn + c] = q;
+          w_deq[static_cast<size_t>(r) * kGrpIn + c] = static_cast<float>(q) * sc;
+        }
+      }
+    }
+    std::vector<float> o_in(static_cast<size_t>(kM) * kG * kGrpIn);
+    for (size_t i = 0; i < o_in.size(); ++i) {
+      o_in[i] = static_cast<float>(static_cast<int>((i * 29u) % 33u) - 16) * 0.0625f;  // exact FP16 values
+    }
+    float max_diff = 0.0f;
+    for (int m = 0; m < kM; ++m) {
+      for (int r = 0; r < kNtot; ++r) {
+        const int g = r / kRank;
+        const float* o_ptr = o_in.data() + (static_cast<size_t>(m) * kG + static_cast<size_t>(g)) * kGrpIn;
+        float acc_q8p = 0.0f;
+        float acc_ref = 0.0f;
+        for (int b = 0; b < kBlks; ++b) {
+          float blk_dot = 0.0f;
+          for (int j = 0; j < 32; ++j) {
+            const int c = b * 32 + j;
+            blk_dot += static_cast<float>(w_q8[static_cast<size_t>(r) * kGrpIn + c]) * o_ptr[c];
+            acc_ref += w_deq[static_cast<size_t>(r) * kGrpIn + c] * o_ptr[c];
+          }
+          acc_q8p += blk_dot * s_f32[static_cast<size_t>(r) * kBlks + b];
+        }
+        const float diff = std::fabs(acc_q8p - acc_ref);
+        if (diff > max_diff) max_diff = diff;
+      }
+    }
+    require_true(max_diff < 1e-4f,
+                 "Wave 6C Lever 3: Q8P_BLK32 block-diagonal wo_a matches dequantized FP16 wo_a (<1e-4)");
+  }
+
+  // 6) Lever 4 + Fix 2C: Stage CUDA Graph toggle & 128-row d_main_hiddens footprint
+  {
+    require_true(ds41_stage_graph_enabled(nullptr) &&
+                     ds41_stage_graph_enabled("") &&
+                     ds41_stage_graph_enabled("1") &&
+                     !ds41_stage_graph_enabled("0"),
+                 "Wave 6C Lever 4: ds41_stage_graph_enabled defaults ON and honors VXDS_STAGE_GRAPH=0");
+    // Verify ds41_stage_scratch_bytes uses fixed 128-row d_main_hiddens independent of max_chunk=512
+    const uint64_t sb_128 = ds41_stage_scratch_bytes(32, 40, 32768, 128, 1, /*is_terminal=*/true);
+    const uint64_t sb_512 = ds41_stage_scratch_bytes(32, 40, 32768, 512, 1, /*is_terminal=*/true);
+    const uint64_t sb_128_nt = ds41_stage_scratch_bytes(32, 40, 32768, 128, 1, /*is_terminal=*/false);
+    const uint64_t sb_512_nt = ds41_stage_scratch_bytes(32, 40, 32768, 512, 1, /*is_terminal=*/false);
+    // Difference between terminal and non-terminal should be identical at mc=128 and mc=512 (d_main_hiddens fixed at 128 rows!)
+    require_true((sb_128 - sb_128_nt) == (sb_512 - sb_512_nt),
+                 "Wave 6C Fix 2C: terminal d_main_hiddens scratch is fixed at kSlidingWindow=128 rows");
+  }
+
+  std::printf("[PASS] Wave 6C regressions (MB=1024 N_st<=3 gate, 32K pp_pipe_window, 3-GPU sharded FP16 lm_head + tie-break, zero-evict FP8 drafter head, Q8P blockdiag wo_a parity, stage graph toggle) verified\n");
 }
 
 }  // namespace
@@ -6437,6 +6601,7 @@ int main() {
   test_gate2a_iommu_p2p_vram_and_sort();
   test_wave6a_regressions();
   test_wave6b_regressions();
+  test_wave6c_regressions();
   test_codex_r1_extreme_squeeze_regressions();
   test_codex_r2_regressions();
   test_codex_r4_regressions();

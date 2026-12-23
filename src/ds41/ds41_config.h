@@ -752,20 +752,32 @@ inline constexpr int ds41_dspark_tree_eff_block(int req_b, int m_budget, int pos
   return eff;
 }
 
-// Wave 6B P1-1: Drafter-only private FP8 `lm_head` (~632 MiB) quantized from target FP16 `lm_head` while
-// keeping target model verification `lm_head` 100% untouched FP16 (`--mode lossless`).
+// Wave 6B P1-1 + Wave 6C Fix 2A: Drafter-only private FP8 `lm_head` (~632 MiB) quantized from target FP16 `lm_head`
+// (or shard `head.weight` when 3-GPU sharded PP head is active) while keeping target model verification `lm_head`
+// 100% untouched FP16 (`--mode lossless`).
+// Auto mode enforces a ZERO-EVICT gate (`free_bytes >= min_reserve + main_stage_full_need + 660 MiB`) when unsharded
+// so DSpark's private FP8 head NEVER evicts main-model experts into CPU-cold; explicit `VXDS_DSPARK_FP8_HEAD=1`
+// overrides zero-evict (still requiring `min_reserve + 660 MiB`), and `sharded_pp_head_active=true` already freed
+// >660 MiB on the terminal GPU so it requires only `min_reserve + 660 MiB`.
 inline bool ds41_dspark_fp8_head_enabled(const char* env_val, bool has_f16_head, bool already_has_fp8,
-                                         uint64_t free_bytes, uint64_t min_reserve_bytes) {
-  if (!has_f16_head || already_has_fp8) return false;
-  bool enabled = true;
-  if (env_val != nullptr && *env_val != '\0') enabled = (std::atoi(env_val) != 0);
-  if (!enabled) return false;
+                                         uint64_t free_bytes, uint64_t min_reserve_bytes,
+                                         uint64_t main_stage_full_need_bytes = 0ULL,
+                                         bool sharded_pp_head_active = false) {
+  if ((!has_f16_head && !sharded_pp_head_active) || already_has_fp8) return false;
+  bool explicit_on = false;
+  if (env_val != nullptr && *env_val != '\0') {
+    if (std::atoi(env_val) == 0) return false;
+    explicit_on = true;
+  }
   constexpr uint64_t kDsparkFp8HeadNeedBytes = 660ULL << 20;  // 631.9 MiB FP8 W+S + 28 MiB margin
-  return free_bytes >= (min_reserve_bytes + kDsparkFp8HeadNeedBytes);
+  const uint64_t extra_main_need =
+      (explicit_on || sharded_pp_head_active) ? 0ULL : main_stage_full_need_bytes;
+  return free_bytes >= (min_reserve_bytes + extra_main_need + kDsparkFp8HeadNeedBytes);
 }
 
-// Wave 6B P1-2: Per-stage VRAM requirement & eligibility gate for `MB = 1024` Super-Batched MoE inside
-// `run_pp_pipelined_prefill` (512 sub-chunked Attention + 1024 MoE, auto-falling back to 512 if VRAM is tight).
+// Wave 6B P1-2 + Wave 6C Fix 1A: Per-stage VRAM requirement & eligibility gate for `MB = 1024` Super-Batched MoE
+// inside `run_pp_pipelined_prefill`. Strictly gated on `n_master_stages <= 3 && m_tot >= super_mb * 8` so 6-stage
+// FORCE_PP (`N_st=6`) and 4K Hybrid keep low-bubble `MB=512`, while 16K/32K Hybrid & `VXDS_PRE_TP2=0` use `MB=1024`.
 inline constexpr uint64_t ds41_pp_super_mb_stage_need_bytes(int super_mb, int tp_size, bool strict_det_slots) {
   const uint64_t m = (super_mb > 0) ? static_cast<uint64_t>(super_mb) : 0ULL;
   const uint64_t tp = (tp_size > 1) ? static_cast<uint64_t>(tp_size) : 1ULL;
@@ -781,9 +793,110 @@ inline constexpr uint64_t ds41_pp_super_mb_stage_need_bytes(int super_mb, int tp
 }
 
 inline constexpr bool ds41_pp_super_mb_vram_eligible(uint64_t stage_free_bytes, int super_mb, int tp_size,
-                                                     int m_tot, bool env_enabled, bool strict_det_slots) {
-  if (!env_enabled || super_mb < 1024 || m_tot < super_mb * 2) return false;
+                                                     int m_tot, bool env_enabled, bool strict_det_slots,
+                                                     int n_master_stages = 2) {
+  if (!env_enabled || super_mb < 1024 || n_master_stages <= 0 || n_master_stages > 3) return false;
+  if (m_tot < super_mb * 8) return false;
   return stage_free_bytes >= ds41_pp_super_mb_stage_need_bytes(super_mb, tp_size, strict_det_slots);
+}
+
+// Wave 6C Fix 1C-1: Default PP pipelined wave window (`32768`, clamped to `max_ctx`) eliminating mid-32K drain bubble.
+inline constexpr int ds41_default_pp_pipe_window(int max_ctx) {
+  return (max_ctx < 32768) ? max_ctx : 32768;
+}
+
+// Wave 6C Lever 3: Native Q8P block-diagonal `attn.wo_a` toggle (100% lossless on GGUF Q8_0 checkpoints; default ON).
+inline bool ds41_woa_q8p_enabled(const char* env_val) {
+  if (env_val != nullptr && *env_val != '\0') return std::atoi(env_val) != 0;
+  return true;
+}
+
+// Wave 6C Lever 4: Multi-layer stage-level CUDA Graph toggle (`L0..7` + `L8..23` + Worker `L24..27`/`L28..31`; default ON).
+inline bool ds41_stage_graph_enabled(const char* env_val) {
+  if (env_val != nullptr && *env_val != '\0') return std::atoi(env_val) != 0;
+  return true;
+}
+
+// Wave 6C Fix 2B: 2..4 GPU serial-PP Sharded Target FP16 `lm_head` planner (ZERO P2P, 100% bit-exact lossless!).
+// Partitions `Config::kVocabSize` (129,280) into 32-row-aligned contiguous shards across serial PP stages
+// (e.g., epyc2 3-GPU: 43,104 + 43,104 + 43,072 -> ~421 MiB/GPU, freeing +842 MiB on GPU 2 and cutting Worker_Head ~3x).
+struct Ds41ShardedLmHeadPlan {
+  bool enabled = false;
+  int n_stages = 0;
+  int row_begin[4] = {0, 0, 0, 0};
+  int vocab_rows[4] = {0, 0, 0, 0};
+};
+
+inline Ds41ShardedLmHeadPlan ds41_plan_pp_sharded_lm_head(int n_stages,
+                                                          const int* stage_layer_counts,
+                                                          const uint64_t* stage_free_bytes,
+                                                          uint64_t est_expert_bytes_per_layer,
+                                                          uint64_t est_dense_kv_bytes_per_layer,
+                                                          bool is_exact_f16_head,
+                                                          bool has_dspark,
+                                                          const char* env_sharded_head,
+                                                          const char* env_dspark_fp8_head) {
+  Ds41ShardedLmHeadPlan plan{};
+  if (n_stages < 2 || n_stages > 4 || !is_exact_f16_head ||
+      stage_layer_counts == nullptr || stage_free_bytes == nullptr) {
+    return plan;
+  }
+  if (env_sharded_head != nullptr && *env_sharded_head != '\0' && std::atoi(env_sharded_head) == 0) {
+    return plan;
+  }
+  // When DSpark is enabled, terminal stage holds only 1/S of FP16 lm_head, so DSpark requires its private FP8 head.
+  // If user explicitly disabled `VXDS_DSPARK_FP8_HEAD=0`, keep unsharded FP16 lm_head on terminal so DSpark works.
+  if (has_dspark && env_dspark_fp8_head != nullptr && *env_dspark_fp8_head != '\0' &&
+      std::atoi(env_dspark_fp8_head) == 0) {
+    return plan;
+  }
+  constexpr int kV = Config::kVocabSize;
+  const int base_rows = (((kV + n_stages - 1) / n_stages) + 31) & ~31;
+  int off = 0;
+  for (int i = 0; i < n_stages; ++i) {
+    const int rem = kV - off;
+    const int rows = (i + 1 == n_stages) ? rem : std::min(base_rows, rem);
+    if (rows <= 0 || (rows & 31) != 0) return Ds41ShardedLmHeadPlan{};
+    plan.row_begin[i] = off;
+    plan.vocab_rows[i] = rows;
+    off += rows;
+  }
+  if (off != kV) return Ds41ShardedLmHeadPlan{};
+
+  // Verify every non-terminal stage has comfortable VRAM headroom for all of its base experts + dense/KV + shard head
+  // + runtime prewarm & margin so sharding NEVER evicts a single base expert on non-terminal GPUs!
+  for (int i = 0; i + 1 < n_stages; ++i) {
+    const uint64_t nl = (stage_layer_counts[i] > 0) ? static_cast<uint64_t>(stage_layer_counts[i]) : 0ULL;
+    const uint64_t shard_w = static_cast<uint64_t>(plan.vocab_rows[i]) * static_cast<uint64_t>(Config::kDim) * sizeof(uint16_t);
+    const uint64_t shard_logits = static_cast<uint64_t>(Config::kMaxSpecWindow) * static_cast<uint64_t>(plan.vocab_rows[i]) * sizeof(float);
+    const uint64_t stage_need =
+        nl * (est_expert_bytes_per_layer + est_dense_kv_bytes_per_layer) + (448ULL << 20);
+    if (stage_free_bytes[i] < stage_need + shard_w + shard_logits) {
+      return Ds41ShardedLmHeadPlan{};
+    }
+  }
+  plan.n_stages = n_stages;
+  plan.enabled = true;
+  return plan;
+}
+
+// Wave 6C: Deterministic CPU merge for non-P2P sharded FP32 argmax (exact tie-break: higher value, then smaller index).
+struct Ds41ShardedArgmaxPart {
+  float max_val = -1e38f;
+  int32_t max_idx = 0;
+};
+
+inline Ds41ShardedArgmaxPart ds41_merge_sharded_argmax_parts(const Ds41ShardedArgmaxPart* parts, int n_shards) {
+  Ds41ShardedArgmaxPart best{};
+  if (parts == nullptr || n_shards <= 0) return best;
+  best = parts[0];
+  for (int i = 1; i < n_shards; ++i) {
+    if (parts[i].max_val > best.max_val ||
+        (parts[i].max_val == best.max_val && parts[i].max_idx < best.max_idx)) {
+      best = parts[i];
+    }
+  }
+  return best;
 }
 
 // Wave 6A P0-1: Split post-prewarm `overlay_headroom` from `base_reserve` so HotT3/overlay upgrades never

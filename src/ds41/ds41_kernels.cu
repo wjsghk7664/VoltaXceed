@@ -5782,6 +5782,32 @@ k_reduce_moe_slots_masked_f32(const float* __restrict__ det_y_slots,
 }
 
 __global__ void __launch_bounds__(256, 4)
+k_reduce_moe_slots_masked_f32_vec4(const float* __restrict__ det_y_slots,
+                                   const uint8_t* __restrict__ slot_mask,
+                                   float* __restrict__ y_accum,
+                                   int M, int topk, int dim4) {
+  const int m = static_cast<int>(blockIdx.y);
+  const int c4 = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+  if (m >= M || c4 >= dim4) return;
+  const size_t base_slot = static_cast<size_t>(m) * static_cast<size_t>(topk);
+  const float4* __restrict__ slots4 = reinterpret_cast<const float4*>(det_y_slots);
+  float4* __restrict__ y4 = reinterpret_cast<float4*>(y_accum);
+  float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+  for (int k = 0; k < topk; ++k) {
+    if (__ldg(slot_mask + base_slot + static_cast<size_t>(k)) != 0u) {
+      const float4 v = __ldg(slots4 + (base_slot + static_cast<size_t>(k)) * static_cast<size_t>(dim4) + c4);
+      s0 += v.x;
+      s1 += v.y;
+      s2 += v.z;
+      s3 += v.w;
+    }
+  }
+  const size_t out_i = static_cast<size_t>(m) * static_cast<size_t>(dim4) + static_cast<size_t>(c4);
+  const float4 cur = y4[out_i];
+  y4[out_i] = make_float4(cur.x + s0, cur.y + s1, cur.z + s2, cur.w + s3);
+}
+
+__global__ void __launch_bounds__(256, 4)
 k_reduce_moe_slots_indexed_f32(const float* __restrict__ det_y_slots,
                                const int32_t* __restrict__ slot_to_row,
                                float* __restrict__ y_accum,
@@ -5798,6 +5824,113 @@ k_reduce_moe_slots_indexed_f32(const float* __restrict__ det_y_slots,
     }
   }
   y_accum[static_cast<size_t>(m) * static_cast<size_t>(dim) + c] += sum;
+}
+
+__global__ void __launch_bounds__(256, 4)
+k_reduce_moe_slots_indexed_f32_vec4(const float* __restrict__ det_y_slots,
+                                    const int32_t* __restrict__ slot_to_row,
+                                    float* __restrict__ y_accum,
+                                    int M, int topk, int dim4) {
+  const int m = static_cast<int>(blockIdx.y);
+  const int c4 = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+  if (m >= M || c4 >= dim4) return;
+  const size_t base_slot = static_cast<size_t>(m) * static_cast<size_t>(topk);
+  const float4* __restrict__ slots4 = reinterpret_cast<const float4*>(det_y_slots);
+  float4* __restrict__ y4 = reinterpret_cast<float4*>(y_accum);
+  float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+  for (int k = 0; k < topk; ++k) {
+    const int32_t r = __ldg(slot_to_row + base_slot + static_cast<size_t>(k));
+    if (r >= 0) {
+      const float4 v = __ldg(slots4 + static_cast<size_t>(r) * static_cast<size_t>(dim4) + c4);
+      s0 += v.x;
+      s1 += v.y;
+      s2 += v.z;
+      s3 += v.w;
+    }
+  }
+  const size_t out_i = static_cast<size_t>(m) * static_cast<size_t>(dim4) + static_cast<size_t>(c4);
+  const float4 cur = y4[out_i];
+  y4[out_i] = make_float4(cur.x + s0, cur.y + s1, cur.z + s2, cur.w + s3);
+}
+
+// Wave 6C Fix 2B: Zero-P2P local-shard FP32 argmax for 2..4 GPU serial-PP sharded Target FP16 lm_head (epyc2).
+__global__ void __launch_bounds__(256, 4)
+k_sharded_argmax_local_stage1(const float* __restrict__ local_logits, int row_begin, int local_rows,
+                              float* __restrict__ part_val, int32_t* __restrict__ part_idx) {
+  const int eval_row = static_cast<int>(blockIdx.y);
+  const int sk = static_cast<int>(gridDim.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int wid = tid >> 5;
+  const float* __restrict__ row_ptr = local_logits + static_cast<size_t>(eval_row) * static_cast<size_t>(local_rows);
+  const int stride = sk * 256;
+  float best_v = -1e38f;
+  int32_t best_i = row_begin;
+  for (int col = static_cast<int>(blockIdx.x) * 256 + tid; col < local_rows; col += stride) {
+    const float v = __ldg(row_ptr + col);
+    const int32_t gidx = row_begin + col;
+    if (v > best_v || (v == best_v && gidx < best_i)) {
+      best_v = v;
+      best_i = gidx;
+    }
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    const float ov = __shfl_down_sync(0xffffffffu, best_v, off);
+    const int32_t oi = __shfl_down_sync(0xffffffffu, best_i, off);
+    if (ov > best_v || (ov == best_v && oi < best_i)) {
+      best_v = ov;
+      best_i = oi;
+    }
+  }
+  __shared__ float sv[8];
+  __shared__ int32_t si[8];
+  if (lane == 0) {
+    sv[wid] = best_v;
+    si[wid] = best_i;
+  }
+  __syncthreads();
+  if (wid == 0) {
+    float wv = (lane < 8) ? sv[lane] : -1e38f;
+    int32_t wi = (lane < 8) ? si[lane] : row_begin;
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+      const float ov = __shfl_down_sync(0xffffffffu, wv, off);
+      const int32_t oi = __shfl_down_sync(0xffffffffu, wi, off);
+      if (ov > wv || (ov == wv && oi < wi)) {
+        wv = ov;
+        wi = oi;
+      }
+    }
+    if (lane == 0) {
+      const size_t out_i = static_cast<size_t>(eval_row) * static_cast<size_t>(sk) + static_cast<size_t>(blockIdx.x);
+      part_val[out_i] = wv;
+      part_idx[out_i] = wi;
+    }
+  }
+}
+
+__global__ void __launch_bounds__(32, 8)
+k_sharded_argmax_local_stage2(const float* __restrict__ part_val, const int32_t* __restrict__ part_idx,
+                              int sk, int row_begin, Ds41ShardedArgmaxPart* __restrict__ out_parts) {
+  const int eval_row = static_cast<int>(blockIdx.x);
+  const int lane = static_cast<int>(threadIdx.x);
+  const size_t base = static_cast<size_t>(eval_row) * static_cast<size_t>(sk);
+  float best_v = (lane < sk) ? __ldg(part_val + base + lane) : -1e38f;
+  int32_t best_i = (lane < sk) ? __ldg(part_idx + base + lane) : row_begin;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    const float ov = __shfl_down_sync(0xffffffffu, best_v, off);
+    const int32_t oi = __shfl_down_sync(0xffffffffu, best_i, off);
+    if (ov > best_v || (ov == best_v && oi < best_i)) {
+      best_v = ov;
+      best_i = oi;
+    }
+  }
+  if (lane == 0) {
+    out_parts[eval_row].max_val = best_v;
+    out_parts[eval_row].max_idx = best_i;
+  }
 }
 
 }  // namespace
@@ -6484,6 +6617,14 @@ void launch_reduce_moe_slots_f32(const float* det_y_slots, float* y_accum,
 void launch_reduce_moe_slots_masked_f32(const float* det_y_slots, const uint8_t* slot_mask,
                                         float* y_accum, int M, int topk, int dim, cudaStream_t stream) {
   if (M <= 0 || topk <= 0 || dim <= 0 || !det_y_slots || !slot_mask || !y_accum) return;
+  if ((dim & 3) == 0 &&
+      (reinterpret_cast<uintptr_t>(det_y_slots) & 15u) == 0u &&
+      (reinterpret_cast<uintptr_t>(y_accum) & 15u) == 0u) {
+    const int dim4 = dim >> 2;
+    const dim3 grd(static_cast<unsigned>((dim4 + 255) / 256), static_cast<unsigned>(M));
+    k_reduce_moe_slots_masked_f32_vec4<<<grd, 256, 0, stream>>>(det_y_slots, slot_mask, y_accum, M, topk, dim4);
+    return;
+  }
   const dim3 grd(static_cast<unsigned>((dim + 255) / 256), static_cast<unsigned>(M));
   k_reduce_moe_slots_masked_f32<<<grd, 256, 0, stream>>>(det_y_slots, slot_mask, y_accum, M, topk, dim);
 }
@@ -6491,6 +6632,14 @@ void launch_reduce_moe_slots_masked_f32(const float* det_y_slots, const uint8_t*
 void launch_reduce_moe_slots_indexed_f32(const float* det_y_slots, const int32_t* slot_to_row,
                                          float* y_accum, int M, int topk, int dim, cudaStream_t stream) {
   if (M <= 0 || topk <= 0 || dim <= 0 || !det_y_slots || !slot_to_row || !y_accum) return;
+  if ((dim & 3) == 0 &&
+      (reinterpret_cast<uintptr_t>(det_y_slots) & 15u) == 0u &&
+      (reinterpret_cast<uintptr_t>(y_accum) & 15u) == 0u) {
+    const int dim4 = dim >> 2;
+    const dim3 grd(static_cast<unsigned>((dim4 + 255) / 256), static_cast<unsigned>(M));
+    k_reduce_moe_slots_indexed_f32_vec4<<<grd, 256, 0, stream>>>(det_y_slots, slot_to_row, y_accum, M, topk, dim4);
+    return;
+  }
   const dim3 grd(static_cast<unsigned>((dim + 255) / 256), static_cast<unsigned>(M));
   k_reduce_moe_slots_indexed_f32<<<grd, 256, 0, stream>>>(det_y_slots, slot_to_row, y_accum, M, topk, dim);
 }
@@ -10983,6 +11132,24 @@ void launch_verify_tree_relaxed_p2p4_merge_sm70(const VerifyShardPart* p0, const
   if (n_eval <= 0) return;
   k_verify_tree_relaxed_p2p4_merge<<<n_eval, 1, 0, stream>>>(
       p0, p1, p2, p3, meta, out_tok_dev, vocab_total, relax_r, special_lo, special_hi);
+}
+
+bool launch_sharded_argmax_local_f32(const float* local_logits, int row_begin, int local_rows,
+                                     int n_eval, Ds41ShardedArgmaxPart* out_parts_dev,
+                                     cudaStream_t stream) {
+  if (n_eval <= 0 || local_rows <= 0 || !local_logits || !out_parts_dev) return false;
+  DevQ8Scratch* scr = nullptr;
+  if (!ensure_dev_q8_scratch(0ULL, 0ULL, 0ULL, /*need_argmax=*/true, &scr) ||
+      !scr || !scr->argmax_val || !scr->argmax_idx) {
+    return false;
+  }
+  const int SK = (n_eval <= 16) ? 16 : 8;
+  dim3 grd(static_cast<unsigned>(SK), static_cast<unsigned>(n_eval));
+  k_sharded_argmax_local_stage1<<<grd, 256, 0, stream>>>(
+      local_logits, row_begin, local_rows, scr->argmax_val, scr->argmax_idx);
+  k_sharded_argmax_local_stage2<<<static_cast<unsigned>(n_eval), 32, 0, stream>>>(
+      scr->argmax_val, scr->argmax_idx, SK, row_begin, out_parts_dev);
+  return true;
 }
 
 void launch_compact_rows_f16(__half* buf, TreeCommitMeta meta, int row_elems, cudaStream_t stream) {

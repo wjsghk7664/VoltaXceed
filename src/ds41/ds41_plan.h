@@ -923,8 +923,8 @@ inline uint64_t ds41_stage_scratch_bytes(int l_begin, int l_end, int ctx, int ma
     b += mc * static_cast<uint64_t>(Config::kDim) * sizeof(float);
   }
   if (is_terminal) {
-    const uint64_t hidden_rows = std::max<uint64_t>(mc, static_cast<uint64_t>(Config::kSlidingWindow));
-    b += hidden_rows * 3ULL * static_cast<uint64_t>(Config::kDim) * sizeof(uint16_t);  // d_main_hiddens
+    const uint64_t hidden_rows = static_cast<uint64_t>(Config::kSlidingWindow);
+    b += hidden_rows * 3ULL * static_cast<uint64_t>(Config::kDim) * sizeof(uint16_t);  // d_main_hiddens (128 rows)
     const uint64_t vocab_rows = static_cast<uint64_t>(Config::kVocabSize) / ((tp == 4) ? 4ULL : 1ULL);
     b += static_cast<uint64_t>(Config::kMaxSpecWindow) * vocab_rows * sizeof(float);   // d_logits
   }

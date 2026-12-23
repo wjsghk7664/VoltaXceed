@@ -121,6 +121,7 @@ class GpuExpertPool {
 
   void shutdown();
   void release_prefill_det_scratch();
+  void release_unused_all_vram_dispatch_scratch();
 
   // Execute all routed experts owned by this pool for `M` tokens at layer `layer_id`:
   //   x_dev: [M, dim] FP16 on device
