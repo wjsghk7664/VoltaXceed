@@ -11424,6 +11424,16 @@ void launch_m5_moe_vtq_down(int vtype, int ng_max, int K, int M, bool exact_mode
   }
 }
 
+void launch_m5_moe_vtq_nm_down(int vtype, int ng_max, int K, int M, float clamp_c, bool atomic_out,
+                               const uint64_t* ptr_down, const int* starts,
+                               const int* cell_row, const float* cell_w,
+                               const float* h_in, float* z_out, cudaStream_t s,
+                               const int* d_counts, bool decode_fast, const int32_t* g_ff) {
+  vx::mistral5::vtq::launch_m5_vtq_nm_down(
+      vtype, ng_max, K, M, clamp_c, atomic_out, s, ptr_down, starts, cell_row, cell_w,
+      h_in, z_out, d_counts, decode_fast, g_ff);
+}
+
 void launch_m5_moe_vtq_quant_act_from_f16(const __half* x_f16, VtqAct128* dst, int n_rows, int K, cudaStream_t s) {
   vx::mistral5::vtq::launch_m5_vtq_quant_act128_from_f16(x_f16, dst, n_rows, K, s);
 }
@@ -11636,6 +11646,114 @@ bool launch_m5_moe_vtq_cublas_down_f16(CublasCtx* cb, int vtype, const uint8_t* 
               h_sub, M5CublasApi::R_16F, ld_h,
               &beta,
               cb->moe_out_f32 + n0, M5CublasApi::R_32F, D_lat,
+              M5CublasApi::COMPUTE_32F, M5CublasApi::GEMM_DEFAULT_TC);
+          if (rc != 0) return false;
+        }
+        return true;
+      },
+      scatter_tile, out_done_cells);
+}
+
+bool launch_m5_moe_vtq_nm_cublas_down_f16(CublasCtx* cb, int vtype, const uint8_t* w_nm, int ff_e, int D_lat,
+                                          const float* h_f32_seg, int ld_h, float clamp_c,
+                                          const int32_t* d_cell_row_seg, const float* d_cell_w_seg, int nc,
+                                          float* d_z_out, cudaStream_t s, int* out_done_cells) {
+  if (out_done_cells) *out_done_cells = 0;
+  if (!cb || !cb->usable || !w_nm || !h_f32_seg || ff_e <= 0 || D_lat <= 0 || nc <= 0 ||
+      (D_lat & 127) != 0 || (ff_e & 127) != 0 || ld_h < ff_e) {
+    return false;
+  }
+  cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(s, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
+    return false;
+  }
+  const size_t full_w_elems = static_cast<size_t>(ff_e) * static_cast<size_t>(D_lat);
+  if (!m5_vtq_cublas_ensure_w_f16(*cb, full_w_elems, s)) return false;
+  const int max_k_nm = static_cast<int>(cb->w_cap / static_cast<size_t>(D_lat)) & ~127;
+  if (max_k_nm < 128) return false;
+
+  const int nc_tile = std::min(nc, 256);
+  const size_t need_x = static_cast<size_t>(nc_tile) * static_cast<size_t>(ff_e);
+  if (!cb->x_f16 || cb->x_cap < need_x) {
+    if (cb->x_f16) {
+      (void)cudaStreamSynchronize(s);
+      (void)cudaFree(cb->x_f16);
+      cb->x_f16 = nullptr;
+      cb->x_cap = 0;
+    }
+    if (cudaMalloc(&cb->x_f16, need_x * sizeof(__half)) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    cb->x_cap = need_x;
+  }
+  const size_t need_out = static_cast<size_t>(nc_tile) * static_cast<size_t>(D_lat);
+  if (!cb->moe_out_f32 || cb->moe_out_cap < need_out) {
+    if (cb->moe_out_f32) {
+      (void)cudaStreamSynchronize(s);
+      (void)cudaFree(cb->moe_out_f32);
+      cb->moe_out_f32 = nullptr;
+      cb->moe_out_cap = 0;
+    }
+    if (cudaMalloc(&cb->moe_out_f32, need_out * sizeof(float)) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    cb->moe_out_cap = need_out;
+  }
+  if (!m5_cublas_bind_stream(*cb, s)) return false;
+
+  const int nb_out = D_lat >> 7;
+  const size_t nm_row_bytes = static_cast<size_t>(nb_out) * static_cast<size_t>(vx::quant::vtq::block_bytes(vtype));
+  const float alpha = 0.125f;
+  const float beta0 = 0.0f;
+  const float beta1 = 1.0f;
+
+  auto scatter_tile = [&](int c0, int cb_n) {
+    vx::mistral5::vtq::launch_m5_vtq_nm_inv_rot_scatter_weighted_add_f32(
+        cb->moe_out_f32, d_cell_row_seg + c0, d_cell_w_seg + c0, d_z_out, cb_n, D_lat, s);
+  };
+
+  // Fast path: whole expert W_dn_nm [ff_e, D_lat] fits in cb->w_f16 -> dequant ONCE across all nc tiles!
+  if (ff_e <= max_k_nm) {
+    vx::mistral5::vtq::launch_m5_vtq_dequant_nm_to_f16(vtype, w_nm, cb->w_f16, ff_e, D_lat, s);
+    return vx::mistral5::m5_vtq_cublas_down_exec_tiles(
+        nc, nc_tile,
+        [&](int c0, int cb_n) -> bool {
+          vx::mistral5::vtq::launch_m5_vtq_relu2_to_f16(
+              h_f32_seg + static_cast<size_t>(c0) * static_cast<size_t>(ld_h), ld_h,
+              cb->x_f16, cb_n, ff_e, clamp_c, s);
+          const int rc = g_cb_api.gemm_ex_fn(
+              cb->handle, M5CublasApi::OP_N, M5CublasApi::OP_N,
+              D_lat, cb_n, ff_e, &alpha,
+              cb->w_f16, M5CublasApi::R_16F, D_lat,
+              cb->x_f16, M5CublasApi::R_16F, ff_e,
+              &beta0,
+              cb->moe_out_f32, M5CublasApi::R_32F, D_lat,
+              M5CublasApi::COMPUTE_32F, M5CublasApi::GEMM_DEFAULT_TC);
+          return rc == 0;
+        },
+        scatter_tile, out_done_cells);
+  }
+
+  return vx::mistral5::m5_vtq_cublas_down_exec_tiles(
+      nc, nc_tile,
+      [&](int c0, int cb_n) -> bool {
+        vx::mistral5::vtq::launch_m5_vtq_relu2_to_f16(
+            h_f32_seg + static_cast<size_t>(c0) * static_cast<size_t>(ld_h), ld_h,
+            cb->x_f16, cb_n, ff_e, clamp_c, s);
+        for (int k0 = 0; k0 < ff_e; k0 += max_k_nm) {
+          const int k_ch = std::min(max_k_nm, ff_e - k0);
+          const uint8_t* w_sub = w_nm + static_cast<size_t>(k0) * nm_row_bytes;
+          vx::mistral5::vtq::launch_m5_vtq_dequant_nm_to_f16(vtype, w_sub, cb->w_f16, k_ch, D_lat, s);
+          const float* bp = (k0 == 0) ? &beta0 : &beta1;
+          const int rc = g_cb_api.gemm_ex_fn(
+              cb->handle, M5CublasApi::OP_N, M5CublasApi::OP_N,
+              D_lat, cb_n, k_ch, &alpha,
+              cb->w_f16, M5CublasApi::R_16F, D_lat,
+              cb->x_f16 + k0, M5CublasApi::R_16F, ff_e,
+              bp,
+              cb->moe_out_f32, M5CublasApi::R_32F, D_lat,
               M5CublasApi::COMPUTE_32F, M5CublasApi::GEMM_DEFAULT_TC);
           if (rc != 0) return false;
         }

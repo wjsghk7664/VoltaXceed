@@ -524,4 +524,44 @@ inline void m5_adaptive_mtp_update(M5AdaptiveMtpState& st,
   st.cur_depth = std::clamp(st.cur_depth, eff_base, eff_max);
 }
 
+// ---- Wave 6C-2: Neuron-Major VTQ_NM W_dn (ReLU^2 50% Zero-Skip, 0 B Extra VRAM!) ----
+
+// GGUF KV key & value identifying Neuron-Major canonical VTQ W_dn layout (`[F_exp, D_lat/128]` blocks
+// rotated along D_lat instead of output-major `[D_lat, F_exp/128]` rotated along F_exp).
+// Absent or any other value selects legacy output-major Quadpair W_dn (100% backward compatible).
+inline constexpr const char* kM5VtqWDnLayoutKey = "mistral5.vtq_w_dn_layout";
+inline constexpr const char* kM5VtqWDnLayoutNeuronMajor = "neuron_major";
+
+inline bool m5_is_vtq_w_dn_neuron_major(const char* layout_val) noexcept {
+  return (layout_val != nullptr) && (std::strcmp(layout_val, kM5VtqWDnLayoutNeuronMajor) == 0);
+}
+
+// Exact byte size of a single expert's W_dn matrix in Neuron-Major VTQ_NM layout (`ff_e * (d_lat / 128) * block_bytes`).
+// Mathematically identical to standard output-major `(ff_e / 128) * d_lat * block_bytes` whenever ff_e % 128 == 0
+// and d_lat % 128 == 0 -> ZERO VRAM inflation and 100% identical sharding/offset arithmetic!
+inline constexpr size_t m5_vtq_nm_down_exp_bytes(int block_bytes, int ff_e, int d_lat) noexcept {
+  if (block_bytes <= 0 || ff_e <= 0 || d_lat <= 0 || (ff_e & 127) != 0 || (d_lat & 127) != 0) return 0ULL;
+  return static_cast<size_t>(ff_e) * static_cast<size_t>(d_lat >> 7) * static_cast<size_t>(block_bytes);
+}
+
+// Clamped ReLU^2 activation matching GPU `clamped_relu2` (host-safe, zero CUDA dependency).
+inline float m5_clamped_relu2_host(float x, float clamp_c) noexcept {
+  if (x <= 0.0f) return 0.0f;
+  if (clamp_c > 0.0f) {
+    const float y = clamp_c * std::tanh(x / clamp_c);
+    return y * y;
+  }
+  return x * x;
+}
+
+// Pure-host Split-N grid.z chooser for m5_vtq_nm_down_sparse_kernel:
+//   - Deterministic (!atomic_out): strictly KS = 1 (zero atomic non-determinism).
+//   - Decode/verify (atomic_out && decode_fast): KS = 4 for K >= 2048, KS = 2 for K >= 1024 -> saturates all 80 V100 SMs!
+//   - Prefill cold batch (atomic_out && !decode_fast): KS = 2 for K >= 2048 when ng_max <= 64, else KS = 1.
+inline constexpr int m5_vtq_nm_choose_ks(int K, int ng_max, bool atomic_out, bool decode_fast) noexcept {
+  if (!atomic_out || K < 1024) return 1;
+  if (decode_fast) return (K >= 2048) ? 4 : 2;
+  return (K >= 2048 && ng_max <= 64) ? 2 : 1;
+}
+
 }  // namespace vx::mistral5

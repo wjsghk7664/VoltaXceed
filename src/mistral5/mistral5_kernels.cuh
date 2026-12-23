@@ -339,6 +339,13 @@ void launch_m5_moe_vtq_down(int vtype, int ng_max, int K, int M, bool exact_mode
                             const void* act_in, float* z_out, cudaStream_t s,
                             const int* d_counts = nullptr, bool decode_fast = false,
                             const int32_t* g_ff = nullptr);
+// Wave 6C-2: Neuron-Major VTQ_NM W_dn fused ReLU^2 + 50% zero-skip sparse Down kernel (operates directly on FP32 h_in!).
+void launch_m5_moe_vtq_nm_down(int vtype, int ng_max, int K, int M, float clamp_c, bool atomic_out,
+                               const uint64_t* ptr_down, const int* starts,
+                               const int* cell_row, const float* cell_w,
+                               const float* h_in, float* z_out, cudaStream_t s,
+                               const int* d_counts = nullptr, bool decode_fast = false,
+                               const int32_t* g_ff = nullptr);
 void launch_m5_moe_vtq_quant_act_from_f16(const __half* x_f16, VtqAct128* dst, int n_rows, int K, cudaStream_t s);
 void launch_m5_moe_vtq_rot_f16_from_f16(const __half* x_f16, __half* dst_qp_f16, int n_rows, int K, cudaStream_t s);
 // Threshold nc >= min_nc for Volta Tensor Core cuBLAS VTQ prefill (env VX_M5_VTQ_CUBLAS_MIN_NC, default 48; 0 disables).
@@ -351,6 +358,11 @@ bool launch_m5_moe_vtq_cublas_down_f16(CublasCtx* cb, int vtype, const uint8_t* 
                                        const __half* h_rot_f16_seg, int ld_h,
                                        const int32_t* d_cell_row_seg, const float* d_cell_w_seg, int nc,
                                        float* d_z_out, cudaStream_t s, int* out_done_cells = nullptr);
+// Wave 6C-2: Volta Tensor Core cuBLAS VTQ_NM Down GEMM for hot prefill experts (dequants W_dn_nm once + inv-rot scatter!).
+bool launch_m5_moe_vtq_nm_cublas_down_f16(CublasCtx* cb, int vtype, const uint8_t* w_nm, int ff_e, int D_lat,
+                                          const float* h_f32_seg, int ld_h, float clamp_c,
+                                          const int32_t* d_cell_row_seg, const float* d_cell_w_seg, int nc,
+                                          float* d_z_out, cudaStream_t s, int* out_done_cells = nullptr);
 // Stream-ordered 2-int write for partial cuBLAS Down fallback start/end bounds (0 sync, 0 host lifetime dependency).
 void launch_m5_set_i32_pair(int32_t* d_pair, int32_t a, int32_t b, cudaStream_t s);
 // Overflow-checked GPU FP32 -> FP16 conversion (sets *d_overflow_flag = 1 if any element is non-finite or |v| > 32768).

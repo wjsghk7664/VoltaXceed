@@ -1926,18 +1926,32 @@ void Mistral5Engine::Impl::enqueue_fast_pass_rank(int r, FastPassKind kind, int 
         kern::launch_m5_moe_vtq_up(m.vtype_up, ng_max, D_lat, lff, cfg.exact_mode,
                                    Rk.d_exp_ptrs_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
                                    Rk.d_z_xq, Rk.d_exp_h, Rk.stream, Rk.d_exp_counts, decode_fast, g_ff);
-        kern::launch_m5_moe_vtq_relu2_quant_act(Rk.d_exp_h, Rk.d_exp_hq, n_cells, lff, clamp_c,
-                                                Rk.stream, Rk.d_exp_counts, cell_nb);
-        if (det) {
-          kern::launch_m5_moe_vtq_down(m.vtype_down, ng_max, lff, D_lat, cfg.exact_mode, false,
-                                       Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
-                                       Rk.d_exp_hq, Rk.d_exp_cell_out, Rk.stream, Rk.d_exp_counts, decode_fast, g_ff);
-          kern::launch_m5_moe_reduce_cells(Rk.d_exp_cell_out, Rk.d_exp_cell_row, n_cells, R, D_lat,
-                                           Rk.d_ar_buf, Rk.stream, Rk.d_exp_counts);
+        if (m.w_dn_neuron_major) {
+          if (det) {
+            kern::launch_m5_moe_vtq_nm_down(m.vtype_down, ng_max, lff, D_lat, clamp_c, false,
+                                            Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+                                            Rk.d_exp_h, Rk.d_exp_cell_out, Rk.stream, Rk.d_exp_counts, decode_fast, g_ff);
+            kern::launch_m5_moe_reduce_cells(Rk.d_exp_cell_out, Rk.d_exp_cell_row, n_cells, R, D_lat,
+                                             Rk.d_ar_buf, Rk.stream, Rk.d_exp_counts);
+          } else {
+            kern::launch_m5_moe_vtq_nm_down(m.vtype_down, ng_max, lff, D_lat, clamp_c, true,
+                                            Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+                                            Rk.d_exp_h, Rk.d_ar_buf, Rk.stream, Rk.d_exp_counts, decode_fast, g_ff);
+          }
         } else {
-          kern::launch_m5_moe_vtq_down(m.vtype_down, ng_max, lff, D_lat, cfg.exact_mode, true,
-                                       Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
-                                       Rk.d_exp_hq, Rk.d_ar_buf, Rk.stream, Rk.d_exp_counts, decode_fast, g_ff);
+          kern::launch_m5_moe_vtq_relu2_quant_act(Rk.d_exp_h, Rk.d_exp_hq, n_cells, lff, clamp_c,
+                                                  Rk.stream, Rk.d_exp_counts, cell_nb);
+          if (det) {
+            kern::launch_m5_moe_vtq_down(m.vtype_down, ng_max, lff, D_lat, cfg.exact_mode, false,
+                                         Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+                                         Rk.d_exp_hq, Rk.d_exp_cell_out, Rk.stream, Rk.d_exp_counts, decode_fast, g_ff);
+            kern::launch_m5_moe_reduce_cells(Rk.d_exp_cell_out, Rk.d_exp_cell_row, n_cells, R, D_lat,
+                                             Rk.d_ar_buf, Rk.stream, Rk.d_exp_counts);
+          } else {
+            kern::launch_m5_moe_vtq_down(m.vtype_down, ng_max, lff, D_lat, cfg.exact_mode, true,
+                                         Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+                                         Rk.d_exp_hq, Rk.d_ar_buf, Rk.stream, Rk.d_exp_counts, decode_fast, g_ff);
+          }
         }
       }
       kern::launch_m5_ep_aux_push_out(Rk.d_ep_out_ring_tx, Rk.d_ep_epoch, ep_sid, ep_out_stride,

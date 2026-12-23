@@ -1013,6 +1013,11 @@ M5CheckpointFingerprint compute_m5_checkpoint_fingerprint(const gguf::ModelFiles
   uint32_t clamp_bits = 0;
   std::memcpy(&clamp_bits, &clamp_f, sizeof(clamp_bits));
   feed_u64(s0, s1, static_cast<uint64_t>(clamp_bits));
+  if (const auto* kv_wdn = mf.kv("mistral5.vtq_w_dn_layout");
+      kv_wdn && kv_wdn->type == gguf::ValueType::STRING &&
+      kv_wdn->s == "neuron_major") {
+    feed_str(s0, s1, "vtq_w_dn=neuron_major");
+  }
 
   feed_u64(s0, s1, static_cast<uint64_t>(digests.size()));
   for (const auto& d : digests) {

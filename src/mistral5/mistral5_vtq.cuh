@@ -1218,4 +1218,905 @@ inline void launch_m5_vtq_swizzle_raw_to_qp(int vtype, const uint8_t* d_raw, uin
   }
 }
 
+// ============================================================================================================
+// Wave 6C-2: Neuron-Major VTQ_NM W_dn (ReLU^2 50% Zero-Skip, ZERO Extra VRAM, ZERO Stack Spill on sm_70!)
+//   - W_dn is stored as [F_exp, D_lat/128] canonical Layer-1 VTQ blocks rotated along D_lat (NOT F_exp).
+//   - Fuses clamped_relu2(h, clamp_c) + cooperative warp-ballot active-neuron compaction + 8-neuron-parallel
+//     32-lane VtqSmemLut<VTYPE> decoding + WHT-domain FP32 accumulation + ONE in-register rot128_2x64_inv_in_reg
+//     epilogue per 128-dim output block!
+//   - Eliminates activation quantization/rotation pass on d_exp_h AND cuts W_dn HBM2 traffic by ~50%!
+// ============================================================================================================
+
+__device__ __forceinline__ void m5_rot128_2x64_inv_in_reg(
+    float& v0, float& v1, float& v2, float& v3, int lane) {
+#if defined(__CUDA_ARCH__)
+  const int sub16 = lane & 15;
+  const float a0 = __fadd_rn(v0, v1), a1 = __fsub_rn(v0, v1);
+  const float a2 = __fadd_rn(v2, v3), a3 = __fsub_rn(v2, v3);
+  v0 = __fadd_rn(a0, a2);
+  v1 = __fadd_rn(a1, a3);
+  v2 = __fsub_rn(a0, a2);
+  v3 = __fsub_rn(a1, a3);
+
+#pragma unroll
+  for (int mask = 1; mask <= 8; mask <<= 1) {
+    const bool hi = (sub16 & mask) != 0;
+    const float p0 = __shfl_xor_sync(0xFFFFFFFFu, v0, mask);
+    const float p1 = __shfl_xor_sync(0xFFFFFFFFu, v1, mask);
+    const float p2 = __shfl_xor_sync(0xFFFFFFFFu, v2, mask);
+    const float p3 = __shfl_xor_sync(0xFFFFFFFFu, v3, mask);
+    v0 = hi ? __fsub_rn(p0, v0) : __fadd_rn(v0, p0);
+    v1 = hi ? __fsub_rn(p1, v1) : __fadd_rn(v1, p1);
+    v2 = hi ? __fsub_rn(p2, v2) : __fadd_rn(v2, p2);
+    v3 = hi ? __fsub_rn(p3, v3) : __fadd_rn(v3, p3);
+  }
+  v0 = __fmul_rn(v0, vx::quant::vtq::kInvSqrt64);
+  v1 = __fmul_rn(v1, vx::quant::vtq::kInvSqrt64);
+  v2 = __fmul_rn(v2, vx::quant::vtq::kInvSqrt64);
+  v3 = __fmul_rn(v3, vx::quant::vtq::kInvSqrt64);
+
+  const uint32_t sm = (vx::quant::vtq::sign64_word(sub16 >> 3) >> ((sub16 & 7) * 4)) & 0xFu;
+  if (sm & 1u) v0 = -v0;
+  if (sm & 2u) v1 = -v1;
+  if (sm & 4u) v2 = -v2;
+  if (sm & 8u) v3 = -v3;
+#else
+  (void)v0; (void)v1; (void)v2; (void)v3; (void)lane;
+#endif
+}
+
+__device__ __forceinline__ uint16_t m5_nm_ld_u16(const uint8_t* p) {
+  return __ldg(reinterpret_cast<const uint16_t*>(p));
+}
+
+__device__ __forceinline__ uint32_t m5_nm_ld_u32_2b(const uint8_t* p) {
+  const uint16_t* h = reinterpret_cast<const uint16_t*>(p);
+  return static_cast<uint32_t>(__ldg(h)) | (static_cast<uint32_t>(__ldg(h + 1)) << 16);
+}
+
+// 0-I2F exact magic-float unpack of 4 VTQ codebook bytes `0.5 * (m - 128)` -> FP32 FMA into float4.
+__device__ __forceinline__ void m5_nm_fma4(uint32_t m4, float a_s, float4& acc) {
+#if defined(__CUDA_ARCH__)
+  constexpr float kBias = -4194368.0f;  // -(2^22 + 0.5 * 128)
+  const float w0 = __fadd_rn(__uint_as_float(__byte_perm(m4, 0x4A80u, 0x5460u)), kBias);
+  const float w1 = __fadd_rn(__uint_as_float(__byte_perm(m4, 0x4A80u, 0x5461u)), kBias);
+  const float w2 = __fadd_rn(__uint_as_float(__byte_perm(m4, 0x4A80u, 0x5462u)), kBias);
+  const float w3 = __fadd_rn(__uint_as_float(__byte_perm(m4, 0x4A80u, 0x5463u)), kBias);
+  acc.x = __fmaf_rn(a_s, w0, acc.x);
+  acc.y = __fmaf_rn(a_s, w1, acc.y);
+  acc.z = __fmaf_rn(a_s, w2, acc.z);
+  acc.w = __fmaf_rn(a_s, w3, acc.w);
+#else
+  float fw[4];
+  vx::quant::vtq::bytes4_to_f32x4(m4, fw);
+  acc.x += a_s * fw[0];
+  acc.y += a_s * fw[1];
+  acc.z += a_s * fw[2];
+  acc.w += a_s * fw[3];
+#endif
+}
+
+__device__ __forceinline__ float4 m5_nm_bytes4_to_f4(uint32_t m4) {
+#if defined(__CUDA_ARCH__)
+  constexpr float kBias = -4194368.0f;
+  return make_float4(
+      __fadd_rn(__uint_as_float(__byte_perm(m4, 0x4A80u, 0x5460u)), kBias),
+      __fadd_rn(__uint_as_float(__byte_perm(m4, 0x4A80u, 0x5461u)), kBias),
+      __fadd_rn(__uint_as_float(__byte_perm(m4, 0x4A80u, 0x5462u)), kBias),
+      __fadd_rn(__uint_as_float(__byte_perm(m4, 0x4A80u, 0x5463u)), kBias));
+#else
+  float fw[4];
+  vx::quant::vtq::bytes4_to_f32x4(m4, fw);
+  return make_float4(fw[0], fw[1], fw[2], fw[3]);
+#endif
+}
+
+template <int VTYPE>
+__device__ __forceinline__ void m5_nm_load_canon_slice_raw(
+    const uint8_t* blk, int q, float& d_out,
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t& h_pk) {
+  using namespace vx::quant::vtq;
+  d_out = f16_to_f32(m5_nm_ld_u16(blk));
+  const uint8_t* pay = blk + 2;
+  h_pk = 0u;
+  if constexpr (VTYPE == kVTQ_T2) {
+    const uint32_t w01 = m5_nm_ld_u32_2b(pay + q * 8);
+    const uint32_t w23 = m5_nm_ld_u32_2b(pay + q * 8 + 4);
+    r0 = w01 & 0xFFFFu; r1 = w01 >> 16; r2 = w23 & 0xFFFFu; r3 = w23 >> 16;
+  } else if constexpr (VTYPE == kVTQ_T2P5) {
+    const uint32_t w01 = m5_nm_ld_u32_2b(pay + q * 8);
+    const uint32_t w23 = m5_nm_ld_u32_2b(pay + q * 8 + 4);
+    h_pk = static_cast<uint32_t>(m5_nm_ld_u16(pay + 32 + q * 2));
+    r0 = w01 & 0xFFFFu; r1 = w01 >> 16; r2 = w23 & 0xFFFFu; r3 = w23 >> 16;
+  } else if constexpr (VTYPE == kVTQ_T3) {
+    const uint32_t w01 = m5_nm_ld_u32_2b(pay + q * 8);
+    const uint32_t w23 = m5_nm_ld_u32_2b(pay + q * 8 + 4);
+    const uint32_t hi32 = m5_nm_ld_u32_2b(pay + 32 + q * 4);
+    r0 = (w01 & 0xFFFFu) | ((hi32 & 0xFFu) << 16);
+    r1 = (w01 >> 16)     | (((hi32 >> 8) & 0xFFu) << 16);
+    r2 = (w23 & 0xFFFFu) | (((hi32 >> 16) & 0xFFu) << 16);
+    r3 = (w23 >> 16)     | (((hi32 >> 24) & 0xFFu) << 16);
+  } else if constexpr (VTYPE == kVTQ_T3P5) {
+    const uint32_t w01 = m5_nm_ld_u32_2b(pay + q * 8);
+    const uint32_t w23 = m5_nm_ld_u32_2b(pay + q * 8 + 4);
+    const uint32_t mid32 = m5_nm_ld_u32_2b(pay + 32 + q * 4);
+    h_pk = static_cast<uint32_t>(m5_nm_ld_u16(pay + 48 + q * 2));
+    r0 = (w01 & 0xFFFFu) | ((mid32 & 0xFFu) << 16);
+    r1 = (w01 >> 16)     | (((mid32 >> 8) & 0xFFu) << 16);
+    r2 = (w23 & 0xFFFFu) | (((mid32 >> 16) & 0xFFu) << 16);
+    r3 = (w23 >> 16)     | (((mid32 >> 24) & 0xFFu) << 16);
+  } else if constexpr (VTYPE == kVTQ_T4) {
+    r0 = m5_nm_ld_u32_2b(pay + q * 16);
+    r1 = m5_nm_ld_u32_2b(pay + q * 16 + 4);
+    r2 = m5_nm_ld_u32_2b(pay + q * 16 + 8);
+    r3 = m5_nm_ld_u32_2b(pay + q * 16 + 12);
+  } else {
+    r0 = m5_nm_ld_u32_2b(pay + q * 16);
+    r1 = m5_nm_ld_u32_2b(pay + q * 16 + 4);
+    r2 = m5_nm_ld_u32_2b(pay + q * 16 + 8);
+    r3 = m5_nm_ld_u32_2b(pay + q * 16 + 12);
+    h_pk = m5_nm_ld_u32_2b(pay + 64 + q * 4);
+  }
+}
+
+template <int VTYPE, bool STEP0>
+__device__ __forceinline__ void m5_nm_decode_step_lut(
+    uint32_t r, uint32_t h_ex, int& state, int lane,
+    const vx::quant::vtq::VtqSmemLut<VTYPE>& sm, uint32_t& lo, uint32_t& hi) {
+  using namespace vx::quant::vtq;
+  (void)h_ex;
+  const uint32_t sp = STEP0 ? 0x4040u : (0x4040u + static_cast<uint32_t>(state) * 0x1111u);
+  if constexpr (VTYPE == kVTQ_T2) {
+    const bool c = (r & 1u) != 0u;
+    const int next_st = static_cast<int>(((r >> 1) & 1u) | (((r >> 3) & 1u) << 1));
+    const uint32_t w = c ? ~r : r;
+    const uint32_t u0 = (w >> 1) & 3u, u1 = (w >> 3) & 3u, u2 = (w >> 5) & 3u, u3 = (w >> 7) & 3u;
+    const uint32_t u4 = (w >> 9) & 3u, u5 = (w >> 11) & 3u, u6 = (w >> 13) & 3u;
+    const uint32_t u7 = (((w >> 15) & 1u) << 1) | ((u0 ^ u1 ^ u2 ^ u3 ^ u4 ^ u5 ^ u6) & 1u);
+    lo = lut4_smem_pk(sm.b2, lane, sp, u0, u1, u2, u3);
+    hi = lut4_smem_pk(sm.b2, lane, sp, u4, u5, u6, u7);
+    if (c) { lo = (~lo) + 0x01010101u; hi = (~hi) + 0x01010101u; }
+    state = next_st;
+  } else if constexpr (VTYPE == kVTQ_T2P5) {
+    const bool c = (r & 1u) != 0u;
+    const int next_st = static_cast<int>(((r >> 1) & 1u) | (((r >> 3) & 1u) << 1));
+    const uint32_t b = c ? ~r : r, h = c ? ~h_ex : h_ex;
+    const uint32_t u0 = ((b >> 1) & 3u) | ((h & 1u) << 2);
+    const uint32_t u1 = ((b >> 3) & 3u) | (((h >> 1) & 1u) << 2);
+    const uint32_t u2 = ((b >> 5) & 3u) | (((h >> 2) & 1u) << 2);
+    const uint32_t u3 = ((b >> 7) & 3u) | (((h >> 3) & 1u) << 2);
+    const uint32_t u4 = (b >> 9) & 3u, u5 = (b >> 11) & 3u, u6 = (b >> 13) & 3u;
+    const uint32_t u7 = (((b >> 15) & 1u) << 1) | ((u0 ^ u1 ^ u2 ^ u3 ^ u4 ^ u5 ^ u6) & 1u);
+    lo = lut4_smem_pk(sm.b3, lane, sp, u0, u1, u2, u3);
+    hi = lut4_smem_pk(sm.b2, lane, sp, u4, u5, u6, u7);
+    if (c) { lo = (~lo) + 0x01010101u; hi = (~hi) + 0x01010101u; }
+    state = next_st;
+  } else if constexpr (VTYPE == kVTQ_T3) {
+    const bool c = (r & 1u) != 0u;
+    const int next_st = static_cast<int>(((r >> 1) & 1u) | (((r >> 4) & 1u) << 1));
+    const uint32_t w = c ? ~r : r;
+    const uint32_t u0 = (w >> 1) & 7u,  u1 = (w >> 4) & 7u,  u2 = (w >> 7) & 7u,  u3 = (w >> 10) & 7u;
+    const uint32_t u4 = (w >> 13) & 7u, u5 = (w >> 16) & 7u, u6 = (w >> 19) & 7u;
+    const uint32_t u7 = (((w >> 22) & 3u) << 1) | ((u0 ^ u1 ^ u2 ^ u3 ^ u4 ^ u5 ^ u6) & 1u);
+    lo = lut4_smem_pk(sm.b3, lane, sp, u0, u1, u2, u3);
+    hi = lut4_smem_pk(sm.b3, lane, sp, u4, u5, u6, u7);
+    if (c) { lo = (~lo) + 0x01010101u; hi = (~hi) + 0x01010101u; }
+    state = next_st;
+  } else if constexpr (VTYPE == kVTQ_T3P5) {
+    const bool c = (r & 1u) != 0u;
+    const int next_st = static_cast<int>(((r >> 1) & 1u) | (((r >> 4) & 1u) << 1));
+    const uint32_t b = c ? ~r : r, h = c ? ~h_ex : h_ex;
+    const uint32_t u0 = ((b >> 1) & 7u)  | ((h & 1u) << 3);
+    const uint32_t u1 = ((b >> 4) & 7u)  | (((h >> 1) & 1u) << 3);
+    const uint32_t u2 = ((b >> 7) & 7u)  | (((h >> 2) & 1u) << 3);
+    const uint32_t u3 = ((b >> 10) & 7u) | (((h >> 3) & 1u) << 3);
+    const uint32_t u4 = (b >> 13) & 7u, u5 = (b >> 16) & 7u, u6 = (b >> 19) & 7u;
+    const uint32_t u7 = (((b >> 22) & 3u) << 1) | ((u0 ^ u1 ^ u2 ^ u3 ^ u4 ^ u5 ^ u6) & 1u);
+    lo = lut4_smem_pk(sm.b4, lane, sp, u0, u1, u2, u3);
+    hi = lut4_smem_pk(sm.b3, lane, sp, u4, u5, u6, u7);
+    if (c) { lo = (~lo) + 0x01010101u; hi = (~hi) + 0x01010101u; }
+    state = next_st;
+  } else if constexpr (VTYPE == kVTQ_T4) {
+    const bool c = (r & 1u) != 0u;
+    const int next_st = static_cast<int>(((r >> 1) & 1u) | (((r >> 5) & 1u) << 1));
+    const uint32_t w = c ? ~r : r;
+    const uint32_t u0 = (w >> 1) & 15u,  u1 = (w >> 5) & 15u,  u2 = (w >> 9) & 15u,  u3 = (w >> 13) & 15u;
+    const uint32_t u4 = (w >> 17) & 15u, u5 = (w >> 21) & 15u, u6 = (w >> 25) & 15u;
+    const uint32_t u7 = (((w >> 29) & 7u) << 1) | ((u0 ^ u1 ^ u2 ^ u3 ^ u4 ^ u5 ^ u6) & 1u);
+    lo = lut4_smem_pk(sm.b4, lane, sp, u0, u1, u2, u3);
+    hi = lut4_smem_pk(sm.b4, lane, sp, u4, u5, u6, u7);
+    if (c) { lo = (~lo) + 0x01010101u; hi = (~hi) + 0x01010101u; }
+    state = next_st;
+  } else {
+    const bool c = (r & 1u) != 0u;
+    const int next_st = static_cast<int>(((r >> 1) & 1u) | (((r >> 6) & 1u) << 1));
+    const uint32_t lw = c ? ~r : r, hw = c ? ~h_ex : h_ex;
+    const uint32_t u0 = (lw >> 1)  & 31u;
+    const uint32_t u1 = (lw >> 6)  & 31u;
+    const uint32_t u2 = (lw >> 11) & 31u;
+    const uint32_t u3 = (lw >> 16) & 31u;
+    const uint32_t u4 = (lw >> 21) & 31u;
+    const uint32_t u5 = (lw >> 26) & 31u;
+    const uint32_t u6 = ((lw >> 31) | (hw << 1)) & 31u;
+    const uint32_t u7 = (((hw >> 4) & 15u) << 1) | ((u0 ^ u1 ^ u2 ^ u3 ^ u4 ^ u5 ^ u6) & 1u);
+    lo = lut4_smem_pk(sm.b5, lane, sp, u0, u1, u2, u3);
+    hi = lut4_smem_pk(sm.b5, lane, sp, u4, u5, u6, u7);
+    if (c) { lo = (~lo) + 0x01010101u; hi = (~hi) + 0x01010101u; }
+    state = next_st;
+  }
+}
+
+__device__ __forceinline__ float m5_nm_reduce_ni8(float v) {
+  v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
+  v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
+  v += __shfl_xor_sync(0xFFFFFFFFu, v, 16);
+  return v;
+}
+
+__device__ __forceinline__ void m5_nm_reduce_f4_ni8(float4& v) {
+  v.x = m5_nm_reduce_ni8(v.x);
+  v.y = m5_nm_reduce_ni8(v.y);
+  v.z = m5_nm_reduce_ni8(v.z);
+  v.w = m5_nm_reduce_ni8(v.w);
+}
+
+__device__ __forceinline__ void m5_nm_accum_step_multi(
+    uint32_t lo, uint32_t hi, int col_base, int ni, int nc_blk,
+    float as0, float as1, float as2, float as3, float* sy0, float* sy1, float* sy2, float* sy3) {
+  const float4 wl = m5_nm_bytes4_to_f4(lo);
+  const float4 wh = m5_nm_bytes4_to_f4(hi);
+  // Cell 0 & Cell 1 always active in multi-cell path (nc_blk >= 2):
+  {
+    const float r0 = m5_nm_reduce_ni8(as0 * wl.x);
+    const float r1 = m5_nm_reduce_ni8(as0 * wl.y);
+    const float r2 = m5_nm_reduce_ni8(as0 * wl.z);
+    const float r3 = m5_nm_reduce_ni8(as0 * wl.w);
+    const float r4 = m5_nm_reduce_ni8(as0 * wh.x);
+    const float r5 = m5_nm_reduce_ni8(as0 * wh.y);
+    const float r6 = m5_nm_reduce_ni8(as0 * wh.z);
+    const float r7 = m5_nm_reduce_ni8(as0 * wh.w);
+    if (ni == 0) {
+      sy0[col_base + 0] += r0; sy0[col_base + 1] += r1; sy0[col_base + 2] += r2; sy0[col_base + 3] += r3;
+      sy0[col_base + 4] += r4; sy0[col_base + 5] += r5; sy0[col_base + 6] += r6; sy0[col_base + 7] += r7;
+    }
+  }
+  {
+    const float r0 = m5_nm_reduce_ni8(as1 * wl.x);
+    const float r1 = m5_nm_reduce_ni8(as1 * wl.y);
+    const float r2 = m5_nm_reduce_ni8(as1 * wl.z);
+    const float r3 = m5_nm_reduce_ni8(as1 * wl.w);
+    const float r4 = m5_nm_reduce_ni8(as1 * wh.x);
+    const float r5 = m5_nm_reduce_ni8(as1 * wh.y);
+    const float r6 = m5_nm_reduce_ni8(as1 * wh.z);
+    const float r7 = m5_nm_reduce_ni8(as1 * wh.w);
+    if (ni == 0) {
+      sy1[col_base + 0] += r0; sy1[col_base + 1] += r1; sy1[col_base + 2] += r2; sy1[col_base + 3] += r3;
+      sy1[col_base + 4] += r4; sy1[col_base + 5] += r5; sy1[col_base + 6] += r6; sy1[col_base + 7] += r7;
+    }
+  }
+  if (nc_blk >= 3) {
+    const float r0 = m5_nm_reduce_ni8(as2 * wl.x);
+    const float r1 = m5_nm_reduce_ni8(as2 * wl.y);
+    const float r2 = m5_nm_reduce_ni8(as2 * wl.z);
+    const float r3 = m5_nm_reduce_ni8(as2 * wl.w);
+    const float r4 = m5_nm_reduce_ni8(as2 * wh.x);
+    const float r5 = m5_nm_reduce_ni8(as2 * wh.y);
+    const float r6 = m5_nm_reduce_ni8(as2 * wh.z);
+    const float r7 = m5_nm_reduce_ni8(as2 * wh.w);
+    if (ni == 0) {
+      sy2[col_base + 0] += r0; sy2[col_base + 1] += r1; sy2[col_base + 2] += r2; sy2[col_base + 3] += r3;
+      sy2[col_base + 4] += r4; sy2[col_base + 5] += r5; sy2[col_base + 6] += r6; sy2[col_base + 7] += r7;
+    }
+  }
+  if (nc_blk >= 4) {
+    const float r0 = m5_nm_reduce_ni8(as3 * wl.x);
+    const float r1 = m5_nm_reduce_ni8(as3 * wl.y);
+    const float r2 = m5_nm_reduce_ni8(as3 * wl.z);
+    const float r3 = m5_nm_reduce_ni8(as3 * wl.w);
+    const float r4 = m5_nm_reduce_ni8(as3 * wh.x);
+    const float r5 = m5_nm_reduce_ni8(as3 * wh.y);
+    const float r6 = m5_nm_reduce_ni8(as3 * wh.z);
+    const float r7 = m5_nm_reduce_ni8(as3 * wh.w);
+    if (ni == 0) {
+      sy3[col_base + 0] += r0; sy3[col_base + 1] += r1; sy3[col_base + 2] += r2; sy3[col_base + 3] += r3;
+      sy3[col_base + 4] += r4; sy3[col_base + 5] += r5; sy3[col_base + 6] += r6; sy3[col_base + 7] += r7;
+    }
+  }
+}
+
+template <bool AtomicOut>
+__device__ __forceinline__ void m5_nm_epilogue_emit_128(
+    const float* sy, int lane, int ec, int b_out, int M,
+    const int* __restrict__ cell_row, const float* __restrict__ cell_w, float* __restrict__ out) {
+  const float4 sv = *reinterpret_cast<const float4*>(sy + lane * 4);
+  float v0 = sv.x, v1 = sv.y, v2 = sv.z, v3 = sv.w;
+  m5_rot128_2x64_inv_in_reg(v0, v1, v2, v3, lane);
+  const float cw = __ldg(cell_w + ec);
+  v0 *= cw; v1 *= cw; v2 *= cw; v3 *= cw;
+  const int col0 = b_out * 128 + lane * 4;
+  if constexpr (AtomicOut) {
+    const int r_dst = __ldg(cell_row + ec);
+    float* dst = out + static_cast<int64_t>(r_dst) * M + col0;
+    atomicAdd(dst + 0, v0);
+    atomicAdd(dst + 1, v1);
+    atomicAdd(dst + 2, v2);
+    atomicAdd(dst + 3, v3);
+  } else {
+    (void)cell_row;
+    *reinterpret_cast<float4*>(out + static_cast<int64_t>(ec) * M + col0) = make_float4(v0, v1, v2, v3);
+  }
+}
+
+// Fused ReLU^2 active-neuron compaction + Neuron-Major VTQ_NM sparse Down kernel (128 threads = 4 warps/CTA).
+//   - grid.x = (D_lat/128 + 3) / 4 (3 CTAs for D_lat=1536); grid.y = min(ng_max, 128); grid.z = KS (1, 2, or 4).
+//   - cnt == 1 fast path (92.5% of R=4 decode experts): pure-register float4 a0..a7 accumulators (ZERO SMEM writes
+//     in inner loop, ZERO local stack, 50% ReLU^2 zero-skip -> ~2x less HBM2 traffic!).
+//   - cnt >= 2 union path: loads each union-active neuron row ONCE across up to 4 cells per tile!
+template <int VTYPE, bool AtomicOut>
+__global__ void __launch_bounds__(128, 4) m5_vtq_nm_down_sparse_kernel(
+    const uint64_t* __restrict__ ptrs, const int* __restrict__ starts, int ng_host,
+    const int* __restrict__ d_counts,
+    const int* __restrict__ cell_row, const float* __restrict__ cell_w,
+    const float* __restrict__ h_in, int K, int M, float clamp_c, float* __restrict__ out,
+    const int32_t* __restrict__ g_ff) {
+  using namespace vx::quant::vtq;
+  constexpr int BB = Traits<VTYPE>::kBlockBytes;
+  const int ng = d_counts ? d_counts[0] : ng_host;
+  if (static_cast<int>(blockIdx.y) >= ng) return;
+
+  __shared__ VtqSmemLut<VTYPE> s_lut;
+  __shared__ alignas(16) uint16_t s_nz_idx[512];
+  __shared__ alignas(16) float s_nz_val[1024];  // cnt==1: [512]; cnt>=2: [256 * 4]
+  __shared__ alignas(16) int s_warp_cnt[4];
+  __shared__ alignas(16) float s_y[4][4][128];  // 8 KB: [warp][cell 0..3][128 rotated output elems]
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int ni = lane >> 2;  // 0..7: 8 active neurons decoded in parallel per warp!
+  const int q  = lane & 3;   // 0..3: 4 canonical slices per 128-elem block!
+
+  init_vtq_smem_lut<VTYPE>(s_lut, tid, 128);
+  __syncthreads();
+
+  const int nb_out = M >> 7;
+  const int b_out = static_cast<int>(blockIdx.x) * 4 + warp;
+  const bool valid_b = (b_out < nb_out);
+  const int64_t nm_row_bytes = static_cast<int64_t>(nb_out) * BB;
+  const int64_t b_out_byte_off = static_cast<int64_t>(b_out) * BB;
+  const int ks = static_cast<int>(blockIdx.z);
+  const int ks_dim = static_cast<int>(gridDim.z);
+
+  for (int g = static_cast<int>(blockIdx.y); g < ng; g += static_cast<int>(gridDim.y)) {
+    const int c_beg = starts[g];
+    const int c_end = starts[g + 1];
+    const int cnt = c_end - c_beg;
+    if (cnt <= 0) continue;
+
+    const int ff_g = g_ff ? __ldg(g_ff + g) : K;
+    if (ff_g <= 0) {
+      if constexpr (!AtomicOut) {
+        if (valid_b) {
+          for (int ec = c_beg; ec < c_end; ++ec) {
+            *reinterpret_cast<float4*>(out + static_cast<int64_t>(ec) * M + b_out * 128 + lane * 4) =
+                make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+          }
+        }
+      }
+      continue;
+    }
+
+    const uint8_t* w_base = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(ptrs[g]));
+
+    if (cnt == 1) {
+      const float* h_row = h_in + static_cast<int64_t>(c_beg) * K;
+      float4 a0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      float4 a1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      float4 a2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      float4 a3 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      float4 a4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      float4 a5 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      float4 a6 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      float4 a7 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      bool has_any = false;
+
+#pragma unroll 1
+      for (int n0 = ks * 512; n0 < ff_g; n0 += ks_dim * 512) {
+        const int n_rem = min(512, ff_g - n0);
+        int nnz = 0;
+#pragma unroll 1
+        for (int base = 0; base < n_rem; base += 128) {
+          const int off = base + tid;
+          const float act_v = (off < n_rem) ? clamped_relu2(__ldg(h_row + n0 + off), clamp_c) : 0.0f;
+          const bool act = (act_v > 0.0f);
+          const uint32_t bmask = __ballot_sync(0xFFFFFFFFu, act);
+          if (lane == 0) s_warp_cnt[warp] = __popc(bmask);
+          __syncthreads();
+          int w_off = nnz;
+          if (warp >= 1) w_off += s_warp_cnt[0];
+          if (warp >= 2) w_off += s_warp_cnt[1];
+          if (warp >= 3) w_off += s_warp_cnt[2];
+          const int step_tot = s_warp_cnt[0] + s_warp_cnt[1] + s_warp_cnt[2] + s_warp_cnt[3];
+          if (act) {
+            const int pos = w_off + __popc(bmask & ((1u << lane) - 1u));
+            s_nz_idx[pos] = static_cast<uint16_t>(off);
+            s_nz_val[pos] = act_v;
+          }
+          nnz += step_tot;
+          __syncthreads();
+        }
+        if (nnz == 0) continue;
+        has_any = true;
+
+        if (valid_b) {
+#pragma unroll 1
+          for (int k = 0; k < nnz; k += 8) {
+            const int ki = k + ni;
+            if (ki < nnz) {
+              const int n = n0 + static_cast<int>(s_nz_idx[ki]);
+              const uint8_t* blk = w_base + static_cast<int64_t>(n) * nm_row_bytes + b_out_byte_off;
+              float d_w = 0.0f;
+              uint32_t r0 = 0u, r1 = 0u, r2 = 0u, r3 = 0u, h_pk = 0u;
+              m5_nm_load_canon_slice_raw<VTYPE>(blk, q, d_w, r0, r1, r2, r3, h_pk);
+              const float a_s = s_nz_val[ki] * d_w;
+              int st = 0;
+              uint32_t lo = 0u, hi = 0u;
+              m5_nm_decode_step_lut<VTYPE, true>(r0, (VTYPE == kVTQ_T5) ? (h_pk & 0xFFu) : (h_pk & 0xFu),
+                                                 st, lane, s_lut, lo, hi);
+              m5_nm_fma4(lo, a_s, a0);
+              m5_nm_fma4(hi, a_s, a1);
+              m5_nm_decode_step_lut<VTYPE, false>(r1, (VTYPE == kVTQ_T5) ? ((h_pk >> 8) & 0xFFu) : ((h_pk >> 4) & 0xFu),
+                                                  st, lane, s_lut, lo, hi);
+              m5_nm_fma4(lo, a_s, a2);
+              m5_nm_fma4(hi, a_s, a3);
+              m5_nm_decode_step_lut<VTYPE, false>(r2, (VTYPE == kVTQ_T5) ? ((h_pk >> 16) & 0xFFu) : ((h_pk >> 8) & 0xFu),
+                                                  st, lane, s_lut, lo, hi);
+              m5_nm_fma4(lo, a_s, a4);
+              m5_nm_fma4(hi, a_s, a5);
+              m5_nm_decode_step_lut<VTYPE, false>(r3, (VTYPE == kVTQ_T5) ? ((h_pk >> 24) & 0xFFu) : ((h_pk >> 12) & 0xFu),
+                                                  st, lane, s_lut, lo, hi);
+              m5_nm_fma4(lo, a_s, a6);
+              m5_nm_fma4(hi, a_s, a7);
+            }
+          }
+        }
+        __syncthreads();
+      }
+
+      if (has_any) {
+        if (valid_b) {
+          m5_nm_reduce_f4_ni8(a0); m5_nm_reduce_f4_ni8(a1);
+          m5_nm_reduce_f4_ni8(a2); m5_nm_reduce_f4_ni8(a3);
+          m5_nm_reduce_f4_ni8(a4); m5_nm_reduce_f4_ni8(a5);
+          m5_nm_reduce_f4_ni8(a6); m5_nm_reduce_f4_ni8(a7);
+          float* sy = &s_y[warp][0][0];
+          if (ni == 0) {
+            const int b0 = 16 * q;
+            const int b1 = 64 + 16 * q;
+            *reinterpret_cast<float4*>(sy + b0 + 0)  = a0;
+            *reinterpret_cast<float4*>(sy + b0 + 4)  = a1;
+            *reinterpret_cast<float4*>(sy + b0 + 8)  = a2;
+            *reinterpret_cast<float4*>(sy + b0 + 12) = a3;
+            *reinterpret_cast<float4*>(sy + b1 + 0)  = a4;
+            *reinterpret_cast<float4*>(sy + b1 + 4)  = a5;
+            *reinterpret_cast<float4*>(sy + b1 + 8)  = a6;
+            *reinterpret_cast<float4*>(sy + b1 + 12) = a7;
+          }
+          __syncwarp();
+          m5_nm_epilogue_emit_128<AtomicOut>(sy, lane, c_beg, b_out, M, cell_row, cell_w, out);
+        }
+      } else if constexpr (!AtomicOut) {
+        if (valid_b) {
+          *reinterpret_cast<float4*>(out + static_cast<int64_t>(c_beg) * M + b_out * 128 + lane * 4) =
+              make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+      }
+      __syncthreads();
+    } else {
+      // Multi-cell union path (cnt >= 2): tiles of up to 4 cells share 1 HBM2 read per union-active neuron row!
+      for (int c0 = c_beg; c0 < c_end; c0 += 4) {
+        const int nc_blk = min(4, c_end - c0);
+        // Zero s_y[warp][0..nc_blk-1][0..127]
+        if (valid_b) {
+          for (int c = 0; c < nc_blk; ++c) {
+            *reinterpret_cast<float4*>(&s_y[warp][c][lane * 4]) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+          }
+          __syncwarp();
+        }
+        bool has_any = false;
+        const float* hr0 = h_in + static_cast<int64_t>(c0 + 0) * K;
+        const float* hr1 = h_in + static_cast<int64_t>(c0 + (nc_blk > 1 ? 1 : 0)) * K;
+        const float* hr2 = h_in + static_cast<int64_t>(c0 + (nc_blk > 2 ? 2 : 0)) * K;
+        const float* hr3 = h_in + static_cast<int64_t>(c0 + (nc_blk > 3 ? 3 : 0)) * K;
+
+#pragma unroll 1
+        for (int n0 = ks * 256; n0 < ff_g; n0 += ks_dim * 256) {
+          const int n_rem = min(256, ff_g - n0);
+          int nnz = 0;
+#pragma unroll 1
+          for (int base = 0; base < n_rem; base += 128) {
+            const int off = base + tid;
+            float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+            if (off < n_rem) {
+              v0 = clamped_relu2(__ldg(hr0 + n0 + off), clamp_c);
+              if (nc_blk >= 2) v1 = clamped_relu2(__ldg(hr1 + n0 + off), clamp_c);
+              if (nc_blk >= 3) v2 = clamped_relu2(__ldg(hr2 + n0 + off), clamp_c);
+              if (nc_blk >= 4) v3 = clamped_relu2(__ldg(hr3 + n0 + off), clamp_c);
+            }
+            const bool act = (v0 > 0.0f) || (v1 > 0.0f) || (v2 > 0.0f) || (v3 > 0.0f);
+            const uint32_t bmask = __ballot_sync(0xFFFFFFFFu, act);
+            if (lane == 0) s_warp_cnt[warp] = __popc(bmask);
+            __syncthreads();
+            int w_off = nnz;
+            if (warp >= 1) w_off += s_warp_cnt[0];
+            if (warp >= 2) w_off += s_warp_cnt[1];
+            if (warp >= 3) w_off += s_warp_cnt[2];
+            const int step_tot = s_warp_cnt[0] + s_warp_cnt[1] + s_warp_cnt[2] + s_warp_cnt[3];
+            if (act) {
+              const int pos = w_off + __popc(bmask & ((1u << lane) - 1u));
+              s_nz_idx[pos] = static_cast<uint16_t>(off);
+              *reinterpret_cast<float4*>(s_nz_val + pos * 4) = make_float4(v0, v1, v2, v3);
+            }
+            nnz += step_tot;
+            __syncthreads();
+          }
+          if (nnz == 0) continue;
+          has_any = true;
+
+          if (valid_b) {
+            float* sy0 = &s_y[warp][0][0];
+            float* sy1 = &s_y[warp][1][0];
+            float* sy2 = &s_y[warp][2][0];
+            float* sy3 = &s_y[warp][3][0];
+            const int b0 = 16 * q;
+            const int b1 = 64 + 16 * q;
+            if (nc_blk == 1) {
+              // Tail singleton cell in multi-cell group: reuse fast SMEM lane-0 write.
+#pragma unroll 1
+              for (int k = 0; k < nnz; k += 8) {
+                const int ki = k + ni;
+                float as0 = 0.0f;
+                uint32_t lo0 = 0x80808080u, hi0 = 0x80808080u;
+                uint32_t lo1 = 0x80808080u, hi1 = 0x80808080u;
+                uint32_t lo2 = 0x80808080u, hi2 = 0x80808080u;
+                uint32_t lo3 = 0x80808080u, hi3 = 0x80808080u;
+                if (ki < nnz) {
+                  const int n = n0 + static_cast<int>(s_nz_idx[ki]);
+                  const uint8_t* blk = w_base + static_cast<int64_t>(n) * nm_row_bytes + b_out_byte_off;
+                  float d_w = 0.0f;
+                  uint32_t r0 = 0u, r1 = 0u, r2 = 0u, r3 = 0u, h_pk = 0u;
+                  m5_nm_load_canon_slice_raw<VTYPE>(blk, q, d_w, r0, r1, r2, r3, h_pk);
+                  as0 = s_nz_val[ki * 4] * d_w;
+                  int st = 0;
+                  m5_nm_decode_step_lut<VTYPE, true>(r0, (VTYPE == kVTQ_T5) ? (h_pk & 0xFFu) : (h_pk & 0xFu),
+                                                     st, lane, s_lut, lo0, hi0);
+                  m5_nm_decode_step_lut<VTYPE, false>(r1, (VTYPE == kVTQ_T5) ? ((h_pk >> 8) & 0xFFu) : ((h_pk >> 4) & 0xFu),
+                                                      st, lane, s_lut, lo1, hi1);
+                  m5_nm_decode_step_lut<VTYPE, false>(r2, (VTYPE == kVTQ_T5) ? ((h_pk >> 16) & 0xFFu) : ((h_pk >> 8) & 0xFu),
+                                                      st, lane, s_lut, lo2, hi2);
+                  m5_nm_decode_step_lut<VTYPE, false>(r3, (VTYPE == kVTQ_T5) ? ((h_pk >> 24) & 0xFFu) : ((h_pk >> 12) & 0xFu),
+                                                      st, lane, s_lut, lo3, hi3);
+                }
+                const float4 w0l = m5_nm_bytes4_to_f4(lo0), w0h = m5_nm_bytes4_to_f4(hi0);
+                const float4 w1l = m5_nm_bytes4_to_f4(lo1), w1h = m5_nm_bytes4_to_f4(hi1);
+                const float4 w2l = m5_nm_bytes4_to_f4(lo2), w2h = m5_nm_bytes4_to_f4(hi2);
+                const float4 w3l = m5_nm_bytes4_to_f4(lo3), w3h = m5_nm_bytes4_to_f4(hi3);
+                float4 s0 = make_float4(as0 * w0l.x, as0 * w0l.y, as0 * w0l.z, as0 * w0l.w);
+                float4 s1 = make_float4(as0 * w0h.x, as0 * w0h.y, as0 * w0h.z, as0 * w0h.w);
+                float4 s2 = make_float4(as0 * w1l.x, as0 * w1l.y, as0 * w1l.z, as0 * w1l.w);
+                float4 s3 = make_float4(as0 * w1h.x, as0 * w1h.y, as0 * w1h.z, as0 * w1h.w);
+                float4 s4 = make_float4(as0 * w2l.x, as0 * w2l.y, as0 * w2l.z, as0 * w2l.w);
+                float4 s5 = make_float4(as0 * w2h.x, as0 * w2h.y, as0 * w2h.z, as0 * w2h.w);
+                float4 s6 = make_float4(as0 * w3l.x, as0 * w3l.y, as0 * w3l.z, as0 * w3l.w);
+                float4 s7 = make_float4(as0 * w3h.x, as0 * w3h.y, as0 * w3h.z, as0 * w3h.w);
+                m5_nm_reduce_f4_ni8(s0); m5_nm_reduce_f4_ni8(s1);
+                m5_nm_reduce_f4_ni8(s2); m5_nm_reduce_f4_ni8(s3);
+                m5_nm_reduce_f4_ni8(s4); m5_nm_reduce_f4_ni8(s5);
+                m5_nm_reduce_f4_ni8(s6); m5_nm_reduce_f4_ni8(s7);
+                if (ni == 0) {
+                  sy0[b0 + 0] += s0.x; sy0[b0 + 1] += s0.y; sy0[b0 + 2] += s0.z; sy0[b0 + 3] += s0.w;
+                  sy0[b0 + 4] += s1.x; sy0[b0 + 5] += s1.y; sy0[b0 + 6] += s1.z; sy0[b0 + 7] += s1.w;
+                  sy0[b0 + 8] += s2.x; sy0[b0 + 9] += s2.y; sy0[b0 + 10] += s2.z; sy0[b0 + 11] += s2.w;
+                  sy0[b0 + 12] += s3.x; sy0[b0 + 13] += s3.y; sy0[b0 + 14] += s3.z; sy0[b0 + 15] += s3.w;
+                  sy0[b1 + 0] += s4.x; sy0[b1 + 1] += s4.y; sy0[b1 + 2] += s4.z; sy0[b1 + 3] += s4.w;
+                  sy0[b1 + 4] += s5.x; sy0[b1 + 5] += s5.y; sy0[b1 + 6] += s5.z; sy0[b1 + 7] += s5.w;
+                  sy0[b1 + 8] += s6.x; sy0[b1 + 9] += s6.y; sy0[b1 + 10] += s6.z; sy0[b1 + 11] += s6.w;
+                  sy0[b1 + 12] += s7.x; sy0[b1 + 13] += s7.y; sy0[b1 + 14] += s7.z; sy0[b1 + 15] += s7.w;
+                }
+              }
+            } else {
+#pragma unroll 1
+              for (int k = 0; k < nnz; k += 8) {
+                const int ki = k + ni;
+                float as0 = 0.0f, as1 = 0.0f, as2 = 0.0f, as3 = 0.0f;
+                uint32_t r0 = 0u, r1 = 0u, r2 = 0u, r3 = 0u, h_pk = 0u;
+                const bool active_lane = (ki < nnz);
+                if (active_lane) {
+                  const int n = n0 + static_cast<int>(s_nz_idx[ki]);
+                  const uint8_t* blk = w_base + static_cast<int64_t>(n) * nm_row_bytes + b_out_byte_off;
+                  float d_w = 0.0f;
+                  m5_nm_load_canon_slice_raw<VTYPE>(blk, q, d_w, r0, r1, r2, r3, h_pk);
+                  const float4 av = *reinterpret_cast<const float4*>(s_nz_val + ki * 4);
+                  as0 = av.x * d_w;
+                  as1 = av.y * d_w;
+                  as2 = av.z * d_w;
+                  as3 = av.w * d_w;
+                }
+                int st = 0;
+                uint32_t lo = 0x80808080u, hi = 0x80808080u;
+                if (active_lane) {
+                  m5_nm_decode_step_lut<VTYPE, true>(r0, (VTYPE == kVTQ_T5) ? (h_pk & 0xFFu) : (h_pk & 0xFu),
+                                                     st, lane, s_lut, lo, hi);
+                }
+                m5_nm_accum_step_multi(lo, hi, b0 + 0, ni, nc_blk, as0, as1, as2, as3, sy0, sy1, sy2, sy3);
+                lo = 0x80808080u; hi = 0x80808080u;
+                if (active_lane) {
+                  m5_nm_decode_step_lut<VTYPE, false>(r1, (VTYPE == kVTQ_T5) ? ((h_pk >> 8) & 0xFFu) : ((h_pk >> 4) & 0xFu),
+                                                      st, lane, s_lut, lo, hi);
+                }
+                m5_nm_accum_step_multi(lo, hi, b0 + 8, ni, nc_blk, as0, as1, as2, as3, sy0, sy1, sy2, sy3);
+                lo = 0x80808080u; hi = 0x80808080u;
+                if (active_lane) {
+                  m5_nm_decode_step_lut<VTYPE, false>(r2, (VTYPE == kVTQ_T5) ? ((h_pk >> 16) & 0xFFu) : ((h_pk >> 8) & 0xFu),
+                                                      st, lane, s_lut, lo, hi);
+                }
+                m5_nm_accum_step_multi(lo, hi, b1 + 0, ni, nc_blk, as0, as1, as2, as3, sy0, sy1, sy2, sy3);
+                lo = 0x80808080u; hi = 0x80808080u;
+                if (active_lane) {
+                  m5_nm_decode_step_lut<VTYPE, false>(r3, (VTYPE == kVTQ_T5) ? ((h_pk >> 24) & 0xFFu) : ((h_pk >> 12) & 0xFu),
+                                                      st, lane, s_lut, lo, hi);
+                }
+                m5_nm_accum_step_multi(lo, hi, b1 + 8, ni, nc_blk, as0, as1, as2, as3, sy0, sy1, sy2, sy3);
+              }
+            }
+          }
+          __syncthreads();
+        }
+
+        if (has_any) {
+          if (valid_b) {
+            __syncwarp();
+            for (int c = 0; c < nc_blk; ++c) {
+              m5_nm_epilogue_emit_128<AtomicOut>(&s_y[warp][c][0], lane, c0 + c, b_out, M, cell_row, cell_w, out);
+            }
+          }
+        } else if constexpr (!AtomicOut) {
+          if (valid_b) {
+            for (int c = 0; c < nc_blk; ++c) {
+              *reinterpret_cast<float4*>(out + static_cast<int64_t>(c0 + c) * M + b_out * 128 + lane * 4) =
+                  make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+          }
+        }
+        __syncthreads();
+      }
+    }
+  }
+}
+
+template <bool AtomicOut>
+inline void launch_m5_vtq_nm_down_dispatch(int vtype, int ng_max, int K, int M, float clamp_c, int ks,
+                                           cudaStream_t s,
+                                           const uint64_t* ptrs, const int* starts, const int* d_counts,
+                                           const int* cell_row, const float* cell_w,
+                                           const float* h_in, float* out, const int32_t* g_ff = nullptr) {
+  if (ng_max <= 0 || M <= 0 || K <= 0) return;
+  const int nb_out = M >> 7;
+  const int gx = (nb_out + 3) >> 2;
+  const int gy = std::min(ng_max, 128);
+  const int gz = AtomicOut ? std::max(1, ks) : 1;
+  const dim3 grid(static_cast<unsigned>(gx), static_cast<unsigned>(gy), static_cast<unsigned>(gz));
+  switch (vtype) {
+    case vx::quant::vtq::kVTQ_T2:
+      m5_vtq_nm_down_sparse_kernel<vx::quant::vtq::kVTQ_T2, AtomicOut><<<grid, 128, 0, s>>>(
+          ptrs, starts, ng_max, d_counts, cell_row, cell_w, h_in, K, M, clamp_c, out, g_ff);
+      break;
+    case vx::quant::vtq::kVTQ_T2P5:
+      m5_vtq_nm_down_sparse_kernel<vx::quant::vtq::kVTQ_T2P5, AtomicOut><<<grid, 128, 0, s>>>(
+          ptrs, starts, ng_max, d_counts, cell_row, cell_w, h_in, K, M, clamp_c, out, g_ff);
+      break;
+    case vx::quant::vtq::kVTQ_T3:
+      m5_vtq_nm_down_sparse_kernel<vx::quant::vtq::kVTQ_T3, AtomicOut><<<grid, 128, 0, s>>>(
+          ptrs, starts, ng_max, d_counts, cell_row, cell_w, h_in, K, M, clamp_c, out, g_ff);
+      break;
+    case vx::quant::vtq::kVTQ_T3P5:
+      m5_vtq_nm_down_sparse_kernel<vx::quant::vtq::kVTQ_T3P5, AtomicOut><<<grid, 128, 0, s>>>(
+          ptrs, starts, ng_max, d_counts, cell_row, cell_w, h_in, K, M, clamp_c, out, g_ff);
+      break;
+    case vx::quant::vtq::kVTQ_T4:
+      m5_vtq_nm_down_sparse_kernel<vx::quant::vtq::kVTQ_T4, AtomicOut><<<grid, 128, 0, s>>>(
+          ptrs, starts, ng_max, d_counts, cell_row, cell_w, h_in, K, M, clamp_c, out, g_ff);
+      break;
+    case vx::quant::vtq::kVTQ_T5:
+      m5_vtq_nm_down_sparse_kernel<vx::quant::vtq::kVTQ_T5, AtomicOut><<<grid, 128, 0, s>>>(
+          ptrs, starts, ng_max, d_counts, cell_row, cell_w, h_in, K, M, clamp_c, out, g_ff);
+      break;
+    default:
+      ::vx::fail("mistral5: unsupported VTQ_NM routed expert type {} ({})",
+                 ::vx::ggml_type_name(static_cast<uint32_t>(vtype)), vtype);
+  }
+}
+
+inline void launch_m5_vtq_nm_down(int vtype, int ng_max, int K, int M, float clamp_c, bool atomic_out,
+                                  cudaStream_t s, const uint64_t* ptr_down, const int* starts,
+                                  const int* cell_row, const float* cell_w,
+                                  const float* h_in, float* z_out, const int* d_counts = nullptr,
+                                  bool decode_fast = false, const int32_t* g_ff = nullptr) {
+  int ks = 1;
+  if (atomic_out && K >= 1024) {
+    if (decode_fast) ks = (K >= 2048) ? 4 : 2;
+    else if (K >= 2048 && ng_max <= 64) ks = 2;
+  }
+  if (atomic_out) {
+    launch_m5_vtq_nm_down_dispatch<true>(vtype, ng_max, K, M, clamp_c, ks, s,
+                                         ptr_down, starts, d_counts, cell_row, cell_w, h_in, z_out, g_ff);
+  } else {
+    launch_m5_vtq_nm_down_dispatch<false>(vtype, ng_max, K, M, clamp_c, 1, s,
+                                          ptr_down, starts, d_counts, cell_row, cell_w, h_in, z_out, g_ff);
+  }
+}
+
+// Prefill cuBLAS helper #1: Dequantize canonical Neuron-Major W_dn_nm [n_rows, nb_out*128] into rotated FP16
+// scaled by 8.0f in canonical block order [0..127] (ready for cublasGemmEx OP_N/OP_N alpha=0.125f!).
+template <int VTYPE>
+static __global__ void __launch_bounds__(256, 4) m5_vtq_dequant_nm_to_f16_kernel(
+    const uint8_t* __restrict__ w_nm, __half* __restrict__ dst_f16, int n_rows, int nb_out) {
+  using namespace vx::quant::vtq;
+  constexpr int BB = Traits<VTYPE>::kBlockBytes;
+  __shared__ VtqSmemLut<VTYPE> s_lut;
+  const int tid = static_cast<int>(threadIdx.x);
+  init_vtq_smem_lut<VTYPE>(s_lut, tid, 256);
+  __syncthreads();
+
+  const int lane = tid & 31;
+  const int ni = lane >> 2;  // 8 blocks per warp
+  const int q  = lane & 3;   // 4 slices per block
+  const int warp_g = static_cast<int>(blockIdx.x) * 8 + (tid >> 5);
+  const int blk_g = warp_g * 8 + ni;
+  const int total_blks = n_rows * nb_out;
+  if (blk_g >= total_blks) return;
+
+  const uint8_t* blk = w_nm + static_cast<size_t>(blk_g) * BB;
+  float d_w = 0.0f;
+  uint32_t r0 = 0u, r1 = 0u, r2 = 0u, r3 = 0u, h_pk = 0u;
+  m5_nm_load_canon_slice_raw<VTYPE>(blk, q, d_w, r0, r1, r2, r3, h_pk);
+
+  const __half2 d_h2 = __float2half2_rn(d_w * 8.0f);
+  __half* dst_blk = dst_f16 + static_cast<size_t>(blk_g) * 128ULL;
+  int st = 0;
+  uint32_t lo = 0u, hi = 0u;
+  uint32_t a0_u, a1_u, a2_u, a3_u;
+  // Step 0 -> col = 16*q
+  m5_nm_decode_step_lut<VTYPE, true>(r0, (VTYPE == kVTQ_T5) ? (h_pk & 0xFFu) : (h_pk & 0xFu), st, lane, s_lut, lo, hi);
+  bytes4_to_half2x2_0x6000(lo, a0_u, a1_u);
+  bytes4_to_half2x2_0x6000(hi, a2_u, a3_u);
+  {
+    const __half2 h0 = __hmul2(*reinterpret_cast<const __half2*>(&a0_u), d_h2);
+    const __half2 h1 = __hmul2(*reinterpret_cast<const __half2*>(&a1_u), d_h2);
+    const __half2 h2 = __hmul2(*reinterpret_cast<const __half2*>(&a2_u), d_h2);
+    const __half2 h3 = __hmul2(*reinterpret_cast<const __half2*>(&a3_u), d_h2);
+    *reinterpret_cast<uint4*>(dst_blk + 16 * q) = make_uint4(
+        *reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1),
+        *reinterpret_cast<const uint32_t*>(&h2), *reinterpret_cast<const uint32_t*>(&h3));
+  }
+  // Step 1 -> col = 16*q + 8
+  m5_nm_decode_step_lut<VTYPE, false>(r1, (VTYPE == kVTQ_T5) ? ((h_pk >> 8) & 0xFFu) : ((h_pk >> 4) & 0xFu), st, lane, s_lut, lo, hi);
+  bytes4_to_half2x2_0x6000(lo, a0_u, a1_u);
+  bytes4_to_half2x2_0x6000(hi, a2_u, a3_u);
+  {
+    const __half2 h0 = __hmul2(*reinterpret_cast<const __half2*>(&a0_u), d_h2);
+    const __half2 h1 = __hmul2(*reinterpret_cast<const __half2*>(&a1_u), d_h2);
+    const __half2 h2 = __hmul2(*reinterpret_cast<const __half2*>(&a2_u), d_h2);
+    const __half2 h3 = __hmul2(*reinterpret_cast<const __half2*>(&a3_u), d_h2);
+    *reinterpret_cast<uint4*>(dst_blk + 16 * q + 8) = make_uint4(
+        *reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1),
+        *reinterpret_cast<const uint32_t*>(&h2), *reinterpret_cast<const uint32_t*>(&h3));
+  }
+  // Step 2 -> col = 64 + 16*q
+  m5_nm_decode_step_lut<VTYPE, false>(r2, (VTYPE == kVTQ_T5) ? ((h_pk >> 16) & 0xFFu) : ((h_pk >> 8) & 0xFu), st, lane, s_lut, lo, hi);
+  bytes4_to_half2x2_0x6000(lo, a0_u, a1_u);
+  bytes4_to_half2x2_0x6000(hi, a2_u, a3_u);
+  {
+    const __half2 h0 = __hmul2(*reinterpret_cast<const __half2*>(&a0_u), d_h2);
+    const __half2 h1 = __hmul2(*reinterpret_cast<const __half2*>(&a1_u), d_h2);
+    const __half2 h2 = __hmul2(*reinterpret_cast<const __half2*>(&a2_u), d_h2);
+    const __half2 h3 = __hmul2(*reinterpret_cast<const __half2*>(&a3_u), d_h2);
+    *reinterpret_cast<uint4*>(dst_blk + 64 + 16 * q) = make_uint4(
+        *reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1),
+        *reinterpret_cast<const uint32_t*>(&h2), *reinterpret_cast<const uint32_t*>(&h3));
+  }
+  // Step 3 -> col = 64 + 16*q + 8
+  m5_nm_decode_step_lut<VTYPE, false>(r3, (VTYPE == kVTQ_T5) ? ((h_pk >> 24) & 0xFFu) : ((h_pk >> 12) & 0xFu), st, lane, s_lut, lo, hi);
+  bytes4_to_half2x2_0x6000(lo, a0_u, a1_u);
+  bytes4_to_half2x2_0x6000(hi, a2_u, a3_u);
+  {
+    const __half2 h0 = __hmul2(*reinterpret_cast<const __half2*>(&a0_u), d_h2);
+    const __half2 h1 = __hmul2(*reinterpret_cast<const __half2*>(&a1_u), d_h2);
+    const __half2 h2 = __hmul2(*reinterpret_cast<const __half2*>(&a2_u), d_h2);
+    const __half2 h3 = __hmul2(*reinterpret_cast<const __half2*>(&a3_u), d_h2);
+    *reinterpret_cast<uint4*>(dst_blk + 64 + 16 * q + 8) = make_uint4(
+        *reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1),
+        *reinterpret_cast<const uint32_t*>(&h2), *reinterpret_cast<const uint32_t*>(&h3));
+  }
+}
+
+inline void launch_m5_vtq_dequant_nm_to_f16(int vtype, const uint8_t* w_nm, __half* dst_f16,
+                                            int n_rows, int D_lat, cudaStream_t s) {
+  using namespace vx::quant::vtq;
+  if (n_rows <= 0 || D_lat <= 0) return;
+  const int nb_out = D_lat >> 7;
+  const int total_blks = n_rows * nb_out;
+  const unsigned grd = static_cast<unsigned>((total_blks + 63) >> 6);  // 8 warps x 8 blks = 64 blks/CTA
+  switch (vtype) {
+    case kVTQ_T2:   m5_vtq_dequant_nm_to_f16_kernel<kVTQ_T2><<<grd, 256, 0, s>>>(w_nm, dst_f16, n_rows, nb_out); break;
+    case kVTQ_T2P5: m5_vtq_dequant_nm_to_f16_kernel<kVTQ_T2P5><<<grd, 256, 0, s>>>(w_nm, dst_f16, n_rows, nb_out); break;
+    case kVTQ_T3:   m5_vtq_dequant_nm_to_f16_kernel<kVTQ_T3><<<grd, 256, 0, s>>>(w_nm, dst_f16, n_rows, nb_out); break;
+    case kVTQ_T3P5: m5_vtq_dequant_nm_to_f16_kernel<kVTQ_T3P5><<<grd, 256, 0, s>>>(w_nm, dst_f16, n_rows, nb_out); break;
+    case kVTQ_T4:   m5_vtq_dequant_nm_to_f16_kernel<kVTQ_T4><<<grd, 256, 0, s>>>(w_nm, dst_f16, n_rows, nb_out); break;
+    case kVTQ_T5:   m5_vtq_dequant_nm_to_f16_kernel<kVTQ_T5><<<grd, 256, 0, s>>>(w_nm, dst_f16, n_rows, nb_out); break;
+    default:
+      ::vx::fail("mistral5: unsupported VTQ type {} in dequant_nm_to_f16", vtype);
+  }
+}
+
+// Prefill cuBLAS helper #2: Fused clamped_relu2(h_f32[row, 0..ff_e)) -> contiguous FP16 dst[row, 0..ff_e).
+static __global__ void __launch_bounds__(256, 4) m5_vtq_relu2_to_f16_kernel(
+    const float* __restrict__ h_f32, int ld_h, __half* __restrict__ dst_f16,
+    int nc, int ff_e, float clamp_c) {
+  const int row = static_cast<int>(blockIdx.y);
+  if (row >= nc) return;
+  const int c4 = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+  if (c4 >= (ff_e >> 2)) return;
+  const float4 v = __ldg(reinterpret_cast<const float4*>(h_f32 + static_cast<size_t>(row) * ld_h) + c4);
+  const float r0 = fminf(clamped_relu2(v.x, clamp_c), 65504.0f);
+  const float r1 = fminf(clamped_relu2(v.y, clamp_c), 65504.0f);
+  const float r2 = fminf(clamped_relu2(v.z, clamp_c), 65504.0f);
+  const float r3 = fminf(clamped_relu2(v.w, clamp_c), 65504.0f);
+  const __half2 h0 = __floats2half2_rn(r0, r1);
+  const __half2 h1 = __floats2half2_rn(r2, r3);
+  reinterpret_cast<uint2*>(dst_f16 + static_cast<size_t>(row) * ff_e)[c4] =
+      make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+}
+
+inline void launch_m5_vtq_relu2_to_f16(const float* h_f32, int ld_h, __half* dst_f16,
+                                       int nc, int ff_e, float clamp_c, cudaStream_t s) {
+  if (nc <= 0 || ff_e <= 0) return;
+  const dim3 grd(static_cast<unsigned>(((ff_e >> 2) + 255) >> 8), static_cast<unsigned>(nc));
+  m5_vtq_relu2_to_f16_kernel<<<grd, 256, 0, s>>>(h_f32, ld_h, dst_f16, nc, ff_e, clamp_c);
+}
+
+// Prefill cuBLAS helper #3: Fused rot128_2x64_inv_in_reg + weighted atomicAdd scatter [nc, D_lat] -> z_out.
+static __global__ void __launch_bounds__(128, 4) m5_vtq_nm_inv_rot_scatter_weighted_add_f32_kernel(
+    const float* __restrict__ src_rot_f32, const int32_t* __restrict__ cell_rows,
+    const float* __restrict__ cell_w, float* __restrict__ z_out, int nc, int D_lat) {
+  const int row = static_cast<int>(blockIdx.y);
+  if (row >= nc) return;
+  const int nb_out = D_lat >> 7;
+  const int b_out = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
+  if (b_out >= nb_out) return;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int col0 = b_out * 128 + lane * 4;
+  const float4 sv = *reinterpret_cast<const float4*>(
+      src_rot_f32 + static_cast<size_t>(row) * static_cast<size_t>(D_lat) + col0);
+  float v0 = sv.x, v1 = sv.y, v2 = sv.z, v3 = sv.w;
+  m5_rot128_2x64_inv_in_reg(v0, v1, v2, v3, lane);
+  const float w = __ldg(cell_w + row);
+  const int id = __ldg(cell_rows + row);
+  float* dst = z_out + static_cast<size_t>(id) * static_cast<size_t>(D_lat) + col0;
+  atomicAdd(dst + 0, v0 * w);
+  atomicAdd(dst + 1, v1 * w);
+  atomicAdd(dst + 2, v2 * w);
+  atomicAdd(dst + 3, v3 * w);
+}
+
+inline void launch_m5_vtq_nm_inv_rot_scatter_weighted_add_f32(
+    const float* src_rot_f32, const int32_t* cell_rows, const float* cell_w,
+    float* z_out, int nc, int D_lat, cudaStream_t s) {
+  if (nc <= 0 || D_lat <= 0) return;
+  const int nb_out = D_lat >> 7;
+  const dim3 grd(static_cast<unsigned>((nb_out + 3) >> 2), static_cast<unsigned>(nc));
+  m5_vtq_nm_inv_rot_scatter_weighted_add_f32_kernel<<<grd, 128, 0, s>>>(
+      src_rot_f32, cell_rows, cell_w, z_out, nc, D_lat);
+}
+
 }  // namespace vx::mistral5::vtq

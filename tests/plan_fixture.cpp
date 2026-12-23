@@ -21,6 +21,7 @@
 #include "platform/ram_probe.h"
 #include "quant/dequant.h"
 #include "quant/nvfp4.h"
+#include "quant/vtq.h"
 #include "gpu/cublas_loader.h"
 #include "gpu/engine.h"
 #include "core/kv_mode.h"
@@ -14094,6 +14095,232 @@ int main(int argc, char** argv) {
       }
 
       std::puts("PASS 74 Mistral 5 Flash Wave 6C-1 Volta HMMA.884 Q8S & Adaptive MTP Depth (3->5->6->3) verified");
+    }
+    // PASS 75: Mistral 5 Flash Wave 6C-2 (Neuron-Major VTQ_NM W_dn Layout Detection, Zero Inflation, WHT Linearity & CPU MoE Parity)
+    {
+      using namespace vx::mistral5;
+      using namespace vx::quant::vtq;
+
+      // 75A: GGUF KV metadata detection (100% backward compatible), zero byte inflation across all 6 VTQ types, & Split-N KS policy.
+      {
+        check(std::strcmp(kM5VtqWDnLayoutKey, "mistral5.vtq_w_dn_layout") == 0 &&
+                  !m5_is_vtq_w_dn_neuron_major(nullptr) &&
+                  !m5_is_vtq_w_dn_neuron_major("") &&
+                  !m5_is_vtq_w_dn_neuron_major("output_major") &&
+                  !m5_is_vtq_w_dn_neuron_major("NEURON_MAJOR") &&
+                  m5_is_vtq_w_dn_neuron_major(kM5VtqWDnLayoutNeuronMajor),
+              "PASS 75A: VTQ_NM layout detection strictly matches 'neuron_major' and defaults false for legacy GGUFs");
+
+        const int all_vt[6] = {kVTQ_T2, kVTQ_T2P5, kVTQ_T3, kVTQ_T3P5, kVTQ_T4, kVTQ_T5};
+        const int test_ffs[4] = {128, 1024, 2048, 4096};
+        const int test_dl[2] = {768, 1536};
+        for (int vt : all_vt) {
+          const int bb = block_bytes(vt);
+          for (int ff : test_ffs) {
+            for (int dl : test_dl) {
+              const size_t nm_bytes = m5_vtq_nm_down_exp_bytes(bb, ff, dl);
+              const size_t om_bytes = static_cast<size_t>(ff >> 7) * static_cast<size_t>(dl) * static_cast<size_t>(bb);
+              check(nm_bytes > 0ULL && nm_bytes == om_bytes,
+                    "PASS 75A: Neuron-Major VTQ_NM has EXACT 0 B inflation vs standard Output-Major layout");
+            }
+          }
+        }
+        check(m5_vtq_nm_down_exp_bytes(50, 0, 1536) == 0ULL &&
+                  m5_vtq_nm_down_exp_bytes(50, 100, 1536) == 0ULL &&
+                  m5_vtq_nm_choose_ks(4096, 24, false, true) == 1 &&
+                  m5_vtq_nm_choose_ks(4096, 24, true, true) == 4 &&
+                  m5_vtq_nm_choose_ks(1024, 24, true, true) == 2 &&
+                  m5_vtq_nm_choose_ks(4096, 128, true, false) == 1 &&
+                  m5_vtq_nm_choose_ks(4096, 32, true, false) == 2,
+              "PASS 75A: VTQ_NM byte-size guards and Split-N KS policy verified");
+      }
+
+      // 75B: Exact WHT-domain linearity identity across ALL 6 VTQ types (T2..T5), D_lat=1536, 50% ReLU^2 sparsity:
+      //      rot128_2x64_inv(sum_{a_k > 0} a_k * decode_block_rot(w_k)) == sum_{a_k > 0} a_k * dequant_block(w_k).
+      {
+        constexpr int kDLat = 1536;
+        constexpr int kNbOut = kDLat / 128;
+        constexpr int kFf = 256;
+        constexpr float kClamp = 16.0f;
+        uint32_t rng = 0xC0DEC0DEu;
+        auto nxt = [&]() -> uint32_t {
+          rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+          return rng;
+        };
+        std::vector<float> h_raw(kFf, 0.0f);
+        int nnz_cnt = 0;
+        for (int n = 0; n < kFf; ++n) {
+          const float v = (static_cast<float>(static_cast<int>(nxt() & 2047u) - 1024) / 256.0f);
+          h_raw[static_cast<size_t>(n)] = v;
+          if (m5_clamped_relu2_host(v, kClamp) > 0.0f) ++nnz_cnt;
+        }
+        check(nnz_cnt > kFf / 4 && nnz_cnt < (3 * kFf) / 4,
+              "PASS 75B: test activations exhibit ~50% ReLU^2 sparsity");
+
+        const int all_vt[6] = {kVTQ_T2, kVTQ_T2P5, kVTQ_T3, kVTQ_T3P5, kVTQ_T4, kVTQ_T5};
+        auto dec_rot = [](int vt, const uint8_t* blk, float y[128]) {
+          switch (vt) {
+            case kVTQ_T2:   decode_block_rot<kVTQ_T2>(blk, y); break;
+            case kVTQ_T2P5: decode_block_rot<kVTQ_T2P5>(blk, y); break;
+            case kVTQ_T3:   decode_block_rot<kVTQ_T3>(blk, y); break;
+            case kVTQ_T3P5: decode_block_rot<kVTQ_T3P5>(blk, y); break;
+            case kVTQ_T4:   decode_block_rot<kVTQ_T4>(blk, y); break;
+            default:        decode_block_rot<kVTQ_T5>(blk, y); break;
+          }
+        };
+        auto deq_blk = [](int vt, const uint8_t* blk, float y[128]) {
+          switch (vt) {
+            case kVTQ_T2:   dequant_block<kVTQ_T2>(blk, y); break;
+            case kVTQ_T2P5: dequant_block<kVTQ_T2P5>(blk, y); break;
+            case kVTQ_T3:   dequant_block<kVTQ_T3>(blk, y); break;
+            case kVTQ_T3P5: dequant_block<kVTQ_T3P5>(blk, y); break;
+            case kVTQ_T4:   dequant_block<kVTQ_T4>(blk, y); break;
+            default:        dequant_block<kVTQ_T5>(blk, y); break;
+          }
+        };
+
+        double worst_rel = 0.0;
+        for (int vt : all_vt) {
+          const int bb = block_bytes(vt);
+          const size_t row_b = static_cast<size_t>(kNbOut) * static_cast<size_t>(bb);
+          std::vector<uint8_t> w_nm(static_cast<size_t>(kFf) * row_b);
+          for (size_t b = 0; b < static_cast<size_t>(kFf) * kNbOut; ++b) {
+            uint8_t* blk_p = w_nm.data() + b * static_cast<size_t>(bb);
+            const uint16_t dh = m5_f32_to_f16_host(0.005f + 0.002f * static_cast<float>(nxt() & 7u));
+            blk_p[0] = static_cast<uint8_t>(dh & 0xFFu);
+            blk_p[1] = static_cast<uint8_t>(dh >> 8);
+            for (int i = 2; i < bb; ++i) blk_p[i] = static_cast<uint8_t>(nxt() & 0xFFu);
+          }
+
+          std::vector<float> y_wht_epil(kDLat, 0.0f);
+          std::vector<double> y_direct(kDLat, 0.0);
+          for (int bo = 0; bo < kNbOut; ++bo) {
+            float acc_rot[128] = {};
+            for (int n = 0; n < kFf; ++n) {
+              const float a = m5_clamped_relu2_host(h_raw[static_cast<size_t>(n)], kClamp);
+              if (a <= 0.0f) continue;
+              const uint8_t* blk = w_nm.data() + static_cast<size_t>(n) * row_b + static_cast<size_t>(bo) * bb;
+              float wr[128], wd[128];
+              dec_rot(vt, blk, wr);
+              deq_blk(vt, blk, wd);
+              for (int j = 0; j < 128; ++j) {
+                acc_rot[j] += a * wr[j];
+                y_direct[static_cast<size_t>(bo * 128 + j)] += static_cast<double>(a) * static_cast<double>(wd[j]);
+              }
+            }
+            rot128_2x64_inv(acc_rot);
+            std::memcpy(y_wht_epil.data() + bo * 128, acc_rot, 128 * sizeof(float));
+          }
+          double ref_sq = 0.0, diff_sq = 0.0;
+          for (int d = 0; d < kDLat; ++d) {
+            check(std::isfinite(y_wht_epil[static_cast<size_t>(d)]), "PASS 75B: finite output");
+            const double r = y_direct[static_cast<size_t>(d)];
+            ref_sq += r * r;
+            const double e = static_cast<double>(y_wht_epil[static_cast<size_t>(d)]) - r;
+            diff_sq += e * e;
+          }
+          worst_rel = std::max(worst_rel, std::sqrt(diff_sq) / std::sqrt(std::max(1e-24, ref_sq)));
+        }
+        check(worst_rel < 1e-5,
+              "PASS 75B: WHT-domain accumulation + single rot128_2x64_inv epilogue matches direct dequant (< 1e-5) across all 6 VTQ types");
+      }
+
+      // 75C: M5CpuMoePool end-to-end Neuron-Major VTQ_NM parity (both use_i8=false and use_i8=true, ragged ff=256/512, cnt=1,2,4).
+      {
+        constexpr int kDLat = 1536;
+        constexpr int kR = 4;
+        constexpr float kClamp = 16.0f;
+        uint32_t rng = 0x55AA1234u;
+        auto nxt = [&]() -> uint32_t {
+          rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+          return rng;
+        };
+        auto fill_vtq = [&](std::vector<uint8_t>& buf, int vt, int rows, int cols) {
+          const int bb = block_bytes(vt);
+          const size_t n_blks = static_cast<size_t>(rows) * static_cast<size_t>(cols / 128);
+          buf.resize(n_blks * static_cast<size_t>(bb));
+          for (size_t b = 0; b < n_blks; ++b) {
+            uint8_t* blk_p = buf.data() + b * static_cast<size_t>(bb);
+            const uint16_t dh = m5_f32_to_f16_host(0.004f + 0.001f * static_cast<float>(nxt() & 7u));
+            blk_p[0] = static_cast<uint8_t>(dh & 0xFFu);
+            blk_p[1] = static_cast<uint8_t>(dh >> 8);
+            for (int i = 2; i < bb; ++i) blk_p[i] = static_cast<uint8_t>(nxt() & 0xFFu);
+          }
+        };
+
+        std::vector<uint8_t> up0, dn0, up1, dn1;
+        fill_vtq(up0, kVTQ_T3, 256, kDLat);
+        fill_vtq(dn0, kVTQ_T3, 256, kDLat);   // Neuron-Major [ff=256, D_lat=1536]
+        fill_vtq(up1, kVTQ_T4, 512, kDLat);
+        fill_vtq(dn1, kVTQ_T4, 512, kDLat);   // Neuron-Major [ff=512, D_lat=1536]
+
+        std::vector<float> z_in(static_cast<size_t>(kR) * kDLat);
+        for (float& x : z_in) x = static_cast<float>(static_cast<int>(nxt() & 1023u) - 512) / 512.0f;
+
+        const int32_t cell_rows[5] = {0, 1, 2, 0, 3};
+        const float cell_w[5] = {0.4f, 0.3f, 0.5f, 0.25f, 0.6f};
+        const CpuMoeTask tasks[2] = {
+            {up0.data(), dn0.data(), kVTQ_T3, kVTQ_T3, 0, 1, 256, /*w_dn_neuron_major=*/true},
+            {up1.data(), dn1.data(), kVTQ_T4, kVTQ_T4, 1, 5, 512, /*w_dn_neuron_major=*/true},
+        };
+
+        // Exact FP32 reference for up + clamped_relu2 + VTQ_NM down!
+        std::vector<double> ref_z(static_cast<size_t>(kR) * kDLat, 0.0);
+        for (int ti = 0; ti < 2; ++ti) {
+          const auto& tk = tasks[ti];
+          const int ff = tk.exp_ff;
+          const int nb_lat = kDLat / 128;
+          const int bb_u = block_bytes(tk.vtype_up);
+          const int bb_d = block_bytes(tk.vtype_down);
+          for (int c = tk.cell_start; c < tk.cell_end; ++c) {
+            const float* xr = z_in.data() + static_cast<size_t>(cell_rows[c]) * kDLat;
+            double* zr = ref_z.data() + static_cast<size_t>(cell_rows[c]) * kDLat;
+            const double wc = static_cast<double>(cell_w[c]);
+            for (int n = 0; n < ff; ++n) {
+              double h_acc = 0.0;
+              const uint8_t* urow = tk.up_raw + static_cast<size_t>(n) * nb_lat * bb_u;
+              for (int bo = 0; bo < nb_lat; ++bo) {
+                float wu[128];
+                if (tk.vtype_up == kVTQ_T3) dequant_block<kVTQ_T3>(urow + static_cast<size_t>(bo) * bb_u, wu);
+                else dequant_block<kVTQ_T4>(urow + static_cast<size_t>(bo) * bb_u, wu);
+                for (int j = 0; j < 128; ++j) h_acc += static_cast<double>(wu[j]) * static_cast<double>(xr[bo * 128 + j]);
+              }
+              const float a = m5_clamped_relu2_host(static_cast<float>(h_acc), kClamp);
+              if (a <= 0.0f) continue;
+              const double aw = static_cast<double>(a) * wc;
+              const uint8_t* drow = tk.down_raw + static_cast<size_t>(n) * nb_lat * bb_d;
+              for (int bo = 0; bo < nb_lat; ++bo) {
+                float wd[128];
+                if (tk.vtype_down == kVTQ_T3) dequant_block<kVTQ_T3>(drow + static_cast<size_t>(bo) * bb_d, wd);
+                else dequant_block<kVTQ_T4>(drow + static_cast<size_t>(bo) * bb_d, wd);
+                for (int j = 0; j < 128; ++j) zr[bo * 128 + j] += aw * static_cast<double>(wd[j]);
+              }
+            }
+          }
+        }
+
+        M5CpuMoePool pool(-1, 2);
+        std::vector<float> z_f32(static_cast<size_t>(kR) * kDLat, 0.0f);
+        std::vector<float> z_i8(static_cast<size_t>(kR) * kDLat, 0.0f);
+        pool.execute(tasks, 2, cell_rows, cell_w, z_in.data(), kR, kDLat, 0, kClamp, false, true, z_f32.data());
+        pool.execute(tasks, 2, cell_rows, cell_w, z_in.data(), kR, kDLat, 0, kClamp, true, true, z_i8.data());
+
+        double ref_sq = 0.0, d_f32_sq = 0.0, d_i8_sq = 0.0;
+        for (size_t i = 0; i < ref_z.size(); ++i) {
+          check(std::isfinite(z_f32[i]) && std::isfinite(z_i8[i]), "PASS 75C: CPU MoE VTQ_NM outputs finite");
+          ref_sq += ref_z[i] * ref_z[i];
+          const double ef = static_cast<double>(z_f32[i]) - ref_z[i];
+          const double ei = static_cast<double>(z_i8[i]) - ref_z[i];
+          d_f32_sq += ef * ef;
+          d_i8_sq += ei * ei;
+        }
+        const double rel_f32 = std::sqrt(d_f32_sq) / std::sqrt(std::max(1e-24, ref_sq));
+        const double rel_i8 = std::sqrt(d_i8_sq) / std::sqrt(std::max(1e-24, ref_sq));
+        check(rel_f32 < 1e-4 && rel_i8 < 2e-2,
+              "PASS 75C: M5CpuMoePool VTQ_NM matches exact FP32 ref (f32 < 1e-4, i8-up < 2e-2)");
+      }
+
+      std::puts("PASS 75 Mistral 5 Flash Wave 6C-2 Neuron-Major VTQ_NM W_dn layout, WHT linearity & CPU MoE verified");
     }
     std::puts("ALL_PLAN_FIXTURE_PASS: host ledger, planner, registry, and configuration checks verified");
     return 0;

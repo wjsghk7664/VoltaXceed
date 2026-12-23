@@ -120,6 +120,7 @@ struct WorkerModelIndex {
   int D_lat = 0;
   int max_exp_ff = 128;
   float clamp_c = 16.0f;
+  bool w_dn_neuron_major = false;  // Wave 6C-2: GGUF mistral5.vtq_w_dn_layout == "neuron_major"
   M5CheckpointFingerprint checkpoint_fp{};
   std::vector<WorkerLayerMeta> layers;
 };
@@ -137,6 +138,9 @@ bool load_worker_model_index(const std::string& path, WorkerModelIndex* out, std
     out->E = hp.n_expert > 0 ? hp.n_expert : 512;
     out->D_lat = hp.moe_latent_dim > 0 ? hp.moe_latent_dim : hp.n_embd;
     out->clamp_c = static_cast<float>(hp.relu_sqr_clamp);
+    const auto* kv_wdn = out->mf.kv(kM5VtqWDnLayoutKey);
+    out->w_dn_neuron_major =
+        kv_wdn && kv_wdn->type == gguf::ValueType::STRING && m5_is_vtq_w_dn_neuron_major(kv_wdn->s.c_str());
     out->n_moe = 0;
     out->max_exp_ff = 128;
     out->layers.assign(static_cast<size_t>(out->n_layer), WorkerLayerMeta{});
@@ -823,9 +827,9 @@ bool run_m5_aux_worker(const M5AuxWorkerConfig& cfg, std::string* err) {
 
   const std::string fp_hex = format_m5_checkpoint_fingerprint(model.checkpoint_fp);
   std::fprintf(stderr,
-               "[m5-aux-worker] Model: %s (%d layers, %d MoE, E=%d, D_lat=%d, max_exp_ff=%d, clamp_c=%.4g, fp=%s)\n",
+               "[m5-aux-worker] Model: %s (%d layers, %d MoE, E=%d, D_lat=%d, max_exp_ff=%d, clamp_c=%.4g%s, fp=%s)\n",
                cfg.model_path.c_str(), model.n_layer, model.n_moe, model.E, model.D_lat, model.max_exp_ff,
-               static_cast<double>(model.clamp_c), fp_hex.c_str());
+               static_cast<double>(model.clamp_c), model.w_dn_neuron_major ? ", w_dn=vtq-nm" : "", fp_hex.c_str());
   uint64_t total_usable = 0;
   std::vector<uint64_t> startup_usable_per_gpu(devs.size(), 0ULL);
   for (size_t di = 0; di < devs.size(); ++di) {
@@ -1147,7 +1151,11 @@ bool run_m5_aux_worker(const M5AuxWorkerConfig& cfg, std::string* err) {
                     const int nb_dn = it.exp_ff >> 7;
                     const int64_t rs_dn = static_cast<int64_t>(nb_dn) * quant::vtq::block_bytes(lm.vtype_dn);
                     quant::vtq::pack_vtq_matrix_qp(lm.vtype_up, su, rs_up, du, it.exp_ff, nb_up);
-                    quant::vtq::pack_vtq_matrix_qp(lm.vtype_dn, sd, rs_dn, dd, model.D_lat, nb_dn);
+                    if (model.w_dn_neuron_major) {
+                      std::memcpy(dd, sd, static_cast<size_t>(it.dn_bytes));
+                    } else {
+                      quant::vtq::pack_vtq_matrix_qp(lm.vtype_dn, sd, rs_dn, dd, model.D_lat, nb_dn);
+                    }
                   }
                 };
                 if (nt > 1) {
@@ -1637,39 +1645,75 @@ bool run_m5_aux_worker(const M5AuxWorkerConfig& cfg, std::string* err) {
                                                  d_g_ff ? (d_g_ff + k) : nullptr);
                 }
               }
-              kern::launch_m5_moe_vtq_rot_f16(w.d_exp_h, w.d_exp_h_rot_f16, sub_cells, lff, true, model.clamp_c,
-                                              w.stream, nullptr, d_c_nb);
-              if (n_cold > 0) {
-                kern::launch_m5_moe_vtq_down_f16(lm.vtype_dn, n_cold, lff, rm.d_lat, true,
-                                                 w.d_ptrs_dn, w.d_starts, w.d_cell_row, w.d_cell_w,
-                                                 w.d_exp_h_rot_f16, w.d_z_out, w.stream, nullptr, d_g_ff);
-              }
-              for (int k = n_cold; k < sub_ng; ++k) {
-                const int c_off = w.h_starts[mp][k];
-                const int nc = w.h_starts[mp][k + 1] - c_off;
-                const int ff_e = w.h_g_ff[mp][k];
-                const auto* w_dn = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(w.h_ptrs_dn[mp][k]));
-                int done_cells = 0;
-                if (!kern::launch_m5_moe_vtq_cublas_down_f16(
-                        &w.cublas, lm.vtype_dn, w_dn, ff_e, rm.d_lat,
-                        w.d_exp_h_rot_f16 + static_cast<size_t>(c_off) * static_cast<size_t>(lff), lff,
-                        w.d_cell_row + c_off, w.d_cell_w + c_off, nc, w.d_z_out, w.stream, &done_cells)) {
-                  if (done_cells < nc) {
-                    const int32_t* fb_starts = w.d_starts + k;
-                    if (done_cells > 0) {
-                      if (w.cublas.d_fallback_starts) {
-                        kern::launch_m5_set_i32_pair(w.cublas.d_fallback_starts, c_off + done_cells, c_off + nc,
-                                                     w.stream);
-                        fb_starts = w.cublas.d_fallback_starts;
-                      } else {
-                        // Ultra-rare fallback if 8B d_fallback_starts alloc failed: update d_starts[k] safely in-stream.
-                        kern::launch_m5_set_i32_pair(w.d_starts + k, c_off + done_cells, c_off + nc, w.stream);
+              if (model.w_dn_neuron_major) {
+                if (n_cold > 0) {
+                  kern::launch_m5_moe_vtq_nm_down(lm.vtype_dn, n_cold, lff, rm.d_lat, model.clamp_c, true,
+                                                  w.d_ptrs_dn, w.d_starts, w.d_cell_row, w.d_cell_w,
+                                                  w.d_exp_h, w.d_z_out, w.stream, nullptr, false, d_g_ff);
+                }
+                for (int k = n_cold; k < sub_ng; ++k) {
+                  const int c_off = w.h_starts[mp][k];
+                  const int nc = w.h_starts[mp][k + 1] - c_off;
+                  const int ff_e = w.h_g_ff[mp][k];
+                  const auto* w_dn = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(w.h_ptrs_dn[mp][k]));
+                  int done_cells = 0;
+                  if (!kern::launch_m5_moe_vtq_nm_cublas_down_f16(
+                          &w.cublas, lm.vtype_dn, w_dn, ff_e, rm.d_lat,
+                          w.d_exp_h + static_cast<size_t>(c_off) * static_cast<size_t>(lff), lff, model.clamp_c,
+                          w.d_cell_row + c_off, w.d_cell_w + c_off, nc, w.d_z_out, w.stream, &done_cells)) {
+                    if (done_cells < nc) {
+                      const int32_t* fb_starts = w.d_starts + k;
+                      if (done_cells > 0) {
+                        if (w.cublas.d_fallback_starts) {
+                          kern::launch_m5_set_i32_pair(w.cublas.d_fallback_starts, c_off + done_cells, c_off + nc,
+                                                       w.stream);
+                          fb_starts = w.cublas.d_fallback_starts;
+                        } else {
+                          kern::launch_m5_set_i32_pair(w.d_starts + k, c_off + done_cells, c_off + nc, w.stream);
+                        }
                       }
+                      kern::launch_m5_moe_vtq_nm_down(lm.vtype_dn, 1, lff, rm.d_lat, model.clamp_c, true,
+                                                      w.d_ptrs_dn + k, fb_starts, w.d_cell_row, w.d_cell_w,
+                                                      w.d_exp_h, w.d_z_out, w.stream, nullptr, false,
+                                                      d_g_ff ? (d_g_ff + k) : nullptr);
                     }
-                    kern::launch_m5_moe_vtq_down_f16(lm.vtype_dn, 1, lff, rm.d_lat, true,
-                                                     w.d_ptrs_dn + k, fb_starts, w.d_cell_row, w.d_cell_w,
-                                                     w.d_exp_h_rot_f16, w.d_z_out, w.stream, nullptr,
-                                                     d_g_ff ? (d_g_ff + k) : nullptr);
+                  }
+                }
+              } else {
+                kern::launch_m5_moe_vtq_rot_f16(w.d_exp_h, w.d_exp_h_rot_f16, sub_cells, lff, true, model.clamp_c,
+                                                w.stream, nullptr, d_c_nb);
+                if (n_cold > 0) {
+                  kern::launch_m5_moe_vtq_down_f16(lm.vtype_dn, n_cold, lff, rm.d_lat, true,
+                                                   w.d_ptrs_dn, w.d_starts, w.d_cell_row, w.d_cell_w,
+                                                   w.d_exp_h_rot_f16, w.d_z_out, w.stream, nullptr, d_g_ff);
+                }
+                for (int k = n_cold; k < sub_ng; ++k) {
+                  const int c_off = w.h_starts[mp][k];
+                  const int nc = w.h_starts[mp][k + 1] - c_off;
+                  const int ff_e = w.h_g_ff[mp][k];
+                  const auto* w_dn = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(w.h_ptrs_dn[mp][k]));
+                  int done_cells = 0;
+                  if (!kern::launch_m5_moe_vtq_cublas_down_f16(
+                          &w.cublas, lm.vtype_dn, w_dn, ff_e, rm.d_lat,
+                          w.d_exp_h_rot_f16 + static_cast<size_t>(c_off) * static_cast<size_t>(lff), lff,
+                          w.d_cell_row + c_off, w.d_cell_w + c_off, nc, w.d_z_out, w.stream, &done_cells)) {
+                    if (done_cells < nc) {
+                      const int32_t* fb_starts = w.d_starts + k;
+                      if (done_cells > 0) {
+                        if (w.cublas.d_fallback_starts) {
+                          kern::launch_m5_set_i32_pair(w.cublas.d_fallback_starts, c_off + done_cells, c_off + nc,
+                                                       w.stream);
+                          fb_starts = w.cublas.d_fallback_starts;
+                        } else {
+                          // Ultra-rare fallback if 8B d_fallback_starts alloc failed: update d_starts[k] safely in-stream.
+                          kern::launch_m5_set_i32_pair(w.d_starts + k, c_off + done_cells, c_off + nc, w.stream);
+                        }
+                      }
+                      kern::launch_m5_moe_vtq_down_f16(lm.vtype_dn, 1, lff, rm.d_lat, true,
+                                                       w.d_ptrs_dn + k, fb_starts, w.d_cell_row, w.d_cell_w,
+                                                       w.d_exp_h_rot_f16, w.d_z_out, w.stream, nullptr,
+                                                       d_g_ff ? (d_g_ff + k) : nullptr);
+                    }
                   }
                 }
               }
@@ -1677,26 +1721,40 @@ bool run_m5_aux_worker(const M5AuxWorkerConfig& cfg, std::string* err) {
               kern::launch_m5_moe_vtq_up(lm.vtype_up, sub_ng, rm.d_lat, lff, exact_mode,
                                          w.d_ptrs_up, w.d_starts, w.d_cell_row,
                                          z_act, w.d_exp_h, w.stream, nullptr, decode_fast, d_g_ff);
-              const void* h_act = nullptr;
-              if (exact_mode) {
-                kern::launch_m5_moe_vtq_rot_f32(w.d_exp_h, w.d_exp_h_rot, sub_cells, lff, true, model.clamp_c,
-                                                w.stream, nullptr, d_c_nb);
-                h_act = w.d_exp_h_rot;
+              if (model.w_dn_neuron_major) {
+                if (det_reduce) {
+                  kern::launch_m5_moe_vtq_nm_down(lm.vtype_dn, sub_ng, lff, rm.d_lat, model.clamp_c, false,
+                                                  w.d_ptrs_dn, w.d_starts, w.d_cell_row, w.d_cell_w,
+                                                  w.d_exp_h, w.d_exp_cell_out, w.stream, nullptr, decode_fast, d_g_ff);
+                  kern::launch_m5_moe_reduce_cells(w.d_exp_cell_out, w.d_cell_row, sub_cells, rm.R, rm.d_lat,
+                                                   w.d_z_out, w.stream);
+                } else {
+                  kern::launch_m5_moe_vtq_nm_down(lm.vtype_dn, sub_ng, lff, rm.d_lat, model.clamp_c, true,
+                                                  w.d_ptrs_dn, w.d_starts, w.d_cell_row, w.d_cell_w,
+                                                  w.d_exp_h, w.d_z_out, w.stream, nullptr, decode_fast, d_g_ff);
+                }
               } else {
-                kern::launch_m5_moe_vtq_relu2_quant_act(w.d_exp_h, w.d_exp_hq, sub_cells, lff, model.clamp_c,
-                                                        w.stream, nullptr, d_c_nb);
-                h_act = w.d_exp_hq;
-              }
-              if (det_reduce) {
-                kern::launch_m5_moe_vtq_down(lm.vtype_dn, sub_ng, lff, rm.d_lat, exact_mode, false,
-                                             w.d_ptrs_dn, w.d_starts, w.d_cell_row, w.d_cell_w,
-                                             h_act, w.d_exp_cell_out, w.stream, nullptr, decode_fast, d_g_ff);
-                kern::launch_m5_moe_reduce_cells(w.d_exp_cell_out, w.d_cell_row, sub_cells, rm.R, rm.d_lat,
-                                                 w.d_z_out, w.stream);
-              } else {
-                kern::launch_m5_moe_vtq_down(lm.vtype_dn, sub_ng, lff, rm.d_lat, exact_mode, true,
-                                             w.d_ptrs_dn, w.d_starts, w.d_cell_row, w.d_cell_w,
-                                             h_act, w.d_z_out, w.stream, nullptr, decode_fast, d_g_ff);
+                const void* h_act = nullptr;
+                if (exact_mode) {
+                  kern::launch_m5_moe_vtq_rot_f32(w.d_exp_h, w.d_exp_h_rot, sub_cells, lff, true, model.clamp_c,
+                                                  w.stream, nullptr, d_c_nb);
+                  h_act = w.d_exp_h_rot;
+                } else {
+                  kern::launch_m5_moe_vtq_relu2_quant_act(w.d_exp_h, w.d_exp_hq, sub_cells, lff, model.clamp_c,
+                                                          w.stream, nullptr, d_c_nb);
+                  h_act = w.d_exp_hq;
+                }
+                if (det_reduce) {
+                  kern::launch_m5_moe_vtq_down(lm.vtype_dn, sub_ng, lff, rm.d_lat, exact_mode, false,
+                                               w.d_ptrs_dn, w.d_starts, w.d_cell_row, w.d_cell_w,
+                                               h_act, w.d_exp_cell_out, w.stream, nullptr, decode_fast, d_g_ff);
+                  kern::launch_m5_moe_reduce_cells(w.d_exp_cell_out, w.d_cell_row, sub_cells, rm.R, rm.d_lat,
+                                                   w.d_z_out, w.stream);
+                } else {
+                  kern::launch_m5_moe_vtq_down(lm.vtype_dn, sub_ng, lff, rm.d_lat, exact_mode, true,
+                                               w.d_ptrs_dn, w.d_starts, w.d_cell_row, w.d_cell_w,
+                                               h_act, w.d_z_out, w.stream, nullptr, decode_fast, d_g_ff);
+                }
               }
             }
             ce = cudaGetLastError();

@@ -240,6 +240,11 @@ inline std::vector<float> dequant_tensor_f32_host(const gguf::ModelFiles& mf, co
   return out;
 }
 
+inline bool is_gguf_vtq_w_dn_neuron_major(const gguf::ModelFiles& mf) {
+  const auto* kv = mf.kv(kM5VtqWDnLayoutKey);
+  return kv && kv->type == gguf::ValueType::STRING && m5_is_vtq_w_dn_neuron_major(kv->s.c_str());
+}
+
 struct DevMatrix {
   void* ptr = nullptr;
   uint32_t type = 0;
@@ -484,6 +489,7 @@ struct MoeLayerWeights {
 
   int vtype_up = 0;
   int vtype_down = 0;
+  bool w_dn_neuron_major = false;  // Wave 6C-2: W_dn stored as canonical Neuron-Major [F_exp, D_lat/128]
   bool is_ragged = false;
   bool all_live_resident = false;
   bool has_remote = false;
@@ -1616,6 +1622,7 @@ struct Mistral5Engine::Impl {
   std::condition_variable promo_done_cv;
   std::deque<PromoJob> promo_q;
   bool promo_stop = false;
+  bool trunk_w_dn_neuron_major = false;  // Wave 6C-2: trunk GGUF declares mistral5.vtq_w_dn_layout = "neuron_major"
   std::thread promo_thread;
   std::atomic<bool> promo_gpu_recorded[kMaxWorld]{};
   std::atomic<int> promo_err[kMaxWorld]{};

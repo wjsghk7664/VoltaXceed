@@ -1686,13 +1686,14 @@ int run_m5_synthetic_kcheck(int device) {
               cudaMemcpy(dw8, h_w.data(), h_w.size(), cudaMemcpyHostToDevice) == cudaSuccess &&
               cudaMemcpy(dx, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess;
     double fast_l2_rel = 0.0;
+    double fast_r2_l2_rel = 0.0;
     double l2_rel = 0.0;
     double max_rms_rel = 0.0;
     double mx = 0.0;
     double q4_exact_rel = 0.0;
     int nf = 0;
     if (ok) {
-      // 1) Exact KS=1 FP32 Q8S ref; 2) Default fast Planar Q8S FP32 (Split-K + prefetch); 3) Opt-in 15-bit Hi+Lo dp4a.
+      // 1) Exact KS=1 FP32 Q8S ref; 2) Default fast Planar Q8S (R=4 HMMA.884 auto-dispatch + R=2 FP32 GEMV); 3) Opt-in 15-bit Hi+Lo dp4a.
       kern::launch_m5_linear(nullptr, kern::kM5TypeQ8S, dw8, dx, dy_ref, R, M, K, K, M, false, true, true, nullptr, nullptr, false);
       kern::launch_m5_linear(nullptr, kern::kM5TypeQ8S, dw8, dx, dy_fast, R, M, K, K, M, false, false, false, dq8x, nullptr, false);
       kern::launch_m5_linear(nullptr, kern::kM5TypeQ8S, dw8, dx, dy_hilo, R, M, K, K, M, false, false, false, dq8x, nullptr, true);
@@ -1703,7 +1704,7 @@ int run_m5_synthetic_kcheck(int device) {
       const bool lm4_ok = kern::launch_m5_lm_head_q4s_argmax(dw4, dx, R, M, 1000, K, d_bv, d_bi, d_mv4, d_mi4, nullptr);
       ok = lm1_ok && lm4_ok && (cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess);
       if (ok) {
-        std::vector<float> gr(R * M), gf(R * M), gh(R * M), g4(R * M);
+        std::vector<float> gr(R * M), gf(R * M), gf2(2 * M), gh(R * M), g4(R * M);
         std::vector<uint8_t> h_w4(static_cast<size_t>(M) * q4s_row_b);
         float mv1 = 0.0f, mv4[R] = {};
         int32_t mi1 = -1, mi4[R] = {};
@@ -1716,13 +1717,28 @@ int run_m5_synthetic_kcheck(int device) {
              cudaMemcpy(&mi1, d_mi1, sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess &&
              cudaMemcpy(mv4, d_mv4, sizeof(mv4), cudaMemcpyDeviceToHost) == cudaSuccess &&
              cudaMemcpy(mi4, d_mi4, sizeof(mi4), cudaMemcpyDeviceToHost) == cudaSuccess;
+        if (ok) {
+          // Also check R=2 FP32 fast Planar Q8S path (below HMMA R>=3 threshold -> FP32 < 1e-5!).
+          kern::launch_m5_linear(nullptr, kern::kM5TypeQ8S, dw8, dx, dy_fast, 2, M, K, K, M, false, false, false, dq8x, nullptr, false);
+          ok = (cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess &&
+                cudaMemcpy(gf2.data(), dy_fast, gf2.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+        }
         std::vector<double> rd(gr.begin(), gr.end());
         mx = kcheck_max_rel_err(gh, rd, nf);
-        double ref_sq = 0.0, diff_fast_sq = 0.0, diff_hilo_sq = 0.0, diff_q4_sq = 0.0, max_abs_hilo = 0.0;
+        double ref_sq = 0.0, ref2_sq = 0.0, diff_fast_sq = 0.0, diff_fast2_sq = 0.0, diff_hilo_sq = 0.0, diff_q4_sq = 0.0, max_abs_hilo = 0.0;
         int nf4 = 0;
         for (size_t i = 0; i < rd.size(); ++i) {
           const double r = rd[i];
           ref_sq += r * r;
+          if (i < gf2.size()) {
+            ref2_sq += r * r;
+            if (!std::isfinite(gf2[i])) {
+              ++nf4;
+            } else {
+              const double df2 = static_cast<double>(gf2[i]) - r;
+              diff_fast2_sq += df2 * df2;
+            }
+          }
           if (!std::isfinite(gf[i])) {
             ++nf4;
           } else {
@@ -1783,16 +1799,17 @@ int run_m5_synthetic_kcheck(int device) {
         const double ref_l2 = std::sqrt(std::max(1e-12, ref_sq));
         const double ref_rms = std::sqrt(std::max(1e-12, ref_sq / static_cast<double>(rd.size())));
         fast_l2_rel = std::sqrt(diff_fast_sq) / ref_l2;
+        fast_r2_l2_rel = std::sqrt(diff_fast2_sq) / std::sqrt(std::max(1e-12, ref2_sq));
         l2_rel = std::sqrt(diff_hilo_sq) / ref_l2;
         max_rms_rel = max_abs_hilo / ref_rms;
         const double q4_l2_rel = std::sqrt(diff_q4_sq) / ref_l2;
         q4_exact_rel = std::sqrt(q4_err_sq) / std::sqrt(std::max(1e-12, q4_ref_sq));
-        if (!q4_am_ok || q4_l2_rel > 0.15 || q4_exact_rel > 1e-5 || fast_l2_rel > 1e-5) ok = false;
-        std::printf("  [info] m5-rowbar %-46s fast_l2=%.3e hilo_l2=%.3e q4_exact=%.3e q4_l2=%.3e mx=%.3e q4_am=%d\n",
-                    name, fast_l2_rel, l2_rel, q4_exact_rel, q4_l2_rel, mx, q4_am_ok ? 1 : 0);
+        if (!q4_am_ok || q4_l2_rel > 0.15 || q4_exact_rel > 1e-5 || fast_l2_rel > 5e-4 || fast_r2_l2_rel > 1e-5) ok = false;
+        std::printf("  [info] m5-rowbar %-46s fast_r4=%.3e fast_r2=%.3e hilo_l2=%.3e q4_exact=%.3e q4_l2=%.3e mx=%.3e q4_am=%d\n",
+                    name, fast_l2_rel, fast_r2_l2_rel, l2_rel, q4_exact_rel, q4_l2_rel, mx, q4_am_ok ? 1 : 0);
       }
     }
-    report(ok && nf == 0 && fast_l2_rel < 1e-5 && l2_rel < 3e-5 && max_rms_rel < 1e-4 && q4_exact_rel < 1e-5,
+    report(ok && nf == 0 && fast_l2_rel < 5e-4 && fast_r2_l2_rel < 1e-5 && l2_rel < 3e-5 && max_rms_rel < 1e-4 && q4_exact_rel < 1e-5,
            name, std::max(max_rms_rel, q4_exact_rel), nf);
     free_q();
   }
@@ -1926,6 +1943,273 @@ int run_m5_synthetic_kcheck(int device) {
     }
     report(ok && nf == 0 && worst_l2 < 5e-4 && worst_rms < 2e-3, name, worst_l2, nf);
     free_h();
+  }
+
+  // Subtest 13 (Wave 6C-2): Neuron-Major VTQ_NM W_dn fused ReLU^2 50% zero-skip sparse kernel + cuBLAS NM Down!
+  // Verifies VTQ_T3, VTQ_T3P5, VTQ_T4 across D_lat in {1536, 768}, ragged ff_g in {4096, 2048, 4096, 0 (dead)},
+  // cnt in {1 (50% sparse), 2 (~75% union), 4, 1 (dead)}, AtomicOut in {true (KS=4), false (KS=1)}, and cuBLAS nc=64!
+  {
+    const char* name = "VTQ_NM W_dn Sparse ReLU2 + cuBLAS (T3/T3P5/T4)";
+    constexpr int kLff = 4096;
+    constexpr int kNg = 4;
+    constexpr int kR = 4;
+    constexpr int kCells = 8;  // g0:1, g1:2, g2:4, g3:1 (dead ff=0)
+    constexpr float kClampC = 16.0f;
+    const int g_ff_h[kNg] = {4096, 2048, 4096, 0};
+    const int starts_h[kNg + 1] = {0, 1, 3, 7, 8};
+    const int crow_h[kCells] = {0, 1, 2, 0, 1, 2, 3, 3};
+    const float cw_h[kCells] = {0.42f, 0.31f, 0.55f, 0.27f, 0.19f, 0.63f, 0.35f, 0.50f};
+    const int test_vtypes[3] = {quant::vtq::kVTQ_T3, quant::vtq::kVTQ_T3P5, quant::vtq::kVTQ_T4};
+    const int test_dlats[2] = {1536, 768};
+
+    // Generate 50%-sparse ReLU^2 hidden activations h_in [kCells, kLff]: ~50% negative (exact ReLU^2 zero)!
+    std::vector<float> h_in(static_cast<size_t>(kCells) * kLff, 0.0f);
+    for (int c = 0; c < kCells; ++c) {
+      for (int n = 0; n < kLff; ++n) {
+        h_in[static_cast<size_t>(c) * kLff + n] = dist_x(rng) * 3.0f;
+      }
+    }
+
+    auto fill_canon_vtq = [&](std::vector<uint8_t>& buf, int vtype, int ff_e, int d_lat, uint32_t seed) {
+      const int bb = quant::vtq::block_bytes(vtype);
+      const int nb_out = d_lat >> 7;
+      const size_t n_blks = static_cast<size_t>(ff_e) * static_cast<size_t>(nb_out);
+      buf.resize(n_blks * static_cast<size_t>(bb));
+      uint32_t st = seed;
+      auto nx = [&]() -> uint32_t {
+        st ^= st << 13; st ^= st >> 17; st ^= st << 5;
+        return st;
+      };
+      for (size_t b = 0; b < n_blks; ++b) {
+        uint8_t* p = buf.data() + b * static_cast<size_t>(bb);
+        const float d = 0.004f + 0.0015f * static_cast<float>(nx() & 7u);
+        const uint16_t dh = host_f32_to_f16(d);
+        p[0] = static_cast<uint8_t>(dh & 0xFFu);
+        p[1] = static_cast<uint8_t>(dh >> 8);
+        for (int i = 2; i < bb; ++i) p[i] = static_cast<uint8_t>(nx() & 0xFFu);
+      }
+    };
+
+    auto dequant_canon_block_dispatch = [](int vtype, const uint8_t* blk, float y[128]) {
+      switch (vtype) {
+        case quant::vtq::kVTQ_T3:   quant::vtq::dequant_block<quant::vtq::kVTQ_T3>(blk, y); break;
+        case quant::vtq::kVTQ_T3P5: quant::vtq::dequant_block<quant::vtq::kVTQ_T3P5>(blk, y); break;
+        case quant::vtq::kVTQ_T4:   quant::vtq::dequant_block<quant::vtq::kVTQ_T4>(blk, y); break;
+        default: std::memset(y, 0, 128 * sizeof(float)); break;
+      }
+    };
+
+    bool ok = true;
+    double worst_sparse_rel = 0.0;
+    double worst_cublas_rel = 0.0;
+    int nf = 0;
+
+    for (int vi = 0; vi < 3 && ok; ++vi) {
+      const int vt = test_vtypes[vi];
+      const int bb = quant::vtq::block_bytes(vt);
+      const int d_lat = test_dlats[vi == 1 ? 1 : 0];  // T3 & T4 @ D_lat=1536, T3P5 @ D_lat=768 (partial-valid warps!)
+      const int nb_out = d_lat >> 7;
+      const size_t nm_row_b = static_cast<size_t>(nb_out) * static_cast<size_t>(bb);
+
+      std::vector<uint8_t> hw[3];
+      for (int g = 0; g < 3; ++g) {
+        fill_canon_vtq(hw[g], vt, g_ff_h[g], d_lat, 0x9E3779B9u + static_cast<uint32_t>(vi * 17 + g * 131));
+      }
+
+      // Exact host FP32 reference: per-cell output AND row-summed output!
+      std::vector<double> ref_cell(static_cast<size_t>(kCells) * d_lat, 0.0);
+      std::vector<double> ref_row(static_cast<size_t>(kR) * d_lat, 0.0);
+      for (int g = 0; g < kNg; ++g) {
+        const int ff_g = g_ff_h[g];
+        if (ff_g <= 0) continue;
+        for (int ec = starts_h[g]; ec < starts_h[g + 1]; ++ec) {
+          const float* hr = h_in.data() + static_cast<size_t>(ec) * kLff;
+          double* co = ref_cell.data() + static_cast<size_t>(ec) * d_lat;
+          for (int n = 0; n < ff_g; ++n) {
+            const float a = m5_clamped_relu2_host(hr[n], kClampC);
+            if (a <= 0.0f) continue;
+            const uint8_t* wrow = hw[g].data() + static_cast<size_t>(n) * nm_row_b;
+            for (int bo = 0; bo < nb_out; ++bo) {
+              float w128[128];
+              dequant_canon_block_dispatch(vt, wrow + static_cast<size_t>(bo) * bb, w128);
+              for (int j = 0; j < 128; ++j) {
+                co[bo * 128 + j] += static_cast<double>(a) * static_cast<double>(w128[j]);
+              }
+            }
+          }
+          const int rd = crow_h[ec];
+          const double w = static_cast<double>(cw_h[ec]);
+          for (int d = 0; d < d_lat; ++d) {
+            co[d] *= w;
+            ref_row[static_cast<size_t>(rd) * d_lat + d] += co[d];
+          }
+        }
+      }
+
+      uint8_t* dw[3] = {};
+      uint64_t* d_ptrs = nullptr;
+      int32_t *d_starts = nullptr, *d_crow = nullptr, *d_gff = nullptr;
+      float *d_cw = nullptr, *d_hin = nullptr, *d_z_atom = nullptr, *d_z_cell = nullptr;
+      auto free_nm = [&]() {
+        auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+        for (int g = 0; g < 3; ++g) f(dw[g]);
+        f(d_ptrs); f(d_starts); f(d_crow); f(d_gff); f(d_cw); f(d_hin); f(d_z_atom); f(d_z_cell);
+      };
+      ok = cudaMalloc(&dw[0], hw[0].size()) == cudaSuccess &&
+           cudaMalloc(&dw[1], hw[1].size()) == cudaSuccess &&
+           cudaMalloc(&dw[2], hw[2].size()) == cudaSuccess &&
+           cudaMalloc(&d_ptrs, kNg * sizeof(uint64_t)) == cudaSuccess &&
+           cudaMalloc(&d_starts, (kNg + 1) * sizeof(int32_t)) == cudaSuccess &&
+           cudaMalloc(&d_crow, kCells * sizeof(int32_t)) == cudaSuccess &&
+           cudaMalloc(&d_gff, kNg * sizeof(int32_t)) == cudaSuccess &&
+           cudaMalloc(&d_cw, kCells * sizeof(float)) == cudaSuccess &&
+           cudaMalloc(&d_hin, h_in.size() * sizeof(float)) == cudaSuccess &&
+           cudaMalloc(&d_z_atom, static_cast<size_t>(kR) * d_lat * sizeof(float)) == cudaSuccess &&
+           cudaMalloc(&d_z_cell, static_cast<size_t>(kCells) * d_lat * sizeof(float)) == cudaSuccess;
+      uint64_t ptrs_h[kNg] = {
+          static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dw[0])),
+          static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dw[1])),
+          static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dw[2])),
+          0ULL};
+      if (ok) {
+        ok = cudaMemcpy(dw[0], hw[0].data(), hw[0].size(), cudaMemcpyHostToDevice) == cudaSuccess &&
+             cudaMemcpy(dw[1], hw[1].data(), hw[1].size(), cudaMemcpyHostToDevice) == cudaSuccess &&
+             cudaMemcpy(dw[2], hw[2].data(), hw[2].size(), cudaMemcpyHostToDevice) == cudaSuccess &&
+             cudaMemcpy(d_ptrs, ptrs_h, sizeof(ptrs_h), cudaMemcpyHostToDevice) == cudaSuccess &&
+             cudaMemcpy(d_starts, starts_h, sizeof(starts_h), cudaMemcpyHostToDevice) == cudaSuccess &&
+             cudaMemcpy(d_crow, crow_h, sizeof(crow_h), cudaMemcpyHostToDevice) == cudaSuccess &&
+             cudaMemcpy(d_gff, g_ff_h, sizeof(g_ff_h), cudaMemcpyHostToDevice) == cudaSuccess &&
+             cudaMemcpy(d_cw, cw_h, sizeof(cw_h), cudaMemcpyHostToDevice) == cudaSuccess &&
+             cudaMemcpy(d_hin, h_in.data(), h_in.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+             cudaMemset(d_z_atom, 0, static_cast<size_t>(kR) * d_lat * sizeof(float)) == cudaSuccess &&
+             cudaMemset(d_z_cell, 0xCD, static_cast<size_t>(kCells) * d_lat * sizeof(float)) == cudaSuccess;
+      }
+      if (ok) {
+        // 1) AtomicOut=true (KS=4, decode_fast=true)
+        kern::launch_m5_moe_vtq_nm_down(vt, kNg, kLff, d_lat, kClampC, true,
+                                        d_ptrs, d_starts, d_crow, d_cw, d_hin, d_z_atom, nullptr, nullptr, true, d_gff);
+        // 2) AtomicOut=false (KS=1, deterministic cell_out)
+        kern::launch_m5_moe_vtq_nm_down(vt, kNg, kLff, d_lat, kClampC, false,
+                                        d_ptrs, d_starts, d_crow, d_cw, d_hin, d_z_cell, nullptr, nullptr, true, d_gff);
+        ok = (cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess);
+      }
+      if (ok) {
+        std::vector<float> g_atom(static_cast<size_t>(kR) * d_lat);
+        std::vector<float> g_cell(static_cast<size_t>(kCells) * d_lat);
+        ok = cudaMemcpy(g_atom.data(), d_z_atom, g_atom.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+             cudaMemcpy(g_cell.data(), d_z_cell, g_cell.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
+        if (ok) {
+          auto check_vec = [&](const std::vector<float>& got, const std::vector<double>& ref) {
+            double r_sq = 0.0, d_sq = 0.0;
+            for (size_t i = 0; i < got.size(); ++i) {
+              r_sq += ref[i] * ref[i];
+              if (!std::isfinite(got[i])) {
+                ++nf;
+              } else {
+                const double e = static_cast<double>(got[i]) - ref[i];
+                d_sq += e * e;
+              }
+            }
+            worst_sparse_rel = std::max(worst_sparse_rel, std::sqrt(d_sq) / std::sqrt(std::max(1e-24, r_sq)));
+          };
+          check_vec(g_atom, ref_row);
+          check_vec(g_cell, ref_cell);
+          // Dead expert g3 (cell 7) MUST have exact zeros in deterministic cell_out!
+          for (int d = 0; d < d_lat; ++d) {
+            if (g_cell[static_cast<size_t>(7) * d_lat + d] != 0.0f) ok = false;
+          }
+        }
+      }
+
+      // 3) Prefill cuBLAS NM Down test on VTQ_T3 @ D_lat=1536, ff_e=2048, ld_h=4096, nc=64!
+      if (ok && vi == 0) {
+        int cur_dev = 0;
+        (void)cudaGetDevice(&cur_dev);
+        kern::CublasCtx cb{};
+        kern::cublas_init(cb, cur_dev, nullptr);
+        if (cb.usable) {
+          constexpr int kNcCb = 64;
+          constexpr int kRCb = 8;
+          constexpr int kFfCb = 2048;
+          std::vector<float> h_cb(static_cast<size_t>(kNcCb) * kLff, 0.0f);
+          std::vector<int32_t> r_cb(kNcCb);
+          std::vector<float> w_cb(kNcCb);
+          for (int c = 0; c < kNcCb; ++c) {
+            r_cb[c] = c % kRCb;
+            w_cb[c] = 0.15f + 0.05f * static_cast<float>(c & 7);
+            for (int n = 0; n < kFfCb; ++n) h_cb[static_cast<size_t>(c) * kLff + n] = dist_x(rng) * 2.5f;
+          }
+          std::vector<double> ref_cb(static_cast<size_t>(kRCb) * d_lat, 0.0);
+          // Pre-decode hw[1] (ff_e=2048) once for fast host reference
+          std::vector<float> w_dec(static_cast<size_t>(kFfCb) * d_lat);
+          for (int n = 0; n < kFfCb; ++n) {
+            const uint8_t* wrow = hw[1].data() + static_cast<size_t>(n) * nm_row_b;
+            for (int bo = 0; bo < nb_out; ++bo) {
+              dequant_canon_block_dispatch(vt, wrow + static_cast<size_t>(bo) * bb,
+                                           w_dec.data() + static_cast<size_t>(n) * d_lat + bo * 128);
+            }
+          }
+          for (int c = 0; c < kNcCb; ++c) {
+            const float* hr = h_cb.data() + static_cast<size_t>(c) * kLff;
+            double* dst = ref_cb.data() + static_cast<size_t>(r_cb[c]) * d_lat;
+            const double wc = static_cast<double>(w_cb[c]);
+            for (int n = 0; n < kFfCb; ++n) {
+              const float a = m5_clamped_relu2_host(hr[n], kClampC);
+              if (a <= 0.0f) continue;
+              const double aw = static_cast<double>(a) * wc;
+              const float* wn = w_dec.data() + static_cast<size_t>(n) * d_lat;
+              for (int d = 0; d < d_lat; ++d) dst[d] += aw * static_cast<double>(wn[d]);
+            }
+          }
+          float *d_hcb = nullptr, *d_wcb = nullptr, *d_zcb = nullptr;
+          int32_t* d_rcb = nullptr;
+          bool cb_ok = cudaMalloc(&d_hcb, h_cb.size() * sizeof(float)) == cudaSuccess &&
+                       cudaMalloc(&d_rcb, r_cb.size() * sizeof(int32_t)) == cudaSuccess &&
+                       cudaMalloc(&d_wcb, w_cb.size() * sizeof(float)) == cudaSuccess &&
+                       cudaMalloc(&d_zcb, static_cast<size_t>(kRCb) * d_lat * sizeof(float)) == cudaSuccess &&
+                       cudaMemcpy(d_hcb, h_cb.data(), h_cb.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+                       cudaMemcpy(d_rcb, r_cb.data(), r_cb.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess &&
+                       cudaMemcpy(d_wcb, w_cb.data(), w_cb.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+                       cudaMemset(d_zcb, 0, static_cast<size_t>(kRCb) * d_lat * sizeof(float)) == cudaSuccess;
+          if (cb_ok) {
+            int done_c = 0;
+            cb_ok = kern::launch_m5_moe_vtq_nm_cublas_down_f16(
+                        &cb, vt, dw[1], kFfCb, d_lat, d_hcb, kLff, kClampC,
+                        d_rcb, d_wcb, kNcCb, d_zcb, nullptr, &done_c) &&
+                    (done_c == kNcCb) &&
+                    (cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess);
+          }
+          if (cb_ok) {
+            std::vector<float> g_cb(static_cast<size_t>(kRCb) * d_lat);
+            cb_ok = cudaMemcpy(g_cb.data(), d_zcb, g_cb.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
+            if (cb_ok) {
+              double r_sq = 0.0, d_sq = 0.0;
+              for (size_t i = 0; i < g_cb.size(); ++i) {
+                r_sq += ref_cb[i] * ref_cb[i];
+                if (!std::isfinite(g_cb[i])) ++nf;
+                else {
+                  const double e = static_cast<double>(g_cb[i]) - ref_cb[i];
+                  d_sq += e * e;
+                }
+              }
+              worst_cublas_rel = std::sqrt(d_sq) / std::sqrt(std::max(1e-24, r_sq));
+            }
+          }
+          if (d_zcb) (void)cudaFree(d_zcb);
+          if (d_wcb) (void)cudaFree(d_wcb);
+          if (d_rcb) (void)cudaFree(d_rcb);
+          if (d_hcb) (void)cudaFree(d_hcb);
+          if (!cb_ok) ok = false;
+        }
+        kern::cublas_destroy(cb);
+      }
+
+      free_nm();
+    }
+    std::printf("  [info] m5-rowbar %-46s sparse_l2=%.3e cublas_l2=%.3e nonfin=%d\n",
+                name, worst_sparse_rel, worst_cublas_rel, nf);
+    report(ok && nf == 0 && worst_sparse_rel < 1e-4 && worst_cublas_rel < 2e-3,
+           name, std::max(worst_sparse_rel, worst_cublas_rel), nf);
   }
 
   cleanup();
