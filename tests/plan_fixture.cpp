@@ -13608,8 +13608,12 @@ int main(int argc, char** argv) {
           const uint64_t bud = 10000ULL * kMiB;
           const M5LocalOffloadPlan op = plan_m5_local_offload_by_byte_density(items, kLayers, bud, 0.18);
           uint32_t low_picked = 0u, high_picked = 0u;
+          std::vector<uint32_t> off_cnt(static_cast<size_t>(kLayers), 0u);
           for (size_t i = 0; i < items.size(); ++i) {
-            if (!op.static_pick[i]) continue;
+            if (!op.static_pick[i]) {
+              ++off_cnt[static_cast<size_t>(items[i].layer_idx)];
+              continue;
+            }
             if (items[i].layer_idx < kLowLayers) ++low_picked;
             else ++high_picked;
           }
@@ -13625,12 +13629,13 @@ int main(int argc, char** argv) {
                 "PASS 72B-1: Byte-Density strictly increases VRAM hit rate by > +20 pp (+59% rel) vs uniform");
           uint64_t sum_dyn = 0ULL;
           for (int l = 0; l < kLayers; ++l) {
-            sum_dyn += op.layer_dyn_budget[static_cast<size_t>(l)];
-            if (l < kLowLayers) {
-              check(op.layer_dyn_budget[static_cast<size_t>(l)] == 0ULL,
-                    "PASS 72B-1: 100%-resident lower layers receive 0 wasted dynamic cache budget");
+            const size_t lu = static_cast<size_t>(l);
+            sum_dyn += op.layer_dyn_budget[lu];
+            if (off_cnt[lu] == 0u) {
+              check(op.layer_dyn_budget[lu] == 0ULL,
+                    "PASS 72B-1: 100%-resident layers receive 0 wasted dynamic cache budget");
             } else {
-              check(op.layer_dyn_budget[static_cast<size_t>(l)] > 0ULL,
+              check(op.layer_dyn_budget[lu] > 0ULL,
                     "PASS 72B-1: offloaded upper layers receive positive dynamic S3 cache budget");
             }
           }
