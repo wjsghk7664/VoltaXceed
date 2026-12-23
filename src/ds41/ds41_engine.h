@@ -356,30 +356,6 @@ inline Ds41PreKvRetryDecision ds41_step_prekv_cublas_retry(
   return Ds41PreKvRetryDecision::RetryAfterSync;
 }
 
-}  // namespace vx::ds41
-
-#if !defined(VX_DS41_VISION_GRID_ONLY)
-
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
-
-#include <array>
-#include <filesystem>
-#include <functional>
-#include <memory>
-#include <string>
-#include <vector>
-
-#include "ds41/ds41_config.h"
-#include "ds41/ds41_engram.h"
-#include "ds41/ds41_expert_pool.h"
-#include "ds41/ds41_kernels.cuh"
-#include "ds41/ds41_remote_pp.h"
-#include "ds41/ds41_remote_aux.h"
-#include "ds41/vxds_format.h"
-
-namespace vx::ds41 {
-
 // General M<=16 Speculative Tree (linear chain is exact special case parent[u] = u - 1, is_tree = false)
 struct SpecTree {
   int M = 1;
@@ -407,10 +383,33 @@ struct SpecTree {
     anc_mask[0] = 1u;
     for (int i = 1; i < M; ++i) {
       const int p = static_cast<int>(parent[i]);
-      depth[i] = static_cast<int8_t>(depth[p] + 1);
-      anc_mask[i] = static_cast<uint16_t>(anc_mask[p] | (1u << i));
-      if (p != i - 1) is_tree = true;
+      if (p < 0 || p >= i) {
+        parent[i] = -1;
+        depth[i] = 0;
+        anc_mask[i] = static_cast<uint16_t>(1u << i);
+        is_tree = true;
+      } else {
+        depth[i] = static_cast<int8_t>(depth[p] + 1);
+        anc_mask[i] = static_cast<uint16_t>(anc_mask[p] | (1u << i));
+        if (p != i - 1) is_tree = true;
+      }
     }
+  }
+
+  // Wave 6A: Pad tree M -> {4, 8, 12, 16} with isolated dummy nodes (`parent=-1`, `anc_mask=1<<u`)
+  // so real nodes never attend to dummies and verification / KV commit strictly ignore them.
+  void pad_to_graph_bucket(float* draft_conf = nullptr) {
+    const int target = ds41_graph_tree_bucket_m(M);
+    if (M <= 1 || target <= M || target > Config::kMaxSpecWindow) return;
+    for (int u = M; u < target; ++u) {
+      tok[u] = tok[0];
+      parent[u] = -1;
+      depth[u] = 0;
+      anc_mask[u] = static_cast<uint16_t>(1u << u);
+      if (draft_conf && u > 0) draft_conf[u - 1] = -1e9f;
+    }
+    M = target;
+    is_tree = true;
   }
 
   int max_depth() const {
@@ -430,6 +429,30 @@ struct SpecTree {
     return packed;
   }
 };
+
+}  // namespace vx::ds41
+
+#if !defined(VX_DS41_VISION_GRID_ONLY)
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <array>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "ds41/ds41_config.h"
+#include "ds41/ds41_engram.h"
+#include "ds41/ds41_expert_pool.h"
+#include "ds41/ds41_kernels.cuh"
+#include "ds41/ds41_remote_pp.h"
+#include "ds41/ds41_remote_aux.h"
+#include "ds41/vxds_format.h"
+
+namespace vx::ds41 {
 
 // ---- 32L ViT Vision Tower + 3x3 Aligner ----
 class VisionEngine {
@@ -901,6 +924,8 @@ struct DecoderStepProfile {
   float layers_ms = 0.0f;
   float head_ms = 0.0f;
   float dspark_ms = 0.0f;
+  uint32_t worker_graph_hits = 0u;
+  uint32_t worker_graph_misses = 0u;
 };
 
 struct PipelineConfig {
@@ -1085,6 +1110,13 @@ class Ds41StagePipeline {
   DType expert_dtype() const { return expert_dtype_; }
   SourceFormat source_format() const { return shard_.source_format(); }
   VisionEngine* vision() { return vision_.get(); }
+  void set_micro_prof_enabled(bool en) {
+    micro_prof_enabled_ = en;
+    micro_prof_.reset(en);
+  }
+  const Ds41MicroProfiler& micro_prof() const { return micro_prof_; }
+  uint64_t total_graph_hits() const { return total_graph_hits_; }
+  uint64_t total_graph_misses() const { return total_graph_misses_; }
   ExpertCacheStats aggregate_cache_stats() const;
   double vram_residency_ratio() const;
   std::string topology_summary() const;
@@ -1108,6 +1140,7 @@ class Ds41StagePipeline {
     cudaEvent_t stage_done_ev = nullptr;
     bool all_vram_gpu_moe = false;
     bool gpu_moe_tables_bound = false;
+    bool runtime_prewarmed = false;
     DType uniform_vram_dtype = DType::MXFP4_BLK32;
     std::vector<std::array<DType, 2>> layer_tier_dtypes;
     std::vector<uint8_t> layer_num_tiers;
@@ -1329,6 +1362,8 @@ class Ds41StagePipeline {
       cudaGraphExec_t exec = nullptr;
     };
     std::vector<Tp1LayerGraphEntry> tp1_layer_graphs;
+    std::vector<Tp1LayerGraphEntry> tp1_pre_moe_graphs;
+    std::vector<Tp1LayerGraphEntry> tp1_moe_post_graphs;
   };
 
   struct LocalAuxGpu {
@@ -1388,7 +1423,7 @@ class Ds41StagePipeline {
                       bool defer_expert_pool = false);
   uint64_t vision_runtime_reserve_bytes(int dev) const;
   uint64_t super_chunk_stage_reserve_bytes() const;
-  uint64_t compute_stage_reserve_bytes(int dev = -1) const;
+  uint64_t compute_stage_reserve_bytes(int dev = -1, bool runtime_prewarmed = false) const;
   uint64_t compute_stage_vram_budget(const StageGpu& st) const;
   uint64_t compute_aux_vram_budget(const LocalAuxGpu& aux, size_t max_slab_bytes) const;
   bool handle_dspark_load_failure(DsparkLoadError err_kind, const std::string& ds_err,
@@ -1416,6 +1451,8 @@ class Ds41StagePipeline {
   void invalidate_all_graphs();
   cudaError_t prepare_coll_gate_wrap(uint32_t* out_next_cand);
   cudaError_t next_coll_gen(uint32_t* out_gen);
+  cudaError_t prepare_pre_coll_gate_wrap(uint32_t* out_next_cand);
+  cudaError_t next_pre_coll_gen(uint32_t* out_gen);
   cudaError_t ensure_ll8_headroom(uint32_t need_flags);
   void recover_after_partial_launch_failure();
   void run_l20_kv_proj_on_stage(StageGpu& st, DenseLayerDev& ly, int seqlen,
@@ -1496,6 +1533,9 @@ class Ds41StagePipeline {
     uint16_t* x_fp16 = nullptr;                // [cap * 4 * kDim] (reused as [cap * kDim] emb_fp16 on stage 0)
     float* pre_mix = nullptr;                  // [cap * 4]
     uint16_t* eng_f16[2] = {nullptr, nullptr}; // [cap * EngramHostRuntime::kOutDim] each
+    uint16_t* comp_kv = nullptr;               // [cap * kHeadDim] pinned CSA2 compressed KV handoff
+    uint16_t* idx_k = nullptr;                 // [cap * kIndexHeadDim] pinned CSA2 index K handoff
+    int32_t* topk_idxs = nullptr;              // [cap * kIndexTopK] pinned CSA2 topk handoff
   };
   std::vector<PpPinSlot> pp_pin_pool_;
   int pp_pin_pool_cap_ = 0;
@@ -1520,6 +1560,7 @@ class Ds41StagePipeline {
   bool ll8_enabled_ = false;
   bool ll16_enabled_ = true;
   bool ll128_enabled_ = false;
+  bool pre_ll16_enabled_ = false;
   Ds41CollectiveMode collective_mode_ = Ds41CollectiveMode::Ll16;
   bool cuda_graph_enabled_ = true;
   bool split_graphs_enabled_ = false;
@@ -1527,11 +1568,18 @@ class Ds41StagePipeline {
   Ds41CollLaunchGate* h_coll_gate_ = nullptr;
   uint64_t* d_coll_gate_[4] = {nullptr, nullptr, nullptr, nullptr};
   uint32_t coll_gate_gen_ = 0u;
+  Ds41CollLaunchGate* h_pre_coll_gate_ = nullptr;
+  uint64_t* d_pre_coll_gate_[2] = {nullptr, nullptr};
+  uint32_t pre_coll_gate_gen_ = 0u;
   bool coll_launch_aborted_ = false;
   bool pipeline_poisoned_ = false;
   uint32_t ll8_flag_ = 0;
   int ll8_slot_ = 0;
+  uint32_t pre_ll8_flag_ = 0;
+  int pre_ll8_slot_ = 0;
   int aux_ring_slot_ = 0;
+  uint64_t total_graph_hits_ = 0ULL;
+  uint64_t total_graph_misses_ = 0ULL;
   double decode_acc_ema_ = 4.5;
   uint64_t decode_acc_steps_ = 0;
   int base_tree_max_m_ = 8;

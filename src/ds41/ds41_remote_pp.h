@@ -63,6 +63,7 @@ inline constexpr uint32_t kPpLoadFlagCedMin         = 1u << 4;
 inline constexpr uint32_t kPpLoadFlagW2Q8           = 1u << 5;
 inline constexpr uint32_t kPpLoadFlagOverlayFitVram = 1u << 6;
 inline constexpr uint32_t kPpLoadFlagTailSkipRenorm = 1u << 7;
+inline constexpr uint32_t kPpLoadFlagEnableProfile  = 1u << 8;  // Wave 6A: Forward VXDS_PROFILE=1 to remote PP worker
 
 // PpLoadAckMsg::flags
 inline constexpr uint32_t kPpAckFlagHasDspark  = 1u << 0;
@@ -221,9 +222,11 @@ struct alignas(8) PpForwardRespMsg {
   uint64_t worker_vram_hits = 0ULL;
   uint64_t worker_ram_h2d_misses = 0ULL;
   uint64_t worker_ram_cpu_misses = 0ULL;
+  uint32_t worker_graph_hits = 0u;
+  uint32_t worker_graph_misses = 0u;
   uint64_t err_bytes = 0ULL;
 };
-static_assert(sizeof(PpForwardRespMsg) == 320, "PpForwardRespMsg must be 320 bytes");
+static_assert(sizeof(PpForwardRespMsg) == 328, "PpForwardRespMsg must be 328 bytes");
 
 struct alignas(8) PpCommitReqMsg {
   int32_t start_pos = 0;

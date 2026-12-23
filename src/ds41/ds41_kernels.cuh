@@ -33,7 +33,7 @@ void launch_apply_rope_f16_dev(__half* x, const float* cos_tbl, const float* sin
                                int M, int H, int head_dim, int rope_dim,
                                const int* d_start_pos, int start_pos_add, int pos_stride, bool inverse,
                                cudaStream_t stream, const uint64_t* d_pos_offs_packed = nullptr,
-                               bool use_pos_offs = false);
+                               bool use_pos_offs = false, const int* d_active_m = nullptr);
 
 // Simulated FP8 / FP4 activation quant-dequant in-place (exact match to training/reference KV & indexer)
 void launch_act_quant_fp8_inplace(__half* x, int M, int N, cudaStream_t stream);
@@ -206,7 +206,8 @@ void launch_window_kv_update(const __half* kv_in, __half* window_kv_cache,
 
 void launch_window_kv_update_dev(const __half* kv_in, __half* window_kv_cache,
                                  int32_t* window_idxs, int seqlen, const int* d_start_pos,
-                                 int window_size, int head_dim, cudaStream_t stream);
+                                 int window_size, int head_dim, cudaStream_t stream,
+                                 const int* d_seqlen = nullptr);
 
 void launch_csa2_compress_r2_pool(const float* kv_f32, const float* sc_f32, const float* norm_w,
                                   float* kv_state, float* score_state,
@@ -214,6 +215,20 @@ void launch_csa2_compress_r2_pool(const float* kv_f32, const float* sc_f32, cons
                                   __half* out_latent,
                                   int seqlen, int start_pos, int head_dim,
                                   float norm_eps, cudaStream_t stream);
+
+void launch_csa2_compress_r2_pool_dev(const float* kv_f32, const float* sc_f32, const float* norm_w,
+                                      float* kv_state, float* score_state,
+                                      float* kv_hist, float* sc_hist,
+                                      __half* out_latent,
+                                      int seqlen, const int* d_start_pos, int head_dim,
+                                      float norm_eps, cudaStream_t stream);
+
+void launch_copy_rows_f16_dst_off_dev(const __half* src, __half* dst_base,
+                                      int max_rows, const int* d_n_rows, const int* d_dst_row_off,
+                                      int row_elems, cudaStream_t stream);
+
+void launch_reduce_moe_slots_f32(const float* det_y_slots, float* y_accum,
+                                 int M, int topk, int dim, cudaStream_t stream);
 
 void launch_csa2_indexer_score(const __half* q_idx, const __half* k_cache, const float* weights,
                                const uint8_t* candidate_mask, float* scores_out,
@@ -269,7 +284,8 @@ bool launch_moe_expert_prequant_sm70(const int32_t* tok_ids, const float* tok_we
                                      int n_tok, const uint8_t* packed_slab, DType expert_dtype,
                                      float* y_accum, float* scratch_inter,
                                      int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
-                                     int layer_M, bool strict_lossless);
+                                     int layer_M, bool strict_lossless,
+                                     const int32_t* down_tok_ids = nullptr);
 
 struct HotExpertTask {
   const uint8_t* slab;
@@ -284,7 +300,8 @@ bool launch_moe_experts_batched_sm70(const __half* x_all, const int32_t* tok_ids
                                      int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
                                      int total_inter_rows, int M_prequant,
                                      int w2_q8_override, int layer_M,
-                                     int vtq_prefill_f16_override, bool strict_lossless);
+                                     int vtq_prefill_f16_override, bool strict_lossless,
+                                     const int32_t* down_tok_ids = nullptr);
 
 // Native Volta sm_70 VTQ_T2..T5 (Pre-Swizzled [M=8 x K=128] Quadpair, dp4a + 0x6000 HMMA.884) expert dispatchers:
 bool launch_moe_prequant_x_vtq_sm70(const __half* x_all, int M, int dim, cudaStream_t stream,
@@ -303,14 +320,16 @@ bool launch_moe_expert_prequant_vtq_sm70(const int32_t* tok_ids, const float* to
                                          float* y_accum, float* scratch_inter,
                                          int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
                                          int layer_M, int vtq_cublas_min_override,
-                                         int vtq_prefill_f16_override, bool strict_lossless);
+                                         int vtq_prefill_f16_override, bool strict_lossless,
+                                         const int32_t* down_tok_ids = nullptr);
 
 bool launch_moe_experts_batched_vtq_sm70(const __half* x_all, const int32_t* tok_ids, const float* tok_weights,
                                          const HotExpertTask* tasks_dev, int n_tasks, int max_n_tok,
                                          DType expert_dtype, float* y_accum, float* scratch_inter,
                                          int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
                                          int total_inter_rows, int M_prequant, int layer_M,
-                                         int vtq_prefill_f16_override, bool strict_lossless);
+                                         int vtq_prefill_f16_override, bool strict_lossless,
+                                         const int32_t* down_tok_ids = nullptr);
 
 // Minimum token count per VTQ expert (`nt`) to accelerate via VTQ -> FP16 -> cublasGemmEx Tensor Core (0 disables).
 int vtq_cublas_min_nt();
@@ -334,7 +353,8 @@ bool preallocate_dev_q8_scratch_for_step(int dev, size_t need_x_blks, size_t nee
 bool preallocate_dev_vtq_scratch_for_step(int dev, size_t need_x_blks, size_t need_mid_blks,
                                           size_t need_x_f16_blks, size_t need_mid_f16_blks,
                                           bool need_top2, bool strict_f16_required);
-bool preallocate_ds41_cublas_lease(int dev, cudaStream_t stream, bool need_w_scratch);
+bool preallocate_ds41_cublas_lease(int dev, cudaStream_t stream, bool need_w_scratch,
+                                   bool small_w_scratch = false);
 bool ds41_cublas_available();
 // Codex R10 P0-2 + R11 P2: Force eager CUDA 12.9 module loading (`cudaFuncGetAttributes`) of all gated
 // LL8/LL16/LL128 collective kernels on `dev` at init time, returning first non-cudaSuccess error if any.
@@ -560,6 +580,39 @@ void launch_ll16_allreduce_f32_4_mhc_post_devflag(
     ExtraF32Ptrs extra_multi = {},
     const uint64_t* d_coll_gate = nullptr, const uint32_t* d_coll_gen = nullptr);
 
+// Wave 6A: 2-Rank Bit-Exact 0-ULP LL16 Dual-u64 Collective for PreTp2 (L0..7) CUDA Graphs (strict IOMMU P2P-guarded).
+void launch_ll16_allreduce_f16_2_mhc_post(
+    int my_rank, const __half* local_src, uint4* const peer_ll16[2],
+    int slot_idx, uint32_t flag_val,
+    const __half* residual, const float* post, const float* comb,
+    __half* y, int M, int D, cudaStream_t stream,
+    const uint64_t* d_coll_gate = nullptr, uint32_t coll_gen = 0u);
+
+void launch_ll16_allreduce_f32_2_mhc_post(
+    int my_rank, const float* local_src, uint4* const peer_ll16[2],
+    int slot_idx, uint32_t flag_val,
+    const __half* residual, const float* post, const float* comb,
+    __half* y, int M, int D, cudaStream_t stream,
+    const float* extra_f32 = nullptr,
+    ExtraF32Ptrs extra_multi = {},
+    const uint64_t* d_coll_gate = nullptr, uint32_t coll_gen = 0u);
+
+void launch_ll16_allreduce_f16_2_mhc_post_devflag(
+    int my_rank, const __half* local_src, uint4* const peer_ll16[2],
+    const uint32_t* d_flag_val, uint32_t flag_add,
+    const __half* residual, const float* post, const float* comb,
+    __half* y, int M, int D, cudaStream_t stream,
+    const uint64_t* d_coll_gate = nullptr, const uint32_t* d_coll_gen = nullptr);
+
+void launch_ll16_allreduce_f32_2_mhc_post_devflag(
+    int my_rank, const float* local_src, uint4* const peer_ll16[2],
+    const uint32_t* d_flag_val, uint32_t flag_add,
+    const __half* residual, const float* post, const float* comb,
+    __half* y, int M, int D, cudaStream_t stream,
+    const float* extra_f32 = nullptr,
+    ExtraF32Ptrs extra_multi = {},
+    const uint64_t* d_coll_gate = nullptr, const uint32_t* d_coll_gen = nullptr);
+
 void launch_ll8_allreduce_f16_4_mhc_post_devflag(
     int my_rank, const __half* local_src, uint2* const peer_ll8[4],
     const uint32_t* d_flag_val, uint32_t flag_add,
@@ -666,6 +719,7 @@ struct DsparkGraphArgs {
   int32_t last_pos;
   int32_t actual_seed_pos;
   int32_t total_k;
+  int32_t seed_take;
   uint32_t ll_attn_flags[Config::kNumMtpLayers];
   uint32_t ll_ffn_flags[Config::kNumMtpLayers];
   uint32_t top4z_flag_base;
@@ -682,13 +736,17 @@ struct BackboneLayerGraphArgs {
   int32_t total_topk;
   int32_t topk_delta;
   int32_t max_depth;
+  int32_t prev_comp;
+  int32_t prev_comp_pos;
+  int32_t new_comp;
   uint32_t ll_attn_flag;
   uint32_t ll_ffn_flag;  // Keep adjacent to `coll_gen` for single 8-byte Zero-Cold H2D copy!
   uint32_t coll_gen;
-  uint32_t reserved0;
   uint64_t pos_offs_packed;
+  uint64_t comp_rope_offs;
   TreeWindowMeta twm;
   TreeIndexerMeta idxm;
+  TreeCompR2Meta r2m;
 };
 
 void launch_window_kv_gather_and_idxs_tree(const __half* kv_in, const __half* window_kv_cache,
@@ -710,6 +768,17 @@ void launch_csa2_compress_r2_tree(const float* kv_f32, const float* sc_f32, cons
                                   float* comp_spec_kv, float* comp_spec_sc,
                                   __half* out_latent, TreeCompR2Meta meta,
                                   int M, int head_dim, float norm_eps, cudaStream_t stream);
+
+void launch_csa2_compress_r2_tree_dev(const float* kv_f32, const float* sc_f32, const float* norm_w,
+                                      const float* kv_state, const float* score_state,
+                                      float* comp_spec_kv, float* comp_spec_sc,
+                                      __half* out_latent, const BackboneLayerGraphArgs* d_args,
+                                      int M, int head_dim, float norm_eps, cudaStream_t stream);
+
+void launch_csa2_select_candidates_dev(const float* scores, uint8_t* candidate_mask,
+                                       int seqlen, const BackboneLayerGraphArgs* d_args,
+                                       int compress_ratio, int topk_blocks, int block_size,
+                                       bool use_tree, cudaStream_t stream);
 
 void launch_csa2_commit_tree_kv(__half* compress_kv, __half* index_k,
                                 TreeCommitMeta kv_meta, int prev_comp, int head_dim, int idx_dim,

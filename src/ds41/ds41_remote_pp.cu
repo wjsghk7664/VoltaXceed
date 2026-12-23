@@ -57,6 +57,7 @@ inline void spec_tree_from_wire(const SpecTreeWire& w, SpecTree* t) {
     t->parent[i] = w.parent[i];
     t->depth[i] = w.depth[i];
   }
+  if (t->M > 0) t->finalize_masks();
 }
 
 inline bool send_load_ack(QsfpLink& link, const PpLoadAckMsg& ack, const std::string& detail, std::string* err) {
@@ -314,7 +315,8 @@ bool RemotePpClient::load_remote_stage(const PipelineConfig& master_cfg, int l_s
                 (master_cfg.ced_min ? kPpLoadFlagCedMin : 0u) |
                 (master_cfg.w2_q8 ? kPpLoadFlagW2Q8 : 0u) |
                 (overlay_fit_vram ? kPpLoadFlagOverlayFitVram : 0u) |
-                (master_cfg.tail_skip_renorm ? kPpLoadFlagTailSkipRenorm : 0u);
+                (master_cfg.tail_skip_renorm ? kPpLoadFlagTailSkipRenorm : 0u) |
+                (vxds_profile_enabled() ? kPpLoadFlagEnableProfile : 0u);
   begin.source_format = static_cast<uint32_t>(core_shard.source_format());
   begin.expert_dtype = static_cast<uint32_t>(primary_dt);
   begin.pf_far_topk = master_cfg.pf_far_topk;
@@ -612,6 +614,8 @@ bool RemotePpClient::forward_step(const uint16_t* x_fp16, size_t x_elems,
     out_prof->layers_ms = resp.layers_ms;
     out_prof->head_ms = resp.head_ms;
     out_prof->dspark_ms = resp.dspark_ms;
+    out_prof->worker_graph_hits = resp.worker_graph_hits;
+    out_prof->worker_graph_misses = resp.worker_graph_misses;
   }
 
   const double rtt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -930,6 +934,8 @@ bool RemotePpClient::recv_prefill_mb_final(int32_t* out_n_accepted,
     out_prof->layers_ms = resp.layers_ms;
     out_prof->head_ms = resp.head_ms;
     out_prof->dspark_ms = resp.dspark_ms;
+    out_prof->worker_graph_hits = resp.worker_graph_hits;
+    out_prof->worker_graph_misses = resp.worker_graph_misses;
   }
   {
     std::lock_guard<std::mutex> lk(impl_->stats_mu);
@@ -1012,8 +1018,22 @@ bool run_remote_pp_worker(const RemotePpWorkerConfig& cfg, std::string* err) {
     Ds41StagePipeline pipe;
     bool pipe_ready = false;
     bool pp_wave_failed = false;
+    bool worker_prof_enabled = vxds_profile_enabled();
     std::string pp_wave_err;
     ExpertCacheStats prev_cache{};
+    uint64_t prev_graph_hits = 0ULL;
+    uint64_t prev_graph_misses = 0ULL;
+    auto flush_worker_profile = [&](bool reset_after) {
+      if (!pipe_ready || !worker_prof_enabled) return;
+      const std::string rep = pipe.micro_prof().format_report();
+      if (!rep.empty()) {
+        std::fprintf(stderr, "[ds41-pp-worker]%s", rep.c_str());
+        std::fflush(stderr);
+      }
+      if (reset_after) {
+        pipe.set_micro_prof_enabled(true);
+      }
+    };
     std::vector<uint16_t> rx_x;
     std::vector<float> rx_pre;
     std::vector<int32_t> rx_ids;
@@ -1242,6 +1262,11 @@ bool run_remote_pp_worker(const RemotePpWorkerConfig& cfg, std::string* err) {
           break;
         }
         pipe_ready = true;
+        worker_prof_enabled = vxds_profile_enabled() || ((lb.flags & kPpLoadFlagEnableProfile) != 0u);
+        pipe.set_micro_prof_enabled(worker_prof_enabled);
+        prev_cache = pipe.aggregate_cache_stats();
+        prev_graph_hits = pipe.total_graph_hits();
+        prev_graph_misses = pipe.total_graph_misses();
         const int tot_exp = std::max(1, (pipe.l_end() - pipe.l_begin()) * Config::kNumRoutedExperts);
         const int vram_slots = static_cast<int>(std::llround(pipe.vram_residency_ratio() * static_cast<double>(tot_exp)));
         ack1.status = 0;
@@ -1271,6 +1296,7 @@ bool run_remote_pp_worker(const RemotePpWorkerConfig& cfg, std::string* err) {
         pp_wave_failed = false;
         pp_wave_err.clear();
         if (pipe_ready) {
+          flush_worker_profile(/*reset_after=*/true);
           pipe.reset_kv();
         }
         ack.status = 0;
@@ -1494,6 +1520,12 @@ bool run_remote_pp_worker(const RemotePpWorkerConfig& cfg, std::string* err) {
             resp.worker_ram_h2d_misses = cur_cache.ram_h2d_misses - prev_cache.ram_h2d_misses;
             resp.worker_ram_cpu_misses = cur_cache.ram_cpu_misses - prev_cache.ram_cpu_misses;
             prev_cache = cur_cache;
+            const uint64_t cur_gh = pipe.total_graph_hits();
+            const uint64_t cur_gm = pipe.total_graph_misses();
+            resp.worker_graph_hits = static_cast<uint32_t>(cur_gh - prev_graph_hits);
+            resp.worker_graph_misses = static_cast<uint32_t>(cur_gm - prev_graph_misses);
+            prev_graph_hits = cur_gh;
+            prev_graph_misses = cur_gm;
           }
           if (!ok) {
             resp.status = -2;
@@ -1583,6 +1615,12 @@ bool run_remote_pp_worker(const RemotePpWorkerConfig& cfg, std::string* err) {
           resp.worker_ram_h2d_misses = cur_cache.ram_h2d_misses - prev_cache.ram_h2d_misses;
           resp.worker_ram_cpu_misses = cur_cache.ram_cpu_misses - prev_cache.ram_cpu_misses;
           prev_cache = cur_cache;
+          const uint64_t cur_gh = pipe.total_graph_hits();
+          const uint64_t cur_gm = pipe.total_graph_misses();
+          resp.worker_graph_hits = static_cast<uint32_t>(cur_gh - prev_graph_hits);
+          resp.worker_graph_misses = static_cast<uint32_t>(cur_gm - prev_graph_misses);
+          prev_graph_hits = cur_gh;
+          prev_graph_misses = cur_gm;
 
           if (!ok) {
             resp.status = -2;
@@ -1627,6 +1665,7 @@ bool run_remote_pp_worker(const RemotePpWorkerConfig& cfg, std::string* err) {
       session_open = false;
     }
 
+    flush_worker_profile(/*reset_after=*/false);
     pipe.abort_decoder_pp_wave();
     pipe.shutdown();
     link.close_client();

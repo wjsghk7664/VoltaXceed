@@ -2021,21 +2021,19 @@ void test_extreme_squeeze_policies() {
       const bool ok_no_pin = ds41_is_backbone_graph_eligible(bi);
       bi.engram_pinned_ready = bi.has_engram_on_layer;
       const bool ok_pin = ds41_is_backbone_graph_eligible(bi);
-      if (Config::is_kv_source(l)) {
-        require_true(!ok_no_pin && !ok_pin, "ExtremeSqueeze: KV-source layers (L2,L8,L14,L20) excluded from static Pre-MoE graph");
-      } else if (Config::engram_index(l) >= 0) {
+      if (Config::engram_index(l) >= 0) {
         require_true(!ok_no_pin, "ExtremeSqueeze: Engram layer excluded when pinned H2D buffer is not ready");
-        require_true(ok_pin, "ExtremeSqueeze Pillar3: L1 Engram eligible when pinned H2D buffer is ready");
+        require_true(ok_pin, "Wave 6A: Engram layer (L1/L14) eligible for Pre-MoE CUDA Graph when pinned H2D buffer is ready");
         ++eligible_with_eng_pin;
       } else {
         require_true(ok_no_pin && ok_pin,
-                     "ExtremeSqueeze Pillar3: non-KV-source layers (including L24/28/32/36 Index-Source) eligible at 4K+ context");
+                     "Wave 6A: ALL non-Engram layers (including KV-source L2/L8/L20 & Index-Source L24/28/32/36) eligible for Pre-MoE CUDA Graph");
         ++eligible_no_eng_pin;
         ++eligible_with_eng_pin;
       }
     }
-    require_true(eligible_no_eng_pin == 35 && eligible_with_eng_pin == 36,
-                 "ExtremeSqueeze Pillar3: 36/40 (90%) backbone layers eligible for Pre-MoE CUDA Graph with pinned Engram");
+    require_true(eligible_no_eng_pin == 38 && eligible_with_eng_pin == 40,
+                 "Wave 6A: 40/40 (100%) backbone layers eligible for Pre-MoE CUDA Graph with pinned Engram (38/40 without)");
 
     require_true(ds41_is_moe_vram_graph_eligible(true, 4, true, 8, false, false, true, 0, false, false, 7ULL, 7ULL),
                  "ExtremeSqueeze: zero-cold VRAM hit layer eligible for MoE+AR2 CUDA Graph");
@@ -5668,8 +5666,11 @@ void test_pp_phase3_pipeline_and_graphs() {
                  "PP Phase3: VXDS_CUDA_GRAPH=0 disables TP=1 CUDA Graph");
     require_true(!ds41_tp1_stage_graph_eligible(true, false, false, false, false, false, false, 8, 128, true),
                  "PP Phase3: non-All-VRAM stage excluded from TP=1 CUDA Graph");
-    require_true(!ds41_tp1_stage_graph_eligible(true, true, false, false, false, true, false, 8, 128, true),
-                 "PP Phase3: KV-source layer (L0/8/12/20) excluded from TP=1 CUDA Graph");
+    require_true(ds41_tp1_stage_graph_eligible(true, true, false, false, false, true, false, 8, 128, true),
+                 "Wave 6A: KV-source layer (L2/L8/L14/L20) now eligible for TP=1 CUDA Graph via _dev compress_r2");
+    require_true(ds41_tp1_stage_graph_eligible(true, false, false, false, false, false, false, 8, 128, true,
+                                               /*allow_partial_vram_pre_moe=*/true),
+                 "Wave 6A: partial-VRAM TP=1 stage (epyc2 GPU 2 L32..39) eligible for split Pre-MoE CUDA Graph");
     require_true(!ds41_tp1_stage_graph_eligible(true, true, false, false, false, false, true, 8, 128, true),
                  "PP Phase3: Engram layer (L1/14) excluded from TP=1 CUDA Graph");
     require_true(!ds41_tp1_stage_graph_eligible(true, true, false, false, true, false, false, 8, 128, true),
@@ -5687,8 +5688,11 @@ void test_pp_phase3_pipeline_and_graphs() {
                  "PP Phase3: offloaded DSpark excluded from Single-GPU DSpark CUDA Graph");
     require_true(!ds41_single_dspark_graph_eligible(true, true, 4, 8, 128, 9, true),
                  "PP Phase3: n_seed != seed_take excluded from Single-GPU DSpark CUDA Graph");
-    require_true(!ds41_single_dspark_graph_eligible(true, true, 4, 4, 127, 9, true),
-                 "PP Phase3: last_pos < kSlidingWindow excluded from Single-GPU DSpark CUDA Graph");
+    require_true(ds41_single_dspark_graph_eligible(true, true, 4, 4, 127, 9, true) &&
+                     ds41_single_dspark_graph_eligible(true, true, 1, 1, 0, 9, true),
+                 "Wave 6A: Single-GPU DSpark CUDA Graph eligible from last_pos >= 0 (including short prompts < 128)");
+    require_true(!ds41_single_dspark_graph_eligible(true, true, 4, 4, -1, 9, true),
+                 "Wave 6A: negative last_pos excluded from Single-GPU DSpark CUDA Graph");
     require_true(!ds41_single_dspark_graph_eligible(true, true, 4, 4, 128, 9, false),
                  "PP Phase3: missing graph args ring excluded from Single-GPU DSpark CUDA Graph");
   }
@@ -6198,6 +6202,140 @@ void test_gate2a_iommu_p2p_vram_and_sort() {
   std::printf("[PASS] Gate 2A/Phase B P0/PERF regressions (IOMMU P2P + L24 DSpark + Engram RAM + embed UAF + seq sort) verified\n");
 }
 
+void test_wave6a_regressions() {
+  using namespace vx::ds41;
+
+  // 1) P0-1: Split post-prewarm overlay headroom calculation (protects cuBLAS/runtime workspace on NVLink4 16GB)
+  {
+    constexpr uint64_t kMiB = 1ULL << 20;
+    require_true(ds41_compute_overlay_usable_vram(13930ULL * kMiB, 256ULL * kMiB) == 13674ULL * kMiB,
+                 "Wave 6A P0-1: overlay usable subtracts 256 MiB runtime headroom");
+    require_true(ds41_compute_overlay_usable_vram(200ULL * kMiB, 256ULL * kMiB) == 0ULL,
+                 "Wave 6A P0-1: overlay usable clamps cleanly to 0 on underflow");
+    require_true(ds41_compute_overlay_usable_vram(256ULL * kMiB, 256ULL * kMiB) == 0ULL,
+                 "Wave 6A P0-1: overlay usable boundary exact at headroom");
+  }
+
+  // 2) P1-2: Default S3-FIFO promotion policy (>= 85% popularity-sorted VRAM disables evictions for det=True)
+  {
+    require_true(!ds41_default_s3_promo_enabled(2716, 3072, /*has_popularity_order=*/true),
+                 "Wave 6A P1-2: epyc2 GPU 2 (2716/3072 = 88.4% pop-sorted) disables dynamic S3-FIFO by default");
+    require_true(ds41_default_s3_promo_enabled(2716, 3072, /*has_popularity_order=*/false),
+                 "Wave 6A P1-2: unsorted partial VRAM keeps S3-FIFO promotion enabled");
+    require_true(ds41_default_s3_promo_enabled(2000, 3072, /*has_popularity_order=*/true),
+                 "Wave 6A P1-2: < 85% partial VRAM keeps S3-FIFO promotion enabled");
+    require_true(!ds41_default_s3_promo_enabled(3072, 3072, /*has_popularity_order=*/false),
+                 "Wave 6A P1-2: 100% All-VRAM always disables S3-FIFO");
+  }
+
+  // 3) P1-1: Fixed CUDA Graph Split-K (independent of total_topk) & TreeSpark M bucketing {1,4,8,12,16}
+  {
+    const int sk_tp4_m1 = ds41_graph_attn_splitk(1, 16, true);
+    const int sk_tp4_m8 = ds41_graph_attn_splitk(8, 16, true);
+    const int sk_tp4_m8_nocomp = ds41_graph_attn_splitk(8, 16, false);
+    const int sk_tp1_m8 = ds41_graph_attn_splitk(8, 64, true);
+    require_true(sk_tp4_m1 == 8 && sk_tp4_m8 == 8 && sk_tp4_m8_nocomp == 4 && sk_tp1_m8 == 2,
+                 "Wave 6A P1-1: fixed ds41_graph_attn_splitk matches Volta SM utilization caps");
+    require_true(ds41_graph_tree_bucket_m(1) == 1 &&
+                     ds41_graph_tree_bucket_m(2) == 4 &&
+                     ds41_graph_tree_bucket_m(4) == 4 &&
+                     ds41_graph_tree_bucket_m(5) == 8 &&
+                     ds41_graph_tree_bucket_m(6) == 8 &&
+                     ds41_graph_tree_bucket_m(8) == 8 &&
+                     ds41_graph_tree_bucket_m(9) == 12 &&
+                     ds41_graph_tree_bucket_m(12) == 12 &&
+                     ds41_graph_tree_bucket_m(13) == 16 &&
+                     ds41_graph_tree_bucket_m(16) == 16,
+                 "Wave 6A P1-1: ds41_graph_tree_bucket_m maps to {1,4,8,12,16}");
+
+    // Verify SpecTree::pad_to_graph_bucket() + finalize_masks() strict dummy-node isolation!
+    SpecTree tr{};
+    tr.M = 5;
+    tr.tok[0] = 100; tr.parent[0] = -1;
+    tr.tok[1] = 101; tr.parent[1] = 0;
+    tr.tok[2] = 102; tr.parent[2] = 0;
+    tr.tok[3] = 103; tr.parent[3] = 1;
+    tr.tok[4] = 104; tr.parent[4] = 2;
+    tr.finalize_masks();
+    uint16_t orig_masks[5];
+    int8_t orig_depths[5];
+    for (int i = 0; i < 5; ++i) {
+      orig_masks[i] = tr.anc_mask[i];
+      orig_depths[i] = tr.depth[i];
+    }
+    tr.pad_to_graph_bucket();
+    require_true(tr.M == 8 && tr.is_tree, "Wave 6A P1-1: SpecTree M=5 pads to bucket M=8");
+    for (int u = 5; u < 8; ++u) {
+      require_true(tr.parent[u] == -1 && tr.depth[u] == 0 && tr.anc_mask[u] == static_cast<uint16_t>(1u << u),
+                   "Wave 6A P1-1: dummy nodes isolated (parent=-1, depth=0, anc_mask=1<<u)");
+    }
+    tr.finalize_masks();  // Must preserve dummy-node isolation after wire roundtrip!
+    for (int i = 0; i < 5; ++i) {
+      require_true(tr.anc_mask[i] == orig_masks[i] && tr.depth[i] == orig_depths[i] &&
+                       (tr.anc_mask[i] & 0xFFE0u) == 0u,
+                   "Wave 6A P1-1: real nodes never attend to dummy nodes before/after finalize_masks");
+    }
+    for (int u = 5; u < 8; ++u) {
+      require_true(tr.parent[u] == -1 && tr.depth[u] == 0 && tr.anc_mask[u] == static_cast<uint16_t>(1u << u),
+                   "Wave 6A P1-1: finalize_masks preserves dummy isolation on wire roundtrip");
+    }
+  }
+
+  // 4) P1-1: PreTp2 (`tp_n == 2`, L0..7) + KV-source (`L2, L8, L14, L20`) backbone CUDA Graph eligibility
+  {
+    for (int l : {0, 1, 2, 7, 8, 14, 20}) {
+      Ds41BackboneGraphEligibilityInput bi{};
+      bi.graph_enabled = true;
+      bi.tp_n = (l < 8) ? 2 : 4;
+      bi.use_ll_collective = true;
+      bi.layer_id = l;
+      bi.seqlen = 8;
+      bi.start_pos = 64;
+      bi.comp_len = 32;
+      bi.has_engram_on_layer = (Config::engram_index(l) >= 0);
+      bi.engram_pinned_ready = bi.has_engram_on_layer;
+      require_true(ds41_is_backbone_graph_eligible(bi),
+                   "Wave 6A P1-1: PreTp2 (L0..7) and KV-source (L2/L8/L14/L20) layers eligible for Pre-MoE Graph");
+    }
+    Ds41BackboneGraphEligibilityInput tp3{};
+    tp3.graph_enabled = true; tp3.tp_n = 3; tp3.use_ll_collective = true; tp3.layer_id = 3; tp3.seqlen = 4; tp3.start_pos = 64;
+    require_true(!ds41_is_backbone_graph_eligible(tp3), "Wave 6A P1-1: unsupported tp_n=3 remains ineligible");
+  }
+
+  // 5) P0-2: Remote PP profile flag ABI, PpForwardRespMsg size (328 B), and dedicated Worker_Head profiler bucket
+  {
+    static_assert(sizeof(PpForwardRespMsg) == 328u, "Wave 6A: PpForwardRespMsg must be 328 bytes");
+    require_true(kPpLoadFlagEnableProfile == (1u << 8),
+                 "Wave 6A P0-2: kPpLoadFlagEnableProfile is bit 8");
+    PpForwardRespMsg resp{};
+    resp.worker_graph_hits = 15u;
+    resp.worker_graph_misses = 1u;
+    require_true(resp.worker_graph_hits == 15u && resp.worker_graph_misses == 1u,
+                 "Wave 6A P0-2: PpForwardRespMsg carries worker graph hit/miss counters");
+
+    Ds41MicroProfiler mp{};
+    mp.reset(true);
+    mp.decode.steps = 10;
+    mp.decode.layers = 240;
+    mp.decode.tokens = 80;
+    mp.decode.accepted_tokens = 45;
+    mp.decode.dense_mhc_us = 25000.0;
+    mp.decode.worker_head_us = 18000.0;
+    mp.decode.remote_aux_worker_us = 85000.0;
+    mp.decode.wall_us = 200000.0;
+    mp.decode.graph_hits = 235;
+    mp.decode.graph_misses = 5;
+    mp.decode.worker_graph_hits = 155;
+    mp.decode.worker_graph_misses = 5;
+    const std::string rep = mp.format_report();
+    require_true(rep.find("Worker_Head") != std::string::npos &&
+                     rep.find("worker_graph=155/160") != std::string::npos,
+                 "Wave 6A P0-2: profiler report emits dedicated Worker_Head bucket & worker_graph hit rate");
+  }
+
+  std::printf("[PASS] Wave 6A regressions (split overlay headroom, S3-FIFO default, fixed split-K, tree bucket isolation, PreTp2/KV-source graphs, worker profile ABI) verified\n");
+}
+
 }  // namespace
 
 int main() {
@@ -6215,6 +6353,7 @@ int main() {
   test_pp_phase2_protocol_and_memory_shard();
   test_pp_phase3_pipeline_and_graphs();
   test_gate2a_iommu_p2p_vram_and_sort();
+  test_wave6a_regressions();
   test_codex_r1_extreme_squeeze_regressions();
   test_codex_r2_regressions();
   test_codex_r4_regressions();

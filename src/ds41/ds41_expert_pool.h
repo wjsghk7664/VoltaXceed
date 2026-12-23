@@ -115,9 +115,12 @@ class GpuExpertPool {
             uint64_t extra_live_reserve_bytes = 0,
             ColdRamBudgetCoord* cold_ram_coord = nullptr,
             const VxdsShard* overlay_shard = nullptr,
-            bool overlay_fit_vram = false);
+            bool overlay_fit_vram = false,
+            uint64_t overlay_headroom_bytes = 0,
+            int init_max_chunk = 512);
 
   void shutdown();
+  void release_prefill_det_scratch();
 
   // Execute all routed experts owned by this pool for `M` tokens at layer `layer_id`:
   //   x_dev: [M, dim] FP16 on device
@@ -476,9 +479,13 @@ class GpuExpertPool {
   // Device scratch for batched expert execution
   float* scratch_inter_dev_ = nullptr;   // [max_tok_per_exp, moe_inter_dim]
   int32_t* tok_ids_dev_ = nullptr;
+  int32_t* tok_slots_dev_ = nullptr;
   float* tok_weights_dev_ = nullptr;
   int32_t* tok_ids_pin_ = nullptr;
+  int32_t* tok_slots_pin_ = nullptr;
   float* tok_weights_pin_ = nullptr;
+  float* det_y_slots_dev_ = nullptr;     // [det_y_slots_cap_, dim] FP32 deterministic prefill MoE slots
+  size_t det_y_slots_cap_ = 0;
   void* hot_tasks_dev_ = nullptr;        // HotExpertTask[max_hot_tasks_]
   void* hot_tasks_pin_ = nullptr;
   int max_hot_tasks_ = 0;
@@ -497,6 +504,8 @@ class GpuExpertPool {
   double* deferred_d_imp_mid_dev_ = nullptr;
   cudaStream_t deferred_compute_stream_ = nullptr;
   int deferred_layer_M_ = 0;
+  int deferred_topk_ = 0;
+  bool deferred_use_det_slots_ = false;
 
   std::vector<uint64_t> expert_hits_;
   ExpertCacheStats stats_;

@@ -699,6 +699,49 @@ inline int ds41_graph_bucket_for_rows(int R) {
   return Config::kMaxSpecWindow;
 }
 
+// Wave 6A: Fixed CUDA Graph Split-K for decode (`M <= 16`) independent of `total_topk` so context growth
+// (`total_topk = 52 -> 384`) NEVER invalidates or recaptures graphs! Safe even when `total_topk < SK`
+// because `k_csa2_sparse_attn_mqa8_tc_d512` emits `sum_exp = 0.0f` on empty splits and merge skips them.
+inline constexpr int ds41_graph_attn_splitk(int M, int H, bool has_comp) {
+  if (M <= 0 || (H & 7) != 0) return 1;
+  const int base_blocks = M * (H >> 3);
+  if (base_blocks >= 160) return 1;
+  int sk = 160 / base_blocks;
+  const int cap = has_comp ? 8 : 4;
+  if (sk > cap) sk = cap;
+  if (sk < 1) sk = 1;
+  return sk;
+}
+
+// Wave 6A: Bucket TreeSpark decode trees into `{1, 4, 8, 12, 16}` (primary `{1, 4, 8}` for typical B<=8)
+// using isolated dummy nodes (`parent[u] = -1`) so Master + Worker CUDA Graphs converge in <= 3 shapes.
+inline constexpr int ds41_graph_tree_bucket_m(int M) {
+  if (M <= 1) return 1;
+  if (M <= 4) return 4;
+  if (M <= 8) return 8;
+  if (M <= 12) return 12;
+  return Config::kMaxSpecWindow;
+}
+
+// Wave 6A P0-1: Split post-prewarm `overlay_headroom` from `base_reserve` so HotT3/overlay upgrades never
+// consume cuBLAS/CUDA Graph runtime workspace headroom while still allowing 100% base VTQ_T2 residency.
+inline constexpr uint64_t ds41_compute_overlay_usable_vram(uint64_t live_free_bytes,
+                                                           uint64_t overlay_headroom_bytes) {
+  return (live_free_bytes > overlay_headroom_bytes) ? (live_free_bytes - overlay_headroom_bytes) : 0ULL;
+}
+
+// Wave 6A P1-2: Default S3-FIFO background promotion policy when `VXDS_S3_PROMO` env is unset.
+// When popularity-sorted static VRAM coverage is already >= 85% (yielding >= 95% runtime VRAM hit rate,
+// e.g. epyc2 GPU 2 with 2,716/3,072 = 88.4% experts), disable dynamic S3-FIFO evictions by default so
+// decode stays 100% deterministic (`det=True`), avoids eviction stalls, and keeps static `d_expert_ptrs` valid.
+inline constexpr bool ds41_default_s3_promo_enabled(int vram_slots, int total_experts, bool has_popularity_order) {
+  if (total_experts <= 0 || vram_slots <= 0 || vram_slots >= total_experts) return false;
+  if (has_popularity_order && static_cast<uint64_t>(vram_slots) * 100ULL >= static_cast<uint64_t>(total_experts) * 85ULL) {
+    return false;
+  }
+  return true;
+}
+
 struct Ds41BackboneGraphEligibilityInput {
   bool graph_enabled = true;
   int tp_n = 4;
@@ -728,7 +771,7 @@ inline constexpr int ds41_indexer_comp_cap_bucket(int comp_len) {
 }
 
 inline bool ds41_is_backbone_graph_eligible(const Ds41BackboneGraphEligibilityInput& in) {
-  if (!in.graph_enabled || in.tp_n != 4 || !in.use_ll_collective) return false;
+  if (!in.graph_enabled || (in.tp_n != 2 && in.tp_n != 4) || !in.use_ll_collective) return false;
   if (in.seqlen < 1 || in.seqlen > Config::kMaxSpecWindow) return false;
   if (in.start_pos <= 0) return false;  // Ensures win_backup_kv / comp_kv_hist pointers are fixed non-null
   if (in.has_img_mask || in.collect_imatrix || in.is_ced_active || in.skip_kv_source || in.is_profiling) {
@@ -736,11 +779,10 @@ inline bool ds41_is_backbone_graph_eligible(const Ds41BackboneGraphEligibilityIn
   }
   // Pillar 3: Engram (L1) is graph-eligible when pinned host buffer is pre-uploaded in Phase A into static `d_eng_in`.
   if (in.has_engram_on_layer && !in.engram_pinned_ready) return false;
-  // KV-source layers (L2, L8, L14, L20) write dynamic `prev_comp` offsets into compress_kv/index_k.
-  if (Config::is_kv_source(in.layer_id)) return false;
-  // Pillar 3: Non-KV Index-Source layers (L24, L28, L32, L36) are graph-eligible via bucketed `_dev` indexer kernels
-  // (raising Pre-MoE Graph coverage from 31/40 to 36/40 = 90% across 4K..32K!). Exclude linear M>=16 where eager uses
-  // k_csa2_indexer_score_prefill_tc_sm70, or comp_len > 65536 beyond bucket cap.
+  // Wave 6A: KV-source layers (L2, L8, L14, L20) are now graph-eligible via `_dev` compress_r2 / copy_rows_dst_off
+  // kernels (raising Pre-MoE Graph coverage to 40/40 = 100% across PreTp2 L0..7 + NVLink4 L8..23 + L24..39!).
+  // Exclude linear M>=16 on index-source layers where eager uses k_csa2_indexer_score_prefill_tc_sm70,
+  // or comp_len > 65536 beyond bucket cap.
   if (Config::is_index_source(in.layer_id) && in.comp_len > 0) {
     if (!in.is_tree && in.seqlen >= 16) return false;
     if (ds41_indexer_comp_cap_bucket(in.comp_len) <= 0) return false;
@@ -1258,6 +1300,8 @@ struct Ds41PhaseCounters {
   uint64_t total_lookups = 0;
   uint64_t graph_hits = 0;
   uint64_t graph_misses = 0;
+  uint64_t worker_graph_hits = 0;
+  uint64_t worker_graph_misses = 0;
 
   double csa2_attn_us = 0.0;
   double dense_mhc_us = 0.0;
@@ -1267,6 +1311,7 @@ struct Ds41PhaseCounters {
   double remote_aux_rdma_send_us = 0.0;
   double remote_aux_rdma_wait_us = 0.0;
   double remote_aux_worker_us = 0.0;
+  double worker_head_us = 0.0;
   double cpu_cold_avx2_us = 0.0;
   double engram_us = 0.0;
   double dspark_treespark_us = 0.0;
@@ -1296,17 +1341,24 @@ struct Ds41MicroProfiler {
     const double div = (c.steps > 0ULL) ? static_cast<double>(c.steps) : 1.0;
     const double accounted = c.csa2_attn_us + c.dense_mhc_us + c.nvlink_ar_us + c.vram_moe_us +
                              c.local_aux_p2p_us + c.remote_aux_rdma_send_us + c.remote_aux_rdma_wait_us +
-                             c.cpu_cold_avx2_us + c.engram_us + c.dspark_treespark_us + c.host_launch_sync_us;
+                             c.worker_head_us + c.cpu_cold_avx2_us + c.engram_us +
+                             c.dspark_treespark_us + c.host_launch_sync_us;
     const double denom_pct = std::max(1.0, (c.wall_us > accounted) ? c.wall_us : accounted);
+    char wgraph_buf[64] = {};
+    if (c.worker_graph_hits + c.worker_graph_misses > 0ULL) {
+      std::snprintf(wgraph_buf, sizeof(wgraph_buf), " worker_graph=%llu/%llu",
+                    static_cast<unsigned long long>(c.worker_graph_hits),
+                    static_cast<unsigned long long>(c.worker_graph_hits + c.worker_graph_misses));
+    }
     char buf[2048];
     const int n = std::snprintf(
         buf, sizeof(buf),
-        "[VXDS_PROFILE][%s] steps=%llu layers=%llu toks=%llu acc=%llu graph=%llu/%llu VRAM_Hit_Rate=%.2f%% (%llu/%llu)\n"
+        "[VXDS_PROFILE][%s] steps=%llu layers=%llu toks=%llu acc=%llu graph=%llu/%llu%s VRAM_Hit_Rate=%.2f%% (%llu/%llu)\n"
         "  per-step avg (us) | total (ms) | share:\n"
         "    CSA2_Attn=%8.1f us (%7.2f ms, %4.1f%%) | Dense_mHC=%8.1f us (%7.2f ms, %4.1f%%) | NVLink_AR=%8.1f us (%7.2f ms, %4.1f%%)\n"
         "    VRAM_MoE =%8.1f us (%7.2f ms, %4.1f%%) | LocalAux_P2P=%7.1f us (%7.2f ms, %4.1f%%) | CPU_Cold_AVX2=%8.1f us (%7.2f ms, %4.1f%%)\n"
         "    RemoteAux_RDMA_Send=%7.1f us (%6.2f ms) | RemoteAux_RDMA_Wait=%8.1f us (%7.2f ms, %4.1f%%) | RemoteAux_Worker=%8.1f us (%7.2f ms)\n"
-        "    Engram=%7.1f us (%6.2f ms, %4.1f%%) | DSpark_TreeSpark=%8.1f us (%7.2f ms, %4.1f%%) | Host_Launch_Sync=%8.1f us (%7.2f ms, %4.1f%%)\n",
+        "    Worker_Head=%7.1f us (%6.2f ms, %4.1f%%) | Engram=%7.1f us (%6.2f ms, %4.1f%%) | DSpark_TreeSpark=%8.1f us (%7.2f ms, %4.1f%%) | Host_Launch_Sync=%8.1f us (%7.2f ms, %4.1f%%)\n",
         tag,
         static_cast<unsigned long long>(c.steps),
         static_cast<unsigned long long>(c.layers),
@@ -1314,6 +1366,7 @@ struct Ds41MicroProfiler {
         static_cast<unsigned long long>(c.accepted_tokens),
         static_cast<unsigned long long>(c.graph_hits),
         static_cast<unsigned long long>(c.graph_hits + c.graph_misses),
+        wgraph_buf,
         c.vram_hit_rate_pct(),
         static_cast<unsigned long long>(c.vram_hits),
         static_cast<unsigned long long>(c.total_lookups),
@@ -1326,6 +1379,7 @@ struct Ds41MicroProfiler {
         c.remote_aux_rdma_send_us / div, c.remote_aux_rdma_send_us * 1e-3,
         c.remote_aux_rdma_wait_us / div, c.remote_aux_rdma_wait_us * 1e-3, 100.0 * c.remote_aux_rdma_wait_us / denom_pct,
         c.remote_aux_worker_us / div, c.remote_aux_worker_us * 1e-3,
+        c.worker_head_us / div, c.worker_head_us * 1e-3, 100.0 * c.worker_head_us / denom_pct,
         c.engram_us / div, c.engram_us * 1e-3, 100.0 * c.engram_us / denom_pct,
         c.dspark_treespark_us / div, c.dspark_treespark_us * 1e-3, 100.0 * c.dspark_treespark_us / denom_pct,
         c.host_launch_sync_us / div, c.host_launch_sync_us * 1e-3, 100.0 * c.host_launch_sync_us / denom_pct);
@@ -1690,9 +1744,9 @@ inline bool ds41_unpack_cand_mask_bits(const uint8_t* src_packed, size_t packed_
   return true;
 }
 
-// Phase 3: Pure-host CUDA Graph eligibility predicates for TP=1 PP stages & single-GPU DSpark.
-// Guarantees capture is only attempted when all layer/drafter inputs fit static device-arg replay
-// (zero KV-source dynamic r2 carry, zero Engram dynamic H2D inside graph, All-VRAM GPU MoE).
+// Phase 3 + Wave 6A: Pure-host CUDA Graph eligibility predicates for TP=1 PP stages & single-GPU DSpark.
+// Full-layer TP=1 graph runs on All-VRAM stages (`stage_all_vram_gpu == true`); split Pre-MoE + Zero-Cold
+// MoE+Post graph runs on partial-VRAM stages (`allow_partial_vram_pre_moe == true`, e.g. epyc2 GPU 2 L32..39).
 inline constexpr bool ds41_tp1_stage_graph_eligible(bool cuda_graph_enabled,
                                                     bool stage_all_vram_gpu,
                                                     bool collect_imatrix,
@@ -1702,9 +1756,11 @@ inline constexpr bool ds41_tp1_stage_graph_eligible(bool cuda_graph_enabled,
                                                     bool has_engram_on_layer,
                                                     int seqlen,
                                                     int start_pos,
-                                                    bool has_graph_args) {
-  return cuda_graph_enabled && stage_all_vram_gpu && !collect_imatrix && !has_img_mask &&
-         !ced_active && !is_kv_source && !has_engram_on_layer &&
+                                                    bool has_graph_args,
+                                                    bool allow_partial_vram_pre_moe = false) {
+  (void)is_kv_source;  // Wave 6A: KV-source layers are now graph-eligible via `_dev` compress_r2 kernels.
+  return cuda_graph_enabled && (stage_all_vram_gpu || allow_partial_vram_pre_moe) &&
+         !collect_imatrix && !has_img_mask && !ced_active && !has_engram_on_layer &&
          (seqlen > 0 && seqlen <= Config::kMaxSpecWindow) &&
          (start_pos > 0) && has_graph_args;
 }
@@ -1718,7 +1774,7 @@ inline constexpr bool ds41_single_dspark_graph_eligible(bool cuda_graph_enabled,
                                                         bool has_graph_args) {
   return cuda_graph_enabled && all_vram_gpu_moe &&
          (seed_take > 0 && seed_take <= Config::kMaxSpecWindow && n_seed == seed_take) &&
-         (last_pos >= Config::kSlidingWindow) &&
+         (last_pos >= 0) &&
          (B >= 1 && B <= Config::kMaxDsparkBlock) &&
          has_graph_args;
 }
