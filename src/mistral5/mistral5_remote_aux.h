@@ -413,26 +413,32 @@ struct M5RemoteRebalanceStats {
   uint64_t moved_bytes = 0;
   uint32_t moved_from_aux = 0;
   uint32_t moved_from_nv = 0;
+  uint32_t moved_nv_to_aux = 0;
+  uint64_t moved_nv_to_aux_bytes = 0;
   uint64_t remote_bytes_before = 0;
   uint64_t remote_bytes_after = 0;
   uint64_t remote_budget_total = 0;
 };
 
-// Post-placement compute-load rebalancer for 100% 2-server All-VRAM plans (`plan.all_vram_2server && remote_vram_count > 0`):
-// drains overloaded local GPUs (weighted by `nv_load_weight` on NVLink ranks because live 9x V100 profiling showed
-// LocalMoE [214/304 us/L] is 37-42% slower than PCIeAux [135/175 us/L], while also draining any overloaded Aux rank
-// once balanced) into unused RemoteAux worker VRAM up to `max_remote_fill_frac * worker_gpu_budgets[g]` (capped at
-// `max_remote_share_frac` of total live expert bytes). Strictly reduces local VRAM usage while keeping
-// `local_ram_count == 0` and exact per-GPU aligned remote budgets. Never modifies plans with LocalRam overflow or 0 RemoteAux.
+// Post-placement 3-tier compute-load equalizer for 100% 2-server All-VRAM plans (`plan.all_vram_2server && remote_vram_count > 0`):
+// Phase 1: drains overloaded local GPUs (weighted by `nv_load_weight`, default 3.5x on NVLink ranks because live 9x V100
+//   profiling showed LocalMoE [258-277 us/L] is ~2.2x slower than PCIeAux [115-126 us/L] even at 10 GB vs 25 GB) into
+//   unused RemoteAux worker VRAM up to `max_remote_fill_frac * worker_gpu_budgets[g]` (capped at `max_remote_share_frac`).
+// Phase 2 (optional, when `local_rank_budgets` & `out_reassigned_rank` are supplied and `n_aux > 0`): moves up to
+//   `max_nv_to_aux_moves` coldest NVLink LocalVram experts to underloaded PCIeAux GPUs strictly within `0.98 * local_rank_budgets[ar]`,
+//   equalizing LocalMoE / RemoteAux / PCIeAux latency while keeping `local_ram_count == 0` and exact expert conservation.
 M5RemoteRebalanceStats rebalance_m5_3tier_remote_first(
     const std::vector<M5PlacementExpert>& experts,
     M5ThreeTierPlan& plan,
     const std::vector<uint64_t>& worker_gpu_budgets,
     int n_nv,
     int n_aux,
-    double max_remote_fill_frac = 0.97,
+    double max_remote_fill_frac = 0.985,
     double max_remote_share_frac = 0.58,
-    double nv_load_weight = 1.35);
+    double nv_load_weight = 3.5,
+    const std::vector<uint64_t>* local_rank_budgets = nullptr,
+    std::vector<int32_t>* out_reassigned_rank = nullptr,
+    uint32_t max_nv_to_aux_moves = 360u);
 
 // ---- Low-Latency 40GbE RoCEv2 RDMA + TCP Transport (Linux ibverbs dlopen + POSIX / Windows Winsock2) ----
 

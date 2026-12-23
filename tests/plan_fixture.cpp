@@ -13225,6 +13225,82 @@ int main(int argc, char** argv) {
         check(st_zero.moved_count == 0u, "PASS 71: rebalancer is strict no-op when remote_vram_count == 0");
       }
 
+      // Case 4: Realistic 9x V100 Flash-422B ratios (10 GB/NVLink vs 25 GB/PCIeAux with 29 GB cap + spare epyc2):
+      // Phase 1 MUST drain 4x NVLink FIRST into RemoteAux (moved_from_nv > 0, moved_from_aux == 0), AND
+      // Phase 2 MUST equalize NVLink -> PCIeAux within 0.98 * aux_cap with exact conservation and 0 duplicates!
+      {
+        // Scale 100x smaller than real GBs while keeping exact ratios (10:25:29:60).
+        // 4 NVLink ranks x 10 exps = 40 local, 2 PCIeAux x 25 exps = 50 local, total 144 exps -> 54 remote.
+        constexpr int kL4 = 4;
+        constexpr uint64_t kE4 = 8ULL * 1024ULL * 1024ULL;
+        std::vector<M5PlacementExpert> ex4;
+        for (int l = 0; l < kL4; ++l) {
+          int ge = 0;
+          for (int r = 0; r < kW; ++r) {
+            const int cnt = (r < kNv) ? 16 : 36;  // 4*16 + 2*36 = 136 exps/layer = 544 total
+            for (int le = 0; le < cnt; ++le, ++ge) {
+              M5PlacementExpert e{};
+              e.rank = r;
+              e.layer = l;
+              e.local_exp = le;
+              e.global_exp = ge;
+              e.exp_ff = 2048;
+              e.up_bytes = kE4 / 2;
+              e.dn_bytes = kE4 / 2;
+              e.prior_pop = 1.0f + 0.005f * static_cast<float>(le);
+              ex4.push_back(e);
+            }
+          }
+        }
+        // Budgets: NVLink = 40 exps/rank (10 units), PCIeAux = 100 exps/rank (25 units), aux free cap = 116 exps/rank (29 units).
+        // Initial local = 4*40 + 2*100 = 360; remote = 544 - 360 = 184; worker cap = 3*72 = 216 (98.5% = 210 -> ~26 exps slack!).
+        std::vector<uint64_t> loc_plan_bud = {
+            40ULL * kE4, 40ULL * kE4, 40ULL * kE4, 40ULL * kE4,
+            100ULL * kE4, 100ULL * kE4};
+        std::vector<uint64_t> loc_phys_bud = {
+            40ULL * kE4, 40ULL * kE4, 40ULL * kE4, 40ULL * kE4,
+            116ULL * kE4, 116ULL * kE4};
+        std::vector<uint64_t> wk_bud4 = {72ULL * kE4, 72ULL * kE4, 72ULL * kE4};
+        M5ThreeTierPlan pl4 = plan_m5_3tier_experts(ex4, loc_plan_bud, loc_plan_bud, 0.0, wk_bud4);
+        check(pl4.all_vram_2server && pl4.local_ram_count == 0u && pl4.remote_vram_count == 184u,
+              "PASS 71 Case 4: realistic 10:25 9x V100 initial plan is 100% all-VRAM");
+        std::vector<int32_t> reassigned;
+        const M5RemoteRebalanceStats st4 = rebalance_m5_3tier_remote_first(
+            ex4, pl4, wk_bud4, kNv, kAux, 0.985, 0.58, 3.5, &loc_phys_bud, &reassigned, 20u);
+        check(st4.moved_count > 0u && st4.moved_from_nv > 0u && st4.moved_from_aux == 0u,
+              "PASS 71 Case 4: Phase 1 drains 4x NVLink FIRST on 10 GB NVLink / 25 GB PCIeAux ratio");
+        check(st4.moved_nv_to_aux >= 12u && st4.moved_nv_to_aux <= 20u &&
+                  st4.moved_nv_to_aux_bytes == static_cast<uint64_t>(st4.moved_nv_to_aux) * kE4,
+              "PASS 71 Case 4: Phase 2 equalizes NVLink -> PCIeAux within cap and stops at equilibrium");
+        check(reassigned.size() == ex4.size(), "PASS 71 Case 4: reassigned vector matches expert count");
+        std::vector<uint64_t> final_loc(kW, 0ULL);
+        uint32_t tot_live_chk = 0u;
+        for (size_t i = 0; i < ex4.size(); ++i) {
+          if (pl4.tier[i] == M5ExpertTier::LocalVram) {
+            const int dst = (reassigned[i] >= 0) ? reassigned[i] : ex4[i].rank;
+            check(dst >= 0 && dst < kW, "PASS 71 Case 4: valid final local rank");
+            if (reassigned[i] >= 0) {
+              check(ex4[i].rank < kNv && dst >= kNv, "PASS 71 Case 4: Phase 2 only moves NVLink -> PCIeAux");
+            }
+            final_loc[static_cast<size_t>(dst)] += ex4[i].pair_bytes();
+            ++tot_live_chk;
+          } else if (pl4.tier[i] == M5ExpertTier::RemoteAux) {
+            check(reassigned[i] == -1, "PASS 71 Case 4: RemoteAux experts are never reassigned locally");
+            ++tot_live_chk;
+          }
+        }
+        check(tot_live_chk == ex4.size(), "PASS 71 Case 4: 100% conservation of live experts with 0 duplicates");
+        for (int a = 0; a < kAux; ++a) {
+          const uint64_t cap_a = static_cast<uint64_t>(static_cast<double>(loc_phys_bud[static_cast<size_t>(kNv + a)]) * 0.98);
+          check(final_loc[static_cast<size_t>(kNv + a)] <= cap_a,
+                "PASS 71 Case 4: PCIeAux final bytes stay strictly within 0.98 * aux budget");
+        }
+        for (int r = 0; r < kNv; ++r) {
+          check(final_loc[static_cast<size_t>(r)] < 40ULL * kE4,
+                "PASS 71 Case 4: every NVLink rank strictly drained after Phase 1 + Phase 2");
+        }
+      }
+
       std::puts("PASS 71 Mistral 5 Wave 2 NVLink-first RemoteAux compute-load rebalancer verified");
     }
     std::puts("ALL_PLAN_FIXTURE_PASS: host ledger, planner, registry, and configuration checks verified");

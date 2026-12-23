@@ -3793,12 +3793,18 @@ M5RemoteRebalanceStats rebalance_m5_3tier_remote_first(
     int n_aux,
     double max_remote_fill_frac,
     double max_remote_share_frac,
-    double nv_load_weight) {
+    double nv_load_weight,
+    const std::vector<uint64_t>* local_rank_budgets,
+    std::vector<int32_t>* out_reassigned_rank,
+    uint32_t max_nv_to_aux_moves) {
   M5RemoteRebalanceStats stats{};
   stats.remote_bytes_before = plan.remote_vram_bytes;
   stats.remote_bytes_after = plan.remote_vram_bytes;
   for (uint64_t b : worker_gpu_budgets) stats.remote_budget_total += b;
   const size_t n = experts.size();
+  if (out_reassigned_rank != nullptr) {
+    out_reassigned_rank->assign(n, -1);
+  }
   const int W = n_nv + std::max(0, n_aux);
   const size_t G = worker_gpu_budgets.size();
   if (!plan.all_vram_2server || plan.local_ram_count > 0u || plan.remote_vram_count == 0u ||
@@ -3839,16 +3845,19 @@ M5RemoteRebalanceStats rebalance_m5_3tier_remote_first(
   if (max_layer < 0 || tot_live_bytes == 0ULL) return stats;
 
   const uint64_t max_remote_bytes = static_cast<uint64_t>(static_cast<double>(tot_live_bytes) * share_frac);
-  if (plan.remote_vram_bytes >= max_remote_bytes) return stats;
-
   bool any_remote_slack = false;
-  for (size_t g = 0; g < G; ++g) {
-    if (rem_used[g] < cap_g[g]) {
-      any_remote_slack = true;
-      break;
+  if (plan.remote_vram_bytes < max_remote_bytes) {
+    for (size_t g = 0; g < G; ++g) {
+      if (rem_used[g] < cap_g[g]) {
+        any_remote_slack = true;
+        break;
+      }
     }
   }
-  if (!any_remote_slack) return stats;
+  const bool want_phase2 = (n_aux > 0 && local_rank_budgets != nullptr &&
+                            local_rank_budgets->size() == static_cast<size_t>(W) &&
+                            out_reassigned_rank != nullptr && max_nv_to_aux_moves > 0u);
+  if (!any_remote_slack && !want_phase2) return stats;
 
   const size_t nL = static_cast<size_t>(max_layer + 1);
   // Group movable LocalVram experts by (rank, layer), sorted ascending by prior_pop/byte (coldest move first).
@@ -3904,91 +3913,201 @@ M5RemoteRebalanceStats rebalance_m5_3tier_remote_first(
   std::vector<size_t> layer_order;
   layer_order.reserve(nL);
 
-  while (plan.remote_vram_bytes < max_remote_bytes) {
-    uint64_t max_gpu_slack = 0ULL;
-    for (size_t g = 0; g < G; ++g) {
-      if (cap_g[g] > rem_used[g]) max_gpu_slack = std::max(max_gpu_slack, cap_g[g] - rem_used[g]);
-    }
-    if (max_gpu_slack == 0ULL) break;
-
-    auto rank_work = [&](int r) -> double {
-      const double w = (r < n_nv) ? nv_w : 1.0;
-      return static_cast<double>(loc_used[static_cast<size_t>(r)]) * w;
-    };
-    std::sort(rank_order.begin(), rank_order.end(), [&](int a, int b) {
-      const double wa = rank_work(a);
-      const double wb = rank_work(b);
-      if (std::fabs(wa - wb) > 1e-6) return wa > wb;
-      if (loc_used[static_cast<size_t>(a)] != loc_used[static_cast<size_t>(b)]) {
-        return loc_used[static_cast<size_t>(a)] > loc_used[static_cast<size_t>(b)];
+  // Phase 1: Drain overloaded local ranks (NVLink weighted by nv_load_weight) into spare RemoteAux VRAM.
+  if (any_remote_slack) {
+    while (plan.remote_vram_bytes < max_remote_bytes) {
+      uint64_t max_gpu_slack = 0ULL;
+      for (size_t g = 0; g < G; ++g) {
+        if (cap_g[g] > rem_used[g]) max_gpu_slack = std::max(max_gpu_slack, cap_g[g] - rem_used[g]);
       }
-      return a < b;
-    });
+      if (max_gpu_slack == 0ULL) break;
 
-    bool moved_one = false;
-    for (int r : rank_order) {
-      if (loc_used[static_cast<size_t>(r)] == 0ULL) continue;
-      layer_order.clear();
-      for (size_t l = 0; l < nL; ++l) {
-        if (rl_pos[static_cast<size_t>(r)][l] < rl_exps[static_cast<size_t>(r)][l].size()) {
-          layer_order.push_back(l);
+      auto rank_work = [&](int r) -> double {
+        const double w = (r < n_nv) ? nv_w : 1.0;
+        return static_cast<double>(loc_used[static_cast<size_t>(r)]) * w;
+      };
+      std::sort(rank_order.begin(), rank_order.end(), [&](int a, int b) {
+        const double wa = rank_work(a);
+        const double wb = rank_work(b);
+        if (std::fabs(wa - wb) > 1e-6) return wa > wb;
+        if (loc_used[static_cast<size_t>(a)] != loc_used[static_cast<size_t>(b)]) {
+          return loc_used[static_cast<size_t>(a)] > loc_used[static_cast<size_t>(b)];
         }
-      }
-      if (layer_order.empty()) continue;
-      std::sort(layer_order.begin(), layer_order.end(), [&](size_t la, size_t lb) {
-        const uint64_t ba = rl_bytes[static_cast<size_t>(r)][la];
-        const uint64_t bb = rl_bytes[static_cast<size_t>(r)][lb];
-        if (ba != bb) return ba > bb;
-        const size_t ca = rl_exps[static_cast<size_t>(r)][la].size() - rl_pos[static_cast<size_t>(r)][la];
-        const size_t cb = rl_exps[static_cast<size_t>(r)][lb].size() - rl_pos[static_cast<size_t>(r)][lb];
-        if (ca != cb) return ca > cb;
-        return la < lb;
+        return a < b;
       });
 
-      for (size_t l : layer_order) {
-        auto& lst = rl_exps[static_cast<size_t>(r)][l];
-        size_t& cur = rl_pos[static_cast<size_t>(r)][l];
-        size_t pick_pos = lst.size();
-        int target_g = -1;
-        for (size_t p = cur; p < lst.size(); ++p) {
-          const auto& e = experts[lst[p]];
-          const uint64_t pb = e.pair_bytes();
-          const uint64_t aligned = e.aligned_pair_bytes();
-          if (aligned > max_gpu_slack) continue;
-          if (plan.remote_vram_bytes + pb > max_remote_bytes) continue;
-          const int g = find_best_gpu(aligned);
-          if (g >= 0) {
-            pick_pos = p;
-            target_g = g;
-            break;
+      bool moved_one = false;
+      for (int r : rank_order) {
+        if (loc_used[static_cast<size_t>(r)] == 0ULL) continue;
+        layer_order.clear();
+        for (size_t l = 0; l < nL; ++l) {
+          if (rl_pos[static_cast<size_t>(r)][l] < rl_exps[static_cast<size_t>(r)][l].size()) {
+            layer_order.push_back(l);
           }
         }
-        if (target_g < 0) continue;
+        if (layer_order.empty()) continue;
+        std::sort(layer_order.begin(), layer_order.end(), [&](size_t la, size_t lb) {
+          const uint64_t ba = rl_bytes[static_cast<size_t>(r)][la];
+          const uint64_t bb = rl_bytes[static_cast<size_t>(r)][lb];
+          if (ba != bb) return ba > bb;
+          const size_t ca = rl_exps[static_cast<size_t>(r)][la].size() - rl_pos[static_cast<size_t>(r)][la];
+          const size_t cb = rl_exps[static_cast<size_t>(r)][lb].size() - rl_pos[static_cast<size_t>(r)][lb];
+          if (ca != cb) return ca > cb;
+          return la < lb;
+        });
 
-        const size_t idx = lst[pick_pos];
-        if (pick_pos != cur) std::swap(lst[cur], lst[pick_pos]);
-        ++cur;
-        const uint64_t pb = experts[idx].pair_bytes();
-        const uint64_t aligned = experts[idx].aligned_pair_bytes();
-        plan.tier[idx] = M5ExpertTier::RemoteAux;
-        plan.remote_gpu[idx] = static_cast<int32_t>(target_g);
-        plan.local_vram_count -= 1u;
-        plan.local_vram_bytes -= pb;
-        plan.remote_vram_count += 1u;
-        plan.remote_vram_bytes += pb;
-        rem_used[static_cast<size_t>(target_g)] += aligned;
-        loc_used[static_cast<size_t>(r)] -= pb;
-        rl_bytes[static_cast<size_t>(r)][l] -= pb;
-        ++stats.moved_count;
-        stats.moved_bytes += pb;
-        if (r >= n_nv) ++stats.moved_from_aux;
-        else ++stats.moved_from_nv;
-        moved_one = true;
+        for (size_t l : layer_order) {
+          auto& lst = rl_exps[static_cast<size_t>(r)][l];
+          size_t& cur = rl_pos[static_cast<size_t>(r)][l];
+          size_t pick_pos = lst.size();
+          int target_g = -1;
+          for (size_t p = cur; p < lst.size(); ++p) {
+            const auto& e = experts[lst[p]];
+            const uint64_t pb = e.pair_bytes();
+            const uint64_t aligned = e.aligned_pair_bytes();
+            if (aligned > max_gpu_slack) continue;
+            if (plan.remote_vram_bytes + pb > max_remote_bytes) continue;
+            const int g = find_best_gpu(aligned);
+            if (g >= 0) {
+              pick_pos = p;
+              target_g = g;
+              break;
+            }
+          }
+          if (target_g < 0) continue;
+
+          const size_t idx = lst[pick_pos];
+          if (pick_pos != cur) std::swap(lst[cur], lst[pick_pos]);
+          ++cur;
+          const uint64_t pb = experts[idx].pair_bytes();
+          const uint64_t aligned = experts[idx].aligned_pair_bytes();
+          plan.tier[idx] = M5ExpertTier::RemoteAux;
+          plan.remote_gpu[idx] = static_cast<int32_t>(target_g);
+          plan.local_vram_count -= 1u;
+          plan.local_vram_bytes -= pb;
+          plan.remote_vram_count += 1u;
+          plan.remote_vram_bytes += pb;
+          rem_used[static_cast<size_t>(target_g)] += aligned;
+          loc_used[static_cast<size_t>(r)] -= pb;
+          rl_bytes[static_cast<size_t>(r)][l] -= pb;
+          ++stats.moved_count;
+          stats.moved_bytes += pb;
+          if (r >= n_nv) ++stats.moved_from_aux;
+          else ++stats.moved_from_nv;
+          moved_one = true;
+          break;
+        }
+        if (moved_one) break;
+      }
+      if (!moved_one) break;
+    }
+  }
+
+  // Phase 2: Local 4x NVLink -> 2x PCIeAux equalizer within PCIeAux free VRAM cap (0.98 * local_rank_budgets[ar]).
+  if (want_phase2) {
+    std::vector<uint64_t> aux_cap(static_cast<size_t>(n_aux), 0ULL);
+    for (int a = 0; a < n_aux; ++a) {
+      const uint64_t b = (*local_rank_budgets)[static_cast<size_t>(n_nv + a)];
+      const uint64_t c = static_cast<uint64_t>(static_cast<double>(b) * 0.98);
+      aux_cap[static_cast<size_t>(a)] = std::min(b, c);
+    }
+    std::vector<int> nv_order(static_cast<size_t>(n_nv));
+    for (int r = 0; r < n_nv; ++r) nv_order[static_cast<size_t>(r)] = r;
+    while (stats.moved_nv_to_aux < max_nv_to_aux_moves) {
+      int best_a = -1;
+      uint64_t best_aux_used = std::numeric_limits<uint64_t>::max();
+      for (int a = 0; a < n_aux; ++a) {
+        const size_t ar = static_cast<size_t>(n_nv + a);
+        if (loc_used[ar] >= aux_cap[static_cast<size_t>(a)]) continue;
+        if (best_a < 0 || loc_used[ar] < best_aux_used) {
+          best_a = a;
+          best_aux_used = loc_used[ar];
+        }
+      }
+      if (best_a < 0) break;
+
+      std::sort(nv_order.begin(), nv_order.end(), [&](int a, int b) {
+        if (loc_used[static_cast<size_t>(a)] != loc_used[static_cast<size_t>(b)]) {
+          return loc_used[static_cast<size_t>(a)] > loc_used[static_cast<size_t>(b)];
+        }
+        return a < b;
+      });
+      if (loc_used[static_cast<size_t>(nv_order[0])] == 0ULL) break;
+      if (static_cast<double>(loc_used[static_cast<size_t>(nv_order[0])]) * nv_w <=
+          static_cast<double>(best_aux_used)) {
         break;
       }
-      if (moved_one) break;
+
+      bool moved_one = false;
+      for (int r : nv_order) {
+        if (loc_used[static_cast<size_t>(r)] == 0ULL) continue;
+        if (static_cast<double>(loc_used[static_cast<size_t>(r)]) * nv_w <=
+            static_cast<double>(best_aux_used)) {
+          continue;
+        }
+        layer_order.clear();
+        for (size_t l = 0; l < nL; ++l) {
+          if (rl_pos[static_cast<size_t>(r)][l] < rl_exps[static_cast<size_t>(r)][l].size()) {
+            layer_order.push_back(l);
+          }
+        }
+        if (layer_order.empty()) continue;
+        std::sort(layer_order.begin(), layer_order.end(), [&](size_t la, size_t lb) {
+          const uint64_t ba = rl_bytes[static_cast<size_t>(r)][la];
+          const uint64_t bb = rl_bytes[static_cast<size_t>(r)][lb];
+          if (ba != bb) return ba > bb;
+          const size_t ca = rl_exps[static_cast<size_t>(r)][la].size() - rl_pos[static_cast<size_t>(r)][la];
+          const size_t cb = rl_exps[static_cast<size_t>(r)][lb].size() - rl_pos[static_cast<size_t>(r)][lb];
+          if (ca != cb) return ca > cb;
+          return la < lb;
+        });
+
+        for (size_t l : layer_order) {
+          auto& lst = rl_exps[static_cast<size_t>(r)][l];
+          size_t& cur = rl_pos[static_cast<size_t>(r)][l];
+          size_t pick_pos = lst.size();
+          int dst_aux_rank = -1;
+          for (size_t p = cur; p < lst.size(); ++p) {
+            const uint64_t pb = experts[lst[p]].pair_bytes();
+            int cand_a = -1;
+            uint64_t cand_used = std::numeric_limits<uint64_t>::max();
+            for (int a = 0; a < n_aux; ++a) {
+              const size_t ar = static_cast<size_t>(n_nv + a);
+              if (loc_used[ar] + pb > aux_cap[static_cast<size_t>(a)]) continue;
+              if (static_cast<double>(loc_used[static_cast<size_t>(r)]) * nv_w <=
+                  static_cast<double>(loc_used[ar])) {
+                continue;
+              }
+              if (cand_a < 0 || loc_used[ar] < cand_used) {
+                cand_a = a;
+                cand_used = loc_used[ar];
+              }
+            }
+            if (cand_a >= 0) {
+              pick_pos = p;
+              dst_aux_rank = n_nv + cand_a;
+              break;
+            }
+          }
+          if (dst_aux_rank < 0) continue;
+
+          const size_t idx = lst[pick_pos];
+          if (pick_pos != cur) std::swap(lst[cur], lst[pick_pos]);
+          ++cur;
+          const uint64_t pb = experts[idx].pair_bytes();
+          (*out_reassigned_rank)[idx] = dst_aux_rank;
+          loc_used[static_cast<size_t>(r)] -= pb;
+          rl_bytes[static_cast<size_t>(r)][l] -= pb;
+          loc_used[static_cast<size_t>(dst_aux_rank)] += pb;
+          ++stats.moved_nv_to_aux;
+          stats.moved_nv_to_aux_bytes += pb;
+          moved_one = true;
+          break;
+        }
+        if (moved_one) break;
+      }
+      if (!moved_one) break;
     }
-    if (!moved_one) break;
   }
 
   if (stats.moved_count > 0u) {

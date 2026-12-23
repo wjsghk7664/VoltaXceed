@@ -1017,6 +1017,361 @@ int run_m5_synthetic_kcheck(int device) {
     free_dsa();
   }
 
+  // Subtest 10: 16K-scale DSA <8,8> (k_splits=2, kv_len=10240, >2048 zero-score ties) + Sparse HMMA MQA Prefill!
+  {
+    const char* name = "DsaMqaPrefill16K kv=10240 ks=2";
+    constexpr int R = 32, kPos0 = 10208, kMaxCtx = 10240, kIdxH = 8, kIdxD = 128, kTopK = 2048, kQl = 8;
+    auto f16_bits_to_f32 = [](uint16_t h) -> float {
+      const uint32_t s = static_cast<uint32_t>(h & 0x8000u) << 16;
+      const uint32_t e = (h >> 10) & 0x1Fu;
+      const uint32_t m = h & 0x03FFu;
+      uint32_t u = 0;
+      if (e == 0) {
+        if (m == 0) u = s;
+        else {
+          uint32_t em = m;
+          int exp = -14;
+          while ((em & 0x0400u) == 0u) { em <<= 1; --exp; }
+          em &= 0x03FFu;
+          u = s | (static_cast<uint32_t>(exp + 127) << 23) | (em << 13);
+        }
+      } else if (e == 31) {
+        u = s | 0x7F800000u | (m << 13);
+      } else {
+        u = s | ((e + 112u) << 23) | (m << 13);
+      }
+      float out = 0.0f;
+      std::memcpy(&out, &u, sizeof(out));
+      return out;
+    };
+    std::vector<float> h_qi(static_cast<size_t>(R) * kIdxH * kIdxD);
+    std::vector<float> h_wi(static_cast<size_t>(R) * kIdxH);
+    std::vector<uint16_t> h_ik16(static_cast<size_t>(kMaxCtx) * kIdxD);
+    std::vector<float> h_qm(static_cast<size_t>(R) * kQl * 256ULL);
+    std::vector<uint16_t> h_km16(static_cast<size_t>(kMaxCtx) * 256ULL);
+    std::vector<uint16_t> h_vm16(static_cast<size_t>(kMaxCtx) * 256ULL);
+    std::vector<int32_t> h_slot(R, 0);
+    std::vector<int32_t> h_pos(R, 0);
+    std::uniform_real_distribution<float> dq(-1.0f, 1.0f);
+    for (float& v : h_qi) v = dq(rng);
+    for (float& v : h_wi) v = dq(rng);
+    for (uint16_t& v : h_ik16) v = host_f32_to_f16(dq(rng));
+    for (float& v : h_qm) v = dq(rng);
+    for (size_t i = 0; i < h_km16.size(); ++i) {
+      h_km16[i] = host_f32_to_f16(dq(rng));
+      h_vm16[i] = host_f32_to_f16(dq(rng));
+    }
+    for (int r = 0; r < R; ++r) h_pos[static_cast<size_t>(r)] = kPos0 + r;
+    // Row 30: all-zero w_idx -> 10,239 exact 0.0f score ties (forces global b1>2048 fallback & exact [0..2047]!).
+    for (int ih = 0; ih < kIdxH; ++ih) h_wi[30 * kIdxH + ih] = 0.0f;
+
+    float* d_qi = nullptr;
+    float* d_wi = nullptr;
+    __half* d_ik = nullptr;
+    float* d_qm = nullptr;
+    __half* d_km = nullptr;
+    __half* d_vm = nullptr;
+    int32_t* d_sl = nullptr;
+    int32_t* d_ps = nullptr;
+    float* d_sc = nullptr;
+    int32_t* d_idx = nullptr;
+    float* d_ao = nullptr;
+    auto free_16k = [&]() {
+      if (d_ao) (void)cudaFree(d_ao);
+      if (d_idx) (void)cudaFree(d_idx);
+      if (d_sc) (void)cudaFree(d_sc);
+      if (d_ps) (void)cudaFree(d_ps);
+      if (d_sl) (void)cudaFree(d_sl);
+      if (d_vm) (void)cudaFree(d_vm);
+      if (d_km) (void)cudaFree(d_km);
+      if (d_qm) (void)cudaFree(d_qm);
+      if (d_ik) (void)cudaFree(d_ik);
+      if (d_wi) (void)cudaFree(d_wi);
+      if (d_qi) (void)cudaFree(d_qi);
+    };
+    bool ok = cudaMalloc(&d_qi, h_qi.size() * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_wi, h_wi.size() * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_ik, h_ik16.size() * sizeof(__half)) == cudaSuccess &&
+              cudaMalloc(&d_qm, h_qm.size() * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_km, h_km16.size() * sizeof(__half)) == cudaSuccess &&
+              cudaMalloc(&d_vm, h_vm16.size() * sizeof(__half)) == cudaSuccess &&
+              cudaMalloc(&d_sl, h_slot.size() * sizeof(int32_t)) == cudaSuccess &&
+              cudaMalloc(&d_ps, h_pos.size() * sizeof(int32_t)) == cudaSuccess &&
+              cudaMalloc(&d_sc, static_cast<size_t>(R) * kMaxCtx * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_idx, static_cast<size_t>(R) * kTopK * sizeof(int32_t)) == cudaSuccess &&
+              cudaMalloc(&d_ao, h_qm.size() * sizeof(float)) == cudaSuccess;
+    if (ok) {
+      ok = cudaMemcpy(d_qi, h_qi.data(), h_qi.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+           cudaMemcpy(d_wi, h_wi.data(), h_wi.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+           cudaMemcpy(d_ik, h_ik16.data(), h_ik16.size() * sizeof(__half), cudaMemcpyHostToDevice) == cudaSuccess &&
+           cudaMemcpy(d_qm, h_qm.data(), h_qm.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+           cudaMemcpy(d_km, h_km16.data(), h_km16.size() * sizeof(__half), cudaMemcpyHostToDevice) == cudaSuccess &&
+           cudaMemcpy(d_vm, h_vm16.data(), h_vm16.size() * sizeof(__half), cudaMemcpyHostToDevice) == cudaSuccess &&
+           cudaMemcpy(d_sl, h_slot.data(), h_slot.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess &&
+           cudaMemcpy(d_ps, h_pos.data(), h_pos.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess &&
+           cudaMemset(d_sc, 0, static_cast<size_t>(R) * kMaxCtx * sizeof(float)) == cudaSuccess &&
+           cudaMemset(d_idx, 0xEF, static_cast<size_t>(R) * kTopK * sizeof(int32_t)) == cudaSuccess &&
+           cudaMemset(d_ao, 0xCD, h_qm.size() * sizeof(float)) == cudaSuccess;
+    }
+    if (ok) {
+      kern::launch_m5_dsa_topk(d_qi, d_wi, d_ik, d_sl, d_ps, R, kMaxCtx, 1, 0, kIdxH, kIdxD, kTopK, false,
+                               d_sc, d_idx, nullptr, false, true, kMaxCtx);
+      kern::launch_m5_mqa_prefill(d_qm, d_km, d_vm, nullptr, nullptr, d_idx, kTopK, R, kPos0, kQl,
+                                  KvMode::F16, d_ao, nullptr);
+      ok = (cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess);
+    }
+    std::vector<int32_t> got_idx(static_cast<size_t>(R) * kTopK);
+    std::vector<float> got_ao(h_qm.size());
+    if (ok) {
+      ok = cudaMemcpy(got_idx.data(), d_idx, got_idx.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess &&
+           cudaMemcpy(got_ao.data(), d_ao, got_ao.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
+    }
+    double max_err = 0.0;
+    int bad = 0;
+    if (ok) {
+      for (int r = 0; r < R; ++r) {
+        const int kv_len = h_pos[static_cast<size_t>(r)] + 1;
+        for (int j = 0; j < kTopK; ++j) {
+          const int32_t p = got_idx[static_cast<size_t>(r) * kTopK + static_cast<size_t>(j)];
+          if (p < 0 || p >= kv_len) ++bad;
+          if (r == 30 && p != j) ++bad;
+        }
+      }
+      const int chk_rows[4] = {0, 15, 30, 31};
+      for (int ci = 0; ci < 4; ++ci) {
+        const int t = chk_rows[ci];
+        for (int qh = 0; qh < kQl; ++qh) {
+          const float* qp = h_qm.data() + (static_cast<size_t>(t) * kQl + static_cast<size_t>(qh)) * 256ULL;
+          std::vector<double> sc(kTopK, 0.0);
+          double mx = -1e300;
+          for (int j = 0; j < kTopK; ++j) {
+            const int p = got_idx[static_cast<size_t>(t) * kTopK + static_cast<size_t>(j)];
+            if (p < 0 || p >= kMaxCtx) continue;
+            double dot = 0.0;
+            for (int d = 0; d < 256; ++d) {
+              dot += static_cast<double>(f16_bits_to_f32(host_f32_to_f16(qp[d]))) *
+                     static_cast<double>(f16_bits_to_f32(h_km16[static_cast<size_t>(p) * 256ULL + static_cast<size_t>(d)]));
+            }
+            sc[static_cast<size_t>(j)] = dot * 0.0625;
+            if (sc[static_cast<size_t>(j)] > mx) mx = sc[static_cast<size_t>(j)];
+          }
+          double sum_w = 0.0;
+          std::vector<double> w(kTopK, 0.0);
+          for (int j = 0; j < kTopK; ++j) {
+            w[static_cast<size_t>(j)] = std::exp(sc[static_cast<size_t>(j)] - mx);
+            sum_w += w[static_cast<size_t>(j)];
+          }
+          for (int d = 0; d < 256; ++d) {
+            double ref = 0.0;
+            for (int j = 0; j < kTopK; ++j) {
+              const int p = got_idx[static_cast<size_t>(t) * kTopK + static_cast<size_t>(j)];
+              if (p < 0 || p >= kMaxCtx) continue;
+              ref += w[static_cast<size_t>(j)] *
+                     static_cast<double>(f16_bits_to_f32(h_vm16[static_cast<size_t>(p) * 256ULL + static_cast<size_t>(d)]));
+            }
+            ref /= sum_w;
+            const float gv = got_ao[(static_cast<size_t>(t) * kQl + static_cast<size_t>(qh)) * 256ULL + static_cast<size_t>(d)];
+            if (!std::isfinite(gv)) ++bad;
+            else max_err = std::max(max_err, std::abs(static_cast<double>(gv) - ref));
+          }
+        }
+      }
+    }
+    report(ok && bad == 0 && max_err < 3e-3, name, max_err, bad);
+    free_16k();
+  }
+
+  // Subtest 11: Sparse R=1 Decode (slot=1, kv_len=4096, fixed_sp=8, 0xDEADBEEF-poisoned idx) Eager + CUDA Graph Replay!
+  {
+    const char* name = "DsaMqaSparseDecodeR1Graph slot=1";
+    constexpr int kSlots = 2, kSlot = 1, kKvL = 2, kL = 1, kMaxCtx = 4160, kIdxH = 8, kIdxD = 128, kTopK = 2048, kQl = 8;
+    constexpr int kSp = 8;
+    auto f16_bits_to_f32 = [](uint16_t h) -> float {
+      const uint32_t s = static_cast<uint32_t>(h & 0x8000u) << 16;
+      const uint32_t e = (h >> 10) & 0x1Fu;
+      const uint32_t m = h & 0x03FFu;
+      uint32_t u = 0;
+      if (e == 0) {
+        if (m == 0) u = s;
+        else {
+          uint32_t em = m;
+          int exp = -14;
+          while ((em & 0x0400u) == 0u) { em <<= 1; --exp; }
+          em &= 0x03FFu;
+          u = s | (static_cast<uint32_t>(exp + 127) << 23) | (em << 13);
+        }
+      } else if (e == 31) {
+        u = s | 0x7F800000u | (m << 13);
+      } else {
+        u = s | ((e + 112u) << 23) | (m << 13);
+      }
+      float out = 0.0f;
+      std::memcpy(&out, &u, sizeof(out));
+      return out;
+    };
+    const size_t pool_toks = static_cast<size_t>(kSlots) * kKvL * kMaxCtx;
+    const size_t active_base = (static_cast<size_t>(kSlot) * kKvL + kL) * kMaxCtx;
+    std::vector<float> h_qi(static_cast<size_t>(kIdxH) * kIdxD);
+    std::vector<float> h_wi(kIdxH);
+    std::vector<float> h_qm(static_cast<size_t>(kQl) * 256ULL);
+    std::vector<uint16_t> h_ik_slot(static_cast<size_t>(kMaxCtx) * kIdxD);
+    std::vector<uint16_t> h_km_slot(static_cast<size_t>(kMaxCtx) * 256ULL);
+    std::vector<uint16_t> h_vm_slot(static_cast<size_t>(kMaxCtx) * 256ULL);
+    std::uniform_real_distribution<float> dq(-1.0f, 1.0f);
+    for (float& v : h_qi) v = dq(rng);
+    for (float& v : h_wi) v = dq(rng);
+    for (float& v : h_qm) v = dq(rng);
+    for (uint16_t& v : h_ik_slot) v = host_f32_to_f16(dq(rng));
+    for (size_t i = 0; i < h_km_slot.size(); ++i) {
+      h_km_slot[i] = host_f32_to_f16(dq(rng));
+      h_vm_slot[i] = host_f32_to_f16(dq(rng));
+    }
+
+    float* d_qi = nullptr;
+    float* d_wi = nullptr;
+    float* d_qm = nullptr;
+    __half* d_ik = nullptr;
+    __half* d_km = nullptr;
+    __half* d_vm = nullptr;
+    int32_t* d_sl = nullptr;
+    int32_t* d_ps = nullptr;
+    float* d_sc = nullptr;
+    int32_t* d_idx = nullptr;
+    float* d_sp = nullptr;
+    float* d_ao = nullptr;
+    cudaStream_t st = nullptr;
+    cudaGraph_t gr = nullptr;
+    cudaGraphExec_t gx = nullptr;
+    auto free_dec = [&]() {
+      if (gx) (void)cudaGraphExecDestroy(gx);
+      if (gr) (void)cudaGraphDestroy(gr);
+      if (st) (void)cudaStreamDestroy(st);
+      if (d_ao) (void)cudaFree(d_ao);
+      if (d_sp) (void)cudaFree(d_sp);
+      if (d_idx) (void)cudaFree(d_idx);
+      if (d_sc) (void)cudaFree(d_sc);
+      if (d_ps) (void)cudaFree(d_ps);
+      if (d_sl) (void)cudaFree(d_sl);
+      if (d_vm) (void)cudaFree(d_vm);
+      if (d_km) (void)cudaFree(d_km);
+      if (d_ik) (void)cudaFree(d_ik);
+      if (d_qm) (void)cudaFree(d_qm);
+      if (d_wi) (void)cudaFree(d_wi);
+      if (d_qi) (void)cudaFree(d_qi);
+    };
+    bool ok = cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess &&
+              cudaMalloc(&d_qi, h_qi.size() * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_wi, h_wi.size() * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_qm, h_qm.size() * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_ik, pool_toks * kIdxD * sizeof(__half)) == cudaSuccess &&
+              cudaMalloc(&d_km, pool_toks * 256ULL * sizeof(__half)) == cudaSuccess &&
+              cudaMalloc(&d_vm, pool_toks * 256ULL * sizeof(__half)) == cudaSuccess &&
+              cudaMalloc(&d_sl, sizeof(int32_t)) == cudaSuccess &&
+              cudaMalloc(&d_ps, sizeof(int32_t)) == cudaSuccess &&
+              cudaMalloc(&d_sc, static_cast<size_t>(kMaxCtx) * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_idx, static_cast<size_t>(kTopK) * sizeof(int32_t)) == cudaSuccess &&
+              cudaMalloc(&d_sp, static_cast<size_t>(kSp) * kQl * 258ULL * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_ao, h_qm.size() * sizeof(float)) == cudaSuccess;
+    if (ok) {
+      const int32_t sl_v = kSlot;
+      ok = cudaMemcpy(d_qi, h_qi.data(), h_qi.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+           cudaMemcpy(d_wi, h_wi.data(), h_wi.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+           cudaMemcpy(d_qm, h_qm.data(), h_qm.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+           cudaMemset(d_ik, 0, pool_toks * kIdxD * sizeof(__half)) == cudaSuccess &&
+           cudaMemset(d_km, 0, pool_toks * 256ULL * sizeof(__half)) == cudaSuccess &&
+           cudaMemset(d_vm, 0, pool_toks * 256ULL * sizeof(__half)) == cudaSuccess &&
+           cudaMemcpy(d_ik + active_base * kIdxD, h_ik_slot.data(), h_ik_slot.size() * sizeof(__half), cudaMemcpyHostToDevice) == cudaSuccess &&
+           cudaMemcpy(d_km + active_base * 256ULL, h_km_slot.data(), h_km_slot.size() * sizeof(__half), cudaMemcpyHostToDevice) == cudaSuccess &&
+           cudaMemcpy(d_vm + active_base * 256ULL, h_vm_slot.data(), h_vm_slot.size() * sizeof(__half), cudaMemcpyHostToDevice) == cudaSuccess &&
+           cudaMemcpy(d_sl, &sl_v, sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess;
+    }
+    double max_err = 0.0;
+    int bad = 0;
+    auto verify_step = [&](int32_t cur_pos) {
+      std::vector<int32_t> got_idx(kTopK);
+      std::vector<float> got_ao(h_qm.size());
+      if (cudaMemcpy(got_idx.data(), d_idx, got_idx.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess ||
+          cudaMemcpy(got_ao.data(), d_ao, got_ao.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        ok = false;
+        return;
+      }
+      const int kv_len = cur_pos + 1;
+      for (int j = 0; j < kTopK; ++j) {
+        if (got_idx[static_cast<size_t>(j)] < 0 || got_idx[static_cast<size_t>(j)] >= kv_len) ++bad;
+      }
+      for (int qh = 0; qh < kQl; ++qh) {
+        const float* qp = h_qm.data() + static_cast<size_t>(qh) * 256ULL;
+        std::vector<double> sc(kTopK, 0.0);
+        double mx = -1e300;
+        for (int j = 0; j < kTopK; ++j) {
+          const int p = got_idx[static_cast<size_t>(j)];
+          if (p < 0 || p >= kv_len) continue;
+          double dot = 0.0;
+          for (int d = 0; d < 256; ++d) {
+            dot += static_cast<double>(qp[d]) *
+                   static_cast<double>(f16_bits_to_f32(h_km_slot[static_cast<size_t>(p) * 256ULL + static_cast<size_t>(d)]));
+          }
+          sc[static_cast<size_t>(j)] = dot * 0.0625;
+          if (sc[static_cast<size_t>(j)] > mx) mx = sc[static_cast<size_t>(j)];
+        }
+        double sum_w = 0.0;
+        std::vector<double> w(kTopK, 0.0);
+        for (int j = 0; j < kTopK; ++j) {
+          w[static_cast<size_t>(j)] = std::exp(sc[static_cast<size_t>(j)] - mx);
+          sum_w += w[static_cast<size_t>(j)];
+        }
+        for (int d = 0; d < 256; ++d) {
+          double ref = 0.0;
+          for (int j = 0; j < kTopK; ++j) {
+            const int p = got_idx[static_cast<size_t>(j)];
+            if (p < 0 || p >= kv_len) continue;
+            ref += w[static_cast<size_t>(j)] *
+                   static_cast<double>(f16_bits_to_f32(h_vm_slot[static_cast<size_t>(p) * 256ULL + static_cast<size_t>(d)]));
+          }
+          ref /= sum_w;
+          const float gv = got_ao[static_cast<size_t>(qh) * 256ULL + static_cast<size_t>(d)];
+          if (!std::isfinite(gv)) ++bad;
+          else max_err = std::max(max_err, std::abs(static_cast<double>(gv) - ref));
+        }
+      }
+    };
+    // 1. Eager run from 0xEF-poisoned d_idx at pos=4088.
+    if (ok) {
+      const int32_t p0 = 4088;
+      ok = cudaMemcpy(d_ps, &p0, sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess &&
+           cudaMemset(d_idx, 0xEF, static_cast<size_t>(kTopK) * sizeof(int32_t)) == cudaSuccess;
+      if (ok) {
+        kern::launch_m5_dsa_topk(d_qi, d_wi, d_ik, d_sl, d_ps, 1, kMaxCtx, kKvL, kL, kIdxH, kIdxD, kTopK, false,
+                                 d_sc, d_idx, st);
+        kern::launch_m5_mqa_decode(d_qm, d_km, d_vm, nullptr, nullptr, d_sl, d_ps, d_idx, kTopK,
+                                   1, kQl, kMaxCtx, kKvL, kL, kTopK, KvMode::F16, d_sp, d_ao, st, kSp);
+        ok = (cudaGetLastError() == cudaSuccess && cudaStreamSynchronize(st) == cudaSuccess);
+      }
+      if (ok) verify_step(p0);
+    }
+    // 2. Capture & replay 4 advancing sparse decode steps (pos=4092..4095) from re-poisoned d_idx!
+    if (ok) {
+      ok = cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) == cudaSuccess;
+      if (ok) {
+        kern::launch_m5_dsa_topk(d_qi, d_wi, d_ik, d_sl, d_ps, 1, kMaxCtx, kKvL, kL, kIdxH, kIdxD, kTopK, false,
+                                 d_sc, d_idx, st);
+        kern::launch_m5_mqa_decode(d_qm, d_km, d_vm, nullptr, nullptr, d_sl, d_ps, d_idx, kTopK,
+                                   1, kQl, kMaxCtx, kKvL, kL, kTopK, KvMode::F16, d_sp, d_ao, st, kSp);
+        ok = (cudaStreamEndCapture(st, &gr) == cudaSuccess &&
+              cudaGraphInstantiate(&gx, gr, nullptr, nullptr, 0) == cudaSuccess);
+      }
+      for (int32_t cur_pos = 4092; ok && cur_pos <= 4095; ++cur_pos) {
+        ok = cudaMemcpyAsync(d_ps, &cur_pos, sizeof(int32_t), cudaMemcpyHostToDevice, st) == cudaSuccess &&
+             cudaMemsetAsync(d_idx, 0xEF, static_cast<size_t>(kTopK) * sizeof(int32_t), st) == cudaSuccess &&
+             cudaGraphLaunch(gx, st) == cudaSuccess &&
+             cudaStreamSynchronize(st) == cudaSuccess;
+        if (ok) verify_step(cur_pos);
+      }
+    }
+    report(ok && bad == 0 && max_err < 3e-3, name, max_err, bad);
+    free_dec();
+  }
+
   cleanup();
   return fails;
 }
