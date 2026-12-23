@@ -11263,6 +11263,196 @@ void test_v040_usability_suite() {
 
     fs::remove_all(r2base, ec);
   }
+
+  // 9. Codex Round 3 regression suite (P0-1 damaged DS41 rejected before alias fallback,
+  //    P0-2 single unified catalog in remove_cached_serve_model, P0-3/P0-4/P1-3/P1-4 WebUI markers,
+  //    P1-4 /v1/models 503 during startup loading, P1-1 Router custom-alias reload after unload).
+  {
+    const fs::path r3base = fs::temp_directory_path() / "vx_r3_regressions";
+    std::error_code ec;
+    fs::remove_all(r3base, ec);
+
+    // 9a. R3 P0-1: Damaged DS41 index dir MUST be rejected BEFORE alias fallback (never delete `other/ds41.gguf`!),
+    //     and rejected incomplete split GGUF MUST also be rejected BEFORE alias fallback!
+    {
+      const fs::path cache = r3base / "p01_cache";
+      const fs::path dsdir = cache / "ds41";
+      const fs::path other = cache / "other";
+      fs::create_directories(dsdir, ec);
+      fs::create_directories(other, ec);
+      { std::ofstream f(dsdir / "config.json"); f << R"({"model_type":"deepseek_v41"})"; }
+      { std::ofstream f(dsdir / "model.safetensors.index.json"); f << "{corrupt json"; }
+      { std::ofstream f(dsdir / "model-00001-of-00002.safetensors"); f << "shard1"; }
+      { std::ofstream f(other / "ds41.gguf"); f << "gguf-other"; }
+      { std::ofstream f(cache / "badsplit-00001-of-00002.gguf"); f << "missing-shard2"; }
+      { std::ofstream f(other / "badsplit.gguf"); f << "gguf-other-bad"; }
+
+      std::string rm_id, rm_err;
+      const bool rm_ds_ok = vx::serve::remove_cached_serve_model("ds41", rm_id, rm_err, cache);
+      check(!rm_ds_ok && rm_err.find("damaged") != std::string::npos,
+            "codex-r3 P0-1: rm 'ds41' refused with damaged DS41 error before alias fallback");
+      check(fs::exists(other / "ds41.gguf") && fs::exists(dsdir / "model-00001-of-00002.safetensors"),
+            "codex-r3 P0-1: other/ds41.gguf and ds41/ files preserved when ds41 index is damaged");
+
+      const bool rm_split_ok = vx::serve::remove_cached_serve_model("badsplit", rm_id, rm_err, cache);
+      check(!rm_split_ok && rm_err.find("incomplete") != std::string::npos,
+            "codex-r3 P0-1: rm 'badsplit' refused with incomplete split error before alias fallback");
+      check(fs::exists(other / "badsplit.gguf"),
+            "codex-r3 P0-1: other/badsplit.gguf preserved when root badsplit is incomplete");
+
+      const bool rm_explicit_ok = vx::serve::remove_cached_serve_model("other/ds41", rm_id, rm_err, cache);
+      check(rm_explicit_ok && !fs::exists(other / "ds41.gguf") && fs::exists(dsdir / "config.json"),
+            "codex-r3 P0-1: explicit rm 'other/ds41' deletes only other/ds41.gguf and leaves damaged ds41/ untouched");
+    }
+
+    // 9b. R3 P0-2: Unified single catalog in remove_cached_serve_model() — `models/m` deletes `models/m.gguf`
+    //     (NOT `models/models/m-00001-of-00002.gguf`!) and works even without split subdir!
+    {
+      const fs::path models_dir = r3base / "p02" / "models";
+      const fs::path sub_split = models_dir / "models";
+      const fs::path mirror_dir = r3base / "p02" / "mirror";
+      fs::create_directories(sub_split, ec);
+      fs::create_directories(mirror_dir, ec);
+      { std::ofstream f(models_dir / "m.gguf"); f << "cache-root-m"; }
+      { std::ofstream f(sub_split / "m-00001-of-00002.gguf"); f << "split-s1"; }
+      { std::ofstream f(sub_split / "m-00002-of-00002.gguf"); f << "split-s2"; }
+      { std::ofstream f(mirror_dir / "m.gguf"); f << "mirror-m"; }
+
+      const auto listed = vx::serve::list_cached_serve_models({mirror_dir}, models_dir);
+      std::set<std::string> listed_ids;
+      for (const auto& it : listed) listed_ids.insert(it.id);
+      check(listed.size() == 3 &&
+                listed_ids.count("models/m") == 1 &&
+                listed_ids.count("models/m-00001-of-00002") == 1 &&
+                listed_ids.count("mirror/m") == 1,
+            "codex-r3 P0-2: unified list produces exact IDs models/m, models/m-00001-of-00002, mirror/m");
+
+      std::string rm_id, rm_err;
+      check(!vx::serve::remove_cached_serve_model("m", rm_id, rm_err, models_dir, {mirror_dir}),
+            "codex-r3 P0-2: bare rm 'm' refused when colliding with external mirror/m");
+      check(!vx::serve::remove_cached_serve_model("mirror/m", rm_id, rm_err, models_dir, {mirror_dir}),
+            "codex-r3 P0-2: rm 'mirror/m' refused because mirror/m is external non-cache");
+      check(fs::exists(models_dir / "m.gguf") && fs::exists(sub_split / "m-00001-of-00002.gguf") &&
+                fs::exists(sub_split / "m-00002-of-00002.gguf") && fs::exists(mirror_dir / "m.gguf"),
+            "codex-r3 P0-2: refused queries leave all files untouched");
+
+      const bool ok_root = vx::serve::remove_cached_serve_model("models/m", rm_id, rm_err, models_dir, {mirror_dir});
+      check(ok_root && rm_id == "models/m" && !fs::exists(models_dir / "m.gguf"),
+            "codex-r3 P0-2: rm 'models/m' deletes exact root models/m.gguf");
+      check(fs::exists(sub_split / "m-00001-of-00002.gguf") && fs::exists(sub_split / "m-00002-of-00002.gguf") &&
+                fs::exists(mirror_dir / "m.gguf"),
+            "codex-r3 P0-2: rm 'models/m' preserves split shards in models/models/ and mirror/m.gguf");
+
+      // General multi-root collision without split subdir: listed cache ID `cache2/m` MUST be deletable!
+      const fs::path cache2 = r3base / "p02_simple" / "cache2";
+      const fs::path mirror2 = r3base / "p02_simple" / "mirror2";
+      fs::create_directories(cache2, ec);
+      fs::create_directories(mirror2, ec);
+      { std::ofstream f(cache2 / "m.gguf"); f << "cache2-m"; }
+      { std::ofstream f(mirror2 / "m.gguf"); f << "mirror2-m"; }
+      const bool ok_simple = vx::serve::remove_cached_serve_model("cache2/m", rm_id, rm_err, cache2, {mirror2});
+      check(ok_simple && rm_id == "cache2/m" && !fs::exists(cache2 / "m.gguf") && fs::exists(mirror2 / "m.gguf"),
+            "codex-r3 P0-2: disambiguated cache ID 'cache2/m' deletes cache2/m.gguf while preserving mirror2/m.gguf");
+    }
+
+    // 9c & 9d. R3 P0-3, P0-4, P1-1, P1-3, P1-4 HTTP + WebUI checks:
+    //     - Live `GET /ui` delivers all R3 WebUI guards (cleanComplete, tail check, loadedModel pin, provisional separation)
+    //     - Single-model server during initial `loading=true` returns 503 on GET /v1/models (never leaks provisional ID!)
+    //     - Router Mode recognizes `last_loaded_model_id` after custom-alias swap + unload while still returning 404 for unknown models.
+    {
+      const std::string tmpl_src =
+          "{%- for m in messages -%}<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n{%- endfor -%}"
+          "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+      auto vd = make_test_vocab(tmpl_src);
+      vx::serve::Tokenizer tok(vd);
+      vx::serve::ChatTemplate tmpl(tmpl_src, "", "<|im_end|>");
+      auto trie = make_trie(tok);
+      ScriptedBackend sb(tok.n_vocab(), tok.data().eos);
+      vx::serve::SchedConfig sc;
+      sc.max_active = 2;
+      sc.park_slots = 0;
+      vx::serve::Scheduler sched(sb, sc);
+      vx::serve::ApiConfig ac_a;
+      ac_a.model_id = "real-public-a";
+      vx::serve::Api api_a(sched, tok, &tmpl, trie, ac_a);
+      vx::serve::ApiConfig ac_b;
+      ac_b.model_id = "custom-swapped-b";
+      vx::serve::Api api_b(sched, tok, &tmpl, trie, ac_b);
+
+      vx::serve::HttpConfig hc;
+      hc.host = "127.0.0.1";
+      hc.port = 0;
+      hc.threads = 4;
+      vx::serve::HttpServer svr(nullptr, hc);
+      svr.set_loading_state(true, "provisional-stem");
+      svr.set_swap_handler([&](const std::string& body, std::function<void(vx::serve::Api*)> publish) -> vx::serve::HttpReply {
+        const auto j = json::parse(body);
+        const std::string m = j.value("model", "");
+        if (m == "custom-swapped-b") {
+          publish(&api_b);
+          return vx::serve::HttpReply{200, "application/json", R"({"status":"swapped","loaded":true,"model":"custom-swapped-b"})"};
+        }
+        publish(&api_a);
+        return vx::serve::HttpReply{200, "application/json", R"({"status":"swapped","loaded":true,"model":"real-public-a"})"};
+      });
+      svr.set_unload_handler([&](std::function<void(vx::serve::Api*)> publish) -> vx::serve::HttpReply {
+        publish(nullptr);
+        return vx::serve::HttpReply{200, "application/json", R"({"status":"unloaded","loaded":false})"};
+      });
+      svr.start();
+      httplib::Client cli("127.0.0.1", svr.port());
+      cli.set_read_timeout(5);
+
+      auto r_ui = cli.Get("/ui");
+      check(r_ui && r_ui->status == 200, "codex-r3 WebUI: GET /ui -> 200");
+      if (r_ui && r_ui->status == 200) {
+        const std::string& html = r_ui->body;
+        check(html.find("const cleanComplete = !streamError && !aborted && sawDone && Boolean(finishReason)") !=
+                  std::string::npos &&
+                  html.find("finishReason !== \"length\" && hasReasoning") != std::string::npos,
+              "codex-r3 P0-3: WebUI Regenerate requires clean terminal completion & rejects reasoning-only length truncation");
+        check(html.find("editingState = { chatId, msgId: resolvedId, index: idx };") != std::string::npos &&
+                  html.find("curEdit && curEdit.chatId !== c.id") != std::string::npos,
+              "codex-r3 WebUI: editingState pinned by msgId & foreign edit conflict preserves draft");
+        check(html.find("rIdx === nextIdx && rIdx === live.messages.length - 1") != std::string::npos,
+              "codex-r3 P0-4: WebUI Regenerate refuses retroactive overwrite when follow-up turns exist");
+        check(html.find("let loadedModel = targetId;") != std::string::npos &&
+                  html.find("return loadedModel;") != std::string::npos,
+              "codex-r3 P1-3: WebUI ensureModelLoaded pins loadedModel instead of global serverInfo.model");
+        check(html.find("opt.dataset.provisional = \"1\"") != std::string::npos &&
+                  html.find("function isProvisionalModelId(") != std::string::npos &&
+                  html.find("function getSelectedRealModelId()") != std::string::npos,
+              "codex-r3 P1-4: WebUI separates provisional 503 placeholder from real catalog/loaded model ID");
+      }
+
+      auto rm_loading = cli.Get("/v1/models");
+      check(rm_loading && rm_loading->status == 503,
+            "codex-r3 P1-4: single-model GET /v1/models returns 503 while loading=true (never exposes provisional ID)");
+
+      svr.publish_api(&api_a);
+      auto ru1 = cli.Post("/v1/models/unload", "{}", "application/json");
+      check(ru1 && ru1->status == 200, "codex-r3 P1-4: unload after publish -> 200");
+      auto rm_unloaded = cli.Get("/v1/models");
+      check(rm_unloaded && rm_unloaded->status == 200 && rm_unloaded->body.find("real-public-a") != std::string::npos,
+            "codex-r3 P1-4: unloaded GET /v1/models returns real published ID");
+
+      // Router Mode: swap to custom alias `custom-swapped-b`, unload, reload `custom-swapped-b`, reject `unknown-c`!
+      svr.set_model_catalog({vx::serve::HttpModelEntry{"real-public-a", {}, false}});
+      svr.publish_api(&api_b);
+      auto ru2 = cli.Post("/v1/models/unload", "{}", "application/json");
+      check(ru2 && ru2->status == 200, "codex-r3 P1-1: router unload after custom-alias publish -> 200");
+      auto rl_unk = cli.Post("/v1/models/load", R"({"model":"unknown-c"})", "application/json");
+      check(rl_unk && rl_unk->status == 404, "codex-r3 P1-1: router still rejects unknown model with 404");
+      auto rl_b = cli.Post("/v1/models/load", R"({"model":"custom-swapped-b"})", "application/json");
+      check(rl_b && rl_b->status == 200 && rl_b->body.find("custom-swapped-b") != std::string::npos,
+            "codex-r3 P1-1: router allows reloading last published custom alias after unload");
+
+      svr.stop();
+      sched.stop();
+    }
+
+    fs::remove_all(r3base, ec);
+  }
 }
 
 }  // namespace

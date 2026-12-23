@@ -294,12 +294,13 @@ let chats = readStoredChats().filter(c => !isChatDeleted(c.id, c.updatedAt, dele
 if (!chats.length) chats = [newChatObj()];
 let activeChatId = chats[0].id;
 let pendingImages = [];
-let editingState = null;  // { chatId, index }
+let editingState = null;  // { chatId, msgId, index }
 let abortCtrl = null;
 let activeStream = null;  // { chatId, msgId, parentUserMsgId, parentUserText, parentUserImgSig, replaceMsgId, startedAt, msg }
 let stickyErrorBanner = false;
-let serverInfo = { model: "", loaded: false, vision: false, max_context: 4096 };
+let serverInfo = { model: "", loaded: false, provisional: false, status: "", vision: false, max_context: 4096 };
 let modelsCatalog = [];
+let userSelectedModelId = "";
 
 const $ = id => document.getElementById(id);
 const chatEl = $("chat"), promptEl = $("promptBox"), sendBtn = $("sendBtn");
@@ -371,7 +372,9 @@ function commitStreamResult(spec, msgSnapshot){
         const nextIdx = pIdx + 1;
         if (spec.replaceMsgId) {
           const rIdx = live.messages.findIndex(m => m && m.id === spec.replaceMsgId);
-          if (rIdx === nextIdx) {
+          // P0-4: Only replace `A1` if it is STILL the tail message immediately following its parent `Q1`;
+          // if another tab already appended follow-up turns `[Q2, A2]`, discard the stale regeneration!
+          if (rIdx === nextIdx && rIdx === live.messages.length - 1) {
             live.messages[rIdx] = msgSnapshot;
             touchChat(live);
             committed = true;
@@ -384,7 +387,7 @@ function commitStreamResult(spec, msgSnapshot){
           live.messages.push(msgSnapshot);
           touchChat(live);
           committed = true;
-        } else if (live.messages[nextIdx] && live.messages[nextIdx].id === msgSnapshot.id) {
+        } else if (live.messages[nextIdx] && live.messages[nextIdx].id === msgSnapshot.id && nextIdx === live.messages.length - 1) {
           live.messages[nextIdx] = msgSnapshot;
           touchChat(live);
           committed = true;
@@ -408,8 +411,10 @@ function clearEditMode(resetDraft = false){
     renderImageStrip();
   }
 }
-function showEditMode(chatId, idx){
-  editingState = { chatId, index: idx };
+function showEditMode(chatId, idx, msgId){
+  const tc = chats.find(x => x.id === chatId);
+  const resolvedId = msgId || (tc && tc.messages && tc.messages[idx] ? tc.messages[idx].id : "");
+  editingState = { chatId, msgId: resolvedId, index: idx };
   let eb = $("editBanner");
   if (!eb) {
     eb = document.createElement("div");
@@ -436,7 +441,7 @@ function applyI18n(){
   $("themeBtn").textContent = theme === "dark" ? "Light" : "Dark";
   sendBtn.textContent = abortCtrl ? t("stop") : t("send");
   document.querySelectorAll("[data-i18n]").forEach(el => { el.textContent = t(el.dataset.i18n); });
-  if (editingState) showEditMode(editingState.chatId, editingState.index);
+  if (editingState) showEditMode(editingState.chatId, editingState.index, editingState.msgId);
   renderChat();
 }
 
@@ -605,7 +610,7 @@ function buildMsgNode(msg, idx){
       promptEl.value = msg.text || "";
       pendingImages = (msg.images || []).slice();
       renderImageStrip();
-      showEditMode(activeChat().id, idx);
+      showEditMode(activeChat().id, idx, msg.id);
       promptEl.focus();
     };
     acts.appendChild(edBtn);
@@ -731,13 +736,35 @@ function authHeaders(){
 }
 )HTML";
 
-    static constexpr std::string_view kPart4 = R"HTML(async function pollStatus(){
+    static constexpr std::string_view kPart4 = R"HTML(function getSelectedRealModelId(){
+  const ms = $("modelSelect");
+  if (!ms || !ms.value) return "";
+  const opts = Array.from(ms.options || []);
+  const selOpt = opts.find(o => o && o.value === ms.value);
+  if (selOpt && selOpt.dataset && selOpt.dataset.provisional === "1") return "";
+  return ms.value;
+}
+function isProvisionalModelId(id){
+  if (!id) return false;
+  const ms = $("modelSelect");
+  const opts = Array.from((ms && ms.options) || []);
+  const opt = opts.find(o => o && o.value === id);
+  if (opt && opt.dataset && opt.dataset.provisional === "1") return true;
+  if (serverInfo.provisional && serverInfo.model === id && !modelsCatalog.some(m => m.id === id)) return true;
+  return false;
+}
+
+async function pollStatus(){
   try {
     const r = await fetch("/health");
     const d = await r.json();
     const pill = $("statusPill"), txt = $("statusTxt"), banner = $("loadBanner");
     if (r.status === 503 || d.status === "loading" || d.status === "swapping"){
-      serverInfo = Object.assign({}, d, { loaded: false });
+      serverInfo = Object.assign({}, d, {
+        status: d.status || "loading",
+        loaded: false,
+        provisional: true
+      });
       modelsCatalog = modelsCatalog.map(m => Object.assign({}, m, { loaded: false }));
       pill.className = "pill warn";
       txt.textContent = d.status === "swapping" ? "swapping..." : "loading...";
@@ -746,13 +773,16 @@ function authHeaders(){
       const ms = $("modelSelect");
       if (d.model && !ms.options.length){
         const opt = document.createElement("option");
-        opt.value = d.model; opt.textContent = d.model; opt.selected = true;
+        opt.value = d.model;
+        opt.textContent = d.model;
+        opt.dataset.provisional = "1";
+        opt.selected = true;
         ms.appendChild(opt);
       }
       return;
     }
     if (!stickyErrorBanner) banner.classList.remove("show");
-    serverInfo = d;
+    serverInfo = Object.assign({}, d, { provisional: false });
     if (d.loaded === false) {
       // P1-2: Invalidate stale `loaded: true` entries immediately when /health reports unloaded.
       modelsCatalog = modelsCatalog.map(m => Object.assign({}, m, { loaded: false }));
@@ -776,20 +806,31 @@ function authHeaders(){
       if (d.loaded === false) {
         modelsCatalog = modelsCatalog.map(m => Object.assign({}, m, { loaded: false }));
       }
-      const curVal = ms.value || d.model;
+      // P1-4: Ignore provisional 503 placeholder options when selecting the real loaded/catalog model ID.
+      const prevRealVal = userSelectedModelId || getSelectedRealModelId();
+      const preferredVal = (prevRealVal && modelsCatalog.some(m => m.id === prevRealVal))
+        ? prevRealVal
+        : (d.model || "");
       ms.innerHTML = "";
       for (const m of modelsCatalog){
         const opt = document.createElement("option");
         opt.value = m.id;
         opt.textContent = (m.loaded ? "* " : "") + m.id;
-        if (m.id === curVal || (!curVal && m.loaded)) opt.selected = true;
+        opt.dataset.provisional = "0";
+        if (m.id === preferredVal || (!preferredVal && m.loaded)) opt.selected = true;
         ms.appendChild(opt);
       }
       if (!ms.options.length && d.model){
         const opt = document.createElement("option");
-        opt.value = d.model; opt.textContent = d.model; opt.selected = true; ms.appendChild(opt);
+        opt.value = d.model; opt.textContent = d.model; opt.dataset.provisional = "0"; opt.selected = true; ms.appendChild(opt);
       }
-      if (!ms.value && ms.options.length) ms.value = ms.options[0].value;
+      if (ms.options.length) {
+        const chosenOpt = Array.from(ms.options).find(o => o.selected) || ms.options[0];
+        ms.value = chosenOpt.value;
+      }
+      if (userSelectedModelId && !modelsCatalog.some(m => m.id === userSelectedModelId)) {
+        userSelectedModelId = "";
+      }
     } else if (d.loaded === false && ms.options.length) {
       for (const opt of ms.options) opt.textContent = opt.value;
     }
@@ -812,18 +853,26 @@ function authHeaders(){
 }
 
 async function ensureModelLoaded(modelId){
-  // P1-2: Always refresh server state when model ID is missing or state is unloaded/empty; never invent `"default"`.
-  let targetId = modelId || $("modelSelect").value || serverInfo.model || "";
-  if (!targetId || serverInfo.loaded === false || (!serverInfo.model && !modelsCatalog.length)) {
+  // P1-2, P1-3 & P1-4: Separate provisional 503 loading placeholders from explicit/real catalog IDs,
+  // never send duplicate `/v1/models/load` during startup loading, and pin the confirmed `targetId` across loads!
+  const explicitId = (modelId && !isProvisionalModelId(modelId)) ? modelId : "";
+  let targetId = explicitId || getSelectedRealModelId() || (!serverInfo.provisional ? (serverInfo.model || "") : "");
+  if (!targetId || serverInfo.loaded === false || serverInfo.provisional || (!serverInfo.model && !modelsCatalog.length)) {
     await pollStatus();
-    targetId = modelId || $("modelSelect").value || serverInfo.model || (modelsCatalog[0] ? modelsCatalog[0].id : "");
+    if (serverInfo.provisional || serverInfo.status === "loading" || serverInfo.status === "swapping") {
+      throw new Error(serverInfo.status === "swapping"
+        ? "Model swap is in progress — please wait until it finishes."
+        : "Model is still loading — please wait until startup finishes.");
+    }
+    const explicitStillValid = explicitId && (!modelsCatalog.length || modelsCatalog.some(m => m.id === explicitId));
+    targetId = (explicitStillValid ? explicitId : "") || getSelectedRealModelId() || serverInfo.model || (modelsCatalog[0] ? modelsCatalog[0].id : "");
   }
   if (!targetId) {
     throw new Error("Model is still loading — please wait until a model is available.");
   }
   const entry = modelsCatalog.find(m => m.id === targetId);
   // P1-1: Never trigger unnecessary `/v1/models/load` on an already-loaded single-model server (e.g. `--backend mock`).
-  if (serverInfo.loaded !== false) {
+  if (serverInfo.loaded !== false && !serverInfo.provisional) {
     if (entry && entry.loaded === true) return targetId;
     if (serverInfo.model && serverInfo.model === targetId) return targetId;
     if (modelsCatalog.length === 1 && entry && entry.loaded !== false) return targetId;
@@ -842,8 +891,15 @@ async function ensureModelLoaded(modelId){
   if (!lr.ok) {
     throw new Error(`Model load HTTP ${lr.status}: ` + await lr.text());
   }
-  await pollStatus();
-  return serverInfo.model || $("modelSelect").value || targetId;
+  // P1-3: Pin the loaded model from `/v1/models/load` response (or `targetId`); NEVER let a concurrent
+  // `pollStatus()` switch this turn's outgoing model to another client's model!
+  let loadedModel = targetId;
+  try {
+    const ld = await lr.json();
+    if (ld && typeof ld.model === "string" && ld.model) loadedModel = ld.model;
+  } catch {}
+  try { await pollStatus(); } catch {}
+  return loadedModel;
 }
 )HTML";
 
@@ -879,7 +935,8 @@ async function ensureModelLoaded(modelId){
 
   // P0-2 & BX P0-5: Do NOT push an empty assistant placeholder into `c.messages` or `localStorage` before tokens arrive!
   // Render a transient streaming DOM node and bind `activeStream` strictly to `parentUserMsgId`.
-  const initialModel = $("modelSelect").value || serverInfo.model || "";
+  const requestedModel = getSelectedRealModelId();
+  const initialModel = requestedModel || (!serverInfo.provisional ? (serverInfo.model || "") : "");
   const aMsg = {
     id: makeMsgId(),
     parentUserMsgId: parentUser ? parentUser.id : "",
@@ -911,13 +968,16 @@ async function ensureModelLoaded(modelId){
   let thinkDetails = null, thinkBody = null, thinkSum = null;
   let thinkT0 = 0;
   let streamError = "";
+  let aborted = false;
+  let sawDone = false;
+  let finishReason = "";
 
   abortCtrl = new AbortController();
   sendBtn.textContent = t("stop");
   sendBtn.className = "danger";
 
   try {
-    const chosenModel = await ensureModelLoaded($("modelSelect").value || "");
+    const chosenModel = await ensureModelLoaded(requestedModel);
     aMsg.model = chosenModel;
     const reqBody = {
       model: chosenModel,
@@ -957,58 +1017,73 @@ async function ensureModelLoaded(modelId){
       wireCopyButtons(bodyEl, r.blocks);
       chatEl.scrollTop = chatEl.scrollHeight;
     };
+    const processFrame = frame => {
+      for (const line of frame.split("\n")){
+        if (!line.startsWith("data:")) continue;
+        const payload = line.slice(5).trim();
+        if (payload === "[DONE]") {
+          sawDone = true;
+          continue;
+        }
+        const ev = JSON.parse(payload);
+        // BX P1-2: Surface HTTP-200 SSE `{"error": ...}` immediately and never persist an empty assistant message.
+        if (ev && ev.error){
+          streamError = typeof ev.error === "string" ? ev.error : (ev.error.message || JSON.stringify(ev.error));
+          break;
+        }
+        if (ev.choices && ev.choices.length){
+          const ch0 = ev.choices[0];
+          const fr = ch0 && ch0.finish_reason;
+          if (typeof fr === "string" && fr) finishReason = fr;
+          const delta = (ch0 && ch0.delta) || {};
+          if (delta.reasoning_content){
+            if (!thinkDetails){
+              thinkT0 = performance.now();
+              thinkDetails = document.createElement("details");
+              thinkDetails.className = "think";
+              thinkDetails.open = true;
+              thinkSum = document.createElement("summary");
+              thinkBody = document.createElement("div");
+              thinkBody.className = "think-body";
+              thinkDetails.appendChild(thinkSum);
+              thinkDetails.appendChild(thinkBody);
+              wrap.insertBefore(thinkDetails, bodyEl);
+            }
+            aMsg.reasoning += delta.reasoning_content;
+            aMsg.thinkSec = (performance.now() - thinkT0) / 1000;
+            thinkSum.textContent = `${t("thinking")} (${aMsg.thinkSec.toFixed(1)}s)`;
+            thinkBody.textContent = aMsg.reasoning;
+          }
+          if (delta.content){
+            if (thinkDetails && thinkDetails.open && !aMsg.text) thinkDetails.open = false;
+            aMsg.text += delta.content;
+            const now = performance.now();
+            if (now - renderTick > 45){ renderTick = now; paintMd(); }
+          }
+          if (delta.tool_calls && delta.tool_calls.length){
+            for (const tc of delta.tool_calls) aMsg.tool_calls.push(tc);
+          }
+        }
+        if (ev.meta_info) finalMeta = ev.meta_info;
+        if (ev.usage) finalUsage = ev.usage;
+      }
+    };
     while (!streamError){
       const { value, done } = await reader.read();
-      if (done) break;
-      buf += dec.decode(value, { stream: true });
+      if (done) {
+        buf += dec.decode();
+        break;
+      }
+      buf += dec.decode(value, { stream: true }).replace(/\r\n/g, "\n");
       let idx;
       while (!streamError && (idx = buf.indexOf("\n\n")) !== -1){
         const frame = buf.slice(0, idx).trim();
         buf = buf.slice(idx + 2);
-        for (const line of frame.split("\n")){
-          if (!line.startsWith("data:")) continue;
-          const payload = line.slice(5).trim();
-          if (payload === "[DONE]") continue;
-          const ev = JSON.parse(payload);
-          // BX P1-2: Surface HTTP-200 SSE `{"error": ...}` immediately and never persist an empty assistant message.
-          if (ev && ev.error){
-            streamError = typeof ev.error === "string" ? ev.error : (ev.error.message || JSON.stringify(ev.error));
-            break;
-          }
-          if (ev.choices && ev.choices.length){
-            const delta = ev.choices[0].delta || {};
-            if (delta.reasoning_content){
-              if (!thinkDetails){
-                thinkT0 = performance.now();
-                thinkDetails = document.createElement("details");
-                thinkDetails.className = "think";
-                thinkDetails.open = true;
-                thinkSum = document.createElement("summary");
-                thinkBody = document.createElement("div");
-                thinkBody.className = "think-body";
-                thinkDetails.appendChild(thinkSum);
-                thinkDetails.appendChild(thinkBody);
-                wrap.insertBefore(thinkDetails, bodyEl);
-              }
-              aMsg.reasoning += delta.reasoning_content;
-              aMsg.thinkSec = (performance.now() - thinkT0) / 1000;
-              thinkSum.textContent = `${t("thinking")} (${aMsg.thinkSec.toFixed(1)}s)`;
-              thinkBody.textContent = aMsg.reasoning;
-            }
-            if (delta.content){
-              if (thinkDetails && thinkDetails.open && !aMsg.text) thinkDetails.open = false;
-              aMsg.text += delta.content;
-              const now = performance.now();
-              if (now - renderTick > 45){ renderTick = now; paintMd(); }
-            }
-            if (delta.tool_calls && delta.tool_calls.length){
-              for (const tc of delta.tool_calls) aMsg.tool_calls.push(tc);
-            }
-          }
-          if (ev.meta_info) finalMeta = ev.meta_info;
-          if (ev.usage) finalUsage = ev.usage;
-        }
+        if (frame) processFrame(frame);
       }
+    }
+    if (!streamError && buf.trim()){
+      processFrame(buf.replace(/\r\n/g, "\n").trim());
     }
     if (!streamError){
       paintMd();
@@ -1018,14 +1093,33 @@ async function ensureModelLoaded(modelId){
       }
     }
   } catch (e){
-    if (e.name !== "AbortError") streamError = e.message || String(e);
+    if (e && e.name === "AbortError") aborted = true;
+    else streamError = (e && e.message) ? e.message : String(e);
   } finally {
+    if (abortCtrl && abortCtrl.signal && abortCtrl.signal.aborted) aborted = true;
     abortCtrl = null;
     activeStream = null;
     sendBtn.textContent = t("send");
     sendBtn.className = "";
-    const hasContent = Boolean((aMsg.text && aMsg.text.trim()) || (aMsg.reasoning && aMsg.reasoning.trim()) || (aMsg.tool_calls && aMsg.tool_calls.length));
-    if (!hasContent){
+    const hasFinalOutput = Boolean((aMsg.text && aMsg.text.trim()) || (aMsg.tool_calls && aMsg.tool_calls.length));
+    const hasReasoning = Boolean(aMsg.reasoning && aMsg.reasoning.trim());
+    const hasContent = hasFinalOutput || hasReasoning;
+    const isRegen = Boolean(streamSpec.replaceMsgId);
+    const cleanComplete = !streamError && !aborted && sawDone && Boolean(finishReason) &&
+      finishReason !== "error" && finishReason !== "content_filter" &&
+      (hasFinalOutput || (finishReason !== "length" && hasReasoning));
+    if (isRegen && !cleanComplete){
+      // P0-3: Non-destructive Regenerate — NEVER overwrite existing `[Q, A]` on partial+SSE error,
+      // partial+Stop, bare `[DONE]`, role+`[DONE]`, or truncated EOF!
+      const regenErr = streamError || (!aborted ? "Stream ended before completion; previous response preserved." : "");
+      if (regenErr){
+        stickyErrorBanner = true;
+        const b = $("loadBanner");
+        if (b){ b.textContent = "Error: " + regenErr; b.classList.add("show"); }
+      }
+      await commitStreamResult(streamSpec, null);
+      renderSidebar(); renderChat();
+    } else if (!hasContent){
       // P0-2 / BX P1-2 / BX P0-5: Never persist an empty assistant draft (error or abort); keep previous messages intact!
       if (streamError){
         stickyErrorBanner = true;
@@ -1049,28 +1143,72 @@ async function ensureModelLoaded(modelId){
     promptEl.focus();
   }
 }
+)HTML";
 
-function sendOrStop(){
+    static constexpr std::string_view kPart6 = R"HTML(async function sendOrStop(){
   if (abortCtrl){ abortCtrl.abort(); return; }
   const text = promptEl.value.trim();
   if (!text && !pendingImages.length) return;
   stickyErrorBanner = false;
   const c = activeChat();
-  if (editingState && editingState.chatId === c.id && editingState.index >= 0 && editingState.index < c.messages.length){
-    c.messages = c.messages.slice(0, editingState.index);
-    clearEditMode(false);
-  } else if (editingState && editingState.chatId !== c.id) {
-    clearEditMode(false);
+  const curEdit = editingState ? Object.assign({}, editingState) : null;
+  if (curEdit && curEdit.chatId !== c.id){
+    stickyErrorBanner = true;
+    const b = $("loadBanner");
+    if (b){
+      b.textContent = lang === "ko"
+        ? "편집 중인 대화가 다른 탭에서 삭제되거나 변경되었습니다 — 초안을 보존했습니다."
+        : "Edited chat was deleted or changed in another tab — draft preserved.";
+      b.classList.add("show");
+    }
+    return;
   }
-  if (!c.title) c.title = (text || "Image chat").slice(0, 34);
   const userMsg = { id: makeMsgId(), role: "user", text, images: pendingImages.slice() };
-  c.messages.push(userMsg);
-  touchChat(c);
+  const targetChatId = c.id;
+  const commitRes = await withStoreLock(() => {
+    const merged = mergeChats(chats, readStoredChats(), deletedTombstones, readDeletedTombstones());
+    chats = merged.chats.length ? merged.chats : [newChatObj()];
+    deletedTombstones = merged.deleted;
+    const live = chats.find(x => x.id === targetChatId);
+    if (!live || isChatDeleted(targetChatId, live.updatedAt, deletedTombstones)){
+      if (!chats.some(x => x.id === activeChatId)) activeChatId = chats[0].id;
+      persistMergedChats();
+      return { ok: false, reason: "chat_deleted" };
+    }
+    if (curEdit){
+      const mIdx = curEdit.msgId
+        ? live.messages.findIndex(m => m && m.id === curEdit.msgId)
+        : (curEdit.index >= 0 && curEdit.index < live.messages.length ? curEdit.index : -1);
+      if (mIdx < 0){
+        persistMergedChats();
+        return { ok: false, reason: "msg_deleted" };
+      }
+      live.messages = live.messages.slice(0, mIdx);
+    }
+    if (!live.title) live.title = (text || "Image chat").slice(0, 34);
+    live.messages.push(userMsg);
+    touchChat(live);
+    persistMergedChats();
+    return { ok: true };
+  });
+  if (!commitRes.ok){
+    stickyErrorBanner = true;
+    const b = $("loadBanner");
+    if (b){
+      b.textContent = commitRes.reason === "msg_deleted"
+        ? (lang === "ko" ? "편집 중인 메시지가 다른 탭에서 삭제되었습니다 — 초안을 보존했습니다." : "Edited message was deleted in another tab — draft preserved.")
+        : (lang === "ko" ? "편집 중인 대화가 다른 탭에서 삭제되었습니다 — 초안을 보존했습니다." : "Edited chat was deleted in another tab — draft preserved.");
+      b.classList.add("show");
+    }
+    renderSidebar(); renderChat();
+    return;
+  }
+  if (curEdit) clearEditMode(false);
   promptEl.value = "";
   promptEl.style.height = "auto";
   pendingImages = [];
   renderImageStrip();
-  saveChats(); renderSidebar(); renderChat();
+  renderSidebar(); renderChat();
   runAssistantTurn({ parentUserMsg: userMsg });
 }
 
@@ -1129,8 +1267,9 @@ $("closeSettingsBtn").onclick = () => $("settingsPane").classList.remove("open")
 $("menuBtn").onclick = () => $("sidebar").classList.add("open");
 $("closeSideBtn").onclick = () => $("sidebar").classList.remove("open");
 $("modelSelect").onchange = async () => {
-  const id = $("modelSelect").value;
+  const id = getSelectedRealModelId();
   if (!id) return;
+  userSelectedModelId = id;
   try {
     await ensureModelLoaded(id);
   } catch {}
@@ -1144,7 +1283,16 @@ window.addEventListener("storage", e => {
     // P0-2: Do NOT re-inject an uncommitted activeStream into `chats`; if another tab edited or deleted
     // the parent user message, `commitStreamResult` will cleanly discard the stale stream on completion.
     if (!chats.some(c => c.id === activeChatId)) {
-      if (editingState && editingState.chatId === activeChatId) clearEditMode(true);
+      if (editingState && editingState.chatId === activeChatId) {
+        stickyErrorBanner = true;
+        const b = $("loadBanner");
+        if (b){
+          b.textContent = lang === "ko"
+            ? "편집 중인 대화가 다른 탭에서 삭제되었습니다 — 초안을 보존했습니다."
+            : "Edited chat was deleted in another tab — draft preserved.";
+          b.classList.add("show");
+        }
+      }
       activeChatId = chats[0].id;
     }
     renderSidebar();
@@ -1170,12 +1318,13 @@ setInterval(pollStatus, 4000);
 )HTML";
 
     std::string combined;
-    combined.reserve(kPart1.size() + kPart2.size() + kPart3.size() + kPart4.size() + kPart5.size());
+    combined.reserve(kPart1.size() + kPart2.size() + kPart3.size() + kPart4.size() + kPart5.size() + kPart6.size());
     combined.append(kPart1);
     combined.append(kPart2);
     combined.append(kPart3);
     combined.append(kPart4);
     combined.append(kPart5);
+    combined.append(kPart6);
     return combined;
   }();
   return html;

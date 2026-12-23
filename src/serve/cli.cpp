@@ -1759,8 +1759,9 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
     fail("vx serve: specify a model path, directory, --tok-dir, or --models-dir <dir>");
   }
 
-  // P1-5: Check early whether initial model's explicit `--alias` / `--model-id` (or stem) collides with a
-  // DIFFERENT physical file in `--models-dir` catalog so unload+reload can never silently switch to the wrong file!
+  // P1-2 & P1-5: Predict initial model's resolved public ID (explicit `--alias`/`--model-id`, DS41 default, or
+  // GGUF header metadata mirroring `api_config()` + `bind_model()`) BEFORE starting HTTP or loading weights so any
+  // collision with a DIFFERENT physical file in `--models-dir` catalog aborts startup immediately with exit code 1!
   const fs::path initial_model_path = [&]() -> fs::path {
     const std::string raw = a_serve.has("model") ? a_serve.get("model") : (!a_serve.pos.empty() ? a_serve.pos[0] : std::string());
     if (raw.empty()) return {};
@@ -1769,15 +1770,59 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
     const fs::path cp = fs::weakly_canonical(p, ec);
     return ec ? p : cp;
   }();
-  if (has_initial_model && !catalog_map.empty() && a_serve.has("model-id")) {
-    const std::string explicit_alias = a_serve.get("model-id");
-    if (auto cit = catalog_map.find(explicit_alias); cit != catalog_map.end()) {
+  auto predict_initial_public_model_id = [](const Args& a_in, const fs::path& mp) -> std::string {
+    if (a_in.has("model-id")) return a_in.get("model-id");
+    std::string def_id = ApiConfig{}.model_id;
+    if (mp.empty()) return def_id;
+    std::error_code ec;
+    if (ds41::is_deepseek_v41_model_path(mp)) {
+      return "deepseek-v4.1-flash";
+    }
+    if (fs::is_regular_file(mp, ec)) {
+      try {
+        const auto shard = gguf::read_shard(mp, 0);
+        auto get_str = [&](std::string_view k) -> std::string {
+          for (const auto& [kk, vv] : shard.kv) {
+            if (kk == k && vv.type == gguf::ValueType::STRING) return vv.s;
+          }
+          return {};
+        };
+        auto get_int = [&](std::string_view k) -> int {
+          for (const auto& [kk, vv] : shard.kv) {
+            if (kk == k && vv.is_int()) return static_cast<int>(vv.as_int());
+          }
+          return 0;
+        };
+        const std::string arch = get_str("general.architecture");
+        const int n_embd = arch.empty() ? 0 : get_int(arch + ".embedding_length");
+        const int n_layer_all = arch.empty() ? 0 : get_int(arch + ".block_count");
+        const int n_nextn = arch.empty() ? 0 : get_int(arch + ".nextn_predict_layers");
+        const int n_layer = std::max(0, n_layer_all - std::max(0, n_nextn));
+        if (arch == "mistral5") {
+          if (n_embd == 5632 && n_layer == 52) def_id = "mistral5-flash-422b";
+          else if (n_embd == 3072 && n_layer == 40) def_id = "mistral5-nano-95b";
+          else def_id = "mistral5";
+          const std::string gname = get_str("general.name");
+          if (!gname.empty()) def_id = gname;
+        } else if (n_embd == 2048 && n_layer == 40) {
+          def_id = "qwen4-35b-a3b";
+        }
+      } catch (const std::exception&) {
+        // Post-load fatal_startup_conflict check still enforces exact collision abort if header cannot be pre-read.
+      }
+    }
+    return def_id;
+  };
+  const std::string predicted_initial_id =
+      has_initial_model ? predict_initial_public_model_id(a_serve, initial_model_path) : std::string();
+  if (has_initial_model && !catalog_map.empty() && !predicted_initial_id.empty()) {
+    if (auto cit = catalog_map.find(predicted_initial_id); cit != catalog_map.end()) {
       std::error_code ec;
       const fs::path cp_cat = fs::weakly_canonical(cit->second.model_path, ec);
       const fs::path cat_cmp = ec ? cit->second.model_path : cp_cat;
       if (initial_model_path.empty() || cat_cmp != initial_model_path) {
-        fail("vx serve: --alias/--model-id '{}' conflicts with different catalog model '{}'; choose a unique alias",
-             explicit_alias, path_to_utf8(cit->second.model_path));
+        fail("vx serve: initial model public ID '{}' conflicts with different catalog model '{}'; pass a distinct --alias / --model-id",
+             predicted_initial_id, path_to_utf8(cit->second.model_path));
       }
     }
   }
@@ -1906,7 +1951,10 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   std::unique_ptr<ServeRuntime> rt;
   Args cur_args = a_serve;
   const Args initial_model_args = a_serve;
+  std::string last_published_model_id;
+  Args last_published_args = a_serve;
   std::string init_load_error;
+  std::atomic<bool> fatal_startup_conflict{false};
   std::string initial_pending_id;
   std::string initial_public_model_id;
   ApiConfig serve_ac;
@@ -1914,10 +1962,12 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   HttpServer http(nullptr, hc);
   if (!http_catalog.empty()) http.set_model_catalog(http_catalog);
   if (has_initial_model) {
-    initial_pending_id = a_serve.has("model-id")
-                             ? a_serve.get("model-id")
-                             : (a_serve.has("model") ? path_to_utf8(utf8_path(a_serve.get("model")).stem())
-                                                     : (!a_serve.pos.empty() ? path_to_utf8(utf8_path(a_serve.pos[0]).stem()) : std::string("model")));
+    initial_pending_id = !predicted_initial_id.empty()
+                             ? predicted_initial_id
+                             : (a_serve.has("model-id")
+                                    ? a_serve.get("model-id")
+                                    : (a_serve.has("model") ? path_to_utf8(utf8_path(a_serve.get("model")).stem())
+                                                            : (!a_serve.pos.empty() ? path_to_utf8(utf8_path(a_serve.pos[0]).stem()) : std::string("model"))));
     http.set_loading_state(true, initial_pending_id);
   }
 
@@ -1984,10 +2034,15 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
     next_a.opt.erase("auto-drafter");
     next_a.opt.erase("auto-dflash2-dir");
 
+    // P1-1: Track the last published `(model_id, cur_args)` across swaps so single-model `swap --model-id B`
+    // followed by `unload` and `load {"model":"B"}` cleanly restores `B`! Once `initial_public_model_id` is known,
+    // never match a stale provisional `initial_pending_id`.
+    const bool matches_last_published =
+        !last_published_model_id.empty() && req_model == last_published_model_id;
     const bool matches_initial =
         has_initial_model &&
-        ((!initial_public_model_id.empty() && req_model == initial_public_model_id) ||
-         (!initial_pending_id.empty() && req_model == initial_pending_id));
+        (!initial_public_model_id.empty() ? (req_model == initial_public_model_id)
+                                          : (!initial_pending_id.empty() && req_model == initial_pending_id));
     bool set_pos_from_model = true;
     std::string new_model = req_model;
     if (auto cat_it = catalog_map.find(req_model); cat_it != catalog_map.end()) {
@@ -2002,6 +2057,10 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       if (!no_vision_cli && !explicit_vision_cli && !b.vision_path.empty()) {
         next_a.opt["mmproj"] = path_to_utf8(b.vision_path);
       }
+    } else if (matches_last_published) {
+      // P1-1: Reload the last successfully published model (including custom `--model-id` / `--ctx` swaps).
+      next_a = last_published_args;
+      set_pos_from_model = false;
     } else if (matches_initial) {
       // P1-2 & AX P1-3: Reload initial model (including `--backend mock` or custom `--alias`) using its exact startup args
       // without injecting a bogus positional filename.
@@ -2225,6 +2284,8 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
     try {
       rt = build_runtime(next_a, std::move(next_rt), /*model_loaded=*/true);
       cur_args = std::move(next_a);
+      last_published_model_id = rt->api->model_id();
+      last_published_args = cur_args;
       publish(rt->api.get());
     } catch (const std::exception& swap_ex) {
       next_rt.reset();
@@ -2243,6 +2304,8 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
               fail("failed to restore previous LoRA scales across replicas during swap rollback");
             }
           }
+          last_published_model_id = rt->api->model_id();
+          last_published_args = cur_args;
           publish(rt->api.get());
           rollback_note = " (previous model restored)";
         } catch (const std::exception& rb_ex) {
@@ -2357,14 +2420,15 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
             }
             std::fflush(stdout);
             initial_public_model_id = rt->api->model_id();
-            // P1-5: Verify initial model's resolved public ID does not silently collide with a DIFFERENT physical
-            // catalog file; if clean, register it in Router catalog so it stays reloadable after swapping away.
+            // P1-2 & P1-5: Verify initial model's resolved public ID does not silently collide with a DIFFERENT physical
+            // catalog file; treat any collision as a fatal configuration error that ALWAYS aborts startup!
             if (!http_catalog.empty() && !initial_public_model_id.empty()) {
               if (auto cit = catalog_map.find(initial_public_model_id); cit != catalog_map.end()) {
                 std::error_code ec;
                 const fs::path cp_cat = fs::weakly_canonical(cit->second.model_path, ec);
                 const fs::path cat_cmp = ec ? cit->second.model_path : cp_cat;
                 if (initial_model_path.empty() || cat_cmp != initial_model_path) {
+                  fatal_startup_conflict.store(true, std::memory_order_release);
                   fail("initial model public ID '{}' conflicts with different catalog model '{}'; pass a distinct --alias / --model-id",
                        initial_public_model_id, path_to_utf8(cit->second.model_path));
                 }
@@ -2377,11 +2441,13 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
                 http.set_model_catalog(http_catalog);
               }
             }
+            last_published_model_id = initial_public_model_id;
+            last_published_args = a_serve;
             return rt->api.get();
           },
           init_load_error);
       if (!ok) {
-        if (http_catalog.empty()) {
+        if (http_catalog.empty() || fatal_startup_conflict.load(std::memory_order_acquire)) {
           g_stop.store(true, std::memory_order_release);
         } else {
           std::fprintf(stderr, "router: initial load of '%s' failed: %s (server stays ready for other catalog models)\n",

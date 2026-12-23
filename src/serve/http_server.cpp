@@ -940,16 +940,20 @@ struct HttpServer::Impl {
           reply(res, lease.api->models());
           return;
         }
-        // P1-2: When a single-model server with reload support is unloaded (or still loading), return 200 with
-        // the reloadable public model ID marked `loaded: false` so WebUI never keeps stale `loaded: true`.
+        // P1-2 & P1-4: When a single-model server with reload support is unloaded after a real model loaded,
+        // return 200 with the last published public model ID marked `loaded: false` so WebUI never keeps stale
+        // `loaded: true`. While initial startup `loading` is still running, return 503 so provisional
+        // `pending_model` is never published as a real catalog ID!
         std::string reload_id;
         bool can_reload = false;
+        bool is_loading = false;
         {
           std::lock_guard lk(state_mu);
           can_reload = static_cast<bool>(swap_fn);
-          reload_id = !last_loaded_model_id.empty() ? last_loaded_model_id : pending_model;
+          is_loading = loading;
+          reload_id = last_loaded_model_id;
         }
-        if (can_reload && !reload_id.empty()) {
+        if (!is_loading && can_reload && !reload_id.empty()) {
           const int64_t now_ts = std::chrono::duration_cast<std::chrono::seconds>(
                                      std::chrono::system_clock::now().time_since_epoch()).count();
           nlohmann::ordered_json out = {
@@ -1004,6 +1008,7 @@ struct HttpServer::Impl {
       HttpServer::SwapFn fn_copy;
       std::vector<HttpModelEntry> cat_copy;
       std::string active_id;
+      std::string last_loaded_id;
       {
         std::lock_guard lk(state_mu);
         if (shutting_down) {
@@ -1013,17 +1018,19 @@ struct HttpServer::Impl {
         fn_copy = swap_fn;
         cat_copy = catalog;
         if (active_api) active_id = active_api->model_id();
+        last_loaded_id = last_loaded_model_id;
       }
       if (!fn_copy) {
         reply(res, HttpReply{501, "application/json", R"({"error":{"message":"model hot-swap not enabled on this server","type":"invalid_request_error"}})"});
         return;
       }
-      // In Router Mode (`!catalog.empty()`), strictly restrict `/v1/models/load|swap` to known catalog IDs or the
-      // active model (BX P0-5), rejecting unknown models / arbitrary paths with 404 BEFORE touching live model A!
+      // In Router Mode (`!catalog.empty()`), strictly restrict `/v1/models/load|swap` to known catalog IDs, the
+      // active model, or the last published public ID (BX P0-5 + R3 P1-1), rejecting unknown models / arbitrary
+      // paths with 404 BEFORE touching live model A!
       if (!cat_copy.empty()) {
         const std::string want = extract_req_model(req.body);
         if (!want.empty()) {
-          bool known = (want == active_id);
+          bool known = (want == active_id) || (!last_loaded_id.empty() && want == last_loaded_id);
           if (!known) {
             for (const auto& entry : cat_copy) {
               if (entry.id == want) {
