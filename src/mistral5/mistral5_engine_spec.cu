@@ -210,9 +210,10 @@ bool Mistral5Engine::Impl::mtp_draft_chain_greedy(int sl, int32_t root_token, in
     ll8_eager_pending = false;
   }
 
-  const GraphKey key{static_cast<int>(FastPassKind::MtpChain), depth, 0, need_sparse ? 1 : 0, 0, 0, 0, 0};
+  const int want_probs_k = (draft_probs_out != nullptr) ? 1 : 0;
+  const GraphKey key{static_cast<int>(FastPassKind::MtpChain), depth, 0, need_sparse ? 1 : 0, 0, 0, want_probs_k, 0};
   const GraphEntry& entry = capture_or_get_graph(key, r_s1, r_end, [&](int r, RankCtx&) {
-    enqueue_fast_pass_rank(r, FastPassKind::MtpChain, depth, 0, need_sparse, false, false, 0);
+    enqueue_fast_pass_rank(r, FastPassKind::MtpChain, depth, 0, need_sparse, false, false, want_probs_k);
   });
 
   const bool use_gpu_root_emb = gpu_emb_ready && (ranks[static_cast<size_t>(r_s1)].d_tok_embd != nullptr) &&

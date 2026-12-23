@@ -134,6 +134,7 @@ struct EngineInfo {
   int max_rows = 0;
   int world_size = 1;
   int mtp_depth = 0;
+  int mtp_max_adaptive_depth = 0;
   bool has_mtp = false;
   bool has_dflash2 = false;
   bool has_dflash2_tap_dump = false;

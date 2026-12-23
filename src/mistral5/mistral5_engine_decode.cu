@@ -1990,8 +1990,10 @@ void Mistral5Engine::Impl::enqueue_fast_pass_rank(int r, FastPassKind kind, int 
             Rk.d_tok_embd, tok_embd_type, static_cast<size_t>(tok_embd_row_bytes), V, D,
             has_next ? Rk.d_emb : nullptr, nullptr, Rk.stream);
       } else {
-        float* blk_zs = write_emb_ver ? nullptr : Rk.d_lm_blk_zsum;
-        float* out_zs = write_emb_ver ? nullptr : Rk.d_argmax_zsum;
+        // Skip dead __expf() online-softmax Zsum on greedy MtpChain when caller does not need draft_probs (top_k == 0)!
+        const bool want_probs = (!write_emb_ver && top_k != 0);
+        float* blk_zs = want_probs ? Rk.d_lm_blk_zsum : nullptr;
+        float* out_zs = want_probs ? Rk.d_argmax_zsum : nullptr;
         if (use_draft_q4 && Rk.lm_head.lora_slot < 0 &&
             kern::launch_m5_lm_head_q4s_argmax(Rk.draft_lm_head_q4.ptr, Rk.d_h_final, 1, Rk.V_l, Rk.v0, D,
                                                Rk.d_lm_blk_val, Rk.d_lm_blk_idx,
@@ -2020,7 +2022,7 @@ void Mistral5Engine::Impl::enqueue_fast_pass_rank(int r, FastPassKind kind, int 
         float* emb_ver_base = (write_emb_ver && Rk.s_rank == 0) ? Rk.d_emb_ver : nullptr;
         kern::launch_m5_ll8_mtp_step_bridge(
             ll8_peers, Rk.s_rank, Rk.s_world, ll8_is_host, Rk.d_ll8_epoch, bsid, ll8_stride,
-            Rk.d_argmax_val, Rk.d_argmax_idx, Rk.d_argmax_zsum,
+            Rk.d_argmax_val, Rk.d_argmax_idx, out_zs,
             /*B=*/1, depth, s, has_next, Rk.d_mtp_chain_toks, Rk.d_mtp_chain_probs, Rk.d_mtp_pos_ids,
             Rk.d_tok_embd, tok_embd_type, static_cast<size_t>(tok_embd_row_bytes), V, D,
             has_next ? Rk.d_emb : nullptr, emb_ver_base, Rk.stream);
@@ -2036,7 +2038,7 @@ void Mistral5Engine::Impl::enqueue_fast_pass_rank(int r, FastPassKind kind, int 
                               static_cast<size_t>(depth) * 128ULL * sizeof(int32_t), cudaMemcpyDeviceToHost, Rk.stream));
         VX_CK(cudaMemcpyAsync(Rk.h_mtp_sampled_probs, Rk.d_mtp_sampled_probs,
                               static_cast<size_t>(depth) * 128ULL * sizeof(double), cudaMemcpyDeviceToHost, Rk.stream));
-      } else if (!write_emb_ver) {
+      } else if (!write_emb_ver && top_k != 0) {
         VX_CK(cudaMemcpyAsync(Rk.h_mtp_chain_probs, Rk.d_mtp_chain_probs,
                               static_cast<size_t>(depth) * sizeof(float), cudaMemcpyDeviceToHost, Rk.stream));
       }

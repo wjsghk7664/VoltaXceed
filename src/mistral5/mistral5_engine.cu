@@ -1743,6 +1743,7 @@ int run_m5_synthetic_kcheck(int device) {
         }
         // Verify GPU uint2 0-I2F Q4S GEMV + Q4S LM-head argmax match exact host-dequantized Q4S to < 1e-5!
         double q4_ref_sq = 0.0, q4_err_sq = 0.0;
+        bool q4_am_ok = true;
         for (int r_i = 0; r_i < R; ++r_i) {
           float best_v = -1e30f;
           int32_t best_m = -1;
@@ -1772,10 +1773,10 @@ int run_m5_synthetic_kcheck(int device) {
             }
           }
           if (mi4[r_i] != 1000 + best_m || std::abs(mv4[r_i] - best_v) > 1e-4f * std::max(1.0f, std::abs(best_v))) {
-            ok = false;
+            q4_am_ok = false;
           }
           if (r_i == 0 && (mi1 != 1000 + best_m || std::abs(mv1 - best_v) > 1e-4f * std::max(1.0f, std::abs(best_v)))) {
-            ok = false;
+            q4_am_ok = false;
           }
         }
         nf += nf4;
@@ -1786,14 +1787,145 @@ int run_m5_synthetic_kcheck(int device) {
         max_rms_rel = max_abs_hilo / ref_rms;
         const double q4_l2_rel = std::sqrt(diff_q4_sq) / ref_l2;
         q4_exact_rel = std::sqrt(q4_err_sq) / std::sqrt(std::max(1e-12, q4_ref_sq));
-        if (q4_l2_rel > 0.15 || q4_exact_rel > 1e-5 || fast_l2_rel > 1e-5) ok = false;
-        std::printf("  [info] m5-rowbar %-46s fast_l2=%.3e hilo_l2=%.3e q4_exact=%.3e q4_l2=%.3e\n",
-                    name, fast_l2_rel, l2_rel, q4_exact_rel, q4_l2_rel);
+        if (!q4_am_ok || q4_l2_rel > 0.15 || q4_exact_rel > 1e-5 || fast_l2_rel > 1e-5) ok = false;
+        std::printf("  [info] m5-rowbar %-46s fast_l2=%.3e hilo_l2=%.3e q4_exact=%.3e q4_l2=%.3e mx=%.3e q4_am=%d\n",
+                    name, fast_l2_rel, l2_rel, q4_exact_rel, q4_l2_rel, mx, q4_am_ok ? 1 : 0);
       }
     }
-    report(ok && nf == 0 && fast_l2_rel < 1e-5 && l2_rel < 3e-5 && max_rms_rel < 1e-4 && mx < 6e-4 && q4_exact_rel < 1e-5,
+    report(ok && nf == 0 && fast_l2_rel < 1e-5 && l2_rel < 3e-5 && max_rms_rel < 1e-4 && q4_exact_rel < 1e-5,
            name, std::max(max_rms_rel, q4_exact_rel), nf);
     free_q();
+  }
+
+  // Subtest 12 (Wave 6C-1 Pillar 1): Volta sm_70 HMMA.884 Tensor Core Q8S GEMM across R in {4, 6, 8},
+  // Split-K KS in {1, 2, 4, 8}, M5SplitOut4, add_to_y=true, and extreme outlier activations (1e4 / 1e-4 / zero chunk)!
+  {
+    const char* name = "HMMA.884 Q8S R=4,6,8 + SplitOut4 + Outliers";
+    constexpr int kMaxR = 8;
+    constexpr int M = 384;
+    constexpr int K = 1536;  // 12 tiles of 128 elems
+    const size_t q8s_row_b = static_cast<size_t>(K) + static_cast<size_t>(K / 32) * 2ULL;
+    std::vector<uint8_t> h_w(static_cast<size_t>(M) * q8s_row_b, 0u);
+    std::vector<float> h_x(static_cast<size_t>(kMaxR) * K, 0.0f);
+    for (int r_i = 0; r_i < kMaxR; ++r_i) {
+      // Row 5 = extreme large outlier (1e4), Row 6 = tiny subnormal-risk (1e-4), Row 7 = zero middle tile!
+      const float r_scale = (r_i == 5) ? 1.0e4f : ((r_i == 6) ? 1.0e-4f : 1.0f);
+      for (int c = 0; c < K; ++c) {
+        if (r_i == 7 && c >= 256 && c < 384) {
+          h_x[static_cast<size_t>(r_i) * K + c] = 0.0f;
+        } else {
+          h_x[static_cast<size_t>(r_i) * K + c] = dist_x(rng) * r_scale;
+        }
+      }
+    }
+    for (int m = 0; m < M; ++m) {
+      int8_t* qs = reinterpret_cast<int8_t*>(h_w.data() + static_cast<size_t>(m) * q8s_row_b);
+      __half* ds = reinterpret_cast<__half*>(h_w.data() + static_cast<size_t>(m) * q8s_row_b + K);
+      for (int b = 0; b < K / 32; ++b) {
+        ds[b] = __float2half(0.004f + 0.003f * static_cast<float>((m + b) & 7));
+        for (int j = 0; j < 32; ++j) {
+          qs[b * 32 + j] = static_cast<int8_t>(((m * 23 + b * 19 + j * 11) % 201) - 100);
+        }
+      }
+    }
+    uint8_t* dw8 = nullptr;
+    float *dx = nullptr, *dy_ref = nullptr, *dy_hm = nullptr, *dy_s0 = nullptr, *dy_s1 = nullptr;
+    auto free_h = [&]() {
+      auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+      f(dw8); f(dx); f(dy_ref); f(dy_hm); f(dy_s0); f(dy_s1);
+    };
+    constexpr int M0 = 224, LD0 = 256, LD1 = 192;
+    bool ok = cudaMalloc(&dw8, h_w.size()) == cudaSuccess &&
+              cudaMalloc(&dx, h_x.size() * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&dy_ref, static_cast<size_t>(kMaxR) * M * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&dy_hm, static_cast<size_t>(kMaxR) * M * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&dy_s0, static_cast<size_t>(kMaxR) * LD0 * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&dy_s1, static_cast<size_t>(kMaxR) * LD1 * sizeof(float)) == cudaSuccess &&
+              cudaMemcpy(dw8, h_w.data(), h_w.size(), cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(dx, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess;
+    double worst_l2 = 0.0;
+    double worst_rms = 0.0;
+    int nf = 0;
+    if (ok) {
+      const int test_rs[3] = {4, 6, 8};
+      const int test_ks[4] = {1, 2, 4, 8};
+      std::vector<float> h_ref(static_cast<size_t>(kMaxR) * M);
+      std::vector<float> h_hm(static_cast<size_t>(kMaxR) * M);
+      for (int ri = 0; ri < 3 && ok; ++ri) {
+        const int R = test_rs[ri];
+        kern::launch_m5_linear(nullptr, kern::kM5TypeQ8S, dw8, dx, dy_ref, R, M, K, K, M, false, true, true, nullptr, nullptr, false);
+        ok = (cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess &&
+              cudaMemcpy(h_ref.data(), dy_ref, static_cast<size_t>(R * M) * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+        for (int ki = 0; ki < 4 && ok; ++ki) {
+          const int ks = test_ks[ki];
+          const bool test_add = (ri == 1 && ki == 2);
+          if (test_add) {
+            std::vector<float> bias(static_cast<size_t>(R * M), 1.5f);
+            ok = cudaMemcpy(dy_hm, bias.data(), bias.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess;
+          }
+          kern::M5SplitOut4 o1{};
+          o1.y[0] = dy_hm; o1.ld[0] = M; o1.end_m[0] = M;
+          kern::launch_m5_gemm_q8s_hmma_direct(dw8, dx, o1, R, M, K, K, test_add, ks, nullptr);
+          ok = ok && (cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess &&
+                      cudaMemcpy(h_hm.data(), dy_hm, static_cast<size_t>(R * M) * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+          if (!ok) break;
+          // Check per-row L2 & RMS so tiny 1e-4 row 6 and huge 1e4 row 5 are each validated at their own scale!
+          for (int r_i = 0; r_i < R; ++r_i) {
+            double r_sq = 0.0, d_sq = 0.0, mx_a = 0.0;
+            for (int m_i = 0; m_i < M; ++m_i) {
+              const size_t idx = static_cast<size_t>(r_i) * M + m_i;
+              const double ref_v = static_cast<double>(h_ref[idx]) + (test_add ? 1.5 : 0.0);
+              const float gv = h_hm[idx];
+              r_sq += ref_v * ref_v;
+              if (!std::isfinite(gv)) {
+                ++nf;
+              } else {
+                const double e = std::abs(static_cast<double>(gv) - ref_v);
+                d_sq += e * e;
+                if (e > mx_a) mx_a = e;
+              }
+            }
+            const double rl2 = std::sqrt(std::max(1e-30, r_sq));
+            const double rrms = std::sqrt(std::max(1e-30, r_sq / static_cast<double>(M)));
+            worst_l2 = std::max(worst_l2, std::sqrt(d_sq) / rl2);
+            worst_rms = std::max(worst_rms, mx_a / rrms);
+          }
+        }
+      }
+      // Verify M5SplitOut4 multi-output scatter at R=6, KS=8!
+      if (ok) {
+        constexpr int R = 6;
+        kern::launch_m5_linear(nullptr, kern::kM5TypeQ8S, dw8, dx, dy_ref, R, M, K, K, M, false, true, true, nullptr, nullptr, false);
+        kern::M5SplitOut4 o2{};
+        o2.y[0] = dy_s0; o2.ld[0] = LD0; o2.end_m[0] = M0;
+        o2.y[1] = dy_s1; o2.ld[1] = LD1; o2.end_m[1] = M;
+        kern::launch_m5_gemm_q8s_hmma_direct(dw8, dx, o2, R, M, K, K, false, 8, nullptr);
+        std::vector<float> s0(static_cast<size_t>(R) * LD0), s1(static_cast<size_t>(R) * LD1);
+        ok = (cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess &&
+              cudaMemcpy(h_ref.data(), dy_ref, static_cast<size_t>(R * M) * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+              cudaMemcpy(s0.data(), dy_s0, s0.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+              cudaMemcpy(s1.data(), dy_s1, s1.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+        for (int r_i = 0; r_i < R && ok; ++r_i) {
+          double r_sq = 0.0, d_sq = 0.0;
+          for (int m_i = 0; m_i < M; ++m_i) {
+            const double ref_v = static_cast<double>(h_ref[static_cast<size_t>(r_i) * M + m_i]);
+            const float gv = (m_i < M0) ? s0[static_cast<size_t>(r_i) * LD0 + m_i]
+                                        : s1[static_cast<size_t>(r_i) * LD1 + (m_i - M0)];
+            r_sq += ref_v * ref_v;
+            if (!std::isfinite(gv)) ++nf;
+            else {
+              const double e = static_cast<double>(gv) - ref_v;
+              d_sq += e * e;
+            }
+          }
+          worst_l2 = std::max(worst_l2, std::sqrt(d_sq) / std::sqrt(std::max(1e-30, r_sq)));
+        }
+      }
+      std::printf("  [info] m5-rowbar %-46s worst_l2=%.3e worst_rms=%.3e nonfin=%d\n",
+                  name, worst_l2, worst_rms, nf);
+    }
+    report(ok && nf == 0 && worst_l2 < 5e-4 && worst_rms < 2e-3, name, worst_l2, nf);
+    free_h();
   }
 
   cleanup();

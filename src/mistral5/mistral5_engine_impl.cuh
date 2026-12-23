@@ -60,6 +60,7 @@ namespace detail {
 
 constexpr int kMaxWorld = 8;
 constexpr int kMaxVerifyChainMtp = 4;
+constexpr int kMaxVerifyChainAdaptiveMtp = kM5AdaptiveMtpMaxVerifyChain;  // 7 (1 root + up to 6 drafts)
 constexpr int kMaxVerifyChainD2 = 16;
 
 inline double ms_since(std::chrono::steady_clock::time_point t0) {

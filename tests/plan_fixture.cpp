@@ -13961,6 +13961,140 @@ int main(int argc, char** argv) {
 
       std::puts("PASS 73 Mistral 5 Flash Wave 6A/6B tail-LL16, planar Q8S/Q4S Hi+Lo dp4a, TP-4 SegRoute/MTP, prefill_chunk, IOMMU worker P2P guard verified");
     }
+    // PASS 74: Mistral 5 Flash Wave 6C-1 (Volta HMMA.884 Q8S Eligibility/KS/Outlier Accuracy + Adaptive MTP Depth 3->5->6->3)
+    {
+      using namespace vx::mistral5;
+      // 74A: HMMA.884 Q8S eligibility & Split-K CTA saturation across all Flash-422B projections.
+      {
+        check(!m5_q8s_hmma_eligible(1, 5632, 5632, false) &&
+                  !m5_q8s_hmma_eligible(2, 5632, 5632, false) &&
+                  m5_q8s_hmma_eligible(3, 5632, 5632, false) &&
+                  m5_q8s_hmma_eligible(4, 4608, 5632, false) &&
+                  m5_q8s_hmma_eligible(6, 1536, 5632, false) &&
+                  m5_q8s_hmma_eligible(16, 384, 5632, false) &&
+                  !m5_q8s_hmma_eligible(17, 5632, 5632, false) &&
+                  !m5_q8s_hmma_eligible(4, 5632, 5632, true) &&
+                  !m5_q8s_hmma_eligible(4, 32, 5632, false) &&
+                  !m5_q8s_hmma_eligible(4, 5632, 96, false) &&
+                  !m5_q8s_hmma_eligible(4, 5632, 192, false),
+              "PASS 74A: m5_q8s_hmma_eligible enforces !det, R in [3..16], M>=64, K>=128, K%128==0");
+        // Flash-422B TP-4 shapes at R=4..7 (gy=1):
+        check(m5_q8s_hmma_choose_ks(4, 384, 5632) == 8 &&     // routed_down (48 CTAs, 0 K-syncs)
+                  m5_q8s_hmma_choose_ks(4, 1536, 5632) == 8 &&  // routed_up / MQA qkv (192 CTAs, 0 K-syncs)
+                  m5_q8s_hmma_choose_ks(4, 4608, 5632) == 4 &&  // GDP qkv_gate (288 CTAs)
+                  m5_q8s_hmma_choose_ks(4, 5632, 5632) == 4 &&  // Dense up/down (352 CTAs)
+                  m5_q8s_hmma_choose_ks(4, 5632, 1024) == 4 &&  // MQA o_proj / Shared down (352 CTAs)
+                  m5_q8s_hmma_choose_ks(4, 5632, 384) == 2 &&   // GDP o_proj K=384 (176 CTAs!)
+                  m5_q8s_hmma_choose_ks(4, 65536, 5632) == 1,   // LM head (1024 CTAs)
+              "PASS 74A: m5_q8s_hmma_choose_ks saturates 80 V100 SMs across all Flash-422B projections");
+
+        // Verify host model of per-128-tile scaled HMMA dot product on normal + extreme (1e4, 1e-4, zero tile) activations!
+        constexpr int kCols = 1536;
+        std::vector<uint8_t> w_q8s(m5_q8s_row_bytes(kCols), 0u);
+        uint32_t rng = 0x51A7F3C9u;
+        auto nxt = [&]() -> uint32_t {
+          rng ^= rng << 13;
+          rng ^= rng >> 17;
+          rng ^= rng << 5;
+          return rng;
+        };
+        int8_t* qs = reinterpret_cast<int8_t*>(w_q8s.data());
+        uint16_t* ds = reinterpret_cast<uint16_t*>(w_q8s.data() + m5_q8s_scales_offset(kCols));
+        for (int b = 0; b < kCols / 32; ++b) {
+          ds[b] = m5_f32_to_f16_host(0.005f + 0.002f * static_cast<float>(b & 7));
+          for (int i = 0; i < 32; ++i) {
+            qs[b * 32 + i] = static_cast<int8_t>(static_cast<int>(nxt() % 201u) - 100);
+          }
+        }
+        const float test_scales[3] = {1.0f, 1.0e4f, 1.0e-4f};
+        for (int si = 0; si < 3; ++si) {
+          std::vector<float> x(static_cast<size_t>(kCols), 0.0f);
+          for (int i = 0; i < kCols; ++i) {
+            if (si == 0 && i >= 256 && i < 384) {
+              x[static_cast<size_t>(i)] = 0.0f;  // all-zero 128-elem tile
+            } else {
+              const float base_v = static_cast<float>(qs[i]) * 0.01f +
+                                   (static_cast<float>(static_cast<int>(nxt() & 1023u) - 512) / 512.0f);
+              x[static_cast<size_t>(i)] = base_v * test_scales[si];
+            }
+          }
+          const float ref_v = m5_fp32_q8s_dot_host(w_q8s.data(), x.data(), kCols);
+          const float hm_v = m5_q8s_hmma_tile_dot_host(w_q8s.data(), x.data(), kCols);
+          const float rel = std::fabs(hm_v - ref_v) / std::max(1e-30f, std::fabs(ref_v));
+          check(std::isfinite(hm_v) && rel < 5e-4f,
+                "PASS 74A: per-128-tile scaled HMMA.884 Q8S dot matches FP32 within 5e-4 across 1e-4..1e4 scales");
+        }
+      }
+
+      // 74B: Adaptive Recursive MTP Depth state machine (3 -> 5 -> 6 -> 5 -> 3, explicit --draft, multi-slot clamp).
+      {
+        check(m5_adaptive_mtp_enabled_from_env(nullptr) &&
+                  m5_adaptive_mtp_enabled_from_env("") &&
+                  m5_adaptive_mtp_enabled_from_env("1") &&
+                  !m5_adaptive_mtp_enabled_from_env("0"),
+              "PASS 74B: VX_M5_ADAPTIVE_MTP defaults ON and disables cleanly on '0'");
+
+        M5AdaptiveMtpState st{};
+        check(st.cur_depth == 3, "PASS 74B: initial adaptive depth starts at base 3");
+        check(m5_adaptive_mtp_choose_depth(st, 6, 6, true, 1, 3) == 3,
+              "PASS 74B: round 0 chooses base depth 3");
+
+        // 1st full accept (4/4 at d=3): streak=1 -> stays at 3 (guards prose against single-round flukes!)
+        m5_adaptive_mtp_update(st, 3, 4, 3, 6);
+        check(st.cur_depth == 3 && st.full_streak == 1,
+              "PASS 74B: single full accept at d=3 increments streak without premature jump");
+
+        // 2nd consecutive full accept (4/4 at d=3): streak=2 -> climbs 3 -> 5!
+        m5_adaptive_mtp_update(st, 3, 4, 3, 6);
+        check(st.cur_depth == 5 && st.full_streak == 2,
+              "PASS 74B: two consecutive full accepts promote depth 3 -> 5");
+        check(m5_adaptive_mtp_choose_depth(st, 6, 6, true, 1, 3) == 5,
+              "PASS 74B: chooser returns 5 for single-slot adaptive wave");
+
+        // Full accept at d=5 (6/6) -> climbs 5 -> 6!
+        m5_adaptive_mtp_update(st, 5, 6, 3, 6);
+        check(st.cur_depth == 6,
+              "PASS 74B: full accept at d=5 promotes depth 5 -> 6");
+
+        // High partial accept at d=6 (6/7 = 5 drafts accepted) -> stays at 6!
+        m5_adaptive_mtp_update(st, 6, 6, 3, 6);
+        check(st.cur_depth == 6,
+              "PASS 74B: 5/6 draft accepts at d=6 stays at depth 6");
+
+        // Moderate accept at d=6 (5/7 = 4 drafts accepted) -> steps down 6 -> 5!
+        m5_adaptive_mtp_update(st, 6, 5, 3, 6);
+        check(st.cur_depth == 5,
+              "PASS 74B: 4/6 draft accepts at d=6 steps down 6 -> 5");
+
+        // Low-payoff accept at d=5 (4/6 = 3 drafts accepted -> extra 2 drafts gave 0 gain over d=3) -> drops 5 -> 3!
+        m5_adaptive_mtp_update(st, 5, 4, 3, 6);
+        check(st.cur_depth == 3,
+              "PASS 74B: <=3 draft accepts at d=5 drops back to base depth 3");
+
+        // Climb back to 6 then test instant drop on prose miss (n_acc <= 2 -> immediate 6 -> 3)!
+        m5_adaptive_mtp_update(st, 3, 4, 3, 6);
+        m5_adaptive_mtp_update(st, 3, 4, 3, 6);
+        m5_adaptive_mtp_update(st, 5, 6, 3, 6);
+        check(st.cur_depth == 6, "PASS 74B: re-climbed to depth 6");
+
+        // Multi-slot concurrent wave (cur_wb > 1) MUST clamp to 3 so 4x4=16 fits 1 fused wave!
+        check(m5_adaptive_mtp_choose_depth(st, 6, 6, true, 2, 3) == 3 &&
+                  m5_adaptive_mtp_choose_depth(st, 6, 6, true, 4, 3) == 3,
+              "PASS 74B: multi-slot concurrent waves clamp depth to 3");
+        // Explicit policy/rem_ctx cap & disabled adaptive mode MUST be respected!
+        check(m5_adaptive_mtp_choose_depth(st, 4, 6, true, 1, 3) == 4 &&
+                  m5_adaptive_mtp_choose_depth(st, 3, 3, false, 1, 3) == 3 &&
+                  m5_adaptive_mtp_choose_depth(st, 0, 6, true, 1, 3) == 0,
+              "PASS 74B: policy/rem_ctx/explicit --draft caps strictly respected");
+
+        // Instant backoff 6 -> 3 on n_acc <= 2!
+        m5_adaptive_mtp_update(st, 6, 2, 3, 6);
+        check(st.cur_depth == 3 && st.full_streak == 0,
+              "PASS 74B: low acceptance (n_acc<=2) immediately backs off 6 -> 3");
+      }
+
+      std::puts("PASS 74 Mistral 5 Flash Wave 6C-1 Volta HMMA.884 Q8S & Adaptive MTP Depth (3->5->6->3) verified");
+    }
     std::puts("ALL_PLAN_FIXTURE_PASS: host ledger, planner, registry, and configuration checks verified");
     return 0;
   } catch (const std::exception& e) { std::fprintf(stderr, "FAIL %s\n", e.what()); return 1; }

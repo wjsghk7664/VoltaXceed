@@ -570,6 +570,214 @@ __global__ void __launch_bounds__(256) m5_gemv_q8s_kernel(
   }
 }
 
+// Wave 6C-1 Pillar 1: Volta sm_70 HMMA.884 Tensor Core Q8S GEMM (R in [3..16], !det, K % 128 == 0, M >= 64).
+// Uses native `mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32` (125 TFLOPS) + exact `s8x4_to_half2x2` unpack
+// + per-(row, 128-elem tile) dynamic FP16 activation scaling (100% overflow/underflow-proof on 1e-20..1e+20!)
+// + 0-way bank-conflict SMEM `x_sm[KS][32][10]` + Split-K KS in {1,2,4,8} (KS=8 has ZERO K-loop __syncthreads()!).
+// Zero extra VRAM, full M5SplitOut4 & add_to_y support, ~44 peak regs (0 B spill on sm_70!).
+template <int KS>
+__global__ void __launch_bounds__(256) m5_gemm_q8s_hmma_kernel(
+    const uint8_t* __restrict__ W, const float* __restrict__ X,
+    M5SplitOut4 outs,
+    int R, int M, int K, int ld_x, bool add_to_y) {
+  constexpr int RG = 8 / KS;
+  __shared__ alignas(16) uint2 x_sm[KS][32][10];        // KS * 2,560 B (<= 20.5 KB at KS=8, 0-way HMMA read!)
+  __shared__ float dx_sm[KS][8];                        // KS * 32 B: folded (amx / 256.0f) * (1.0f / 8.0f)
+  __shared__ float sm_part[KS > 1 ? 8 * 64 : 1];        // 2 KB epilogue Split-K reduction when KS > 1
+  (void)sm_part;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int ks = warp & (KS - 1);
+  const int rg = warp / KS;
+  const int q = (lane >> 2) & 3;
+  const int rc = (lane & 3) + 4 * (lane >> 4);  // 0..7
+
+  const int row_m0 = (static_cast<int>(blockIdx.x) * RG + rg) * 8;
+  const int r0 = static_cast<int>(blockIdx.y) * 8;
+  if (r0 >= R) return;
+  const int nr = min(8, R - r0);
+  const int n_tiles = K >> 7;
+  const int64_t row_bytes = static_cast<int64_t>(K) + static_cast<int64_t>(K >> 4);
+  const bool valid_tile = (row_m0 < M);
+  const uint8_t* w_row = valid_tile ? (W + static_cast<int64_t>(min(row_m0 + rc, M - 1)) * row_bytes) : nullptr;
+  const uint16_t* d_row = valid_tile ? reinterpret_cast<const uint16_t*>(w_row + K) : nullptr;
+
+  float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+#pragma unroll 1
+  for (int st_base = 0; st_base < n_tiles; st_base += KS) {
+    const int st = st_base + ks;
+    const bool st_valid = (st < n_tiles);
+    // 1. Cooperative per-ks X[nr, 128] -> dynamically scaled FP16 into x_sm[ks][0..31][0..7].
+    if (st_valid) {
+      const int col0 = (st << 7) + (lane << 2);
+#pragma unroll
+      for (int r_loc = rg; r_loc < 8; r_loc += RG) {
+        if (r_loc < nr) {
+          const float4 xv = __ldg(reinterpret_cast<const float4*>(
+              X + static_cast<int64_t>(r0 + r_loc) * ld_x + col0));
+          float amx = fmaxf(fmaxf(fabsf(xv.x), fabsf(xv.y)), fmaxf(fabsf(xv.z), fabsf(xv.w)));
+#pragma unroll
+          for (int m = 16; m > 0; m >>= 1) amx = fmaxf(amx, __shfl_xor_sync(0xffffffffu, amx, m));
+          const bool nz = (amx > 1e-30f && isfinite(amx));
+          const float inv_dx = nz ? (256.0f / amx) : 0.0f;
+          const float dx_folded = nz ? (amx * (1.0f / 2048.0f)) : 0.0f;
+          const __half2 h01 = __floats2half2_rn(xv.x * inv_dx, xv.y * inv_dx);
+          const __half2 h23 = __floats2half2_rn(xv.z * inv_dx, xv.w * inv_dx);
+          x_sm[ks][lane][r_loc] = make_uint2(
+              *reinterpret_cast<const uint32_t*>(&h01),
+              *reinterpret_cast<const uint32_t*>(&h23));
+          if (lane == 0) dx_sm[ks][r_loc] = dx_folded;
+        } else {
+          x_sm[ks][lane][r_loc] = make_uint2(0u, 0u);
+          if (lane == 0) dx_sm[ks][r_loc] = 0.0f;
+        }
+      }
+    }
+    if constexpr (KS < 8) __syncthreads();
+
+    // 2. 4 Q8S blocks x 2 HMMA.884 ops = 8 Tensor Core ops over this 128-elem K-tile!
+    if (st_valid && valid_tile) {
+      const uint16_t d_my = __ldg(d_row + (st << 2) + q);
+      float sub[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+      for (int b_loc = 0; b_loc < 4; ++b_loc) {
+        const int d_src_lane = (lane & ~12) | (b_loc << 2);
+        const uint16_t d_u16 = static_cast<uint16_t>(
+            __shfl_sync(0xffffffffu, static_cast<uint32_t>(d_my), d_src_lane));
+        const __half2 d_h2 = __float2half2_rn(m5_f16f(d_u16) * 8.0f);
+        const int64_t q_off = (static_cast<int64_t>((st << 2) + b_loc) << 5) + (q << 3);
+        const uint2 q8 = __ldg(reinterpret_cast<const uint2*>(w_row + q_off));
+        {
+          uint32_t a0_u, a1_u;
+          vx::kern::vtq_k::s8x4_to_half2x2(static_cast<int32_t>(q8.x), a0_u, a1_u);
+          const __half2 ha0 = __hmul2(*reinterpret_cast<const __half2*>(&a0_u), d_h2);
+          const __half2 ha1 = __hmul2(*reinterpret_cast<const __half2*>(&a1_u), d_h2);
+          const uint2 bv = x_sm[ks][b_loc * 8 + q * 2 + 0][rc];
+          vx::kern::vtq_k::vtq_mma_m8n8k4(
+              sub, *reinterpret_cast<const uint32_t*>(&ha0), *reinterpret_cast<const uint32_t*>(&ha1),
+              bv.x, bv.y);
+        }
+        {
+          uint32_t a0_u, a1_u;
+          vx::kern::vtq_k::s8x4_to_half2x2(static_cast<int32_t>(q8.y), a0_u, a1_u);
+          const __half2 ha0 = __hmul2(*reinterpret_cast<const __half2*>(&a0_u), d_h2);
+          const __half2 ha1 = __hmul2(*reinterpret_cast<const __half2*>(&a1_u), d_h2);
+          const uint2 bv = x_sm[ks][b_loc * 8 + q * 2 + 1][rc];
+          vx::kern::vtq_k::vtq_mma_m8n8k4(
+              sub, *reinterpret_cast<const uint32_t*>(&ha0), *reinterpret_cast<const uint32_t*>(&ha1),
+              bv.x, bv.y);
+        }
+      }
+      const int c_base = (lane & 2);
+      const float s0 = dx_sm[ks][c_base + 0];
+      const float s1 = dx_sm[ks][c_base + 1];
+      const float s4 = dx_sm[ks][c_base + 4];
+      const float s5 = dx_sm[ks][c_base + 5];
+      acc[0] = fmaf(sub[0], s0, acc[0]);
+      acc[1] = fmaf(sub[1], s1, acc[1]);
+      acc[2] = fmaf(sub[2], s0, acc[2]);
+      acc[3] = fmaf(sub[3], s1, acc[3]);
+      acc[4] = fmaf(sub[4], s4, acc[4]);
+      acc[5] = fmaf(sub[5], s5, acc[5]);
+      acc[6] = fmaf(sub[6], s4, acc[6]);
+      acc[7] = fmaf(sub[7], s5, acc[7]);
+    }
+    if constexpr (KS < 8) {
+      if (st_base + KS < n_tiles) __syncthreads();
+    }
+  }
+
+  // 3. Quadpair reduction across q = 0..3 -> q == 0 lanes hold exact 8x8 tile!
+  if (valid_tile) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      acc[i] += __shfl_xor_sync(0xffffffffu, acc[i], 4);
+      acc[i] += __shfl_xor_sync(0xffffffffu, acc[i], 8);
+    }
+  }
+
+  if constexpr (KS == 1) {
+    if (valid_tile && q == 0) {
+      const int r_loc_a = (lane & 1) + 4 * (lane >> 4);
+      const int r_loc_b = r_loc_a + 2;
+      const int c_base = (lane & 2);
+      const int out_m_a = row_m0 + r_loc_a;
+      if (out_m_a < M) {
+        float* ob = nullptr;
+        int old = 0;
+        int oc = 0;
+        m5_resolve_split_out4(outs, out_m_a, ob, old, oc);
+        if (ob) {
+          if (c_base + 0 < nr) { float* p = ob + static_cast<int64_t>(r0 + c_base + 0) * old + oc; *p = add_to_y ? (*p + acc[0]) : acc[0]; }
+          if (c_base + 1 < nr) { float* p = ob + static_cast<int64_t>(r0 + c_base + 1) * old + oc; *p = add_to_y ? (*p + acc[1]) : acc[1]; }
+          if (c_base + 4 < nr) { float* p = ob + static_cast<int64_t>(r0 + c_base + 4) * old + oc; *p = add_to_y ? (*p + acc[4]) : acc[4]; }
+          if (c_base + 5 < nr) { float* p = ob + static_cast<int64_t>(r0 + c_base + 5) * old + oc; *p = add_to_y ? (*p + acc[5]) : acc[5]; }
+        }
+      }
+      const int out_m_b = row_m0 + r_loc_b;
+      if (out_m_b < M) {
+        float* ob = nullptr;
+        int old = 0;
+        int oc = 0;
+        m5_resolve_split_out4(outs, out_m_b, ob, old, oc);
+        if (ob) {
+          if (c_base + 0 < nr) { float* p = ob + static_cast<int64_t>(r0 + c_base + 0) * old + oc; *p = add_to_y ? (*p + acc[2]) : acc[2]; }
+          if (c_base + 1 < nr) { float* p = ob + static_cast<int64_t>(r0 + c_base + 1) * old + oc; *p = add_to_y ? (*p + acc[3]) : acc[3]; }
+          if (c_base + 4 < nr) { float* p = ob + static_cast<int64_t>(r0 + c_base + 4) * old + oc; *p = add_to_y ? (*p + acc[6]) : acc[6]; }
+          if (c_base + 5 < nr) { float* p = ob + static_cast<int64_t>(r0 + c_base + 5) * old + oc; *p = add_to_y ? (*p + acc[7]) : acc[7]; }
+        }
+      }
+    }
+  } else {
+    if (valid_tile && q == 0) {
+      const int r_loc_a = (lane & 1) + 4 * (lane >> 4);
+      const int r_loc_b = r_loc_a + 2;
+      const int c_base = (lane & 2);
+      const int base_off = (rg * KS + ks) * 64;
+      sm_part[base_off + r_loc_a * 8 + c_base + 0] = acc[0];
+      sm_part[base_off + r_loc_a * 8 + c_base + 1] = acc[1];
+      sm_part[base_off + r_loc_b * 8 + c_base + 0] = acc[2];
+      sm_part[base_off + r_loc_b * 8 + c_base + 1] = acc[3];
+      sm_part[base_off + r_loc_a * 8 + c_base + 4] = acc[4];
+      sm_part[base_off + r_loc_a * 8 + c_base + 5] = acc[5];
+      sm_part[base_off + r_loc_b * 8 + c_base + 4] = acc[6];
+      sm_part[base_off + r_loc_b * 8 + c_base + 5] = acc[7];
+    }
+    __syncthreads();
+    if (ks == 0 && valid_tile) {
+      const int r_loc = lane >> 2;
+      const int out_m = row_m0 + r_loc;
+      if (out_m < M) {
+        float* ob = nullptr;
+        int old = 0;
+        int oc = 0;
+        m5_resolve_split_out4(outs, out_m, ob, old, oc);
+        if (ob) {
+          const int c0 = lane & 3;
+          const int c1 = c0 + 4;
+          if (c0 < nr) {
+            float s = 0.0f;
+#pragma unroll
+            for (int k = 0; k < KS; ++k) s += sm_part[(rg * KS + k) * 64 + r_loc * 8 + c0];
+            float* p = ob + static_cast<int64_t>(r0 + c0) * old + oc;
+            *p = add_to_y ? (*p + s) : s;
+          }
+          if (c1 < nr) {
+            float s = 0.0f;
+#pragma unroll
+            for (int k = 0; k < KS; ++k) s += sm_part[(rg * KS + k) * 64 + r_loc * 8 + c1];
+            float* p = ob + static_cast<int64_t>(r0 + c1) * old + oc;
+            *p = add_to_y ? (*p + s) : s;
+          }
+        }
+      }
+    }
+  }
+}
+
 // Wave 6A Rank #1: Lossless 15-bit Hi+Lo Activation Quantizer (32-elem block -> planar q_hi, q_lo, d_hi).
 // Ratio d_lo = d_hi / 254.0f (constant -> 0 extra scale bytes, 15 signed bits precision, rel_err < 2e-5).
 __global__ void __launch_bounds__(256) m5_quant_x_hilo_kernel(
@@ -9828,6 +10036,47 @@ static bool m5_hilo_dp4a_enabled() {
   return on;
 }
 
+// Wave 6C-1 Pillar 1: Volta sm_70 HMMA.884 Tensor Core Q8S GEMM for R in [3..16], !det (default ON!).
+static bool m5_q8s_hmma_enabled() {
+  static const bool on = [] {
+    const char* s = std::getenv("VX_M5_Q8S_HMMA");
+    return !s || !*s || std::atoi(s) != 0;
+  }();
+  return on;
+}
+
+static void launch_gemm_q8s_hmma(const uint8_t* W8, const float* X, const M5SplitOut4& outs,
+                                 int R, int M, int K, int ld_x, bool add_to_y, int force_ks, cudaStream_t s) {
+  const int ks = (force_ks == 1 || force_ks == 2 || force_ks == 4 || force_ks == 8)
+                     ? force_ks
+                     : m5_q8s_hmma_choose_ks(R, M, K);
+  const int gy = (R + 7) >> 3;
+  if (ks == 8) {
+    const int gx = (M + 7) >> 3;
+    m5_gemm_q8s_hmma_kernel<8><<<dim3(static_cast<unsigned>(gx), static_cast<unsigned>(gy)), 256, 0, s>>>(
+        W8, X, outs, R, M, K, ld_x, add_to_y);
+  } else if (ks == 4) {
+    const int gx = (M + 15) >> 4;
+    m5_gemm_q8s_hmma_kernel<4><<<dim3(static_cast<unsigned>(gx), static_cast<unsigned>(gy)), 256, 0, s>>>(
+        W8, X, outs, R, M, K, ld_x, add_to_y);
+  } else if (ks == 2) {
+    const int gx = (M + 31) >> 5;
+    m5_gemm_q8s_hmma_kernel<2><<<dim3(static_cast<unsigned>(gx), static_cast<unsigned>(gy)), 256, 0, s>>>(
+        W8, X, outs, R, M, K, ld_x, add_to_y);
+  } else {
+    const int gx = (M + 63) >> 6;
+    m5_gemm_q8s_hmma_kernel<1><<<dim3(static_cast<unsigned>(gx), static_cast<unsigned>(gy)), 256, 0, s>>>(
+        W8, X, outs, R, M, K, ld_x, add_to_y);
+  }
+}
+
+void launch_m5_gemm_q8s_hmma_direct(const void* W_q8s, const float* X, const M5SplitOut4& outs,
+                                    int R, int M, int K, int ld_x, bool add_to_y, int force_ks,
+                                    cudaStream_t s) {
+  if (!W_q8s || !X || R <= 0 || M <= 0 || K < 128 || (K & 127) != 0) return;
+  launch_gemm_q8s_hmma(static_cast<const uint8_t*>(W_q8s), X, outs, R, M, K, ld_x, add_to_y, force_ks, s);
+}
+
 static bool is_supported_m5_linear_type(uint32_t w_type) {
   return w_type == kM5TypeQ8S ||
          w_type == kM5TypeQ4S ||
@@ -10229,7 +10478,12 @@ void launch_m5_linear(CublasCtx* cb, uint32_t w_type, const void* W, const float
       }
       return;
     }
-    // Coalesced Row-Planar Q8S FP32-activation GEMV (R == 1 or exact/reproducible det mode)
+    // Wave 6C-1 Pillar 1: Volta sm_70 HMMA.884 Tensor Core Q8S GEMM for R in [3..16], !det!
+    if (m5_q8s_hmma_enabled() && m5_q8s_hmma_eligible(R, M, K, det)) {
+      launch_gemm_q8s_hmma(W8, X, outs, R, M, K, ld_x, add_to_y, 0, s);
+      return;
+    }
+    // Coalesced Row-Planar Q8S FP32-activation GEMV (R <= 2, small M, or exact/reproducible det mode)
     if (R == 1) {
       launch_gemv_q8s_r<1>(W8, X, outs, R, M, K, ld_x, add_to_y, det, s);
     } else if (R == 2) {
@@ -10391,6 +10645,10 @@ void launch_m5_linear_split4(CublasCtx* cb, uint32_t w_type, const void* W, cons
       }
       return;
     }
+    if (m5_q8s_hmma_enabled() && m5_q8s_hmma_eligible(R, M, K, det)) {
+      launch_gemm_q8s_hmma(W8, X, outs, R, M, K, ld_x, false, 0, s);
+      return;
+    }
     if (R == 1) {
       launch_gemv_q8s_r<1>(W8, X, outs, R, M, K, ld_x, false, det, s);
     } else if (R == 2) {
@@ -10447,6 +10705,19 @@ void launch_m5_linear_q8s_plus_float(CublasCtx* cb,
         return;
       }
       launch_gemv_q8s_hilo_plus_float_t<30>(W8, M_q, outs_q, W_f, M_f, outs_f, X, q_hi, q_lo, d_hi, R, K, ld_x, s);
+      return;
+    }
+    // Wave 6C-1 Pillar 1: Run primary Q8S Mixer matrix (GDP qkv_gate / MQA qkv) on Volta HMMA.884 Tensor Cores,
+    // followed by tiny companion float matrix (ab_w [24] / idx_k [128]) in ~3 us inside CUDA graph!
+    if (m5_q8s_hmma_enabled() && m5_q8s_hmma_eligible(R, M_q, K, det)) {
+      launch_gemm_q8s_hmma(W8, X, outs_q, R, M_q, K, ld_x, false, 0, s);
+      if (f_type == static_cast<uint32_t>(GgmlType::F32)) {
+        launch_gemv_float_t<0>(W_f, X, outs_f, R, M_f, K, ld_x, false, det, s);
+      } else if (f_type == static_cast<uint32_t>(GgmlType::F16)) {
+        launch_gemv_float_t<1>(W_f, X, outs_f, R, M_f, K, ld_x, false, det, s);
+      } else {
+        launch_gemv_float_t<30>(W_f, X, outs_f, R, M_f, K, ld_x, false, det, s);
+      }
       return;
     }
     if (f_type == static_cast<uint32_t>(GgmlType::F32)) {

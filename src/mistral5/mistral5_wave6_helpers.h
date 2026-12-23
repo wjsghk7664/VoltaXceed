@@ -335,4 +335,193 @@ inline constexpr M5WorkerOutMode m5_worker_select_out_mode(
   return M5WorkerOutMode::CpuFp32;
 }
 
+// ---- Wave 6C-1 Pillar 1: Volta sm_70 HMMA.884 Tensor Core Q8S GEMM Eligibility & Split-K Policy ----
+
+inline constexpr bool m5_q8s_hmma_eligible(int R, int M, int K, bool det_mode) noexcept {
+  return !det_mode && (R >= 3) && (R <= 16) && (M >= 64) && (K >= 128) && ((K & 127) == 0);
+}
+
+// Chooses intra-CTA Split-K KS in {1, 2, 4, 8} (RG = 8/KS groups of 8 output rows/CTA) to saturate
+// Volta's 80 SMs across all Flash-422B projections (M = 384..5632, K = 384..5632) at R in [3..16].
+inline constexpr int m5_q8s_hmma_choose_ks(int R, int M, int K) noexcept {
+  const int gy = (R + 7) >> 3;
+  const int n_tiles = K >> 7;        // K / 128
+  const int blk_k1 = (M + 63) >> 6;  // KS=1 -> 64 rows/CTA
+  if (blk_k1 * gy < 40 && n_tiles >= 16) return 8;   // M <= 2560 -> 48..320 CTAs, 0 K-loop syncs!
+  if (blk_k1 * gy < 120 && n_tiles >= 4) return 4;   // M <= 7680 -> 288..352 CTAs (GDP qkv_gate, o_proj, Dense)
+  if (blk_k1 * gy < 240 && n_tiles >= 2) return 2;   // e.g. GDP o_proj K=384 (n_tiles=3) -> 176 CTAs!
+  return 1;
+}
+
+// IEEE-754 float32 -> float16 round-to-nearest-even (host-safe, zero CUDA runtime dependency).
+inline uint16_t m5_f32_to_f16_host(float f) noexcept {
+  uint32_t x = 0u;
+  std::memcpy(&x, &f, sizeof(x));
+  const uint32_t sign = (x >> 16) & 0x8000u;
+  const uint32_t abs_x = x & 0x7FFFFFFFu;
+  if (abs_x >= 0x7F800000u) {
+    return static_cast<uint16_t>(sign | 0x7C00u | ((abs_x > 0x7F800000u) ? 0x0200u : 0u));
+  }
+  if (abs_x >= 0x477FE000u) {
+    return static_cast<uint16_t>(sign | 0x7BFFu);  // saturate to finite max FP16 (65504)
+  }
+  const int exp = static_cast<int>((abs_x >> 23) & 0xFFu) - 127;
+  const uint32_t mant = abs_x & 0x007FFFFFu;
+  if (exp < -24) return static_cast<uint16_t>(sign);
+  if (exp < -14) {
+    const uint32_t sig = 0x00800000u | mant;
+    const int shift = -14 - exp + 13;
+    const uint32_t half_ulp = 1u << (shift - 1);
+    const uint32_t rem = sig & ((1u << shift) - 1u);
+    uint32_t q = sig >> shift;
+    if (rem > half_ulp || (rem == half_ulp && (q & 1u) != 0u)) ++q;
+    return static_cast<uint16_t>(sign | q);
+  }
+  uint32_t h_exp = static_cast<uint32_t>(exp + 15);
+  uint32_t h_mant = mant >> 13;
+  const uint32_t rem = mant & 0x1FFFu;
+  if (rem > 0x1000u || (rem == 0x1000u && (h_mant & 1u) != 0u)) {
+    ++h_mant;
+    if (h_mant >= 0x0400u) {
+      h_mant = 0u;
+      ++h_exp;
+      if (h_exp >= 31u) return static_cast<uint16_t>(sign | 0x7BFFu);
+    }
+  }
+  return static_cast<uint16_t>(sign | (h_exp << 10) | h_mant);
+}
+
+// Host reference model of Volta HMMA.884 Q8S per-128-tile scaled dot product (kWScale=8, X scaled to [-256, 256]).
+inline float m5_q8s_hmma_tile_dot_host(const uint8_t* w_q8s_row, const float* x, int cols) noexcept {
+  const int n_tiles = cols >> 7;
+  const int8_t* wq = reinterpret_cast<const int8_t*>(w_q8s_row);
+  const uint16_t* wd = reinterpret_cast<const uint16_t*>(w_q8s_row + static_cast<size_t>(cols));
+  float acc = 0.0f;
+  for (int st = 0; st < n_tiles; ++st) {
+    const float* xt = x + static_cast<size_t>(st) * 128ULL;
+    float amx = 0.0f;
+    for (int i = 0; i < 128; ++i) {
+      const float a = std::fabs(xt[i]);
+      if (a > amx) amx = a;
+    }
+    if (!(amx > 1e-30f) || !std::isfinite(amx)) continue;
+    const float inv_dx = 256.0f / amx;
+    const float dx_folded = amx * (1.0f / 2048.0f);
+    float sub = 0.0f;
+    for (int b_loc = 0; b_loc < 4; ++b_loc) {
+      const int b = st * 4 + b_loc;
+      const float d_h = m5_f16_to_f32_host(m5_f32_to_f16_host(m5_f16_to_f32_host(wd[b]) * 8.0f));
+      const int8_t* wb = wq + static_cast<size_t>(b) * 32ULL;
+      for (int i = 0; i < 32; ++i) {
+        const float w_h = m5_f16_to_f32_host(m5_f32_to_f16_host(static_cast<float>(wb[i]) * d_h));
+        const float x_h = m5_f16_to_f32_host(m5_f32_to_f16_host(xt[b_loc * 32 + i] * inv_dx));
+        sub = std::fmaf(w_h, x_h, sub);
+      }
+    }
+    acc = std::fmaf(sub, dx_folded, acc);
+  }
+  return acc;
+}
+
+// ---- Wave 6C-1 Pillar 2: Adaptive Recursive MTP Depth State Machine (3 -> 5 -> 6 -> 3) ----
+
+inline constexpr int kM5AdaptiveMtpBaseDepth = 3;
+inline constexpr int kM5AdaptiveMtpMidDepth = 5;
+inline constexpr int kM5AdaptiveMtpMaxDepth = 6;
+inline constexpr int kM5AdaptiveMtpMaxVerifyChain = 7;  // 1 root + up to 6 drafts
+
+inline bool m5_adaptive_mtp_enabled_from_env(const char* env_val) noexcept {
+  return !env_val || !*env_val || (env_val[0] != '0' || env_val[1] != '\0');
+}
+
+struct M5AdaptiveMtpState {
+  int cur_depth = kM5AdaptiveMtpBaseDepth;
+  int full_streak = 0;
+  int suffix_cooldown = 0;
+  float ema_acc_ratio = 0.75f;
+};
+
+// Selects active round depth:
+// - Multi-slot concurrent waves (cur_wb > 1) clamp to base_d (3) so 4 x 4 = 16 fits 1 fused wave.
+// - Explicit --draft or disabled adaptive mode returns clamped policy_cap <= engine_max_d.
+// - Single-slot adaptive mode starts at base_d (3), climbs 3 -> 5 -> 6 on sustained full accepts,
+//   and respects policy_cap / rem_ctx / engine_max_d / kLl8MaxRows-1.
+inline constexpr int m5_adaptive_mtp_choose_depth(
+    const M5AdaptiveMtpState& st,
+    int policy_cap,
+    int engine_max_d,
+    bool adaptive_on,
+    int cur_wb,
+    int base_d = kM5AdaptiveMtpBaseDepth) noexcept {
+  if (policy_cap <= 0 || engine_max_d <= 0) return 0;
+  const int eff_base = (base_d > 0) ? ((base_d < engine_max_d) ? base_d : engine_max_d) : 1;
+  if (cur_wb > 1) {
+    const int cap = (eff_base < 3) ? eff_base : 3;
+    return (policy_cap < cap) ? policy_cap : cap;
+  }
+  if (!adaptive_on || engine_max_d <= eff_base) {
+    return (policy_cap < engine_max_d) ? policy_cap : engine_max_d;
+  }
+  int d = st.cur_depth;
+  if (d < eff_base) d = eff_base;
+  if (d > engine_max_d) d = engine_max_d;
+  return (policy_cap < d) ? policy_cap : d;
+}
+
+// Updates adaptive depth after verifying a chain with `d_used` drafts and `n_acc_total` accepted tokens (1..d_used+1).
+// Responsive on structured/code/JSON (climbs 3 -> 5 after 2 consecutive full accepts, 5 -> 6 after full accept at 5),
+// zero wasted extra draft heads on prose (immediate backoff whenever extra drafts beyond base_d do not pay off!).
+inline void m5_adaptive_mtp_update(M5AdaptiveMtpState& st,
+                                   int d_used,
+                                   int n_acc_total,
+                                   int base_d = kM5AdaptiveMtpBaseDepth,
+                                   int max_d = kM5AdaptiveMtpMaxDepth) noexcept {
+  const int eff_base = (base_d > 0) ? base_d : 1;
+  const int eff_max = (max_d >= eff_base) ? max_d : eff_base;
+  if (d_used <= 0) {
+    st.cur_depth = std::clamp(st.cur_depth, eff_base, eff_max);
+    return;
+  }
+  const int acc_drafts = std::clamp(n_acc_total - 1, 0, d_used);
+  const float ratio = static_cast<float>(acc_drafts) / static_cast<float>(d_used);
+  st.ema_acc_ratio = st.ema_acc_ratio * 0.65f + ratio * 0.35f;
+  const int mid_d = std::clamp(kM5AdaptiveMtpMidDepth, eff_base, eff_max);
+
+  if (n_acc_total >= d_used + 1) {
+    // Full-chain acceptance!
+    ++st.full_streak;
+    if (st.cur_depth <= eff_base) {
+      if (st.full_streak >= 2 && mid_d > eff_base) {
+        st.cur_depth = mid_d;
+      }
+    } else if (st.cur_depth < eff_max) {
+      if (d_used >= mid_d) {
+        st.cur_depth = eff_max;
+      }
+    }
+  } else {
+    st.full_streak = 0;
+    if (n_acc_total <= 2) {
+      st.cur_depth = eff_base;
+    } else if (st.cur_depth > eff_base) {
+      if (st.cur_depth > mid_d) {
+        // Currently at max_d (6): stay at 6 if >=5 drafts accepted (n_acc>=6), step to 5 on n_acc==5, else drop to 3.
+        if (n_acc_total >= st.cur_depth) {
+          // keep st.cur_depth
+        } else if (n_acc_total == mid_d) {
+          st.cur_depth = mid_d;
+        } else {
+          st.cur_depth = eff_base;
+        }
+      } else {
+        // Currently at mid_d (5): stay at 5 only if >=4 drafts accepted (n_acc>=5), else drop to base_d (3).
+        if (n_acc_total < mid_d) {
+          st.cur_depth = eff_base;
+        }
+      }
+    }
+  }
+  st.cur_depth = std::clamp(st.cur_depth, eff_base, eff_max);
+}
+
 }  // namespace vx::mistral5

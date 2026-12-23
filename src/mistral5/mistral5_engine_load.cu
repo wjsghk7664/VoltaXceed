@@ -200,7 +200,13 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
                                spec::dflash2::checkpoint_is_dmtp(*d2_model_env);
   const char* keep_mtp_env = std::getenv("VX_M5_KEEP_MTP");
   const bool keep_mtp_with_d2 = d2_is_dmtp_ckpt || (keep_mtp_env && *keep_mtp_env && std::atoi(keep_mtp_env) != 0);
-  max_verify_chain = (d2_want_live || cfg.draft_depth > 3) ? kMaxVerifyChainD2 : kMaxVerifyChainMtp;
+  const bool adaptive_mtp_on =
+      !cfg.draft_depth_explicit && !cfg.exact_mode && !cfg.reproducible && !d2_want_live &&
+      (cfg.draft_depth >= kM5AdaptiveMtpBaseDepth) &&
+      m5_adaptive_mtp_enabled_from_env(std::getenv("VX_M5_ADAPTIVE_MTP"));
+  max_verify_chain = (d2_want_live || cfg.draft_depth > 3)
+                         ? kMaxVerifyChainD2
+                         : (adaptive_mtp_on ? kMaxVerifyChainAdaptiveMtp : kMaxVerifyChainMtp);
 
   std::string resolved_mtp;
   if (draft_allowed && (!d2_want_live || !cfg.drafter_path.empty() || keep_mtp_with_d2)) {
@@ -1464,6 +1470,8 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
   info.world_size = W;
   info.has_mtp = (mtp_mf != nullptr);
   info.mtp_depth = info.has_mtp ? std::clamp(cfg.draft_depth, 0, 15) : 0;
+  info.mtp_max_adaptive_depth =
+      (info.has_mtp && adaptive_mtp_on) ? std::max(info.mtp_depth, kM5AdaptiveMtpMaxDepth) : info.mtp_depth;
   info.has_dflash2 = d2_active;
   info.has_dflash2_tap_dump = d2_tap_dump;
   info.is_dmtp = d2_active && info.has_mtp && dflash2_sess && spec::dflash2::is_dmtp(dflash2_sess);
@@ -1508,8 +1516,14 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
                                     : (d2_active
                                            ? std::format("dflash2(B={}{})", info.dflash2_block,
                                                          info.has_mtp ? std::format("+mtp={}", info.mtp_depth) : "")
-                                           : (info.has_mtp ? std::format("depth={}(fused={})", info.mtp_depth, fused_mtp_tag)
-                                                           : std::string("off")));
+                                           : (info.has_mtp
+                                                  ? ((info.mtp_max_adaptive_depth > info.mtp_depth)
+                                                         ? std::format("depth={}..{}(adaptive,fused={})",
+                                                                       info.mtp_depth, info.mtp_max_adaptive_depth,
+                                                                       fused_mtp_tag)
+                                                         : std::format("depth={}(fused={})", info.mtp_depth,
+                                                                       fused_mtp_tag))
+                                                  : std::string("off")));
   const char* ll8_sfx = (ll8_pack_mode == 4)
                             ? ((p2p_nvlink && s1_world() == 4) ? "-ll128-bf16" : "-bf16")
                             : ((ll8_pack_mode == 3)

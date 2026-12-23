@@ -61,6 +61,11 @@ struct M5SplitOut4 {
   int end_m[4] = {};  // cumulative row bounds: slice s covers [end_m[s-1], end_m[s])
 };
 
+// Direct entry point for Wave 6C-1 Volta sm_70 HMMA.884 Q8S GEMM (used by gpu-kcheck Subtest 12).
+void launch_m5_gemm_q8s_hmma_direct(const void* W_q8s, const float* X, const M5SplitOut4& outs,
+                                    int R, int M, int K, int ld_x, bool add_to_y, int force_ks,
+                                    cudaStream_t s);
+
 // Dual-output linear projection: writes rows [0, split_m) -> Y1 (stride ld_y1) and [split_m, M) -> Y2 (stride ld_y2).
 // Used to fuse GDP (qkv + attn_gate) and (ssm_alpha + ssm_beta) into single HBM passes!
 void launch_m5_linear_split2(CublasCtx* cb, uint32_t w_type, const void* W, const float* X,
