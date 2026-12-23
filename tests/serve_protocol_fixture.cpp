@@ -5493,7 +5493,8 @@ void test_ds41_r1_fixes_template_cli_and_replicas() {
     };
     hooks.make_ds41_backend = [](const std::string&, const std::vector<int32_t>& eos,
                                  const std::map<std::string, std::string>& opt,
-                                 std::string& notes) -> std::unique_ptr<vx::serve::Backend> {
+                                 std::string& notes,
+                                 const vx::serve::VocabData*) -> std::unique_ptr<vx::serve::Backend> {
       if (g_cap) {
         ++g_cap->n_created;
         g_cap->last_opt = opt;
@@ -13129,6 +13130,265 @@ void test_v040_usability_suite() {
     }
 
     fs::remove_all(r15base, ec);
+  }
+
+  // 22. Codex Round 16 regressions:
+  //     - P1-1: When CLI falls back from an auto-selected external HF tokenizer with broken `model.merges` to embedded
+  //             VTQ GGUF vocab, `GpuHooks::make_ds41_backend` MUST receive CLI's exact validated `preloaded_vocab` so
+  //             CLI and GPU backend NEVER use different tokenizers!
+  //     - P1-2: Exported DS41 `special_ids` with out-of-range BOS/EOS/PAD (`>= vocab_size`) MUST fail auto-discovery
+  //             (falling back to embedded VTQ GGUF vocab) AND fail `load_vocab_dir()` / `Tokenizer` construction!
+  //     - P1-3: DS41 exported `tokenizer.json` missing `"pre"` MUST fail when `require_exported_pre=true` (explicit
+  //             `--tok-dir` on DS41), never silently defaulting to `"qwen35"`, while valid `"pre":"deepseek3"` loads!
+  //     - P2:   Contradictory `config.json` (top-level DS41 + nested `text_config` Qwen) gives precedence to conflict,
+  //             preserving verified DeepSeek BOS=2 / EOS=3!
+  {
+    const fs::path r16base = fs::temp_directory_path() / "vx_r16_regressions";
+    std::error_code ec;
+    fs::remove_all(r16base, ec);
+    const vx::ds41::ResolveDs41Options core_only{false, false, false};
+
+    auto write_ds41_gguf_full = [](const fs::path& p) {
+      vx::serve::VocabData base_vd = make_test_vocab("");
+      std::vector<std::string> toks(base_vd.tokens.begin(), base_vd.tokens.begin() + 256);
+      toks.push_back("<\xEF\xBD\x9C" "begin\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>");
+      toks.push_back("<\xEF\xBD\x9C" "end\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>");
+      std::vector<int32_t> types(256, vx::serve::kTokNormal);
+      types.push_back(vx::serve::kTokControl);
+      types.push_back(vx::serve::kTokControl);
+
+      std::ofstream f(p, std::ios::binary | std::ios::trunc);
+      auto put_u32 = [&](uint32_t v) { f.write(reinterpret_cast<const char*>(&v), 4); };
+      auto put_i32 = [&](int32_t v) { f.write(reinterpret_cast<const char*>(&v), 4); };
+      auto put_u64 = [&](uint64_t v) { f.write(reinterpret_cast<const char*>(&v), 8); };
+      auto put_str = [&](std::string_view s) {
+        put_u64(static_cast<uint64_t>(s.size()));
+        f.write(s.data(), static_cast<std::streamsize>(s.size()));
+      };
+      put_u32(0x46554747u);  // "GGUF"
+      put_u32(3u);           // version 3
+      put_u64(0u);           // n_tensors
+      put_u64(8u);           // n_kv
+      put_str("general.architecture"); put_u32(static_cast<uint32_t>(vx::gguf::ValueType::STRING)); put_str("deepseek_v41");
+      put_str("tokenizer.ggml.model"); put_u32(static_cast<uint32_t>(vx::gguf::ValueType::STRING)); put_str("gpt2");
+      put_str("tokenizer.ggml.pre");   put_u32(static_cast<uint32_t>(vx::gguf::ValueType::STRING)); put_str("deepseek-v3");
+      put_str("tokenizer.ggml.tokens");
+      put_u32(static_cast<uint32_t>(vx::gguf::ValueType::ARRAY));
+      put_u32(static_cast<uint32_t>(vx::gguf::ValueType::STRING));
+      put_u64(static_cast<uint64_t>(toks.size()));
+      for (const auto& t : toks) put_str(t);
+      put_str("tokenizer.ggml.merges");
+      put_u32(static_cast<uint32_t>(vx::gguf::ValueType::ARRAY));
+      put_u32(static_cast<uint32_t>(vx::gguf::ValueType::STRING));
+      put_u64(0u);
+      put_str("tokenizer.ggml.token_type");
+      put_u32(static_cast<uint32_t>(vx::gguf::ValueType::ARRAY));
+      put_u32(static_cast<uint32_t>(vx::gguf::ValueType::I32));
+      put_u64(static_cast<uint64_t>(types.size()));
+      for (int32_t tp : types) put_i32(tp);
+      put_str("tokenizer.ggml.bos_token_id"); put_u32(static_cast<uint32_t>(vx::gguf::ValueType::U32)); put_u32(256u);
+      put_str("tokenizer.ggml.eos_token_id"); put_u32(static_cast<uint32_t>(vx::gguf::ValueType::U32)); put_u32(257u);
+    };
+
+    // 22a. R16 P1-1: VTQ GGUF (258 tokens) + external HF tokenizer.json (260 tokens, broken merges ["a"])
+    // CLI falls back to GGUF vocab AND passes exact validated `preloaded_vocab` (size 258, bos=256, eos=257) to GPU hook!
+    {
+      const fs::path d_p11 = r16base / "p11_preloaded_vocab_sync";
+      fs::create_directories(d_p11, ec);
+      write_ds41_gguf_full(d_p11 / "model.gguf");
+      vx::serve::VocabData base_vd = make_test_vocab("");
+      nlohmann::json v256 = nlohmann::json::object();
+      for (int i = 0; i < 256; ++i) v256[base_vd.tokens[static_cast<size_t>(i)]] = i;
+      v256["extra_tok_258"] = 258;
+      v256["extra_tok_259"] = 259;
+      nlohmann::json bad_hf = {
+          {"version", "1.0"},
+          {"model", {{"type", "BPE"}, {"vocab", v256}, {"merges", nlohmann::json::array({"a"})}}},
+          {"added_tokens", nlohmann::json::array({
+              {{"id", 256}, {"content", "<\xEF\xBD\x9C" "begin\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>"}, {"special", true}},
+              {{"id", 257}, {"content", "<\xEF\xBD\x9C" "end\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>"}, {"special", true}},
+          })}
+      };
+      { std::ofstream f(d_p11 / "tokenizer.json", std::ios::binary); f << bad_hf.dump(); }
+      const fs::path set_file = d_p11 / "set.json";
+      { std::ofstream f(set_file, std::ios::binary); f << R"([{"id":"p1","kind":"en","p":"Hello"}])"; }
+
+      struct R16Cap {
+        int calls = 0;
+        bool got_vocab = false;
+        size_t vocab_size = 0;
+        int32_t bos = -1;
+        int32_t eos = -1;
+      };
+      static R16Cap* g_r16_cap = nullptr;
+      R16Cap cap;
+      g_r16_cap = &cap;
+
+      struct R16MockBackend final : vx::serve::Backend {
+        vx::serve::BackendInfo bi;
+        int pos = 0;
+        bool open_flag = false;
+        explicit R16MockBackend(std::vector<int32_t> eos) {
+          bi.name = "r16-preloaded-vocab-capture";
+          bi.n_vocab = 258;
+          bi.eos = eos.empty() ? std::vector<int32_t>{257} : std::move(eos);
+          bi.max_slots = 1;
+          bi.max_context = 4096;
+          bi.max_rows = 8;
+          bi.prefill_rows = 16;
+          bi.mode = "default";
+        }
+        const vx::serve::BackendInfo& info() const override { return bi; }
+        int open() override {
+          if (open_flag) return -1;
+          open_flag = true;
+          pos = 0;
+          return 0;
+        }
+        void close(int) override {
+          open_flag = false;
+          pos = 0;
+        }
+        int position(int) const override { return pos; }
+        void prefill(std::vector<vx::serve::PrefillItem>& items) override {
+          for (auto& it : items) {
+            pos += static_cast<int>(it.tokens.size());
+            if (it.want_logits) {
+              it.logits.assign(static_cast<size_t>(bi.n_vocab), -10.f);
+              it.logits[static_cast<size_t>(bi.eos[0])] = 20.f;
+            }
+          }
+        }
+        void decode(std::vector<vx::serve::DecodeItem>& items) override {
+          for (auto& it : items) {
+            pos += 1;
+            it.out = {bi.eos[0]};
+          }
+        }
+        vx::serve::BackendStats stats() const override { return {}; }
+      };
+
+      vx::serve::GpuHooks hooks;
+      hooks.make_ds41_backend = [](const std::string&, const std::vector<int32_t>& eos,
+                                   const std::map<std::string, std::string>&,
+                                   std::string& notes,
+                                   const vx::serve::VocabData* preloaded_vocab) -> std::unique_ptr<vx::serve::Backend> {
+        if (g_r16_cap) {
+          ++g_r16_cap->calls;
+          if (preloaded_vocab != nullptr) {
+            g_r16_cap->got_vocab = true;
+            g_r16_cap->vocab_size = preloaded_vocab->tokens.size();
+            g_r16_cap->bos = preloaded_vocab->bos;
+            g_r16_cap->eos = preloaded_vocab->eos;
+          }
+        }
+        notes = "r16-preloaded-vocab-capture";
+        return std::make_unique<R16MockBackend>(eos);
+      };
+      std::vector<std::string> args = {
+          "vx", "bench", vx::platform::path_to_utf8(d_p11),
+          "--backend", "gpu", "--no-probe", "--lang-guard", "force",
+          "--set", vx::platform::path_to_utf8(set_file), "--max-tokens", "2"};
+      std::vector<char*> argv;
+      argv.reserve(args.size());
+      for (auto& s : args) argv.push_back(s.data());
+      const int rc = vx::serve::command("bench", static_cast<int>(argv.size()), argv.data(), &hooks);
+      g_r16_cap = nullptr;
+      check(rc == 0 && cap.calls == 1 && cap.got_vocab &&
+                cap.vocab_size == 258 && cap.bos == 256 && cap.eos == 257,
+            "codex-r16 P1-1: CLI passes exact GGUF-fallback validated VocabData (258, bos=256, eos=257) to GPU DS41 hook");
+    }
+
+    // 22b. R16 P1-2: Out-of-range exported `special_ids` (`bos_token_id=256` on 256-token vocab)
+    // falls back cleanly to VTQ GGUF on auto-discovery AND throws on `load_vocab_dir()` / `Tokenizer`!
+    {
+      const fs::path d_p12 = r16base / "p12_oob_special_ids";
+      fs::create_directories(d_p12, ec);
+      write_ds41_gguf_full(d_p12 / "model.gguf");
+      vx::serve::VocabData base_vd = make_test_vocab("");
+      nlohmann::json v256 = nlohmann::json::object();
+      for (int i = 0; i < 256; ++i) v256[base_vd.tokens[static_cast<size_t>(i)]] = i;
+      { std::ofstream f(d_p12 / "vocab.json", std::ios::binary); f << v256.dump(); }
+      { std::ofstream f(d_p12 / "merges.txt", std::ios::binary); f << ""; }
+      { std::ofstream f(d_p12 / "tokenizer.json", std::ios::binary);
+        f << R"({"model":"gpt2","pre":"deepseek3","vocab_size":256,"n_merges":0,"special_ids":{"tokenizer.ggml.bos_token_id":256}})"; }
+
+      vx::ds41::ResolvedDs41Paths rp;
+      std::string err;
+      check(vx::ds41::resolve_deepseek_v41_paths(d_p12, &rp, &err, core_only) &&
+                rp.format == vx::ds41::SourceFormat::VtqGguf &&
+                rp.tokenizer_path == rp.core_paths.front(),
+            "codex-r16 P1-2a: exported special_ids.bos_token_id=256 (outside 256) falls back cleanly to VTQ GGUF");
+      bool threw_dir = false;
+      try {
+        (void)vx::serve::load_vocab_dir(d_p12, true);
+      } catch (const std::exception&) {
+        threw_dir = true;
+      }
+      check(threw_dir, "codex-r16 P1-2b: load_vocab_dir() rejects out-of-range exported special_ids");
+
+      // Direct Tokenizer constructor check as defense-in-depth for any VocabData source
+      vx::serve::VocabData bad_vd = make_test_vocab("");
+      bad_vd.bos = static_cast<int32_t>(bad_vd.tokens.size());
+      bool threw_tok = false;
+      try {
+        vx::serve::Tokenizer t(bad_vd);
+        (void)t;
+      } catch (const std::exception&) {
+        threw_tok = true;
+      }
+      check(threw_tok, "codex-r16 P1-2c: Tokenizer constructor rejects out-of-range bos_token_id");
+    }
+
+    // 22c. R16 P1-3: Exported DS41 `tokenizer.json` missing `"pre"` rejected when `require_exported_pre=true`
+    {
+      const fs::path d_p13 = r16base / "p13_missing_pre";
+      fs::create_directories(d_p13, ec);
+      vx::serve::VocabData base_vd = make_test_vocab("");
+      nlohmann::json v256 = nlohmann::json::object();
+      for (int i = 0; i < 256; ++i) v256[base_vd.tokens[static_cast<size_t>(i)]] = i;
+      { std::ofstream f(d_p13 / "vocab.json", std::ios::binary); f << v256.dump(); }
+      { std::ofstream f(d_p13 / "merges.txt", std::ios::binary); f << ""; }
+      { std::ofstream f(d_p13 / "tokenizer.json", std::ios::binary);
+        f << R"({"model":"gpt2","vocab_size":256,"n_merges":0})"; }
+      bool threw_missing_pre = false;
+      try {
+        (void)vx::serve::load_vocab_dir(d_p13, /*require_exported_pre=*/true);
+      } catch (const std::exception&) {
+        threw_missing_pre = true;
+      }
+      check(threw_missing_pre,
+            "codex-r16 P1-3a: DS41 load_vocab_dir(..., require_exported_pre=true) rejects exported tokenizer.json missing 'pre'");
+
+      // Adding valid `"pre": "deepseek3"` succeeds cleanly
+      { std::ofstream f(d_p13 / "tokenizer.json", std::ios::binary | std::ios::trunc);
+        f << R"({"model":"gpt2","pre":"deepseek3","vocab_size":256,"n_merges":0})"; }
+      const vx::serve::VocabData v_ok = vx::serve::load_vocab_dir(d_p13, /*require_exported_pre=*/true);
+      check(v_ok.pre == "deepseek3" && v_ok.tokens.size() == 256,
+            "codex-r16 P1-3b: DS41 load_vocab_dir(..., require_exported_pre=true) accepts valid pre='deepseek3'");
+    }
+
+    // 22d. R16 P2: Contradictory top-level DS41 + nested `text_config` Qwen gives precedence to conflict!
+    {
+      const fs::path d_p2 = r16base / "p2_contradictory_text_config";
+      fs::create_directories(d_p2, ec);
+      { std::ofstream f(d_p2 / "config.json", std::ios::binary);
+        f << R"({"model_type":"deepseek_v41","text_config":{"model_type":"qwen2"},"bos_token_id":0,"eos_token_id":1})"; }
+      { std::ofstream f(d_p2 / "tokenizer.json", std::ios::binary);
+        f << R"({"model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]},"added_tokens":[{"id":2,"content":"<｜begin▁of▁sentence｜>","special":true},{"id":3,"content":"<｜end▁of▁sentence｜>","special":true}]})"; }
+      const vx::serve::VocabData v_p2 = vx::serve::load_vocab_dir(d_p2);
+      check(v_p2.pre == "deepseek-v3" && v_p2.bos == 2 && v_p2.eos == 3,
+            "codex-r16 P2: contradictory top-level DS41 + nested text_config Qwen treats config as mismatched and keeps DS41 BOS=2/EOS=3");
+    }
+
+    // 22e. WebUI R16 structural markers
+    {
+      const std::string& html = vx::serve::webui_playground_html();
+      check(html.find("isStreamOrCommitBusy") != std::string::npos,
+            "codex-r16 WebUI structural markers present");
+    }
+
+    fs::remove_all(r16base, ec);
   }
 }
 

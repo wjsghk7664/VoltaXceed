@@ -10,11 +10,13 @@ std::unique_ptr<Backend> make_ds41_backend(
     const std::string& model_path,
     const std::vector<int32_t>& eos_tokens,
     const std::map<std::string, std::string>& opt,
-    std::string& notes) {
+    std::string& notes,
+    const VocabData* preloaded_vocab) {
   (void)model_path;
   (void)eos_tokens;
   (void)opt;
   (void)notes;
+  (void)preloaded_vocab;
   fail("DeepSeek-V4.1 Volta (sm_70) GPU backend requires Linux x86_64");
 }
 
@@ -615,7 +617,8 @@ class Ds41Backend final : public Backend {
   Ds41Backend(const std::string& model_path,
               const std::vector<int32_t>& eos_tokens,
               const Opt& opt,
-              std::string& notes) {
+              std::string& notes,
+              const VocabData* preloaded_vocab = nullptr) {
     Opt eff_opt = opt;
     if (has_opt(eff_opt, "kv")) {
       const std::string kv_raw = get_opt(eff_opt, "kv");
@@ -811,9 +814,16 @@ class Ds41Backend final : public Backend {
       ko_en_cfg_ = spec::parse_ko_en_penalty_opt(ko_en_str, /*auto_default_on=*/false);
 
       auto try_load_ds41_vocab = [&](VocabData& out_vd) -> bool {
+        // R16 P1-1: Prefer CLI's already-validated final `VocabData` so CLI and GPU backend NEVER diverge!
+        if (preloaded_vocab != nullptr && !preloaded_vocab->tokens.empty()) {
+          out_vd = *preloaded_vocab;
+          return true;
+        }
         auto try_dir = [&](const fs::path& d) -> bool {
           try {
-            out_vd = load_vocab_dir(d);
+            VocabData cand = load_vocab_dir(d, /*require_exported_pre=*/true);
+            Tokenizer validate_tok(cand);
+            out_vd = std::move(cand);
             return true;
           } catch (const std::exception&) {
             return false;
@@ -2878,8 +2888,9 @@ std::unique_ptr<Backend> make_ds41_backend(
     const std::string& model_path,
     const std::vector<int32_t>& eos_tokens,
     const std::map<std::string, std::string>& opt,
-    std::string& notes) {
-  return std::make_unique<Ds41Backend>(model_path, eos_tokens, opt, notes);
+    std::string& notes,
+    const VocabData* preloaded_vocab) {
+  return std::make_unique<Ds41Backend>(model_path, eos_tokens, opt, notes, preloaded_vocab);
 }
 
 }  // namespace vx::serve

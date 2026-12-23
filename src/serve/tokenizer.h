@@ -42,7 +42,7 @@ struct VocabData {
   std::string chat_template;        // Jinja source ("" = none)
 };
 VocabData load_vocab_gguf(const gguf::ModelFiles& mf);
-VocabData load_vocab_dir(const std::filesystem::path& dir);
+VocabData load_vocab_dir(const std::filesystem::path& dir, bool require_exported_pre = false);
 
 class Tokenizer {
  public:

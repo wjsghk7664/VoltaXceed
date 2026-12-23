@@ -848,14 +848,15 @@ void load_model(const Args& a, ModelCtx& m, bool need_model) {
       }
       std::error_code ec;
       if (a.has("tok-dir")) {
-        v = load_vocab_dir(utf8_path(a.get("tok-dir")));
+        // R16 P1-3: Require explicit `"pre"` string on exported DS41 tokenizers even via `--tok-dir`!
+        v = load_vocab_dir(utf8_path(a.get("tok-dir")), /*require_exported_pre=*/true);
       } else if (!rp.tokenizer_path.empty() && fs::is_directory(rp.tokenizer_path, ec) &&
                  fs::is_regular_file(rp.tokenizer_path / "tokenizer.json", ec)) {
-        // R15 P1-2: If an auto-selected external tokenizer dir next to a VTQ GGUF fails loading or Tokenizer
-        // construction, fall back cleanly to the embedded GGUF vocabulary (explicit `--tok-dir` still fails loudly)!
+        // R15 P1-2 & R16 P1-2/P1-3: If an auto-selected external tokenizer dir next to a VTQ GGUF fails loading or
+        // Tokenizer validation (incl. special_ids range), fall back cleanly to embedded GGUF vocabulary!
         if (rp.format == ds41::SourceFormat::VtqGguf && !rp.core_paths.empty()) {
           try {
-            VocabData cand = load_vocab_dir(rp.tokenizer_path);
+            VocabData cand = load_vocab_dir(rp.tokenizer_path, /*require_exported_pre=*/true);
             Tokenizer validate_tok(cand);
             v = std::move(cand);
           } catch (const std::exception&) {
@@ -863,13 +864,13 @@ void load_model(const Args& a, ModelCtx& m, bool need_model) {
             v = load_vocab_gguf(tmp_mf);
           }
         } else {
-          v = load_vocab_dir(rp.tokenizer_path);
+          v = load_vocab_dir(rp.tokenizer_path, /*require_exported_pre=*/true);
         }
       } else if (!rp.tokenizer_path.empty() && fs::is_regular_file(rp.tokenizer_path, ec) &&
                  rp.tokenizer_path.filename() == "tokenizer.json") {
         if (rp.format == ds41::SourceFormat::VtqGguf && !rp.core_paths.empty()) {
           try {
-            VocabData cand = load_vocab_dir(rp.tokenizer_path.parent_path());
+            VocabData cand = load_vocab_dir(rp.tokenizer_path.parent_path(), /*require_exported_pre=*/true);
             Tokenizer validate_tok(cand);
             v = std::move(cand);
           } catch (const std::exception&) {
@@ -877,7 +878,7 @@ void load_model(const Args& a, ModelCtx& m, bool need_model) {
             v = load_vocab_gguf(tmp_mf);
           }
         } else {
-          v = load_vocab_dir(rp.tokenizer_path.parent_path());
+          v = load_vocab_dir(rp.tokenizer_path.parent_path(), /*require_exported_pre=*/true);
         }
       } else if (rp.format == ds41::SourceFormat::VtqGguf && !rp.core_paths.empty()) {
         gguf::ModelFiles tmp_mf = gguf::ModelFiles::open(rp.core_paths.front());
@@ -977,7 +978,8 @@ std::unique_ptr<Backend> make_backend(const Args& a, ModelCtx& m, const GpuHooks
     validate_backend_feature_support(kind, a, m);
     if (m.is_ds41) {
       if (!gpu || !gpu->make_ds41_backend) fail("this build has no DeepSeek-V4.1 GPU backend (use --backend mock)");
-      return gpu->make_ds41_backend(m.ds41_model_path, end_tokens(*m.tok, ds41::Config::kVocabSize), a.opt, notes);
+      return gpu->make_ds41_backend(m.ds41_model_path, end_tokens(*m.tok, ds41::Config::kVocabSize), a.opt, notes,
+                                    &m.tok->data());
     }
     if (!gpu || !gpu->make_backend) fail("this build has no GPU backend (use --backend mock)");
     if (!m.mf) fail("the GPU backend needs the model file");

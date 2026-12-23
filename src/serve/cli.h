@@ -27,6 +27,8 @@ struct Options;
 
 namespace vx::serve {
 
+struct VocabData;
+
 struct GpuHooks {
   // engine backend on the model (options: the command line's --key value pairs); notes: lines for the start-up notice
   std::unique_ptr<Backend> (*make_backend)(const gguf::ModelFiles& mf, const model::ModelBinding& mb, const std::map<std::string, std::string>& opt,
@@ -36,9 +38,11 @@ struct GpuHooks {
   // Pairwise NVLink/PCIe topology probe for multi-GPU DP replica island grouping
   probe::MultiGpuProbe (*probe_multi_topology)(const std::vector<int>& devs, const std::vector<probe::GpuInfo>& inventory,
                                                const std::vector<double>& solo_h2d_gbs) = nullptr;
-  // DeepSeek-V4.1 Volta (`sm_70`) backend factory (VTQ GGUF v3, Raw HF Safetensors, `.vxds`)
+  // DeepSeek-V4.1 Volta (`sm_70`) backend factory (VTQ GGUF v3, Raw HF Safetensors, `.vxds`).
+  // `preloaded_vocab` passes CLI's already-validated VocabData so CLI and GPU backend never diverge!
   std::unique_ptr<Backend> (*make_ds41_backend)(const std::string& model_path, const std::vector<int32_t>& eos_tokens,
-                                                const std::map<std::string, std::string>& opt, std::string& notes) = nullptr;
+                                                const std::map<std::string, std::string>& opt, std::string& notes,
+                                                const VocabData* preloaded_vocab) = nullptr;
 };
 
 // Partition `devs` into `n_rep` equal-sized DP replica groups while preserving NVLink islands intact.

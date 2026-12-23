@@ -12,10 +12,13 @@
 
 namespace vx::serve {
 
+struct VocabData;
+
 std::unique_ptr<Backend> make_ds41_backend(
     const std::string& model_path,
     const std::vector<int32_t>& eos_tokens,
     const std::map<std::string, std::string>& opt,
-    std::string& notes);
+    std::string& notes,
+    const VocabData* preloaded_vocab = nullptr);
 
 }  // namespace vx::serve

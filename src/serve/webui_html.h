@@ -330,6 +330,7 @@ const chatEl = $("chat"), promptEl = $("promptBox"), sendBtn = $("sendBtn");
 
 function t(k){ return (I18N[lang] || I18N.en)[k] || k; }
 function activeChat(){ return chats.find(c => c.id === activeChatId) || chats[0]; }
+function isStreamOrCommitBusy(){ return Boolean(abortCtrl || sendingPending || committingStream); }
 function imgSig(imgs){ return JSON.stringify(Array.isArray(imgs) ? imgs : []); }
 function slotIdsSig(slots){ return JSON.stringify((Array.isArray(slots) ? slots : []).map(s => s ? s.id : "")); }
 function makeReadySlot(url, draftId){
@@ -1573,7 +1574,7 @@ function buildMsgNode(msg, idx){
     edBtn.className = "msg-act";
     edBtn.textContent = t("edit");
     edBtn.onclick = () => {
-      if (abortCtrl || sendingPending) return;
+      if (isStreamOrCommitBusy()) return;
       activeDraftId = makeDraftId();
       activeDraftDeletedOrigin = false;
       promptEl.value = msg.text || "";
@@ -1589,7 +1590,7 @@ function buildMsgNode(msg, idx){
     rgBtn.className = "msg-act";
     rgBtn.textContent = t("regen");
     rgBtn.onclick = () => {
-      if (abortCtrl || sendingPending) return;
+      if (isStreamOrCommitBusy()) return;
       clearEditMode(Boolean(editingState));
       // BX P0-5: Keep the previous good assistant message intact in memory & localStorage during Regenerate;
       // exclude it only from the outgoing API request and replace it ONLY once regeneration succeeds.
@@ -2036,6 +2037,7 @@ async function ensureModelLoaded(modelId){
 )HTML";
 
     static constexpr std::string_view kPart8 = R"HTML(async function runAssistantTurn(opts = {}){
+  if (isStreamOrCommitBusy()) return;
   stickyErrorBanner = false;
   // R4 P1-1: Pin target chat & message snapshot explicitly; never re-read `activeChat()` after async awaits!
   const targetChat = (opts.chatId && chats.find(x => x.id === opts.chatId)) || activeChat();
@@ -2369,7 +2371,7 @@ async function ensureModelLoaded(modelId){
 
     static constexpr std::string_view kPart9 = R"HTML(async function sendOrStop(){
   if (abortCtrl){ abortCtrl.abort(); return; }
-  if (sendingPending || committingStream) return;
+  if (isStreamOrCommitBusy()) return;
   syncSlotsFromExternalPending();
   const text = promptEl.value.trim();
   if (!text && !activeAttachments.length) return;

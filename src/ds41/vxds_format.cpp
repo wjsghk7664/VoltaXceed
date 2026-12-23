@@ -1277,6 +1277,28 @@ TokenizerJsonVerdict inspect_ds41_tokenizer_json(const std::filesystem::path& di
           out.reason = "conflicting non-DS41 special tokens detected in exported vocab.json";
           return out;
         }
+        // R16 P1-2: Validate exported `special_ids` (`bos`/`eos`/`pad`/`unk`) are within `[-1, vocab_size - 1]`
+        // BEFORE adopting external exported tokenizer (otherwise fall back cleanly to embedded GGUF vocab!).
+        if (tj.contains("special_ids") && !tj["special_ids"].is_null()) {
+          if (!tj["special_ids"].is_object()) {
+            out.reason = "exported tokenizer.json special_ids must be a JSON object";
+            return out;
+          }
+          const auto& sp = tj["special_ids"];
+          for (const char* sk : {"tokenizer.ggml.bos_token_id", "tokenizer.ggml.eos_token_id",
+                                 "tokenizer.ggml.padding_token_id", "tokenizer.ggml.unknown_token_id"}) {
+            if (!sp.contains(sk) || sp[sk].is_null()) continue;
+            if (!sp[sk].is_number_integer()) {
+              out.reason = std::string("exported tokenizer.json special_ids.") + sk + " must be an integer";
+              return out;
+            }
+            const int64_t sid = sp[sk].get<int64_t>();
+            if (sid < -1 || sid >= vsz) {
+              out.reason = std::string("exported tokenizer.json special_ids.") + sk + " is outside vocab_size";
+              return out;
+            }
+          }
+        }
         // R14 P1-3: Validate optional `token_type.json` array length matches `vocab_size` (or empty).
         const auto tt_path = dir / "token_type.json";
         if (std::filesystem::is_regular_file(tt_path, ec)) {

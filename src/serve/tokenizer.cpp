@@ -892,6 +892,16 @@ Tokenizer::Tokenizer(VocabData v) : impl_(std::make_unique<Impl>()) {
   const size_t n = d.tokens.size();
   if (n == 0 || n >= static_cast<size_t>(INT32_MAX)) fail("tokenizer: vocabulary size {}", n);
   if (d.types.size() > n) fail("tokenizer: {} token types for {} tokens", d.types.size(), n);
+  // R16 P1-2: Reject out-of-range special token IDs during Tokenizer construction so auto-selected external
+  // tokenizers with stale `special_ids` fall back cleanly instead of crashing later in `token_bytes()`!
+  auto check_special_id = [&](int32_t id, const char* name) {
+    if (id < -1 || (id >= 0 && static_cast<size_t>(id) >= n)) {
+      fail("tokenizer: {} id {} is outside vocabulary size {}", name, id, n);
+    }
+  };
+  check_special_id(d.bos, "bos_token_id");
+  check_special_id(d.eos, "eos_token_id");
+  check_special_id(d.pad, "pad_token_id");
   d.types.resize(n, kTokNormal);  // no token_type: no specials (Strata)
 
   m.ids.reserve(n);
@@ -1359,21 +1369,21 @@ VocabData load_vocab_hf_dir(const fs::path& dir) {
   bool cfg_identifies_deepseek = false;
   if (fs::exists(dir / "config.json")) {
     const auto ds41_cfg = vx::ds41::inspect_ds41_config_json(dir / "config.json");
-    if (ds41_cfg.identifies_ds41) {
-      v.pre = "deepseek-v3";
-      cfg_identifies_deepseek = true;
-    }
     try {
       cfg_j = parse_json_file(dir / "config.json");
       if (cfg_j.is_object()) {
+        // R15 P1-4 & R16 P2: Check conflict FIRST so contradictory top-level DS41 + nested non-DS41 `text_config`
+        // (or vice versa) ALWAYS takes precedence as mismatched!
+        const bool cfg_conflicts = config_json_conflicts_with_deepseek(cfg_j);
         const std::string arch_t = json_opt_str(cfg_j, "model_type");
-        if (ds41_cfg.identifies_ds41 || arch_t.starts_with("deepseek_v3") || arch_t.starts_with("deepseek_v4")) {
+        const bool cfg_pos_ds = ds41_cfg.identifies_ds41 || arch_t.starts_with("deepseek_v3") || arch_t.starts_with("deepseek_v4");
+        if (cfg_conflicts) {
+          if (vocab_is_deepseek) {
+            cfg_family_mismatched = true;
+          }
+        } else if (cfg_pos_ds) {
           v.pre = "deepseek-v3";
           cfg_identifies_deepseek = true;
-        } else if (vocab_is_deepseek && config_json_conflicts_with_deepseek(cfg_j)) {
-          // R15 P1-4: Structural mismatch across BOTH `model_type` AND `architectures` (even if `model_type: null`!):
-          // NEVER apply a non-DeepSeek `config.json`'s special token IDs onto a verified DeepSeek tokenizer!
-          cfg_family_mismatched = true;
         }
       }
     } catch (const std::exception&) {
@@ -1527,7 +1537,7 @@ VocabData load_vocab_hf_dir(const fs::path& dir) {
 
 }  // namespace
 
-VocabData load_vocab_dir(const fs::path& dir) {
+VocabData load_vocab_dir(const fs::path& dir, bool require_exported_pre) {
   using nlohmann::json;
   auto strip_utf8_bom_copy = [](std::string raw) -> std::string {
     if (raw.size() >= 3 &&
@@ -1591,23 +1601,41 @@ VocabData load_vocab_dir(const fs::path& dir) {
   if (fs::exists(dir / "tokenizer.json")) {
     const json cfg = json::parse(strip_utf8_bom_copy(read_file(dir / "tokenizer.json")));
     if (!cfg.is_object()) fail("tokenizer: {} is not a JSON object", platform::path_to_utf8(dir / "tokenizer.json"));
-    // R15 P1-3: Required exported schema fields (`model`, `pre`) MUST NOT silently coerce `null`/non-string to `qwen35`!
+    // R15 P1-3 & R16 P1-3: Never coerce `"pre": null` to `qwen35`, and on DS41 paths (`require_exported_pre`)
+    // reject a missing or empty `"pre"` key so explicit `--tok-dir` never silently tokenizes with Qwen35!
     if (cfg.contains("model")) {
       if (!cfg["model"].is_string()) fail("tokenizer: exported tokenizer.json field 'model' must be a string");
       v.model = cfg["model"].get<std::string>();
     }
     if (cfg.contains("pre")) {
-      if (!cfg["pre"].is_string()) fail("tokenizer: exported tokenizer.json field 'pre' must be a string");
+      if (!cfg["pre"].is_string() || cfg["pre"].get<std::string>().empty())
+        fail("tokenizer: exported tokenizer.json field 'pre' must be a non-empty string");
       v.pre = cfg["pre"].get<std::string>();
+    } else if (require_exported_pre) {
+      fail("tokenizer: exported DS41 tokenizer.json is missing required field 'pre'");
     }
     v.add_bos = json_opt_bool(cfg, "add_bos_token", v.add_bos);
     v.ignore_merges = json_opt_bool(cfg, "ignore_merges", v.ignore_merges);
-    if (cfg.contains("special_ids") && cfg["special_ids"].is_object()) {
+    if (cfg.contains("special_ids") && !cfg["special_ids"].is_null()) {
+      if (!cfg["special_ids"].is_object()) fail("tokenizer: exported tokenizer.json field 'special_ids' must be an object");
       const json& sp = cfg["special_ids"];
-      v.bos = json_opt_i32(sp, "tokenizer.ggml.bos_token_id", v.bos);
-      v.eos = json_opt_i32(sp, "tokenizer.ggml.eos_token_id", v.eos);
-      v.pad = json_opt_i32(sp, "tokenizer.ggml.padding_token_id", v.pad);
+      auto read_checked_sp = [&](const char* key, int32_t& dst) {
+        if (!sp.contains(key) || sp[key].is_null()) return;
+        if (!sp[key].is_number_integer()) fail("tokenizer: exported special_ids.{} must be an integer", key);
+        const int64_t val = sp[key].get<int64_t>();
+        if (val < -1 || (val >= 0 && static_cast<size_t>(val) >= v.tokens.size())) {
+          fail("tokenizer: exported special_ids.{}={} is outside vocabulary size {}", key, val, v.tokens.size());
+        }
+        dst = static_cast<int32_t>(val);
+      };
+      read_checked_sp("tokenizer.ggml.bos_token_id", v.bos);
+      read_checked_sp("tokenizer.ggml.eos_token_id", v.eos);
+      read_checked_sp("tokenizer.ggml.padding_token_id", v.pad);
+      int32_t unk_tmp = -1;
+      read_checked_sp("tokenizer.ggml.unknown_token_id", unk_tmp);
     }
+  } else if (require_exported_pre) {
+    fail("tokenizer: DS41 tokenizer directory '{}' is missing tokenizer.json", platform::path_to_utf8(dir));
   }
   std::unordered_map<std::string_view, int32_t> tok2id;
   tok2id.reserve(v.tokens.size());
