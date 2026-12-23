@@ -305,6 +305,7 @@ let activeAttachments = []; // { id, seq, draftId, status: "pending"|"ready"|"er
 let pendingImages = [];
 let editingState = null;  // { chatId, msgId, index, tailMsgIds, sessionId }
 let editSessionSeq = 0;
+let editSubmitSeq = 0;
 let activeEditSessionId = 0;
 const canceledEditSessions = new Set();
 const invalidatedDraftIds = new Set();
@@ -314,6 +315,7 @@ const recoveredEdits = new Map();
 const unsavedAssistantTurns = new Map();
 let abortCtrl = null;
 let sendingPending = false;
+let committingStream = false;
 let draftEpoch = 0;
 let activeStream = null;  // { chatId, msgId, parentUserMsgId, parentUserText, parentUserImages, parentUserImgSig, replaceMsgId, startedAt, msg }
 let stickyErrorBanner = false;
@@ -550,6 +552,35 @@ function applyInvalidatedEditConversion(kind, obj){
     activeDraftDeletedOrigin = true;
   }
 }
+function reconcileInvalidatedEditDrafts(chatList = chats, onlyChatId = "", includeActive = false){
+  // R15 P2: Proactively convert parked `chatDrafts`, `recoveredEdits` (and optionally active `editingState`
+  // during local deletion!) whose target message or tail was modified in another tab, eliminating restore-order differences!
+  const prevChats = chats;
+  chats = chatList || chats;
+  try {
+    for (const rec of recoveredEdits.values()) {
+      if (!rec || rec.isPlain || rec.deletedOrigin || !rec.editSpec) continue;
+      if (onlyChatId && rec.editSpec.chatId !== onlyChatId) continue;
+      if (!validateEditTargetForChat(rec.editSpec.chatId, rec.editSpec, false)) {
+        applyInvalidatedEditConversion("recovered", rec);
+      }
+    }
+    for (const [cid, cd] of chatDrafts.entries()) {
+      if (!cd || !cd.editingState || cd.deletedOrigin) continue;
+      if (onlyChatId && cid !== onlyChatId) continue;
+      if (!validateEditTargetForChat(cid, cd.editingState, false)) {
+        applyInvalidatedEditConversion("parked", cd);
+      }
+    }
+    if (includeActive && editingState && (!onlyChatId || editingState.chatId === onlyChatId)) {
+      if (!validateEditTargetForChat(editingState.chatId, editingState, false)) {
+        applyInvalidatedEditConversion("active", null);
+      }
+    }
+  } finally {
+    chats = prevChats;
+  }
+}
 function parkIndependentDeletedDraft(text, attachments, draftId){
   const slots = Array.isArray(attachments) ? attachments.slice() : [];
   const hasContent = Boolean(text || slots.length);
@@ -766,6 +797,9 @@ function deleteChatTransaction(delId){
     }
     // R14 P0-1: Evacuate any OTHER chats remotely deleted in `candDel` (distinct from intentional local `delId`)!
     evacuateAllDeletedChats(candDel, committedChats, delId);
+    // R15 P2: Convert any parked/recovered/active drafts of `delId` whose target was already modified by another tab
+    // BEFORE removing `delId`, evaluating against merged `baseChats` so local delete preserves them identically!
+    reconcileInvalidatedEditDrafts(baseChats, delId, true);
     const deletingActive = (delId === activeChatId);
     const deletingEdited = Boolean(editingState && editingState.chatId === delId);
     clearSavedEditForChat(delId);
@@ -970,7 +1004,14 @@ function commitEditStreamResult(editCommit, spec, msgSnapshot){
 function clearSavedEditForChat(chatId, sessionId, recoveryId = "", matchSnap = null){
   const cur = inFlightEditDrafts.get(chatId);
   if (cur && (!sessionId || cur.editSpec.sessionId === sessionId)) {
-    inFlightEditDrafts.delete(chatId);
+    // R15 P0-1: Verify exact submission token & snapshot identity so an older edit commit NEVER erases a newer v2!
+    const sameSubmit = !matchSnap ||
+      ((!matchSnap.submitToken || cur.submitToken === matchSnap.submitToken) &&
+       snapshotMatchesDraft(
+         cur.text, cur.attachments, cur.draftId, cur.sentDraftEpoch,
+         matchSnap.sentPromptText, matchSnap.sentSlotIdsSig, matchSnap.sentDraftId, matchSnap.sentDraftEpoch
+       ));
+    if (sameSubmit) inFlightEditDrafts.delete(chatId);
   }
   // R10 P0-5 & R11 P0-2/P1-2:
   // - Never delete `deletedOrigin` drafts when deleting an unrelated auto-selected chat `chatId`!
@@ -1216,9 +1257,10 @@ function switchToChat(nextId, opts = {}){
     renderSidebar(); renderChat();
   }
 }
-function parkFailedEditDraft(chatId, sessionId, overrideSlots = null, convertToPlain = false){
+function parkFailedEditDraft(chatId, sessionId, overrideSlots = null, convertToPlain = false, submitToken = 0){
   const saved = inFlightEditDrafts.get(chatId);
   if (!saved || (sessionId && saved.editSpec.sessionId !== sessionId)) return;
+  if (submitToken && saved.submitToken && saved.submitToken !== submitToken) return;
   if (canceledEditSessions.has(saved.editSpec.sessionId)) {
     inFlightEditDrafts.delete(chatId);
     return;
@@ -2207,109 +2249,118 @@ async function ensureModelLoaded(modelId){
     else streamError = (e && e.message) ? e.message : String(e);
   } finally {
     if (abortCtrl && abortCtrl.signal && abortCtrl.signal.aborted) aborted = true;
+    // R15 P0-1: Keep `committingStream = true` and `sendBtn.disabled = true` until commit/cleanup finishes
+    // so a second edit submission cannot race with an in-progress `commitEditStreamResult()` lock wait!
+    committingStream = true;
+    sendBtn.disabled = true;
     abortCtrl = null;
     activeStream = null;
     sendBtn.textContent = t("send");
     sendBtn.className = "";
-    const hasFinalOutput = Boolean((aMsg.text && aMsg.text.trim()) || (aMsg.tool_calls && aMsg.tool_calls.length));
-    const hasReasoning = Boolean(aMsg.reasoning && aMsg.reasoning.trim());
-    const hasContent = hasFinalOutput || hasReasoning;
-    const isRegen = Boolean(streamSpec.replaceMsgId);
-    const editCommit = opts.editCommit || null;
-    // R4 P0-4 & R6 P0-1: Require strict clean terminal completion + final output for BOTH Regenerate and Edit!
-    // Partial EOF, server `/v1/cancel` (null finish_reason + [DONE]), reasoning-only length/stop, and content_filter
-    // MUST preserve original history and edit draft untouched!
-    const cleanComplete = !streamError && !modelMismatch && !aborted && sawDone && Boolean(finishReason) &&
-      finishReason !== "error" && finishReason !== "content_filter" && hasFinalOutput;
-    if (editCommit){
-      if (!cleanComplete){
-        parkFailedEditDraft(streamChatId, editCommit.editSpec.sessionId);
-        const editErr = streamError || (!aborted
-          ? "Stream ended before completion; original conversation and edit draft preserved."
-          : "");
-        if (editErr){
-          stickyErrorBanner = true;
-          const b = $("loadBanner");
-          if (b){ b.textContent = "Error: " + editErr; b.classList.add("show"); }
-        }
-        renderRecoveryBanner(); renderSidebar(); renderChat();
-      } else {
-        const cres = await commitEditStreamResult(editCommit, streamSpec, aMsg);
-        if (cres && cres.ok){
-          clearSavedEditForChat(streamChatId, editCommit.editSpec.sessionId, "", editCommit);
-          if (editingState && editingState.sessionId === editCommit.editSpec.sessionId) {
-            clearEditMode(false, false);
-          }
-          if (activeChatId === streamChatId && activeDraftId === editCommit.sentDraftId &&
-              draftEpoch === editCommit.sentDraftEpoch && promptEl.value === editCommit.sentPromptText &&
-              slotIdsSig(activeAttachments) === editCommit.sentSlotIdsSig){
-            const oldDid = activeDraftId;
-            activeDraftId = makeDraftId();
-            activeDraftDeletedOrigin = false;
-            promptEl.value = "";
-            promptEl.style.height = "auto";
-            activeAttachments = [];
-            syncPendingFromSlots();
-            renderImageStrip();
-            safeInvalidateDraftId(oldDid);
-          }
-          renderRecoveryBanner(); renderSidebar(); renderChat(); pollStatus();
-        } else {
-          if (cres && cres.reason === "chat_deleted") {
-            // R13 P0-2: Evacuate remote-deleted chat drafts BEFORE clearing `inFlightEditDrafts`!
-            evacuateRemoteDeletedChatDrafts(streamChatId);
-            clearSavedEditForChat(streamChatId, editCommit.editSpec.sessionId, "", editCommit);
-            renderRecoveryBanner();
-          } else if (cres && cres.reason === "canceled") {
-            clearSavedEditForChat(streamChatId, editCommit.editSpec.sessionId, "", editCommit);
-          } else {
-            const invalidOrigin = Boolean(cres && (cres.reason === "tail_changed" || cres.reason === "msg_deleted"));
-            parkFailedEditDraft(streamChatId, editCommit.editSpec.sessionId, null, invalidOrigin);
-          }
-          if (cres && cres.reason && cres.reason !== "canceled" && cres.reason !== "storage_full"){
+    try {
+      const hasFinalOutput = Boolean((aMsg.text && aMsg.text.trim()) || (aMsg.tool_calls && aMsg.tool_calls.length));
+      const hasReasoning = Boolean(aMsg.reasoning && aMsg.reasoning.trim());
+      const hasContent = hasFinalOutput || hasReasoning;
+      const isRegen = Boolean(streamSpec.replaceMsgId);
+      const editCommit = opts.editCommit || null;
+      // R4 P0-4 & R6 P0-1: Require strict clean terminal completion + final output for BOTH Regenerate and Edit!
+      // Partial EOF, server `/v1/cancel` (null finish_reason + [DONE]), reasoning-only length/stop, and content_filter
+      // MUST preserve original history and edit draft untouched!
+      const cleanComplete = !streamError && !modelMismatch && !aborted && sawDone && Boolean(finishReason) &&
+        finishReason !== "error" && finishReason !== "content_filter" && hasFinalOutput;
+      if (editCommit){
+        if (!cleanComplete){
+          parkFailedEditDraft(streamChatId, editCommit.editSpec.sessionId, null, false, editCommit.submitToken || 0);
+          const editErr = streamError || (!aborted
+            ? "Stream ended before completion; original conversation and edit draft preserved."
+            : "");
+          if (editErr){
             stickyErrorBanner = true;
             const b = $("loadBanner");
-            if (b){
-              b.textContent = cres.reason === "tail_changed"
-                ? (lang === "ko" ? "다른 탭에서 새 대화가 추가되어 편집을 취소했습니다 — 초안을 보존했습니다." : "New messages were added in another tab — edit aborted and draft preserved.")
-                : (cres.reason === "msg_deleted"
-                    ? (lang === "ko" ? "편집 중인 메시지가 다른 탭에서 삭제되었습니다 — 초안을 보존했습니다." : "Edited message was deleted in another tab — draft preserved.")
-                    : (lang === "ko" ? "편집 중인 대화가 다른 탭에서 삭제되었습니다 — 초안을 보존했습니다." : "Edited chat was deleted in another tab — draft preserved."));
-              b.classList.add("show");
-            }
+            if (b){ b.textContent = "Error: " + editErr; b.classList.add("show"); }
           }
-          renderSidebar(); renderChat();
+          renderRecoveryBanner(); renderSidebar(); renderChat();
+        } else {
+          const cres = await commitEditStreamResult(editCommit, streamSpec, aMsg);
+          if (cres && cres.ok){
+            clearSavedEditForChat(streamChatId, editCommit.editSpec.sessionId, "", editCommit);
+            if (editingState && editingState.sessionId === editCommit.editSpec.sessionId) {
+              clearEditMode(false, false);
+            }
+            if (activeChatId === streamChatId && activeDraftId === editCommit.sentDraftId &&
+                draftEpoch === editCommit.sentDraftEpoch && promptEl.value === editCommit.sentPromptText &&
+                slotIdsSig(activeAttachments) === editCommit.sentSlotIdsSig){
+              const oldDid = activeDraftId;
+              activeDraftId = makeDraftId();
+              activeDraftDeletedOrigin = false;
+              promptEl.value = "";
+              promptEl.style.height = "auto";
+              activeAttachments = [];
+              syncPendingFromSlots();
+              renderImageStrip();
+              safeInvalidateDraftId(oldDid);
+            }
+            renderRecoveryBanner(); renderSidebar(); renderChat(); pollStatus();
+          } else {
+            if (cres && cres.reason === "chat_deleted") {
+              // R13 P0-2: Evacuate remote-deleted chat drafts BEFORE clearing `inFlightEditDrafts`!
+              evacuateRemoteDeletedChatDrafts(streamChatId);
+              clearSavedEditForChat(streamChatId, editCommit.editSpec.sessionId, "", editCommit);
+              renderRecoveryBanner();
+            } else if (cres && cres.reason === "canceled") {
+              clearSavedEditForChat(streamChatId, editCommit.editSpec.sessionId, "", editCommit);
+            } else {
+              const invalidOrigin = Boolean(cres && (cres.reason === "tail_changed" || cres.reason === "msg_deleted"));
+              parkFailedEditDraft(streamChatId, editCommit.editSpec.sessionId, null, invalidOrigin, editCommit.submitToken || 0);
+            }
+            if (cres && cres.reason && cres.reason !== "canceled" && cres.reason !== "storage_full"){
+              stickyErrorBanner = true;
+              const b = $("loadBanner");
+              if (b){
+                b.textContent = cres.reason === "tail_changed"
+                  ? (lang === "ko" ? "다른 탭에서 새 대화가 추가되어 편집을 취소했습니다 — 초안을 보존했습니다." : "New messages were added in another tab — edit aborted and draft preserved.")
+                  : (cres.reason === "msg_deleted"
+                      ? (lang === "ko" ? "편집 중인 메시지가 다른 탭에서 삭제되었습니다 — 초안을 보존했습니다." : "Edited message was deleted in another tab — draft preserved.")
+                      : (lang === "ko" ? "편집 중인 대화가 다른 탭에서 삭제되었습니다 — 초안을 보존했습니다." : "Edited chat was deleted in another tab — draft preserved."));
+                b.classList.add("show");
+              }
+            }
+            renderSidebar(); renderChat();
+          }
         }
+      } else if (modelMismatch || (isRegen && !cleanComplete)){
+        const regenErr = streamError || (!aborted ? "Stream ended before completion; previous response preserved." : "");
+        if (regenErr){
+          stickyErrorBanner = true;
+          const b = $("loadBanner");
+          if (b){ b.textContent = "Error: " + regenErr; b.classList.add("show"); }
+        }
+        await commitStreamResult(streamSpec, null);
+        renderSidebar(); renderChat();
+      } else if (!hasContent){
+        // P0-2 / BX P1-2 / BX P0-5: Never persist an empty assistant draft (error or abort); keep previous messages intact!
+        if (streamError){
+          stickyErrorBanner = true;
+          const b = $("loadBanner");
+          if (b){ b.textContent = "Error: " + streamError; b.classList.add("show"); }
+        }
+        await commitStreamResult(streamSpec, null);
+        renderSidebar(); renderChat();
+        if (streamError && activeChatId === streamChatId){
+          const errEl = document.createElement("div");
+          errEl.className = "msg assistant";
+          errEl.textContent = "Error: " + streamError;
+          chatEl.appendChild(errEl);
+          chatEl.scrollTop = chatEl.scrollHeight;
+        }
+      } else {
+        if (streamError) aMsg.text += `\n[Error: ${streamError}]`;
+        await commitStreamResult(streamSpec, aMsg);
+        renderRecoveryBanner(); renderSidebar(); renderChat(); pollStatus();
       }
-    } else if (modelMismatch || (isRegen && !cleanComplete)){
-      const regenErr = streamError || (!aborted ? "Stream ended before completion; previous response preserved." : "");
-      if (regenErr){
-        stickyErrorBanner = true;
-        const b = $("loadBanner");
-        if (b){ b.textContent = "Error: " + regenErr; b.classList.add("show"); }
-      }
-      await commitStreamResult(streamSpec, null);
-      renderSidebar(); renderChat();
-    } else if (!hasContent){
-      // P0-2 / BX P1-2 / BX P0-5: Never persist an empty assistant draft (error or abort); keep previous messages intact!
-      if (streamError){
-        stickyErrorBanner = true;
-        const b = $("loadBanner");
-        if (b){ b.textContent = "Error: " + streamError; b.classList.add("show"); }
-      }
-      await commitStreamResult(streamSpec, null);
-      renderSidebar(); renderChat();
-      if (streamError && activeChatId === streamChatId){
-        const errEl = document.createElement("div");
-        errEl.className = "msg assistant";
-        errEl.textContent = "Error: " + streamError;
-        chatEl.appendChild(errEl);
-        chatEl.scrollTop = chatEl.scrollHeight;
-      }
-    } else {
-      if (streamError) aMsg.text += `\n[Error: ${streamError}]`;
-      await commitStreamResult(streamSpec, aMsg);
-      renderRecoveryBanner(); renderSidebar(); renderChat(); pollStatus();
+    } finally {
+      committingStream = false;
+      sendBtn.disabled = false;
     }
     promptEl.focus();
   }
@@ -2318,7 +2369,7 @@ async function ensureModelLoaded(modelId){
 
     static constexpr std::string_view kPart9 = R"HTML(async function sendOrStop(){
   if (abortCtrl){ abortCtrl.abort(); return; }
-  if (sendingPending) return;
+  if (sendingPending || committingStream) return;
   syncSlotsFromExternalPending();
   const text = promptEl.value.trim();
   if (!text && !activeAttachments.length) return;
@@ -2355,9 +2406,8 @@ async function ensureModelLoaded(modelId){
   const sentDraftEpoch = draftEpoch;
   const sentPromptText = promptEl.value;
   const requestedModel = getSelectedRealModelId();
-  // R11 P0-3: Register `inFlightEditDrafts` SYNCHRONOUSLY BEFORE the first `await Promise.all(...)`!
-  // Any edits made while image1 is still reading (`v2 + img2`) are then cleanly detected as post-submit
-  // modifications and preserved in `chatDrafts` (never wiped by a stale `sessionId` match!).
+  const submitToken = curEdit ? (++editSubmitSeq) : 0;
+  // R11 P0-3 & R15 P0-1: Register `inFlightEditDrafts` SYNCHRONOUSLY with unique `submitToken` BEFORE first `await`!
   if (curEdit) {
     const cd = chatDrafts.get(targetChatId);
     if (cd && cd.editingState && cd.editingState.sessionId === curEdit.sessionId &&
@@ -2366,6 +2416,7 @@ async function ensureModelLoaded(modelId){
       chatDrafts.delete(targetChatId);
     }
     inFlightEditDrafts.set(targetChatId, {
+      submitToken,
       draftId: sentDraftId,
       editSpec: Object.assign({}, curEdit),
       text: sentPromptText,
@@ -2405,7 +2456,7 @@ async function ensureModelLoaded(modelId){
     // R12 P0-2: If user switched away while an in-flight edit was awaiting FileReader, recover its text +
     // ALL attachment slots (ready + error) + edit mode via `parkFailedEditDraft(..., sentSlots)` instead of dropping!
     if (curEdit) {
-      parkFailedEditDraft(targetChatId, curEdit.sessionId, sentSlots);
+      parkFailedEditDraft(targetChatId, curEdit.sessionId, sentSlots, false, submitToken);
     }
     sendingPending = false;
     sendBtn.disabled = false;
@@ -2446,7 +2497,7 @@ async function ensureModelLoaded(modelId){
     // R4 P0-3: Verify model readiness & target model BEFORE mutating/truncating chat history or persisting user msg!
     chosenModel = await ensureModelLoaded(requestedModel);
   } catch (e) {
-    if (curEdit) parkFailedEditDraft(targetChatId, curEdit.sessionId);
+    if (curEdit) parkFailedEditDraft(targetChatId, curEdit.sessionId, null, false, submitToken);
     sendingPending = false;
     sendBtn.disabled = false;
     stickyErrorBanner = true;
@@ -2545,16 +2596,17 @@ async function ensureModelLoaded(modelId){
   }
   if (!commitRes || !commitRes.ok){
     const r = commitRes ? commitRes.reason : "chat_deleted";
+    const curSnap = curEdit ? { submitToken, sentDraftId, sentDraftEpoch, sentPromptText, sentSlotIdsSig } : null;
     if (r === "chat_deleted") {
       // R13 P0-2: Evacuate remote-deleted chat drafts BEFORE clearing `inFlightEditDrafts`!
       if (!(curEdit && canceledEditSessions.has(curEdit.sessionId))) {
         evacuateRemoteDeletedChatDrafts(targetChatId);
       }
-      if (curEdit) clearSavedEditForChat(targetChatId, curEdit.sessionId);
+      if (curEdit) clearSavedEditForChat(targetChatId, curEdit.sessionId, "", curSnap);
       renderRecoveryBanner();
     } else if (curEdit) {
-      if (r === "canceled") clearSavedEditForChat(targetChatId, curEdit.sessionId);
-      else parkFailedEditDraft(targetChatId, curEdit.sessionId, null, r === "tail_changed" || r === "msg_deleted");
+      if (r === "canceled") clearSavedEditForChat(targetChatId, curEdit.sessionId, "", curSnap);
+      else parkFailedEditDraft(targetChatId, curEdit.sessionId, null, r === "tail_changed" || r === "msg_deleted", submitToken);
     }
     if (r !== "canceled" && r !== "storage_full"){
       stickyErrorBanner = true;
@@ -2581,7 +2633,7 @@ async function ensureModelLoaded(modelId){
       startedAt: commitRes.startedAt,
       parentUserMsg: userMsg,
       pinnedModel: chosenModel,
-      editCommit: { editSpec: curEdit, userMsg, sentDraftId, sentDraftEpoch, sentPromptText, sentImagesSig, sentSlotIdsSig }
+      editCommit: { submitToken, editSpec: curEdit, userMsg, sentDraftId, sentDraftEpoch, sentPromptText, sentImagesSig, sentSlotIdsSig }
     });
     return;
   }
@@ -2691,6 +2743,8 @@ window.addEventListener("storage", e => {
     // the parent user message, `commitStreamResult` will cleanly discard the stale stream on completion.
     // R12 P0-3 & R13 P0-1/P0-2: Unified remote-delete evacuation for ALL tombstoned chats!
     evacuateAllDeletedChats(deletedTombstones, chats);
+    // R15 P2: Proactively convert parked/recovered drafts whose edit target was modified in another tab!
+    reconcileInvalidatedEditDrafts(chats);
     const prevActiveId = activeChatId;
     if (!chats.some(c => c.id === prevActiveId)) {
       evacuateForeignEditAndSwitch(prevActiveId, chats[0].id, true);

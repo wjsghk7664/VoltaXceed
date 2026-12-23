@@ -851,10 +851,34 @@ void load_model(const Args& a, ModelCtx& m, bool need_model) {
         v = load_vocab_dir(utf8_path(a.get("tok-dir")));
       } else if (!rp.tokenizer_path.empty() && fs::is_directory(rp.tokenizer_path, ec) &&
                  fs::is_regular_file(rp.tokenizer_path / "tokenizer.json", ec)) {
-        v = load_vocab_dir(rp.tokenizer_path);
+        // R15 P1-2: If an auto-selected external tokenizer dir next to a VTQ GGUF fails loading or Tokenizer
+        // construction, fall back cleanly to the embedded GGUF vocabulary (explicit `--tok-dir` still fails loudly)!
+        if (rp.format == ds41::SourceFormat::VtqGguf && !rp.core_paths.empty()) {
+          try {
+            VocabData cand = load_vocab_dir(rp.tokenizer_path);
+            Tokenizer validate_tok(cand);
+            v = std::move(cand);
+          } catch (const std::exception&) {
+            gguf::ModelFiles tmp_mf = gguf::ModelFiles::open(rp.core_paths.front());
+            v = load_vocab_gguf(tmp_mf);
+          }
+        } else {
+          v = load_vocab_dir(rp.tokenizer_path);
+        }
       } else if (!rp.tokenizer_path.empty() && fs::is_regular_file(rp.tokenizer_path, ec) &&
                  rp.tokenizer_path.filename() == "tokenizer.json") {
-        v = load_vocab_dir(rp.tokenizer_path.parent_path());
+        if (rp.format == ds41::SourceFormat::VtqGguf && !rp.core_paths.empty()) {
+          try {
+            VocabData cand = load_vocab_dir(rp.tokenizer_path.parent_path());
+            Tokenizer validate_tok(cand);
+            v = std::move(cand);
+          } catch (const std::exception&) {
+            gguf::ModelFiles tmp_mf = gguf::ModelFiles::open(rp.core_paths.front());
+            v = load_vocab_gguf(tmp_mf);
+          }
+        } else {
+          v = load_vocab_dir(rp.tokenizer_path.parent_path());
+        }
       } else if (rp.format == ds41::SourceFormat::VtqGguf && !rp.core_paths.empty()) {
         gguf::ModelFiles tmp_mf = gguf::ModelFiles::open(rp.core_paths.front());
         v = load_vocab_gguf(tmp_mf);

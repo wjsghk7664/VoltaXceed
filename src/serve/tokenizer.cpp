@@ -1259,6 +1259,48 @@ void fill_missing_ds41_bos_eos(VocabData& v, bool is_deepseek_model,
   }
 }
 
+bool config_obj_conflicts_with_deepseek(const nlohmann::json& obj) {
+  if (!obj.is_object()) return false;
+  auto contains_ci = [](std::string_view hay, std::string_view needle) {
+    if (needle.empty() || needle.size() > hay.size()) return false;
+    for (size_t i = 0; i + needle.size() <= hay.size(); ++i) {
+      bool ok = true;
+      for (size_t j = 0; j < needle.size(); ++j) {
+        unsigned char a = static_cast<unsigned char>(hay[i + j]);
+        unsigned char b = static_cast<unsigned char>(needle[j]);
+        if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b - 'A' + 'a');
+        if (a != b) { ok = false; break; }
+      }
+      if (ok) return true;
+    }
+    return false;
+  };
+  const std::string mt = json_opt_str(obj, "model_type");
+  if (!mt.empty() && !contains_ci(mt, "deepseek")) return true;
+  if (obj.contains("architectures") && obj["architectures"].is_array() && !obj["architectures"].empty()) {
+    bool saw_str = false;
+    bool saw_ds = false;
+    for (const auto& a : obj["architectures"]) {
+      if (!a.is_string()) continue;
+      saw_str = true;
+      if (contains_ci(a.get<std::string>(), "deepseek")) saw_ds = true;
+    }
+    if (saw_str && !saw_ds) return true;
+  }
+  return false;
+}
+
+bool config_json_conflicts_with_deepseek(const nlohmann::json& cfg) {
+  if (!cfg.is_object()) return false;
+  if (config_obj_conflicts_with_deepseek(cfg)) return true;
+  if (cfg.contains("text_config") && cfg["text_config"].is_object() &&
+      config_obj_conflicts_with_deepseek(cfg["text_config"])) {
+    return true;
+  }
+  return false;
+}
+
 bool tokenizer_class_conflicts_with_ds41(std::string_view cls) {
   if (cls.empty()) return false;
   auto contains_ci = [](std::string_view hay, std::string_view needle) {
@@ -1314,10 +1356,12 @@ VocabData load_vocab_hf_dir(const fs::path& dir) {
   }
   json cfg_j = json::object();
   bool cfg_family_mismatched = false;
+  bool cfg_identifies_deepseek = false;
   if (fs::exists(dir / "config.json")) {
     const auto ds41_cfg = vx::ds41::inspect_ds41_config_json(dir / "config.json");
     if (ds41_cfg.identifies_ds41) {
       v.pre = "deepseek-v3";
+      cfg_identifies_deepseek = true;
     }
     try {
       cfg_j = parse_json_file(dir / "config.json");
@@ -1325,8 +1369,10 @@ VocabData load_vocab_hf_dir(const fs::path& dir) {
         const std::string arch_t = json_opt_str(cfg_j, "model_type");
         if (ds41_cfg.identifies_ds41 || arch_t.starts_with("deepseek_v3") || arch_t.starts_with("deepseek_v4")) {
           v.pre = "deepseek-v3";
-        } else if (vocab_is_deepseek && !arch_t.empty()) {
-          // Mixed directory: do NOT apply a non-DeepSeek config.json's special token IDs onto a DeepSeek tokenizer!
+          cfg_identifies_deepseek = true;
+        } else if (vocab_is_deepseek && config_json_conflicts_with_deepseek(cfg_j)) {
+          // R15 P1-4: Structural mismatch across BOTH `model_type` AND `architectures` (even if `model_type: null`!):
+          // NEVER apply a non-DeepSeek `config.json`'s special token IDs onto a verified DeepSeek tokenizer!
           cfg_family_mismatched = true;
         }
       }
@@ -1413,6 +1459,27 @@ VocabData load_vocab_hf_dir(const fs::path& dir) {
   if (!cfg_family_mismatched) {
     if (cfg_j.contains("text_config") && cfg_j["text_config"].is_object()) read_cfg_ids(cfg_j["text_config"]);
     read_cfg_ids(cfg_j);
+  }
+  // R15 P1-4: Belt-and-suspenders — if vocab is verified DeepSeek and config did NOT positively identify DeepSeek,
+  // discard any foreign `bos_token_id`/`eos_token_id` that points to a non-DeepSeek token when canonical DeepSeek
+  // BOS/EOS tokens exist in `tok2id`!
+  if (vocab_is_deepseek && !cfg_identifies_deepseek) {
+    auto is_ds_bos_tok = [](std::string_view s) {
+      return s == "<\xEF\xBD\x9C" "begin\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>" ||
+             s == "<\xEF\xBD\x9C" "begin_of_sentence\xEF\xBD\x9C>" ||
+             s == "<|begin_of_sentence|>";
+    };
+    auto is_ds_eos_tok = [](std::string_view s) {
+      return s == "<\xEF\xBD\x9C" "end\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>" ||
+             s == "<\xEF\xBD\x9C" "end_of_sentence\xEF\xBD\x9C>" ||
+             s == "<|end_of_sentence|>";
+    };
+    if (v.bos >= 0 && static_cast<size_t>(v.bos) < n_tok && !is_ds_bos_tok(v.tokens[static_cast<size_t>(v.bos)])) {
+      v.bos = -1;
+    }
+    if (v.eos >= 0 && static_cast<size_t>(v.eos) < n_tok && !is_ds_eos_tok(v.tokens[static_cast<size_t>(v.eos)])) {
+      v.eos = -1;
+    }
   }
 
   json tcfg_j = json::object();
@@ -1523,11 +1590,19 @@ VocabData load_vocab_dir(const fs::path& dir) {
   }
   if (fs::exists(dir / "tokenizer.json")) {
     const json cfg = json::parse(strip_utf8_bom_copy(read_file(dir / "tokenizer.json")));
-    v.model = json_opt_str(cfg, "model", v.model);
-    v.pre = json_opt_str(cfg, "pre", v.pre);
+    if (!cfg.is_object()) fail("tokenizer: {} is not a JSON object", platform::path_to_utf8(dir / "tokenizer.json"));
+    // R15 P1-3: Required exported schema fields (`model`, `pre`) MUST NOT silently coerce `null`/non-string to `qwen35`!
+    if (cfg.contains("model")) {
+      if (!cfg["model"].is_string()) fail("tokenizer: exported tokenizer.json field 'model' must be a string");
+      v.model = cfg["model"].get<std::string>();
+    }
+    if (cfg.contains("pre")) {
+      if (!cfg["pre"].is_string()) fail("tokenizer: exported tokenizer.json field 'pre' must be a string");
+      v.pre = cfg["pre"].get<std::string>();
+    }
     v.add_bos = json_opt_bool(cfg, "add_bos_token", v.add_bos);
     v.ignore_merges = json_opt_bool(cfg, "ignore_merges", v.ignore_merges);
-    if (cfg.is_object() && cfg.contains("special_ids") && cfg["special_ids"].is_object()) {
+    if (cfg.contains("special_ids") && cfg["special_ids"].is_object()) {
       const json& sp = cfg["special_ids"];
       v.bos = json_opt_i32(sp, "tokenizer.ggml.bos_token_id", v.bos);
       v.eos = json_opt_i32(sp, "tokenizer.ggml.eos_token_id", v.eos);

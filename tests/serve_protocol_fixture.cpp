@@ -11420,7 +11420,7 @@ void test_v040_usability_suite() {
                   html.find("const canceledEditSessions = new Set();") != std::string::npos &&
                   html.find("id=\"storageBanner\"") != std::string::npos &&
                   html.find("reason: \"storage_full\"") != std::string::npos &&
-                  html.find("if (editCommit){\n      if (!cleanComplete){") != std::string::npos &&
+                  html.find("if (editCommit){\n        if (!cleanComplete){") != std::string::npos &&
                   html.find("const inFlightEditDrafts = new Map();") != std::string::npos &&
                   html.find("const chatDrafts = new Map();") != std::string::npos &&
                   html.find("const recoveredEdits = new Map();") != std::string::npos &&
@@ -13006,6 +13006,129 @@ void test_v040_usability_suite() {
     }
 
     fs::remove_all(r14base, ec);
+  }
+
+  // 21. Codex Round 15 regressions:
+  //     - P1-2: Exported `deepseek3` with `n_merges=1` and truncated merge line `"a"` (not a pair) OR merge token
+  //             absent from `vocab.json` MUST set `exported_ok = false` and fall back to embedded VTQ GGUF vocab!
+  //     - P1-3: Exported `tokenizer.json` with `"pre": null` OR unrecognized schema next to DS41 VTQ GGUF MUST be
+  //             rejected by auto-discovery (falling back to GGUF vocab), AND direct `load_vocab_dir()` MUST reject
+  //             `"pre": null` instead of silently defaulting to `"qwen35"`!
+  //     - P1-4: DS41+Qwen mixed dir with `{"model_type": null, "architectures": ["Qwen2ForCausalLM"],
+  //             "bos_token_id": 0, "eos_token_id": 1}` MUST detect structural family mismatch and preserve DeepSeek
+  //             BOS=2 / EOS=3 (NEVER applying Qwen's 0/1)!
+  {
+    const fs::path r15base = fs::temp_directory_path() / "vx_r15_regressions";
+    std::error_code ec;
+    fs::remove_all(r15base, ec);
+    const vx::ds41::ResolveDs41Options core_only{false, false, false};
+
+    auto write_ds41_gguf = [](const fs::path& p) {
+      std::ofstream f(p, std::ios::binary | std::ios::trunc);
+      auto put_u32 = [&](uint32_t v) { f.write(reinterpret_cast<const char*>(&v), 4); };
+      auto put_u64 = [&](uint64_t v) { f.write(reinterpret_cast<const char*>(&v), 8); };
+      auto put_str = [&](std::string_view s) {
+        put_u64(static_cast<uint64_t>(s.size()));
+        f.write(s.data(), static_cast<std::streamsize>(s.size()));
+      };
+      put_u32(0x46554747u);
+      put_u32(3u);
+      put_u64(0u);
+      put_u64(1u);
+      put_str("general.architecture");
+      put_u32(static_cast<uint32_t>(vx::gguf::ValueType::STRING));
+      put_str("deepseek_v41");
+    };
+
+    // 21a. R15 P1-2: Truncated merge line `"a"` AND merge referencing missing vocab token fall back to VTQ GGUF!
+    {
+      const fs::path d_trunc = r15base / "p12_truncated_merge_line";
+      fs::create_directories(d_trunc, ec);
+      write_ds41_gguf(d_trunc / "model.gguf");
+      { std::ofstream f(d_trunc / "tokenizer.json", std::ios::binary);
+        f << R"({"model":"gpt2","pre":"deepseek3","vocab_size":3,"n_merges":1})"; }
+      { std::ofstream f(d_trunc / "vocab.json", std::ios::binary); f << R"({"a":0,"b":1,"ab":2})"; }
+      { std::ofstream f(d_trunc / "merges.txt", std::ios::binary); f << "a\n"; }  // truncated non-pair!
+      vx::ds41::ResolvedDs41Paths rp1;
+      std::string e1;
+      check(vx::ds41::resolve_deepseek_v41_paths(d_trunc, &rp1, &e1, core_only) &&
+                rp1.format == vx::ds41::SourceFormat::VtqGguf &&
+                rp1.tokenizer_path == rp1.core_paths.front(),
+            "codex-r15 P1-2a: truncated non-pair merge line falls back cleanly to VTQ GGUF embedded vocab");
+
+      const fs::path d_miss = r15base / "p12_merge_missing_token";
+      fs::create_directories(d_miss, ec);
+      write_ds41_gguf(d_miss / "model.gguf");
+      { std::ofstream f(d_miss / "tokenizer.json", std::ios::binary);
+        f << R"({"model":"gpt2","pre":"deepseek3","vocab_size":2,"n_merges":1})"; }
+      { std::ofstream f(d_miss / "vocab.json", std::ios::binary); f << R"({"a":0,"b":1})"; }
+      { std::ofstream f(d_miss / "merges.txt", std::ios::binary); f << "a b\n"; }  // "ab" missing from vocab.json!
+      vx::ds41::ResolvedDs41Paths rp2;
+      std::string e2;
+      check(vx::ds41::resolve_deepseek_v41_paths(d_miss, &rp2, &e2, core_only) &&
+                rp2.tokenizer_path == rp2.core_paths.front(),
+            "codex-r15 P1-2b: merge referencing missing merged token falls back cleanly to VTQ GGUF embedded vocab");
+    }
+
+    // 21b. R15 P1-3: `"pre": null` and unrecognized schema rejected on auto-discovery AND direct load!
+    {
+      const fs::path d_prenull = r15base / "p13_pre_null_export";
+      fs::create_directories(d_prenull, ec);
+      write_ds41_gguf(d_prenull / "model.gguf");
+      { std::ofstream f(d_prenull / "tokenizer.json", std::ios::binary);
+        f << R"({"model":"gpt2","pre":null,"vocab_size":2,"n_merges":0})"; }
+      { std::ofstream f(d_prenull / "vocab.json", std::ios::binary); f << R"({"a":0,"b":1})"; }
+      { std::ofstream f(d_prenull / "merges.txt", std::ios::binary); f << ""; }
+      vx::ds41::ResolvedDs41Paths rp_null;
+      std::string e_null;
+      check(vx::ds41::resolve_deepseek_v41_paths(d_prenull, &rp_null, &e_null, core_only) &&
+                rp_null.format == vx::ds41::SourceFormat::VtqGguf &&
+                rp_null.tokenizer_path == rp_null.core_paths.front(),
+            "codex-r15 P1-3a: exported tokenizer.json with pre=null falls back to VTQ GGUF embedded vocab");
+      bool threw_pre_null = false;
+      try {
+        (void)vx::serve::load_vocab_dir(d_prenull);
+      } catch (const std::exception&) {
+        threw_pre_null = true;
+      }
+      check(threw_pre_null,
+            "codex-r15 P1-3b: direct load_vocab_dir() rejects exported pre=null instead of coercing to qwen35");
+
+      const fs::path d_unrec = r15base / "p13_unrecognized_schema";
+      fs::create_directories(d_unrec, ec);
+      write_ds41_gguf(d_unrec / "model.gguf");
+      { std::ofstream f(d_unrec / "tokenizer.json", std::ios::binary); f << R"({"unrelated":123})"; }
+      vx::ds41::ResolvedDs41Paths rp_unrec;
+      std::string e_unrec;
+      check(vx::ds41::resolve_deepseek_v41_paths(d_unrec, &rp_unrec, &e_unrec, core_only) &&
+                rp_unrec.tokenizer_path == rp_unrec.core_paths.front(),
+            "codex-r15 P1-3c: unrecognized tokenizer.json schema falls back to VTQ GGUF embedded vocab");
+    }
+
+    // 21c. R15 P1-4: Mixed DS41+Qwen config with `"model_type": null` + `"architectures": ["Qwen2ForCausalLM"]`
+    // MUST detect structural family mismatch and keep DeepSeek BOS=2 / EOS=3 (NOT Qwen 0/1)!
+    {
+      const fs::path d_mix = r15base / "p14_null_mt_qwen_arch";
+      fs::create_directories(d_mix, ec);
+      { std::ofstream f(d_mix / "config.json", std::ios::binary);
+        f << R"({"model_type":null,"architectures":["Qwen2ForCausalLM"],"bos_token_id":0,"eos_token_id":1})"; }
+      { std::ofstream f(d_mix / "tokenizer.json", std::ios::binary);
+        f << R"({"model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]},"added_tokens":[{"id":2,"content":"<｜begin▁of▁sentence｜>","special":true},{"id":3,"content":"<｜end▁of▁sentence｜>","special":true}]})"; }
+      const vx::serve::VocabData v_mix = vx::serve::load_vocab_dir(d_mix);
+      check(v_mix.pre == "deepseek-v3" && v_mix.bos == 2 && v_mix.eos == 3,
+            "codex-r15 P1-4: model_type=null + architectures=[Qwen2ForCausalLM] ignores Qwen BOS/EOS 0/1 and keeps DS41 2/3");
+    }
+
+    // 21d. WebUI R15 structural markers
+    {
+      const std::string& html = vx::serve::webui_playground_html();
+      check(html.find("committingStream") != std::string::npos &&
+                html.find("editSubmitSeq") != std::string::npos &&
+                html.find("reconcileInvalidatedEditDrafts") != std::string::npos,
+            "codex-r15 WebUI structural markers present");
+    }
+
+    fs::remove_all(r15base, ec);
   }
 }
 

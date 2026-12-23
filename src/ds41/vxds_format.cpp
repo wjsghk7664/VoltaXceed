@@ -1149,6 +1149,7 @@ bool has_non_ds41_special_token(std::string_view s) {
 
 struct TokenizerJsonVerdict {
   bool parsed = false;
+  bool recognized_schema = false;
   bool is_exported = false;
   bool exported_ok = false;
   bool has_conflict = false;
@@ -1180,18 +1181,33 @@ TokenizerJsonVerdict inspect_ds41_tokenizer_json(const std::filesystem::path& di
     }
     out.parsed = true;
     // Format A: VoltaXceed exported tokenizer (`pre` + `vocab_size`, requires `vocab.json` & `merges.txt`).
-    // R13 P1-2/P1-3 & R14 P1-3: Require FULL export consistency (`vocab.json` exact count & contiguous 0..vocab_size-1,
-    // `token_type.json` length when present, `merges.txt` count == declared `n_merges`, zero non-DS41 special token
-    // conflicts) before auto-selecting — otherwise `exported_ok = false` so VTQ GGUF falls back cleanly to embedded vocab!
-    if (tj.contains("pre") && tj["pre"].is_string() && tj.contains("vocab_size") && tj["vocab_size"].is_number_integer() &&
-        (!tj.contains("model") || !tj["model"].is_object())) {
+    // R13 P1-2/P1-3, R14 P1-3 & R15 P1-2/P1-3:
+    // - Separate required exported schema fields (`pre`, `vocab_size`, `model`, `n_merges`) from optional metadata:
+    //   `"pre": null`, missing/non-string `pre`, or missing/non-integer `vocab_size` MUST reject export auto-selection!
+    // - Validate EVERY line in `merges.txt` is a valid `lhs rhs` pair with `lhs`, `rhs`, AND `lhs+rhs` in `vocab.json`
+    //   (matching `Tokenizer` constructor rules verbatim!) so truncated/malformed merges fall back cleanly to GGUF vocab!
+    const bool is_hf_shape = tj.contains("model") && tj["model"].is_object();
+    const bool is_exported_shape =
+        !is_hf_shape &&
+        (tj.contains("pre") || tj.contains("vocab_size") || tj.contains("n_merges") ||
+         tj.contains("special_ids") || std::filesystem::is_regular_file(dir / "vocab.json", ec));
+    if (is_exported_shape) {
       out.is_exported = true;
+      out.recognized_schema = true;
+      if (!tj.contains("pre") || !tj["pre"].is_string() ||
+          !tj.contains("vocab_size") || !tj["vocab_size"].is_number_integer()) {
+        out.has_conflict = true;
+        out.reason = "exported tokenizer.json missing or invalid required field (pre/vocab_size)";
+        return out;
+      }
       const std::string pre = tj["pre"].get<std::string>();
       const int64_t vsz = tj["vocab_size"].get<int64_t>();
-      if (tj.contains("model") && tj["model"].is_string() && tj["model"].get<std::string>() != "gpt2") {
-        out.has_conflict = true;
-        out.reason = "exported tokenizer model is not gpt2";
-        return out;
+      if (tj.contains("model")) {
+        if (!tj["model"].is_string() || tj["model"].get<std::string>() != "gpt2") {
+          out.has_conflict = true;
+          out.reason = "exported tokenizer model must be string 'gpt2'";
+          return out;
+        }
       }
       if (!is_deepseek_v3_pre_name(pre) || vsz <= 0 || vsz > Config::kVocabSize) {
         out.has_conflict = true;
@@ -1282,31 +1298,47 @@ TokenizerJsonVerdict inspect_ds41_tokenizer_json(const std::filesystem::path& di
             }
           }
         }
-        // R14 P1-3: Validate `merges.txt` is readable and matches declared `n_merges` (exact tokenizer.cpp rules).
+        // R14 P1-3 & R15 P1-2: Validate EVERY line in `merges.txt` matches `Tokenizer` pair & vocab rules
+        // (`lhs rhs` with `lhs`, `rhs`, AND `lhs+rhs` all present in `vocab.json`) AND count == declared `n_merges`!
         {
           std::ifstream mf(merges_path, std::ios::binary);
           if (!mf) {
             out.reason = "cannot open merges.txt in exported tokenizer";
             return out;
           }
+          int64_t expected_merges = -1;
           if (tj.contains("n_merges")) {
             if (!tj["n_merges"].is_number_integer() || tj["n_merges"].get<int64_t>() < 0) {
               out.reason = "invalid n_merges in exported tokenizer.json";
               return out;
             }
-            const int64_t expected_merges = tj["n_merges"].get<int64_t>();
-            int64_t actual_merges = 0;
-            std::string line;
-            while (std::getline(mf, line)) {
-              if (!line.empty() && line.back() == '\r') line.pop_back();
-              if (!line.empty() && !(actual_merges == 0 && starts_with(line, "#version"))) {
-                ++actual_merges;
-              }
-            }
-            if (actual_merges != expected_merges) {
-              out.reason = "exported merges.txt rule count does not match declared n_merges";
+            expected_merges = tj["n_merges"].get<int64_t>();
+          }
+          int64_t actual_merges = 0;
+          std::string line;
+          std::string joined;
+          while (std::getline(mf, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) continue;
+            if (actual_merges == 0 && starts_with(line, "#version")) continue;
+            const size_t sp = line.find(' ');
+            if (sp == std::string::npos || sp == 0 || sp + 1 >= line.size() ||
+                line.find(' ', sp + 1) != std::string::npos) {
+              out.reason = "exported merges.txt contains a malformed/truncated non-pair line";
               return out;
             }
+            const std::string lhs = line.substr(0, sp);
+            const std::string rhs = line.substr(sp + 1);
+            joined.assign(lhs).append(rhs);
+            if (!vj.contains(lhs) || !vj.contains(rhs) || !vj.contains(joined)) {
+              out.reason = "exported merges.txt references a token not present in vocab.json";
+              return out;
+            }
+            ++actual_merges;
+          }
+          if (expected_merges >= 0 && actual_merges != expected_merges) {
+            out.reason = "exported merges.txt rule count does not match declared n_merges";
+            return out;
           }
         }
         out.exported_ok = true;
@@ -1323,6 +1355,7 @@ TokenizerJsonVerdict inspect_ds41_tokenizer_json(const std::filesystem::path& di
       out.reason = "unrecognized tokenizer.json schema";
       return out;
     }
+    out.recognized_schema = true;
     const auto& vj = tj["model"]["vocab"];
     for (auto it = vj.begin(); it != vj.end(); ++it) {
       if (it.value().is_number_integer()) {
@@ -1367,14 +1400,17 @@ TokenizerJsonVerdict inspect_ds41_tokenizer_json(const std::filesystem::path& di
 // (Case 0 explicit safetensors, Case 1 single `.vxds`, Case 2 VTQ GGUF, Case 3 raw safetensors dir, Case 4 `.vxds` dir)!
 std::filesystem::path resolve_ds41_tokenizer_dir(const std::filesystem::path& dir,
                                                  const std::filesystem::path& fallback = {}) {
-  const TokenizerJsonVerdict tv = inspect_ds41_tokenizer_json(dir);
-  if (tv.parsed && tv.has_conflict) {
-    return fallback;
-  }
-  // R13 P1-2: Incomplete exported tokenizer (e.g. `pre: "deepseek3"` missing `vocab.json` or `merges.txt`)
-  // MUST NOT auto-bind `dir` — cleanly return `fallback` (e.g. VTQ GGUF embedded vocab)!
-  if (tv.is_exported && !tv.exported_ok) {
-    return fallback;
+  std::error_code ec;
+  if (std::filesystem::is_regular_file(dir / "tokenizer.json", ec)) {
+    const TokenizerJsonVerdict tv = inspect_ds41_tokenizer_json(dir);
+    // R13 P1-2 & R15 P1-2/P1-3: Any unparseable, unrecognized-schema, conflicting, or incomplete exported
+    // `tokenizer.json` (including `"pre": null` or truncated `merges.txt`) MUST NOT auto-bind `dir`!
+    if (!tv.parsed || !tv.recognized_schema || tv.has_conflict) {
+      return fallback;
+    }
+    if (tv.is_exported && !tv.exported_ok) {
+      return fallback;
+    }
   }
   const Ds41ConfigInspection cfg = inspect_ds41_config_json(dir / "config.json");
   const bool mixed_non_ds41 = cfg.file_exists && (!cfg.json_valid || !cfg.identifies_ds41);
