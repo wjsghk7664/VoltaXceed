@@ -192,7 +192,7 @@ uint64_t compute_worker_exec_scratch_bytes(int max_rows, int d_lat, int max_exp_
   const int det_cap = std::min(cells_cap, 640);
   uint64_t b = 0;
   b += static_cast<uint64_t>(mr) * static_cast<uint64_t>(d_lat) * sizeof(float) * 3ULL;      // z_in, z_out, z_rot_f32
-  b += static_cast<uint64_t>(mr) * static_cast<uint64_t>(d_lat) * sizeof(__half) * 2ULL;     // z_in_f16, z_rot_f16
+  b += static_cast<uint64_t>(mr) * static_cast<uint64_t>(d_lat) * sizeof(__half) * 3ULL;     // z_in_f16, z_rot_f16, z_out_f16
   b += static_cast<uint64_t>(mr) * static_cast<uint64_t>(d_lat >> 7) * sizeof(kern::VtqAct128);
   b += static_cast<uint64_t>(cells_cap) * static_cast<uint64_t>(max_exp_ff) * sizeof(float); // d_exp_h
   b += static_cast<uint64_t>(cells_cap) * static_cast<uint64_t>(max_exp_ff >> 7) * sizeof(kern::VtqAct128);
@@ -242,7 +242,11 @@ struct WorkerGpuState {
   float* d_z_in = nullptr;
   __half* d_z_in_f16 = nullptr;
   float* d_z_out = nullptr;
+  __half* d_z_out_f16 = nullptr;
+  uint32_t* d_z_out_ovf = nullptr;
   float* h_z_out_pin = nullptr;
+  uint16_t* h_z_out_f16_pin = nullptr;
+  uint32_t* h_z_out_ovf_pin = nullptr;
   kern::VtqAct128* d_z_xq = nullptr;
   float* d_z_rot_f32 = nullptr;
   __half* d_z_rot_f16 = nullptr;
@@ -290,7 +294,11 @@ struct WorkerGpuState {
     cf(d_z_in);
     cf(d_z_in_f16);
     cf(d_z_out);
+    cf(d_z_out_f16);
+    cf(d_z_out_ovf);
     cfh(h_z_out_pin);
+    cfh(h_z_out_f16_pin);
+    cfh(h_z_out_ovf_pin);
     cf(d_z_xq);
     cf(d_z_rot_f32);
     cf(d_z_rot_f16);
@@ -353,7 +361,11 @@ struct WorkerGpuState {
     if (cudaMalloc(&d_z_in, z_f32_b) != cudaSuccess ||
         cudaMalloc(&d_z_in_f16, z_f16_b) != cudaSuccess ||
         cudaMalloc(&d_z_out, z_f32_b) != cudaSuccess ||
+        cudaMalloc(&d_z_out_f16, z_f16_b) != cudaSuccess ||
+        cudaMalloc(&d_z_out_ovf, sizeof(uint32_t)) != cudaSuccess ||
         cudaMallocHost(&h_z_out_pin, z_f32_b) != cudaSuccess ||
+        cudaMallocHost(&h_z_out_f16_pin, z_f16_b) != cudaSuccess ||
+        cudaMallocHost(&h_z_out_ovf_pin, sizeof(uint32_t)) != cudaSuccess ||
         cudaMalloc(&d_z_xq, z_xq_b) != cudaSuccess ||
         cudaMalloc(&d_z_rot_f16, z_f16_b) != cudaSuccess ||
         cudaMalloc(&d_exp_h, h_f32_b) != cudaSuccess ||
@@ -413,20 +425,26 @@ struct WorkerGpuState {
     float* n_in = nullptr;
     __half* n_in_f16 = nullptr;
     float* n_out = nullptr;
+    __half* n_out_f16 = nullptr;
     float* n_hout = nullptr;
+    uint16_t* n_hout_f16 = nullptr;
     kern::VtqAct128* n_xq = nullptr;
     __half* n_rf16 = nullptr;
     if (cudaMalloc(&n_in, z_f32_b) != cudaSuccess ||
         cudaMalloc(&n_in_f16, z_f16_b) != cudaSuccess ||
         cudaMalloc(&n_out, z_f32_b) != cudaSuccess ||
+        cudaMalloc(&n_out_f16, z_f16_b) != cudaSuccess ||
         cudaMallocHost(&n_hout, z_f32_b) != cudaSuccess ||
+        cudaMallocHost(&n_hout_f16, z_f16_b) != cudaSuccess ||
         cudaMalloc(&n_xq, z_xq_b) != cudaSuccess ||
         cudaMalloc(&n_rf16, z_f16_b) != cudaSuccess) {
       (void)cudaGetLastError();
       if (n_in) cudaFree(n_in);
       if (n_in_f16) cudaFree(n_in_f16);
       if (n_out) cudaFree(n_out);
+      if (n_out_f16) cudaFree(n_out_f16);
       if (n_hout) cudaFreeHost(n_hout);
+      if (n_hout_f16) cudaFreeHost(n_hout_f16);
       if (n_xq) cudaFree(n_xq);
       if (n_rf16) cudaFree(n_rf16);
       return false;
@@ -434,14 +452,18 @@ struct WorkerGpuState {
     if (d_z_in) cudaFree(d_z_in);
     if (d_z_in_f16) cudaFree(d_z_in_f16);
     if (d_z_out) cudaFree(d_z_out);
+    if (d_z_out_f16) cudaFree(d_z_out_f16);
     if (h_z_out_pin) cudaFreeHost(h_z_out_pin);
+    if (h_z_out_f16_pin) cudaFreeHost(h_z_out_f16_pin);
     if (d_z_xq) cudaFree(d_z_xq);
     if (d_z_rot_f16) cudaFree(d_z_rot_f16);
     if (d_z_rot_f32) { cudaFree(d_z_rot_f32); d_z_rot_f32 = nullptr; }
     d_z_in = n_in;
     d_z_in_f16 = n_in_f16;
     d_z_out = n_out;
+    d_z_out_f16 = n_out_f16;
     h_z_out_pin = n_hout;
+    h_z_out_f16_pin = n_hout_f16;
     d_z_xq = n_xq;
     d_z_rot_f16 = n_rf16;
     max_r = new_r;
@@ -586,7 +608,20 @@ struct WorkerSession {
   std::vector<WorkerGpuState> gpus;
   std::vector<WorkerExpertSlot> slot_map;  // [n_layer * E]
   int max_rows_hint = 512;
+  bool p2p_all = false;
   WorkerCpuPool cpu_pool;
+
+  // Wave 6B Rank #8: Persistent zero-alloc EXEC scheduling scratch
+  struct SubItem {
+    int gd_idx = 0;
+    int c0 = 0;
+    int cn = 0;
+  };
+  std::vector<std::vector<int>> sched_gpu_groups;
+  std::vector<int> sched_gpu_cells;
+  std::vector<SubItem> sched_sub_items;
+  std::vector<SubItem> sched_cold_items;
+  std::vector<SubItem> sched_hot_items;
 
   // Reusable host buffers
   static constexpr size_t kFastRxBytes = 512ULL * 1024ULL;
@@ -609,6 +644,7 @@ struct WorkerSession {
     for (auto& g : gpus) g.shutdown();
     gpus.clear();
     slot_map.clear();
+    p2p_all = false;
     if (h_rx_fast_pin) { cudaFreeHost(h_rx_fast_pin); h_rx_fast_pin = nullptr; }
     if (h_z_in_pin) { cudaFreeHost(h_z_in_pin); h_z_in_pin = nullptr; }
     if (h_z_in_f16_pin) { cudaFreeHost(h_z_in_f16_pin); h_z_in_f16_pin = nullptr; }
@@ -1054,13 +1090,40 @@ bool run_m5_aux_worker(const M5AuxWorkerConfig& cfg, std::string* err) {
                                     w.vram_arena + it.up_off, w.vram_arena + it.dn_off};
             }
           }
+          // Wave 6B Rank #8: Probe full-mesh P2P across worker GPUs so prefill reduction can happen on-GPU
+          // before a single 2x-smaller FP16 D2H (eliminates 3x FP32 D2H + CPU vec_add + CPU f32->f16!).
+          sess.p2p_all = (ng > 1);
+          for (int ga = 0; ga < ng && sess.p2p_all; ++ga) {
+            if (cudaSetDevice(devs[static_cast<size_t>(ga)]) != cudaSuccess) {
+              sess.p2p_all = false;
+              break;
+            }
+            for (int gb = 0; gb < ng; ++gb) {
+              if (ga == gb) continue;
+              int can = 0;
+              if (cudaDeviceCanAccessPeer(&can, devs[static_cast<size_t>(ga)], devs[static_cast<size_t>(gb)]) !=
+                      cudaSuccess ||
+                  !can) {
+                sess.p2p_all = false;
+                break;
+              }
+              cudaError_t pe = cudaDeviceEnablePeerAccess(devs[static_cast<size_t>(gb)], 0);
+              if (pe == cudaErrorPeerAccessAlreadyEnabled) {
+                (void)cudaGetLastError();
+              } else if (pe != cudaSuccess) {
+                (void)cudaGetLastError();
+                sess.p2p_all = false;
+                break;
+              }
+            }
+          }
           const double dt_s =
               std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
           std::fprintf(stderr,
-                       "[m5-aux-worker] Loaded %u experts (%.2f GiB) in %.2f s across %d GPU(s):",
+                       "[m5-aux-worker] Loaded %u experts (%.2f GiB) in %.2f s across %d GPU(s) (p2p=%s):",
                        ack.loaded_experts,
                        static_cast<double>(ack.loaded_bytes) / static_cast<double>(1ULL << 30),
-                       dt_s, ng);
+                       dt_s, ng, sess.p2p_all ? "on" : "off");
           for (int g = 0; g < ng; ++g) {
             std::fprintf(stderr, " GPU%d=%u(%.2fGiB)", devs[static_cast<size_t>(g)],
                          ack.per_gpu_experts[g],
@@ -1172,8 +1235,11 @@ bool run_m5_aux_worker(const M5AuxWorkerConfig& cfg, std::string* err) {
           std::memcpy(sess.h_z_in_pin, z_raw_ptr, z_f32_bytes);
         }
 
-        std::vector<std::vector<int>> gpu_group_idxs(static_cast<size_t>(ng));
-        std::vector<int> gpu_total_cells(static_cast<size_t>(ng), 0);
+        auto& gpu_group_idxs = sess.sched_gpu_groups;
+        auto& gpu_total_cells = sess.sched_gpu_cells;
+        gpu_group_idxs.resize(static_cast<size_t>(ng));
+        for (int g = 0; g < ng; ++g) gpu_group_idxs[static_cast<size_t>(g)].clear();
+        gpu_total_cells.assign(static_cast<size_t>(ng), 0);
         for (int i = 0; i < rm.n_groups; ++i) {
           const auto& gd = groups_ptr[i];
           if (gd.expert < 0 || gd.expert >= model.E || gd.n_cells <= 0 ||
@@ -1240,16 +1306,17 @@ bool run_m5_aux_worker(const M5AuxWorkerConfig& cfg, std::string* err) {
         }
 
         const int lff = lm.layer_max_ff;
-        const int cublas_min_nc = use_pf_f16 ? kern::m5_vtq_cublas_min_nc() : 0;
+        // Wave 6B Rank #8: At prefill R >= 512 on epyc2 (3x V100 with larger nc/expert), lowering cuBLAS threshold
+        // to 32 captures more Tensor Core GEMM work unless user explicitly pinned VX_M5_VTQ_CUBLAS_MIN_NC.
+        static const bool min_nc_env_set = (std::getenv("VX_M5_VTQ_CUBLAS_MIN_NC") != nullptr);
+        const int base_min_nc = use_pf_f16 ? kern::m5_vtq_cublas_min_nc() : 0;
+        const int cublas_min_nc =
+            (!min_nc_env_set && use_pf_f16 && rm.R >= 512 && base_min_nc > 32) ? 32 : base_min_nc;
 
         // Pass 1: Round-robin sub-batch scheduling across ALL active GPUs with double-buffered pinned metadata
-        // (ZERO cudaStreamSynchronize between GPUs; Volta Tensor Core cuBLAS for hot prefill experts + double-buffered HMMA for cold!).
-        struct SubItem {
-          int gd_idx = 0;
-          int c0 = 0;
-          int cn = 0;
-        };
-        std::vector<SubItem> sub_items;
+        // (ZERO cudaStreamSynchronize between GPUs; persistent zero-alloc SubItem scratch!).
+        using SubItem = WorkerSession::SubItem;
+        auto& sub_items = sess.sched_sub_items;
         sub_items.reserve(static_cast<size_t>(model.E));
 
         bool any_rem = exec_ok && (n_active > 0);
@@ -1299,7 +1366,10 @@ bool run_m5_aux_worker(const M5AuxWorkerConfig& cfg, std::string* err) {
             const bool split_cublas = use_pf_f16 && (cublas_min_nc > 0) && w.cublas.usable;
             int n_cold = sub_ng;
             if (use_pf_f16 && !det_reduce) {
-              std::vector<SubItem> cold_items, hot_items;
+              auto& cold_items = sess.sched_cold_items;
+              auto& hot_items = sess.sched_hot_items;
+              cold_items.clear();
+              hot_items.clear();
               cold_items.reserve(static_cast<size_t>(w.max_e));
               hot_items.reserve(static_cast<size_t>(sub_ng));
               int extra_budget = std::max(0, w.max_e - sub_ng);
@@ -1501,20 +1571,107 @@ bool run_m5_aux_worker(const M5AuxWorkerConfig& cfg, std::string* err) {
           }
         }
 
-        // Pass 2: Enqueue D2H + done_ev across all active GPUs concurrently!
-        for (int ai = 0; ai < n_active && exec_ok; ++ai) {
-          const int g = active_gpus[ai];
-          auto& w = sess.gpus[static_cast<size_t>(g)];
-          cudaError_t ce = cudaSetDevice(w.dev);
-          if (ce == cudaSuccess)
-            ce = cudaMemcpyAsync(w.h_z_out_pin, w.d_z_out, z_f32_bytes, cudaMemcpyDeviceToHost, w.stream);
-          if (ce == cudaSuccess) ce = cudaEventRecord(w.done_ev, w.stream);
-          if (ce != cudaSuccess) {
-            exec_ok = false;
-            exec_err = "GPU " + std::to_string(w.dev) + " D2H/event failed: " + cudaGetErrorString(ce);
-            break;
+        // Pass 2: Wave 6B Rank #8 — GPU-side FP16 cast (+ P2P peer GPU reduce when available & R >= 64)
+        // before D2H to cut PCIe traffic 2x-6x and remove CPU f32_to_f16_checked from the critical path!
+        static const bool worker_gpu_f16_on = [] {
+          const char* s = std::getenv("VX_M5_WORKER_GPU_F16");
+          return !s || !*s || std::atoi(s) != 0;
+        }();
+        const bool req_f16 = ((rm.flags & kM5RaFlagWantOutFp16) != 0u) && !det_reduce && !exact_mode;
+        bool use_gpu_f16_path = false;
+        int gpu_f16_lead = -1;
+        if (exec_ok && worker_gpu_f16_on && req_f16 && !worker_force_fp32 && n_active > 0) {
+          if (n_active == 1) {
+            auto& w0 = sess.gpus[static_cast<size_t>(active_gpus[0])];
+            if (w0.d_z_out_f16 && w0.d_z_out_ovf && w0.h_z_out_f16_pin && w0.h_z_out_ovf_pin) {
+              use_gpu_f16_path = true;
+              gpu_f16_lead = active_gpus[0];
+            }
+          } else if (sess.p2p_all && rm.R >= 64) {
+            // Pick heaviest active GPU as reduction lead so lighter peers finish first and overlap P2P copy!
+            int lead_idx = 0;
+            for (int ai = 1; ai < n_active; ++ai) {
+              if (gpu_total_cells[static_cast<size_t>(active_gpus[ai])] >
+                  gpu_total_cells[static_cast<size_t>(active_gpus[lead_idx])]) {
+                lead_idx = ai;
+              }
+            }
+            const int g0 = active_gpus[lead_idx];
+            auto& w0 = sess.gpus[static_cast<size_t>(g0)];
+            if (w0.d_z_out_f16 && w0.d_z_out_ovf && w0.h_z_out_f16_pin && w0.h_z_out_ovf_pin) {
+              use_gpu_f16_path = true;
+              gpu_f16_lead = g0;
+            }
           }
-          cursors[static_cast<size_t>(g)].d2h_queued = true;
+        }
+
+        if (use_gpu_f16_path && exec_ok) {
+          auto& w0 = sess.gpus[static_cast<size_t>(gpu_f16_lead)];
+          // Record peer completion events first (no FP32 D2H on peers!).
+          for (int ai = 0; ai < n_active && exec_ok; ++ai) {
+            const int g = active_gpus[ai];
+            if (g == gpu_f16_lead) continue;
+            auto& wg = sess.gpus[static_cast<size_t>(g)];
+            cudaError_t ce = cudaSetDevice(wg.dev);
+            if (ce == cudaSuccess) ce = cudaEventRecord(wg.done_ev, wg.stream);
+            if (ce != cudaSuccess) {
+              exec_ok = false;
+              exec_err = "GPU " + std::to_string(wg.dev) + " peer event failed: " + cudaGetErrorString(ce);
+              break;
+            }
+            cursors[static_cast<size_t>(g)].d2h_queued = true;
+          }
+          if (exec_ok) {
+            cudaError_t ce = cudaSetDevice(w0.dev);
+            for (int ai = 0; ai < n_active && ce == cudaSuccess; ++ai) {
+              const int g = active_gpus[ai];
+              if (g == gpu_f16_lead) continue;
+              auto& wg = sess.gpus[static_cast<size_t>(g)];
+              // w0.d_z_in is dead after Pass 0 rot/quant -> reuse as zero-alloc P2P staging buffer!
+              ce = cudaStreamWaitEvent(w0.stream, wg.done_ev, 0);
+              if (ce == cudaSuccess) {
+                ce = cudaMemcpyPeerAsync(w0.d_z_in, w0.dev, wg.d_z_out, wg.dev, z_f32_bytes, w0.stream);
+              }
+              if (ce == cudaSuccess) {
+                kern::launch_m5_add_inplace(w0.d_z_out, w0.d_z_in, static_cast<int64_t>(z_elems), w0.stream);
+                ce = cudaGetLastError();
+              }
+            }
+            if (ce == cudaSuccess) ce = cudaMemsetAsync(w0.d_z_out_ovf, 0, sizeof(uint32_t), w0.stream);
+            if (ce == cudaSuccess) {
+              kern::launch_m5_f32_to_f16_checked(w0.d_z_out, w0.d_z_out_f16, w0.d_z_out_ovf,
+                                                 static_cast<int64_t>(z_elems), w0.stream);
+              ce = cudaGetLastError();
+            }
+            if (ce == cudaSuccess) {
+              ce = cudaMemcpyAsync(w0.h_z_out_f16_pin, w0.d_z_out_f16, z_f16_bytes, cudaMemcpyDeviceToHost, w0.stream);
+            }
+            if (ce == cudaSuccess) {
+              ce = cudaMemcpyAsync(w0.h_z_out_ovf_pin, w0.d_z_out_ovf, sizeof(uint32_t), cudaMemcpyDeviceToHost, w0.stream);
+            }
+            if (ce == cudaSuccess) ce = cudaEventRecord(w0.done_ev, w0.stream);
+            if (ce != cudaSuccess) {
+              exec_ok = false;
+              exec_err = "GPU " + std::to_string(w0.dev) + " GPU-FP16 D2H failed: " + cudaGetErrorString(ce);
+            } else {
+              cursors[static_cast<size_t>(gpu_f16_lead)].d2h_queued = true;
+            }
+          }
+        } else {
+          for (int ai = 0; ai < n_active && exec_ok; ++ai) {
+            const int g = active_gpus[ai];
+            auto& w = sess.gpus[static_cast<size_t>(g)];
+            cudaError_t ce = cudaSetDevice(w.dev);
+            if (ce == cudaSuccess)
+              ce = cudaMemcpyAsync(w.h_z_out_pin, w.d_z_out, z_f32_bytes, cudaMemcpyDeviceToHost, w.stream);
+            if (ce == cudaSuccess) ce = cudaEventRecord(w.done_ev, w.stream);
+            if (ce != cudaSuccess) {
+              exec_ok = false;
+              exec_err = "GPU " + std::to_string(w.dev) + " D2H/event failed: " + cudaGetErrorString(ce);
+              break;
+            }
+            cursors[static_cast<size_t>(g)].d2h_queued = true;
+          }
         }
 
         const bool fast_decode = (rm.R <= 16);
@@ -1572,9 +1729,39 @@ bool run_m5_aux_worker(const M5AuxWorkerConfig& cfg, std::string* err) {
         }
 
         const float* out_f32 = nullptr;
+        const uint16_t* out_f16_direct = nullptr;
         if (n_active == 0) {
           sess.tx_y_f32.assign(z_elems, 0.0f);
           out_f32 = sess.tx_y_f32.data();
+        } else if (use_gpu_f16_path) {
+          auto& w0 = sess.gpus[static_cast<size_t>(gpu_f16_lead)];
+          cudaError_t wce = cudaSuccess;
+          if (!wait_gpu(w0, &wce)) {
+            exec_ok = false;
+            exec_err = "GPU " + std::to_string(w0.dev) + " sync failed: " + cudaGetErrorString(wce);
+          } else {
+            // Clear peer meta_inflight flags too since w0 waited on all peers' done_ev!
+            for (int ai = 0; ai < n_active; ++ai) {
+              auto& wg = sess.gpus[static_cast<size_t>(active_gpus[ai])];
+              wg.meta_inflight[0] = wg.meta_inflight[1] = false;
+            }
+            if (*w0.h_z_out_ovf_pin == 0u) {
+              out_f16_direct = w0.h_z_out_f16_pin;
+            } else {
+              // Ultra-rare FP16 range overflow (> 32768 or non-finite): safely D2H FP32 fallback!
+              cudaError_t fce = cudaSetDevice(w0.dev);
+              if (fce == cudaSuccess)
+                fce = cudaMemcpyAsync(w0.h_z_out_pin, w0.d_z_out, z_f32_bytes, cudaMemcpyDeviceToHost, w0.stream);
+              if (fce == cudaSuccess) fce = cudaStreamSynchronize(w0.stream);
+              if (fce != cudaSuccess) {
+                exec_ok = false;
+                exec_err = "GPU " + std::to_string(w0.dev) + " FP32 overflow fallback D2H failed: " +
+                           cudaGetErrorString(fce);
+              } else {
+                out_f32 = w0.h_z_out_pin;
+              }
+            }
+          }
         } else if (n_active == 1) {
           auto& w0 = sess.gpus[static_cast<size_t>(active_gpus[0])];
           cudaError_t wce = cudaSuccess;
@@ -1628,11 +1815,12 @@ bool run_m5_aux_worker(const M5AuxWorkerConfig& cfg, std::string* err) {
           continue;
         }
 
-        const bool req_f16 = ((rm.flags & kM5RaFlagWantOutFp16) != 0u) && !det_reduce && !exact_mode;
-        bool want_f16 = false;
-        if (req_f16 && !worker_force_fp32) {
+        bool want_f16 = (out_f16_direct != nullptr);
+        const uint16_t* send_f16_ptr = out_f16_direct;
+        if (!want_f16 && req_f16 && !worker_force_fp32 && !use_gpu_f16_path) {
           sess.tx_y_f16.resize(z_elems);
           want_f16 = sess.cpu_pool.f32_to_f16_checked(out_f32, sess.tx_y_f16.data(), z_elems);
+          send_f16_ptr = sess.tx_y_f16.data();
         }
         const uint32_t worker_us = static_cast<uint32_t>(std::max<int64_t>(
             0, std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1641,7 +1829,7 @@ bool run_m5_aux_worker(const M5AuxWorkerConfig& cfg, std::string* err) {
         const uint32_t resp_flags = (want_f16 ? kM5RaFlagWantOutFp16 : 0u) | m5_ra_pack_worker_us(worker_us);
         M5RaExecRespHdr rh{0, rm.R, rm.d_lat, resp_flags, rm.seq};
         if (want_f16) {
-          const void* ptrs[2] = {&rh, sess.tx_y_f16.data()};
+          const void* ptrs[2] = {&rh, send_f16_ptr};
           const uint64_t lens[2] = {sizeof(rh), z_elems * sizeof(uint16_t)};
           if (!link.send_frame_iov(M5RaMsgType::ExecResp, ptrs, lens, 2, &rerr)) break;
         } else {

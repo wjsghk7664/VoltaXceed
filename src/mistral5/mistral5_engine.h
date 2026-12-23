@@ -236,6 +236,13 @@ class Mistral5Engine {
   bool mtp_draft_chain_greedy(int slot, int32_t root_token, int depth,
                               std::vector<int32_t>& draft_toks_out,
                               std::vector<float>* draft_probs_out = nullptr);
+  // Wave 6A Rank #2: 1-Graph GPU-Fused K-step T>0 Philox Top-128 sampled MTP drafting (100% lossless via stored Dist!).
+  bool mtp_draft_chain_sampled(int slot, int32_t root_token, int depth,
+                               int32_t root_pos, uint64_t seed,
+                               float temperature, int top_k, float top_p, float min_p,
+                               std::vector<int32_t>& draft_toks_out,
+                               std::vector<std::vector<int32_t>>& dist_toks_out,
+                               std::vector<std::vector<double>>& dist_probs_out);
   // 1-Graph GPU-Fused K-step greedy MTP drafting + Target Verify (LITERALLY 1 CPU sync per round!
   // Supports both T=0.0 Lossless [verify_top_k == 0] and T=0.0 Relaxed [verify_top_k > 0]; returns false if unsupported).
   bool mtp_chain_and_verify_greedy(int slot, int32_t root_token, int depth, int verify_top_k,

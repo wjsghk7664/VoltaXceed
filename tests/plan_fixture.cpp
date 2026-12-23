@@ -33,6 +33,7 @@
 #include "mistral5/mistral5_remote_aux.h"
 #include "mistral5/mistral5_topk_sampler.h"
 #include "mistral5/mistral5_vtq_cublas_plan.h"
+#include "mistral5/mistral5_wave6_helpers.h"
 #include "multi/split_plan.h"
 #include "prefill/host_plan.h"
 #include "multi/numa_policy.h"
@@ -13690,6 +13691,217 @@ int main(int argc, char** argv) {
       }
 
       std::puts("PASS 72 Mistral 5 Flash asymmetric byte-density offload & 3-tier critical-path equalizer verified");
+    }
+    // PASS 73: Mistral 5 Flash Wave 6A/6B host invariants (Tail-LL16, Row-Planar Q8S/Q4S + Hi+Lo dp4a,
+    // TP-4 SegRoute/mtp.proj VRAM accounting, and VRAM-slack-gated prefill_chunk=1024).
+    {
+      using namespace vx::mistral5;
+      // 73A: Tail-guarded LL16-BF16 planner for Flash-422B (D=5632, D_lat=1536, C=11, block_elems=512).
+      {
+        vx::multi::ExecTopologyDesc nv4{};
+        nv4.world = 4;
+        nv4.sm_count = 80;
+        nv4.link_kind = vx::multi::CommLinkKind::NvLinkMesh;
+
+        const M5CollectiveOp ops[4] = {
+            M5CollectiveOp::WideResSingleNorm,
+            M5CollectiveOp::WideResDualNorm,
+            M5CollectiveOp::MoeRoutedNorm,
+            M5CollectiveOp::MtpAdd2RmsNorm,
+        };
+        const int rows[5] = {1, 4, 7, 8, 16};
+        constexpr size_t kLl8Stride = 131072ULL;  // 131072 uint2 = 32768 uint4 slots per half-ring
+
+        for (M5CollectiveOp op : ops) {
+          // Legacy allow_tail_ll16=false MUST keep D=5632 on LL8-BF16 (preserves wave1b_policy_fixture contract).
+          const M5CollectivePlan p_off = plan_m5_fused_collective(
+              nv4, op, 4, 5632, 1536, true, false, 4, false, false, true, false, false);
+          check(p_off.mode == M5FusedArMode::FusedLl8Bf16PcieRowBar && p_off.use_ll8_bf16 && !p_off.use_ll16_bf16,
+                "PASS 73A: allow_tail_ll16=false preserves LL8-BF16 on Flash-422B D=5632");
+
+          // Wave 6A allow_tail_ll16=true upgrades ALL 4 ops across R in {1,4,7,8,16} to FusedLl16Bf16RowBar!
+          for (int R : rows) {
+            const M5CollectivePlan p_on = plan_m5_fused_collective(
+                nv4, op, R, 5632, 1536, true, false, 4, false, false, true, false, true);
+            check(p_on.mode == M5FusedArMode::FusedLl16Bf16RowBar && p_on.use_ll16_bf16 && !p_on.use_ll8_bf16,
+                  "PASS 73A: allow_tail_ll16=true activates FusedLl16Bf16RowBar for D=5632 across all ops/R");
+            check(p_on.block_elems == 512 && p_on.ctas_per_row >= 1 && (11 % p_on.ctas_per_row) == 0,
+                  "PASS 73A: D=5632 tail-LL16 chooses exact divisor of 11 blocks (512 elems/blk)");
+            const int elems_cta = 5632 / p_on.ctas_per_row;
+            const int pkts_row = m5_ll16_row_pkts(p_on.ctas_per_row, elems_cta);
+            check(m5_ll16_fits_ring(R, pkts_row, kLl8Stride),
+                  "PASS 73A: tail-LL16 packet footprint fits cleanly inside half-ring for all R<=16");
+          }
+        }
+        check(m5_ll16_pkts_for_elems(512) == 86 && m5_ll16_tail_valid_elems(512) == 2 &&
+                  m5_ll16_row_pkts(11, 512) == 946,
+              "PASS 73A: exact Flash-422B C=11 tail packet math (86 pkts/CTA, 2 valid tail elems, 946 pkts/row)");
+        check(m5_ll16_pkts_for_elems(1536) == 256 && m5_ll16_tail_valid_elems(1536) == 6,
+              "PASS 73A: exact D_lat=1536 packet math (256 pkts, 6 valid tail elems)");
+      }
+
+      // 73B: Row-Planar Q8S 32B alignment + bit-exact repack + lossless 15-bit Hi+Lo dp4a accuracy + Q4S geometry.
+      {
+        const int dims[4] = {1536, 3072, 5632, 11264};
+        for (int cols : dims) {
+          check(m5_q8s_is_32b_aligned(cols),
+                "PASS 73B: Row-Planar Q8S is 32B-aligned for all Flash/Nano dims");
+          check(m5_q8s_row_bytes(cols) == static_cast<size_t>(cols / 32) * 34ULL,
+                "PASS 73B: Row-Planar Q8S has 0 B extra VRAM vs GGUF Q8_0");
+          check(m5_q4s_is_32b_aligned(cols),
+                "PASS 73B: Row-Planar Q4S is 32B-aligned for all Flash/Nano dims");
+        }
+        check(m5_q4s_row_bytes(5632) == 3168ULL && m5_q4s_scales_offset(5632) == 2816ULL,
+              "PASS 73B: Q4S Flash-422B lm_head row bytes == 3168 B (207.6 MB/GPU for V_local=65536)");
+
+        // Construct synthetic GGUF Q8_0 row (D=5632), repack to Row-Planar Q8S, and compare Hi+Lo dp4a vs FP32 dot!
+        constexpr int kCols = 5632;
+        constexpr int kNBlk = kCols / 32;
+        std::vector<uint8_t> raw_q8_0(static_cast<size_t>(kNBlk) * 34ULL, 0u);
+        std::vector<uint8_t> planar_q8s(m5_q8s_row_bytes(kCols), 0u);
+        uint32_t rng = 0x5A17C39Du;
+        auto next_u32 = [&]() -> uint32_t {
+          rng ^= rng << 13;
+          rng ^= rng >> 17;
+          rng ^= rng << 5;
+          return rng;
+        };
+        const uint16_t test_scales[4] = {0x3C00u, 0x3800u, 0x3400u, 0x3A00u};  // 1.0, 0.5, 0.25, 0.75 in IEEE FP16
+        for (int b = 0; b < kNBlk; ++b) {
+          uint8_t* sb = raw_q8_0.data() + static_cast<size_t>(b) * 34ULL;
+          const uint16_t sc = test_scales[b & 3];
+          std::memcpy(sb, &sc, 2ULL);
+          for (int i = 0; i < 32; ++i) {
+            const int8_t q = static_cast<int8_t>(static_cast<int>(next_u32() % 255u) - 127);
+            sb[2 + i] = static_cast<uint8_t>(q);
+          }
+        }
+        m5_pack_q8_0_to_q8s_planar_row(raw_q8_0.data(), planar_q8s.data(), kCols);
+        // Verify bit-exact repack of both scales and int8 weights.
+        for (int b = 0; b < kNBlk; ++b) {
+          uint16_t sc_raw = 0u, sc_pl = 0u;
+          std::memcpy(&sc_raw, raw_q8_0.data() + static_cast<size_t>(b) * 34ULL, 2ULL);
+          std::memcpy(&sc_pl, planar_q8s.data() + m5_q8s_scales_offset(kCols) + static_cast<size_t>(b) * 2ULL, 2ULL);
+          check(sc_raw == sc_pl, "PASS 73B: Row-Planar Q8S preserves FP16 scales bit-for-bit");
+          check(std::memcmp(raw_q8_0.data() + static_cast<size_t>(b) * 34ULL + 2ULL,
+                            planar_q8s.data() + static_cast<size_t>(b) * 32ULL, 32ULL) == 0,
+                "PASS 73B: Row-Planar Q8S preserves int8 weights bit-for-bit");
+        }
+        // Check 15-bit Hi+Lo dp4a accuracy over 8 diverse activation distributions (including 12x outlier channels!):
+        // Verify BOTH L2-normalized error |hilo - ref| / (||w||_2 * ||x||_2) < 2e-5 AND >50x lower error than 8-bit Q8_1,
+        // plus direct relative error < 5e-5 on aligned (non-cancelling) projections!
+        std::vector<float> x(static_cast<size_t>(kCols), 0.0f);
+        double w_l2_sq = 0.0;
+        for (int b = 0; b < kNBlk; ++b) {
+          uint16_t sc_pl = 0u;
+          std::memcpy(&sc_pl, planar_q8s.data() + m5_q8s_scales_offset(kCols) + static_cast<size_t>(b) * 2ULL, 2ULL);
+          const double dw = static_cast<double>(m5_f16_to_f32_host(sc_pl));
+          const int8_t* wb = reinterpret_cast<const int8_t*>(planar_q8s.data() + static_cast<size_t>(b) * 32ULL);
+          for (int i = 0; i < 32; ++i) {
+            const double wv = dw * static_cast<double>(wb[i]);
+            w_l2_sq += wv * wv;
+          }
+        }
+        const double w_l2 = std::sqrt(w_l2_sq);
+        double sum_err_hilo = 0.0;
+        double sum_err_8bit = 0.0;
+        for (int trial = 0; trial < 8; ++trial) {
+          double x_l2_sq = 0.0;
+          for (int i = 0; i < kCols; ++i) {
+            const float u = static_cast<float>(static_cast<int>(next_u32() & 0xFFFFu) - 32768) / 32768.0f;
+            const float spike = ((i & 31) == (trial & 31)) ? 12.0f : 1.0f;
+            const float xv = u * spike * (0.25f + 0.5f * static_cast<float>(trial));
+            x[static_cast<size_t>(i)] = xv;
+            x_l2_sq += static_cast<double>(xv) * static_cast<double>(xv);
+          }
+          const double ref_dot = static_cast<double>(m5_fp32_q8s_dot_host(planar_q8s.data(), x.data(), kCols));
+          const double hilo_dot = static_cast<double>(m5_hilo_q8s_dot_host(planar_q8s.data(), x.data(), kCols));
+          // Compute standard 8-bit q_hi-only dp4a dot for direct comparison.
+          double q8_only_dot = 0.0;
+          for (int b = 0; b < kNBlk; ++b) {
+            int8_t qh[32], ql[32];
+            float d_hi = 0.0f;
+            m5_hilo_q8_quant_block32(x.data() + static_cast<size_t>(b) * 32ULL, qh, ql, &d_hi);
+            uint16_t sc_pl = 0u;
+            std::memcpy(&sc_pl, planar_q8s.data() + m5_q8s_scales_offset(kCols) + static_cast<size_t>(b) * 2ULL, 2ULL);
+            const double dw = static_cast<double>(m5_f16_to_f32_host(sc_pl));
+            const int8_t* wb = reinterpret_cast<const int8_t*>(planar_q8s.data() + static_cast<size_t>(b) * 32ULL);
+            int32_t dh = 0;
+            for (int i = 0; i < 32; ++i) dh += static_cast<int32_t>(wb[i]) * static_cast<int32_t>(qh[i]);
+            q8_only_dot += dw * static_cast<double>(d_hi) * static_cast<double>(dh);
+          }
+          const double err_hilo = std::fabs(hilo_dot - ref_dot);
+          const double err_8bit = std::fabs(q8_only_dot - ref_dot);
+          sum_err_hilo += err_hilo;
+          sum_err_8bit += err_8bit;
+          const double norm_err = err_hilo / std::max(1.0, w_l2 * std::sqrt(x_l2_sq));
+          check(norm_err < 2e-5,
+                "PASS 73B: 15-bit Hi+Lo dp4a Q8S dot matches exact FP32 within L2-normalized err < 2e-5");
+        }
+        check(sum_err_8bit > 50.0 * sum_err_hilo,
+              "PASS 73B: 15-bit Hi+Lo dp4a achieves >50x lower quantization error than 8-bit dp4a");
+        // Correlated vector (non-cancelling): direct relative error < 5e-5!
+        for (int b = 0; b < kNBlk; ++b) {
+          const int8_t* wb = reinterpret_cast<const int8_t*>(planar_q8s.data() + static_cast<size_t>(b) * 32ULL);
+          for (int i = 0; i < 32; ++i) {
+            x[static_cast<size_t>(b * 32 + i)] =
+                static_cast<float>(wb[i]) * 0.01f + (((i & 31) == 0) ? 5.0f : 0.0f);
+          }
+        }
+        {
+          const float ref_dot = m5_fp32_q8s_dot_host(planar_q8s.data(), x.data(), kCols);
+          const float hilo_dot = m5_hilo_q8s_dot_host(planar_q8s.data(), x.data(), kCols);
+          const float rel_err = std::fabs(hilo_dot - ref_dot) / std::max(1.0f, std::fabs(ref_dot));
+          check(rel_err < 5e-5f,
+                "PASS 73B: 15-bit Hi+Lo dp4a Q8S dot matches exact FP32 within direct rel_err < 5e-5");
+        }
+      }
+
+      // 73C: TP-4 SegRoute & TP-4 mtp.proj sharding eligibility + exact VRAM savings.
+      {
+        check(m5_can_tp_shard_seg_route(4, false, false, true, 512, 1536),
+              "PASS 73C: TP-4 NVLink Flash-422B eligible for SegRoute sharding");
+        check(!m5_can_tp_shard_seg_route(4, true, false, true, 512, 1536) &&
+                  !m5_can_tp_shard_seg_route(4, false, true, true, 512, 1536) &&
+                  !m5_can_tp_shard_seg_route(4, false, false, false, 512, 1536) &&
+                  !m5_can_tp_shard_seg_route(1, false, false, true, 512, 1536),
+              "PASS 73C: SegRoute sharding properly disabled on ep_aux, det_mode, non-P2P, and 1x GPU");
+        const uint64_t sr_save = m5_seg_route_vram_savings_per_rank(
+            4, 36, 512, 1536, 5632ULL * 2ULL, m5_q8s_row_bytes(5632));
+        check(sr_save > (380ULL << 20) && sr_save < (420ULL << 20),
+              "PASS 73C: TP-4 SegRoute saves ~404 MB/GPU on 36 MoE trunk layers");
+
+        check(m5_can_tp_shard_mtp_proj(4, false, true, 5632),
+              "PASS 73C: TP-4 NVLink Flash-422B eligible for mtp.proj sharding");
+        check(!m5_can_tp_shard_mtp_proj(4, true, true, 5632) &&
+                  !m5_can_tp_shard_mtp_proj(4, false, false, 5632) &&
+                  !m5_can_tp_shard_mtp_proj(1, false, true, 5632),
+              "PASS 73C: mtp.proj sharding properly disabled on det_mode, non-P2P, and 1x GPU");
+        const uint64_t mp_save = m5_mtp_proj_vram_savings_per_rank(4, 5632, m5_q8s_row_bytes(11264));
+        check(mp_save == 50552832ULL,
+              "PASS 73C: TP-4 mtp.proj saves exact 50.55 MB/GPU on Flash-422B");
+      }
+
+      // 73D: VRAM-slack-gated prefill_chunk (512 -> 1024 on 9x RemoteAux / slack; safe 512 fallback on tight/exact/PP).
+      {
+        constexpr uint64_t kGiB = 1ULL << 30;
+        const auto d_ra = choose_m5_prefill_chunk(512, 0, false, false, true, 4, 2, 15 * kGiB, 15 * kGiB, 3 * kGiB);
+        check(d_ra.chunk == 1024 && d_ra.upgraded,
+              "PASS 73D: 9x V100 RemoteAux with >=14 GiB free upgrades prefill_chunk 512 -> 1024");
+        const auto d_tight = choose_m5_prefill_chunk(512, 0, false, false, false, 4, 0, 15 * kGiB, 0, 512ULL << 20);
+        check(d_tight.chunk == 512 && !d_tight.upgraded,
+              "PASS 73D: tight 4x V100 offload (<2 GiB slack) stays safely at 512");
+        const auto d_exact = choose_m5_prefill_chunk(512, 0, true, false, true, 4, 2, 15 * kGiB, 15 * kGiB, 4 * kGiB);
+        const auto d_pp = choose_m5_prefill_chunk(512, 0, false, true, true, 4, 2, 15 * kGiB, 15 * kGiB, 4 * kGiB);
+        check(d_exact.chunk == 512 && d_pp.chunk == 512,
+              "PASS 73D: exact_mode and pp_hybrid stay at 512");
+        const auto d_env = choose_m5_prefill_chunk(512, 256, true, true, false, 1, 0, 0, 0, 0);
+        const auto d_env_hi = choose_m5_prefill_chunk(512, 8192, false, false, false, 1, 0, 0, 0, 0);
+        check(d_env.chunk == 256 && d_env_hi.chunk == 4096,
+              "PASS 73D: explicit VX_M5_PREFILL_CHUNK env override honored and clamped to [64..4096]");
+      }
+
+      std::puts("PASS 73 Mistral 5 Flash Wave 6A/6B tail-LL16, planar Q8S/Q4S Hi+Lo dp4a, TP-4 SegRoute/MTP, prefill_chunk verified");
     }
     std::puts("ALL_PLAN_FIXTURE_PASS: host ledger, planner, registry, and configuration checks verified");
     return 0;

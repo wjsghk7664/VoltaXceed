@@ -1450,6 +1450,52 @@ class Mistral5GpuBackend final : public serve::Backend {
           }
         }
 
+        // Fast Path C (Wave 6A Rank #2): 1-Graph GPU-Fused Sampled (T>0) MTP Chain with exact GPU Philox Top-128 Dist!
+        // Eliminates K-1 host sync barriers & K D2H Top-128 round-trips while preserving 100% lossless rejection sampling.
+        {
+          static const bool sampled_mtp_graph_on = [] {
+            const char* s = std::getenv("VX_M5_SAMPLED_MTP_GRAPH");
+            return !s || !*s || std::atoi(s) != 0;
+          }();
+          if (!fused_mv_done && !fused_draft_done && sampled_mtp_graph_on &&
+              cur_wb == 1 && eng_->info().has_mtp && eng_->info().mtp_depth > 0 && !eng_->has_dflash2() &&
+              !use_dmtp_single && !use_mtp_adapt && !d2_done[0] && forced_jumps[0].empty() &&
+              !cfgs[0].greedy() && cfgs[0].grammar == nullptr && wave_lg_code[0] == 0 &&
+              cfgs[0].dry_multiplier <= 0.0f && cfgs[0].logit_bias.empty() &&
+              cfgs[0].top_nsigma <= 0.0f && cfgs[0].xtc_probability <= 0.0f &&
+              (cfgs[0].penalty_last_n == 0 ||
+               (cfgs[0].repeat_penalty == 1.0f && cfgs[0].presence_penalty == 0.0f &&
+                cfgs[0].frequency_penalty == 0.0f)) &&
+              items[cur_wave[0]].policy.q_conf <= 0.0f && items[cur_wave[0]].policy.q_min_p <= 0.0f &&
+              items[cur_wave[0]].policy.expand_min_path_q <= 0.0 &&
+              max_d >= 1 && max_d <= 8 && !cfg_.exact_mode && !cfg_.reproducible) {
+            const auto& it0 = items[cur_wave[0]];
+            const int32_t root_pos0 = eng_->position(it0.slot);
+            std::vector<int32_t> s_toks;
+            std::vector<std::vector<int32_t>> s_dtoks;
+            std::vector<std::vector<double>> s_dprobs;
+            if (eng_->mtp_draft_chain_sampled(wave_slots[0], it0.root, max_d, root_pos0, it0.seed,
+                                              cfgs[0].temperature, cfgs[0].top_k, cfgs[0].top_p, cfgs[0].min_p,
+                                              s_toks, s_dtoks, s_dprobs)) {
+              for (int s = 0; s < static_cast<int>(s_toks.size()); ++s) {
+                if (builders[0]->done() || builders[0]->want().empty()) break;
+                spec::Dist q;
+                q.tok = std::move(s_dtoks[static_cast<size_t>(s)]);
+                q.p = std::move(s_dprobs[static_cast<size_t>(s)]);
+                const size_t prev_nodes = builders[0]->tree().nodes.size();
+                builders[0]->feed({q});
+                // Guard: if TreeBuilder ever picked a different token (impossible under identical IEEE-754 + Philox),
+                // stop cleanly at the already-consistent chain prefix so MTP KV stays 100% valid.
+                if (builders[0]->tree().nodes.size() <= prev_nodes ||
+                    builders[0]->tree().nodes.back().token != s_toks[static_cast<size_t>(s)]) {
+                  break;
+                }
+              }
+              fused_draft_done = true;
+            }
+          }
+        }
+
         // Run up to max_d batched MTP draft steps (with adaptive confidence stop, 0ms suffix jump, or DMTP handoff)
         std::vector<uint8_t> stop_draft(cur_wb, 0);
         for (int step = 0; !fused_mv_done && !fused_draft_done && step < max_d; ++step) {

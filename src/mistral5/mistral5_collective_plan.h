@@ -85,6 +85,9 @@ inline int m5_choose_ctas_per_row(int n_blocks, int max_c) noexcept {
 }
 
 // Compute Mistral 5 fused LL16/LL8-BF16 collective plan from ExecTopologyDesc and runtime mode flags.
+// When `allow_tail_ll16 == true` (Wave 6A Rank #5), NVLink cliques use tail-guarded 16B LL16-BF16
+// RowBar for ANY D % 64 == 0 (e.g., Flash-422B D = 5632 = 11 * 512 -> 86 uint4 pkts/CTA, last pkt
+// pads 4 zeros), cutting NVLink AR wire traffic from 4.0 B/elem (LL8) down to 2.69 B/elem (LL16)!
 inline M5CollectivePlan plan_m5_fused_collective(const vx::multi::ExecTopologyDesc& topo,
                                                  M5CollectiveOp op,
                                                  int R,
@@ -96,7 +99,8 @@ inline M5CollectivePlan plan_m5_fused_collective(const vx::multi::ExecTopologyDe
                                                  bool det_mode,
                                                  bool has_hier_bridge = false,
                                                  bool env_fused_on = true,
-                                                 bool force_ll8 = false) noexcept {
+                                                 bool force_ll8 = false,
+                                                 bool allow_tail_ll16 = false) noexcept {
   M5CollectivePlan plan{};
   if (topo.world <= 1 || topo.link_kind == vx::multi::CommLinkKind::SingleGpu) {
     plan.mode = M5FusedArMode::BypassSingleGpu;
@@ -113,28 +117,29 @@ inline M5CollectivePlan plan_m5_fused_collective(const vx::multi::ExecTopologyDe
     return plan;
   }
 
-  const bool d_ll16_ok = (D > 0) && ((D % kM5Ll16BlockElems) == 0);
+  const bool d_ll16_exact = (D > 0) && ((D % kM5Ll16BlockElems) == 0);
   const bool d_ll8_ok = (D > 0) && ((D % 64) == 0);
-  if (!d_ll16_ok && !d_ll8_ok) {
+  if (!d_ll16_exact && !d_ll8_ok) {
     plan.mode = M5FusedArMode::FallbackUnfused;
     return plan;
   }
+  const bool d_ll16_ok = d_ll16_exact || (allow_tail_ll16 && d_ll8_ok);
   const bool is_pcie = (topo.link_kind == vx::multi::CommLinkKind::PcieP2P);
-  // Honor explicit VX_M5_LL128=0 (`force_ll8`), LL8-only pack mode (`ll8_pack_mode == 3`),
-  // AND models whose D is a multiple of 64 but not 192 (e.g. Flash-422B D=5632 = 11 * 512)
-  // by strictly selecting tear-free 8B LL8-BF16 RowBar!
+  // Honor explicit VX_M5_LL128=0 (`force_ll8`) and LL8-only pack mode (`ll8_pack_mode == 3`).
+  // When `allow_tail_ll16 == false`, models with D % 192 != 0 stay on LL8-BF16;
+  // when `allow_tail_ll16 == true`, NVLink uses tail-guarded LL16-BF16 for D % 64 == 0 (e.g. D=5632).
   bool use_ll8 = is_pcie || force_ll8 || (ll8_pack_mode == 3) || !d_ll16_ok;
   if (op == M5CollectiveOp::MoeRoutedNorm) {
     if (D_lat <= 0 || (D_lat % 4) != 0) {
       plan.mode = M5FusedArMode::FallbackUnfused;
       return plan;
     }
-    if (!use_ll8 && (D_lat % kM5Ll16BlockElems) != 0) {
+    if (!use_ll8 && !allow_tail_ll16 && (D_lat % kM5Ll16BlockElems) != 0) {
       use_ll8 = true;
     }
   }
 
-  const int eff_blk = d_ll16_ok
+  const int eff_blk = d_ll16_exact
                           ? kM5Ll16BlockElems
                           : ((D % 512 == 0) ? 512 : ((D % 256 == 0) ? 256 : ((D % 128 == 0) ? 128 : 64)));
   const int n_blocks = D / eff_blk;
