@@ -2846,7 +2846,7 @@ k_moe_expert_single_vtq_down(const vx::kern::vtq_k::VtqAct128* __restrict__ mid_
 //   - Optional `DIRECT_STORE` writes non-atomically into `det_y_slots_dev` (zero memset + det=True)!
 // ============================================================================================================
 template <int VTYPE0, int VTYPE1>
-__global__ void __launch_bounds__(128, (VTYPE0 == VTYPE1) ? 6 : 4)
+__global__ void __launch_bounds__(128, (VTYPE0 == VTYPE1 && VTYPE0 != 65 && VTYPE0 != 67) ? 6 : ((VTYPE0 == VTYPE1) ? 5 : 4))
 k_moe_vtq_persist_small_gu(const vx::kern::vtq_k::VtqAct128* __restrict__ x_vtq,
                            const int32_t* __restrict__ tok_ids, const float* __restrict__ tok_weights,
                            const HotExpertTask* __restrict__ tasks, const uint8_t* __restrict__ task_tiers,

@@ -2410,7 +2410,7 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
     if (need_rows > det_y_slots_cap_) {
       size_t f_now = 0, t_now = 0;
       // Add modest 12.5% headroom when growing on TP>1 so minor router-imbalance variations avoid realloc churn.
-      const size_t try_rows = std::min(total_slots, need_rows + (need_rows >> 3) + 64ULL);
+      const size_t try_rows = std::min<size_t>(total_slots, need_rows + (need_rows >> 3) + size_t{64});
       const size_t try_bytes = try_rows * static_cast<size_t>(Config::kDim) * sizeof(float);
       const size_t min_bytes = need_rows * static_cast<size_t>(Config::kDim) * sizeof(float);
       const size_t cur_bytes = det_y_slots_cap_ * static_cast<size_t>(Config::kDim) * sizeof(float);
