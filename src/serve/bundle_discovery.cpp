@@ -431,11 +431,13 @@ bool collect_ds41_bundle_files(const fs::path& dir,
                                std::vector<fs::path>& owned_files,
                                uint64_t& total_bytes,
                                bool* damaged_ds41_out = nullptr,
-                               bool* can_serve_ds41_out = nullptr) {
+                               bool* can_serve_ds41_out = nullptr,
+                               bool* has_ds41_evidence_out = nullptr) {
   owned_files.clear();
   total_bytes = 0;
   if (damaged_ds41_out) *damaged_ds41_out = false;
   if (can_serve_ds41_out) *can_serve_ds41_out = false;
+  if (has_ds41_evidence_out) *has_ds41_evidence_out = false;
   std::error_code ec;
   if (!fs::is_directory(dir, ec)) return false;
 
@@ -589,6 +591,7 @@ bool collect_ds41_bundle_files(const fs::path& dir,
   }
   if (damaged_ds41_out) *damaged_ds41_out = damaged_raw_safetensors || ds41_resolution_failed;
   if (can_serve_ds41_out) *can_serve_ds41_out = can_serve;
+  if (has_ds41_evidence_out) *has_ds41_evidence_out = has_ds41_evidence || has_ds41_safetensors;
 
   if (!has_core_vxds && !has_manifest && !has_ds41_safetensors) return false;
 
@@ -855,13 +858,18 @@ std::vector<ScannedServeEntry> scan_runnable_entries_in_dir(
     uint64_t ds_sum = 0;
     bool damaged_ds41 = false;
     bool can_serve_ds41 = false;
-    const bool has_ds41 = collect_ds41_bundle_files(dir, ds_files, ds_sum, &damaged_ds41, &can_serve_ds41);
-    // R5 P0-2 & R6 P0-4/P1-2: Track damaged raw SafeTensors / corrupt config independently of runnable VXDS discovery!
-    if (damaged_ds41 && rejected_ds41) {
+    bool has_ds41_evidence = false;
+    const bool has_ds41 =
+        collect_ds41_bundle_files(dir, ds_files, ds_sum, &damaged_ds41, &can_serve_ds41, &has_ds41_evidence);
+    const bool exposed_as_ds41_dir = has_ds41 && can_serve_ds41;
+    // R5 P0-2, R6 P0-4/P1-2 & R10 P0-1: Protect directory-level DS41 IDs in `rejected_ds41` whenever the dir
+    // is damaged OR contains DS41 evidence (e.g. `cfg_identifies_ds41` incomplete checkpoint) without being
+    // exposed as a runnable directory bundle!
+    if ((damaged_ds41 || (has_ds41_evidence && !exposed_as_ds41_dir)) && rejected_ds41) {
       const fs::path clean_dir = strip_trailing_separators(dir);
       rejected_ds41->push_back(RejectedDs41Dir{clean_dir, {}, {}, dir_label_for_model_id(clean_dir)});
     }
-    if (has_ds41 && can_serve_ds41) {
+    if (exposed_as_ds41_dir) {
       ScannedServeEntry ds;
       ds.path = strip_trailing_separators(dir);
       ds.shard_paths = std::move(ds_files);
@@ -875,8 +883,12 @@ std::vector<ScannedServeEntry> scan_runnable_entries_in_dir(
     std::vector<fs::path> unused_files;
     uint64_t unused_sum = 0;
     bool damaged_ds41 = false;
-    (void)collect_ds41_bundle_files(dir, unused_files, unused_sum, &damaged_ds41, nullptr);
-    if (damaged_ds41) {
+    bool has_ds41_evidence = false;
+    (void)collect_ds41_bundle_files(dir, unused_files, unused_sum, &damaged_ds41, nullptr, &has_ds41_evidence);
+    // R10 P0-1: Even when complete VTQ GGUF (or other GGUF) entries take precedence in `out`, any directory
+    // containing a DS41 core / DS41 config MUST retain its directory-level ID in `rejected_ds41` so
+    // `vx rm <dir>` NEVER falls through to alias-deleting an unrelated `other/<dir>.gguf`!
+    if (damaged_ds41 || has_ds41_evidence) {
       const fs::path clean_dir = strip_trailing_separators(dir);
       rejected_ds41->push_back(RejectedDs41Dir{clean_dir, {}, {}, dir_label_for_model_id(clean_dir)});
     }

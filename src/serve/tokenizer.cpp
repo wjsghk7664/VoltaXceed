@@ -1315,10 +1315,42 @@ VocabData load_vocab_hf_dir(const fs::path& dir) {
     }
   }
 
+  // R10 P1-3: Validate standalone `chat_template.jinja` (and `tokenizer_config.json` chat_template) against
+  // the loaded vocabulary's special control tokens so a stale Qwen/Llama `chat_template.jinja` left in a
+  // mixed directory NEVER hijacks a valid DS41 HF tokenizer!
+  auto chat_template_compatible = [&](std::string_view tmpl) -> bool {
+    if (tmpl.empty()) return false;
+    static constexpr std::string_view kNonDsMarkers[] = {
+        "<|im_start|>", "<|im_end|>", "<|begin_of_text|>", "<|eot_id|>",
+        "<|start_header_id|>", "<|end_header_id|>", "[INST]", "[/INST]",
+        "<start_of_turn>", "<end_of_turn>",
+    };
+    static constexpr std::string_view kDsMarkers[] = {
+        "<\xEF\xBD\x9C" "begin\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>",
+        "<\xEF\xBD\x9C" "end\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>",
+        "<\xEF\xBD\x9C" "User\xEF\xBD\x9C>",
+        "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>",
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C>",
+    };
+    for (std::string_view m : kNonDsMarkers) {
+      if (tmpl.find(m) != std::string_view::npos) {
+        if (tok_is_deepseek || tok2id.find(m) == tok2id.end()) return false;
+      }
+    }
+    for (std::string_view m : kDsMarkers) {
+      if (tmpl.find(m) != std::string_view::npos && tok2id.find(m) == tok2id.end()) {
+        return false;
+      }
+    }
+    return true;
+  };
   if (fs::exists(dir / "chat_template.jinja")) {
-    v.chat_template = read_file(dir / "chat_template.jinja");
-  } else if (tcfg_j.is_object() && tcfg_j.contains("chat_template") && tcfg_j["chat_template"].is_string()) {
-    v.chat_template = tcfg_j["chat_template"].get<std::string>();
+    const std::string cand = read_file(dir / "chat_template.jinja");
+    if (chat_template_compatible(cand)) v.chat_template = cand;
+  }
+  if (v.chat_template.empty() && tcfg_j.is_object() && tcfg_j.contains("chat_template") && tcfg_j["chat_template"].is_string()) {
+    const std::string cand = tcfg_j["chat_template"].get<std::string>();
+    if (chat_template_compatible(cand)) v.chat_template = cand;
   }
   return v;
 }

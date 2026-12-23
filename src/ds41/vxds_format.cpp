@@ -1191,11 +1191,15 @@ bool is_ds41_compatible_tokenizer_dir(const std::filesystem::path& dir, std::str
            s.find("[INST]") != std::string_view::npos ||
            s.find("[/INST]") != std::string_view::npos ||
            s.find("<|begin_of_text|>") != std::string_view::npos ||
-           s.find("<|eot_id|>") != std::string_view::npos;
+           s.find("<|eot_id|>") != std::string_view::npos ||
+           s.find("<|start_header_id|>") != std::string_view::npos ||
+           s.find("<|end_header_id|>") != std::string_view::npos ||
+           s.find("<start_of_turn>") != std::string_view::npos ||
+           s.find("<end_of_turn>") != std::string_view::npos;
   };
 
-  bool positive_ds_identity = false;
-
+  // R10 P1-2: `tokenizer_config.json` can reject non-DS41 classes/markers, but NEVER grants positive DS41
+  // identity on its own — positive identity MUST come from the actual `tokenizer.json` vocabulary/added_tokens!
   const auto tcfg_path = dir / "tokenizer_config.json";
   if (std::filesystem::is_regular_file(tcfg_path, ec)) {
     try {
@@ -1221,8 +1225,7 @@ bool is_ds41_compatible_tokenizer_dir(const std::filesystem::path& dir, std::str
         }
       }
       const std::string dump_tc = tcj.dump();
-      if (has_deepseek_marker(dump_tc)) positive_ds_identity = true;
-      if (has_non_ds41_marker(dump_tc) && !positive_ds_identity) {
+      if (has_non_ds41_marker(dump_tc)) {
         if (reason_out) *reason_out = "non-DS41 special tokens/template detected in tokenizer_config.json";
         return false;
       }
@@ -1258,14 +1261,16 @@ bool is_ds41_compatible_tokenizer_dir(const std::filesystem::path& dir, std::str
       return false;
     }
     // Format B: HuggingFace `tokenizer.json` (`model.vocab` + `added_tokens`).
-    // R9 P1-1: Identify DS41 strictly by DeepSeek special tokens + vocab size upper bound — NEVER by
-    // generic pre_tokenizer regex patterns like `\p{N}{1,3}` (which are shared with Tekken / other BPE families)!
+    // R9 P1-1 & R10 P1-2: Identify DS41 strictly by actual DeepSeek special tokens inside `tokenizer.json`
+    // (`model.vocab` / `added_tokens`) + vocab size upper bound, and UNCONDITIONALLY reject conflicting
+    // non-DS41 special tokens (even if a stale DeepSeek `tokenizer_config.json` sits beside it!).
     if (!tj.contains("model") || !tj["model"].is_object() ||
         !tj["model"].contains("vocab") || !tj["model"]["vocab"].is_object()) {
       if (reason_out) *reason_out = "unrecognized tokenizer.json schema";
       return false;
     }
     int64_t max_id = -1;
+    bool positive_ds_identity = false;
     bool saw_non_ds41_tok = false;
     const auto& vj = tj["model"]["vocab"];
     for (auto it = vj.begin(); it != vj.end(); ++it) {
@@ -1296,8 +1301,8 @@ bool is_ds41_compatible_tokenizer_dir(const std::filesystem::path& dir, std::str
       }
       return false;
     }
-    if (saw_non_ds41_tok && !positive_ds_identity) {
-      if (reason_out) *reason_out = "non-DS41 special tokens detected in tokenizer.json";
+    if (saw_non_ds41_tok) {
+      if (reason_out) *reason_out = "conflicting non-DS41 special tokens detected in tokenizer.json";
       return false;
     }
     if (!positive_ds_identity) {

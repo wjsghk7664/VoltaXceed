@@ -11416,7 +11416,7 @@ void test_v040_usability_suite() {
                   html.find("function commitEditStreamResult(") != std::string::npos &&
                   html.find("if (editingState) renderEditBanner();") != std::string::npos &&
                   html.find("const keepMissingExplicit = Boolean(userSelectedModelId && !hasPrevInCat);") != std::string::npos &&
-                  html.find("imgSig(pendingImages) === sentImagesSig") != std::string::npos &&
+                  html.find("slotIdsSig(activeAttachments) === sentSlotIdsSig") != std::string::npos &&
                   html.find("const canceledEditSessions = new Set();") != std::string::npos &&
                   html.find("id=\"storageBanner\"") != std::string::npos &&
                   html.find("reason: \"storage_full\"") != std::string::npos &&
@@ -12335,14 +12335,161 @@ void test_v040_usability_suite() {
       const std::string& html = vx::serve::webui_playground_html();
       check(html.find("buildTouchedCandidate") != std::string::npos &&
                 html.find("isUnmodifiedInFlightEdit") != std::string::npos &&
-                html.find("recKey") != std::string::npos &&
-                html.find("chatDraftGen") != std::string::npos &&
+                html.find("makeRecoveryId") != std::string::npos &&
+                html.find("activeDraftId") != std::string::npos &&
                 html.find("parentUserImages") != std::string::npos &&
                 html.find("skipSavePrev") != std::string::npos,
             "codex-r9 WebUI structural markers present");
     }
 
     fs::remove_all(r9base, ec);
+  }
+
+  // 16. Codex Round 10 regression suite:
+  //     - P0-1: Complete 2-shard DS41 GGUF alongside `core.vxds` (where `VtqGguf` takes precedence over `Vxds`),
+  //             AND incomplete `cfg_identifies_ds41`-only directory -> BOTH protect directory ID `ds41` against
+  //             alias-deleting unrelated `other/ds41.gguf`!
+  //     - P1-2: Stale DeepSeek `tokenizer_config.json` paired with Llama `<|begin_of_text|>` / `<|eot_id|>`
+  //             `tokenizer.json` MUST be rejected by `is_ds41_compatible_tokenizer_dir()` & leave `tokenizer_path`
+  //             empty in mixed dir (requiring `--tok-dir`), AND `load_vocab_dir()` must NOT tag it `deepseek-v3`!
+  //     - P1-3: Valid DS41 HF `tokenizer.json` alongside stale Qwen `<|im_start|>` `chat_template.jinja` MUST
+  //             ignore the incompatible Qwen `chat_template.jinja` and fall back to validated HF / DS41 template!
+  {
+    const fs::path r10base = fs::temp_directory_path() / "vx_r10_regressions";
+    std::error_code ec;
+    fs::remove_all(r10base, ec);
+
+    // 16a. R10 P0-1: Complete 2-shard DS41 GGUF + core.vxds AND cfg_identifies_ds41-only dir protect other/ds41.gguf!
+    {
+      auto write_ds41_shard = [](const fs::path& p, uint16_t split_no, uint16_t split_count) {
+        std::ofstream f(p, std::ios::binary | std::ios::trunc);
+        auto put_u32 = [&](uint32_t v) { f.write(reinterpret_cast<const char*>(&v), 4); };
+        auto put_u64 = [&](uint64_t v) { f.write(reinterpret_cast<const char*>(&v), 8); };
+        auto put_u16 = [&](uint16_t v) { f.write(reinterpret_cast<const char*>(&v), 2); };
+        auto put_str = [&](std::string_view s) {
+          put_u64(static_cast<uint64_t>(s.size()));
+          f.write(s.data(), static_cast<std::streamsize>(s.size()));
+        };
+        put_u32(0x46554747u);
+        put_u32(3u);
+        put_u64(0u);
+        put_u64(3u);
+        put_str("general.architecture");
+        put_u32(static_cast<uint32_t>(vx::gguf::ValueType::STRING));
+        put_str("deepseek_v41");
+        put_str("split.no");
+        put_u32(static_cast<uint32_t>(vx::gguf::ValueType::U16));
+        put_u16(split_no);
+        put_str("split.count");
+        put_u32(static_cast<uint32_t>(vx::gguf::ValueType::U16));
+        put_u16(split_count);
+      };
+
+      // Case 16a-1: Complete 2-shard DS41 GGUF alongside core.vxds
+      const fs::path cache1 = r10base / "p01_complete_gguf";
+      const fs::path ds1 = cache1 / "ds41";
+      const fs::path oth1 = cache1 / "other";
+      fs::create_directories(ds1, ec);
+      fs::create_directories(oth1, ec);
+      { std::ofstream f(ds1 / "core.vxds", std::ios::binary); f << "vxds-core"; }
+      { std::ofstream f(ds1 / "tokenizer.json", std::ios::binary);
+        f << R"({"model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]},"added_tokens":[{"id":2,"content":"<｜begin▁of▁sentence｜>","special":true},{"id":3,"content":"<｜end▁of▁sentence｜>","special":true}]})"; }
+      write_ds41_shard(ds1 / "Q4-00001-of-00002.gguf", 0u, 2u);
+      write_ds41_shard(ds1 / "Q4-00002-of-00002.gguf", 1u, 2u);
+      { std::ofstream f(oth1 / "ds41.gguf", std::ios::binary); f << "unrelated-other-gguf"; }
+
+      std::string rm_id, rm_err;
+      check(!vx::serve::remove_cached_serve_model("ds41", rm_id, rm_err, cache1) &&
+                fs::exists(oth1 / "ds41.gguf") &&
+                fs::exists(ds1 / "core.vxds") &&
+                fs::exists(ds1 / "Q4-00001-of-00002.gguf") &&
+                fs::exists(ds1 / "Q4-00002-of-00002.gguf"),
+            "codex-r10 P0-1a: complete 2-shard DS41 GGUF + core.vxds protects dir ID 'ds41' and preserves other/ds41.gguf");
+
+      // Case 16a-2: Incomplete `cfg_identifies_ds41`-only directory (config.json only, no weights yet)
+      const fs::path cache2 = r10base / "p01_cfg_only";
+      const fs::path ds2 = cache2 / "ds41";
+      const fs::path oth2 = cache2 / "other";
+      fs::create_directories(ds2, ec);
+      fs::create_directories(oth2, ec);
+      { std::ofstream f(ds2 / "config.json", std::ios::binary); f << R"({"model_type":"deepseek_v41"})"; }
+      { std::ofstream f(oth2 / "ds41.gguf", std::ios::binary); f << "unrelated-other-gguf-2"; }
+
+      check(!vx::serve::remove_cached_serve_model("ds41", rm_id, rm_err, cache2) &&
+                fs::exists(oth2 / "ds41.gguf") &&
+                fs::exists(ds2 / "config.json"),
+            "codex-r10 P0-1b: cfg_identifies_ds41-only incomplete checkpoint protects dir ID 'ds41' and preserves other/ds41.gguf");
+    }
+
+    // 16b. R10 P1-2: Stale DeepSeek tokenizer_config.json + Llama tokenizer.json MUST be rejected!
+    {
+      const fs::path d_llama = r10base / "p12_stale_ds_tcfg_llama_tok";
+      fs::create_directories(d_llama, ec);
+      { std::ofstream f(d_llama / "core.vxds", std::ios::binary); f << "vxds-core"; }
+      { std::ofstream f(d_llama / "config.json", std::ios::binary);
+        f << R"({"model_type":"llama","bos_token_id":1,"eos_token_id":2})"; }
+      // Stale DeepSeek tokenizer_config.json left in dir:
+      { std::ofstream f(d_llama / "tokenizer_config.json", std::ios::binary);
+        f << R"({"bos_token":"<｜begin▁of▁sentence｜>","eos_token":"<｜end▁of▁sentence｜>"})"; }
+      // Actual HF tokenizer.json is Llama (`<|begin_of_text|>`, `<|eot_id|>`), vocab <= 129280:
+      { std::ofstream f(d_llama / "tokenizer.json", std::ios::binary);
+        f << R"({"model":{"type":"BPE","vocab":{"a":0,"<|begin_of_text|>":1,"<|eot_id|>":2,"b":3},"merges":[]}})"; }
+
+      vx::ds41::ResolvedDs41Paths rp_l;
+      std::string err_l;
+      const vx::ds41::ResolveDs41Options core_only{false, false, false};
+      const vx::serve::VocabData v_l = vx::serve::load_vocab_dir(d_llama);
+      check(!vx::ds41::is_ds41_compatible_tokenizer_dir(d_llama) &&
+                vx::ds41::resolve_deepseek_v41_paths(d_llama, &rp_l, &err_l, core_only) &&
+                rp_l.format == vx::ds41::SourceFormat::Vxds &&
+                rp_l.tokenizer_path.empty() &&
+                v_l.pre != "deepseek-v3" &&
+                v_l.bos == 1 && v_l.eos == 2,
+            "codex-r10 P1-2: stale DeepSeek tokenizer_config.json cannot approve Llama tokenizer.json and preserves Llama config IDs");
+    }
+
+    // 16c. R10 P1-3: Valid DS41 HF tokenizer.json + stale Qwen `<|im_start|>` chat_template.jinja ignores Qwen template!
+    {
+      const fs::path d_tmpl = r10base / "p13_stale_qwen_jinja";
+      fs::create_directories(d_tmpl, ec);
+      { std::ofstream f(d_tmpl / "core.vxds", std::ios::binary); f << "vxds-core"; }
+      { std::ofstream f(d_tmpl / "config.json", std::ios::binary); f << R"({"model_type":"qwen3_moe","bos_token_id":0,"eos_token_id":1})"; }
+      { std::ofstream f(d_tmpl / "vocab.json", std::ios::binary); f << R"({"stale0":0,"stale1":1})"; }
+      { std::ofstream f(d_tmpl / "merges.txt", std::ios::binary); f << "#version: 0.2\n"; }
+      { std::ofstream f(d_tmpl / "chat_template.jinja", std::ios::binary);
+        f << "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}"; }
+      { std::ofstream f(d_tmpl / "tokenizer.json", std::ios::binary);
+        f << R"({"model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]},"added_tokens":[{"id":2,"content":"<｜begin▁of▁sentence｜>","special":true},{"id":3,"content":"<｜end▁of▁sentence｜>","special":true}]})"; }
+      { std::ofstream f(d_tmpl / "tokenizer_config.json", std::ios::binary);
+        f << R"({"bos_token":"<｜begin▁of▁sentence｜>","eos_token":"<｜end▁of▁sentence｜>","chat_template":"<｜begin▁of▁sentence｜>{% for m in messages %}{{ m.content }}{% endfor %}"})"; }
+
+      const vx::serve::VocabData v_t = vx::serve::load_vocab_dir(d_tmpl);
+      check(v_t.pre == "deepseek-v3" &&
+                v_t.chat_template.find("<|im_start|>") == std::string::npos &&
+                v_t.chat_template.find("<\xEF\xBD\x9C" "begin\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>") != std::string::npos,
+            "codex-r10 P1-3: stale Qwen chat_template.jinja is rejected and DS41 HF tokenizer_config.json template is used");
+
+      // Also verify when tokenizer_config.json has NO chat_template, stale Qwen chat_template.jinja is skipped (empty -> DS41 default)!
+      { std::ofstream f(d_tmpl / "tokenizer_config.json", std::ios::binary | std::ios::trunc);
+        f << R"({"bos_token":"<｜begin▁of▁sentence｜>","eos_token":"<｜end▁of▁sentence｜>"})"; }
+      const vx::serve::VocabData v_t2 = vx::serve::load_vocab_dir(d_tmpl);
+      check(v_t2.pre == "deepseek-v3" && v_t2.chat_template.empty(),
+            "codex-r10 P1-3b: stale Qwen chat_template.jinja skipped cleanly to allow DS41 default chat template fallback");
+    }
+
+    // 16d. WebUI R10 structural markers
+    {
+      const std::string& html = vx::serve::webui_playground_html();
+      check(html.find("deleteChatTransaction") != std::string::npos &&
+                html.find("stripUnpersistedUnsavedTurns") != std::string::npos &&
+                html.find("evacuateForeignEditAndSwitch") != std::string::npos &&
+                html.find("makeRecoveryId") != std::string::npos &&
+                html.find("activeAttachments") != std::string::npos &&
+                html.find("isDraftIdAlive") != std::string::npos,
+            "codex-r10 WebUI structural markers present");
+    }
+
+    fs::remove_all(r10base, ec);
   }
 }
 
