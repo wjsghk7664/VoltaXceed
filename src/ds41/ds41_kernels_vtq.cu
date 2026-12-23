@@ -380,11 +380,6 @@ struct Ds41CublasApi {
   Status (*gemm_ex_fn)(Handle, int, int, int, int, int, const void*,
                        const void*, int, int, const void*, int, int,
                        const void*, void*, int, int, int, int) = nullptr;
-  Status (*gemm_strided_batched_ex_fn)(Handle, int, int, int, int, int, const void*,
-                                       const void*, int, int, long long,
-                                       const void*, int, int, long long,
-                                       const void*, void*, int, int, long long,
-                                       int, int, int) = nullptr;
   Status (*sgemm_fn)(Handle, int, int, int, int, int, const float*,
                      const float*, int, const float*, int,
                      const float*, float*, int) = nullptr;
@@ -411,8 +406,6 @@ struct Ds41CublasApi {
     set_math_fn = reinterpret_cast<decltype(set_math_fn)>(sym("cublasSetMathMode"));
     set_ws_fn = reinterpret_cast<decltype(set_ws_fn)>(sym("cublasSetWorkspace_v2"));
     gemm_ex_fn = reinterpret_cast<decltype(gemm_ex_fn)>(sym("cublasGemmEx"));
-    gemm_strided_batched_ex_fn =
-        reinterpret_cast<decltype(gemm_strided_batched_ex_fn)>(sym("cublasGemmStridedBatchedEx"));
     sgemm_fn = reinterpret_cast<decltype(sgemm_fn)>(sym("cublasSgemm_v2"));
     const bool ok = (create_fn && set_stream_fn && gemm_ex_fn);
     if (!ok) {
@@ -1133,14 +1126,13 @@ static bool try_cublas_blockdiag_woa_q8p(const __half* o, const int8_t* wo_a_i8,
   const dim3 blk(32, 4);
   const unsigned grd_y = static_cast<unsigned>(((grp_in >> 4) + 31) / 32);
 
-  // Wave 6C.1: Batch multiple contiguous groups into ONE Q8P->FP16 dequant + ONE cublasGemmStridedBatchedEx!
-  // Cuts TP4 (n_groups=2) 4->2 launches, TP2 (n_groups=4) 8->4 launches, TP1 (n_groups=8) 16->6 launches
-  // and saturates all 80 Volta SMs concurrently across batched groups with ZERO extra VRAM!
-  const int max_g_tile = (max_n_tile >= o_lora_rank) ? std::min(n_groups, max_n_tile / o_lora_rank) : 0;
-  if (max_g_tile >= 2 && g_ds41_cublas_api.gemm_strided_batched_ex_fn != nullptr) {
-    const long long stride_a = static_cast<long long>(o_lora_rank) * static_cast<long long>(grp_in);
-    const long long stride_b = static_cast<long long>(grp_in);
-    const long long stride_c = static_cast<long long>(o_lora_rank);
+  // Wave 6C.2: Batch Q8P->FP16 dequant across up to `max_g_tile` contiguous groups in ONE kernel launch
+  // (`w_f16` holds up to 3 groups = 24 MiB on TP1, all 2 groups = 16 MiB on TP4), then dispatch standard
+  // non-overlapping per-group `cublasGemmEx`. Avoids `cublasGemmStridedBatchedEx`'s interleaved `strideC < ldc`
+  // overlap contract hazard AND saves +30-80 MiB of separate CUDA 12 lazy-loaded batched cubin VRAM!
+  const int max_g_tile = ds41_woa_q8p_group_tile(max_n_tile, n_groups, o_lora_rank);
+  if (max_g_tile >= 2) {
+    const size_t grp_elems = static_cast<size_t>(o_lora_rank) * static_cast<size_t>(grp_in);
     for (int g = 0; g < n_groups; g += max_g_tile) {
       const int bg = std::min(max_g_tile, n_groups - g);
       const int nc_tot = bg * o_lora_rank;
@@ -1150,17 +1142,21 @@ static bool try_cublas_blockdiag_woa_q8p(const __half* o, const int8_t* wo_a_i8,
           wo_a_i8 + r_off * static_cast<size_t>(grp_in),
           wo_a_s + r_off * static_cast<size_t>(k_blks),
           lease.slot->w_f16, nc_tot, grp_in);
-      const __half* o_g = o + static_cast<size_t>(g) * static_cast<size_t>(grp_in);
-      __half* out_g = out + r_off;
-      const int rc = g_ds41_cublas_api.gemm_strided_batched_ex_fn(
-          lease.slot->handle, Ds41CublasApi::kOpT, Ds41CublasApi::kOpN,
-          o_lora_rank, M, grp_in, &alpha,
-          lease.slot->w_f16, Ds41CublasApi::kR16F, grp_in, stride_a,
-          o_g, Ds41CublasApi::kR16F, ldb, stride_b,
-          &beta,
-          out_g, Ds41CublasApi::kR16F, ldc, stride_c,
-          bg, Ds41CublasApi::kCompute32F, Ds41CublasApi::kGemmDefaultTC);
-      if (rc != 0) return false;
+      for (int bi = 0; bi < bg; ++bi) {
+        const int gg = g + bi;
+        const __half* w_bi = lease.slot->w_f16 + static_cast<size_t>(bi) * grp_elems;
+        const __half* o_g = o + static_cast<size_t>(gg) * static_cast<size_t>(grp_in);
+        __half* out_g = out + static_cast<size_t>(gg) * static_cast<size_t>(o_lora_rank);
+        const int rc = g_ds41_cublas_api.gemm_ex_fn(
+            lease.slot->handle, Ds41CublasApi::kOpT, Ds41CublasApi::kOpN,
+            o_lora_rank, M, grp_in, &alpha,
+            w_bi, Ds41CublasApi::kR16F, grp_in,
+            o_g, Ds41CublasApi::kR16F, ldb,
+            &beta,
+            out_g, Ds41CublasApi::kR16F, ldc,
+            Ds41CublasApi::kCompute32F, Ds41CublasApi::kGemmDefaultTC);
+        if (rc != 0) return false;
+      }
     }
     return true;
   }
@@ -4411,20 +4407,6 @@ bool ds41_try_cublas_blockdiag_woa_f16(const __half* o, const __half* wo_a, __ha
   const float beta = 0.0f;
   const int ldb = n_groups * grp_in;
   const int ldc = n_groups * o_lora_rank;
-  if (n_groups >= 2 && g_ds41_cublas_api.gemm_strided_batched_ex_fn != nullptr) {
-    const long long stride_a = static_cast<long long>(o_lora_rank) * static_cast<long long>(grp_in);
-    const long long stride_b = static_cast<long long>(grp_in);
-    const long long stride_c = static_cast<long long>(o_lora_rank);
-    const int rc = g_ds41_cublas_api.gemm_strided_batched_ex_fn(
-        lease.slot->handle, Ds41CublasApi::kOpT, Ds41CublasApi::kOpN,
-        o_lora_rank, M, grp_in, &alpha,
-        wo_a, Ds41CublasApi::kR16F, grp_in, stride_a,
-        o, Ds41CublasApi::kR16F, ldb, stride_b,
-        &beta,
-        out, Ds41CublasApi::kR16F, ldc, stride_c,
-        n_groups, Ds41CublasApi::kCompute32F, Ds41CublasApi::kGemmDefaultTC);
-    return rc == 0;
-  }
   for (int g = 0; g < n_groups; ++g) {
     const __half* wo_g = wo_a + static_cast<size_t>(g) * static_cast<size_t>(o_lora_rank) * static_cast<size_t>(grp_in);
     const __half* o_g = o + static_cast<size_t>(g) * static_cast<size_t>(grp_in);
@@ -4630,7 +4612,61 @@ bool preallocate_ds41_cublas_lease(int dev, cudaStream_t stream, bool need_w_scr
   if (dev < 0 || dev >= 16) return false;
   if (cudaSetDevice(dev) != cudaSuccess) return false;
   Ds41CublasLease lease;
-  return acquire_ds41_cublas_lease(dev, stream, need_w_scratch, lease, small_w_scratch);
+  if (!acquire_ds41_cublas_lease(dev, stream, need_w_scratch, lease, small_w_scratch)) return false;
+  // Wave 6C.2: Under CUDA 12 default `CUDA_MODULE_LOADING=LAZY`, `cublasCreate_v2()` does NOT load
+  // `libcublas` / `libcublasLt` GEMM cubins into VRAM until the first GEMM call! Execute 3 tiny 64x64x64
+  // warmup GEMMs (FP16->FP16 TC, FP16->FP32 TC, FP32 SGEMM) ONCE per device inside the already-allocated
+  // `w_f16` scratch (0 extra cudaMalloc, <0.1 ms) BEFORE `cudaMemGetInfo()` expert pool budgeting so lazy
+  // cubin loading can NEVER blindside `NVLink4 GPU 2` mid-serving on the first `M >= 64` prompt!
+  static std::atomic<bool> g_cublas_gemm_warmed[16] = {};
+  if (need_w_scratch && !g_cublas_gemm_warmed[dev].load(std::memory_order_acquire) &&
+      !ds41_coll_gate_is_active_on_dev(dev) &&
+      lease.slot != nullptr && lease.slot->handle != nullptr &&
+      lease.slot->w_f16 != nullptr && lease.slot->w_f16_elems >= 65536ULL &&
+      !g_cublas_gemm_warmed[dev].exchange(true, std::memory_order_acq_rel)) {
+    constexpr int kWm = 64;
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    __half* const base_h = lease.slot->w_f16;
+    if (cudaMemsetAsync(base_h, 0, 65536ULL * sizeof(__half), stream) == cudaSuccess) {
+      const __half* const a16 = base_h + 0;
+      const __half* const b16 = base_h + 4096;
+      __half* const c16 = base_h + 8192;
+      float* const c32 = reinterpret_cast<float*>(base_h + 16384);
+      const float* const a32 = reinterpret_cast<const float*>(base_h + 24576);
+      const float* const b32 = reinterpret_cast<const float*>(base_h + 32768);
+      if (g_ds41_cublas_api.gemm_ex_fn != nullptr) {
+        (void)g_ds41_cublas_api.gemm_ex_fn(
+            lease.slot->handle, Ds41CublasApi::kOpT, Ds41CublasApi::kOpN,
+            kWm, kWm, kWm, &alpha,
+            a16, Ds41CublasApi::kR16F, kWm,
+            b16, Ds41CublasApi::kR16F, kWm,
+            &beta,
+            c16, Ds41CublasApi::kR16F, kWm,
+            Ds41CublasApi::kCompute32F, Ds41CublasApi::kGemmDefaultTC);
+        (void)g_ds41_cublas_api.gemm_ex_fn(
+            lease.slot->handle, Ds41CublasApi::kOpT, Ds41CublasApi::kOpN,
+            kWm, kWm, kWm, &alpha,
+            a16, Ds41CublasApi::kR16F, kWm,
+            b16, Ds41CublasApi::kR16F, kWm,
+            &beta,
+            c32, Ds41CublasApi::kR32F, kWm,
+            Ds41CublasApi::kCompute32F, Ds41CublasApi::kGemmDefaultTC);
+      }
+      if (g_ds41_cublas_api.sgemm_fn != nullptr) {
+        (void)g_ds41_cublas_api.sgemm_fn(
+            lease.slot->handle, Ds41CublasApi::kOpT, Ds41CublasApi::kOpN,
+            kWm, kWm, kWm, &alpha,
+            a32, kWm,
+            b32, kWm,
+            &beta,
+            c32, kWm);
+      }
+      (void)cudaStreamSynchronize(stream);
+    }
+    (void)cudaGetLastError();
+  }
+  return true;
 }
 
 bool ds41_cublas_available() {

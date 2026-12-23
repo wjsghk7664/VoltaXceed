@@ -6584,7 +6584,32 @@ void test_wave6c_regressions() {
                  "Wave 6C Fix 2C: terminal d_main_hiddens scratch is fixed at kSlidingWindow=128 rows");
   }
 
-  std::printf("[PASS] Wave 6C regressions (MB=1024 N_st<=3 gate, 32K pp_pipe_window, 3-GPU sharded FP16 lm_head + tie-break, zero-evict FP8 drafter head, Q8P blockdiag wo_a parity, stage graph toggle) verified\n");
+  // 7) Wave 6C.2: Stage Graph cache cap + live free-VRAM floor + non-overlapping wo_a Q8P group tiling
+  {
+    require_true(ds41_stage_graph_max_entries(nullptr, 4) == 32 &&
+                     ds41_stage_graph_max_entries(nullptr, 2) == 32 &&
+                     ds41_stage_graph_max_entries(nullptr, 1) == 48 &&
+                     ds41_stage_graph_max_entries("16", 4) == 16 &&
+                     ds41_stage_graph_max_entries("1", 4) == 4 &&
+                     ds41_stage_graph_max_entries("999", 4) == 128,
+                 "Wave 6C.2: ds41_stage_graph_max_entries defaults & clamps [4,128]");
+    require_true(ds41_stage_graph_min_free_bytes(4) == 96ULL * kMiB &&
+                     ds41_stage_graph_min_free_bytes(2) == 64ULL * kMiB &&
+                     ds41_stage_graph_min_free_bytes(1) == 64ULL * kMiB &&
+                     !ds41_stage_graph_capture_vram_ok(95ULL * kMiB, 4) &&
+                     ds41_stage_graph_capture_vram_ok(96ULL * kMiB, 4) &&
+                     !ds41_stage_graph_capture_vram_ok(63ULL * kMiB, 2) &&
+                     ds41_stage_graph_capture_vram_ok(64ULL * kMiB, 2),
+                 "Wave 6C.2: ds41_stage_graph_capture_vram_ok enforces 96 MiB (TP4) / 64 MiB (TP1/2) floor");
+    require_true(ds41_woa_q8p_group_tile(3072, 2, 1024) == 2 &&
+                     ds41_woa_q8p_group_tile(3072, 4, 1024) == 3 &&
+                     ds41_woa_q8p_group_tile(3072, 8, 1024) == 3 &&
+                     ds41_woa_q8p_group_tile(1024, 2, 1024) == 1 &&
+                     ds41_woa_q8p_group_tile(512, 2, 1024) == 0,
+                 "Wave 6C.2: ds41_woa_q8p_group_tile batches contiguous dequant groups cleanly for cublasGemmEx");
+  }
+
+  std::printf("[PASS] Wave 6C + 6C.2 regressions (MB=1024 gate, 32K pp_pipe_window, 3-GPU sharded FP16 lm_head, zero-evict FP8 drafter head, Q8P blockdiag wo_a parity + group tiling, stage graph VRAM guard) verified\n");
 }
 
 }  // namespace

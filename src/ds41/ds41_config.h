@@ -824,6 +824,36 @@ inline bool ds41_stage_graph_enabled(const char* env_val) {
   return true;
 }
 
+// Wave 6C.2: Bound multi-layer Stage CUDA Graph cache entries & enforce a live free-VRAM floor before
+// capturing a new multi-layer Stage Graph (~300-650 nodes each) so Stage Graphs NEVER starve runtime
+// cuBLAS / lazy CUDA 12 cubin loads / deterministic prefill scratch on 16 GiB V100s!
+inline size_t ds41_stage_graph_max_entries(const char* env_val, int tp_size) {
+  int def_lim = (tp_size >= 2) ? 32 : 48;
+  if (env_val != nullptr && *env_val != '\0') {
+    const int parsed = std::atoi(env_val);
+    if (parsed > 0) def_lim = parsed;
+  }
+  if (def_lim < 4) def_lim = 4;
+  if (def_lim > 128) def_lim = 128;
+  return static_cast<size_t>(def_lim);
+}
+
+inline constexpr uint64_t ds41_stage_graph_min_free_bytes(int tp_size) {
+  return (tp_size >= 4) ? (96ULL << 20) : (64ULL << 20);
+}
+
+inline constexpr bool ds41_stage_graph_capture_vram_ok(uint64_t free_bytes, int tp_size) {
+  return free_bytes >= ds41_stage_graph_min_free_bytes(tp_size);
+}
+
+// Wave 6C.2: Number of contiguous `attn.wo_a` groups batched into a single Q8P->FP16 dequant launch
+// inside `w_f16` scratch before dispatching standard non-overlapping per-group `cublasGemmEx`.
+inline constexpr int ds41_woa_q8p_group_tile(int max_n_tile, int n_groups, int o_lora_rank) {
+  if (max_n_tile <= 0 || n_groups <= 0 || o_lora_rank <= 0 || max_n_tile < o_lora_rank) return 0;
+  const int fit = max_n_tile / o_lora_rank;
+  return (fit < n_groups) ? fit : n_groups;
+}
+
 // Wave 6C Fix 2B: 2..4 GPU serial-PP Sharded Target FP16 `lm_head` planner (ZERO P2P, 100% bit-exact lossless!).
 // Partitions `Config::kVocabSize` (129,280) into 32-row-aligned contiguous shards across serial PP stages
 // (e.g., epyc2 3-GPU: 43,104 + 43,104 + 43,072 -> ~421 MiB/GPU, freeing +842 MiB on GPU 2 and cutting Worker_Head ~3x).

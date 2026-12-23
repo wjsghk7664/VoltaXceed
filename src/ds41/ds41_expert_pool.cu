@@ -2434,7 +2434,14 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
       const size_t cur_bytes = det_y_slots_cap_ * static_cast<size_t>(Config::kDim) * sizeof(float);
       if (cudaMemGetInfo(&f_now, &t_now) == cudaSuccess &&
           (f_now + cur_bytes) >= min_bytes + (24ULL << 20)) {
-        cudaStreamSynchronize(compute_stream);
+        const cudaError_t sce = cudaStreamSynchronize(compute_stream);
+        if (sce != cudaSuccess) {
+          last_err_ = sce;
+          last_err_msg_ = std::string("GpuExpertPool: pre-realloc det_y_slots sync failed on GPU ") +
+                          std::to_string(dev_) + ": " + cudaGetErrorString(sce);
+          std::fprintf(stderr, "[ds41] ERROR: %s\n", last_err_msg_.c_str());
+          return;
+        }
         if (det_y_slots_dev_) {
           cudaFree(det_y_slots_dev_);
           det_y_slots_dev_ = nullptr;
@@ -2459,7 +2466,14 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
       }
     }
     if (det_y_slots_dev_ != nullptr && det_y_slots_cap_ >= need_rows && total_slots > det_slot_to_row_cap_) {
-      cudaStreamSynchronize(compute_stream);
+      const cudaError_t sce = cudaStreamSynchronize(compute_stream);
+      if (sce != cudaSuccess) {
+        last_err_ = sce;
+        last_err_msg_ = std::string("GpuExpertPool: pre-realloc det_slot_to_row sync failed on GPU ") +
+                        std::to_string(dev_) + ": " + cudaGetErrorString(sce);
+        std::fprintf(stderr, "[ds41] ERROR: %s\n", last_err_msg_.c_str());
+        return;
+      }
       if (det_slot_to_row_dev_) { cudaFree(det_slot_to_row_dev_); det_slot_to_row_dev_ = nullptr; }
       if (det_slot_to_row_pin_) { cudaFreeHost(det_slot_to_row_pin_); det_slot_to_row_pin_ = nullptr; }
       det_slot_to_row_cap_ = 0;
