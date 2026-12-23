@@ -3785,6 +3785,227 @@ M5ThreeTierShardChoice select_best_m5_3tier_shard_plan(
   return best;
 }
 
+M5LocalOffloadPlan plan_m5_local_offload_by_byte_density(
+    const std::vector<M5LocalOffloadItem>& items,
+    int n_layers,
+    uint64_t total_budget,
+    double dyn_cache_frac) {
+  M5LocalOffloadPlan plan{};
+  const size_t n = items.size();
+  plan.static_pick.assign(n, 0u);
+  const size_t nL = static_cast<size_t>(std::max(0, n_layers));
+  plan.layer_dyn_budget.assign(nL, 0ULL);
+  if (n == 0u || nL == 0u) return plan;
+
+  auto eff_pop = [](float p) -> double {
+    return (std::isfinite(p) && p > 0.0f) ? static_cast<double>(p) : 0.0;
+  };
+
+  std::vector<size_t> live_idxs;
+  live_idxs.reserve(n);
+  uint64_t total_live_bytes = 0ULL;
+  double total_live_pop = 0.0;
+  for (size_t i = 0; i < n; ++i) {
+    const auto& it = items[i];
+    if (it.pair_bytes == 0ULL || it.layer_idx < 0 || static_cast<size_t>(it.layer_idx) >= nL) continue;
+    live_idxs.push_back(i);
+    total_live_bytes += it.pair_bytes;
+    total_live_pop += eff_pop(it.prior_pop);
+  }
+  plan.live_count = static_cast<uint32_t>(live_idxs.size());
+  if (live_idxs.empty() || total_budget == 0ULL) return plan;
+
+  // All-VRAM fast path: every live expert fits statically without host spill or dynamic cache carve-out.
+  if (total_live_bytes <= total_budget) {
+    for (size_t idx : live_idxs) plan.static_pick[idx] = 1u;
+    plan.static_used_bytes = total_live_bytes;
+    plan.static_count = plan.live_count;
+    plan.dyn_total_budget = 0ULL;
+    plan.expected_static_hit_rate = 1.0;
+    return plan;
+  }
+
+  const double dfrac = std::clamp(dyn_cache_frac, 0.0, 0.9);
+  uint64_t dyn_budget = static_cast<uint64_t>(static_cast<double>(total_budget) * dfrac);
+  const uint64_t static_budget = total_budget - dyn_budget;
+
+  // Global Byte-Density (Hit / Byte = prior_pop / pair_bytes) descending sort.
+  std::sort(live_idxs.begin(), live_idxs.end(), [&](size_t a, size_t b) {
+    const auto& ia = items[a];
+    const auto& ib = items[b];
+    const double sa = eff_pop(ia.prior_pop) / static_cast<double>(ia.pair_bytes);
+    const double sb = eff_pop(ib.prior_pop) / static_cast<double>(ib.pair_bytes);
+    if (sa != sb) return sa > sb;
+    if (ia.pair_bytes != ib.pair_bytes) return ia.pair_bytes < ib.pair_bytes;
+    if (ia.layer_idx != ib.layer_idx) return ia.layer_idx < ib.layer_idx;
+    return ia.local_exp < ib.local_exp;
+  });
+
+  double picked_pop = 0.0;
+  for (size_t idx : live_idxs) {
+    const uint64_t pb = items[idx].pair_bytes;
+    if (plan.static_used_bytes + pb <= static_budget) {
+      plan.static_pick[idx] = 1u;
+      plan.static_used_bytes += pb;
+      plan.static_count += 1u;
+      picked_pop += eff_pop(items[idx].prior_pop);
+    }
+  }
+  plan.expected_static_hit_rate =
+      (total_live_pop > 0.0)
+          ? (picked_pop / total_live_pop)
+          : (static_cast<double>(plan.static_count) / static_cast<double>(plan.live_count));
+
+  if (dfrac > 0.0 && static_budget > plan.static_used_bytes) {
+    dyn_budget += (static_budget - plan.static_used_bytes);
+  }
+  plan.dyn_total_budget = dyn_budget;
+  if (dyn_budget == 0ULL) return plan;
+
+  // Weight dynamic S3 cache budget across offloaded layers by offloaded byte-density (sum of pop/bytes),
+  // waterfilling so no layer receives more dynamic budget than its own offloaded bytes.
+  std::vector<uint64_t> off_bytes(nL, 0ULL);
+  std::vector<double> off_density(nL, 0.0);
+  std::vector<double> off_inv_bytes(nL, 0.0);
+  uint64_t total_off_bytes = 0ULL;
+  double total_off_density = 0.0;
+  for (size_t idx : live_idxs) {
+    if (plan.static_pick[idx]) continue;
+    const auto& it = items[idx];
+    const size_t lu = static_cast<size_t>(it.layer_idx);
+    off_bytes[lu] += it.pair_bytes;
+    total_off_bytes += it.pair_bytes;
+    const double d = eff_pop(it.prior_pop) / static_cast<double>(it.pair_bytes);
+    off_density[lu] += d;
+    total_off_density += d;
+    off_inv_bytes[lu] += 1.0 / static_cast<double>(it.pair_bytes);
+  }
+  if (total_off_bytes == 0ULL) return plan;
+
+  const std::vector<double>& off_weight = (total_off_density > 0.0) ? off_density : off_inv_bytes;
+  std::vector<uint8_t> active(nL, 0u);
+  for (size_t l = 0; l < nL; ++l) {
+    if (off_bytes[l] > 0ULL) active[l] = 1u;
+  }
+  uint64_t rem_dyn = std::min(dyn_budget, total_off_bytes);
+  while (rem_dyn > 0ULL) {
+    double sum_w = 0.0;
+    size_t n_act = 0u;
+    for (size_t l = 0; l < nL; ++l) {
+      if (!active[l]) continue;
+      sum_w += off_weight[l];
+      ++n_act;
+    }
+    if (n_act == 0u || sum_w <= 0.0) break;
+
+    bool any_capped = false;
+    const uint64_t iter_rem = rem_dyn;
+    for (size_t l = 0; l < nL; ++l) {
+      if (!active[l]) continue;
+      const uint64_t cap_rem = off_bytes[l] - plan.layer_dyn_budget[l];
+      const double ideal = static_cast<double>(iter_rem) * (off_weight[l] / sum_w);
+      if (ideal >= static_cast<double>(cap_rem)) {
+        const uint64_t give = std::min(cap_rem, rem_dyn);
+        plan.layer_dyn_budget[l] += give;
+        rem_dyn -= give;
+        active[l] = 0u;
+        any_capped = true;
+      }
+    }
+    if (!any_capped) {
+      uint64_t rem_to_give = rem_dyn;
+      double rem_w = sum_w;
+      for (size_t l = 0; l < nL; ++l) {
+        if (!active[l]) continue;
+        const uint64_t cap_rem = off_bytes[l] - plan.layer_dyn_budget[l];
+        uint64_t share =
+            (rem_w > 0.0)
+                ? static_cast<uint64_t>(static_cast<double>(rem_to_give) * (off_weight[l] / rem_w))
+                : 0ULL;
+        share = std::min(share, std::min(cap_rem, rem_to_give));
+        plan.layer_dyn_budget[l] += share;
+        rem_to_give -= share;
+        rem_w = std::max(0.0, rem_w - off_weight[l]);
+      }
+      rem_dyn = 0ULL;
+    }
+  }
+  return plan;
+}
+
+namespace {
+
+inline constexpr double kM5RemGpuCritWeight = 0.85;
+
+inline double m5_max_worker_share(const std::vector<uint64_t>& worker_gpu_budgets) {
+  uint64_t sum_wb = 0ULL;
+  uint64_t max_wb = 0ULL;
+  for (uint64_t wb : worker_gpu_budgets) {
+    sum_wb += wb;
+    if (wb > max_wb) max_wb = wb;
+  }
+  if (sum_wb > 0ULL) return static_cast<double>(max_wb) / static_cast<double>(sum_wb);
+  return worker_gpu_budgets.empty() ? 1.0 : (1.0 / static_cast<double>(worker_gpu_budgets.size()));
+}
+
+}  // namespace
+
+double evaluate_m5_3tier_crit_path_cost(
+    const std::vector<M5PlacementExpert>& experts,
+    const M5ThreeTierPlan& plan,
+    const std::vector<uint64_t>& worker_gpu_budgets,
+    int n_nv,
+    int n_aux,
+    double nv_load_weight,
+    const std::vector<int32_t>* reassigned_rank) {
+  const size_t n = experts.size();
+  const int W = n_nv + std::max(0, n_aux);
+  if (n == 0u || plan.tier.size() != n || W <= 0 || n_nv <= 0) return 0.0;
+
+  int max_layer = -1;
+  for (size_t i = 0; i < n; ++i) {
+    if (experts[i].layer > max_layer) max_layer = experts[i].layer;
+  }
+  if (max_layer < 0) return 0.0;
+
+  const size_t nL = static_cast<size_t>(max_layer + 1);
+  std::vector<std::vector<uint64_t>> rl_bytes(static_cast<size_t>(W), std::vector<uint64_t>(nL, 0ULL));
+  std::vector<uint64_t> rem_layer_bytes(nL, 0ULL);
+  const bool use_re = (reassigned_rank != nullptr && reassigned_rank->size() == n);
+  for (size_t i = 0; i < n; ++i) {
+    const auto& e = experts[i];
+    if (e.layer < 0 || static_cast<size_t>(e.layer) >= nL) continue;
+    const uint64_t pb = e.pair_bytes();
+    if (pb == 0ULL) continue;
+    if (plan.tier[i] == M5ExpertTier::LocalVram) {
+      int r = e.rank;
+      if (use_re && (*reassigned_rank)[i] >= 0 && (*reassigned_rank)[i] < W) r = (*reassigned_rank)[i];
+      if (r >= 0 && r < W) rl_bytes[static_cast<size_t>(r)][static_cast<size_t>(e.layer)] += pb;
+    } else if (plan.tier[i] == M5ExpertTier::RemoteAux) {
+      rem_layer_bytes[static_cast<size_t>(e.layer)] += pb;
+    }
+  }
+
+  const double nv_w = std::max(0.1, nv_load_weight);
+  const double rem_coef = kM5RemGpuCritWeight * m5_max_worker_share(worker_gpu_budgets);
+  double total = 0.0;
+  for (size_t l = 0; l < nL; ++l) {
+    uint64_t max_nv = 0ULL;
+    for (int r = 0; r < n_nv; ++r) {
+      max_nv = std::max(max_nv, rl_bytes[static_cast<size_t>(r)][l]);
+    }
+    uint64_t max_aux = 0ULL;
+    for (int r = n_nv; r < W; ++r) {
+      max_aux = std::max(max_aux, rl_bytes[static_cast<size_t>(r)][l]);
+    }
+    const double t_nv = nv_w * static_cast<double>(max_nv);
+    const double t_aux = static_cast<double>(max_aux);
+    const double t_rem = rem_coef * static_cast<double>(rem_layer_bytes[l]);
+    total += std::max(t_nv, std::max(t_aux, t_rem));
+  }
+  return total;
+}
+
 M5RemoteRebalanceStats rebalance_m5_3tier_remote_first(
     const std::vector<M5PlacementExpert>& experts,
     M5ThreeTierPlan& plan,
@@ -3815,6 +4036,7 @@ M5RemoteRebalanceStats rebalance_m5_3tier_remote_first(
   const double fill_frac = std::clamp(max_remote_fill_frac, 0.0, 1.0);
   const double share_frac = std::clamp(max_remote_share_frac, 0.0, 1.0);
   const double nv_w = std::max(0.1, nv_load_weight);
+  const double rem_coef = kM5RemGpuCritWeight * m5_max_worker_share(worker_gpu_budgets);
 
   std::vector<uint64_t> cap_g(G, 0ULL);
   std::vector<uint64_t> rem_used(G, 0ULL);
@@ -3844,6 +4066,90 @@ M5RemoteRebalanceStats rebalance_m5_3tier_remote_first(
   }
   if (max_layer < 0 || tot_live_bytes == 0ULL) return stats;
 
+  const size_t nL = static_cast<size_t>(max_layer + 1);
+  // Group movable LocalVram experts by (rank, layer) and track exact per-layer tier bytes.
+  std::vector<std::vector<std::vector<size_t>>> rl_exps(
+      static_cast<size_t>(W), std::vector<std::vector<size_t>>(nL));
+  std::vector<std::vector<size_t>> rl_pos(static_cast<size_t>(W), std::vector<size_t>(nL, 0u));
+  std::vector<std::vector<uint64_t>> rl_bytes(static_cast<size_t>(W), std::vector<uint64_t>(nL, 0ULL));
+  std::vector<uint64_t> rem_layer_bytes(nL, 0ULL);
+
+  for (size_t i = 0; i < n; ++i) {
+    const auto& e = experts[i];
+    if (e.layer < 0 || static_cast<size_t>(e.layer) >= nL) continue;
+    const uint64_t pb = e.pair_bytes();
+    if (plan.tier[i] == M5ExpertTier::LocalVram) {
+      if (e.rank < 0 || e.rank >= W || e.exp_ff <= 0 || pb == 0ULL) continue;
+      rl_exps[static_cast<size_t>(e.rank)][static_cast<size_t>(e.layer)].push_back(i);
+      rl_bytes[static_cast<size_t>(e.rank)][static_cast<size_t>(e.layer)] += pb;
+    } else if (plan.tier[i] == M5ExpertTier::RemoteAux) {
+      rem_layer_bytes[static_cast<size_t>(e.layer)] += pb;
+    }
+  }
+
+  auto layer_exact_cost = [&](size_t l) -> double {
+    uint64_t max_nv = 0ULL;
+    for (int r = 0; r < n_nv; ++r) max_nv = std::max(max_nv, rl_bytes[static_cast<size_t>(r)][l]);
+    uint64_t max_aux = 0ULL;
+    for (int r = n_nv; r < W; ++r) max_aux = std::max(max_aux, rl_bytes[static_cast<size_t>(r)][l]);
+    const double t_nv = nv_w * static_cast<double>(max_nv);
+    const double t_aux = static_cast<double>(max_aux);
+    const double t_rem = rem_coef * static_cast<double>(rem_layer_bytes[l]);
+    return std::max(t_nv, std::max(t_aux, t_rem));
+  };
+  auto total_exact_cost = [&]() -> double {
+    double s = 0.0;
+    for (size_t l = 0; l < nL; ++l) s += layer_exact_cost(l);
+    return s;
+  };
+  // Smooth critical-path cost blends 75% tier max + 25% tier mean so symmetric 4x NVLink ranks
+  // avoid flat plateaus during single-rank steps while exact J gates final monotonicity.
+  auto layer_smooth_cost_custom = [&](size_t l, int mod_r1, int64_t d_r1, int mod_r2, int64_t d_r2,
+                                      int64_t d_rem) -> double {
+    auto eval_rl = [&](int r) -> uint64_t {
+      uint64_t v = rl_bytes[static_cast<size_t>(r)][l];
+      if (r == mod_r1) {
+        if (d_r1 >= 0) v += static_cast<uint64_t>(d_r1);
+        else v = (v > static_cast<uint64_t>(-d_r1)) ? (v - static_cast<uint64_t>(-d_r1)) : 0ULL;
+      }
+      if (r == mod_r2) {
+        if (d_r2 >= 0) v += static_cast<uint64_t>(d_r2);
+        else v = (v > static_cast<uint64_t>(-d_r2)) ? (v - static_cast<uint64_t>(-d_r2)) : 0ULL;
+      }
+      return v;
+    };
+    uint64_t max_nv = 0ULL;
+    double sum_nv = 0.0;
+    for (int r = 0; r < n_nv; ++r) {
+      const uint64_t v = eval_rl(r);
+      if (v > max_nv) max_nv = v;
+      sum_nv += static_cast<double>(v);
+    }
+    const double t_nv =
+        nv_w * (0.75 * static_cast<double>(max_nv) + 0.25 * (sum_nv / static_cast<double>(n_nv)));
+
+    double t_aux = 0.0;
+    if (n_aux > 0) {
+      uint64_t max_aux = 0ULL;
+      double sum_aux = 0.0;
+      for (int r = n_nv; r < W; ++r) {
+        const uint64_t v = eval_rl(r);
+        if (v > max_aux) max_aux = v;
+        sum_aux += static_cast<double>(v);
+      }
+      t_aux = 0.75 * static_cast<double>(max_aux) + 0.25 * (sum_aux / static_cast<double>(n_aux));
+    }
+
+    uint64_t rem_b = rem_layer_bytes[l];
+    if (d_rem >= 0) rem_b += static_cast<uint64_t>(d_rem);
+    else rem_b = (rem_b > static_cast<uint64_t>(-d_rem)) ? (rem_b - static_cast<uint64_t>(-d_rem)) : 0ULL;
+    const double t_rem = rem_coef * static_cast<double>(rem_b);
+    return std::max(t_nv, std::max(t_aux, t_rem));
+  };
+
+  stats.crit_path_before = total_exact_cost();
+  stats.crit_path_after = stats.crit_path_before;
+
   const uint64_t max_remote_bytes = static_cast<uint64_t>(static_cast<double>(tot_live_bytes) * share_frac);
   bool any_gpu_slack = false;
   for (size_t g = 0; g < G; ++g) {
@@ -3867,23 +4173,9 @@ M5RemoteRebalanceStats rebalance_m5_3tier_remote_first(
   const bool want_step1 = any_gpu_slack && (plan.remote_vram_bytes < max_remote_bytes);
   const bool want_step2 = (n_aux > 0 && has_local_budgets &&
                            out_reassigned_rank != nullptr && max_nv_to_aux_moves > 0u);
-  if (!want_step0 && !want_step1 && !want_step2) return stats;
+  const bool want_step3 = (nL >= 2u && fill_frac > 0.0 && plan.remote_vram_count > 0u);
+  if (!want_step0 && !want_step1 && !want_step2 && !want_step3) return stats;
 
-  const size_t nL = static_cast<size_t>(max_layer + 1);
-  // Group movable LocalVram experts by (rank, layer), sorted ascending by prior_pop/byte (coldest move first).
-  std::vector<std::vector<std::vector<size_t>>> rl_exps(
-      static_cast<size_t>(W), std::vector<std::vector<size_t>>(nL));
-  std::vector<std::vector<size_t>> rl_pos(static_cast<size_t>(W), std::vector<size_t>(nL, 0u));
-  std::vector<std::vector<uint64_t>> rl_bytes(static_cast<size_t>(W), std::vector<uint64_t>(nL, 0ULL));
-
-  for (size_t i = 0; i < n; ++i) {
-    if (plan.tier[i] != M5ExpertTier::LocalVram) continue;
-    const auto& e = experts[i];
-    if (e.rank < 0 || e.rank >= W || e.layer < 0 || static_cast<size_t>(e.layer) >= nL) continue;
-    if (e.exp_ff <= 0 || e.pair_bytes() == 0ULL) continue;
-    rl_exps[static_cast<size_t>(e.rank)][static_cast<size_t>(e.layer)].push_back(i);
-    rl_bytes[static_cast<size_t>(e.rank)][static_cast<size_t>(e.layer)] += e.pair_bytes();
-  }
   auto move_order_cmp = [&](size_t a, size_t b) {
     const auto& ea = experts[a];
     const auto& eb = experts[b];
@@ -3900,13 +4192,15 @@ M5RemoteRebalanceStats rebalance_m5_3tier_remote_first(
     }
   }
 
-  auto find_best_gpu = [&](uint64_t need_aligned) -> int {
+  auto find_best_gpu_in = [&](uint64_t need_aligned,
+                              const std::vector<uint64_t>& cur_rem_used,
+                              const std::vector<uint64_t>& gpu_caps) -> int {
     int best_g = -1;
     double best_frac = -1.0;
     uint64_t best_rem = 0ULL;
     for (size_t g = 0; g < G; ++g) {
-      if (worker_gpu_budgets[g] == 0ULL || rem_used[g] + need_aligned > cap_g[g]) continue;
-      const uint64_t slack = cap_g[g] - rem_used[g];
+      if (worker_gpu_budgets[g] == 0ULL || cur_rem_used[g] + need_aligned > gpu_caps[g]) continue;
+      const uint64_t slack = gpu_caps[g] - cur_rem_used[g];
       const double frac = static_cast<double>(slack) / static_cast<double>(worker_gpu_budgets[g]);
       if (best_g < 0 || frac > best_frac + 1e-12 ||
           (std::fabs(frac - best_frac) <= 1e-12 && slack > best_rem)) {
@@ -3920,31 +4214,23 @@ M5RemoteRebalanceStats rebalance_m5_3tier_remote_first(
 
   std::vector<int> rank_order(static_cast<size_t>(W));
   for (int r = 0; r < W; ++r) rank_order[static_cast<size_t>(r)] = r;
-  std::vector<size_t> layer_order;
-  layer_order.reserve(nL);
 
   auto drain_one_to_remote = [&](int r, uint64_t max_gpu_slack, bool enforce_share_cap, bool is_overbudget) -> bool {
-    if (loc_used[static_cast<size_t>(r)] == 0ULL) return false;
-    layer_order.clear();
-    for (size_t l = 0; l < nL; ++l) {
-      if (rl_pos[static_cast<size_t>(r)][l] < rl_exps[static_cast<size_t>(r)][l].size()) {
-        layer_order.push_back(l);
-      }
-    }
-    if (layer_order.empty()) return false;
-    std::sort(layer_order.begin(), layer_order.end(), [&](size_t la, size_t lb) {
-      const uint64_t ba = rl_bytes[static_cast<size_t>(r)][la];
-      const uint64_t bb = rl_bytes[static_cast<size_t>(r)][lb];
-      if (ba != bb) return ba > bb;
-      const size_t ca = rl_exps[static_cast<size_t>(r)][la].size() - rl_pos[static_cast<size_t>(r)][la];
-      const size_t cb = rl_exps[static_cast<size_t>(r)][lb].size() - rl_pos[static_cast<size_t>(r)][lb];
-      if (ca != cb) return ca > cb;
-      return la < lb;
-    });
+    const size_t ru = static_cast<size_t>(r);
+    if (loc_used[ru] == 0ULL) return false;
+    bool found = false;
+    size_t best_l = 0u;
+    size_t best_pick_pos = 0u;
+    int best_g = -1;
+    double best_dpb = -1e300;
+    uint64_t best_rl_b = 0ULL;
+    uint64_t best_pb = 0ULL;
+    size_t best_rem_cnt = 0u;
 
-    for (size_t l : layer_order) {
-      auto& lst = rl_exps[static_cast<size_t>(r)][l];
-      size_t& cur = rl_pos[static_cast<size_t>(r)][l];
+    for (size_t l = 0; l < nL; ++l) {
+      const auto& lst = rl_exps[ru][l];
+      const size_t cur = rl_pos[ru][l];
+      if (cur >= lst.size()) continue;
       size_t pick_pos = lst.size();
       int target_g = -1;
       for (size_t p = cur; p < lst.size(); ++p) {
@@ -3953,7 +4239,7 @@ M5RemoteRebalanceStats rebalance_m5_3tier_remote_first(
         const uint64_t aligned = e.aligned_pair_bytes();
         if (aligned > max_gpu_slack) continue;
         if (enforce_share_cap && plan.remote_vram_bytes + pb > max_remote_bytes) continue;
-        const int g = find_best_gpu(aligned);
+        const int g = find_best_gpu_in(aligned, rem_used, cap_g);
         if (g >= 0) {
           pick_pos = p;
           target_g = g;
@@ -3962,28 +4248,59 @@ M5RemoteRebalanceStats rebalance_m5_3tier_remote_first(
       }
       if (target_g < 0) continue;
 
-      const size_t idx = lst[pick_pos];
-      if (pick_pos != cur) std::swap(lst[cur], lst[pick_pos]);
-      ++cur;
-      const uint64_t pb = experts[idx].pair_bytes();
-      const uint64_t aligned = experts[idx].aligned_pair_bytes();
-      plan.tier[idx] = M5ExpertTier::RemoteAux;
-      plan.remote_gpu[idx] = static_cast<int32_t>(target_g);
-      plan.local_vram_count -= 1u;
-      plan.local_vram_bytes -= pb;
-      plan.remote_vram_count += 1u;
-      plan.remote_vram_bytes += pb;
-      rem_used[static_cast<size_t>(target_g)] += aligned;
-      loc_used[static_cast<size_t>(r)] -= pb;
-      rl_bytes[static_cast<size_t>(r)][l] -= pb;
-      ++stats.moved_count;
-      stats.moved_bytes += pb;
-      if (is_overbudget) ++stats.moved_overbudget;
-      if (r >= n_nv) ++stats.moved_from_aux;
-      else ++stats.moved_from_nv;
-      return true;
+      const uint64_t pb = experts[lst[pick_pos]].pair_bytes();
+      const double c_before = layer_smooth_cost_custom(l, -1, 0, -1, 0, 0);
+      const double c_after =
+          layer_smooth_cost_custom(l, r, -static_cast<int64_t>(pb), -1, 0, static_cast<int64_t>(pb));
+      const double dpb = (c_before - c_after) / static_cast<double>(pb);
+      const uint64_t rlb = rl_bytes[ru][l];
+      const size_t rem_cnt = lst.size() - cur;
+      bool better = !found;
+      if (!better) {
+        if (dpb > best_dpb + 1e-9) better = true;
+        else if (std::fabs(dpb - best_dpb) <= 1e-9) {
+          if (rlb != best_rl_b) better = (rlb > best_rl_b);
+          else if (pb != best_pb) better = (pb > best_pb);
+          else if (rem_cnt != best_rem_cnt) better = (rem_cnt > best_rem_cnt);
+          else better = (l < best_l);
+        }
+      }
+      if (better) {
+        found = true;
+        best_l = l;
+        best_pick_pos = pick_pos;
+        best_g = target_g;
+        best_dpb = dpb;
+        best_rl_b = rlb;
+        best_pb = pb;
+        best_rem_cnt = rem_cnt;
+      }
     }
-    return false;
+    if (!found) return false;
+
+    auto& lst = rl_exps[ru][best_l];
+    size_t& cur = rl_pos[ru][best_l];
+    const size_t idx = lst[best_pick_pos];
+    if (best_pick_pos != cur) std::swap(lst[cur], lst[best_pick_pos]);
+    ++cur;
+    const uint64_t pb = experts[idx].pair_bytes();
+    const uint64_t aligned = experts[idx].aligned_pair_bytes();
+    plan.tier[idx] = M5ExpertTier::RemoteAux;
+    plan.remote_gpu[idx] = static_cast<int32_t>(best_g);
+    plan.local_vram_count -= 1u;
+    plan.local_vram_bytes -= pb;
+    plan.remote_vram_count += 1u;
+    plan.remote_vram_bytes += pb;
+    rem_used[static_cast<size_t>(best_g)] += aligned;
+    loc_used[ru] -= pb;
+    rl_bytes[ru][best_l] -= pb;
+    rem_layer_bytes[best_l] += pb;
+    ++stats.moved_count;
+    stats.moved_bytes += pb;
+    if (is_overbudget) ++stats.moved_overbudget;
+    if (r >= n_nv) ++stats.moved_from_aux;
+    else ++stats.moved_from_nv;
+    return true;
   };
 
   // Step 0: Mandatory over-budget relief -> RemoteAux FIRST (drains any local rank exceeding its post-workspace
@@ -4100,31 +4417,23 @@ M5RemoteRebalanceStats rebalance_m5_3tier_remote_first(
 
       bool moved_one = false;
       for (int r : nv_order) {
-        if (loc_used[static_cast<size_t>(r)] == 0ULL) continue;
-        if (static_cast<double>(loc_used[static_cast<size_t>(r)]) * nv_w <=
-            static_cast<double>(best_aux_used)) {
+        const size_t ru = static_cast<size_t>(r);
+        if (loc_used[ru] == 0ULL) continue;
+        if (static_cast<double>(loc_used[ru]) * nv_w <= static_cast<double>(best_aux_used)) {
           continue;
         }
-        layer_order.clear();
-        for (size_t l = 0; l < nL; ++l) {
-          if (rl_pos[static_cast<size_t>(r)][l] < rl_exps[static_cast<size_t>(r)][l].size()) {
-            layer_order.push_back(l);
-          }
-        }
-        if (layer_order.empty()) continue;
-        std::sort(layer_order.begin(), layer_order.end(), [&](size_t la, size_t lb) {
-          const uint64_t ba = rl_bytes[static_cast<size_t>(r)][la];
-          const uint64_t bb = rl_bytes[static_cast<size_t>(r)][lb];
-          if (ba != bb) return ba > bb;
-          const size_t ca = rl_exps[static_cast<size_t>(r)][la].size() - rl_pos[static_cast<size_t>(r)][la];
-          const size_t cb = rl_exps[static_cast<size_t>(r)][lb].size() - rl_pos[static_cast<size_t>(r)][lb];
-          if (ca != cb) return ca > cb;
-          return la < lb;
-        });
+        bool found = false;
+        size_t best_l = 0u;
+        size_t best_pick_pos = 0u;
+        int best_dst_aux = -1;
+        double best_dpb = -1e300;
+        uint64_t best_rl_b = 0ULL;
+        uint64_t best_pb = 0ULL;
 
-        for (size_t l : layer_order) {
-          auto& lst = rl_exps[static_cast<size_t>(r)][l];
-          size_t& cur = rl_pos[static_cast<size_t>(r)][l];
+        for (size_t l = 0; l < nL; ++l) {
+          const auto& lst = rl_exps[ru][l];
+          const size_t cur = rl_pos[ru][l];
+          if (cur >= lst.size()) continue;
           size_t pick_pos = lst.size();
           int dst_aux_rank = -1;
           for (size_t p = cur; p < lst.size(); ++p) {
@@ -4134,8 +4443,7 @@ M5RemoteRebalanceStats rebalance_m5_3tier_remote_first(
             for (int a = 0; a < n_aux; ++a) {
               const size_t ar = static_cast<size_t>(n_nv + a);
               if (loc_used[ar] + pb > aux_cap[static_cast<size_t>(a)]) continue;
-              if (static_cast<double>(loc_used[static_cast<size_t>(r)]) * nv_w <=
-                  static_cast<double>(loc_used[ar])) {
+              if (static_cast<double>(loc_used[ru]) * nv_w <= static_cast<double>(loc_used[ar])) {
                 continue;
               }
               if (cand_a < 0 || loc_used[ar] < cand_used) {
@@ -4151,26 +4459,461 @@ M5RemoteRebalanceStats rebalance_m5_3tier_remote_first(
           }
           if (dst_aux_rank < 0) continue;
 
-          const size_t idx = lst[pick_pos];
-          if (pick_pos != cur) std::swap(lst[cur], lst[pick_pos]);
-          ++cur;
-          const uint64_t pb = experts[idx].pair_bytes();
-          (*out_reassigned_rank)[idx] = dst_aux_rank;
-          loc_used[static_cast<size_t>(r)] -= pb;
-          rl_bytes[static_cast<size_t>(r)][l] -= pb;
-          loc_used[static_cast<size_t>(dst_aux_rank)] += pb;
-          ++stats.moved_nv_to_aux;
-          stats.moved_nv_to_aux_bytes += pb;
-          moved_one = true;
-          break;
+          const uint64_t pb = experts[lst[pick_pos]].pair_bytes();
+          const double c_before = layer_smooth_cost_custom(l, -1, 0, -1, 0, 0);
+          const double c_after = layer_smooth_cost_custom(
+              l, r, -static_cast<int64_t>(pb), dst_aux_rank, static_cast<int64_t>(pb), 0);
+          const double dpb = (c_before - c_after) / static_cast<double>(pb);
+          const uint64_t rlb = rl_bytes[ru][l];
+          bool better = !found;
+          if (!better) {
+            if (dpb > best_dpb + 1e-9) better = true;
+            else if (std::fabs(dpb - best_dpb) <= 1e-9) {
+              if (rlb != best_rl_b) better = (rlb > best_rl_b);
+              else if (pb != best_pb) better = (pb > best_pb);
+              else better = (l < best_l);
+            }
+          }
+          if (better) {
+            found = true;
+            best_l = l;
+            best_pick_pos = pick_pos;
+            best_dst_aux = dst_aux_rank;
+            best_dpb = dpb;
+            best_rl_b = rlb;
+            best_pb = pb;
+          }
         }
-        if (moved_one) break;
+        if (!found) continue;
+
+        auto& lst = rl_exps[ru][best_l];
+        size_t& cur = rl_pos[ru][best_l];
+        const size_t idx = lst[best_pick_pos];
+        if (best_pick_pos != cur) std::swap(lst[cur], lst[best_pick_pos]);
+        ++cur;
+        const uint64_t pb = experts[idx].pair_bytes();
+        (*out_reassigned_rank)[idx] = best_dst_aux;
+        loc_used[ru] -= pb;
+        rl_bytes[ru][best_l] -= pb;
+        loc_used[static_cast<size_t>(best_dst_aux)] += pb;
+        rl_bytes[static_cast<size_t>(best_dst_aux)][best_l] += pb;
+        ++stats.moved_nv_to_aux;
+        stats.moved_nv_to_aux_bytes += pb;
+        moved_one = true;
+        break;
       }
       if (!moved_one) break;
     }
   }
 
-  if (stats.moved_count > 0u) {
+  // Step 3: Zero-Net-VRAM Cross-Layer Critical-Path Equalizer (same-rank m-for-k LocalVram <-> RemoteAux swaps).
+  // Pulls large Remote-bottlenecked upper-layer experts back to LocalVram on their owning rank r and pushes
+  // smaller Local-bottlenecked lower-layer experts from rank r to RemoteAux, strictly lowering total J while
+  // preserving local/worker GPU budgets, 0 LocalRam, and 100% expert conservation.
+  if (want_step3) {
+    uint64_t max_exp_pb = 0ULL;
+    for (size_t i = 0; i < n; ++i) {
+      if (plan.tier[i] == M5ExpertTier::LocalVram || plan.tier[i] == M5ExpertTier::RemoteAux) {
+        max_exp_pb = std::max(max_exp_pb, experts[i].aligned_pair_bytes());
+      }
+    }
+    std::vector<uint64_t> step3_rank_cap(static_cast<size_t>(W), 0ULL);
+    for (int r = 0; r < W; ++r) {
+      const size_t ru = static_cast<size_t>(r);
+      step3_rank_cap[ru] =
+          has_local_budgets ? std::min(loc_used[ru], (*local_rank_budgets)[ru]) : loc_used[ru];
+    }
+    std::vector<uint64_t> step3_gpu_cap(G, 0ULL);
+    for (size_t g = 0; g < G; ++g) {
+      const uint64_t base_g = std::max(cap_g[g], rem_used[g]);
+      const uint64_t with_hr =
+          (base_g <= std::numeric_limits<uint64_t>::max() - max_exp_pb) ? (base_g + max_exp_pb) : worker_gpu_budgets[g];
+      step3_gpu_cap[g] = std::min(worker_gpu_budgets[g], with_hr);
+    }
+    const uint64_t base_rem_cap = std::max(max_remote_bytes, plan.remote_vram_bytes);
+    const uint64_t step3_rem_cap =
+        (base_rem_cap <= std::numeric_limits<uint64_t>::max() - max_exp_pb)
+            ? (base_rem_cap + max_exp_pb)
+            : std::numeric_limits<uint64_t>::max();
+
+    // loc_pool[r][l]: remaining non-reassigned LocalVram experts owned by r, coldest at back() for O(1) pop.
+    // rem_pool[r][l]: RemoteAux experts owned by r, largest & hottest at back() for O(1) pop.
+    std::vector<std::vector<std::vector<size_t>>> loc_pool(
+        static_cast<size_t>(W), std::vector<std::vector<size_t>>(nL));
+    std::vector<std::vector<std::vector<size_t>>> rem_pool(
+        static_cast<size_t>(W), std::vector<std::vector<size_t>>(nL));
+    for (int r = 0; r < W; ++r) {
+      const size_t ru = static_cast<size_t>(r);
+      for (size_t l = 0; l < nL; ++l) {
+        const auto& src = rl_exps[ru][l];
+        const size_t cur = rl_pos[ru][l];
+        if (cur < src.size()) {
+          auto& dst = loc_pool[ru][l];
+          dst.assign(src.begin() + static_cast<std::ptrdiff_t>(cur), src.end());
+          std::reverse(dst.begin(), dst.end());
+        }
+      }
+    }
+    for (size_t i = 0; i < n; ++i) {
+      if (plan.tier[i] != M5ExpertTier::RemoteAux) continue;
+      const auto& e = experts[i];
+      if (e.rank < 0 || e.rank >= W || e.layer < 0 || static_cast<size_t>(e.layer) >= nL) continue;
+      if (e.exp_ff <= 0 || e.pair_bytes() == 0ULL) continue;
+      rem_pool[static_cast<size_t>(e.rank)][static_cast<size_t>(e.layer)].push_back(i);
+    }
+    auto rem_pull_asc_cmp = [&](size_t a, size_t b) {
+      const auto& ea = experts[a];
+      const auto& eb = experts[b];
+      if (ea.pair_bytes() != eb.pair_bytes()) return ea.pair_bytes() < eb.pair_bytes();
+      if (plan.remote_gpu[a] != plan.remote_gpu[b]) return plan.remote_gpu[a] < plan.remote_gpu[b];
+      const double sa = static_cast<double>(ea.prior_pop) / static_cast<double>(ea.pair_bytes());
+      const double sb = static_cast<double>(eb.prior_pop) / static_cast<double>(eb.pair_bytes());
+      if (sa != sb) return sa < sb;
+      return ea.global_exp > eb.global_exp;
+    };
+    for (int r = 0; r < W; ++r) {
+      const size_t ru = static_cast<size_t>(r);
+      for (size_t l = 0; l < nL; ++l) {
+        auto& rv = rem_pool[ru][l];
+        if (rv.size() > 1u) std::sort(rv.begin(), rv.end(), rem_pull_asc_cmp);
+      }
+    }
+
+    struct Step3Flip {
+      size_t idx = 0u;
+      int32_t old_gpu = -1;
+      bool pulled_to_local = false;  // true: RemoteAux -> LocalVram; false: LocalVram -> RemoteAux
+    };
+    std::vector<Step3Flip> undo_log;
+    undo_log.reserve(8192u);
+
+    auto apply_pull = [&](size_t idx) {
+      const auto& e = experts[idx];
+      const size_t ru = static_cast<size_t>(e.rank);
+      const size_t lu = static_cast<size_t>(e.layer);
+      const uint64_t pb = e.pair_bytes();
+      const uint64_t al = e.aligned_pair_bytes();
+      const int32_t old_g = plan.remote_gpu[idx];
+      rem_pool[ru][lu].pop_back();
+      plan.tier[idx] = M5ExpertTier::LocalVram;
+      plan.remote_gpu[idx] = -1;
+      plan.remote_vram_count -= 1u;
+      plan.remote_vram_bytes -= pb;
+      plan.local_vram_count += 1u;
+      plan.local_vram_bytes += pb;
+      if (old_g >= 0 && static_cast<size_t>(old_g) < G) {
+        const size_t gu = static_cast<size_t>(old_g);
+        rem_used[gu] = (rem_used[gu] > al) ? (rem_used[gu] - al) : 0ULL;
+      }
+      rem_layer_bytes[lu] = (rem_layer_bytes[lu] > pb) ? (rem_layer_bytes[lu] - pb) : 0ULL;
+      loc_used[ru] += pb;
+      rl_bytes[ru][lu] += pb;
+      undo_log.push_back({idx, old_g, true});
+    };
+
+    auto apply_push = [&](size_t idx, int32_t dst_g) {
+      const auto& e = experts[idx];
+      const size_t ru = static_cast<size_t>(e.rank);
+      const size_t lu = static_cast<size_t>(e.layer);
+      const uint64_t pb = e.pair_bytes();
+      const uint64_t al = e.aligned_pair_bytes();
+      loc_pool[ru][lu].pop_back();
+      plan.tier[idx] = M5ExpertTier::RemoteAux;
+      plan.remote_gpu[idx] = dst_g;
+      plan.local_vram_count -= 1u;
+      plan.local_vram_bytes -= pb;
+      plan.remote_vram_count += 1u;
+      plan.remote_vram_bytes += pb;
+      if (dst_g >= 0 && static_cast<size_t>(dst_g) < G) {
+        rem_used[static_cast<size_t>(dst_g)] += al;
+      }
+      rem_layer_bytes[lu] += pb;
+      loc_used[ru] = (loc_used[ru] > pb) ? (loc_used[ru] - pb) : 0ULL;
+      rl_bytes[ru][lu] = (rl_bytes[ru][lu] > pb) ? (rl_bytes[ru][lu] - pb) : 0ULL;
+      undo_log.push_back({idx, dst_g, false});
+    };
+
+    auto undo_to = [&](size_t target_len) {
+      while (undo_log.size() > target_len) {
+        const Step3Flip fl = undo_log.back();
+        undo_log.pop_back();
+        const auto& e = experts[fl.idx];
+        const size_t ru = static_cast<size_t>(e.rank);
+        const size_t lu = static_cast<size_t>(e.layer);
+        const uint64_t pb = e.pair_bytes();
+        const uint64_t al = e.aligned_pair_bytes();
+        if (fl.pulled_to_local) {
+          plan.tier[fl.idx] = M5ExpertTier::RemoteAux;
+          plan.remote_gpu[fl.idx] = fl.old_gpu;
+          plan.local_vram_count -= 1u;
+          plan.local_vram_bytes -= pb;
+          plan.remote_vram_count += 1u;
+          plan.remote_vram_bytes += pb;
+          if (fl.old_gpu >= 0 && static_cast<size_t>(fl.old_gpu) < G) {
+            rem_used[static_cast<size_t>(fl.old_gpu)] += al;
+          }
+          rem_layer_bytes[lu] += pb;
+          loc_used[ru] = (loc_used[ru] > pb) ? (loc_used[ru] - pb) : 0ULL;
+          rl_bytes[ru][lu] = (rl_bytes[ru][lu] > pb) ? (rl_bytes[ru][lu] - pb) : 0ULL;
+          rem_pool[ru][lu].push_back(fl.idx);
+        } else {
+          plan.tier[fl.idx] = M5ExpertTier::LocalVram;
+          plan.remote_gpu[fl.idx] = -1;
+          plan.remote_vram_count -= 1u;
+          plan.remote_vram_bytes -= pb;
+          plan.local_vram_count += 1u;
+          plan.local_vram_bytes += pb;
+          if (fl.old_gpu >= 0 && static_cast<size_t>(fl.old_gpu) < G) {
+            const size_t gu = static_cast<size_t>(fl.old_gpu);
+            rem_used[gu] = (rem_used[gu] > al) ? (rem_used[gu] - al) : 0ULL;
+          }
+          rem_layer_bytes[lu] = (rem_layer_bytes[lu] > pb) ? (rem_layer_bytes[lu] - pb) : 0ULL;
+          loc_used[ru] += pb;
+          rl_bytes[ru][lu] += pb;
+          loc_pool[ru][lu].push_back(fl.idx);
+        }
+      }
+    };
+
+    std::vector<int64_t> trial_rl_delta(nL, 0);
+    std::vector<int64_t> trial_rem_delta(nL, 0);
+    std::vector<size_t> trial_loc_pop(nL, 0u);
+    std::vector<size_t> touched_layers;
+    touched_layers.reserve(16u);
+    std::vector<uint8_t> layer_touched(nL, 0u);
+    std::vector<uint64_t> trial_rem_used(G, 0ULL);
+
+    auto try_one_swap_on_rank = [&](int r) -> bool {
+      const size_t ru = static_cast<size_t>(r);
+      const double rw = (r < n_nv) ? nv_w : 1.0;
+
+      // Pick up to 2 best Remote-heavy candidate pull layers for rank r:
+      // (A) max per-byte smooth-cost reduction on pull; (B) max (t_rem - t_rank_self).
+      size_t cand_pull_l[2] = {nL, nL};
+      int n_cand_pull = 0;
+      {
+        size_t best_a = nL;
+        double best_dpb = 1e-6;
+        uint64_t best_a_rem = 0ULL;
+        size_t best_b = nL;
+        double best_exc = 1e-3;
+        uint64_t best_b_rem = 0ULL;
+        for (size_t l = 0; l < nL; ++l) {
+          const auto& rv = rem_pool[ru][l];
+          if (rv.empty()) continue;
+          const uint64_t pb = experts[rv.back()].pair_bytes();
+          const double c0 = layer_smooth_cost_custom(l, -1, 0, -1, 0, 0);
+          const double c1 =
+              layer_smooth_cost_custom(l, r, static_cast<int64_t>(pb), -1, 0, -static_cast<int64_t>(pb));
+          const double dpb = (c0 - c1) / static_cast<double>(pb);
+          if (dpb > best_dpb + 1e-9 ||
+              (best_a < nL && std::fabs(dpb - best_dpb) <= 1e-9 && rem_layer_bytes[l] > best_a_rem)) {
+            best_a = l;
+            best_dpb = dpb;
+            best_a_rem = rem_layer_bytes[l];
+          }
+          const double exc =
+              rem_coef * static_cast<double>(rem_layer_bytes[l]) - rw * static_cast<double>(rl_bytes[ru][l]);
+          if (exc > best_exc + 1e-3 ||
+              (best_b < nL && std::fabs(exc - best_exc) <= 1e-3 && rem_layer_bytes[l] > best_b_rem)) {
+            best_b = l;
+            best_exc = exc;
+            best_b_rem = rem_layer_bytes[l];
+          }
+        }
+        if (best_a < nL) cand_pull_l[n_cand_pull++] = best_a;
+        if (best_b < nL && best_b != best_a) cand_pull_l[n_cand_pull++] = best_b;
+      }
+      if (n_cand_pull == 0) return false;
+
+      for (int ci = 0; ci < n_cand_pull; ++ci) {
+        const size_t l_rem = cand_pull_l[ci];
+        const auto& rpool = rem_pool[ru][l_rem];
+        const size_t max_m = std::min<size_t>(4u, rpool.size());
+        for (size_t m_pull = 1u; m_pull <= max_m; ++m_pull) {
+          uint64_t sum_pull_pb = 0ULL;
+          size_t pull_idxs[4] = {0u, 0u, 0u, 0u};
+          trial_rem_used = rem_used;
+          for (size_t k = 0u; k < m_pull; ++k) {
+            const size_t pidx = rpool[rpool.size() - 1u - k];
+            pull_idxs[k] = pidx;
+            sum_pull_pb += experts[pidx].pair_bytes();
+            const int32_t pg = plan.remote_gpu[pidx];
+            if (pg >= 0 && static_cast<size_t>(pg) < G) {
+              const size_t pgu = static_cast<size_t>(pg);
+              const uint64_t pal = experts[pidx].aligned_pair_bytes();
+              trial_rem_used[pgu] = (trial_rem_used[pgu] > pal) ? (trial_rem_used[pgu] - pal) : 0ULL;
+            }
+          }
+
+          const uint64_t new_if_only_pull = loc_used[ru] + sum_pull_pb;
+          const uint64_t min_push_bytes =
+              (new_if_only_pull > step3_rank_cap[ru]) ? (new_if_only_pull - step3_rank_cap[ru]) : 0ULL;
+
+          // Initialize sparse trial state (reset only touched layers on exit).
+          touched_layers.clear();
+          auto mark_touched = [&](size_t l) {
+            if (!layer_touched[l]) {
+              layer_touched[l] = 1u;
+              touched_layers.push_back(l);
+            }
+          };
+          mark_touched(l_rem);
+          trial_rl_delta[l_rem] = static_cast<int64_t>(sum_pull_pb);
+          trial_rem_delta[l_rem] = -static_cast<int64_t>(sum_pull_pb);
+
+          std::vector<std::pair<size_t, int32_t>> push_picks;
+          push_picks.reserve(16u);
+          uint64_t sum_push_pb = 0ULL;
+          constexpr size_t kMaxPushPerSwap = 16u;
+
+          while (sum_push_pb < min_push_bytes && push_picks.size() < kMaxPushPerSwap) {
+            bool found_push = false;
+            size_t best_pl = 0u;
+            size_t best_pidx = 0u;
+            int best_pg = -1;
+            double best_dpb = -1e300;
+            double best_loc_exc = -1e300;
+            uint64_t best_rl_b = 0ULL;
+
+            for (size_t l = 0; l < nL; ++l) {
+              if (l == l_rem) continue;
+              const auto& lpool = loc_pool[ru][l];
+              const size_t used_p = trial_loc_pop[l];
+              if (used_p >= lpool.size()) continue;
+              const size_t cidx = lpool[lpool.size() - 1u - used_p];
+              const uint64_t cpb = experts[cidx].pair_bytes();
+              const uint64_t cal = experts[cidx].aligned_pair_bytes();
+              const uint64_t new_tot_rem =
+                  (plan.remote_vram_bytes + sum_push_pb + cpb > sum_pull_pb)
+                      ? (plan.remote_vram_bytes + sum_push_pb + cpb - sum_pull_pb)
+                      : 0ULL;
+              if (new_tot_rem > step3_rem_cap) continue;
+              const int cg = find_best_gpu_in(cal, trial_rem_used, step3_gpu_cap);
+              if (cg < 0) continue;
+
+              const int64_t cur_drl = trial_rl_delta[l];
+              const int64_t cur_drem = trial_rem_delta[l];
+              const double c0 = layer_smooth_cost_custom(l, r, cur_drl, -1, 0, cur_drem);
+              const double c1 = layer_smooth_cost_custom(
+                  l, r, cur_drl - static_cast<int64_t>(cpb), -1, 0, cur_drem + static_cast<int64_t>(cpb));
+              const double dpb = (c0 - c1) / static_cast<double>(cpb);
+              const uint64_t cur_rlb =
+                  (cur_drl >= 0)
+                      ? (rl_bytes[ru][l] + static_cast<uint64_t>(cur_drl))
+                      : ((rl_bytes[ru][l] > static_cast<uint64_t>(-cur_drl))
+                             ? (rl_bytes[ru][l] - static_cast<uint64_t>(-cur_drl))
+                             : 0ULL);
+              const uint64_t cur_remb =
+                  (cur_drem >= 0)
+                      ? (rem_layer_bytes[l] + static_cast<uint64_t>(cur_drem))
+                      : ((rem_layer_bytes[l] > static_cast<uint64_t>(-cur_drem))
+                             ? (rem_layer_bytes[l] - static_cast<uint64_t>(-cur_drem))
+                             : 0ULL);
+              const double loc_exc = rw * static_cast<double>(cur_rlb) - rem_coef * static_cast<double>(cur_remb);
+
+              bool better = !found_push;
+              if (!better) {
+                if (dpb > best_dpb + 1e-9) better = true;
+                else if (std::fabs(dpb - best_dpb) <= 1e-9) {
+                  if (loc_exc > best_loc_exc + 1e-3) better = true;
+                  else if (std::fabs(loc_exc - best_loc_exc) <= 1e-3) {
+                    if (cur_rlb != best_rl_b) better = (cur_rlb > best_rl_b);
+                    else better = (l < best_pl);
+                  }
+                }
+              }
+              if (better) {
+                found_push = true;
+                best_pl = l;
+                best_pidx = cidx;
+                best_pg = cg;
+                best_dpb = dpb;
+                best_loc_exc = loc_exc;
+                best_rl_b = cur_rlb;
+              }
+            }
+            if (!found_push) break;
+
+            const uint64_t cpb = experts[best_pidx].pair_bytes();
+            const uint64_t cal = experts[best_pidx].aligned_pair_bytes();
+            mark_touched(best_pl);
+            trial_rl_delta[best_pl] -= static_cast<int64_t>(cpb);
+            trial_rem_delta[best_pl] += static_cast<int64_t>(cpb);
+            trial_loc_pop[best_pl] += 1u;
+            trial_rem_used[static_cast<size_t>(best_pg)] += cal;
+            sum_push_pb += cpb;
+            push_picks.push_back({best_pidx, static_cast<int32_t>(best_pg)});
+          }
+
+          double total_delta_smooth = -1.0;
+          if (sum_push_pb >= min_push_bytes) {
+            total_delta_smooth = 0.0;
+            for (size_t tl : touched_layers) {
+              const double c0 = layer_smooth_cost_custom(tl, -1, 0, -1, 0, 0);
+              const double c1 = layer_smooth_cost_custom(tl, r, trial_rl_delta[tl], -1, 0, trial_rem_delta[tl]);
+              total_delta_smooth += (c0 - c1);
+            }
+          }
+
+          // Clean sparse trial arrays before returning or trying next m_pull.
+          for (size_t tl : touched_layers) {
+            trial_rl_delta[tl] = 0;
+            trial_rem_delta[tl] = 0;
+            trial_loc_pop[tl] = 0u;
+            layer_touched[tl] = 0u;
+          }
+
+          if (sum_push_pb >= min_push_bytes && total_delta_smooth > 1e-3 &&
+              static_cast<size_t>(plan.remote_vram_count) + push_picks.size() > m_pull) {
+            for (size_t k = 0u; k < m_pull; ++k) apply_pull(pull_idxs[k]);
+            for (const auto& pp : push_picks) apply_push(pp.first, pp.second);
+            return true;
+          }
+          // If sum_push_pb >= min_push_bytes already fit into worker GPUs but didn't improve smooth cost,
+          // pulling even more experts from l_rem won't help; stop escalating m_pull for this l_rem.
+          if (sum_push_pb >= min_push_bytes) break;
+        }
+      }
+      return false;
+    };
+
+    double best_exact_j = total_exact_cost();
+    size_t best_undo_len = 0u;
+    uint32_t committed_swaps = 0u;
+    uint32_t pending_swaps = 0u;
+    int stale_sweeps = 0;
+    constexpr int kMaxSweeps = 2048;
+    constexpr int kMaxStaleSweeps = 2;
+
+    for (int sweep = 0; sweep < kMaxSweeps; ++sweep) {
+      uint32_t sweep_swaps = 0u;
+      for (int r = n_nv; r < W; ++r) {
+        if (try_one_swap_on_rank(r)) ++sweep_swaps;
+      }
+      for (int r = 0; r < n_nv; ++r) {
+        if (try_one_swap_on_rank(r)) ++sweep_swaps;
+      }
+      if (sweep_swaps == 0u) break;
+      pending_swaps += sweep_swaps;
+      const double cur_exact_j = total_exact_cost();
+      if (cur_exact_j < best_exact_j - 1e-3) {
+        best_exact_j = cur_exact_j;
+        best_undo_len = undo_log.size();
+        committed_swaps += pending_swaps;
+        pending_swaps = 0u;
+        stale_sweeps = 0;
+      } else if (cur_exact_j <= best_exact_j + 1e-3 && stale_sweeps < kMaxStaleSweeps) {
+        ++stale_sweeps;
+      } else {
+        break;
+      }
+    }
+    undo_to(best_undo_len);
+    stats.swapped_cross_layer = committed_swaps;
+  }
+
+  if (stats.moved_count > 0u || stats.swapped_cross_layer > 0u) {
     // Re-partition the final RemoteAux set per-layer across all worker GPUs so every layer executes in parallel.
     std::vector<size_t> rem_idxs;
     std::vector<M5PlacementExpert> rem_items;
@@ -4199,6 +4942,7 @@ M5RemoteRebalanceStats rebalance_m5_3tier_remote_first(
     }
   }
   stats.remote_bytes_after = plan.remote_vram_bytes;
+  stats.crit_path_after = total_exact_cost();
   return stats;
 }
 

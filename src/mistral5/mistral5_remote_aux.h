@@ -408,6 +408,34 @@ M5ThreeTierShardChoice select_best_m5_3tier_shard_plan(
     const std::vector<uint64_t>& worker_gpu_budgets,
     const M5ThreeTierShardOptions& opts = {});
 
+struct M5LocalOffloadItem {
+  int32_t layer_idx = 0;    // caller-defined layer/ref index [0..n_layers)
+  int32_t local_exp = 0;    // local expert index within layer
+  uint64_t pair_bytes = 0;  // up + down bytes for this expert (0 => dead)
+  float prior_pop = 1.0f;   // router prior popularity (>= 0)
+};
+
+struct M5LocalOffloadPlan {
+  std::vector<uint8_t> static_pick;        // [items.size()]: 1 iff statically resident in VRAM
+  std::vector<uint64_t> layer_dyn_budget;  // [n_layers]: byte-density-weighted dynamic S3 cache budget
+  uint64_t static_used_bytes = 0;
+  uint64_t dyn_total_budget = 0;
+  uint32_t static_count = 0;
+  uint32_t live_count = 0;
+  double expected_static_hit_rate = 0.0;   // sum_{picked} prior_pop / sum_{live} prior_pop
+};
+
+// Pure host Byte-Density (Hit / Byte = prior_pop / pair_bytes) static packing + byte-density-weighted
+// dynamic S3 cache budgeting for single-server / VRAM-constrained MoE offload.
+// On layer-asymmetric models (e.g. Mistral 5 Flash 422B where lower layers have 40-75.6% dead neurons ->
+// 2x-4x smaller experts than upper layers), packs small lower-layer experts into VRAM first and weights
+// dynamic S3 cache budgets toward higher hit-per-byte offloaded layers.
+M5LocalOffloadPlan plan_m5_local_offload_by_byte_density(
+    const std::vector<M5LocalOffloadItem>& items,
+    int n_layers,
+    uint64_t total_budget,
+    double dyn_cache_frac);
+
 struct M5RemoteRebalanceStats {
   uint32_t moved_count = 0;
   uint64_t moved_bytes = 0;
@@ -416,21 +444,42 @@ struct M5RemoteRebalanceStats {
   uint32_t moved_overbudget = 0;
   uint32_t moved_nv_to_aux = 0;
   uint64_t moved_nv_to_aux_bytes = 0;
+  uint32_t swapped_cross_layer = 0;
   uint64_t remote_bytes_before = 0;
   uint64_t remote_bytes_after = 0;
   uint64_t remote_budget_total = 0;
+  double crit_path_before = 0.0;
+  double crit_path_after = 0.0;
 };
 
-// Post-placement 3-tier compute-load equalizer for 100% 2-server All-VRAM plans (`plan.all_vram_2server && remote_vram_count > 0`):
+// Evaluates the calibrated per-layer 3-tier critical-path latency proxy (in equivalent PCIeAux-GPU bytes):
+//   J = sum_{l} max(nv_w * max_{r < n_nv} rl_bytes[r][l],
+//                   max_{n_nv <= ar < W} rl_bytes[ar][l],
+//                   0.85 * rem_layer_bytes[l] * max_g(worker_gpu_budgets[g]) / sum_g(worker_gpu_budgets[g])).
+double evaluate_m5_3tier_crit_path_cost(
+    const std::vector<M5PlacementExpert>& experts,
+    const M5ThreeTierPlan& plan,
+    const std::vector<uint64_t>& worker_gpu_budgets,
+    int n_nv,
+    int n_aux,
+    double nv_load_weight = 3.5,
+    const std::vector<int32_t>* reassigned_rank = nullptr);
+
+// Post-placement 3-tier per-layer critical-path equalizer for 100% 2-server All-VRAM plans
+// (`plan.all_vram_2server && remote_vram_count > 0`):
 // Step 0 (mandatory over-budget relief, when `local_rank_budgets` is supplied): if any local rank `r` exceeds its
 //   safe post-workspace budget (`loc_used[r] > local_rank_budgets[r]`), drain experts from the most over-budget
-//   rank(s) into spare RemoteAux worker VRAM FIRST (respecting `cap_g[g]`) until `loc_used[r] <= local_rank_budgets[r]`.
+//   rank(s) into spare RemoteAux worker VRAM FIRST (critical-path aware, respecting `cap_g[g]`) until safe.
 // Step 1 (NVLink bottleneck relief): drains overloaded local GPUs (weighted by `nv_load_weight`, default 3.5x on NVLink
-//   ranks because live 9x V100 profiling showed LocalMoE [258-277 us/L] is ~2.2x slower than PCIeAux [115-126 us/L])
-//   into remaining RemoteAux worker VRAM up to `max_remote_fill_frac * worker_gpu_budgets[g]` (capped at `max_remote_share_frac`).
+//   ranks) into remaining RemoteAux worker VRAM up to `max_remote_fill_frac * worker_gpu_budgets[g]` (capped at
+//   `max_remote_share_frac`), prioritizing layers where Local->Remote reduces per-layer critical-path cost.
 // Step 2 (optional, when `local_rank_budgets` & `out_reassigned_rank` are supplied and `n_aux > 0`): moves up to
-//   `max_nv_to_aux_moves` coldest NVLink LocalVram experts to underloaded PCIeAux GPUs strictly within `0.98 * local_rank_budgets[ar]`,
-//   equalizing LocalMoE / RemoteAux / PCIeAux latency while keeping `local_ram_count == 0` and exact expert conservation.
+//   `max_nv_to_aux_moves` NVLink LocalVram experts to underloaded PCIeAux GPUs strictly within `0.98 * local_rank_budgets[ar]`.
+// Step 3 (Zero-Net-VRAM Cross-Layer Critical-Path Equalizer): on layer-asymmetric models (e.g. Mistral 5 Flash 422B
+//   with ~2.2 MiB lower-layer experts vs ~7.5 MiB upper-layer experts), performs same-rank 1-for-k (or m-for-k)
+//   LocalVram <-> RemoteAux swaps pulling large Remote-bottlenecked upper-layer experts back to LocalVram and pushing
+//   small Local-bottlenecked lower-layer experts to RemoteAux, strictly decreasing total per-layer critical-path cost J
+//   while preserving `local_ram_count == 0`, exact expert/byte conservation, and all GPU VRAM safety budgets.
 M5RemoteRebalanceStats rebalance_m5_3tier_remote_first(
     const std::vector<M5PlacementExpert>& experts,
     M5ThreeTierPlan& plan,

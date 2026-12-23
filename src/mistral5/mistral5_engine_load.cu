@@ -3117,6 +3117,7 @@ void Mistral5Engine::Impl::load_rank_experts(RankCtx& Rk, uint64_t& out_total_by
   std::vector<uint64_t> ref_dn_b(static_cast<size_t>(n_refs), 0ULL);
   bool any_ragged_or_nonunif = false;
   int first_ff = -1;
+  uint64_t first_pair_b = 0ULL;
   for (int i = 0; i < n_refs; ++i) {
     const MoeLayerWeights& m = *refs[static_cast<size_t>(i)].m;
     max_up_b = std::max(max_up_b, m.up_exp_bytes);
@@ -3129,6 +3130,11 @@ void Mistral5Engine::Impl::load_rank_experts(RankCtx& Rk, uint64_t& out_total_by
     if (m.is_ragged) any_ragged_or_nonunif = true;
     if (first_ff < 0) first_ff = m.layer_max_ff;
     else if (m.layer_max_ff != first_ff) any_ragged_or_nonunif = true;
+    const uint64_t pair_b = static_cast<uint64_t>(m.up_exp_bytes) + static_cast<uint64_t>(m.down_exp_bytes);
+    if (pair_b > 0ULL) {
+      if (first_pair_b == 0ULL) first_pair_b = pair_b;
+      else if (pair_b != first_pair_b) any_ragged_or_nonunif = true;
+    }
   }
   out_total_bytes = total_need;
 
@@ -3287,18 +3293,11 @@ void Mistral5Engine::Impl::load_rank_experts(RankCtx& Rk, uint64_t& out_total_by
   }
 
   const bool want_dyn = dynamic_cache_enabled && !det_mode() && rem_budget > 0;
-  uint64_t dyn_budget_total =
-      want_dyn ? static_cast<uint64_t>(static_cast<double>(rem_budget) * 0.18) : 0ULL;
-  const uint64_t static_budget = rem_budget - dyn_budget_total;
+  const double dyn_frac = want_dyn ? 0.18 : 0.0;
 
-  // Upgrade 1: Global popularity-per-byte waterfill across all non-reserved (ref_i, le) live experts.
-  struct PackCand {
-    int ri;
-    int le;
-    uint64_t bytes;
-    double score;
-  };
-  std::vector<PackCand> cands;
+  // Upgrade 1: Global Byte-Density (Hit / Byte = prior_pop / pair_bytes) static waterfill +
+  // byte-density-weighted dynamic S3 cache budgeting across all non-reserved (ref_i, le) live experts.
+  std::vector<M5LocalOffloadItem> off_items;
   std::vector<std::vector<uint8_t>> static_pick(static_cast<size_t>(n_refs));
   for (int i = 0; i < n_refs; ++i) {
     const MoeLayerWeights& m = *refs[static_cast<size_t>(i)].m;
@@ -3308,43 +3307,36 @@ void Mistral5Engine::Impl::load_rank_experts(RankCtx& Rk, uint64_t& out_total_by
       const int ffe = m.exp_ff_loc(le);
       if (ffe <= 0) continue;
       const uint64_t pb = static_cast<uint64_t>(m.exp_pair_bytes_loc(le));
-      const float pop = m.exp_prior_pop[static_cast<size_t>(m.e0 + le)];
-      cands.push_back({i, le, pb, static_cast<double>(pop) / static_cast<double>(pb)});
+      if (pb == 0ULL) continue;
+      M5LocalOffloadItem it{};
+      it.layer_idx = i;
+      it.local_exp = le;
+      it.pair_bytes = pb;
+      it.prior_pop = m.exp_prior_pop[static_cast<size_t>(m.e0 + le)];
+      off_items.push_back(it);
     }
   }
-  std::sort(cands.begin(), cands.end(), [](const PackCand& a, const PackCand& b) {
-    if (a.score != b.score) return a.score > b.score;
-    if (a.bytes != b.bytes) return a.bytes < b.bytes;
-    if (a.ri != b.ri) return a.ri < b.ri;
-    return a.le < b.le;
-  });
-  uint64_t used_static = 0;
-  for (const auto& c : cands) {
-    if (used_static + c.bytes <= static_budget) {
-      static_pick[static_cast<size_t>(c.ri)][static_cast<size_t>(c.le)] = 1u;
-      used_static += c.bytes;
+  const M5LocalOffloadPlan off_plan =
+      plan_m5_local_offload_by_byte_density(off_items, n_refs, rem_budget, dyn_frac);
+  for (size_t k = 0; k < off_items.size(); ++k) {
+    if (off_plan.static_pick[k]) {
+      static_pick[static_cast<size_t>(off_items[k].layer_idx)][static_cast<size_t>(off_items[k].local_exp)] = 1u;
     }
-  }
-  if (want_dyn && static_budget > used_static) {
-    dyn_budget_total += (static_budget - used_static);
   }
 
   // Compute remaining offloaded live experts per layer for Upgrade 2 dynamic size-class allocation.
   std::vector<std::vector<int>> off_les_per_ref(static_cast<size_t>(n_refs));
-  std::vector<uint64_t> off_bytes_per_ref(static_cast<size_t>(n_refs), 0ULL);
-  uint64_t rem_off_bytes_all = 0;
   for (int i = 0; i < n_refs; ++i) {
     if (ref_full_static[static_cast<size_t>(i)]) continue;
     const MoeLayerWeights& m = *refs[static_cast<size_t>(i)].m;
     for (int le = 0; le < m.E_l; ++le) {
       if (m.exp_ff_loc(le) <= 0 || static_pick[static_cast<size_t>(i)][static_cast<size_t>(le)]) continue;
       off_les_per_ref[static_cast<size_t>(i)].push_back(le);
-      off_bytes_per_ref[static_cast<size_t>(i)] += static_cast<uint64_t>(m.exp_pair_bytes_loc(le));
     }
-    rem_off_bytes_all += off_bytes_per_ref[static_cast<size_t>(i)];
   }
 
-  uint64_t rem_dyn_budget = dyn_budget_total;
+  uint64_t rem_dyn_budget = off_plan.dyn_total_budget;
+  uint64_t dyn_carry = 0ULL;
   for (int i = 0; i < n_refs; ++i) {
     const MoeRef& rf = refs[static_cast<size_t>(i)];
     MoeLayerWeights& m = *rf.m;
@@ -3390,18 +3382,18 @@ void Mistral5Engine::Impl::load_rank_experts(RankCtx& Rk, uint64_t& out_total_by
       out_res_bytes += st_ub + st_db;
     }
 
-    // 2) Upgrade 2: Size-class bucketed dynamic cache slab (d_dyn_up_slab / d_dyn_dn_slab)
+    // 2) Upgrade 2: Size-class bucketed dynamic cache slab (d_dyn_up_slab / d_dyn_dn_slab),
+    //    weighted across layers by offloaded byte-density (Hit / Byte).
     int dyn_slots_tot = 0;
-    const uint64_t my_off_b = off_bytes_per_ref[static_cast<size_t>(i)];
-    uint64_t layer_dyn_bud = 0;
-    if (want_dyn && rem_dyn_budget > 0 && rem_off_bytes_all > 0 && my_off_b > 0) {
-      layer_dyn_bud = static_cast<uint64_t>(
-          (static_cast<double>(rem_dyn_budget) * static_cast<double>(my_off_b)) /
-          static_cast<double>(rem_off_bytes_all));
-      layer_dyn_bud = std::min(layer_dyn_bud, rem_dyn_budget);
+    const uint64_t planned_layer_dyn =
+        (static_cast<size_t>(i) < off_plan.layer_dyn_budget.size())
+            ? off_plan.layer_dyn_budget[static_cast<size_t>(i)]
+            : 0ULL;
+    uint64_t layer_dyn_bud = 0ULL;
+    if (want_dyn && rem_dyn_budget > 0ULL) {
+      layer_dyn_bud = std::min(rem_dyn_budget, planned_layer_dyn + dyn_carry);
     }
-    if (rem_off_bytes_all >= my_off_b) rem_off_bytes_all -= my_off_b;
-    else rem_off_bytes_all = 0;
+    uint64_t spent_layer_dyn = 0ULL;
 
     if (layer_dyn_bud > 0 && m.layer_max_ff > 0) {
       int raw_caps[4] = {};
@@ -3540,10 +3532,11 @@ void Mistral5Engine::Impl::load_rank_experts(RankCtx& Rk, uint64_t& out_total_by
         VX_CK(cudaMemcpy(m.d_dyn_up_slab, tmp_up.data(), dyn_ub, cudaMemcpyHostToDevice));
         VX_CK(cudaMemcpy(m.d_dyn_dn_slab, tmp_dn.data(), dyn_db, cudaMemcpyHostToDevice));
         out_res_bytes += dyn_ub + dyn_db;
-        const uint64_t spent = static_cast<uint64_t>(dyn_ub + dyn_db);
-        rem_dyn_budget = (rem_dyn_budget > spent) ? (rem_dyn_budget - spent) : 0ULL;
+        spent_layer_dyn = static_cast<uint64_t>(dyn_ub + dyn_db);
+        rem_dyn_budget = (rem_dyn_budget > spent_layer_dyn) ? (rem_dyn_budget - spent_layer_dyn) : 0ULL;
       }
     }
+    dyn_carry = (layer_dyn_bud > spent_layer_dyn) ? (layer_dyn_bud - spent_layer_dyn) : 0ULL;
 
     m.n_res = static_cast<int>(st_les.size()) + dyn_slots_tot;
 
@@ -3937,10 +3930,15 @@ void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_by
         }
       }
     }
-    if (rb_st.moved_count > 0u || rb_st.moved_nv_to_aux > 0u) {
+    if (rb_st.moved_count > 0u || rb_st.moved_nv_to_aux > 0u || rb_st.swapped_cross_layer > 0u) {
+      const double cp_red_pct =
+          (rb_st.crit_path_before > 1e-6)
+              ? (100.0 * (rb_st.crit_path_before - rb_st.crit_path_after) / rb_st.crit_path_before)
+              : 0.0;
       std::fprintf(stderr,
                    "mistral5: 3-tier rebalance moved %u experts (%.2f GB, %u NVLink + %u PCIeAux, %u over-budget relief) -> RemoteAux "
-                   "(%.2f -> %.2f / %.2f GB) and %u experts (%.2f GB) NVLink -> PCIeAux\n",
+                   "(%.2f -> %.2f / %.2f GB), %u experts (%.2f GB) NVLink -> PCIeAux, %u cross-layer swaps "
+                   "(crit-path %.2f -> %.2f GB-eq, -%.1f%%)\n",
                    rb_st.moved_count,
                    static_cast<double>(rb_st.moved_bytes) / 1e9,
                    rb_st.moved_from_nv,
@@ -3950,7 +3948,11 @@ void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_by
                    static_cast<double>(rb_st.remote_bytes_after) / 1e9,
                    static_cast<double>(rb_st.remote_budget_total) / 1e9,
                    rb_st.moved_nv_to_aux,
-                   static_cast<double>(rb_st.moved_nv_to_aux_bytes) / 1e9);
+                   static_cast<double>(rb_st.moved_nv_to_aux_bytes) / 1e9,
+                   rb_st.swapped_cross_layer,
+                   rb_st.crit_path_before / 1e9,
+                   rb_st.crit_path_after / 1e9,
+                   cp_red_pct);
     }
   }
 

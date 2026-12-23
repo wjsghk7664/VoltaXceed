@@ -13418,6 +13418,274 @@ int main(int argc, char** argv) {
 
       std::puts("PASS 71 Mistral 5 Wave 2 NVLink-first RemoteAux compute-load rebalancer verified");
     }
+    {
+      // PASS 72: Mistral 5 Flash Layer-Asymmetric Placement:
+      // (A) 9x V100 2-server All-VRAM (4 NVLink + 2 PCIeAux + 3 RemoteAux [16:16:32]) with asymmetric
+      //     pruned lower layers (2.25 MiB/exp) vs unpruned upper layers (7.50 MiB/exp): verifies Step 0-3
+      //     critical-path equalizer strictly reduces per-layer J (including under zero worker slack!),
+      //     distributes RemoteAux across both lower and upper layers, and preserves all VRAM budgets & conservation.
+      // (B) 4x V100 host-spill offload: verifies plan_m5_local_offload_by_byte_density() packs small
+      //     lower-layer experts into VRAM first, strictly increases VRAM hit rate vs layer-blind uniform
+      //     placement, weights dynamic S3 cache budgets by offloaded byte-density, respects router priors,
+      //     and preserves the 100% all-VRAM fast path.
+      using namespace vx::mistral5;
+      constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+      constexpr uint64_t kLowUp = 1179648ULL;   // 1.125 MiB (256B-aligned) -> 2.25 MiB/exp
+      constexpr uint64_t kLowDn = 1179648ULL;
+      constexpr uint64_t kLowPair = kLowUp + kLowDn;
+      constexpr uint64_t kHighUp = 3932160ULL;  // 3.75 MiB (256B-aligned) -> 7.50 MiB/exp
+      constexpr uint64_t kHighDn = 3932160ULL;
+      constexpr uint64_t kHighPair = kHighUp + kHighDn;
+      constexpr int kLowLayers = 16;
+      constexpr int kHighLayers = 20;
+      constexpr int kLayers = kLowLayers + kHighLayers;  // 36 MoE layers
+
+      // 72A: 9x V100 (4 NVLink + 2 PCIeAux + 3 RemoteAux [16:16:32]) asymmetric layer profile.
+      {
+        constexpr int kNv = 4;
+        constexpr int kAux = 2;
+        constexpr int kW = kNv + kAux;
+        const int shards[kW] = {20, 20, 20, 20, 24, 24};  // 128 exps/layer = 4,608 total experts
+        std::vector<M5PlacementExpert> exps;
+        exps.reserve(static_cast<size_t>(kLayers * 128));
+        for (int l = 0; l < kLayers; ++l) {
+          const bool is_low = (l < kLowLayers);
+          int ge = 0;
+          for (int r = 0; r < kW; ++r) {
+            for (int le = 0; le < shards[r]; ++le, ++ge) {
+              M5PlacementExpert e{};
+              e.rank = r;
+              e.layer = l;
+              e.local_exp = le;
+              e.global_exp = ge;
+              e.exp_ff = is_low ? 1024 : 3584;
+              e.up_bytes = is_low ? kLowUp : kHighUp;
+              e.dn_bytes = is_low ? kLowDn : kHighDn;
+              e.prior_pop = 1.0f;
+              exps.push_back(e);
+            }
+          }
+        }
+
+        // 72A-1: Over-budget PCIeAux (2800 MiB packed vs 2650 MiB safe) + spare epyc2 slack (16:16:32).
+        {
+          std::vector<uint64_t> loc_plan = {
+              1950ULL * kMiB, 1950ULL * kMiB, 1950ULL * kMiB, 1950ULL * kMiB,
+              2800ULL * kMiB, 2800ULL * kMiB};
+          std::vector<uint64_t> safe_bud = {
+              1950ULL * kMiB, 1950ULL * kMiB, 1950ULL * kMiB, 1950ULL * kMiB,
+              2650ULL * kMiB, 2650ULL * kMiB};
+          std::vector<uint64_t> wk_bud = {3000ULL * kMiB, 3000ULL * kMiB, 6000ULL * kMiB};
+          M5ThreeTierPlan pl = plan_m5_3tier_experts(exps, loc_plan, loc_plan, 0.0, wk_bud);
+          check(pl.all_vram_2server && pl.local_ram_count == 0u && pl.remote_vram_count > 0u,
+                "PASS 72A-1: initial asymmetric 4+2+3 plan is 100% 2-server all-VRAM");
+          uint32_t init_rem_low = 0u;
+          for (size_t i = 0; i < exps.size(); ++i) {
+            if (pl.tier[i] == M5ExpertTier::RemoteAux && exps[i].layer < kLowLayers) ++init_rem_low;
+          }
+          check(init_rem_low == 0u,
+                "PASS 72A-1: initial byte-density placement packs all small lower layers locally (0 remote)");
+          const double j_before =
+              evaluate_m5_3tier_crit_path_cost(exps, pl, wk_bud, kNv, kAux, 3.5, nullptr);
+          const uint64_t tot_bytes = pl.local_vram_bytes + pl.remote_vram_bytes;
+          const uint32_t tot_cnt = pl.local_vram_count + pl.remote_vram_count;
+          std::vector<int32_t> reassigned;
+          const M5RemoteRebalanceStats st = rebalance_m5_3tier_remote_first(
+              exps, pl, wk_bud, kNv, kAux, 0.985, 0.58, 3.5, &safe_bud, &reassigned, 360u);
+          const double j_after =
+              evaluate_m5_3tier_crit_path_cost(exps, pl, wk_bud, kNv, kAux, 3.5, &reassigned);
+          check(std::fabs(st.crit_path_before - j_before) <= 1.0 &&
+                    std::fabs(st.crit_path_after - j_after) <= 1.0,
+                "PASS 72A-1: stats crit_path_{before,after} match evaluate_m5_3tier_crit_path_cost()");
+          check(st.moved_overbudget > 0u && st.moved_from_nv > 0u && st.swapped_cross_layer > 0u,
+                "PASS 72A-1: Step 0 relief, Step 1 NVLink drain, and Step 3 cross-layer swaps all execute");
+          check(st.crit_path_after <= 0.72 * st.crit_path_before,
+                "PASS 72A-1: 3-tier per-layer critical-path equalizer cuts J by >= 28% on asymmetric 422B profile");
+          check(pl.all_vram_2server && pl.local_ram_count == 0u &&
+                    pl.local_vram_bytes + pl.remote_vram_bytes == tot_bytes &&
+                    pl.local_vram_count + pl.remote_vram_count == tot_cnt,
+                "PASS 72A-1: preserves 100% 2-server all-VRAM and exact expert/byte conservation");
+
+          std::vector<uint64_t> final_loc(kW, 0ULL);
+          std::vector<uint64_t> wk_used(3, 0ULL);
+          uint32_t rem_low = 0u, rem_high = 0u, live_chk = 0u;
+          for (size_t i = 0; i < exps.size(); ++i) {
+            if (pl.tier[i] == M5ExpertTier::LocalVram) {
+              const int dst = (reassigned[i] >= 0) ? reassigned[i] : exps[i].rank;
+              check(dst >= 0 && dst < kW, "PASS 72A-1: valid final local rank");
+              final_loc[static_cast<size_t>(dst)] += exps[i].pair_bytes();
+              ++live_chk;
+            } else if (pl.tier[i] == M5ExpertTier::RemoteAux) {
+              check(reassigned[i] == -1, "PASS 72A-1: RemoteAux expert never locally reassigned");
+              check(pl.remote_gpu[i] >= 0 && pl.remote_gpu[i] < 3, "PASS 72A-1: valid remote GPU index");
+              wk_used[static_cast<size_t>(pl.remote_gpu[i])] += exps[i].aligned_pair_bytes();
+              if (exps[i].layer < kLowLayers) ++rem_low;
+              else ++rem_high;
+              ++live_chk;
+            }
+          }
+          check(live_chk == exps.size(), "PASS 72A-1: exact live expert conservation");
+          check(rem_low > 200u && rem_high > 200u,
+                "PASS 72A-1: equalized RemoteAux spans both small lower layers and large upper layers");
+          for (int r = 0; r < kW; ++r) {
+            check(final_loc[static_cast<size_t>(r)] <= safe_bud[static_cast<size_t>(r)],
+                  "PASS 72A-1: every local rank stays strictly within safe post-workspace budget");
+          }
+          for (size_t g = 0; g < 3; ++g) {
+            check(wk_used[g] <= wk_bud[g], "PASS 72A-1: every worker GPU stays strictly within VRAM budget");
+          }
+        }
+
+        // 72A-2: Zero-slack stress test (worker GPUs 100% full at entry -> Step 3 alone must equalize!).
+        {
+          std::vector<uint64_t> loc_bud = {
+              1950ULL * kMiB, 1950ULL * kMiB, 1950ULL * kMiB, 1950ULL * kMiB,
+              2650ULL * kMiB, 2650ULL * kMiB};
+          std::vector<uint64_t> wk_init = {3000ULL * kMiB, 3000ULL * kMiB, 6000ULL * kMiB};
+          M5ThreeTierPlan pl = plan_m5_3tier_experts(exps, loc_bud, loc_bud, 0.0, wk_init);
+          check(pl.all_vram_2server && pl.local_ram_count == 0u,
+                "PASS 72A-2: initial zero-slack plan is 100% 2-server all-VRAM");
+          std::vector<uint64_t> wk_exact(3, 0ULL);
+          for (size_t i = 0; i < exps.size(); ++i) {
+            if (pl.tier[i] == M5ExpertTier::RemoteAux) {
+              wk_exact[static_cast<size_t>(pl.remote_gpu[i])] += exps[i].aligned_pair_bytes();
+            }
+          }
+          const uint64_t tot_bytes = pl.local_vram_bytes + pl.remote_vram_bytes;
+          const M5RemoteRebalanceStats st = rebalance_m5_3tier_remote_first(
+              exps, pl, wk_exact, kNv, kAux, 1.0, 0.58, 3.5, &loc_bud, nullptr, 0u);
+          check(st.moved_count == 0u && st.swapped_cross_layer > 0u,
+                "PASS 72A-2: zero-slack case runs pure Step 3 cross-layer swaps with 0 one-way drains");
+          check(st.crit_path_after <= 0.80 * st.crit_path_before,
+                "PASS 72A-2: pure zero-net-VRAM cross-layer swaps cut J by >= 20% even with 0 worker slack");
+          check(pl.all_vram_2server && pl.local_ram_count == 0u &&
+                    pl.local_vram_bytes + pl.remote_vram_bytes == tot_bytes,
+                "PASS 72A-2: preserves 100% all-VRAM and exact byte conservation");
+          std::vector<uint64_t> final_loc(kW, 0ULL);
+          std::vector<uint64_t> wk_used(3, 0ULL);
+          uint32_t rem_low = 0u;
+          for (size_t i = 0; i < exps.size(); ++i) {
+            if (pl.tier[i] == M5ExpertTier::LocalVram) {
+              final_loc[static_cast<size_t>(exps[i].rank)] += exps[i].pair_bytes();
+            } else if (pl.tier[i] == M5ExpertTier::RemoteAux) {
+              wk_used[static_cast<size_t>(pl.remote_gpu[i])] += exps[i].aligned_pair_bytes();
+              if (exps[i].layer < kLowLayers) ++rem_low;
+            }
+          }
+          check(rem_low > 100u, "PASS 72A-2: zero-slack swaps move small lower-layer experts into RemoteAux");
+          for (int r = 0; r < kW; ++r) {
+            check(final_loc[static_cast<size_t>(r)] <= loc_bud[static_cast<size_t>(r)],
+                  "PASS 72A-2: zero-slack swaps never exceed any local rank VRAM budget");
+          }
+          for (size_t g = 0; g < 3; ++g) {
+            check(wk_used[g] <= wk_exact[g],
+                  "PASS 72A-2: zero-slack swaps never exceed exact worker GPU VRAM budgets");
+          }
+        }
+      }
+
+      // 72B: 4x V100 single-server host-spill offload Byte-Density (Hit / Byte) planner.
+      {
+        constexpr int kLocalPerLayer = 128;  // 512 / 4 GPUs = 128 experts per rank per layer
+        std::vector<M5LocalOffloadItem> items;
+        items.reserve(static_cast<size_t>(kLayers * kLocalPerLayer));
+        uint64_t total_model_bytes = 0ULL;
+        for (int l = 0; l < kLayers; ++l) {
+          const uint64_t pb = (l < kLowLayers) ? kLowPair : kHighPair;
+          for (int le = 0; le < kLocalPerLayer; ++le) {
+            M5LocalOffloadItem it{};
+            it.layer_idx = l;
+            it.local_exp = le;
+            it.pair_bytes = pb;
+            it.prior_pop = 1.0f;
+            items.push_back(it);
+            total_model_bytes += pb;
+          }
+        }
+
+        // 72B-1: 10,000 MiB (~42% of 23,808 MiB) with 18% dynamic S3 cache -> 8,200 MiB static + 1,800 MiB dyn.
+        {
+          const uint64_t bud = 10000ULL * kMiB;
+          const M5LocalOffloadPlan op = plan_m5_local_offload_by_byte_density(items, kLayers, bud, 0.18);
+          uint32_t low_picked = 0u, high_picked = 0u;
+          for (size_t i = 0; i < items.size(); ++i) {
+            if (!op.static_pick[i]) continue;
+            if (items[i].layer_idx < kLowLayers) ++low_picked;
+            else ++high_picked;
+          }
+          check(low_picked == static_cast<uint32_t>(kLowLayers * kLocalPerLayer),
+                "PASS 72B-1: Byte-Density packs 100% of small lower-layer experts into VRAM first");
+          check(high_picked == 478u && op.static_count == low_picked + high_picked,
+                "PASS 72B-1: remaining static budget fills exact 478 upper-layer experts");
+          check(op.static_used_bytes <= 8200ULL * kMiB &&
+                    op.static_used_bytes + op.dyn_total_budget == bud,
+                "PASS 72B-1: static + dynamic budgets strictly conserve total VRAM budget");
+          const double uniform_hit = static_cast<double>(8200ULL * kMiB) / static_cast<double>(total_model_bytes);
+          check(op.expected_static_hit_rate > uniform_hit + 0.20,
+                "PASS 72B-1: Byte-Density strictly increases VRAM hit rate by > +20 pp (+59% rel) vs uniform");
+          uint64_t sum_dyn = 0ULL;
+          for (int l = 0; l < kLayers; ++l) {
+            sum_dyn += op.layer_dyn_budget[static_cast<size_t>(l)];
+            if (l < kLowLayers) {
+              check(op.layer_dyn_budget[static_cast<size_t>(l)] == 0ULL,
+                    "PASS 72B-1: 100%-resident lower layers receive 0 wasted dynamic cache budget");
+            } else {
+              check(op.layer_dyn_budget[static_cast<size_t>(l)] > 0ULL,
+                    "PASS 72B-1: offloaded upper layers receive positive dynamic S3 cache budget");
+            }
+          }
+          check(sum_dyn <= op.dyn_total_budget && sum_dyn + 1024ULL >= op.dyn_total_budget,
+                "PASS 72B-1: layer dynamic budgets sum cleanly to dyn_total_budget");
+        }
+
+        // 72B-2: Tighter budget (3,600 MiB, 25% dyn) so BOTH lower & upper layers spill; verify dynamic cache
+        // gives higher budget-per-offloaded-byte to higher-density lower layers and never exceeds off_bytes[l].
+        {
+          const uint64_t bud = 3600ULL * kMiB;
+          const M5LocalOffloadPlan op = plan_m5_local_offload_by_byte_density(items, kLayers, bud, 0.25);
+          check(op.static_count == 1200u, "PASS 72B-2: 2,700 MiB static packs exact 1,200 lower-layer experts");
+          std::vector<uint64_t> off_b(static_cast<size_t>(kLayers), 0ULL);
+          for (size_t i = 0; i < items.size(); ++i) {
+            if (!op.static_pick[i]) off_b[static_cast<size_t>(items[i].layer_idx)] += items[i].pair_bytes;
+          }
+          uint64_t sum_dyn = 0ULL;
+          for (int l = 0; l < kLayers; ++l) {
+            const size_t lu = static_cast<size_t>(l);
+            check(op.layer_dyn_budget[lu] <= off_b[lu],
+                  "PASS 72B-2: no layer dynamic budget exceeds its own offloaded bytes");
+            sum_dyn += op.layer_dyn_budget[lu];
+          }
+          check(sum_dyn <= op.dyn_total_budget, "PASS 72B-2: total dynamic budget stays within cap");
+          const double low_ratio =
+              static_cast<double>(op.layer_dyn_budget[10]) / static_cast<double>(off_b[10]);
+          const double high_ratio =
+              static_cast<double>(op.layer_dyn_budget[16]) / static_cast<double>(off_b[16]);
+          check(low_ratio > 5.0 * high_ratio,
+                "PASS 72B-2: offloaded lower layers receive strictly higher dynamic budget per byte than upper layers");
+        }
+
+        // 72B-3: Router prior interaction (hot upper expert beats cold lower expert) + All-VRAM fast path.
+        {
+          std::vector<M5LocalOffloadItem> mix = {
+              {0, 0, kLowPair, 0.5f},    // density = 0.222 / MiB
+              {1, 0, kHighPair, 10.0f},  // density = 1.333 / MiB (must win!)
+              {0, 1, kLowPair, 1.0f},    // density = 0.444 / MiB
+          };
+          const M5LocalOffloadPlan op_mix =
+              plan_m5_local_offload_by_byte_density(mix, 2, kHighPair + kLowPair, 0.0);
+          check(op_mix.static_pick[1] == 1u && op_mix.static_pick[2] == 1u && op_mix.static_pick[0] == 0u,
+                "PASS 72B-3: true Hit/Byte priority picks hot upper expert over cold smaller lower expert");
+
+          const M5LocalOffloadPlan op_all =
+              plan_m5_local_offload_by_byte_density(items, kLayers, total_model_bytes, 0.18);
+          check(op_all.static_count == op_all.live_count && op_all.dyn_total_budget == 0ULL &&
+                    op_all.expected_static_hit_rate == 1.0,
+                "PASS 72B-3: All-VRAM fast path packs 100% statically with 0 dynamic carve-out");
+        }
+      }
+
+      std::puts("PASS 72 Mistral 5 Flash asymmetric byte-density offload & 3-tier critical-path equalizer verified");
+    }
     std::puts("ALL_PLAN_FIXTURE_PASS: host ledger, planner, registry, and configuration checks verified");
     return 0;
   } catch (const std::exception& e) { std::fprintf(stderr, "FAIL %s\n", e.what()); return 1; }
