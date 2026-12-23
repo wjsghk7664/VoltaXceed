@@ -14128,18 +14128,24 @@ int main(int argc, char** argv) {
         check(m5_vtq_nm_down_exp_bytes(50, 0, 1536) == 0ULL &&
                   m5_vtq_nm_down_exp_bytes(50, 100, 1536) == 0ULL &&
                   m5_vtq_nm_choose_ks(4096, 24, false, true) == 1 &&
+                  m5_vtq_nm_choose_ks(7168, 48, true, true, true) == 56 &&
+                  m5_vtq_nm_choose_ks(7168, 56, true, true, true) == 48 &&
                   m5_vtq_nm_choose_ks(4096, 8, true, true) == 32 &&
-                  m5_vtq_nm_choose_ks(4096, 16, true, true) == 20 &&
-                  m5_vtq_nm_choose_ks(4096, 24, true, true) == 10 &&
+                  m5_vtq_nm_choose_ks(4096, 16, true, true) == 32 &&
+                  m5_vtq_nm_choose_ks(4096, 24, true, true) == 16 &&
                   m5_vtq_nm_choose_ks(4096, 48, true, true, true) == 32 &&
-                  m5_vtq_nm_choose_ks(4096, 64, true, true, true) == 20 &&
+                  m5_vtq_nm_choose_ks(4096, 64, true, true, true) == 32 &&
                   m5_vtq_nm_choose_ks(3584, 48, true, true, true) == 20 &&
                   m5_vtq_nm_choose_ks(1024, 24, true, true) == 5 &&
                   m5_vtq_nm_choose_ks(4096, 128, true, false) == 1 &&
-                  m5_vtq_nm_choose_ks(4096, 8, true, false) == 10 &&
-                  m5_vtq_nm_choose_ks(4096, 16, true, false) == 5 &&
-                  m5_vtq_nm_choose_ks(4096, 32, true, false) == 2,
-              "PASS 75A: VTQ_NM byte-size guards and NM_QP Split-N KS policy (incl. CUDA-Graph device_counted) verified");
+                  m5_vtq_nm_choose_ks(4096, 8, true, false) == 16 &&
+                  m5_vtq_nm_choose_ks(4096, 16, true, false) == 8 &&
+                  m5_vtq_nm_choose_ks(4096, 32, true, false) == 4 &&
+                  m5_vtq_nm_choose_ks(4096, 64, true, false) == 2 &&
+                  m5_vtq_nm_choose_ks(3584, 8, true, false) == 10 &&
+                  m5_vtq_nm_choose_ks(3584, 16, true, false) == 5 &&
+                  m5_vtq_nm_choose_ks(3584, 32, true, false) == 2,
+              "PASS 75A: VTQ_NM byte-size guards and NM_QP Split-N KS policy (incl. Wave 6C-2.3 ks=56/48 & HMMA hot/cold) verified");
 
         // 75D: Load-time NM_QP SoA-per-row layout exact 0 B overhead + bit-exact host pack/unpack round-trip
         //      across ALL 6 tiers T2..T5 and nb_out in {3, 6 (D_lat=768), 12 (D_lat=1536)}!

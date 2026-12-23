@@ -2521,10 +2521,9 @@ int run_m5_synthetic_kcheck(int device) {
                       nm_cb_us, (nm_cb_us > 0.0) ? (om_f16_down_us / nm_cb_us) : 0.0);
         }
 
-        // Realistic 422B CUDA-Graph decode shape: ng_active=6 (d_counts[0]=6) inside ng_max=48, ff=7168, D_lat=1536!
+        // Realistic 422B CUDA-Graph decode shape: ng_active=6 (d_counts[0]=6) inside ng_max=48 (ks=56) & ng_max=56 (ks=48), ff=7168!
         {
           constexpr int k422Ng = 6;
-          constexpr int k422NgMax = 48;
           constexpr int k422Ff = 7168;
           const size_t e422_b = static_cast<size_t>(k422Ff) * (kBDLat >> 7) * 50ULL;
           int32_t* d_cnt422 = nullptr;
@@ -2536,8 +2535,8 @@ int run_m5_synthetic_kcheck(int device) {
             }
             (void)cudaMemcpy(d_bptrs, p422.data(), k422Ng * sizeof(uint64_t), cudaMemcpyHostToDevice);
             (void)cudaMemcpy(d_bptrs_nm, p422_nm.data(), k422Ng * sizeof(uint64_t), cudaMemcpyHostToDevice);
-            std::printf("  [bench] 422B CUDA-Graph Decode (ng_act=%d / ng_max=%d, ff=%d, D_lat=%d, VTQ_T3, 50%% zeros):\n",
-                        k422Ng, k422NgMax, k422Ff, kBDLat);
+            std::printf("  [bench] 422B CUDA-Graph Decode (ng_act=%d, ff=%d, D_lat=%d, gy<=16, VTQ_T3, 50%% zeros):\n",
+                        k422Ng, k422Ff, kBDLat);
             const int g_ncs[3] = {1, 2, 6};
             for (int nc : g_ncs) {
               const int ncells = k422Ng * nc;
@@ -2553,27 +2552,123 @@ int run_m5_synthetic_kcheck(int device) {
               const bool om_df = (nc <= 2);
               const double om_tot = time_us([&]() {
                 kern::launch_m5_moe_vtq_relu2_quant_act(d_bh, d_bhq, ncells, k422Ff, kClampC, nullptr, d_cnt422);
-                kern::launch_m5_moe_vtq_down(kBVt, k422NgMax, k422Ff, kBDLat, false, true,
+                kern::launch_m5_moe_vtq_down(kBVt, 48, k422Ff, kBDLat, false, true,
                                              d_bptrs, d_bstarts, d_bcrow, d_bcw, d_bhq, d_bz, nullptr, d_cnt422, om_df);
               });
-              const double nm_ks32 = time_us([&]() {
-                kern::launch_m5_moe_vtq_nm_down(kBVt, k422NgMax, k422Ff, kBDLat, kClampC, true,
+              const double nm_ks56 = time_us([&]() {
+                kern::launch_m5_moe_vtq_nm_down(kBVt, 48, k422Ff, kBDLat, kClampC, true,
+                                                d_bptrs_nm, d_bstarts, d_bcrow, d_bcw, d_bh, d_bz, nullptr, d_cnt422, true);
+              });
+              const double nm_ks48 = time_us([&]() {
+                kern::launch_m5_moe_vtq_nm_down(kBVt, 56, k422Ff, kBDLat, kClampC, true,
                                                 d_bptrs_nm, d_bstarts, d_bcrow, d_bcw, d_bh, d_bz, nullptr, d_cnt422, true);
               });
               const double nm_hmma = (nc >= 4) ? time_us([&]() {
-                kern::launch_m5_moe_vtq_nm_down(kBVt, k422NgMax, k422Ff, kBDLat, kClampC, true,
+                kern::launch_m5_moe_vtq_nm_down(kBVt, 48, k422Ff, kBDLat, kClampC, true,
                                                 d_bptrs_nm, d_bstarts, d_bcrow, d_bcw, d_bh, d_bz, nullptr, d_cnt422, false);
               }) : 0.0;
-              std::printf("    422B cnt=%d: OM_tot=%6.1f us | NM_dec(ks=32)=%6.1f us (%.2fx)%s\n",
-                          nc, om_tot, nm_ks32, om_tot / nm_ks32,
-                          (nc >= 4) ? " [see HMMA below]" : "");
+              std::printf("    422B cnt=%d: OM_tot=%6.1f us | ks=56:%6.1f us (%.2fx) | ks=48:%6.1f us (%.2fx)%s\n",
+                          nc, om_tot, nm_ks56, om_tot / nm_ks56, nm_ks48, om_tot / nm_ks48,
+                          (nc >= 4) ? "" : "");
               if (nc >= 4) {
-                std::printf("    422B cnt=%d: NM_HMMA(d_counts)=%6.1f us (%.2fx vs OM_tot)\n",
+                std::printf("    422B cnt=%d: NM_HMMA(d_counts,ks=8)=%6.1f us (%.2fx vs OM_tot)\n",
                             nc, nm_hmma, om_tot / nm_hmma);
               }
             }
             (void)cudaFree(d_cnt422);
           }
+        }
+
+        // Realistic Mixed Hot+Cold Prefill Bench (48 cold @ nc=8 + 4 hot @ nc=96, ff=3584) + nc=96/192 crossover!
+        {
+          constexpr int kMC = 48;
+          constexpr int kMH = 4;
+          constexpr int kMT = kMC + kMH;  // 52 experts
+          constexpr int kMCell = kMC * 8 + kMH * 96;  // exact 768 == kMaxCells!
+          uint64_t *d_mp = nullptr, *d_mp_nm = nullptr;
+          int32_t *d_mst = nullptr;
+          if (cudaMalloc(&d_mp, kMT * sizeof(uint64_t)) == cudaSuccess &&
+              cudaMalloc(&d_mp_nm, kMT * sizeof(uint64_t)) == cudaSuccess &&
+              cudaMalloc(&d_mst, (kMT + 1) * sizeof(int32_t)) == cudaSuccess) {
+            std::vector<uint64_t> mp(kMT), mp_nm(kMT);
+            std::vector<int32_t> mst(kMT + 1, 0), mcr(kMCell);
+            std::vector<float> mcw(kMCell, 0.25f);
+            for (int g = 0; g < kMT; ++g) {
+              mp[g] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(d_slab + static_cast<size_t>(g % kBNg) * exp_bytes));
+              mp_nm[g] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(d_slab_nm + static_cast<size_t>(g % kBNg) * exp_bytes));
+              mst[g + 1] = mst[g] + ((g < kMC) ? 8 : 96);
+            }
+            for (int c = 0; c < kMCell; ++c) mcr[c] = c % kBR;
+            (void)cudaMemcpy(d_mp, mp.data(), kMT * sizeof(uint64_t), cudaMemcpyHostToDevice);
+            (void)cudaMemcpy(d_mp_nm, mp_nm.data(), kMT * sizeof(uint64_t), cudaMemcpyHostToDevice);
+            (void)cudaMemcpy(d_mst, mst.data(), (kMT + 1) * sizeof(int32_t), cudaMemcpyHostToDevice);
+            (void)cudaMemcpy(d_bcrow, mcr.data(), kMCell * sizeof(int32_t), cudaMemcpyHostToDevice);
+            (void)cudaMemcpy(d_bcw, mcw.data(), kMCell * sizeof(float), cudaMemcpyHostToDevice);
+            // 1) Old single-launch (ks=1 across all 52 experts with 4 hot at tail)
+            const double nm_single = time_us([&]() {
+              kern::launch_m5_moe_vtq_nm_down(kBVt, kMT, kBFf, kBDLat, kClampC, true,
+                                              d_mp_nm, d_mst, d_bcrow, d_bcw, d_bh, d_bz, nullptr, nullptr, false);
+            });
+            // 2) Fix 2 split: 4 hot (ks=10) + 48 cold (ks=1/2)
+            const double nm_split = time_us([&]() {
+              kern::launch_m5_moe_vtq_nm_down(kBVt, kMH, kBFf, kBDLat, kClampC, true,
+                                              d_mp_nm + kMC, d_mst + kMC, d_bcrow, d_bcw, d_bh, d_bz, nullptr, nullptr, false);
+              kern::launch_m5_moe_vtq_nm_down(kBVt, kMC, kBFf, kBDLat, kClampC, true,
+                                              d_mp_nm, d_mst, d_bcrow, d_bcw, d_bh, d_bz, nullptr, nullptr, false);
+            });
+            // 3) OM baseline: rot_f16 + 48 cold down_f16 + 4 hot cuBLAS
+            const double om_mix = time_us([&]() {
+              kern::launch_m5_moe_vtq_rot_f16(d_bh, d_bhf16, kMCell, kBFf, true, kClampC, nullptr);
+              kern::launch_m5_moe_vtq_down_f16(kBVt, kMC, kBFf, kBDLat, true,
+                                               d_mp, d_mst, d_bcrow, d_bcw, d_bhf16, d_bz, nullptr);
+              for (int k = kMC; k < kMT; ++k) {
+                const int coff = mst[k];
+                (void)kern::launch_m5_moe_vtq_cublas_down_f16(
+                    &cb, kBVt, reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(mp[k])), kBFf, kBDLat,
+                    d_bhf16 + static_cast<size_t>(coff) * kBFf, kBFf,
+                    d_bcrow + coff, d_bcw + coff, 96, d_bz, nullptr, nullptr);
+              }
+            });
+            // 4) Crossover check: 4 hot experts @ nc=96 & nc=192: NM_HMMA(ks=10) vs NM_cuBLAS
+            const double hot96_hmma = time_us([&]() {
+              kern::launch_m5_moe_vtq_nm_down(kBVt, kMH, kBFf, kBDLat, kClampC, true,
+                                              d_mp_nm + kMC, d_mst + kMC, d_bcrow, d_bcw, d_bh, d_bz, nullptr, nullptr, false);
+            });
+            const double hot96_cb = cb.usable ? time_us([&]() {
+              for (int k = kMC; k < kMT; ++k) {
+                const int coff = mst[k];
+                (void)kern::launch_m5_moe_vtq_nm_cublas_down_f16(
+                    &cb, kBVt, reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(mp_nm[k])), kBFf, kBDLat,
+                    d_bh + static_cast<size_t>(coff) * kBFf, kBFf, kClampC,
+                    d_bcrow + coff, d_bcw + coff, 96, d_bz, nullptr, nullptr);
+              }
+            }) : 0.0;
+            // nc=192 x 4 hot = 768 cells!
+            std::vector<int32_t> mst192(kMH + 1);
+            for (int k = 0; k <= kMH; ++k) mst192[k] = k * 192;
+            (void)cudaMemcpy(d_mst, mst192.data(), (kMH + 1) * sizeof(int32_t), cudaMemcpyHostToDevice);
+            const double hot192_hmma = time_us([&]() {
+              kern::launch_m5_moe_vtq_nm_down(kBVt, kMH, kBFf, kBDLat, kClampC, true,
+                                              d_mp_nm, d_mst, d_bcrow, d_bcw, d_bh, d_bz, nullptr, nullptr, false);
+            });
+            const double hot192_cb = cb.usable ? time_us([&]() {
+              for (int k = 0; k < kMH; ++k) {
+                const int coff = k * 192;
+                (void)kern::launch_m5_moe_vtq_nm_cublas_down_f16(
+                    &cb, kBVt, reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(mp_nm[k])), kBFf, kBDLat,
+                    d_bh + static_cast<size_t>(coff) * kBFf, kBFf, kClampC,
+                    d_bcrow + coff, d_bcw + coff, 192, d_bz, nullptr, nullptr);
+              }
+            }) : 0.0;
+            std::printf("  [bench] Mixed Prefill (48 cold@8 + 4 hot@96, ff=%d): OM_mix=%6.1f us | NM_single=%6.1f us | NM_split=%6.1f us (%.2fx vs single / %.2fx vs OM)\n",
+                        kBFf, om_mix, nm_single, nm_split, nm_single / nm_split, om_mix / nm_split);
+            std::printf("  [bench] Hot Crossover (4 exps, ff=%d): nc=96 HMMA=%6.1f vs cuBLAS=%6.1f (%.2fx) | nc=192 HMMA=%6.1f vs cuBLAS=%6.1f (%.2fx)\n",
+                        kBFf, hot96_hmma, hot96_cb, (hot96_cb > 0.0 ? hot96_cb / hot96_hmma : 0.0),
+                        hot192_hmma, hot192_cb, (hot192_cb > 0.0 ? hot192_cb / hot192_hmma : 0.0));
+          }
+          if (d_mst) (void)cudaFree(d_mst);
+          if (d_mp_nm) (void)cudaFree(d_mp_nm);
+          if (d_mp) (void)cudaFree(d_mp);
         }
       }
       kern::cublas_destroy(cb);

@@ -2345,11 +2345,22 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
         }
         if (m.w_dn_neuron_major) {
           if (nm_cublas_min_nc == 0) {
-            // Default: dispatch ALL sub_ng experts (cold + hot W_up) in ONE batched fused NM_QP HMMA launch!
-            kern::launch_m5_moe_vtq_nm_down(m.vtype_down, sub_ng, lff, D_lat, clamp_c, true,
-                                            Rk.d_exp_ptrs_down, Rk.d_exp_starts,
-                                            Rk.d_exp_cell_row, Rk.d_exp_cell_w,
-                                            Rk.d_exp_h, Rk.d_ar_buf, Rk.stream, nullptr, false, d_g_ff);
+            // Wave 6C-2.3: Split hot (nc>=48, small count -> ks=10..16!) from cold (nc<=32, LPT -> ks=2..4!)
+            // so heavy un-chunked hot experts NEVER stall the tail wave at ks=1!
+            const int n_hot = sub_ng - n_cold_up;
+            if (n_hot > 0) {
+              kern::launch_m5_moe_vtq_nm_down(m.vtype_down, n_hot, lff, D_lat, clamp_c, true,
+                                              Rk.d_exp_ptrs_down + n_cold_up, Rk.d_exp_starts + n_cold_up,
+                                              Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+                                              Rk.d_exp_h, Rk.d_ar_buf, Rk.stream, nullptr, false,
+                                              d_g_ff ? (d_g_ff + n_cold_up) : nullptr);
+            }
+            if (n_cold_up > 0) {
+              kern::launch_m5_moe_vtq_nm_down(m.vtype_down, n_cold_up, lff, D_lat, clamp_c, true,
+                                              Rk.d_exp_ptrs_down, Rk.d_exp_starts,
+                                              Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+                                              Rk.d_exp_h, Rk.d_ar_buf, Rk.stream, nullptr, false, d_g_ff);
+            }
           } else {
             const int n_dn_cold = n_cold_up - n_mid;
             if (n_dn_cold > 0) {
@@ -2579,6 +2590,7 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
         };
         if (s3_vtq_mid.size() > 1) std::sort(s3_vtq_mid.begin(), s3_vtq_mid.end(), lpt_cmp);
         if (use_pf_f16 && s3_vtq_cold.size() > 1) std::sort(s3_vtq_cold.begin(), s3_vtq_cold.end(), lpt_cmp);
+        if (use_pf_f16 && s3_vtq_hot.size() > 1) std::sort(s3_vtq_hot.begin(), s3_vtq_hot.end(), lpt_cmp);
         n_mid = static_cast<int>(s3_vtq_mid.size());
         n_cold_up = n_mid + static_cast<int>(s3_vtq_cold.size());
         out_ng = n_cold_up + static_cast<int>(s3_vtq_hot.size());

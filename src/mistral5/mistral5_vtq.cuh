@@ -2473,7 +2473,9 @@ inline void launch_m5_vtq_nm_down_dispatch_impl(int vtype, int ng_max, int K, in
   const float inv_clamp_c = (clamp_c > 0.0f) ? (1.0f / clamp_c) : 0.0f;
   const int nb_out = M >> 7;
   const int gx = (nb_out + 1) >> 1;
-  const int gy = std::min(ng_max, 128);
+  // Wave 6C-2.3: In CUDA-Graph decode (`d_counts != nullptr`), cap gy <= 16 (grid-stride g_cur handles any >16 spike)
+  // to eliminate 67%+ dead CTAs when ng_max=48..64 while active experts/GPU is ~4..8!
+  const int gy = d_counts ? std::min(ng_max, 16) : std::min(ng_max, 128);
   const int gz = AtomicOut ? std::max(1, ks) : 1;
   const dim3 grid(static_cast<unsigned>(gx), static_cast<unsigned>(gy), static_cast<unsigned>(gz));
   switch (vtype) {
@@ -2533,7 +2535,9 @@ inline void launch_m5_vtq_nm_hmma_dispatch_impl(int vtype, int ng_max, int K, in
   const float inv_clamp_c = (clamp_c > 0.0f) ? (1.0f / clamp_c) : 0.0f;
   const int nb_out = M >> 7;
   const int gx = (nb_out + 1) >> 1;
-  const int gy = std::min(ng_max, 128);
+  // Wave 6C-2.3: In CUDA-Graph decode (`d_counts != nullptr`), cap gy <= 16 (grid-stride g_cur handles any >16 spike)
+  // to eliminate 67%+ dead CTAs when ng_max=48..64 while active experts/GPU is ~4..8!
+  const int gy = d_counts ? std::min(ng_max, 16) : std::min(ng_max, 128);
   const int gz = AtomicOut ? std::max(1, ks) : 1;
   const dim3 grid(static_cast<unsigned>(gx), static_cast<unsigned>(gy), static_cast<unsigned>(gz));
   switch (vtype) {

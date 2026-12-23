@@ -1575,6 +1575,7 @@ bool run_m5_aux_worker(const M5AuxWorkerConfig& cfg, std::string* err) {
               };
               if (mid_items.size() > 1) std::sort(mid_items.begin(), mid_items.end(), lpt_cmp);
               if (use_pf_f16 && cold_items.size() > 1) std::sort(cold_items.begin(), cold_items.end(), lpt_cmp);
+              if (use_pf_f16 && hot_items.size() > 1) std::sort(hot_items.begin(), hot_items.end(), lpt_cmp);
               n_mid = static_cast<int>(mid_items.size());
               n_cold_up = n_mid + static_cast<int>(cold_items.size());
               sub_items.clear();
@@ -1708,10 +1709,21 @@ bool run_m5_aux_worker(const M5AuxWorkerConfig& cfg, std::string* err) {
               }
               if (model.w_dn_neuron_major) {
                 if (nm_cublas_min_nc == 0) {
-                  // Default: dispatch ALL sub_ng experts (cold + hot W_up) in ONE batched fused NM_QP HMMA launch!
-                  kern::launch_m5_moe_vtq_nm_down(lm.vtype_dn, sub_ng, lff, rm.d_lat, model.clamp_c, true,
-                                                  w.d_ptrs_dn, w.d_starts, w.d_cell_row, w.d_cell_w,
-                                                  w.d_exp_h, w.d_z_out, w.stream, nullptr, false, d_g_ff);
+                  // Wave 6C-2.3: Split hot (nc>=48, small count -> ks=10..16!) from cold (nc<=32, LPT -> ks=2..4!)
+                  // so heavy un-chunked hot experts NEVER stall the tail wave at ks=1!
+                  const int n_hot = sub_ng - n_cold_up;
+                  if (n_hot > 0) {
+                    kern::launch_m5_moe_vtq_nm_down(lm.vtype_dn, n_hot, lff, rm.d_lat, model.clamp_c, true,
+                                                    w.d_ptrs_dn + n_cold_up, w.d_starts + n_cold_up,
+                                                    w.d_cell_row, w.d_cell_w,
+                                                    w.d_exp_h, w.d_z_out, w.stream, nullptr, false,
+                                                    d_g_ff ? (d_g_ff + n_cold_up) : nullptr);
+                  }
+                  if (n_cold_up > 0) {
+                    kern::launch_m5_moe_vtq_nm_down(lm.vtype_dn, n_cold_up, lff, rm.d_lat, model.clamp_c, true,
+                                                    w.d_ptrs_dn, w.d_starts, w.d_cell_row, w.d_cell_w,
+                                                    w.d_exp_h, w.d_z_out, w.stream, nullptr, false, d_g_ff);
+                  }
                 } else {
                   const int n_dn_cold = n_cold_up - n_mid;
                   if (n_dn_cold > 0) {
