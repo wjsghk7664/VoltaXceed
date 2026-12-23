@@ -1017,10 +1017,11 @@ int run_m5_synthetic_kcheck(int device) {
     free_dsa();
   }
 
-  // Subtest 10: 16K-scale DSA <8,8> (k_splits=2, kv_len=10240, >2048 zero-score ties) + Sparse HMMA MQA Prefill!
+  // Subtest 10: 16K-scale DSA <8,8> (k_splits=4, R=512 full 3-CTA/SM Volta saturation, 64+ b1_cnt>2048 heavy-tie
+  // rows across distinct buckets + repeated launches to expose any SMEM hist WAR race) + Sparse HMMA MQA Prefill!
   {
-    const char* name = "DsaMqaPrefill16K kv=10240 ks=2";
-    constexpr int R = 32, kPos0 = 10208, kMaxCtx = 10240, kIdxH = 8, kIdxD = 128, kTopK = 2048, kQl = 8;
+    const char* name = "DsaMqaPrefill16K R=512 kv=12800 ks=4";
+    constexpr int R = 512, kPos0 = 12288, kMaxCtx = 12800, kIdxH = 8, kIdxD = 128, kTopK = 2048, kQl = 8;
     auto f16_bits_to_f32 = [](uint16_t h) -> float {
       const uint32_t s = static_cast<uint32_t>(h & 0x8000u) << 16;
       const uint32_t e = (h >> 10) & 0x1Fu;
@@ -1062,8 +1063,15 @@ int run_m5_synthetic_kcheck(int device) {
       h_vm16[i] = host_f32_to_f16(dq(rng));
     }
     for (int r = 0; r < R; ++r) h_pos[static_cast<size_t>(r)] = kPos0 + r;
-    // Row 30: all-zero w_idx -> 10,239 exact 0.0f score ties (forces global b1>2048 fallback & exact [0..2047]!).
-    for (int ih = 0; ih < kIdxH; ++ih) h_wi[30 * kIdxH + ih] = 0.0f;
+    // Force 64 rows (every 8th row: 6, 14, 22, ..., 510) to all-zero w_idx -> >12,288 exact 0.0f ties (b1_cnt > 2048
+    // global fallback across 64 concurrent CTAs -> exposes missing __syncthreads() before hist[] zeroing immediately!)
+    // plus 32 near-zero tiny-weight rows (r % 16 == 3) exercising mixed tie buckets.
+    for (int r = 6; r < R; r += 8) {
+      for (int ih = 0; ih < kIdxH; ++ih) h_wi[static_cast<size_t>(r) * kIdxH + ih] = 0.0f;
+    }
+    for (int r = 3; r < R; r += 16) {
+      for (int ih = 0; ih < kIdxH; ++ih) h_wi[static_cast<size_t>(r) * kIdxH + ih] = 1e-6f;
+    }
 
     float* d_qi = nullptr;
     float* d_wi = nullptr;
@@ -1114,8 +1122,10 @@ int run_m5_synthetic_kcheck(int device) {
            cudaMemset(d_ao, 0xCD, h_qm.size() * sizeof(float)) == cudaSuccess;
     }
     if (ok) {
-      kern::launch_m5_dsa_topk(d_qi, d_wi, d_ik, d_sl, d_ps, R, kMaxCtx, 1, 0, kIdxH, kIdxD, kTopK, false,
-                               d_sc, d_idx, nullptr, false, true, kMaxCtx);
+      for (int rep = 0; rep < 4 && ok; ++rep) {
+        kern::launch_m5_dsa_topk(d_qi, d_wi, d_ik, d_sl, d_ps, R, kMaxCtx, 1, 0, kIdxH, kIdxD, kTopK, false,
+                                 d_sc, d_idx, nullptr, false, true, kMaxCtx);
+      }
       kern::launch_m5_mqa_prefill(d_qm, d_km, d_vm, nullptr, nullptr, d_idx, kTopK, R, kPos0, kQl,
                                   KvMode::F16, d_ao, nullptr);
       ok = (cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess);
@@ -1131,13 +1141,14 @@ int run_m5_synthetic_kcheck(int device) {
     if (ok) {
       for (int r = 0; r < R; ++r) {
         const int kv_len = h_pos[static_cast<size_t>(r)] + 1;
+        const bool is_zero_row = (r >= 6 && ((r - 6) % 8 == 0));
         for (int j = 0; j < kTopK; ++j) {
           const int32_t p = got_idx[static_cast<size_t>(r) * kTopK + static_cast<size_t>(j)];
           if (p < 0 || p >= kv_len) ++bad;
-          if (r == 30 && p != j) ++bad;
+          if (is_zero_row && p != j) ++bad;
         }
       }
-      const int chk_rows[4] = {0, 15, 30, 31};
+      const int chk_rows[4] = {0, 3, 30, 511};
       for (int ci = 0; ci < 4; ++ci) {
         const int t = chk_rows[ci];
         for (int qh = 0; qh < kQl; ++qh) {

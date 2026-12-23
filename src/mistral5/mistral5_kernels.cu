@@ -2592,11 +2592,11 @@ __global__ void __launch_bounds__(256) m5_gdp_wy_prep_kernel(
   } ql_u;                                          // Total SMEM: 45.6 KB (< 48 KB, 2 CTAs/SM on V100!)
   auto& q_h = ql_u.q_h;
   auto& L_sm = ql_u.L_sm;
-  __shared__ float G_tok[kWyM];
-  __shared__ float exp_G[kWyM];
-  __shared__ float inv_exp_G[kWyM];
-  __shared__ float G_sub[kWyC];
-  __shared__ float beta_sm[kWyC];
+  __shared__ volatile float G_tok[kWyM];
+  __shared__ volatile float exp_G[kWyM];
+  __shared__ volatile float inv_exp_G[kWyM];
+  __shared__ volatile float G_sub[kWyC];
+  __shared__ volatile float beta_sm[kWyC];
 
   const int c = static_cast<int>(blockIdx.x);
   const int h = static_cast<int>(blockIdx.y);
@@ -2810,7 +2810,7 @@ __global__ void __launch_bounds__(256) m5_gdp_wy_sweep_dvsplit_kernel(
   __shared__ alignas(16) __half Delta_T_h[8][kWyC];//  0.75 KB
   __shared__ alignas(16) float A_sm[kWyM][kWyC];   //  3.0 KB
   __shared__ alignas(16) float O_inter[kWyM][8];   //  0.5 KB
-  __shared__ float sh_max[8];
+  __shared__ volatile float sh_max[8];
   __shared__ volatile float sh_scale;
 
   const int h = static_cast<int>(blockIdx.x);
@@ -3162,6 +3162,7 @@ __device__ __forceinline__ void m5_dsa_radix_select_tail_global(
   __syncthreads();
   m5_hist_find_bin_desc(hist, 2048, rem1, tid, warp, lane, sh_warp_sum, sh_warp_excl, sh_b2, sh_rem);
   const uint32_t b12 = (b1 << 11) | sh_b2;
+  const int rem2 = sh_rem;
 
   // Pass 3: low 10 bits (9..0) — parallel 256-thread scan!
   for (int i = tid; i < 1024; i += 256) hist[i] = 0u;
@@ -3171,7 +3172,7 @@ __device__ __forceinline__ void m5_dsa_radix_select_tail_global(
     if ((k >> 10) == b12) atomicAdd(&hist[k & 1023u], 1u);
   }
   __syncthreads();
-  m5_hist_find_bin_desc(hist, 1024, sh_rem, tid, warp, lane, sh_warp_sum, sh_warp_excl, sh_b3, sh_rem);
+  m5_hist_find_bin_desc(hist, 1024, rem2, tid, warp, lane, sh_warp_sum, sh_warp_excl, sh_b3, sh_rem);
   if (tid == 0) {
     sh_thresh = (b12 << 10) | sh_b3;
     sh_out_cnt = 0;
@@ -3449,7 +3450,7 @@ __global__ void __launch_bounds__(256) m5_dsa_radix_select_kernel(
   __shared__ int32_t cand_idx[2048];
   __shared__ volatile uint32_t sh_warp_sum[8];
   __shared__ volatile uint32_t sh_warp_excl[8];
-  __shared__ volatile uint32_t sh_b1, sh_b2, sh_b3, sh_thresh;
+  __shared__ volatile uint32_t sh_b1, sh_b1_cnt, sh_b2, sh_b3, sh_thresh;
   __shared__ volatile int sh_rem, sh_out_cnt, sh_eq_cnt, sh_cand_cnt;
   __shared__ volatile int sh_warp_cnt[8];
 
@@ -3470,9 +3471,12 @@ __global__ void __launch_bounds__(256) m5_dsa_radix_select_kernel(
   for (int s = tid; s < kv_len; s += 256) atomicAdd(&hist[__ldg(keys + s) >> 21], 1u);
   __syncthreads();
   m5_hist_find_bin_desc(hist, 2048, topk, tid, warp, lane, sh_warp_sum, sh_warp_excl, sh_b1, sh_rem);
+  if (tid == 0) sh_b1_cnt = hist[sh_b1];
+  __syncthreads();
   const uint32_t b1 = sh_b1;
   const int rem1 = sh_rem;
-  const uint32_t b1_cnt = hist[b1];
+  const uint32_t b1_cnt = sh_b1_cnt;
+  __syncthreads();  // Prevent WAR race: tail_global zeroes hist[] immediately upon entry!
 
   if (b1_cnt > 2048u) {
     m5_dsa_radix_select_tail_global(keys, kv_len, topk, b1, rem1, tid, warp, lane,
@@ -3552,6 +3556,7 @@ __global__ void __launch_bounds__(256) m5_dsa_radix_select_kernel(
   __syncthreads();
   m5_hist_find_bin_desc(hist, 2048, rem1, tid, warp, lane, sh_warp_sum, sh_warp_excl, sh_b2, sh_rem);
   const uint32_t b12 = (b1 << 11) | sh_b2;
+  const int rem2 = sh_rem;
 
   // Pass 3 (100% SMEM): low 10 bits (9..0) over cand_k[0..nc)
   for (int i = tid; i < 1024; i += 256) hist[i] = 0u;
@@ -3561,7 +3566,7 @@ __global__ void __launch_bounds__(256) m5_dsa_radix_select_kernel(
     if ((k >> 10) == b12) atomicAdd(&hist[k & 1023u], 1u);
   }
   __syncthreads();
-  m5_hist_find_bin_desc(hist, 1024, sh_rem, tid, warp, lane, sh_warp_sum, sh_warp_excl, sh_b3, sh_rem);
+  m5_hist_find_bin_desc(hist, 1024, rem2, tid, warp, lane, sh_warp_sum, sh_warp_excl, sh_b3, sh_rem);
   if (tid == 0) sh_thresh = (b12 << 10) | sh_b3;
   __syncthreads();
 
@@ -6978,6 +6983,7 @@ __global__ void __launch_bounds__(256, 2) m5_logits_topk_kernel(
 
   m5_hist_find_bin_desc(hist, 2048, K_req, tid, warp, lane, sh_warp_sum, sh_warp_excl, sh_b1, sh_rem);
   const uint32_t b1 = sh_b1;
+  const int rem1 = sh_rem;
 
   // Pass 2: middle 11 bits (20..10) + fused exact FP64 Z_sum accumulation (ZERO extra HBM reads!).
   for (int i = tid; i < 2048; i += 256) hist[i] = 0u;
@@ -7018,8 +7024,9 @@ __global__ void __launch_bounds__(256, 2) m5_logits_topk_kernel(
   } else {
     __syncthreads();
   }
-  m5_hist_find_bin_desc(hist, 2048, sh_rem, tid, warp, lane, sh_warp_sum, sh_warp_excl, sh_b2, sh_rem);
+  m5_hist_find_bin_desc(hist, 2048, rem1, tid, warp, lane, sh_warp_sum, sh_warp_excl, sh_b2, sh_rem);
   const uint32_t b12 = (b1 << 11) | sh_b2;
+  const int rem2 = sh_rem;
 
   // Pass 3: low 10 bits (9..0)
   for (int i = tid; i < 1024; i += 256) hist[i] = 0u;
@@ -7033,7 +7040,7 @@ __global__ void __launch_bounds__(256, 2) m5_logits_topk_kernel(
     }
   }
   __syncthreads();
-  m5_hist_find_bin_desc(hist, 1024, sh_rem, tid, warp, lane, sh_warp_sum, sh_warp_excl, sh_b3, sh_rem);
+  m5_hist_find_bin_desc(hist, 1024, rem2, tid, warp, lane, sh_warp_sum, sh_warp_excl, sh_b3, sh_rem);
   if (tid == 0) {
     sh_thresh = (b12 << 10) | sh_b3;
     sh_out_cnt = 0;
@@ -7280,6 +7287,7 @@ __global__ void __launch_bounds__(256, 2) m5_logits_topk_stage1_kernel(
 
   m5_hist_find_bin_desc(hist, 2048, K_req, tid, warp, lane, sh_warp_sum, sh_warp_excl, sh_b1, sh_rem);
   const uint32_t b1 = sh_b1;
+  const int rem1 = sh_rem;
 
   for (int i = tid; i < 2048; i += 256) hist[i] = 0u;
   __syncthreads();
@@ -7319,8 +7327,9 @@ __global__ void __launch_bounds__(256, 2) m5_logits_topk_stage1_kernel(
   } else {
     __syncthreads();
   }
-  m5_hist_find_bin_desc(hist, 2048, sh_rem, tid, warp, lane, sh_warp_sum, sh_warp_excl, sh_b2, sh_rem);
+  m5_hist_find_bin_desc(hist, 2048, rem1, tid, warp, lane, sh_warp_sum, sh_warp_excl, sh_b2, sh_rem);
   const uint32_t b12 = (b1 << 11) | sh_b2;
+  const int rem2 = sh_rem;
 
   for (int i = tid; i < 1024; i += 256) hist[i] = 0u;
   __syncthreads();
@@ -7333,7 +7342,7 @@ __global__ void __launch_bounds__(256, 2) m5_logits_topk_stage1_kernel(
     }
   }
   __syncthreads();
-  m5_hist_find_bin_desc(hist, 1024, sh_rem, tid, warp, lane, sh_warp_sum, sh_warp_excl, sh_b3, sh_rem);
+  m5_hist_find_bin_desc(hist, 1024, rem2, tid, warp, lane, sh_warp_sum, sh_warp_excl, sh_b3, sh_rem);
   if (tid == 0) {
     sh_thresh = (b12 << 10) | sh_b3;
     sh_out_cnt = 0;
@@ -7527,6 +7536,7 @@ __global__ void __launch_bounds__(256, 2) m5_logits_topk_stage2_kernel(
   __syncthreads();
   m5_hist_find_bin_desc(hist, 2048, K_req, tid, warp, lane, sh_warp_sum, sh_warp_excl, sh_b1, sh_rem);
   const uint32_t b1 = sh_b1;
+  const int rem1 = sh_rem;
 
   for (int i = tid; i < 2048; i += 256) hist[i] = 0u;
   __syncthreads();
@@ -7539,8 +7549,9 @@ __global__ void __launch_bounds__(256, 2) m5_logits_topk_stage2_kernel(
     }
   }
   __syncthreads();
-  m5_hist_find_bin_desc(hist, 2048, sh_rem, tid, warp, lane, sh_warp_sum, sh_warp_excl, sh_b2, sh_rem);
+  m5_hist_find_bin_desc(hist, 2048, rem1, tid, warp, lane, sh_warp_sum, sh_warp_excl, sh_b2, sh_rem);
   const uint32_t b12 = (b1 << 11) | sh_b2;
+  const int rem2 = sh_rem;
 
   for (int i = tid; i < 1024; i += 256) hist[i] = 0u;
   __syncthreads();
@@ -7553,7 +7564,7 @@ __global__ void __launch_bounds__(256, 2) m5_logits_topk_stage2_kernel(
     }
   }
   __syncthreads();
-  m5_hist_find_bin_desc(hist, 1024, sh_rem, tid, warp, lane, sh_warp_sum, sh_warp_excl, sh_b3, sh_rem);
+  m5_hist_find_bin_desc(hist, 1024, rem2, tid, warp, lane, sh_warp_sum, sh_warp_excl, sh_b3, sh_rem);
   if (tid == 0) {
     sh_thresh = (b12 << 10) | sh_b3;
     sh_out_cnt = 0;

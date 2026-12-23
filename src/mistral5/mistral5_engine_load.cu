@@ -892,8 +892,15 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
       (void)cudaGetLastError();
     }
   }
+  const char* lb_env = std::getenv("CUDA_LAUNCH_BLOCKING");
+  const bool launch_blocking = (lb_env && *lb_env && std::atoi(lb_env) != 0);
   const char* ll8_env = std::getenv("VX_M5_LL8");
-  const bool ll8_want = (ar_w > 1) && !(ll8_env && *ll8_env && std::atoi(ll8_env) == 0);
+  const bool ll8_want = (ar_w > 1) && !launch_blocking && !(ll8_env && *ll8_env && std::atoi(ll8_env) == 0);
+  if (launch_blocking && (ar_w > 1 || ep_aux)) {
+    std::fprintf(stderr,
+                 "mistral5: note: CUDA_LAUNCH_BLOCKING=1 detected on multi-GPU; disabling spin-wait LL8/LL16 "
+                 "collectives & multi-GPU CUDA graphs (using event-synchronized P2P/eager paths)\n");
+  }
   if (ll8_want) {
     ll8_stride = static_cast<size_t>(kLl8MaxRows) * static_cast<size_t>(D_lat + D);
     const size_t ring_bytes = 4ULL * static_cast<size_t>(ar_w) * ll8_stride * sizeof(uint2);
@@ -1325,7 +1332,7 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
   }
   const bool graph_want = (parse_m5_tristate_env("VX_M5_GRAPH", std::getenv("VX_M5_GRAPH")) != M5TriState::Off);
   const bool seg_graph_want = (parse_m5_tristate_env("VX_M5_SEG_GRAPHS", std::getenv("VX_M5_SEG_GRAPHS")) != M5TriState::Off);
-  const bool stage1_graph_ok = (s1_world() == 1 || ll8_enabled);
+  const bool stage1_graph_ok = (s1_world() == 1 || ll8_enabled) && !(launch_blocking && (W > 1 || ep_aux));
   graphs_enabled = graph_want && all_resident && !trace_on && !prof_on && !vx_profile_on && !cfg.exact_mode && stage1_graph_ok;
   mtp_graphs_enabled =
       graph_want && mtp_all_resident && !trace_on && !prof_on && !cfg.exact_mode && stage1_graph_ok;
@@ -3852,8 +3859,10 @@ void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_by
   }
 
   // Wave 2.1 + 3-Tier Equalizer: post-placement rebalancing on 100% 2-server All-VRAM plans.
-  // Phase 1 drains 4x NVLink LocalMoE FIRST (weighted 3.5x vs PCIeAux) into spare RemoteAux worker VRAM.
-  // Phase 2 equalizes 4x NVLink -> 2x PCIeAux within PCIeAux free VRAM cap (up to VX_M5_RA_NV_TO_AUX_MAX, default 360).
+  // Step 0 drains any local rank exceeding its post-workspace safe budget (d_exp_h/d_exp_hq + 2 MiB slab rounding +
+  //   static tables + runtime workspace) into RemoteAux FIRST to prevent OOM on tightly-packed PCIeAux GPUs.
+  // Step 1 drains 4x NVLink LocalMoE FIRST (weighted 3.5x vs PCIeAux) into remaining spare RemoteAux worker VRAM.
+  // Step 2 equalizes 4x NVLink -> 2x PCIeAux strictly within 0.98 * rebalance_budgets[ar] (up to VX_M5_RA_NV_TO_AUX_MAX).
   // Keeps plan_m5_3tier_experts() / select_best_m5_3tier_shard_plan() 100% untouched.
   std::vector<int32_t> reassigned_rank(trunk_exps.size(), -1);
   std::vector<uint8_t> rank_widened(static_cast<size_t>(W), 0u);
@@ -3865,12 +3874,43 @@ void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_by
       const int v = std::atoi(ev);
       max_nv_to_aux = (v <= 0) ? 0u : static_cast<uint32_t>(std::min(v, 4096));
     }
+    const bool have_local_buds = (static_cast<int>(local_bud_all_vram.size()) == W);
+    std::vector<uint64_t> rebalance_budgets(static_cast<size_t>(W), 0ULL);
+    if (have_local_buds) {
+      for (int r = 0; r < W; ++r) {
+        const size_t ru = static_cast<size_t>(r);
+        const RankCtx& Rk = ranks[ru];
+        uint64_t n_moe_rank = 0ULL;
+        for (int l = Rk.layer_beg; l < Rk.layer_end; ++l) {
+          if (ffn_kinds[static_cast<size_t>(l)] == model::FfnKind::MoE) ++n_moe_rank;
+        }
+        const uint64_t eff_ff = static_cast<uint64_t>(Rk.max_exp_ff > 0 ? Rk.max_exp_ff : std::max(128, exp_ff));
+        const uint64_t cells_cap = static_cast<uint64_t>(std::max(0, Rk.max_cells_cap));
+        // Step 5 allocates 2 slabs/layer (up + down, 2 MiB CUDA VMM rounding each) + 3 static pointer/ff tables
+        // + runtime cuBLASLt/SegGraph scratch. PCIeAux ranks lack dense/KV/DSA/WY cushion, so reserve full
+        // d_exp_h + d_exp_hq + slab/table/runtime headroom (floor 384 MiB/GPU) before Step 1/2 equalization.
+        const uint64_t slab_frag_b = n_moe_rank * 2ULL * (2ULL << 20);
+        const uint64_t static_tbl_b =
+            n_moe_rank * static_cast<uint64_t>(E) * (2ULL * sizeof(uint64_t) + sizeof(int32_t)) + (16ULL << 20);
+        uint64_t post_res_b = slab_frag_b + static_tbl_b + (64ULL << 20);
+        if (Rk.is_ep_aux) {
+          const uint64_t d_exp_h_b = cells_cap * eff_ff * sizeof(float);
+          const uint64_t d_exp_hq_b = cells_cap * (eff_ff >> 7) * sizeof(kern::VtqAct128);
+          post_res_b = std::max<uint64_t>(384ULL << 20,
+                                          d_exp_h_b + d_exp_hq_b + slab_frag_b + static_tbl_b + (128ULL << 20));
+        }
+        const uint64_t phys_post_mtp =
+            m5_post_mtp_budget(phys_bud_per_rank[ru], rank_mtp_b[ru], rank_has_mtp_offload[ru] != 0u);
+        const uint64_t safe_phys = (phys_post_mtp > post_res_b) ? (phys_post_mtp - post_res_b) : 0ULL;
+        rebalance_budgets[ru] = std::min(local_bud_all_vram[ru], safe_phys);
+      }
+    }
     const bool allow_nv_to_aux = (ep_aux && ep_aux_count > 0 && !pp_hybrid && E <= 512 &&
-                                  static_cast<int>(local_bud_all_vram.size()) == W && max_nv_to_aux > 0u);
+                                  have_local_buds && max_nv_to_aux > 0u);
     const M5RemoteRebalanceStats rb_st = rebalance_m5_3tier_remote_first(
         trunk_exps, plan, worker_gpu_budgets, tp_end(), ep_aux ? ep_aux_count : 0,
         0.985, 0.58, 3.5,
-        allow_nv_to_aux ? &local_bud_all_vram : nullptr,
+        have_local_buds ? &rebalance_budgets : nullptr,
         allow_nv_to_aux ? &reassigned_rank : nullptr,
         allow_nv_to_aux ? max_nv_to_aux : 0u);
     if (rb_st.moved_nv_to_aux > 0u) {
@@ -3899,12 +3939,13 @@ void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_by
     }
     if (rb_st.moved_count > 0u || rb_st.moved_nv_to_aux > 0u) {
       std::fprintf(stderr,
-                   "mistral5: 3-tier rebalance moved %u experts (%.2f GB, %u NVLink + %u PCIeAux) -> RemoteAux "
+                   "mistral5: 3-tier rebalance moved %u experts (%.2f GB, %u NVLink + %u PCIeAux, %u over-budget relief) -> RemoteAux "
                    "(%.2f -> %.2f / %.2f GB) and %u experts (%.2f GB) NVLink -> PCIeAux\n",
                    rb_st.moved_count,
                    static_cast<double>(rb_st.moved_bytes) / 1e9,
                    rb_st.moved_from_nv,
                    rb_st.moved_from_aux,
+                   rb_st.moved_overbudget,
                    static_cast<double>(rb_st.remote_bytes_before) / 1e9,
                    static_cast<double>(rb_st.remote_bytes_after) / 1e9,
                    static_cast<double>(rb_st.remote_budget_total) / 1e9,

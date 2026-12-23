@@ -231,6 +231,7 @@ void Mistral5Engine::Impl::mtp_warmup_kv_pairs(const std::vector<int32_t>& token
 
 bool Mistral5Engine::Impl::can_use_segmented_graphs(RunMode mode, int R) const {
   if (!seg_graphs_enabled || pp_hybrid || dflash2_sess != nullptr) return false;
+  if (tp_end() > 1 && !ll8_enabled) return false;
   if (mode != RunMode::Decode && mode != RunMode::Verify) return false;
   if (R <= 0 || R >= 16 || n_moe <= 0) return false;
   if (!remote_all_vram_2server || !remote_aux_active || !remote_aux || !remote_aux->is_ready()) return false;

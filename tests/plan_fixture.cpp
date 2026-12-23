@@ -13301,6 +13301,121 @@ int main(int argc, char** argv) {
         }
       }
 
+      // Case 5: Over-budget PCIeAux rank (simulating 9x V100 post-workspace d_exp_h/slab-frag deficit) alongside heavy
+      // 4x NVLink: Step 0 MUST drain PCIeAux FIRST until <= local_rank_budgets[aux], Step 1 MUST drain remaining
+      // RemoteAux slack from 4x NVLink, and Step 2 MUST NOT push PCIeAux back over budget!
+      {
+        constexpr int kL5 = 4;
+        constexpr uint64_t kE5 = 8ULL * 1024ULL * 1024ULL;
+        std::vector<M5PlacementExpert> ex5;
+        for (int l = 0; l < kL5; ++l) {
+          int ge = 0;
+          for (int r = 0; r < kW; ++r) {
+            const int cnt = (r < kNv) ? 16 : 36;  // 544 total experts
+            for (int le = 0; le < cnt; ++le, ++ge) {
+              M5PlacementExpert e{};
+              e.rank = r;
+              e.layer = l;
+              e.local_exp = le;
+              e.global_exp = ge;
+              e.exp_ff = 2048;
+              e.up_bytes = kE5 / 2;
+              e.dn_bytes = kE5 / 2;
+              e.prior_pop = 1.0f + 0.005f * static_cast<float>(le);
+              ex5.push_back(e);
+            }
+          }
+        }
+        // 5a: Both PCIeAux ranks initially packed to 100 exps > safe post-workspace budget 92 exps (16 over-budget total);
+        // worker GPUs have 3 * floor(72 * 0.985) = 210 cap vs 184 initial remote -> 26 exps slack!
+        // Expect Step 0 = 16 from PCIeAux, Step 1 = 10 from NVLink, Step 2 = 0 (PCIeAux stays <= 92)!
+        std::vector<uint64_t> loc_plan5 = {
+            40ULL * kE5, 40ULL * kE5, 40ULL * kE5, 40ULL * kE5,
+            100ULL * kE5, 100ULL * kE5};
+        std::vector<uint64_t> safe_bud5a = {
+            40ULL * kE5, 40ULL * kE5, 40ULL * kE5, 40ULL * kE5,
+            92ULL * kE5, 92ULL * kE5};
+        std::vector<uint64_t> wk_bud5 = {72ULL * kE5, 72ULL * kE5, 72ULL * kE5};
+        M5ThreeTierPlan pl5a = plan_m5_3tier_experts(ex5, loc_plan5, loc_plan5, 0.0, wk_bud5);
+        check(pl5a.all_vram_2server && pl5a.local_ram_count == 0u && pl5a.remote_vram_count == 184u,
+              "PASS 71 Case 5a: initial 4+2+3 plan packs 360 local + 184 remote");
+        const uint64_t tot_b5 = pl5a.local_vram_bytes + pl5a.remote_vram_bytes;
+        std::vector<int32_t> re5a;
+        const M5RemoteRebalanceStats st5a = rebalance_m5_3tier_remote_first(
+            ex5, pl5a, wk_bud5, kNv, kAux, 0.985, 0.58, 3.5, &safe_bud5a, &re5a, 360u);
+        check(st5a.moved_overbudget == 16u && st5a.moved_from_aux == 16u,
+              "PASS 71 Case 5a: Step 0 relieves both over-budget PCIeAux ranks down to safe budget first");
+        check(st5a.moved_from_nv == 10u && st5a.moved_count == 26u,
+              "PASS 71 Case 5a: Step 1 drains all remaining RemoteAux slack from 4x NVLink");
+        check(st5a.moved_nv_to_aux == 0u && st5a.moved_nv_to_aux_bytes == 0ULL,
+              "PASS 71 Case 5a: Step 2 does not push PCIeAux back over safe budget");
+        check(pl5a.all_vram_2server && pl5a.local_ram_count == 0u &&
+                  pl5a.local_vram_bytes + pl5a.remote_vram_bytes == tot_b5,
+              "PASS 71 Case 5a: preserves 100% 2-server all-VRAM and exact byte conservation");
+        std::vector<uint64_t> final5a(kW, 0ULL);
+        std::vector<uint64_t> wk5a(3, 0ULL);
+        uint32_t live5a = 0u;
+        for (size_t i = 0; i < ex5.size(); ++i) {
+          if (pl5a.tier[i] == M5ExpertTier::LocalVram) {
+            const int dst = (re5a[i] >= 0) ? re5a[i] : ex5[i].rank;
+            final5a[static_cast<size_t>(dst)] += ex5[i].pair_bytes();
+            ++live5a;
+          } else if (pl5a.tier[i] == M5ExpertTier::RemoteAux) {
+            check(re5a[i] == -1, "PASS 71 Case 5a: RemoteAux expert never locally reassigned");
+            wk5a[static_cast<size_t>(pl5a.remote_gpu[i])] += ex5[i].aligned_pair_bytes();
+            ++live5a;
+          }
+        }
+        check(live5a == ex5.size(), "PASS 71 Case 5a: exact expert conservation");
+        for (size_t g = 0; g < 3; ++g) check(wk5a[g] <= wk_bud5[g], "PASS 71 Case 5a: worker GPU within budget");
+        for (int a = 0; a < kAux; ++a) {
+          check(final5a[static_cast<size_t>(kNv + a)] <= safe_bud5a[static_cast<size_t>(kNv + a)],
+                "PASS 71 Case 5a: PCIeAux final bytes strictly <= safe post-workspace budget");
+        }
+        for (int r = 0; r < kNv; ++r) {
+          check(final5a[static_cast<size_t>(r)] < 40ULL * kE5,
+                "PASS 71 Case 5a: every NVLink rank drained by Step 1");
+        }
+
+        // 5b: Step 0 STILL executes when Step 2 is disabled (out_reassigned_rank == nullptr, max_nv_to_aux_moves == 0)
+        // AND even when initial RemoteAux share already meets max_remote_share_frac (safety overrides share heuristic!).
+        M5ThreeTierPlan pl5b = plan_m5_3tier_experts(ex5, loc_plan5, loc_plan5, 0.0, wk_bud5);
+        const M5RemoteRebalanceStats st5b = rebalance_m5_3tier_remote_first(
+            ex5, pl5b, wk_bud5, kNv, kAux, 0.985, 0.30, 3.5, &safe_bud5a, nullptr, 0u);
+        check(st5b.moved_overbudget == 16u && st5b.moved_from_aux == 16u &&
+                  st5b.moved_from_nv == 0u && st5b.moved_nv_to_aux == 0u,
+              "PASS 71 Case 5b: Step 0 relieves over-budget PCIeAux even with Step 2 off and tight share cap");
+
+        // 5c: Asymmetric PCIeAux (aux 0 over budget 100 > 92; aux 1 under budget 100 < 114):
+        // Step 0 relieves aux 0 -> 92, Step 1 drains NVLink, Step 2 moves NVLink -> aux 1 ONLY within 0.98 * 114!
+        std::vector<uint64_t> safe_bud5c = {
+            40ULL * kE5, 40ULL * kE5, 40ULL * kE5, 40ULL * kE5,
+            92ULL * kE5, 114ULL * kE5};
+        M5ThreeTierPlan pl5c = plan_m5_3tier_experts(ex5, loc_plan5, loc_plan5, 0.0, wk_bud5);
+        std::vector<int32_t> re5c;
+        const M5RemoteRebalanceStats st5c = rebalance_m5_3tier_remote_first(
+            ex5, pl5c, wk_bud5, kNv, kAux, 0.985, 0.58, 3.5, &safe_bud5c, &re5c, 20u);
+        check(st5c.moved_overbudget == 8u && st5c.moved_from_aux == 8u && st5c.moved_from_nv == 18u,
+              "PASS 71 Case 5c: Step 0 relieves only over-budget aux 0 (8), Step 1 drains NVLink (18)");
+        check(st5c.moved_nv_to_aux > 0u,
+              "PASS 71 Case 5c: Step 2 still equalizes NVLink -> under-budget aux 1");
+        std::vector<uint64_t> final5c(kW, 0ULL);
+        for (size_t i = 0; i < ex5.size(); ++i) {
+          if (pl5c.tier[i] == M5ExpertTier::LocalVram) {
+            const int dst = (re5c[i] >= 0) ? re5c[i] : ex5[i].rank;
+            if (re5c[i] >= 0) {
+              check(dst == kNv + 1, "PASS 71 Case 5c: Step 2 never assigns into relieved over-budget aux 0");
+            }
+            final5c[static_cast<size_t>(dst)] += ex5[i].pair_bytes();
+          }
+        }
+        check(final5c[static_cast<size_t>(kNv + 0)] <= safe_bud5c[static_cast<size_t>(kNv + 0)],
+              "PASS 71 Case 5c: aux 0 remains <= safe_bud5c[aux0]");
+        check(final5c[static_cast<size_t>(kNv + 1)] <=
+                  static_cast<uint64_t>(static_cast<double>(safe_bud5c[static_cast<size_t>(kNv + 1)]) * 0.98),
+              "PASS 71 Case 5c: aux 1 stays strictly <= 0.98 * safe_bud5c[aux1]");
+      }
+
       std::puts("PASS 71 Mistral 5 Wave 2 NVLink-first RemoteAux compute-load rebalancer verified");
     }
     std::puts("ALL_PLAN_FIXTURE_PASS: host ledger, planner, registry, and configuration checks verified");

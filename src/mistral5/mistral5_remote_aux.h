@@ -413,6 +413,7 @@ struct M5RemoteRebalanceStats {
   uint64_t moved_bytes = 0;
   uint32_t moved_from_aux = 0;
   uint32_t moved_from_nv = 0;
+  uint32_t moved_overbudget = 0;
   uint32_t moved_nv_to_aux = 0;
   uint64_t moved_nv_to_aux_bytes = 0;
   uint64_t remote_bytes_before = 0;
@@ -421,10 +422,13 @@ struct M5RemoteRebalanceStats {
 };
 
 // Post-placement 3-tier compute-load equalizer for 100% 2-server All-VRAM plans (`plan.all_vram_2server && remote_vram_count > 0`):
-// Phase 1: drains overloaded local GPUs (weighted by `nv_load_weight`, default 3.5x on NVLink ranks because live 9x V100
-//   profiling showed LocalMoE [258-277 us/L] is ~2.2x slower than PCIeAux [115-126 us/L] even at 10 GB vs 25 GB) into
-//   unused RemoteAux worker VRAM up to `max_remote_fill_frac * worker_gpu_budgets[g]` (capped at `max_remote_share_frac`).
-// Phase 2 (optional, when `local_rank_budgets` & `out_reassigned_rank` are supplied and `n_aux > 0`): moves up to
+// Step 0 (mandatory over-budget relief, when `local_rank_budgets` is supplied): if any local rank `r` exceeds its
+//   safe post-workspace budget (`loc_used[r] > local_rank_budgets[r]`), drain experts from the most over-budget
+//   rank(s) into spare RemoteAux worker VRAM FIRST (respecting `cap_g[g]`) until `loc_used[r] <= local_rank_budgets[r]`.
+// Step 1 (NVLink bottleneck relief): drains overloaded local GPUs (weighted by `nv_load_weight`, default 3.5x on NVLink
+//   ranks because live 9x V100 profiling showed LocalMoE [258-277 us/L] is ~2.2x slower than PCIeAux [115-126 us/L])
+//   into remaining RemoteAux worker VRAM up to `max_remote_fill_frac * worker_gpu_budgets[g]` (capped at `max_remote_share_frac`).
+// Step 2 (optional, when `local_rank_budgets` & `out_reassigned_rank` are supplied and `n_aux > 0`): moves up to
 //   `max_nv_to_aux_moves` coldest NVLink LocalVram experts to underloaded PCIeAux GPUs strictly within `0.98 * local_rank_budgets[ar]`,
 //   equalizing LocalMoE / RemoteAux / PCIeAux latency while keeping `local_ram_count == 0` and exact expert conservation.
 M5RemoteRebalanceStats rebalance_m5_3tier_remote_first(
