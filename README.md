@@ -1,7 +1,7 @@
 # VoltaXceed
 
 <p align="center">
-  <strong>English</strong> &nbsp;|&nbsp; <a href="README.ko.md">한국어</a>
+  <strong>English</strong> &nbsp;|&nbsp; <a href="README.ko.md">한국어</a> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a>
 </p>
 
 <p align="center">
