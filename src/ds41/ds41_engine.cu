@@ -18771,7 +18771,7 @@ bool Ds41StagePipeline::run_pp_pipelined_prefill(
             return finish_up(false, "P2P record free_ev");
           }
           in_edge.has_free_ev[es] = true;
-          in_edge.free_slots->push(es);
+          in_edge.free_slots->push(int(es));
           return finish_up(true, "P2P consume");
         }
         size_t kv_el = 0, ik_el = 0;
