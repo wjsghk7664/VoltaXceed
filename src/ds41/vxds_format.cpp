@@ -1124,11 +1124,77 @@ bool config_json_allows_ds41_raw_safetensors(const std::filesystem::path& dir) {
   return cfg.json_valid && cfg.identifies_ds41;
 }
 
-// R8 P1-1: For mixed directories (containing a non-DS41 or corrupt `config.json`), only auto-bind `dir`
-// as `out->tokenizer_path` if the co-located tokenizer is positively verified as DS41-compatible!
-// Otherwise leave empty (or `fallback_gguf` for VTQ GGUF) so callers require explicit `--tok-dir DIR`.
+// R11 P1-3: Check whether a directory's actual tokenizer files explicitly belong to a conflicting non-DS41
+// model family (e.g. Llama `<|begin_of_text|>`/`<|eot_id|>`, Qwen `<|im_start|>`/`<|im_end|>`, Gemma, etc.)
+// REGARDLESS of whether `config.json` is absent or claims DS41! Excludes `chat_template` string bodies.
+bool tokenizer_dir_has_non_ds41_conflict(const std::filesystem::path& dir) {
+  std::error_code ec;
+  const auto tok_path = dir / "tokenizer.json";
+  if (!std::filesystem::is_regular_file(tok_path, ec)) return false;
+
+  auto has_non_ds41_special = [](std::string_view s) -> bool {
+    return s.find("<|im_start|>") != std::string_view::npos ||
+           s.find("<|im_end|>") != std::string_view::npos ||
+           s.find("<|begin_of_text|>") != std::string_view::npos ||
+           s.find("<|eot_id|>") != std::string_view::npos ||
+           s.find("<|start_header_id|>") != std::string_view::npos ||
+           s.find("<|end_header_id|>") != std::string_view::npos ||
+           s.find("<start_of_turn>") != std::string_view::npos ||
+           s.find("<end_of_turn>") != std::string_view::npos;
+  };
+
+  try {
+    const std::string raw_t = read_small_file_text(tok_path, 32ULL << 20);
+    const std::string_view sv_t = strip_utf8_bom_sv(raw_t);
+    if (sv_t.empty()) return false;
+    const auto tj = nlohmann::json::parse(sv_t.begin(), sv_t.end());
+    if (!tj.is_object()) return false;
+    // Exported VoltaXceed tokenizer with explicit non-deepseek pre-tokenizer
+    if (tj.contains("pre") && tj["pre"].is_string() && tj.contains("vocab_size") && tj["vocab_size"].is_number_integer() &&
+        (!tj.contains("model") || !tj["model"].is_object())) {
+      const std::string pre = tj["pre"].get<std::string>();
+      const int64_t vsz = tj["vocab_size"].get<int64_t>();
+      return pre != "deepseek-v3" || vsz <= 0 || vsz > Config::kVocabSize;
+    }
+    if (tj.contains("model") && tj["model"].is_object() &&
+        tj["model"].contains("vocab") && tj["model"]["vocab"].is_object()) {
+      int64_t max_id = -1;
+      for (auto it = tj["model"]["vocab"].begin(); it != tj["model"]["vocab"].end(); ++it) {
+        if (it.value().is_number_integer()) {
+          const int64_t id = it.value().get<int64_t>();
+          if (id > max_id) max_id = id;
+        }
+        if (has_non_ds41_special(it.key())) return true;
+      }
+      if (tj.contains("added_tokens") && tj["added_tokens"].is_array()) {
+        for (const auto& a : tj["added_tokens"]) {
+          if (!a.is_object()) continue;
+          if (a.contains("id") && a["id"].is_number_integer()) {
+            const int64_t id = a["id"].get<int64_t>();
+            if (id > max_id) max_id = id;
+          }
+          if (a.contains("content") && a["content"].is_string() &&
+              has_non_ds41_special(a["content"].get<std::string>())) {
+            return true;
+          }
+        }
+      }
+      if (max_id >= 0 && (max_id + 1) > Config::kVocabSize) return true;
+    }
+  } catch (const std::exception&) {
+    return false;
+  }
+  return false;
+}
+
+// R8 P1-1 & R11 P1-3: Auto-bind `dir` as `out->tokenizer_path` ONLY when the tokenizer has no non-DS41
+// special-token conflict (checked UNCONDITIONALLY, even if `config.json` is absent or says DS41!),
+// and for mixed directories (non-DS41 or corrupt `config.json`) require full positive DS41 verification!
 std::filesystem::path resolve_ds41_tokenizer_dir(const std::filesystem::path& dir,
                                                  const std::filesystem::path& fallback = {}) {
+  if (tokenizer_dir_has_non_ds41_conflict(dir)) {
+    return fallback;
+  }
   const Ds41ConfigInspection cfg = inspect_ds41_config_json(dir / "config.json");
   const bool mixed_non_ds41 = cfg.file_exists && (!cfg.json_valid || !cfg.identifies_ds41);
   if (!mixed_non_ds41) {
@@ -1198,8 +1264,10 @@ bool is_ds41_compatible_tokenizer_dir(const std::filesystem::path& dir, std::str
            s.find("<end_of_turn>") != std::string_view::npos;
   };
 
-  // R10 P1-2: `tokenizer_config.json` can reject non-DS41 classes/markers, but NEVER grants positive DS41
-  // identity on its own — positive identity MUST come from the actual `tokenizer.json` vocabulary/added_tokens!
+  // R10 P1-2 & R11 P1-4: Inspect ONLY structured token/class fields in `tokenizer_config.json`
+  // (`tokenizer_class`, `bos_token`, `eos_token`, `pad_token`, `unk_token`, `added_tokens_decoder`),
+  // EXPLICITLY EXCLUDING `chat_template` string bodies so a stale Qwen `chat_template` never rejects
+  // a genuine DS41 HF tokenizer! Positive DS41 identity MUST come from `tokenizer.json` itself.
   const auto tcfg_path = dir / "tokenizer_config.json";
   if (std::filesystem::is_regular_file(tcfg_path, ec)) {
     try {
@@ -1224,10 +1292,34 @@ bool is_ds41_compatible_tokenizer_dir(const std::filesystem::path& dir, std::str
           return false;
         }
       }
-      const std::string dump_tc = tcj.dump();
-      if (has_non_ds41_marker(dump_tc)) {
-        if (reason_out) *reason_out = "non-DS41 special tokens/template detected in tokenizer_config.json";
+      auto field_has_non_ds41 = [&](const nlohmann::json& v) -> bool {
+        if (v.is_string()) return has_non_ds41_marker(v.get<std::string>());
+        if (v.is_object() && v.contains("content") && v["content"].is_string()) {
+          return has_non_ds41_marker(v["content"].get<std::string>());
+        }
         return false;
+      };
+      for (const char* k : {"bos_token", "eos_token", "pad_token", "unk_token"}) {
+        if (tcj.contains(k) && field_has_non_ds41(tcj[k])) {
+          if (reason_out) *reason_out = std::string("non-DS41 special token in tokenizer_config.json field '") + k + "'";
+          return false;
+        }
+      }
+      if (tcj.contains("additional_special_tokens") && tcj["additional_special_tokens"].is_array()) {
+        for (const auto& item : tcj["additional_special_tokens"]) {
+          if (field_has_non_ds41(item)) {
+            if (reason_out) *reason_out = "non-DS41 token in tokenizer_config.json additional_special_tokens";
+            return false;
+          }
+        }
+      }
+      if (tcj.contains("added_tokens_decoder") && tcj["added_tokens_decoder"].is_object()) {
+        for (auto it = tcj["added_tokens_decoder"].begin(); it != tcj["added_tokens_decoder"].end(); ++it) {
+          if (field_has_non_ds41(it.value())) {
+            if (reason_out) *reason_out = "non-DS41 token in tokenizer_config.json added_tokens_decoder";
+            return false;
+          }
+        }
       }
     } catch (const std::exception&) {
       if (reason_out) *reason_out = "invalid JSON in tokenizer_config.json";

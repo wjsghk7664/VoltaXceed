@@ -12481,15 +12481,90 @@ void test_v040_usability_suite() {
     {
       const std::string& html = vx::serve::webui_playground_html();
       check(html.find("deleteChatTransaction") != std::string::npos &&
-                html.find("stripUnpersistedUnsavedTurns") != std::string::npos &&
+                html.find("buildDeletionOnlyFallback") != std::string::npos &&
                 html.find("evacuateForeignEditAndSwitch") != std::string::npos &&
                 html.find("makeRecoveryId") != std::string::npos &&
                 html.find("activeAttachments") != std::string::npos &&
-                html.find("isDraftIdAlive") != std::string::npos,
-            "codex-r10 WebUI structural markers present");
+                html.find("safeInvalidateDraftId") != std::string::npos,
+            "codex-r10/r11 WebUI structural markers present");
     }
 
     fs::remove_all(r10base, ec);
+  }
+
+  // 17. Codex Round 11 regression suite:
+  //     - P1-3: `core.vxds` + stale DeepSeek `tokenizer_config.json` + Llama `<|begin_of_text|>` / `<|eot_id|>`
+  //             `tokenizer.json` with NO `config.json` MUST refuse auto-binding (`tokenizer_path.empty()`)!
+  //     - P1-4: Valid DS41 HF `tokenizer.json` + Qwen `config.json` + stale Qwen `<|im_start|>` INSIDE
+  //             `tokenizer_config.json.chat_template` MUST still approve the DS41 tokenizer AND ignore the stale Qwen template!
+  //     - P1-5: Standard byte-level BPE HF tokenizer WITHOUT single-token `[INST]`/`[/INST]` + `[INST]{{ m.content }}[/INST]`
+  //             template MUST preserve `chat_template` cleanly (NOT drop it causing HTTP 500)!
+  {
+    const fs::path r11base = fs::temp_directory_path() / "vx_r11_regressions";
+    std::error_code ec;
+    fs::remove_all(r11base, ec);
+
+    // 17a. R11 P1-3: Llama tokenizer alongside core.vxds with NO config.json refused!
+    {
+      const fs::path d_nocfg = r11base / "p13_no_cfg_llama_tok";
+      fs::create_directories(d_nocfg, ec);
+      { std::ofstream f(d_nocfg / "core.vxds", std::ios::binary); f << "vxds-core"; }
+      { std::ofstream f(d_nocfg / "tokenizer_config.json", std::ios::binary);
+        f << R"({"bos_token":"<｜begin▁of▁sentence｜>","eos_token":"<｜end▁of▁sentence｜>"})"; }
+      { std::ofstream f(d_nocfg / "tokenizer.json", std::ios::binary);
+        f << R"({"model":{"type":"BPE","vocab":{"a":0,"<|begin_of_text|>":1,"<|eot_id|>":2,"b":3},"merges":[]}})"; }
+
+      vx::ds41::ResolvedDs41Paths rp;
+      std::string err;
+      const vx::ds41::ResolveDs41Options core_only{false, false, false};
+      check(!vx::ds41::is_ds41_compatible_tokenizer_dir(d_nocfg) &&
+                vx::ds41::resolve_deepseek_v41_paths(d_nocfg, &rp, &err, core_only) &&
+                rp.format == vx::ds41::SourceFormat::Vxds &&
+                rp.tokenizer_path.empty(),
+            "codex-r11 P1-3: conflicting Llama tokenizer.json refused even when config.json is absent");
+    }
+
+    // 17b. R11 P1-4: Valid DS41 HF tokenizer + stale Qwen `<|im_start|>` inside tokenizer_config.json.chat_template!
+    {
+      const fs::path d_tcfg_tmpl = r11base / "p14_stale_qwen_in_tcfg_tmpl";
+      fs::create_directories(d_tcfg_tmpl, ec);
+      { std::ofstream f(d_tcfg_tmpl / "core.vxds", std::ios::binary); f << "vxds-core"; }
+      { std::ofstream f(d_tcfg_tmpl / "config.json", std::ios::binary);
+        f << R"({"model_type":"qwen3_moe","bos_token_id":0,"eos_token_id":1})"; }
+      { std::ofstream f(d_tcfg_tmpl / "tokenizer.json", std::ios::binary);
+        f << R"({"model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]},"added_tokens":[{"id":2,"content":"<｜begin▁of▁sentence｜>","special":true},{"id":3,"content":"<｜end▁of▁sentence｜>","special":true}]})"; }
+      { std::ofstream f(d_tcfg_tmpl / "tokenizer_config.json", std::ios::binary);
+        f << R"({"bos_token":"<｜begin▁of▁sentence｜>","eos_token":"<｜end▁of▁sentence｜>","chat_template":"{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}"})"; }
+
+      vx::ds41::ResolvedDs41Paths rp;
+      std::string err;
+      const vx::ds41::ResolveDs41Options core_only{false, false, false};
+      const vx::serve::VocabData v = vx::serve::load_vocab_dir(d_tcfg_tmpl);
+      check(vx::ds41::is_ds41_compatible_tokenizer_dir(d_tcfg_tmpl) &&
+                vx::ds41::resolve_deepseek_v41_paths(d_tcfg_tmpl, &rp, &err, core_only) &&
+                rp.format == vx::ds41::SourceFormat::Vxds &&
+                rp.tokenizer_path == fs::weakly_canonical(d_tcfg_tmpl, ec) &&
+                v.pre == "deepseek-v3" &&
+                v.bos == 2 && v.eos == 3 &&
+                v.chat_template.empty(),
+            "codex-r11 P1-4: stale Qwen chat_template inside tokenizer_config.json does NOT reject valid DS41 tokenizer and is skipped");
+    }
+
+    // 17c. R11 P1-5: Standard byte-level BPE HF tokenizer WITHOUT single-token `[INST]` preserves `[INST]..[/INST]` template!
+    {
+      const fs::path d_inst = r11base / "p15_hf_bpe_inst_tmpl";
+      fs::create_directories(d_inst, ec);
+      { std::ofstream f(d_inst / "tokenizer.json", std::ios::binary);
+        f << R"({"model":{"type":"BPE","vocab":{"a":0,"b":1,"[":2,"]":3},"merges":[]}})"; }
+      { std::ofstream f(d_inst / "chat_template.jinja", std::ios::binary);
+        f << "{% for m in messages %}[INST]{{ m.content }}[/INST]{% endfor %}"; }
+
+      const vx::serve::VocabData v = vx::serve::load_vocab_dir(d_inst);
+      check(v.chat_template == "{% for m in messages %}[INST]{{ m.content }}[/INST]{% endfor %}",
+            "codex-r11 P1-5: standard BPE HF tokenizer preserves [INST]..[/INST] chat_template without requiring single-token [INST]");
+    }
+
+    fs::remove_all(r11base, ec);
   }
 }
 

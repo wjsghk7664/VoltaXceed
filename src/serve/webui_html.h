@@ -343,13 +343,29 @@ function syncSlotsFromExternalPending(){
     activeAttachments = pendingImages.map(u => makeReadySlot(u, activeDraftId));
   }
 }
-function isDraftIdAlive(did){
-  if (!did || invalidatedDraftIds.has(did)) return false;
-  if (activeDraftId === did) return true;
+function isDraftIdReferenced(did, ignoreActive = false){
+  if (!did) return false;
+  if (!ignoreActive && activeDraftId === did) return true;
   for (const d of chatDrafts.values()) if (d && d.draftId === did) return true;
   for (const r of recoveredEdits.values()) if (r && r.draftId === did) return true;
   for (const f of inFlightEditDrafts.values()) if (f && f.draftId === did) return true;
   return false;
+}
+function isDraftIdAlive(did){
+  if (!did || invalidatedDraftIds.has(did)) return false;
+  return isDraftIdReferenced(did, false);
+}
+function safeInvalidateDraftId(did, ignoreActive = false){
+  // R11 P1-2: Unified single-owner draft disposal — NEVER invalidate a `draftId` still owned by
+  // active composer, `chatDrafts`, `recoveredEdits`, or `inFlightEditDrafts`!
+  if (!did) return;
+  if (isDraftIdReferenced(did, ignoreActive)) return;
+  invalidatedDraftIds.add(did);
+}
+function snapshotMatchesDraft(aText, aSlots, aDraftId, aEpoch, bText, bSlotIdsSig, bDraftId, bEpoch){
+  if (aDraftId !== bDraftId || aEpoch !== bEpoch) return false;
+  if ((aText || "") !== (bText || "")) return false;
+  return slotIdsSig(aSlots) === bSlotIdsSig;
 }
 function cloneChatShallow(c){
   return Object.assign({}, c, {
@@ -448,24 +464,18 @@ function reconcileUnsavedTurns(targetChats, delMap, storedChats, ignoreChatId = 
   }
   return dirtyIds;
 }
-function stripUnpersistedUnsavedTurns(candChats, storedChats, ignoreChatId = ""){
-  // R10 P0-3: Build a deletion-only persistence payload excluding still-unpersisted over-quota turns
-  // so deleting a small chat commits its deletion+tombstone even while a large answer stays over quota!
-  const unpersistedIdsByChat = new Map();
-  for (const u of unsavedAssistantTurns.values()){
-    if (ignoreChatId && u.chatId === ignoreChatId) continue;
-    const sc = Array.isArray(storedChats) ? storedChats.find(x => x && x.id === u.chatId) : null;
-    if (sc && Array.isArray(sc.messages) && sc.messages.some(m => m && m.id === u.msg.id)) continue;
-    if (!unpersistedIdsByChat.has(u.chatId)) unpersistedIdsByChat.set(u.chatId, new Set());
-    unpersistedIdsByChat.get(u.chatId).add(u.msg.id);
+function buildDeletionOnlyFallback(latestStored, baseChats, delId, candDel){
+  // R11 P0-1: Build deletion-only fallback strictly from `latestStored` (the last persisted snapshot)
+  // so deleting a small chat while a regenerated answer exceeds quota NEVER erases the previously
+  // persisted answer (e.g. A2)! Apply ONLY deletion of `delId` + tombstone on `latestStored`.
+  const storedList = Array.isArray(latestStored) ? latestStored.map(cloneChatShallow) : [];
+  const filtered = storedList.filter(c => c && c.id !== delId && !isChatDeleted(c.id, c.updatedAt, candDel));
+  // Preserve any brand-new empty chat created only in memory if `filtered` is empty.
+  if (!filtered.length) {
+    const fallbackNew = baseChats.find(x => x && x.id !== delId && (!x.messages || !x.messages.length));
+    filtered.push(fallbackNew ? cloneChatShallow(fallbackNew) : newChatObj());
   }
-  return candChats.map(c => {
-    const dropIds = unpersistedIdsByChat.get(c.id);
-    if (!dropIds || !dropIds.size) return cloneChatShallow(c);
-    return Object.assign({}, c, {
-      messages: c.messages.filter(m => !m || !dropIds.has(m.id)).map(m => Object.assign({}, m))
-    });
-  });
+  return filtered;
 }
 function buildTouchedCandidate(baseChats, dirtyIds){
   return baseChats.map(c => {
@@ -475,31 +485,31 @@ function buildTouchedCandidate(baseChats, dirtyIds){
   });
 }
 function evacuateForeignEditAndSwitch(deadChatId, nextId, skipRender = true){
-  // R10 P0-4: NEVER assign `activeChatId` directly! Evacuate deleted chat's edit draft into `recoveredEdits`
-  // and transition strictly via `switchToChat(nextId, { skipSavePrev: true, skipRender })` so destination
-  // chat's saved edit draft + images are always restored intact!
+  // R10 P0-4 & R11 P0-2: NEVER assign `activeChatId` directly! When the active edited chat is deleted remotely,
+  // convert its evacuated draft into an independent PLAIN draft (`editSpec: null`, `ownerChatId: null`,
+  // `deletedOrigin: true`) so it can be restored & sent cleanly in any chat AND deleting auto-selected `nextId`
+  // NEVER deletes the evacuated draft!
   const hasForeignEdit = Boolean(editingState && editingState.chatId === deadChatId);
   if (hasForeignEdit) {
     const rid = makeRecoveryId();
     const parkedDraftId = activeDraftId;
     const parkedAtts = activeAttachments.slice();
-    const edCopy = Object.assign({}, editingState);
     recoveredEdits.set(rid, {
       recoveryId: rid,
       draftId: parkedDraftId,
-      ownerChatId: nextId,
+      ownerChatId: null,
       deletedOrigin: true,
-      editSpec: edCopy,
+      editSpec: null,
       text: promptEl.value || "",
       attachments: parkedAtts,
-      isPlain: false
+      isPlain: true
     });
     stickyErrorBanner = true;
     const b = $("loadBanner");
     if (b){
       b.textContent = lang === "ko"
-        ? "편집 중인 대화가 다른 탭에서 삭제되었습니다 — 초안을 보존했습니다."
-        : "Edited chat was deleted in another tab — draft preserved.";
+        ? "편집 중인 대화가 다른 탭에서 삭제되었습니다 — 일반 초안으로 보관했습니다."
+        : "Edited chat was deleted in another tab — draft preserved as a plain draft.";
       b.classList.add("show");
     }
   }
@@ -603,8 +613,9 @@ function deleteChatTransaction(delId){
     if (persistMergedChats(cand1, candDel)) {
       committedChats = cand1;
     } else {
-      // Attempt 2: deletion-only fallback (exclude still-unpersisted over-quota turns from disk write).
-      const cand2 = stripUnpersistedUnsavedTurns(afterDelBase, latestStored, delId);
+      // R11 P0-1: Deletion-only fallback strictly from `latestStored` (NEVER from memory where a regenerated
+      // over-quota answer replaced A2!), then re-apply unsaved turns in memory after disk commit succeeds!
+      const cand2 = buildDeletionOnlyFallback(latestStored, baseChats, delId, candDel);
       if (persistMergedChats(cand2, candDel)) {
         const memChats = cand2.map(cloneChatShallow);
         reconcileUnsavedTurns(memChats, candDel, cand2, delId);
@@ -625,14 +636,15 @@ function deleteChatTransaction(delId){
     const deletingEdited = Boolean(editingState && editingState.chatId === delId);
     clearSavedEditForChat(delId);
     const cd = chatDrafts.get(delId);
-    if (cd && cd.draftId) invalidatedDraftIds.add(cd.draftId);
     chatDrafts.delete(delId);
+    if (cd && cd.draftId) safeInvalidateDraftId(cd.draftId);
     clearUnsavedTurnsForChat(delId);
     chats = committedChats;
     deletedTombstones = candDel;
     if (deletingActive) {
-      invalidatedDraftIds.add(activeDraftId);
+      const deadActiveDid = activeDraftId;
       switchToChat(chats[0].id, { skipSavePrev: true, explicitCancelPrev: deletingEdited, skipRender: true });
+      safeInvalidateDraftId(deadActiveDid);
     } else if (deletingEdited) {
       clearEditMode(true, true);
     }
@@ -766,34 +778,65 @@ function commitEditStreamResult(editCommit, spec, msgSnapshot){
     chats = candChats;
     deletedTombstones = baseDeleted;
     ensureActiveChatExists(true);
-    return { ok: true };
+    // R11 P1-1: Rebind any parked recovered edit drafts targeting the just-replaced `(ce.chatId, ce.msgId)`
+    // onto the newly committed user message ID and tail (`[msgSnapshot.id]`), so restoring & sending `v2`
+    // after `v1` succeeds locally works seamlessly!
+    const newTailIds = nextChat.messages.slice(mIdx + 1).map(m => m ? m.id : "");
+    for (const rec of recoveredEdits.values()) {
+      if (rec && !rec.isPlain && !rec.deletedOrigin && rec.editSpec &&
+          rec.editSpec.chatId === ce.chatId && rec.editSpec.msgId === ce.msgId) {
+        rec.editSpec = Object.assign({}, rec.editSpec, {
+          msgId: editCommit.userMsg.id,
+          index: mIdx,
+          tailMsgIds: newTailIds.slice()
+        });
+      }
+    }
+    const parkedCd = chatDrafts.get(ce.chatId);
+    if (parkedCd && parkedCd.editingState && parkedCd.editingState.msgId === ce.msgId) {
+      parkedCd.editingState = Object.assign({}, parkedCd.editingState, {
+        msgId: editCommit.userMsg.id,
+        index: mIdx,
+        tailMsgIds: newTailIds.slice()
+      });
+    }
+    return { ok: true, newMsgId: editCommit.userMsg.id, newTailIds };
   });
 }
 )HTML";
 
-    static constexpr std::string_view kPart4 = R"HTML(function clearSavedEditForChat(chatId, sessionId, recoveryId = ""){
+    static constexpr std::string_view kPart4 = R"HTML(function clearSavedEditForChat(chatId, sessionId, recoveryId = "", matchSnap = null){
   const cur = inFlightEditDrafts.get(chatId);
   if (cur && (!sessionId || cur.editSpec.sessionId === sessionId)) {
     inFlightEditDrafts.delete(chatId);
   }
-  // R10 P0-5: When `sessionId` is provided, NEVER delete other revisions in `recoveredEdits`!
-  // Only delete an explicit `recoveryId` (if given), or all entries for `chatId` on full chat deletion (`!sessionId`).
+  // R10 P0-5 & R11 P0-2/P1-2:
+  // - Never delete `deletedOrigin` drafts when deleting an unrelated auto-selected chat `chatId`!
+  // - When `sessionId` is provided, NEVER delete other revisions in `recoveredEdits`!
+  // - Always remove from the container BEFORE calling `safeInvalidateDraftId()` so active/parked copies stay alive!
   if (!sessionId) {
     for (const [rk, rec] of Array.from(recoveredEdits.entries())) {
-      if (rec && ((rec.editSpec && rec.editSpec.chatId === chatId) || rec.ownerChatId === chatId)) {
-        if (rec.draftId) invalidatedDraftIds.add(rec.draftId);
+      if (!rec || rec.deletedOrigin) continue;
+      if ((rec.editSpec && rec.editSpec.chatId === chatId) || rec.ownerChatId === chatId) {
         recoveredEdits.delete(rk);
+        if (rec.draftId) safeInvalidateDraftId(rec.draftId);
       }
     }
   } else if (recoveryId) {
     const rec = recoveredEdits.get(recoveryId);
-    if (rec && rec.draftId) invalidatedDraftIds.add(rec.draftId);
     recoveredEdits.delete(recoveryId);
+    if (rec && rec.draftId) safeInvalidateDraftId(rec.draftId);
   }
   const cd = chatDrafts.get(chatId);
   if (cd && cd.editingState && (!sessionId || cd.editingState.sessionId === sessionId)) {
-    if (cd.draftId) invalidatedDraftIds.add(cd.draftId);
-    chatDrafts.delete(chatId);
+    const canDropCd = !matchSnap || snapshotMatchesDraft(
+      cd.text, cd.attachments, cd.draftId, matchSnap.sentDraftEpoch,
+      matchSnap.sentPromptText, matchSnap.sentSlotIdsSig, matchSnap.sentDraftId, matchSnap.sentDraftEpoch
+    );
+    if (canDropCd) {
+      chatDrafts.delete(chatId);
+      if (cd.draftId) safeInvalidateDraftId(cd.draftId);
+    }
   }
 }
 function clearUnsavedTurnsForChat(chatId){
@@ -804,9 +847,14 @@ function clearUnsavedTurnsForChat(chatId){
 function getRecoveredEditsForChat(chatId){
   const list = [];
   for (const [rk, rec] of recoveredEdits.entries()){
-    if (!rec || !rec.editSpec) continue;
-    if (!rec.deletedOrigin && canceledEditSessions.has(rec.editSpec.sessionId)) continue;
-    const matchChat = rec.deletedOrigin || rec.ownerChatId === chatId || rec.editSpec.chatId === chatId;
+    if (!rec) continue;
+    if (rec.deletedOrigin) {
+      list.push([rk, rec]);
+      continue;
+    }
+    if (!rec.editSpec) continue;
+    if (canceledEditSessions.has(rec.editSpec.sessionId)) continue;
+    const matchChat = rec.ownerChatId === chatId || rec.editSpec.chatId === chatId;
     if (matchChat) list.push([rk, rec]);
   }
   return list;
@@ -845,9 +893,9 @@ function renderRecoveryBanner(){
       const curRec = recoveredEdits.get(rk);
       if (!curRec) return;
       syncSlotsFromExternalPending();
-      // R10 P0-5 & P0-6: Park current composer with its OWN `draftId`, ordered `attachments` (including
-      // in-flight FileReader slots!), unique `recoveryId`, and fresh `sessionId` so neither `v2+img` nor
-      // an in-flight FileReader can ever collide with or leak into the restored draft!
+      // R10 P0-5/P0-6 & R11 P0-2/P1-1/P1-2:
+      // - Park current composer with its OWN `draftId` and ordered `attachments`!
+      // - Restore `deletedOrigin` OR missing-target edit drafts cleanly as normal sendable PLAIN drafts!
       const curTxt = promptEl.value || "";
       const curAtts = activeAttachments.slice();
       const curDraftId = activeDraftId;
@@ -869,17 +917,41 @@ function renderRecoveryBanner(){
           attachments: curAtts,
           isPlain: !curEd
         });
-      } else {
-        invalidatedDraftIds.add(curDraftId);
       }
       draftEpoch++;
       activeDraftId = curRec.draftId || makeDraftId();
       activeAttachments = Array.isArray(curRec.attachments) ? curRec.attachments.slice() : [];
-      if (curRec.isPlain) {
+      if (!(curTxt || curAtts.length || curEd)) {
+        safeInvalidateDraftId(curDraftId);
+      }
+      // Check whether a non-plain edit target still exists in the active chat; if not, restore cleanly as plain draft!
+      let restoreAsEdit = Boolean(!curRec.isPlain && !curRec.deletedOrigin && curRec.editSpec && curRec.editSpec.chatId === activeChatId);
+      let resolvedSpec = restoreAsEdit ? Object.assign({}, curRec.editSpec) : null;
+      if (restoreAsEdit && resolvedSpec) {
+        const ac = activeChat();
+        const mIdx = resolvedSpec.msgId
+          ? (ac && Array.isArray(ac.messages) ? ac.messages.findIndex(m => m && m.id === resolvedSpec.msgId) : -1)
+          : (ac && Array.isArray(ac.messages) && resolvedSpec.index >= 0 && resolvedSpec.index < ac.messages.length ? resolvedSpec.index : -1);
+        if (mIdx < 0) {
+          restoreAsEdit = false;
+          resolvedSpec = null;
+          stickyErrorBanner = true;
+          const b = $("loadBanner");
+          if (b){
+            b.textContent = lang === "ko"
+              ? "원본 메시지가 없어 일반 초안으로 복원했습니다."
+              : "Original message is gone — restored as a plain draft.";
+            b.classList.add("show");
+          }
+        } else {
+          resolvedSpec.index = mIdx;
+        }
+      }
+      if (!restoreAsEdit) {
         clearEditMode(false, false);
         promptEl.value = curRec.text || "";
       } else {
-        editingState = Object.assign({}, curRec.editSpec);
+        editingState = resolvedSpec;
         activeEditSessionId = editingState.sessionId;
         promptEl.value = curRec.text || "";
         renderEditBanner();
@@ -893,8 +965,8 @@ function renderRecoveryBanner(){
     dBtn.textContent = lang === "ko" ? "폐기" : "Discard";
     dBtn.onclick = () => {
       const dead = recoveredEdits.get(rk);
-      if (dead && dead.draftId) invalidatedDraftIds.add(dead.draftId);
       recoveredEdits.delete(rk);
+      if (dead && dead.draftId) safeInvalidateDraftId(dead.draftId);
       renderRecoveryBanner();
     };
     grp.appendChild(rBtn);
@@ -910,19 +982,22 @@ function isUnmodifiedInFlightEdit(chatId){
   return activeDraftId === inFl.draftId &&
          draftEpoch === inFl.sentDraftEpoch &&
          (promptEl.value || "") === (inFl.text || "") &&
-         slotIdsSig(activeAttachments) === inFl.sentSlotIdsSig &&
-         imgSig(pendingImages) === inFl.sentImagesSig;
+         slotIdsSig(activeAttachments) === inFl.sentSlotIdsSig;
 }
-function saveComposerDraft(fromId){
+)HTML";
+
+    static constexpr std::string_view kPart5 = R"HTML(function saveComposerDraft(fromId){
   if (!fromId) return;
   syncSlotsFromExternalPending();
   // Never overwrite `fromId`'s draft with a foreign deleted-chat edit draft.
   if (editingState && editingState.chatId && editingState.chatId !== fromId) return;
   const inFl = inFlightEditDrafts.get(fromId);
-  // R9 P0-4 & R10 P0-6: Skip saving ONLY when draftId, text, attachments, AND draftEpoch ALL match the in-flight edit!
+  // R9 P0-4, R10 P0-6 & R11 P0-3: Skip saving ONLY when draftId, text, attachment slots, AND draftEpoch ALL match the in-flight edit!
   if (isUnmodifiedInFlightEdit(fromId)) {
     const cd = chatDrafts.get(fromId);
-    if (cd && cd.editingState && cd.editingState.sessionId === inFl.editSpec.sessionId) {
+    if (cd && cd.editingState && cd.editingState.sessionId === inFl.editSpec.sessionId &&
+        cd.draftId === inFl.draftId && slotIdsSig(cd.attachments) === inFl.sentSlotIdsSig &&
+        (cd.text || "") === (inFl.text || "")) {
       chatDrafts.delete(fromId);
     }
     return;
@@ -937,13 +1012,14 @@ function saveComposerDraft(fromId){
     chatDrafts.set(fromId, { draftId: activeDraftId, text: txt, attachments: atts, editingState: ed });
   } else {
     const old = chatDrafts.get(fromId);
-    if (old && old.draftId) invalidatedDraftIds.add(old.draftId);
     chatDrafts.delete(fromId);
+    if (old && old.draftId) safeInvalidateDraftId(old.draftId, true);
   }
 }
 function switchToChat(nextId, opts = {}){
-  // R9 P0-3 & R10 P0-4/P0-6: Single unified active-chat transition used by sidebar clicks, +New Chat,
-  // local delete, remote delete (`storage`), `ensureActiveChatExists()`, and conflict-recovery chat creation!
+  // R9 P0-3, R10 P0-4/P0-6 & R11 P1-2: Single unified active-chat transition with strict single-owner
+  // `chatDrafts.delete(nextId)` transfer on restore so restored `draftId`s are NEVER double-owned or
+  // invalidated by a later empty-composer switch!
   const skipSavePrev = Boolean(opts && opts.skipSavePrev);
   const explicitCancelPrev = Boolean(opts && opts.explicitCancelPrev);
   const skipRender = Boolean(opts && opts.skipRender);
@@ -958,6 +1034,7 @@ function switchToChat(nextId, opts = {}){
   activeChatId = nextId;
   const saved = chatDrafts.get(nextId);
   if (saved) {
+    chatDrafts.delete(nextId);
     activeDraftId = saved.draftId || makeDraftId();
     const validEdit = saved.editingState && !canceledEditSessions.has(saved.editingState.sessionId);
     if (validEdit) {
@@ -1012,8 +1089,7 @@ function parkFailedEditDraft(chatId, sessionId){
       const unmodified = activeDraftId === saved.draftId &&
                          draftEpoch === saved.sentDraftEpoch &&
                          (promptEl.value || "") === (saved.text || "") &&
-                         slotIdsSig(activeAttachments) === saved.sentSlotIdsSig &&
-                         imgSig(pendingImages) === saved.sentImagesSig;
+                         slotIdsSig(activeAttachments) === saved.sentSlotIdsSig;
       if (unmodified) return;
       const entry = makeParkedEntry();
       recoveredEdits.set(entry.recoveryId, entry);
@@ -1053,8 +1129,8 @@ function parkFailedEditDraft(chatId, sessionId){
   }
 }
 function clearEditMode(resetDraft = false, explicitCancel = true){
+  const prevDid = activeDraftId;
   if (explicitCancel && editingState) {
-    invalidatedDraftIds.add(activeDraftId);
     if (editingState.sessionId) canceledEditSessions.add(editingState.sessionId);
     clearSavedEditForChat(editingState.chatId, editingState.sessionId);
   }
@@ -1064,7 +1140,6 @@ function clearEditMode(resetDraft = false, explicitCancel = true){
   if (eb) eb.remove();
   if (resetDraft) {
     draftEpoch++;
-    if (explicitCancel) invalidatedDraftIds.add(activeDraftId);
     activeDraftId = makeDraftId();
     promptEl.value = "";
     promptEl.style.height = "auto";
@@ -1072,7 +1147,10 @@ function clearEditMode(resetDraft = false, explicitCancel = true){
     syncPendingFromSlots();
     renderImageStrip();
   }
-  if (explicitCancel) renderRecoveryBanner();
+  if (explicitCancel) {
+    safeInvalidateDraftId(prevDid);
+    renderRecoveryBanner();
+  }
 }
 function renderEditBanner(){
   if (!editingState) return;
@@ -1133,7 +1211,7 @@ function escHtml(s){
 }
 )HTML";
 
-    static constexpr std::string_view kPart5 = R"HTML(function renderMarkdown(src){
+    static constexpr std::string_view kPart6 = R"HTML(function renderMarkdown(src){
   if (!src) return { html: "", blocks: [] };
   const blocks = [];
   let text = String(src).replace(/\r\n/g, "\n");
@@ -1532,7 +1610,7 @@ function authHeaders(){
 }
 )HTML";
 
-    static constexpr std::string_view kPart6 = R"HTML(function getSelectedRealModelId(){
+    static constexpr std::string_view kPart7 = R"HTML(function getSelectedRealModelId(){
   const ms = $("modelSelect");
   if (!ms || !ms.value) return "";
   const opts = Array.from(ms.options || []);
@@ -1733,7 +1811,7 @@ async function ensureModelLoaded(modelId){
 }
 )HTML";
 
-    static constexpr std::string_view kPart7 = R"HTML(async function runAssistantTurn(opts = {}){
+    static constexpr std::string_view kPart8 = R"HTML(async function runAssistantTurn(opts = {}){
   stickyErrorBanner = false;
   // R4 P1-1: Pin target chat & message snapshot explicitly; never re-read `activeChat()` after async awaits!
   const targetChat = (opts.chatId && chats.find(x => x.id === opts.chatId)) || activeChat();
@@ -1976,25 +2054,26 @@ async function ensureModelLoaded(modelId){
       } else {
         const cres = await commitEditStreamResult(editCommit, streamSpec, aMsg);
         if (cres && cres.ok){
-          clearSavedEditForChat(streamChatId, editCommit.editSpec.sessionId);
+          clearSavedEditForChat(streamChatId, editCommit.editSpec.sessionId, "", editCommit);
           if (editingState && editingState.sessionId === editCommit.editSpec.sessionId) {
             clearEditMode(false, false);
           }
           if (activeChatId === streamChatId && activeDraftId === editCommit.sentDraftId &&
               draftEpoch === editCommit.sentDraftEpoch && promptEl.value === editCommit.sentPromptText &&
               slotIdsSig(activeAttachments) === editCommit.sentSlotIdsSig){
-            invalidatedDraftIds.add(activeDraftId);
+            const oldDid = activeDraftId;
             activeDraftId = makeDraftId();
             promptEl.value = "";
             promptEl.style.height = "auto";
             activeAttachments = [];
             syncPendingFromSlots();
             renderImageStrip();
+            safeInvalidateDraftId(oldDid);
           }
           renderSidebar(); renderChat(); pollStatus();
         } else {
           if (cres && (cres.reason === "canceled" || cres.reason === "chat_deleted")) {
-            clearSavedEditForChat(streamChatId, editCommit.editSpec.sessionId);
+            clearSavedEditForChat(streamChatId, editCommit.editSpec.sessionId, "", editCommit);
           } else {
             parkFailedEditDraft(streamChatId, editCommit.editSpec.sessionId);
           }
@@ -2048,7 +2127,7 @@ async function ensureModelLoaded(modelId){
 }
 )HTML";
 
-    static constexpr std::string_view kPart8 = R"HTML(async function sendOrStop(){
+    static constexpr std::string_view kPart9 = R"HTML(async function sendOrStop(){
   if (abortCtrl){ abortCtrl.abort(); return; }
   if (sendingPending) return;
   syncSlotsFromExternalPending();
@@ -2072,8 +2151,30 @@ async function ensureModelLoaded(modelId){
   const sentDraftId = activeDraftId;
   const sentSlots = activeAttachments.slice();
   const sentSlotIdsSig = slotIdsSig(sentSlots);
+  const sentDraftEpoch = draftEpoch;
   const sentPromptText = promptEl.value;
   const requestedModel = getSelectedRealModelId();
+  // R11 P0-3: Register `inFlightEditDrafts` SYNCHRONOUSLY BEFORE the first `await Promise.all(...)`!
+  // Any edits made while image1 is still reading (`v2 + img2`) are then cleanly detected as post-submit
+  // modifications and preserved in `chatDrafts` (never wiped by a stale `sessionId` match!).
+  if (curEdit) {
+    const cd = chatDrafts.get(targetChatId);
+    if (cd && cd.editingState && cd.editingState.sessionId === curEdit.sessionId &&
+        cd.draftId === sentDraftId && (cd.text || "") === sentPromptText &&
+        slotIdsSig(cd.attachments) === sentSlotIdsSig) {
+      chatDrafts.delete(targetChatId);
+    }
+    inFlightEditDrafts.set(targetChatId, {
+      draftId: sentDraftId,
+      editSpec: Object.assign({}, curEdit),
+      text: sentPromptText,
+      images: sentSlots.filter(s => s && s.status === "ready" && s.dataUrl).map(s => s.dataUrl),
+      sentImagesSig: "",
+      sentSlotIdsSig,
+      sentDraftEpoch
+    });
+    renderRecoveryBanner();
+  }
   sendingPending = true;
   sendBtn.disabled = true;
 
@@ -2085,11 +2186,19 @@ async function ensureModelLoaded(modelId){
   if (invalidatedDraftIds.has(sentDraftId) ||
       (curEdit && canceledEditSessions.has(curEdit.sessionId)) ||
       !chats.some(x => x.id === targetChatId)) {
+    if (curEdit) {
+      const inf = inFlightEditDrafts.get(targetChatId);
+      if (inf && inf.editSpec.sessionId === curEdit.sessionId) inFlightEditDrafts.delete(targetChatId);
+    }
     sendingPending = false;
     sendBtn.disabled = false;
     return;
   }
   if (sentSlots.some(s => s && s.status === "error")) {
+    if (curEdit) {
+      const inf = inFlightEditDrafts.get(targetChatId);
+      if (inf && inf.editSpec.sessionId === curEdit.sessionId) inFlightEditDrafts.delete(targetChatId);
+    }
     sendingPending = false;
     sendBtn.disabled = false;
     stickyErrorBanner = true;
@@ -2108,28 +2217,21 @@ async function ensureModelLoaded(modelId){
     .sort((a, b) => a.seq - b.seq)
     .map(s => s.dataUrl);
   if (!text && !imgsCopy.length) {
+    if (curEdit) {
+      const inf = inFlightEditDrafts.get(targetChatId);
+      if (inf && inf.editSpec.sessionId === curEdit.sessionId) inFlightEditDrafts.delete(targetChatId);
+    }
     sendingPending = false;
     sendBtn.disabled = false;
     return;
   }
   const sentImagesSig = imgSig(imgsCopy);
-  const sentDraftEpoch = draftEpoch;
   if (curEdit) {
-    // R10 P0-5: Do NOT delete other revisions from `recoveredEdits` by `sessionId`!
-    const cd = chatDrafts.get(targetChatId);
-    if (cd && cd.editingState && cd.editingState.sessionId === curEdit.sessionId) {
-      chatDrafts.delete(targetChatId);
+    const inf = inFlightEditDrafts.get(targetChatId);
+    if (inf && inf.editSpec.sessionId === curEdit.sessionId) {
+      inf.images = imgsCopy.slice();
+      inf.sentImagesSig = sentImagesSig;
     }
-    inFlightEditDrafts.set(targetChatId, {
-      draftId: sentDraftId,
-      editSpec: Object.assign({}, curEdit),
-      text: sentPromptText,
-      images: imgsCopy.slice(),
-      sentImagesSig,
-      sentSlotIdsSig,
-      sentDraftEpoch
-    });
-    renderRecoveryBanner();
   }
   let chosenModel = "";
   try {
@@ -2273,13 +2375,14 @@ async function ensureModelLoaded(modelId){
   if (activeChatId === targetChatId && activeDraftId === sentDraftId &&
       draftEpoch === sentDraftEpoch && promptEl.value === sentPromptText &&
       slotIdsSig(activeAttachments) === sentSlotIdsSig){
-    invalidatedDraftIds.add(activeDraftId);
+    const oldDid = activeDraftId;
     activeDraftId = makeDraftId();
     promptEl.value = "";
     promptEl.style.height = "auto";
     activeAttachments = [];
     syncPendingFromSlots();
     renderImageStrip();
+    safeInvalidateDraftId(oldDid);
   }
   renderSidebar(); renderChat();
   runAssistantTurn({
@@ -2290,8 +2393,9 @@ async function ensureModelLoaded(modelId){
     pinnedModel: chosenModel
   });
 }
+)HTML";
 
-sendBtn.onclick = sendOrStop;
+    static constexpr std::string_view kPart10 = R"HTML(sendBtn.onclick = sendOrStop;
 promptEl.addEventListener("keydown", e => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229){
     e.preventDefault();
@@ -2367,9 +2471,9 @@ window.addEventListener("storage", e => {
     const prevActiveId = activeChatId;
     if (!chats.some(c => c.id === prevActiveId)) {
       const deadDraft = chatDrafts.get(prevActiveId);
-      if (deadDraft && deadDraft.draftId) invalidatedDraftIds.add(deadDraft.draftId);
       clearSavedEditForChat(prevActiveId);
       chatDrafts.delete(prevActiveId);
+      if (deadDraft && deadDraft.draftId) safeInvalidateDraftId(deadDraft.draftId);
       evacuateForeignEditAndSwitch(prevActiveId, chats[0].id, true);
     }
     renderRecoveryBanner();
@@ -2396,7 +2500,7 @@ setInterval(pollStatus, 4000);
 )HTML";
 
     std::string combined;
-    combined.reserve(kPart1.size() + kPart2.size() + kPart3.size() + kPart4.size() + kPart5.size() + kPart6.size() + kPart7.size() + kPart8.size());
+    combined.reserve(kPart1.size() + kPart2.size() + kPart3.size() + kPart4.size() + kPart5.size() + kPart6.size() + kPart7.size() + kPart8.size() + kPart9.size() + kPart10.size());
     combined.append(kPart1);
     combined.append(kPart2);
     combined.append(kPart3);
@@ -2405,6 +2509,8 @@ setInterval(pollStatus, 4000);
     combined.append(kPart6);
     combined.append(kPart7);
     combined.append(kPart8);
+    combined.append(kPart9);
+    combined.append(kPart10);
     return combined;
   }();
   return html;
