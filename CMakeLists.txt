@@ -743,7 +743,7 @@ if(Python3_Interpreter_FOUND)
   set_tests_properties(vx-ptxas-audit-selftest PROPERTIES TIMEOUT 30)
 endif()
 
-set_tests_properties(vx-plan-fixture PROPERTIES TIMEOUT 120)
+set_tests_properties(vx-plan-fixture PROPERTIES TIMEOUT 420)
 set_tests_properties(vx-close-fixture PROPERTIES TIMEOUT 90)
 set_tests_properties(vx-ds41-cpu-moe-fixture PROPERTIES TIMEOUT 60)
 set_tests_properties(

@@ -1519,7 +1519,7 @@ __global__ void __launch_bounds__(256) m5_gemv_q4s_kernel(
 // Wave 6A Rank #2 + Wave 6A.1: Vectorized uint2 0-I2F Row-Planar Q4S private drafter LM head + Stage-1 CTA argmax!
 // Eliminates all quarter-rate Volta XU I2F stalls & halves scale shuffles -> approaches 90%+ HBM2 peak (~0.25 ms/head!).
 template <int R_BLK, bool HAS_MASK, bool COMPUTE_ZSUM>
-__global__ void __launch_bounds__(256) m5_lm_head_q4s_argmax_stage1_kernel(
+__global__ void __launch_bounds__(256, 2) m5_lm_head_q4s_argmax_stage1_kernel(
     const uint8_t* __restrict__ W_q4s, const float* __restrict__ X,
     int R, int V_local, int v0, int K,
     const uint32_t* __restrict__ mask_words, int mask_stride_words,
@@ -7845,14 +7845,23 @@ __global__ void __launch_bounds__(128) m5_ll16_bf16_ar_moe_routed_norm_kernel(
   unsigned long long t_end = 0ULL;
 
   const size_t z_pkts = USE_LL16 ? static_cast<size_t>((D_lat + 5) / 6) : static_cast<size_t>(D_lat >> 1);
+  const int u_cta = bx - 1;
+  const int elems_cta = (bx == 0) ? D_lat : (D / C_u);
+  const size_t slice_off = (bx == 0)
+      ? (static_cast<size_t>(r) * static_cast<size_t>(D_lat))
+      : (static_cast<size_t>(R) * static_cast<size_t>(D_lat) +
+         static_cast<size_t>(r) * static_cast<size_t>(D) + static_cast<size_t>(u_cta * elems_cta));
+  const size_t u_pkts_cta = USE_LL16 ? static_cast<size_t>((elems_cta + 5) / 6) : static_cast<size_t>(elems_cta >> 1);
+  const size_t slice_pkt0 = (bx == 0)
+      ? (static_cast<size_t>(r) * z_pkts)
+      : (static_cast<size_t>(R) * z_pkts +
+         (static_cast<size_t>(r) * static_cast<size_t>(C_u) + static_cast<size_t>(u_cta)) * u_pkts_cta);
+  const bool ar_ok = m5_bf16_ar_slice_smem<WORLD, USE_LL16>(
+      peers, rank, world, seq, slot, ll8_stride, ar_buf + slice_off, slice_pkt0, elems_cta, s_buf, t_end);
+  if (__syncthreads_or(!ar_ok)) return;
+
   if (bx == 0) {
     // Full z_out row [r, 0..D_lat): AllReduce -> RMSNorm -> z_norm_out (ZERO d_ar_buf[0..R*D_lat) writeback!)
-    const size_t z_off = static_cast<size_t>(r) * static_cast<size_t>(D_lat);
-    const size_t pkt0 = static_cast<size_t>(r) * z_pkts;
-    const bool ar_ok = m5_bf16_ar_slice_smem<WORLD, USE_LL16>(
-        peers, rank, world, seq, slot, ll8_stride, ar_buf + z_off, pkt0, D_lat, s_buf, t_end);
-    if (__syncthreads_or(!ar_ok)) return;
-
     const int e4 = D_lat >> 2;
     const float4* sz4 = reinterpret_cast<const float4*>(s_buf);
     float sq = 0.0f;
@@ -7870,7 +7879,7 @@ __global__ void __launch_bounds__(128) m5_ll16_bf16_ar_moe_routed_norm_kernel(
     __syncthreads();
     const float inv = sh_inv;
     const float4* nw4 = reinterpret_cast<const float4*>(routed_norm_w);
-    float4* dst4 = reinterpret_cast<float4*>(z_norm_out + z_off);
+    float4* dst4 = reinterpret_cast<float4*>(z_norm_out + slice_off);
     for (int i = tid; i < e4; i += 128) {
       const float4 v = sz4[i];
       const float4 w = __ldg(nw4 + i);
@@ -7878,20 +7887,9 @@ __global__ void __launch_bounds__(128) m5_ll16_bf16_ar_moe_routed_norm_kernel(
     }
   } else {
     // u_sh slice [r, col0..col0+elems_cta): AllReduce -> in-place ar_buf[R*D_lat + r*D + col0..]
-    const int u_cta = bx - 1;
-    const int elems_cta = D / C_u;
-    const int col0 = u_cta * elems_cta;
-    const size_t u_off = static_cast<size_t>(R) * static_cast<size_t>(D_lat) +
-                         static_cast<size_t>(r) * static_cast<size_t>(D) + static_cast<size_t>(col0);
-    const size_t u_pkts_cta = USE_LL16 ? static_cast<size_t>((elems_cta + 5) / 6) : static_cast<size_t>(elems_cta >> 1);
-    const size_t pkt0 = static_cast<size_t>(R) * z_pkts +
-                        (static_cast<size_t>(r) * static_cast<size_t>(C_u) + static_cast<size_t>(u_cta)) * u_pkts_cta;
-    const bool ar_ok = m5_bf16_ar_slice_smem<WORLD, USE_LL16>(
-        peers, rank, world, seq, slot, ll8_stride, ar_buf + u_off, pkt0, elems_cta, s_buf, t_end);
-    if (__syncthreads_or(!ar_ok)) return;
     const int e4 = elems_cta >> 2;
     const float4* sb4 = reinterpret_cast<const float4*>(s_buf);
-    float4* dst4 = reinterpret_cast<float4*>(ar_buf + u_off);
+    float4* dst4 = reinterpret_cast<float4*>(ar_buf + slice_off);
     for (int i = tid; i < e4; i += 128) {
       dst4[i] = sb4[i];
     }
@@ -8088,6 +8086,21 @@ __global__ void __launch_bounds__(256) m5_ll8_allgather_route_f32_kernel(
   }
 }
 
+// Constant-index selector avoids runtime local-memory stack spills of PeerPtrs8 (64B/struct) on Volta sm_70.
+__device__ __forceinline__ const void* m5_peer_ptr_at(const PeerPtrs8& peers, int idx) {
+  switch (idx) {
+    case 0: return peers.ptr[0];
+    case 1: return peers.ptr[1];
+    case 2: return peers.ptr[2];
+    case 3: return peers.ptr[3];
+    case 4: return peers.ptr[4];
+    case 5: return peers.ptr[5];
+    case 6: return peers.ptr[6];
+    case 7: return peers.ptr[7];
+    default: return nullptr;
+  }
+}
+
 // Wave 6A Rank #3: Exact FP32 P2P AllGather of TP-sharded SegRoute for prefill (R > 16).
 __global__ void __launch_bounds__(256) m5_p2p_allgather_route_f32_kernel(
     PeerPtrs8 peer_rl, PeerPtrs8 peer_z, int rank, int world,
@@ -8109,7 +8122,7 @@ __global__ void __launch_bounds__(256) m5_p2p_allgather_route_f32_kernel(
       for (int step = 1; step < world; ++step) {
         int p = rank + step;
         if (p >= world) p -= world;
-        const float4* prl = reinterpret_cast<const float4*>(peer_rl.ptr[p]);
+        const float4* prl = reinterpret_cast<const float4*>(m5_peer_ptr_at(peer_rl, p));
         const int64_t off = static_cast<int64_t>(r) * E4 + p * e_loc4 + c4;
         my_rl4[off] = prl[off];
       }
@@ -8118,7 +8131,7 @@ __global__ void __launch_bounds__(256) m5_p2p_allgather_route_f32_kernel(
       for (int step = 1; step < world; ++step) {
         int p = rank + step;
         if (p >= world) p -= world;
-        const float4* pz = reinterpret_cast<const float4*>(peer_z.ptr[p]);
+        const float4* pz = reinterpret_cast<const float4*>(m5_peer_ptr_at(peer_z, p));
         const int64_t off = static_cast<int64_t>(r) * D4 + p * d_loc4 + zc4;
         my_z4[off] = pz[off];
       }
@@ -8843,7 +8856,7 @@ __global__ void __launch_bounds__(256) m5_p2p_ag_f16_kernel(
   for (int step = 1; step < world; ++step) {
     int p = rank + step;
     if (p >= world) p -= world;
-    const uint4* src8 = reinterpret_cast<const uint4*>(peers_rs_f16.ptr[p]);
+    const uint4* src8 = reinterpret_cast<const uint4*>(m5_peer_ptr_at(peers_rs_f16, p));
     float4* d4 = reinterpret_cast<float4*>(dst_f32 + static_cast<int64_t>(p) * slice);
     for (int64_t idx = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x; idx < s8;
          idx += static_cast<int64_t>(gridDim.x) * 256) {

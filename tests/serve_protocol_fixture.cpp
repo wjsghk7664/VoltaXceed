@@ -8537,13 +8537,14 @@ void test_v045_codex_r1_regressions() {
           "R1 P1-2: n=2 EventQueue overflow on terminal finish event completes without deadlock");
 
     // n=2 Finish::Error branch inside on_done() overflowing EventQueue:
-    // 2 role chunks (~398B) + 2 first-token chunks from prefill (~366B) = ~764B fit under 820B,
-    // then decode() throws RequestError (throw_resource_once) and ApiSink::on_done(Finish::Error) overflows 820B!
-    ac.stream_queue_max_bytes = 820;
+    // 2 role chunks (~398B) fit under 460B; token 65 ('A') is held back by stop="AZ" so prefill emits 0 content
+    // bytes whether 1 or 2 choices prefill before decode() throws RequestError (throw_resource_once), and then
+    // ApiSink::on_done(Finish::Error) pushes the error payload (~114B) -> deterministic overflow > 460B!
+    ac.stream_queue_max_bytes = 460;
     vx::serve::Api api_err(sched, tok, &tmpl, trie, ac);
     sb.set_script({65, 66, tok.data().eos});
     sb.throw_resource_once = true;
-    auto r_err = api_err.chat(R"({"messages":[{"role":"user","content":"hi"}],"n":2,"stream":true,"stop":"ZZZ","max_tokens":4,"temperature":0})");
+    auto r_err = api_err.chat(R"({"messages":[{"role":"user","content":"hi"}],"n":2,"stream":true,"stop":"AZ","max_tokens":4,"temperature":0})");
     check(r_err.stream != nullptr, "R1 P1-2: n=2 error-branch small-queue stream created");
     bool drained_err = false;
     for (int i = 0; i < 200; ++i) {
