@@ -685,20 +685,28 @@ inline void m5_unpack_vtq_nm_qp_to_canon_host(int vtype, const uint8_t* src, uin
   }
 }
 
-// Pure-host Split-N grid.z chooser for VTQ_NM NM_QP v2 kernels:
+// Pure-host Split-N grid.z chooser for VTQ_NM NM_QP v4 kernels:
 //   - Deterministic (!atomic_out): strictly KS = 1 (zero atomic non-determinism).
+//   - CUDA-Graph GPU-bucketed decode (`device_counted == true`): `ng_max = min(R * K_top, E_l)` is a worst-case
+//     upper bound (~4x larger than actual active experts/GPU on LocalMoE and ~10x larger on PCIeAux), so scale
+//     `eff_ng = max(1, (ng_max + 3) / 4)` to avoid 4x-6x under-splitting at R=4..7!
 //   - Decode/verify (atomic_out && decode_fast, gx=6, 32t = 1 warp/CTA, 24 CTAs/SM = 1920 slots):
-//       ng<=16 -> ks=20 (1920 CTAs = EXACTLY 24.0 CTAs/SM, 24 warps/SM, ZERO wave tail, ZERO BAR.SYNC!).
+//       K>=4096 && eff_ng<=12 -> ks=32 (e.g. 422B LocalMoE/PCIeAux/RemoteAux 4..8 active exps, ff=4096..7168!)
+//       K>=2048 && eff_ng<=16 -> ks=20 (1920 CTAs @ ng=16 = EXACTLY 24.0 CTAs/SM, ZERO wave tail!).
 //   - Prefill HMMA (atomic_out && !decode_fast, gx=6, 256t, 3 CTAs/SM = 240 slots):
-//       ng<=8 -> ks=10, ng<=16 -> ks=5 (480 CTAs = EXACTLY 6.0 CTAs/SM, 2 full waves, ZERO SM tail imbalance!).
-inline constexpr int m5_vtq_nm_choose_ks(int K, int ng_max, bool atomic_out, bool decode_fast) noexcept {
+//       eff_ng<=8 -> ks=10, eff_ng<=16 -> ks=5 (480 CTAs = EXACTLY 6.0 CTAs/SM, 2 full waves!).
+inline constexpr int m5_vtq_nm_choose_ks(int K, int ng_max, bool atomic_out, bool decode_fast,
+                                         bool device_counted = false) noexcept {
   if (!atomic_out || K < 512) return 1;
+  const int scaled_ng = (ng_max + 3) / 4;
+  const int eff_ng = device_counted ? ((scaled_ng > 1) ? scaled_ng : 1) : ng_max;
   if (decode_fast) {
-    if (K >= 2048) return (ng_max <= 16) ? 20 : ((ng_max <= 32) ? 10 : ((ng_max <= 64) ? 5 : 2));
-    if (K >= 1024) return (ng_max <= 16) ? 10 : ((ng_max <= 32) ? 5 : 2);
-    return (ng_max <= 16) ? 5 : 2;
+    if (K >= 4096 && eff_ng <= 12) return 32;
+    if (K >= 2048) return (eff_ng <= 16) ? 20 : ((eff_ng <= 32) ? 10 : ((eff_ng <= 64) ? 5 : 2));
+    if (K >= 1024) return (eff_ng <= 16) ? 10 : ((eff_ng <= 32) ? 5 : 2);
+    return (eff_ng <= 16) ? 5 : 2;
   }
-  if (K >= 2048) return (ng_max <= 8) ? 10 : ((ng_max <= 16) ? 5 : ((ng_max <= 32) ? 2 : 1));
+  if (K >= 2048) return (eff_ng <= 8) ? 10 : ((eff_ng <= 16) ? 5 : ((eff_ng <= 32) ? 2 : 1));
   return 1;
 }
 

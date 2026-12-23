@@ -1975,6 +1975,7 @@ __global__ void __launch_bounds__(32, 24) m5_vtq_nm_down_sparse_kernel(
               make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
       }
+      __syncwarp();
     } else {
       for (int c0_cur = sm.meta[2]; c0_cur < sm.meta[3]; c0_cur += 2) {
         const bool has_c1 = (c0_cur + 1 < sm.meta[3]);
@@ -2194,6 +2195,7 @@ __global__ void __launch_bounds__(32, 24) m5_vtq_nm_down_sparse_kernel(
       }
     }
     g_cur = sm.meta[1];
+    __syncwarp();
   }
 }
 
@@ -2455,8 +2457,10 @@ __global__ void __launch_bounds__(256, 3) m5_vtq_nm_hmma_kernel(
         }
       }
       c0_cur = s_meta[6] + s_meta[7];
+      __syncthreads();
     }
     g_cur = s_meta[1];
+    __syncthreads();
   }
 }
 
@@ -2585,7 +2589,7 @@ inline void launch_m5_vtq_nm_down(int vtype, int ng_max, int K, int M, float cla
                                   const int* cell_row, const float* cell_w,
                                   const float* h_in, float* z_out, const int* d_counts = nullptr,
                                   bool decode_fast = false, const int32_t* g_ff = nullptr) {
-  const int ks = vx::mistral5::m5_vtq_nm_choose_ks(K, ng_max, atomic_out, decode_fast);
+  const int ks = vx::mistral5::m5_vtq_nm_choose_ks(K, ng_max, atomic_out, decode_fast, d_counts != nullptr);
   if (atomic_out) {
     if (decode_fast) {
       launch_m5_vtq_nm_down_dispatch<true>(vtype, ng_max, K, M, clamp_c, ks, s,
