@@ -268,19 +268,68 @@ bool is_vision_filename(std::string_view fname) {
           lo.find("vision-proj") != std::string::npos);
 }
 
-// Mirrors `src/ds41/vxds_format.cpp:176-181` & `:867` so DS41 auxiliary GGUFs/sidecars
-// (`DSpark`, `Engram`, `Vision`, `mmproj`) are NEVER listed as standalone runnable models.
-bool is_ds41_aux_filename(std::string_view fname) {
+// Separator/word-bounded ASCII token check so `"vision"` matches `"-vision."` / `"_vision_"`
+// without matching inside unrelated words like `"revision"` (`Qwen4-Revision2-Q4_K_M.gguf`)!
+bool has_sep_token_ci(std::string_view lo, std::string_view tok) {
+  if (tok.empty() || lo.size() < tok.size()) return false;
+  auto is_sep = [](char ch) {
+    return ch == '-' || ch == '_' || ch == '.' || ch == '/' || ch == '\\' || ch == ' ';
+  };
+  size_t pos = 0;
+  while ((pos = lo.find(tok, pos)) != std::string_view::npos) {
+    const bool left_ok = (pos == 0) || is_sep(lo[pos - 1]);
+    const size_t end = pos + tok.size();
+    const bool right_ok = (end == lo.size()) || is_sep(lo[end]);
+    if (left_ok && right_ok) return true;
+    ++pos;
+  }
+  return false;
+}
+
+// P1-6: Metadata-first DS41 auxiliary file check mirroring `src/ds41/vxds_format.cpp:176-181, 867`.
+// Inspects GGUF `general.architecture` / `general.type` FIRST so normal LLMs (e.g. `Qwen4-Revision2-Q4_K_M.gguf`)
+// are NEVER falsely excluded, and falls back to strict separator-bounded DS41 component tokens when unreadable.
+bool is_ds41_aux_file(const fs::path& p, std::string_view fname) {
   const std::string lo = to_lower_ascii(fname);
   if (ends_with_ci(lo, ".vxengram") || ends_with_ci(lo, ".vxvis")) return true;
   if (ends_with_ci(lo, ".vxds")) {
-    return lo.find("dspark") != std::string::npos;
+    return has_sep_token_ci(lo, "dspark");
   }
   if (!ends_with_ci(lo, ".gguf")) return false;
-  return lo.find("dspark") != std::string::npos ||
-         lo.find("engram") != std::string::npos ||
-         lo.find("vision") != std::string::npos ||
-         lo.find("mmproj") != std::string::npos;
+
+  try {
+    const auto sh = vx::gguf::read_shard(p, 0);
+    std::string arch;
+    std::string gtype;
+    bool has_clip_kv = false;
+    for (const auto& [kk, vv] : sh.kv) {
+      if (kk == "general.architecture" && vv.type == vx::gguf::ValueType::STRING) {
+        arch = to_lower_ascii(vv.s);
+      } else if (kk == "general.type" && vv.type == vx::gguf::ValueType::STRING) {
+        gtype = to_lower_ascii(vv.s);
+      } else if (kk.rfind("clip.", 0) == 0) {
+        has_clip_kv = true;
+      }
+    }
+    if (gtype == "mmproj" || gtype == "projector" || gtype == "adapter") return true;
+    if (arch == "clip" || arch == "mmproj" || arch == "projector" || arch == "vision") return true;
+    if (arch.find("engram") != std::string::npos || arch.find("dspark") != std::string::npos ||
+        arch.find("ds41_vision") != std::string::npos || arch.find("deepseek_v41_vision") != std::string::npos) {
+      return true;
+    }
+    if (!arch.empty()) {
+      // Valid runnable LLM GGUF architecture (e.g. qwen3moe, qwen4, llama, mistral, deepseek2): NEVER exclude!
+      return false;
+    }
+    if (has_clip_kv) return true;
+  } catch (const std::exception&) {
+    // Non-GGUF placeholder / unreadable header: fall back to strict separator-bounded component tokens.
+  }
+
+  return has_sep_token_ci(lo, "dspark") ||
+         has_sep_token_ci(lo, "engram") ||
+         has_sep_token_ci(lo, "mmproj") ||
+         has_sep_token_ci(lo, "vision");
 }
 
 bool is_drafter_filename(std::string_view fname) {
@@ -328,7 +377,12 @@ bool is_hf_dflash_dir(const fs::path& dir) {
 }
 
 // Collects ONLY the recognized DS41 model files directly owned by a DS41 bundle directory
-// (never unrelated user files like `notes.txt` and never subdirectories like `other/B.gguf`).
+// (never unrelated user files like `notes.txt`, never unreferenced `.safetensors` like `adapter_model.safetensors`,
+// and never subdirectories like `other/B.gguf`).
+// Raw Safetensors selection mirrors `src/ds41/vxds_format.cpp:2013-2062`:
+// - If `model.safetensors.index.json` exists, parse `weight_map` and own ONLY those exact referenced shard filenames
+//   (+ index/config/tokenizer sidecars); refuse ownership if index is malformed/empty/traversal.
+// - Else if single-file `model.safetensors` exists, own ONLY `model.safetensors` (+ config/tokenizer sidecars).
 bool collect_ds41_bundle_files(const fs::path& dir, std::vector<fs::path>& owned_files, uint64_t& total_bytes) {
   owned_files.clear();
   total_bytes = 0;
@@ -338,15 +392,58 @@ bool collect_ds41_bundle_files(const fs::path& dir, std::vector<fs::path>& owned
   bool has_core_vxds = false;
   bool has_manifest = fs::is_regular_file(dir / "ds41_manifest.json", ec);
   bool has_ds41_safetensors = false;
-  if (fs::is_regular_file(dir / "config.json", ec) &&
-      (fs::is_regular_file(dir / "model.safetensors.index.json", ec) ||
-       fs::is_regular_file(dir / "model.safetensors", ec))) {
-    std::ifstream f(dir / "config.json");
+  bool ds41_st_uses_index = false;
+  std::set<std::string> owned_st_filenames;
+
+  const fs::path cfg_path = dir / "config.json";
+  const fs::path idx_path = dir / "model.safetensors.index.json";
+  const fs::path single_st_path = dir / "model.safetensors";
+  if (fs::is_regular_file(cfg_path, ec) &&
+      (fs::is_regular_file(idx_path, ec) || fs::is_regular_file(single_st_path, ec))) {
+    std::ifstream f(cfg_path);
     std::string head(4096, '\0');
     f.read(head.data(), static_cast<std::streamsize>(head.size()));
     head.resize(static_cast<size_t>(f.gcount()));
     if (contains_ci(head, "deepseek_v41") || contains_ci(head, "deepseek_v3") || contains_ci(head, "ds41")) {
-      has_ds41_safetensors = true;
+      if (fs::is_regular_file(idx_path, ec)) {
+        // Parse `weight_map` from `model.safetensors.index.json` strictly matching `vxds_format.cpp`.
+        bool index_valid = false;
+        try {
+          std::ifstream idxf(idx_path, std::ios::binary);
+          std::ostringstream ss;
+          ss << idxf.rdbuf();
+          const auto j = nlohmann::ordered_json::parse(ss.str());
+          if (j.is_object() && j.contains("weight_map") && j["weight_map"].is_object() && !j["weight_map"].empty()) {
+            index_valid = true;
+            for (const auto& [_, fv] : j["weight_map"].items()) {
+              if (!fv.is_string()) {
+                index_valid = false;
+                break;
+              }
+              const std::string sfn = fv.get<std::string>();
+              if (sfn.empty() || !ends_with_ci(sfn, ".safetensors") ||
+                  sfn.find('/') != std::string::npos || sfn.find('\\') != std::string::npos ||
+                  sfn == "." || sfn == ".." || sfn.find("..") != std::string::npos) {
+                index_valid = false;
+                break;
+              }
+              owned_st_filenames.insert(sfn);
+            }
+          }
+        } catch (const std::exception&) {
+          index_valid = false;
+        }
+        if (index_valid && !owned_st_filenames.empty()) {
+          has_ds41_safetensors = true;
+          ds41_st_uses_index = true;
+        } else {
+          owned_st_filenames.clear();
+        }
+      } else if (fs::is_regular_file(single_st_path, ec)) {
+        has_ds41_safetensors = true;
+        ds41_st_uses_index = false;
+        owned_st_filenames.insert("model.safetensors");
+      }
     }
   }
 
@@ -359,7 +456,7 @@ bool collect_ds41_bundle_files(const fs::path& dir, std::vector<fs::path>& owned
   for (const auto& p : entries) {
     const std::string fn = vx::platform::path_to_utf8(p.filename());
     const std::string lo = to_lower_ascii(fn);
-    if (ends_with_ci(lo, ".vxds") && lo.find("dspark") == std::string::npos) {
+    if (ends_with_ci(lo, ".vxds") && !has_sep_token_ci(lo, "dspark")) {
       has_core_vxds = true;
     }
   }
@@ -372,11 +469,13 @@ bool collect_ds41_bundle_files(const fs::path& dir, std::vector<fs::path>& owned
     if (ends_with_ci(lo, ".vxds") || ends_with_ci(lo, ".vxengram") || ends_with_ci(lo, ".vxvis") ||
         lo == "ds41_manifest.json" || (has_core_vxds && lo == "manifest.json")) {
       owned = true;
-    } else if (has_ds41_safetensors &&
-               (ends_with_ci(lo, ".safetensors") || lo == "model.safetensors.index.json" ||
-                lo == "config.json" || lo == "tokenizer.json" || lo == "tokenizer_config.json" ||
-                lo == "generation_config.json")) {
-      owned = true;
+    } else if (has_ds41_safetensors) {
+      if (owned_st_filenames.count(fn) > 0 ||
+          (ds41_st_uses_index && lo == "model.safetensors.index.json") ||
+          lo == "config.json" || lo == "tokenizer.json" || lo == "tokenizer_config.json" ||
+          lo == "generation_config.json") {
+        owned = true;
+      }
     }
     if (owned) {
       owned_files.push_back(p);
@@ -540,7 +639,7 @@ std::vector<ScannedServeEntry> scan_runnable_entries_in_dir(
       }
     }
     const std::string fname = vx::platform::path_to_utf8(e.path().filename());
-    if (is_vision_filename(fname) || is_drafter_filename(fname) || is_ds41_aux_filename(fname)) continue;
+    if (is_vision_filename(fname) || is_drafter_filename(fname) || is_ds41_aux_file(e.path(), fname)) continue;
     if (ends_with_ci(fname, ".fitq")) {
       single_files.push_back(e.path());
     } else if (ends_with_ci(fname, ".gguf")) {
@@ -671,7 +770,7 @@ DiscoveredServeBundle discover_serve_bundle(const std::filesystem::path& input,
   if (fs::is_regular_file(input, ec)) {
     const std::string fname = vx::platform::path_to_utf8(input.filename());
     if (!ends_with_ci(fname, ".gguf") && !ends_with_ci(fname, ".fitq") && !ends_with_ci(fname, ".vxds")) return out;
-    if (is_ds41_aux_filename(fname)) return out;
+    if (is_ds41_aux_file(input, fname)) return out;
     const fs::path parent = input.has_parent_path() ? input.parent_path() : fs::path(".");
     const SplitShardInfo sp = parse_split_gguf_name(fname);
     out.is_fitq = ends_with_ci(fname, ".fitq");
@@ -870,6 +969,66 @@ std::vector<DiscoveredServeBundle> scan_serve_models_dir(const std::filesystem::
   return scan_serve_models_dir_impl(dir, no_drafter, no_vision, nullptr);
 }
 
+// P1-5: Globally unique multi-root catalog disambiguation.
+// Reserves every non-colliding raw ID upfront so prefixing a colliding root entry (e.g. `local/m.gguf` + `mirror/m.gguf`)
+// NEVER collides with an existing subdir ID in another root (e.g. `mirror/local/m.gguf` -> `local/m`)!
+std::vector<DiscoveredServeBundle> scan_serve_models_dirs(const std::vector<std::filesystem::path>& dirs,
+                                                          bool no_drafter,
+                                                          bool no_vision) {
+  struct Item {
+    size_t root_idx = 0;
+    std::string root_label;
+    DiscoveredServeBundle bundle;
+  };
+  std::vector<Item> items;
+  std::set<std::string> seen_canon;
+  std::map<std::string, int> raw_counts;
+
+  for (size_t ri = 0; ri < dirs.size(); ++ri) {
+    const fs::path root = resolve_existing_dir_canonical(dirs[ri]);
+    if (root.empty()) continue;
+    std::string rlabel = vx::platform::path_to_utf8(root.filename());
+    if (rlabel.empty() || rlabel == "." || rlabel == "..") rlabel = "dir" + std::to_string(ri + 1);
+    auto found = scan_serve_models_dir(root, no_drafter, no_vision);
+    for (auto& b : found) {
+      std::error_code cec;
+      const fs::path cp = fs::weakly_canonical(b.model_path, cec);
+      const std::string ckey = vx::platform::path_to_utf8(cec ? b.model_path : cp);
+      if (!seen_canon.insert(ckey).second) continue;
+      raw_counts[b.model_id]++;
+      items.push_back(Item{ri, rlabel, std::move(b)});
+    }
+  }
+
+  std::set<std::string> reserved_ids;
+  for (const auto& it : items) {
+    if (raw_counts[it.bundle.model_id] == 1) {
+      reserved_ids.insert(it.bundle.model_id);
+    }
+  }
+
+  std::set<std::string> used_final_ids;
+  std::vector<DiscoveredServeBundle> out;
+  out.reserve(items.size());
+  for (auto& it : items) {
+    std::string final_id = it.bundle.model_id;
+    if (raw_counts[final_id] > 1 || used_final_ids.count(final_id) > 0) {
+      std::string cand = it.root_label + "/" + final_id;
+      if (reserved_ids.count(cand) > 0 || used_final_ids.count(cand) > 0) {
+        cand = it.root_label + "#" + std::to_string(it.root_idx + 1) + "/" + final_id;
+        for (int n = 2; reserved_ids.count(cand) > 0 || used_final_ids.count(cand) > 0; ++n) {
+          cand = it.root_label + "#" + std::to_string(it.root_idx + 1) + "_" + std::to_string(n) + "/" + final_id;
+        }
+      }
+      final_id = std::move(cand);
+      it.bundle.model_id = final_id;
+    }
+    used_final_ids.insert(final_id);
+    out.push_back(std::move(it.bundle));
+  }
+  return out;
+}
+
 std::vector<CachedServeModelInfo> list_cached_serve_models(
     const std::vector<std::filesystem::path>& extra_dirs,
     const std::filesystem::path& cache_dir_override) {
@@ -879,27 +1038,16 @@ std::vector<CachedServeModelInfo> list_cached_serve_models(
     if (!d.empty()) roots.push_back(d);
   }
 
+  const auto bundles = scan_serve_models_dirs(roots, false, false);
   std::vector<CachedServeModelInfo> out;
-  std::set<std::string> seen_canon;
-  std::error_code ec;
-
-  for (const auto& raw_root : roots) {
-    const fs::path root = resolve_existing_dir_canonical(raw_root);
-    if (root.empty()) continue;
-    const auto bundles = scan_serve_models_dir(root, false, false);
-    for (const auto& b : bundles) {
-      std::error_code cec;
-      const fs::path canon = fs::weakly_canonical(b.model_path, cec);
-      const std::string ckey = vx::platform::path_to_utf8(cec ? b.model_path : canon);
-      if (!seen_canon.insert(ckey).second) continue;
-
-      CachedServeModelInfo info;
-      info.id = b.model_id;
-      info.entry_path = b.model_path;
-      info.bundle = b;
-      info.modified_unix = file_mtime_unix(b.model_path);
-      out.push_back(std::move(info));
-    }
+  out.reserve(bundles.size());
+  for (const auto& b : bundles) {
+    CachedServeModelInfo info;
+    info.id = b.model_id;
+    info.entry_path = b.model_path;
+    info.bundle = b;
+    info.modified_unix = file_mtime_unix(b.model_path);
+    out.push_back(std::move(info));
   }
 
   std::sort(out.begin(), out.end(), [](const CachedServeModelInfo& a, const CachedServeModelInfo& b) {
@@ -998,23 +1146,37 @@ bool remove_cached_serve_model(std::string_view query,
     return true;
   }
 
-  // P0-2: Collect exact model IDs from external directories visible to `vx list` (e.g. `./models`, `--models-dir`)
-  // so `vx rm <id>` NEVER deletes an unrelated cache alias when `<id>` matches an external model listed by `vx list`!
+  // P0-2 & P1-5: Collect exact final listed IDs from `list_cached_serve_models(extra_dirs, cache_dir_override)`
+  // (plus raw IDs from extra dirs) so `vx rm <id>` shares the EXACT same resolved scope as `vx list` and NEVER
+  // falls through to deleting an unrelated cache alias when `<id>` matches an external model listed by `vx list`!
   std::set<std::string> external_ids_exact;
   std::set<std::string> external_ids_ci;
   std::map<std::string, std::string> external_id_path_ci;
-  for (const auto& ed : extra_dirs) {
-    if (ed.empty()) continue;
-    const fs::path ecanon = resolve_existing_dir_canonical(ed);
-    if (ecanon.empty()) continue;
-    std::error_code eec;
-    if (ecanon == root || (fs::equivalent(ecanon, root, eec) && !eec)) continue;
-    const auto ext_bundles = scan_serve_models_dir_impl(ecanon, false, false, nullptr);
-    for (const auto& eb : ext_bundles) {
-      external_ids_exact.insert(eb.model_id);
-      const std::string low_id = to_lower_ascii(eb.model_id);
+  if (!extra_dirs.empty()) {
+    const auto all_listed = list_cached_serve_models(extra_dirs, cache_dir_override);
+    for (const auto& item : all_listed) {
+      std::error_code cec;
+      const fs::path cp = strip_trailing_separators(fs::weakly_canonical(item.bundle.model_path, cec));
+      const bool in_cache = !cec && path_has_canonical_prefix(cp, root, /*allow_equal=*/false);
+      if (in_cache) continue;
+      external_ids_exact.insert(item.id);
+      const std::string low_id = to_lower_ascii(item.id);
       external_ids_ci.insert(low_id);
-      external_id_path_ci.emplace(low_id, vx::platform::path_to_utf8(eb.model_path));
+      external_id_path_ci.emplace(low_id, vx::platform::path_to_utf8(item.bundle.model_path));
+    }
+    for (const auto& ed : extra_dirs) {
+      if (ed.empty()) continue;
+      const fs::path ecanon = resolve_existing_dir_canonical(ed);
+      if (ecanon.empty()) continue;
+      std::error_code eec;
+      if (ecanon == root || (fs::equivalent(ecanon, root, eec) && !eec)) continue;
+      const auto ext_bundles = scan_serve_models_dir_impl(ecanon, false, false, nullptr);
+      for (const auto& eb : ext_bundles) {
+        external_ids_exact.insert(eb.model_id);
+        const std::string low_id = to_lower_ascii(eb.model_id);
+        external_ids_ci.insert(low_id);
+        external_id_path_ci.emplace(low_id, vx::platform::path_to_utf8(eb.model_path));
+      }
     }
   }
 
@@ -1440,20 +1602,44 @@ bool load_serve_config_file(const std::filesystem::path& path,
   std::istringstream lines(raw);
   std::string line;
   int line_no = 0;
-  while (std::getline(lines, line)) {
-    ++line_no;
-    if (!line.empty() && line.back() == '\r') line.pop_back();
+  auto strip_toml_comment = [](std::string s) -> std::string {
+    if (!s.empty() && s.back() == '\r') s.pop_back();
     bool in_sq = false, in_dq = false, esc = false;
-    size_t comment_pos = std::string::npos;
-    for (size_t i = 0; i < line.size(); ++i) {
-      const char c = line[i];
+    for (size_t i = 0; i < s.size(); ++i) {
+      const char c = s[i];
       if (esc) { esc = false; continue; }
       if (in_dq && c == '\\') { esc = true; continue; }
       if (!in_sq && c == '"') { in_dq = !in_dq; continue; }
       if (!in_dq && c == '\'') { in_sq = !in_sq; continue; }
-      if (!in_sq && !in_dq && c == '#') { comment_pos = i; break; }
+      if (!in_sq && !in_dq && c == '#') {
+        s.resize(i);
+        break;
+      }
     }
-    if (comment_pos != std::string::npos) line.resize(comment_pos);
+    return s;
+  };
+  auto array_brackets_balanced = [](std::string_view sv) -> bool {
+    bool in_sq = false, in_dq = false, esc = false;
+    int depth = 0;
+    for (size_t i = 0; i < sv.size(); ++i) {
+      const char c = sv[i];
+      if (esc) { esc = false; continue; }
+      if (in_dq && c == '\\') { esc = true; continue; }
+      if (!in_sq && c == '"') { in_dq = !in_dq; continue; }
+      if (!in_dq && c == '\'') { in_sq = !in_sq; continue; }
+      if (!in_sq && !in_dq) {
+        if (c == '[') ++depth;
+        else if (c == ']') {
+          --depth;
+          if (depth <= 0) return true;
+        }
+      }
+    }
+    return false;
+  };
+  while (std::getline(lines, line)) {
+    ++line_no;
+    line = strip_toml_comment(std::move(line));
     const std::string t = trim_ws(line);
     if (t.empty()) continue;
     if (t.front() == '[' && t.back() == ']') continue;
@@ -1467,6 +1653,24 @@ bool load_serve_config_file(const std::filesystem::path& path,
     if (key.empty()) {
       err_out = "TOML syntax error at line " + std::to_string(line_no) + ": empty key";
       return false;
+    }
+    // P1-6: Support multi-line TOML arrays (`models_dir = [\n  "A",\n  "B",\n]`).
+    if (!val.empty() && val.front() == '[' && !array_brackets_balanced(val)) {
+      const int start_line = line_no;
+      std::string next_line;
+      while (!array_brackets_balanced(val) && std::getline(lines, next_line)) {
+        ++line_no;
+        const std::string nt = trim_ws(strip_toml_comment(std::move(next_line)));
+        if (!nt.empty()) {
+          val.push_back(' ');
+          val += nt;
+        }
+      }
+      val = trim_ws(val);
+      if (!array_brackets_balanced(val) || val.back() != ']') {
+        err_out = "TOML syntax error at line " + std::to_string(start_line) + ": unterminated array";
+        return false;
+      }
     }
     auto unquote = [](std::string_view sv) -> std::string {
       std::string s = trim_ws(sv);

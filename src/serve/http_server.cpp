@@ -142,6 +142,7 @@ struct HttpServer::Impl {
   bool loading = false;
   bool swapping = false;
   std::string pending_model;
+  std::string last_loaded_model_id;  // P1-2: preserves reloadable single-model public ID after `/v1/models/unload`
   std::vector<HttpModelEntry> catalog;
   std::shared_ptr<ResponseStore> response_store = make_response_store();
   HttpServer::SwapFn swap_fn;
@@ -154,6 +155,7 @@ struct HttpServer::Impl {
   std::ofstream log;
 
   Impl(Api* a, const HttpConfig& cfg) : active_api(a), cancel_api(a), c(cfg) {
+    if (a) last_loaded_model_id = a->model_id();
     svr.set_tcp_nodelay(true);
   }
 
@@ -213,6 +215,7 @@ struct HttpServer::Impl {
     } else if (!shutting_down) {
       active_api = next_api;
       cancel_api = next_api;
+      last_loaded_model_id = next_api->model_id();
       loading = false;
       pending_model.clear();
     }
@@ -485,33 +488,31 @@ struct HttpServer::Impl {
         });
   }
 
-  HttpReply unavailable_reply(bool busy) const {
+  // P1-1: Lock-free state formatter (caller MUST hold `state_mu`) to guarantee ZERO recursive `state_mu` locks!
+  HttpReply unavailable_reply_locked(bool busy) const {
     if (busy) {
       return HttpReply{503, "application/json",
                        R"({"error":{"message":"server_busy: HTTP worker capacity reached","type":"server_error","code":"server_busy"}})"};
     }
-    bool is_loading = false;
-    bool is_swapping = false;
-    std::string pmodel;
-    {
-      std::lock_guard lk(state_mu);
-      is_loading = loading;
-      is_swapping = swapping;
-      pmodel = pending_model;
-    }
-    if (is_loading) {
+    if (loading) {
       nlohmann::ordered_json j = {
           {"error",
-           {{"message", pmodel.empty() ? std::string("model is loading") : ("model '" + pmodel + "' is loading")},
+           {{"message", pending_model.empty() ? std::string("model is loading") : ("model '" + pending_model + "' is loading")},
             {"type", "server_error"},
             {"code", "model_loading"}}}};
       return HttpReply{503, "application/json", j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)};
     }
-    if (is_swapping) {
+    if (swapping) {
       return HttpReply{503, "application/json", R"({"error":{"message":"model swap in progress","type":"server_error"}})"};
     }
     return HttpReply{503, "application/json",
                      R"({"error":{"message":"no model loaded; POST /v1/models/load first","type":"server_error","code":"no_model_loaded"}})"};
+  }
+
+  HttpReply unavailable_reply(bool busy) const {
+    if (busy) return unavailable_reply_locked(true);
+    std::lock_guard lk(state_mu);
+    return unavailable_reply_locked(false);
   }
 
   void routes() {
@@ -676,47 +677,50 @@ struct HttpServer::Impl {
       for (int attempt = 0; attempt < 4; ++attempt) {
         std::string want;
         bool need_swap = false;
+        std::optional<HttpReply> err_reply;
+        bool set_retry_after = false;
         {
           std::lock_guard lk(state_mu);
           if (shutting_down) {
-            reply(res, HttpReply{503, "application/json", R"({"error":{"message":"server is shutting down","type":"server_error"}})"});
-            return {};
-          }
-          bool in_cat = false;
-          want = resolve_want_locked(raw_model, in_cat);
-          const bool has_cat = !catalog.empty();
-          const bool active_matches = (active_api != nullptr) && (want.empty() || active_api->model_id() == want);
-          if (active_matches || (!has_cat && active_api != nullptr)) {
-            if (!exempt_overload && max_concurrent_req > 0 && inflight >= max_concurrent_req) {
-              res.set_header("Retry-After", "1");
-              reply(res, unavailable_reply(true));
-              return {};
-            }
-            ++inflight;
-            return ApiLease(this, active_api);
-          }
-          if (!has_cat || want.empty()) {
-            reply(res, unavailable_reply(false));
-            return {};
-          }
-          if (!in_cat) {
-            reply(res, model_not_found_reply(raw_model));
-            return {};
-          }
-          if (!swap_fn) {
-            if (active_api) {
+            err_reply = HttpReply{503, "application/json", R"({"error":{"message":"server is shutting down","type":"server_error"}})"};
+          } else {
+            bool in_cat = false;
+            want = resolve_want_locked(raw_model, in_cat);
+            const bool has_cat = !catalog.empty();
+            const bool active_matches = (active_api != nullptr) && (want.empty() || active_api->model_id() == want);
+            if (active_matches || (!has_cat && active_api != nullptr)) {
               if (!exempt_overload && max_concurrent_req > 0 && inflight >= max_concurrent_req) {
-                res.set_header("Retry-After", "1");
-                reply(res, unavailable_reply(true));
-                return {};
+                set_retry_after = true;
+                err_reply = unavailable_reply_locked(true);
+              } else {
+                ++inflight;
+                return ApiLease(this, active_api);
               }
-              ++inflight;
-              return ApiLease(this, active_api);
+            } else if (!has_cat || want.empty()) {
+              err_reply = unavailable_reply_locked(false);
+            } else if (!in_cat) {
+              err_reply = model_not_found_reply(raw_model);
+            } else if (!swap_fn) {
+              if (active_api) {
+                if (!exempt_overload && max_concurrent_req > 0 && inflight >= max_concurrent_req) {
+                  set_retry_after = true;
+                  err_reply = unavailable_reply_locked(true);
+                } else {
+                  ++inflight;
+                  return ApiLease(this, active_api);
+                }
+              } else {
+                err_reply = unavailable_reply_locked(false);
+              }
+            } else {
+              need_swap = true;
             }
-            reply(res, unavailable_reply(false));
-            return {};
           }
-          need_swap = true;
+        }
+        if (err_reply.has_value()) {
+          if (set_retry_after) res.set_header("Retry-After", "1");
+          reply(res, *err_reply);
+          return {};
         }
         if (!need_swap) break;
 
@@ -729,26 +733,30 @@ struct HttpServer::Impl {
         {
           std::lock_guard lk(state_mu);
           if (shutting_down) {
-            reply(res, HttpReply{503, "application/json", R"({"error":{"message":"server is shutting down","type":"server_error"}})"});
-            return {};
-          }
-          bool in_cat = false;
-          want = resolve_want_locked(raw_model, in_cat);
-          if (active_api && (want.empty() || active_api->model_id() == want)) {
-            if (!exempt_overload && max_concurrent_req > 0 && inflight >= max_concurrent_req) {
-              res.set_header("Retry-After", "1");
-              reply(res, unavailable_reply(true));
-              return {};
+            err_reply = HttpReply{503, "application/json", R"({"error":{"message":"server is shutting down","type":"server_error"}})"};
+          } else {
+            bool in_cat = false;
+            want = resolve_want_locked(raw_model, in_cat);
+            if (active_api && (want.empty() || active_api->model_id() == want)) {
+              if (!exempt_overload && max_concurrent_req > 0 && inflight >= max_concurrent_req) {
+                set_retry_after = true;
+                err_reply = unavailable_reply_locked(true);
+              } else {
+                ++inflight;
+                return ApiLease(this, active_api);
+              }
+            } else if (!catalog.empty() && !want.empty() && !in_cat) {
+              err_reply = model_not_found_reply(raw_model);
+            } else {
+              fn_copy = swap_fn;
+              if (fn_copy) swapping = true;
             }
-            ++inflight;
-            return ApiLease(this, active_api);
           }
-          if (!catalog.empty() && !want.empty() && !in_cat) {
-            reply(res, model_not_found_reply(raw_model));
-            return {};
-          }
-          fn_copy = swap_fn;
-          if (fn_copy) swapping = true;
+        }
+        if (err_reply.has_value()) {
+          if (set_retry_after) res.set_header("Retry-After", "1");
+          reply(res, *err_reply);
+          return {};
         }
         if (!fn_copy) {
           reply(res, unavailable_reply(false));
@@ -776,18 +784,21 @@ struct HttpServer::Impl {
         {
           std::lock_guard lk(state_mu);
           if (shutting_down) {
-            reply(res, HttpReply{503, "application/json", R"({"error":{"message":"server is shutting down","type":"server_error"}})"});
-            return {};
-          }
-          if (active_api) {
+            err_reply = HttpReply{503, "application/json", R"({"error":{"message":"server is shutting down","type":"server_error"}})"};
+          } else if (active_api) {
             if (!exempt_overload && max_concurrent_req > 0 && inflight >= max_concurrent_req) {
-              res.set_header("Retry-After", "1");
-              reply(res, unavailable_reply(true));
-              return {};
+              set_retry_after = true;
+              err_reply = unavailable_reply_locked(true);
+            } else {
+              ++inflight;
+              return ApiLease(this, active_api);
             }
-            ++inflight;
-            return ApiLease(this, active_api);
           }
+        }
+        if (err_reply.has_value()) {
+          if (set_retry_after) res.set_header("Retry-After", "1");
+          reply(res, *err_reply);
+          return {};
         }
       }
       reply(res, unavailable_reply(false));
@@ -925,7 +936,35 @@ struct HttpServer::Impl {
         cat_copy = catalog;
       }
       if (cat_copy.empty()) {
-        reply(res, lease ? lease.api->models() : unavailable_reply(false));
+        if (lease) {
+          reply(res, lease.api->models());
+          return;
+        }
+        // P1-2: When a single-model server with reload support is unloaded (or still loading), return 200 with
+        // the reloadable public model ID marked `loaded: false` so WebUI never keeps stale `loaded: true`.
+        std::string reload_id;
+        bool can_reload = false;
+        {
+          std::lock_guard lk(state_mu);
+          can_reload = static_cast<bool>(swap_fn);
+          reload_id = !last_loaded_model_id.empty() ? last_loaded_model_id : pending_model;
+        }
+        if (can_reload && !reload_id.empty()) {
+          const int64_t now_ts = std::chrono::duration_cast<std::chrono::seconds>(
+                                     std::chrono::system_clock::now().time_since_epoch()).count();
+          nlohmann::ordered_json out = {
+              {"object", "list"},
+              {"data", nlohmann::ordered_json::array({nlohmann::ordered_json::object({
+                           {"id", reload_id},
+                           {"object", "model"},
+                           {"created", now_ts},
+                           {"owned_by", CX_BRAND_SLUG},
+                           {"loaded", false},
+                       })})}};
+          reply(res, HttpReply{200, "application/json", out.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)});
+          return;
+        }
+        reply(res, unavailable_reply(false));
         return;
       }
       const std::string active_id = lease ? lease.api->model_id() : std::string();
@@ -1425,6 +1464,7 @@ bool HttpServer::load_initial_api(std::string pending_model,
     if (!impl_->shutting_down) {
       impl_->active_api = api;
       impl_->cancel_api = api;
+      impl_->last_loaded_model_id = api->model_id();
     }
     return true;
   } catch (const std::exception& e) {
@@ -1443,6 +1483,7 @@ void HttpServer::publish_api(Api* api) {
     } else if (!impl_->shutting_down) {
       impl_->active_api = api;
       impl_->cancel_api = api;
+      impl_->last_loaded_model_id = api->model_id();
       impl_->loading = false;
       impl_->pending_model.clear();
     }

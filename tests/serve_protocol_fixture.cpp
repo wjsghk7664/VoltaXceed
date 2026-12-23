@@ -9797,8 +9797,15 @@ void test_v040_usability_suite() {
                 r_ui->body.find("activeStream") != std::string::npos &&
                 r_ui->body.find("ev && ev.error") != std::string::npos &&
                 r_ui->body.find("stickyErrorBanner") != std::string::npos &&
-                r_ui->body.find("entry.loaded === true") != std::string::npos,
-            "v040: GET /ui serves hardened VoltaXceed WebUI with editingState, auto-load, merge-on-write, P0-4 live stream commit & BX P1-2 SSE error guard");
+                r_ui->body.find("entry.loaded === true") != std::string::npos &&
+                r_ui->body.find("parentUserMsgId") != std::string::npos &&
+                r_ui->body.find("findLiveParentIdx") != std::string::npos &&
+                r_ui->body.find("navigator.locks") != std::string::npos &&
+                r_ui->body.find("withStoreLock") != std::string::npos &&
+                r_ui->body.find("Number.isFinite(d.default_max_tokens)") != std::string::npos &&
+                r_ui->body.find("replaceMsgId") != std::string::npos &&
+                r_ui->body.find("excludeFromIdx") != std::string::npos,
+            "v040: GET /ui serves hardened VoltaXceed WebUI with P0-2 parent-bound stream, Web Locks, BX P0-5 non-destructive regen & BX P1-2 max_tokens guard");
     }
 
     // 2c. Publish active API -> /health becomes 200 ok; /props, /v1/models & /api/tags work
@@ -11077,6 +11084,184 @@ void test_v040_usability_suite() {
       schedA.stop();
       schedB.stop();
     }
+  }
+
+  // 8) Codex Round 2 Regressions (P0-1 DS41 raw safetensors ownership, P1-1 recursive state_mu fix,
+  //    P1-2 unloaded single-model /v1/models, P1-5 global multi-root catalog uniqueness + list/rm parity,
+  //    P1-6 Qwen4-Revision2 non-exclusion & multi-line TOML arrays)
+  {
+    const fs::path r2base = fs::temp_directory_path() / "vx_codex_r2_regs";
+    std::error_code ec;
+    fs::remove_all(r2base, ec);
+
+    // 8a. P0-1: DS41 Raw Safetensors deletion owns ONLY weight_map shards (or model.safetensors), preserving adapter_model.safetensors
+    {
+      const fs::path st_cache = r2base / "ds41_st_cache";
+      fs::create_directories(st_cache / "ds_idx", ec);
+      fs::create_directories(st_cache / "ds_single", ec);
+      fs::create_directories(st_cache / "ds_bad_idx", ec);
+      {
+        std::ofstream(st_cache / "ds_idx" / "config.json", std::ios::binary) << R"({"model_type":"deepseek_v41"})";
+        std::ofstream(st_cache / "ds_idx" / "model.safetensors.index.json", std::ios::binary)
+            << R"({"weight_map":{"embed.weight":"model-00001-of-00002.safetensors","lm_head.weight":"model-00002-of-00002.safetensors"}})";
+        std::ofstream(st_cache / "ds_idx" / "model-00001-of-00002.safetensors", std::ios::binary) << "SHARD1";
+        std::ofstream(st_cache / "ds_idx" / "model-00002-of-00002.safetensors", std::ios::binary) << "SHARD2";
+        std::ofstream(st_cache / "ds_idx" / "adapter_model.safetensors", std::ios::binary) << "KEEP_ADAPTER";
+
+        std::ofstream(st_cache / "ds_single" / "config.json", std::ios::binary) << R"({"model_type":"deepseek_v41"})";
+        std::ofstream(st_cache / "ds_single" / "model.safetensors", std::ios::binary) << "SINGLE_ST";
+        std::ofstream(st_cache / "ds_single" / "adapter_model.safetensors", std::ios::binary) << "KEEP_SINGLE_ADAPTER";
+
+        std::ofstream(st_cache / "ds_bad_idx" / "config.json", std::ios::binary) << R"({"model_type":"deepseek_v41"})";
+        std::ofstream(st_cache / "ds_bad_idx" / "model.safetensors.index.json", std::ios::binary)
+            << R"({"weight_map":{"bad":"../escape.safetensors"}})";
+        std::ofstream(st_cache / "ds_bad_idx" / "adapter_model.safetensors", std::ios::binary) << "KEEP_BAD";
+      }
+      std::string rid, rerr;
+      check(vx::serve::remove_cached_serve_model("ds_idx", rid, rerr, st_cache) &&
+                !fs::exists(st_cache / "ds_idx" / "model-00001-of-00002.safetensors", ec) &&
+                !fs::exists(st_cache / "ds_idx" / "model-00002-of-00002.safetensors", ec) &&
+                !fs::exists(st_cache / "ds_idx" / "model.safetensors.index.json", ec) &&
+                !fs::exists(st_cache / "ds_idx" / "config.json", ec) &&
+                fs::exists(st_cache / "ds_idx" / "adapter_model.safetensors", ec),
+            "codex-r2 P0-1: indexed DS41 safetensors deletion removes ONLY weight_map shards and preserves adapter_model.safetensors");
+      check(vx::serve::remove_cached_serve_model("ds_single", rid, rerr, st_cache) &&
+                !fs::exists(st_cache / "ds_single" / "model.safetensors", ec) &&
+                !fs::exists(st_cache / "ds_single" / "config.json", ec) &&
+                fs::exists(st_cache / "ds_single" / "adapter_model.safetensors", ec),
+            "codex-r2 P0-1: single-file DS41 safetensors deletion removes ONLY model.safetensors and preserves adapter_model.safetensors");
+      check(!vx::serve::remove_cached_serve_model("ds_bad_idx", rid, rerr, st_cache) &&
+                fs::exists(st_cache / "ds_bad_idx" / "adapter_model.safetensors", ec),
+            "codex-r2 P0-1: malformed/traversal safetensors index is refused without deleting unrelated files");
+    }
+
+    // 8b. P1-5: Globally unique multi-root catalog disambiguation (`local/m.gguf`, `mirror/m.gguf`, `mirror/local/m.gguf`)
+    //     + list/rm parity on disambiguated external IDs
+    {
+      const fs::path root_local = r2base / "p15_roots" / "local";
+      const fs::path root_mirror = r2base / "p15_roots" / "mirror";
+      fs::create_directories(root_local, ec);
+      fs::create_directories(root_mirror / "local", ec);
+      {
+        std::ofstream(root_local / "m.gguf", std::ios::binary) << "LOCAL_M";
+        std::ofstream(root_mirror / "m.gguf", std::ios::binary) << "MIRROR_M";
+        std::ofstream(root_mirror / "local" / "m.gguf", std::ios::binary) << "MIRROR_LOCAL_M";
+      }
+      const auto multi = vx::serve::scan_serve_models_dirs({root_local, root_mirror});
+      std::set<std::string> uniq_ids;
+      for (const auto& b : multi) uniq_ids.insert(b.model_id);
+      check(multi.size() == 3 && uniq_ids.size() == 3 &&
+                uniq_ids.count("local/m") == 1 && uniq_ids.count("mirror/m") == 1 &&
+                uniq_ids.count("local#1/m") == 1,
+            "codex-r2 P1-5: multi-root scan_serve_models_dirs yields 3 globally unique IDs with zero collisions/drops");
+
+      // Verify `vx rm` refuses deleting an external model referenced by its disambiguated `vx list` ID
+      std::string rid, rerr;
+      check(!vx::serve::remove_cached_serve_model("mirror/m", rid, rerr, root_local, {root_mirror}) &&
+                fs::exists(root_local / "m.gguf", ec) &&
+                fs::exists(root_mirror / "m.gguf", ec),
+            "codex-r2 P1-5: remove_cached_serve_model refuses disambiguated external listed ID without touching cache");
+    }
+
+    // 8c. P1-6: `Qwen4-Revision2-Q4_K_M.gguf` NOT excluded by DS41 aux filter + multi-line TOML arrays
+    {
+      const fs::path rev_dir = r2base / "p16_rev";
+      fs::create_directories(rev_dir, ec);
+      {
+        std::ofstream(rev_dir / "Qwen4-Revision2-Q4_K_M.gguf", std::ios::binary) << "QWEN4_REV2";
+        std::ofstream(rev_dir / "VX-DeepSeek-V4.1-Vision.gguf", std::ios::binary) << "DS41_VIS";
+        std::ofstream(rev_dir / "VX-DeepSeek-V4.1-Engram.gguf", std::ios::binary) << "DS41_ENG";
+        std::ofstream(rev_dir / "VX-DeepSeek-V4.1-DSpark.gguf", std::ios::binary) << "DS41_DSP";
+      }
+      const auto rev_b = vx::serve::discover_serve_bundle(rev_dir / "Qwen4-Revision2-Q4_K_M.gguf");
+      check(!rev_b.model_path.empty() && rev_b.model_id == "Qwen4-Revision2-Q4_K_M",
+            "codex-r2 P1-6: discover_serve_bundle discovers Qwen4-Revision2-Q4_K_M.gguf");
+      const auto rev_scan = vx::serve::scan_serve_models_dir(rev_dir);
+      check(rev_scan.size() == 1 && rev_scan[0].model_id == "Qwen4-Revision2-Q4_K_M",
+            "codex-r2 P1-6: scan_serve_models_dir lists Qwen4-Revision2 while excluding DS41 Vision/Engram/DSpark");
+
+      const fs::path ml_toml = r2base / "multiline.toml";
+      {
+        std::ofstream(ml_toml, std::ios::binary)
+            << "[serve]\n"
+            << "models_dir = [\n"
+            << "  \"dirM1\", # first root\n"
+            << "  \"dirM2\",\n"
+            << "]\n"
+            << "port = 8199\n";
+      }
+      std::map<std::string, std::string> ml_kv;
+      std::string ml_err;
+      check(vx::serve::load_serve_config_file(ml_toml, ml_kv, ml_err) &&
+                ml_kv["models-dir"] == "dirM1\ndirM2" && ml_kv["port"] == "8199",
+            "codex-r2 P1-6: multi-line TOML models_dir array with comments parses cleanly");
+    }
+
+    // 8d. P1-1 & P1-2: Unloaded single-model server returns HTTP 503 (NOT 500 recursive mutex deadlock!)
+    //     and GET /v1/models returns 200 with reloadable public ID marked loaded:false!
+    {
+      const std::string tmpl_src =
+          "{%- for m in messages -%}<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n{%- endfor -%}"
+          "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+      auto vd = make_test_vocab(tmpl_src);
+      vx::serve::Tokenizer tok(vd);
+      vx::serve::ChatTemplate tmpl(tmpl_src, "", "<|im_end|>");
+      auto trie = make_trie(tok);
+      ScriptedBackend sb(tok.n_vocab(), tok.data().eos);
+      vx::serve::SchedConfig sc;
+      sc.max_active = 2;
+      sc.park_slots = 0;
+      vx::serve::Scheduler sched(sb, sc);
+      vx::serve::ApiConfig ac;
+      ac.model_id = "single-reloadable";
+      vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+      vx::serve::HttpConfig hc;
+      hc.host = "127.0.0.1";
+      hc.port = 0;
+      hc.threads = 4;
+      vx::serve::HttpServer svr(api, hc);
+      svr.set_swap_handler([&](const std::string&, std::function<void(vx::serve::Api*)> publish) -> vx::serve::HttpReply {
+        publish(&api);
+        return vx::serve::HttpReply{200, "application/json", R"({"status":"loaded","loaded":true,"model":"single-reloadable"})"};
+      });
+      svr.set_unload_handler([&](std::function<void(vx::serve::Api*)> publish) -> vx::serve::HttpReply {
+        publish(nullptr);
+        return vx::serve::HttpReply{200, "application/json", R"({"status":"unloaded","loaded":false})"};
+      });
+      svr.start();
+      httplib::Client cli("127.0.0.1", svr.port());
+      cli.set_read_timeout(5);
+
+      auto ru = cli.Post("/v1/models/unload", "{}", "application/json");
+      check(ru && ru->status == 200, "codex-r2 P1-1: single-model /v1/models/unload -> 200");
+
+      auto rc = cli.Post("/v1/chat/completions",
+                         R"({"model":"single-reloadable","messages":[{"role":"user","content":"hi"}]})",
+                         "application/json");
+      auto rr = cli.Post("/v1/responses",
+                         R"({"model":"single-reloadable","input":"hi"})",
+                         "application/json");
+      auto ro = cli.Post("/api/chat",
+                         R"({"model":"single-reloadable","stream":false,"messages":[{"role":"user","content":"hi"}]})",
+                         "application/json");
+      check(rc && rc->status == 503 && rr && rr->status == 503 && ro && ro->status == 503,
+            "codex-r2 P1-1: unloaded single-model chat/responses/ollama return 503 (zero state_mu recursive deadlock / 500)");
+
+      auto rm = cli.Get("/v1/models");
+      check(rm && rm->status == 200, "codex-r2 P1-2: unloaded single-model GET /v1/models returns 200");
+      if (rm && rm->status == 200) {
+        const json mj = json::parse(rm->body);
+        check(mj["data"].is_array() && mj["data"].size() == 1 &&
+                  mj["data"][0]["id"] == "single-reloadable" && mj["data"][0]["loaded"] == false,
+              "codex-r2 P1-2: unloaded single-model /v1/models lists reloadable public ID with loaded=false");
+      }
+
+      svr.stop();
+      sched.stop();
+    }
+
+    fs::remove_all(r2base, ec);
   }
 }
 

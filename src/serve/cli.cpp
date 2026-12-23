@@ -1741,56 +1741,45 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   const bool has_initial_model =
       has_explicit_model || (!want_gpu && !explicit_models_dir && explicit_mock);
 
-  // BX P1-18: Disambiguate colliding model IDs across multiple `--models-dir` roots instead of silently shadowing!
-  struct ScannedCatalogItem {
-    size_t root_idx = 0;
-    std::string root_label;
-    DiscoveredServeBundle bundle;
-  };
-  std::vector<ScannedCatalogItem> scanned_items;
-  std::set<std::string> seen_canon_paths;
-  std::map<std::string, int> raw_id_counts;
-  for (size_t ri = 0; ri < models_dirs.size(); ++ri) {
-    const fs::path& md = models_dirs[ri];
-    std::string rlabel = path_to_utf8(md.filename());
-    if (rlabel.empty() || rlabel == "." || rlabel == "..") {
-      std::error_code ec;
-      const fs::path cm = fs::weakly_canonical(md, ec);
-      rlabel = !ec ? path_to_utf8(cm.filename()) : ("dir" + std::to_string(ri + 1));
-    }
-    if (rlabel.empty()) rlabel = "dir" + std::to_string(ri + 1);
-    auto found = scan_serve_models_dir(md, no_drafter_cli, no_vision_cli);
-    for (auto& b : found) {
-      std::error_code ec;
-      const fs::path cp = fs::weakly_canonical(b.model_path, ec);
-      const std::string ckey = path_to_utf8(ec ? b.model_path : cp);
-      if (!seen_canon_paths.insert(ckey).second) continue;  // same physical file across duplicate root
-      raw_id_counts[b.model_id]++;
-      scanned_items.push_back(ScannedCatalogItem{ri, rlabel, std::move(b)});
-    }
-  }
+  // P1-5 & BX P1-18: Globally unique multi-root catalog disambiguation via shared `scan_serve_models_dirs()`.
+  auto disambiguated_catalog = scan_serve_models_dirs(models_dirs, no_drafter_cli, no_vision_cli);
   std::map<std::string, DiscoveredServeBundle> catalog_map;
   std::vector<HttpModelEntry> http_catalog;
-  for (auto& item : scanned_items) {
-    std::string final_id = item.bundle.model_id;
-    if (raw_id_counts[final_id] > 1) {
-      std::string cand = item.root_label + "/" + final_id;
-      if (catalog_map.count(cand)) {
-        cand = item.root_label + "#" + std::to_string(item.root_idx + 1) + "/" + final_id;
-      }
-      final_id = std::move(cand);
-      item.bundle.model_id = final_id;
-    }
+  http_catalog.reserve(disambiguated_catalog.size());
+  for (auto& b : disambiguated_catalog) {
     HttpModelEntry entry;
-    entry.id = final_id;
-    entry.meta.size_bytes = item.bundle.total_bytes;
-    entry.meta.quantization_level = item.bundle.quant_tag;
+    entry.id = b.model_id;
+    entry.meta.size_bytes = b.total_bytes;
+    entry.meta.quantization_level = b.quant_tag;
     entry.loaded = false;
     http_catalog.push_back(std::move(entry));
-    catalog_map.emplace(std::move(final_id), std::move(item.bundle));
+    catalog_map.emplace(b.model_id, std::move(b));
   }
   if (!has_initial_model && catalog_map.empty()) {
     fail("vx serve: specify a model path, directory, --tok-dir, or --models-dir <dir>");
+  }
+
+  // P1-5: Check early whether initial model's explicit `--alias` / `--model-id` (or stem) collides with a
+  // DIFFERENT physical file in `--models-dir` catalog so unload+reload can never silently switch to the wrong file!
+  const fs::path initial_model_path = [&]() -> fs::path {
+    const std::string raw = a_serve.has("model") ? a_serve.get("model") : (!a_serve.pos.empty() ? a_serve.pos[0] : std::string());
+    if (raw.empty()) return {};
+    std::error_code ec;
+    const fs::path p = utf8_path(raw);
+    const fs::path cp = fs::weakly_canonical(p, ec);
+    return ec ? p : cp;
+  }();
+  if (has_initial_model && !catalog_map.empty() && a_serve.has("model-id")) {
+    const std::string explicit_alias = a_serve.get("model-id");
+    if (auto cit = catalog_map.find(explicit_alias); cit != catalog_map.end()) {
+      std::error_code ec;
+      const fs::path cp_cat = fs::weakly_canonical(cit->second.model_path, ec);
+      const fs::path cat_cmp = ec ? cit->second.model_path : cp_cat;
+      if (initial_model_path.empty() || cat_cmp != initial_model_path) {
+        fail("vx serve: --alias/--model-id '{}' conflicts with different catalog model '{}'; choose a unique alias",
+             explicit_alias, path_to_utf8(cit->second.model_path));
+      }
+    }
   }
 
   // Parse & validate HTTP options BEFORE binding or loading model weights.
@@ -2368,17 +2357,18 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
             }
             std::fflush(stdout);
             initial_public_model_id = rt->api->model_id();
-            // AX P1-3: Keep initial model (e.g. custom `--alias`) registered in Router catalog so it remains
-            // visible in `/v1/models` and reloadable after swapping to another catalog model.
+            // P1-5: Verify initial model's resolved public ID does not silently collide with a DIFFERENT physical
+            // catalog file; if clean, register it in Router catalog so it stays reloadable after swapping away.
             if (!http_catalog.empty() && !initial_public_model_id.empty()) {
-              bool in_cat = false;
-              for (const auto& entry : http_catalog) {
-                if (entry.id == initial_public_model_id) {
-                  in_cat = true;
-                  break;
+              if (auto cit = catalog_map.find(initial_public_model_id); cit != catalog_map.end()) {
+                std::error_code ec;
+                const fs::path cp_cat = fs::weakly_canonical(cit->second.model_path, ec);
+                const fs::path cat_cmp = ec ? cit->second.model_path : cp_cat;
+                if (initial_model_path.empty() || cat_cmp != initial_model_path) {
+                  fail("initial model public ID '{}' conflicts with different catalog model '{}'; pass a distinct --alias / --model-id",
+                       initial_public_model_id, path_to_utf8(cit->second.model_path));
                 }
-              }
-              if (!in_cat) {
+              } else {
                 HttpModelEntry init_entry;
                 init_entry.id = initial_public_model_id;
                 init_entry.meta = rt->api->model_meta();
@@ -2905,7 +2895,8 @@ int cmd_ctl(const Args& a) {
     if (a.has("lora")) body["lora"] = a.get("lora");
     if (a.has("model-id")) body["model_id"] = a.get("model-id");
     if (a.has("slots")) body["slots"] = a.geti("slots", 8);
-    if (a.has("ctx")) body["ctx"] = a.geti("ctx", 8192);
+    if (a.has("ctx-auto")) body["ctx"] = "auto";
+    else if (a.has("ctx")) body["ctx"] = a.geti("ctx", 8192);
     res = cli.Post(base + "/models/swap", hd, body.dump(), "application/json");
   } else if (what == "lora") {
     if (a.pos.size() == 1) {

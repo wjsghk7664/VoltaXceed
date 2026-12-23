@@ -296,7 +296,7 @@ let activeChatId = chats[0].id;
 let pendingImages = [];
 let editingState = null;  // { chatId, index }
 let abortCtrl = null;
-let activeStream = null;  // { chatId, msgId, startedAt, msg }
+let activeStream = null;  // { chatId, msgId, parentUserMsgId, parentUserText, parentUserImgSig, replaceMsgId, startedAt, msg }
 let stickyErrorBanner = false;
 let serverInfo = { model: "", loaded: false, vision: false, max_context: 4096 };
 let modelsCatalog = [];
@@ -306,6 +306,24 @@ const chatEl = $("chat"), promptEl = $("promptBox"), sendBtn = $("sendBtn");
 
 function t(k){ return (I18N[lang] || I18N.en)[k] || k; }
 function activeChat(){ return chats.find(c => c.id === activeChatId) || chats[0]; }
+function imgSig(imgs){ return JSON.stringify(Array.isArray(imgs) ? imgs : []); }
+function findLiveParentIdx(live, parentId, parentText, parentImgSig){
+  if (!live || !Array.isArray(live.messages) || !parentId) return -1;
+  return live.messages.findIndex(m =>
+    m && m.role === "user" && m.id === parentId &&
+    (m.text || "") === (parentText || "") &&
+    imgSig(m.images) === (parentImgSig || "[]")
+  );
+}
+let _storeLockQueue = Promise.resolve();
+function withStoreLock(fn){
+  if (typeof navigator !== "undefined" && navigator.locks && typeof navigator.locks.request === "function") {
+    return navigator.locks.request("vx_chat_store", () => fn());
+  }
+  const next = _storeLockQueue.then(() => fn(), () => fn());
+  _storeLockQueue = next.then(() => {}, () => {});
+  return next;
+}
 function persistMergedChats(){
   try {
     localStorage.setItem(CHATS_KEY, JSON.stringify(chats));
@@ -320,7 +338,7 @@ function persistMergedChats(){
     }
   }
 }
-function saveChats(){
+function saveChatsSync(){
   // Merge-on-write with latest localStorage + tombstones so concurrent tabs never wipe each other's chats.
   const merged = mergeChats(chats, readStoredChats(), deletedTombstones, readDeletedTombstones());
   chats = merged.chats.length ? merged.chats : [newChatObj()];
@@ -328,31 +346,56 @@ function saveChats(){
   if (!chats.some(c => c.id === activeChatId)) activeChatId = chats[0].id;
   persistMergedChats();
 }
-function commitStreamResult(chatId, startedAt, msgSnapshot, removePlaceholderId){
-  // P0-4: Re-lookup the LIVE chat object after merging latest localStorage + tombstones so cross-tab
-  // storage events during streaming never detach `c` or drop completed answers (and never resurrect deleted chats).
-  const latestStored = readStoredChats();
-  const latestDel = readDeletedTombstones();
-  const merged = mergeChats(chats, latestStored, deletedTombstones, latestDel);
-  chats = merged.chats;
-  deletedTombstones = merged.deleted;
-  if (!isChatDeleted(chatId, startedAt, deletedTombstones)) {
-    const live = chats.find(x => x.id === chatId);
-    if (live) {
-      if (removePlaceholderId) {
-        live.messages = live.messages.filter(m => m.id !== removePlaceholderId);
-      }
-      if (msgSnapshot) {
-        const idx = live.messages.findIndex(m => m.id === msgSnapshot.id);
-        if (idx >= 0) live.messages[idx] = msgSnapshot;
-        else live.messages.push(msgSnapshot);
-        touchChat(live);
+function saveChats(){
+  if (typeof navigator !== "undefined" && navigator.locks && typeof navigator.locks.request === "function") {
+    return withStoreLock(() => saveChatsSync());
+  }
+  saveChatsSync();
+  return Promise.resolve();
+}
+function commitStreamResult(spec, msgSnapshot){
+  // P0-2: Serialize read-merge-write with Web Locks and bind assistant replies strictly to `parentUserMsgId`.
+  // If another tab edited or deleted the parent user message (or already completed a different branch reply),
+  // discard the stale reply cleanly so `[Q-B, A-B, A-A]` corruption can never happen!
+  return withStoreLock(() => {
+    const latestStored = readStoredChats();
+    const latestDel = readDeletedTombstones();
+    const merged = mergeChats(chats, latestStored, deletedTombstones, latestDel);
+    chats = merged.chats;
+    deletedTombstones = merged.deleted;
+    let committed = false;
+    if (spec && msgSnapshot && !isChatDeleted(spec.chatId, spec.startedAt, deletedTombstones)) {
+      const live = chats.find(x => x.id === spec.chatId);
+      const pIdx = findLiveParentIdx(live, spec.parentUserMsgId, spec.parentUserText, spec.parentUserImgSig);
+      if (live && pIdx >= 0) {
+        const nextIdx = pIdx + 1;
+        if (spec.replaceMsgId) {
+          const rIdx = live.messages.findIndex(m => m && m.id === spec.replaceMsgId);
+          if (rIdx === nextIdx) {
+            live.messages[rIdx] = msgSnapshot;
+            touchChat(live);
+            committed = true;
+          } else if (nextIdx === live.messages.length) {
+            live.messages.push(msgSnapshot);
+            touchChat(live);
+            committed = true;
+          }
+        } else if (nextIdx === live.messages.length) {
+          live.messages.push(msgSnapshot);
+          touchChat(live);
+          committed = true;
+        } else if (live.messages[nextIdx] && live.messages[nextIdx].id === msgSnapshot.id) {
+          live.messages[nextIdx] = msgSnapshot;
+          touchChat(live);
+          committed = true;
+        }
       }
     }
-  }
-  if (!chats.length) chats = [newChatObj()];
-  if (!chats.some(c => c.id === activeChatId)) activeChatId = chats[0].id;
-  persistMergedChats();
+    if (!chats.length) chats = [newChatObj()];
+    if (!chats.some(c => c.id === activeChatId)) activeChatId = chats[0].id;
+    persistMergedChats();
+    return committed;
+  });
 }
 function clearEditMode(resetDraft = false){
   editingState = null;
@@ -573,10 +616,11 @@ function buildMsgNode(msg, idx){
     rgBtn.onclick = () => {
       if (abortCtrl) return;
       clearEditMode(Boolean(editingState));
-      activeChat().messages.pop();
-      touchChat(activeChat());
-      saveChats(); renderChat();
-      runAssistantTurn();
+      // BX P0-5: Keep the previous good assistant message intact in memory & localStorage during Regenerate;
+      // exclude it only from the outgoing API request and replace it ONLY once regeneration succeeds.
+      const c = activeChat();
+      const parentUser = (idx > 0 && c.messages[idx - 1] && c.messages[idx - 1].role === "user") ? c.messages[idx - 1] : null;
+      runAssistantTurn({ replaceMsgId: msg.id, excludeFromIdx: idx, parentUserMsg: parentUser });
     };
     acts.appendChild(rgBtn);
   }
@@ -693,20 +737,35 @@ function authHeaders(){
     const d = await r.json();
     const pill = $("statusPill"), txt = $("statusTxt"), banner = $("loadBanner");
     if (r.status === 503 || d.status === "loading" || d.status === "swapping"){
+      serverInfo = Object.assign({}, d, { loaded: false });
+      modelsCatalog = modelsCatalog.map(m => Object.assign({}, m, { loaded: false }));
       pill.className = "pill warn";
       txt.textContent = d.status === "swapping" ? "swapping..." : "loading...";
       banner.textContent = t("loadingModel") + (d.model ? " (" + d.model + ")" : "");
       banner.classList.add("show");
+      const ms = $("modelSelect");
+      if (d.model && !ms.options.length){
+        const opt = document.createElement("option");
+        opt.value = d.model; opt.textContent = d.model; opt.selected = true;
+        ms.appendChild(opt);
+      }
       return;
     }
     if (!stickyErrorBanner) banner.classList.remove("show");
     serverInfo = d;
+    if (d.loaded === false) {
+      // P1-2: Invalidate stale `loaded: true` entries immediately when /health reports unloaded.
+      modelsCatalog = modelsCatalog.map(m => Object.assign({}, m, { loaded: false }));
+    }
     pill.className = "pill ok";
     txt.textContent = d.loaded === false ? "idle" : ((d.drafter ? "Spec " : "") + (d.kv_mode || t("ready")));
-    if (d.max_context) $("maxTok").max = String(d.max_context);
-    if (d.default_max_tokens && !$("maxTok").dataset.touched){
-      const cap = d.max_context ? Math.min(d.default_max_tokens, Math.max(16, d.max_context - 64)) : d.default_max_tokens;
-      $("maxTok").value = String(cap);
+    if (Number.isFinite(d.max_context) && d.max_context > 0) $("maxTok").max = String(d.max_context);
+    // BX P1-2: Guard against negative default_max_tokens (-1 = unlimited) so max_tokens is never set to -1!
+    if (Number.isFinite(d.default_max_tokens) && d.default_max_tokens > 0 && !$("maxTok").dataset.touched){
+      const cap = (Number.isFinite(d.max_context) && d.max_context > 64)
+        ? Math.min(d.default_max_tokens, d.max_context - 64)
+        : d.default_max_tokens;
+      $("maxTok").value = String(Math.max(1, cap));
     }
     $("attachBtn").style.display = (d.vision === false) ? "none" : "inline-flex";
     const ms = $("modelSelect");
@@ -714,6 +773,9 @@ function authHeaders(){
     if (mr.ok){
       const md = await mr.json();
       modelsCatalog = Array.isArray(md.data) ? md.data : [];
+      if (d.loaded === false) {
+        modelsCatalog = modelsCatalog.map(m => Object.assign({}, m, { loaded: false }));
+      }
       const curVal = ms.value || d.model;
       ms.innerHTML = "";
       for (const m of modelsCatalog){
@@ -725,8 +787,11 @@ function authHeaders(){
       }
       if (!ms.options.length && d.model){
         const opt = document.createElement("option");
-        opt.value = d.model; opt.textContent = d.model; ms.appendChild(opt);
+        opt.value = d.model; opt.textContent = d.model; opt.selected = true; ms.appendChild(opt);
       }
+      if (!ms.value && ms.options.length) ms.value = ms.options[0].value;
+    } else if (d.loaded === false && ms.options.length) {
+      for (const opt of ms.options) opt.textContent = opt.value;
     }
     const sr = await fetch("/slots", { headers: authHeaders() });
     if (sr.ok){
@@ -747,43 +812,59 @@ function authHeaders(){
 }
 
 async function ensureModelLoaded(modelId){
-  if (!modelId) return true;
-  if ((!serverInfo.model && !modelsCatalog.length) || (serverInfo.loaded === false && !modelsCatalog.length)) {
+  // P1-2: Always refresh server state when model ID is missing or state is unloaded/empty; never invent `"default"`.
+  let targetId = modelId || $("modelSelect").value || serverInfo.model || "";
+  if (!targetId || serverInfo.loaded === false || (!serverInfo.model && !modelsCatalog.length)) {
     await pollStatus();
+    targetId = modelId || $("modelSelect").value || serverInfo.model || (modelsCatalog[0] ? modelsCatalog[0].id : "");
   }
-  const entry = modelsCatalog.find(m => m.id === modelId);
+  if (!targetId) {
+    throw new Error("Model is still loading — please wait until a model is available.");
+  }
+  const entry = modelsCatalog.find(m => m.id === targetId);
   // P1-1: Never trigger unnecessary `/v1/models/load` on an already-loaded single-model server (e.g. `--backend mock`).
-  if (entry && entry.loaded === true) return true;
-  if (serverInfo.loaded !== false && serverInfo.model && serverInfo.model === modelId) return true;
-  if (serverInfo.loaded !== false && modelsCatalog.length === 1 && entry && entry.loaded !== false) return true;
+  if (serverInfo.loaded !== false) {
+    if (entry && entry.loaded === true) return targetId;
+    if (serverInfo.model && serverInfo.model === targetId) return targetId;
+    if (modelsCatalog.length === 1 && entry && entry.loaded !== false) return targetId;
+  }
   const banner = $("loadBanner");
   if (banner) {
-    banner.textContent = t("loadingModel") + " (" + modelId + ")";
+    banner.textContent = t("loadingModel") + " (" + targetId + ")";
     banner.classList.add("show");
   }
   const lr = await fetch("/v1/models/load", {
     method: "POST",
     headers: authHeaders(),
-    body: JSON.stringify({ model: modelId }),
+    body: JSON.stringify({ model: targetId }),
     signal: abortCtrl ? abortCtrl.signal : undefined
   });
   if (!lr.ok) {
     throw new Error(`Model load HTTP ${lr.status}: ` + await lr.text());
   }
   await pollStatus();
-  return true;
+  return serverInfo.model || $("modelSelect").value || targetId;
 }
 )HTML";
 
-    static constexpr std::string_view kPart5 = R"HTML(async function runAssistantTurn(){
+    static constexpr std::string_view kPart5 = R"HTML(async function runAssistantTurn(opts = {}){
   stickyErrorBanner = false;
   const c = activeChat();
   const streamChatId = c.id;
   const streamStartedAt = Math.max(Date.now(), Number(c.updatedAt) || 0);
+  const srcMsgs = (typeof opts.excludeFromIdx === "number" && opts.excludeFromIdx >= 0)
+    ? c.messages.slice(0, opts.excludeFromIdx)
+    : c.messages.slice();
+  let parentUser = opts.parentUserMsg || null;
+  if (!parentUser) {
+    for (let i = srcMsgs.length - 1; i >= 0; --i) {
+      if (srcMsgs[i] && srcMsgs[i].role === "user") { parentUser = srcMsgs[i]; break; }
+    }
+  }
   const apiMessages = [];
   const sys = ($("sysPrompt").value || "").trim();
   if (sys) apiMessages.push({ role: "system", content: sys });
-  for (const m of c.messages){
+  for (const m of srcMsgs){
     if (m.role === "user" && m.images && m.images.length){
       const parts = m.images.map(u => ({ type: "image_url", image_url: { url: u } }));
       if (m.text) parts.push({ type: "text", text: m.text });
@@ -796,14 +877,37 @@ async function ensureModelLoaded(modelId){
     }
   }
 
-  const chosenModel = $("modelSelect").value || serverInfo.model || "default";
-  const aMsg = { id: makeMsgId(), role: "assistant", model: chosenModel, text: "", reasoning: "", tool_calls: [], thinkSec: 0, meta: null };
-  activeStream = { chatId: streamChatId, msgId: aMsg.id, startedAt: streamStartedAt, msg: aMsg };
-  c.messages.push(aMsg);
+  // P0-2 & BX P0-5: Do NOT push an empty assistant placeholder into `c.messages` or `localStorage` before tokens arrive!
+  // Render a transient streaming DOM node and bind `activeStream` strictly to `parentUserMsgId`.
+  const initialModel = $("modelSelect").value || serverInfo.model || "";
+  const aMsg = {
+    id: makeMsgId(),
+    parentUserMsgId: parentUser ? parentUser.id : "",
+    role: "assistant",
+    model: initialModel,
+    text: "",
+    reasoning: "",
+    tool_calls: [],
+    thinkSec: 0,
+    meta: null
+  };
+  const streamSpec = {
+    chatId: streamChatId,
+    msgId: aMsg.id,
+    parentUserMsgId: parentUser ? parentUser.id : "",
+    parentUserText: parentUser ? (parentUser.text || "") : "",
+    parentUserImgSig: parentUser ? imgSig(parentUser.images) : "[]",
+    replaceMsgId: opts.replaceMsgId || "",
+    startedAt: streamStartedAt,
+    msg: aMsg
+  };
+  activeStream = streamSpec;
   renderChat();
-  const nodes = chatEl.querySelectorAll(".msg.assistant");
-  const wrap = nodes[nodes.length - 1];
-  const bodyEl = wrap.querySelector(".md");
+  const streamNode = buildMsgNode(aMsg, c.messages.length);
+  chatEl.appendChild(streamNode.wrap);
+  chatEl.scrollTop = chatEl.scrollHeight;
+  const wrap = streamNode.wrap;
+  const bodyEl = streamNode.body;
   let thinkDetails = null, thinkBody = null, thinkSum = null;
   let thinkT0 = 0;
   let streamError = "";
@@ -813,7 +917,8 @@ async function ensureModelLoaded(modelId){
   sendBtn.className = "danger";
 
   try {
-    await ensureModelLoaded(chosenModel);
+    const chosenModel = await ensureModelLoaded($("modelSelect").value || "");
+    aMsg.model = chosenModel;
     const reqBody = {
       model: chosenModel,
       messages: apiMessages,
@@ -824,9 +929,10 @@ async function ensureModelLoaded(modelId){
       top_k: parseInt($("topK").value || "0", 10),
       min_p: parseFloat($("minP").value || "0"),
       repeat_penalty: parseFloat($("repPen").value || "1"),
-      max_tokens: parseInt($("maxTok").value || "4096", 10),
       reasoning_effort: $("reasonSel").value || "auto"
     };
+    const parsedMaxTok = parseInt($("maxTok").value || "4096", 10);
+    if (Number.isFinite(parsedMaxTok) && parsedMaxTok >= 1) reqBody.max_tokens = parsedMaxTok;
     const seedStr = ($("seedBox").value || "").trim();
     if (seedStr !== "") reqBody.seed = parseInt(seedStr, 10);
     const rawSchema = ($("schemaBox").value || "").trim();
@@ -919,21 +1025,25 @@ async function ensureModelLoaded(modelId){
     sendBtn.textContent = t("send");
     sendBtn.className = "";
     const hasContent = Boolean((aMsg.text && aMsg.text.trim()) || (aMsg.reasoning && aMsg.reasoning.trim()) || (aMsg.tool_calls && aMsg.tool_calls.length));
-    if (streamError && !hasContent){
-      // BX P1-2: Do NOT save an empty assistant placeholder on error; display error banner visibly instead.
-      stickyErrorBanner = true;
-      const b = $("loadBanner");
-      if (b){ b.textContent = "Error: " + streamError; b.classList.add("show"); }
-      commitStreamResult(streamChatId, streamStartedAt, null, aMsg.id);
+    if (!hasContent){
+      // P0-2 / BX P1-2 / BX P0-5: Never persist an empty assistant draft (error or abort); keep previous messages intact!
+      if (streamError){
+        stickyErrorBanner = true;
+        const b = $("loadBanner");
+        if (b){ b.textContent = "Error: " + streamError; b.classList.add("show"); }
+      }
+      await commitStreamResult(streamSpec, null);
       renderSidebar(); renderChat();
-      const errEl = document.createElement("div");
-      errEl.className = "msg assistant";
-      errEl.textContent = "Error: " + streamError;
-      chatEl.appendChild(errEl);
-      chatEl.scrollTop = chatEl.scrollHeight;
+      if (streamError){
+        const errEl = document.createElement("div");
+        errEl.className = "msg assistant";
+        errEl.textContent = "Error: " + streamError;
+        chatEl.appendChild(errEl);
+        chatEl.scrollTop = chatEl.scrollHeight;
+      }
     } else {
       if (streamError) aMsg.text += `\n[Error: ${streamError}]`;
-      commitStreamResult(streamChatId, streamStartedAt, aMsg, null);
+      await commitStreamResult(streamSpec, aMsg);
       renderSidebar(); renderChat(); pollStatus();
     }
     promptEl.focus();
@@ -953,14 +1063,15 @@ function sendOrStop(){
     clearEditMode(false);
   }
   if (!c.title) c.title = (text || "Image chat").slice(0, 34);
-  c.messages.push({ id: makeMsgId(), role: "user", text, images: pendingImages.slice() });
+  const userMsg = { id: makeMsgId(), role: "user", text, images: pendingImages.slice() };
+  c.messages.push(userMsg);
   touchChat(c);
   promptEl.value = "";
   promptEl.style.height = "auto";
   pendingImages = [];
   renderImageStrip();
   saveChats(); renderSidebar(); renderChat();
-  runAssistantTurn();
+  runAssistantTurn({ parentUserMsg: userMsg });
 }
 
 sendBtn.onclick = sendOrStop;
@@ -1030,16 +1141,8 @@ window.addEventListener("storage", e => {
     const merged = mergeChats(chats, readStoredChats(), deletedTombstones, readDeletedTombstones());
     chats = merged.chats.length ? merged.chats : [newChatObj()];
     deletedTombstones = merged.deleted;
-    // P0-4: If a stream is in progress, re-attach its live assistant message to the merged chat object
-    // unless that chat was deleted in the other tab.
-    if (activeStream && !isChatDeleted(activeStream.chatId, activeStream.startedAt, deletedTombstones)) {
-      const live = chats.find(x => x.id === activeStream.chatId);
-      if (live) {
-        const idx = live.messages.findIndex(m => m.id === activeStream.msgId);
-        if (idx >= 0) live.messages[idx] = activeStream.msg;
-        else live.messages.push(activeStream.msg);
-      }
-    }
+    // P0-2: Do NOT re-inject an uncommitted activeStream into `chats`; if another tab edited or deleted
+    // the parent user message, `commitStreamResult` will cleanly discard the stale stream on completion.
     if (!chats.some(c => c.id === activeChatId)) {
       if (editingState && editingState.chatId === activeChatId) clearEditMode(true);
       activeChatId = chats[0].id;

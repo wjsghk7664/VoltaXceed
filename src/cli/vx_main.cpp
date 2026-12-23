@@ -516,6 +516,7 @@ int cmd_plan(const Args& a) {
     out_auto = false;
     out_ctx = parse_strict_int(raw, flag);
   };
+  bool ctx_is_auto = false;
   if (a.has("ctx") && a.has("max-context")) {
     int c1 = 0, c2 = 0;
     bool a1 = false, a2 = false;
@@ -524,16 +525,15 @@ int cmd_plan(const Args& a) {
     if (a1 != a2 || (!a1 && c1 != c2)) {
       fail("conflicting --ctx {} and --max-context {}", a.get("ctx"), a.get("max-context"));
     }
+    ctx_is_auto = a1;
     in.ctx = c1;
   } else if (a.has("max-context")) {
-    bool is_auto = false;
-    parse_plan_ctx(a.get("max-context"), "--max-context", in.ctx, is_auto);
+    parse_plan_ctx(a.get("max-context"), "--max-context", in.ctx, ctx_is_auto);
   } else {
-    bool is_auto = false;
-    parse_plan_ctx(a.get("ctx", "32768"), "--ctx", in.ctx, is_auto);
+    parse_plan_ctx(a.get("ctx", "32768"), "--ctx", in.ctx, ctx_is_auto);
   }
   in.requests = parse_strict_int(a.get("requests", a.get("slots", "1")), "--requests");
-  if (in.ctx < 0) fail("--ctx must be >= 0, got {}", in.ctx);
+  if (!ctx_is_auto && in.ctx < 0) fail("--ctx must be >= 0, got {}", in.ctx);
   if (in.requests < 1 || in.requests > 4096) fail("--requests must be in [1, 4096], got {}", in.requests);
   constexpr double kMaxMemGb = 1e6;
   const double mtp_gb = parse_strict_double(a.get("mtp-gb", "0"), "--mtp-gb");
@@ -630,6 +630,34 @@ int cmd_plan(const Args& a) {
     if (in.bw_cpu <= 0.0) fail("--bw-cpu must be > 0, got {}", in.bw_cpu);
   }
   if (in.cards.empty()) fail("no cards: give --cards (what-if) or --probe on a machine with CUDA GPUs");
+  // P1-3: Resolve `--ctx auto` to a positive hardware-budgeted context length BEFORE VRAM plan / ledger / startup_candidates.
+  if (ctx_is_auto) {
+    uint64_t min_card_vram = in.cards[0].vram;
+    for (const auto& card : in.cards) min_card_vram = std::min(min_card_vram, card.vram);
+    const size_t n_cards = in.cards.size();
+    const uint64_t stg_dense =
+        (n_cards > 1) ? (mb.bytes.dense / n_cards + 550'000'000ULL) : mb.bytes.dense;
+    const uint64_t stg_exp = (n_cards > 1) ? (mb.bytes.routed_expert / n_cards) : mb.bytes.routed_expert;
+    plan::StateConfig kc_auto;
+    kc_auto.set_kv(km);
+    const plan::StateBytes sb_auto = plan::state_bytes(plan::state_shape(mb), kc_auto);
+    const uint64_t state_slot_b =
+        sb_auto.gdn_per_request + sb_auto.conv_per_request + sb_auto.ple_per_request + sb_auto.ring_per_request;
+    const auto ci_host = platform::cpu_info();
+    const int n_phys = ci_host.physical_cores > 0 ? ci_host.physical_cores : 8;
+    const double cpu_lane_gbs = plan::estimate_stage_cpu_lane_gbs(in.bw_cpu, n_phys, static_cast<int>(n_cards));
+    const auto kv_bgt = plan::optimal_serve_kv_budget(
+        min_card_vram, stg_dense, stg_exp, in.kv_bytes_per_token, state_slot_b,
+        in.bw_link, cpu_lane_gbs, in.requests, /*ctx_hint=*/0,
+        in.bw_hbm, /*pin_slots=*/true, /*pin_ctx=*/false,
+        /*extra_fixed_b=*/0, /*phys_vram_b=*/min_card_vram);
+    in.ctx = std::max(512, kv_bgt.ctx);
+    if (mb.hp.ctx_train > 0) {
+      in.ctx = std::min(in.ctx, mb.hp.ctx_train);
+    }
+    std::printf("plan: [AUTO-CTX] resolved --ctx auto -> %d tokens (slots=%d, kv=%.2f GB)\n",
+                in.ctx, in.requests, static_cast<double>(kv_bgt.kv_total_bytes) / 1e9);
+  }
   {
     const std::string track_off_s = a.get("track-off", "none");
     const std::string pf_ws_s = a.get("prefill-ws-mb", "");

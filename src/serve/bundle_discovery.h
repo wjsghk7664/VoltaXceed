@@ -57,6 +57,12 @@ std::vector<DiscoveredServeBundle> scan_serve_models_dir(const std::filesystem::
                                                          bool no_drafter = false,
                                                          bool no_vision = false);
 
+// Scan multiple `--models-dir` roots in order, deduplicating identical canonical model paths and
+// assigning mathematically globally-unique disambiguated IDs whenever raw IDs collide across roots.
+std::vector<DiscoveredServeBundle> scan_serve_models_dirs(const std::vector<std::filesystem::path>& dirs,
+                                                          bool no_drafter = false,
+                                                          bool no_vision = false);
+
 // List cached bundles from cache dir (+ optional extra directories).
 std::vector<CachedServeModelInfo> list_cached_serve_models(
     const std::vector<std::filesystem::path>& extra_dirs = {},
