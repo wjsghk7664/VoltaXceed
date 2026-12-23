@@ -103,7 +103,7 @@ inline void m5_hilo_q8_quant_block32(const float* x, int8_t* q_hi, int8_t* q_lo,
     const float a = std::fabs(x[i]);
     if (a > amx) amx = a;
   }
-  if (!(amx > 0.0f) || !std::isfinite(amx)) {
+  if (!(amx > 1e-30f) || !std::isfinite(amx)) {
     std::memset(q_hi, 0, 32);
     std::memset(q_lo, 0, 32);
     *d_hi_out = 0.0f;
@@ -286,6 +286,53 @@ inline constexpr M5PrefillChunkDecision choose_m5_prefill_chunk(
     return {1024, true, "vram_slack"};
   }
   return {512, false, "tight_vram_fallback"};
+}
+
+// ---- Wave 6B Rank #8: Strict-IOMMU-Safe RemoteAux Worker P2P & Zero-P2P GPU-FP16 Policy ----
+
+// Pure host-safe P2P enablement guard for multi-GPU RemoteAux workers (`m5-aux-worker`).
+// Prevents AMD-Vi / Intel VT-d strict-IOMMU IO_PAGE_FAULT / Xid 154 on non-NVLink PCIe worker rigs (e.g. epyc2).
+// `p2p_env_mode`: -1 = Off (`VX_M5_P2P=0`), 0 = Auto (unset), +1 = Force On (`VX_M5_P2P=1`).
+inline constexpr bool m5_worker_allow_p2p(int n_gpus,
+                                          bool can_access_all_pairs,
+                                          bool all_nvlink,
+                                          bool strict_iommu,
+                                          int p2p_env_mode) noexcept {
+  if (n_gpus <= 1 || !can_access_all_pairs || p2p_env_mode < 0) return false;
+  if (all_nvlink) return true;
+  if (strict_iommu && p2p_env_mode <= 0) return false;
+  return true;
+}
+
+// Decouples zero-P2P per-GPU GPU-side FP16 cast from verified-P2P GPU-to-GPU reduction.
+enum class M5WorkerOutMode : uint8_t {
+  CpuFp32 = 0,           // FP32 D2H -> CPU FP32 sum -> optional CPU FP16 pack
+  GpuFp16Single = 1,     // n_active == 1: GPU checked FP16 cast -> 2x smaller FP16 D2H -> direct send (0 P2P)
+  GpuFp16P2pReduce = 2,  // n_active > 1 && p2p_all && R >= 64: verified NVLink/safe P2P GPU reduce -> GPU FP16 D2H
+  GpuFp16HostReduce = 3  // n_active > 1 && !p2p_all && R >= 64: ZERO-P2P per-GPU checked FP16 D2H -> CPU sum -> FP16
+};
+
+inline constexpr M5WorkerOutMode m5_worker_select_out_mode(
+    int n_active,
+    int R,
+    bool worker_gpu_f16_on,
+    bool req_f16,
+    bool worker_force_fp32,
+    bool p2p_all,
+    bool gpu_f16_bufs_ready) noexcept {
+  if (n_active <= 0 || !worker_gpu_f16_on || !req_f16 || worker_force_fp32 || !gpu_f16_bufs_ready) {
+    return M5WorkerOutMode::CpuFp32;
+  }
+  if (n_active == 1) {
+    return M5WorkerOutMode::GpuFp16Single;
+  }
+  if (p2p_all && R >= 64) {
+    return M5WorkerOutMode::GpuFp16P2pReduce;
+  }
+  if (R >= 64) {
+    return M5WorkerOutMode::GpuFp16HostReduce;
+  }
+  return M5WorkerOutMode::CpuFp32;
 }
 
 }  // namespace vx::mistral5

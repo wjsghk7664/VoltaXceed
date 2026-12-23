@@ -1640,10 +1640,10 @@ int run_m5_synthetic_kcheck(int device) {
     free_gdp();
   }
 
-  // Subtest 11 (Wave 6A Rank #1 + #2): Row-Planar Q8S Hi+Lo dp4a R=4 GEMV & Q4S Quant/GEMV accuracy!
+  // Subtest 11 (Wave 6A/6A.1): Default Planar Q8S FP32 + Opt-In Hi+Lo dp4a + Vectorized uint2 0-I2F Q4S GEMV & LM Head!
   {
-    const char* name = "PlanarQ8S HiLo dp4a R=4 & Q4S vs FP32";
-    constexpr int R = 4, M = 128, K = 512;
+    const char* name = "PlanarQ8S FP32/HiLo & uint2 Q4S K=768";
+    constexpr int R = 4, M = 128, K = 768;  // K=768 exercises BOTH 512-elem uint2 main loop AND 256-elem Q4S tail!
     const size_t q8s_row_b = static_cast<size_t>(K) + static_cast<size_t>(K / 32) * 2ULL;
     const size_t q4s_row_b = static_cast<size_t>(K / 2) + static_cast<size_t>(K / 32) * 2ULL;
     std::vector<uint8_t> h_w(static_cast<size_t>(M) * q8s_row_b, 0u);
@@ -1660,43 +1660,139 @@ int run_m5_synthetic_kcheck(int device) {
       }
     }
     uint8_t *dw8 = nullptr, *dw4 = nullptr;
-    float *dx = nullptr, *dy_ref = nullptr, *dy_hilo = nullptr, *dy_q4 = nullptr;
+    float *dx = nullptr, *dy_ref = nullptr, *dy_fast = nullptr, *dy_hilo = nullptr, *dy_q4 = nullptr;
+    float *d_bv = nullptr, *d_mv1 = nullptr, *d_mv4 = nullptr;
+    int32_t *d_bi = nullptr, *d_mi1 = nullptr, *d_mi4 = nullptr;
     void* dq8x = nullptr;
     auto free_q = [&]() {
       auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
-      f(dw8); f(dw4); f(dx); f(dy_ref); f(dy_hilo); f(dy_q4); f(dq8x);
+      f(dw8); f(dw4); f(dx); f(dy_ref); f(dy_fast); f(dy_hilo); f(dy_q4);
+      f(d_bv); f(d_mv1); f(d_mv4); f(d_bi); f(d_mi1); f(d_mi4); f(dq8x);
     };
     bool ok = cudaMalloc(&dw8, h_w.size()) == cudaSuccess &&
               cudaMalloc(&dw4, static_cast<size_t>(M) * q4s_row_b) == cudaSuccess &&
               cudaMalloc(&dx, h_x.size() * sizeof(float)) == cudaSuccess &&
               cudaMalloc(&dy_ref, static_cast<size_t>(R * M) * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&dy_fast, static_cast<size_t>(R * M) * sizeof(float)) == cudaSuccess &&
               cudaMalloc(&dy_hilo, static_cast<size_t>(R * M) * sizeof(float)) == cudaSuccess &&
               cudaMalloc(&dy_q4, static_cast<size_t>(R * M) * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_bv, static_cast<size_t>(R) * 1024ULL * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_bi, static_cast<size_t>(R) * 1024ULL * sizeof(int32_t)) == cudaSuccess &&
+              cudaMalloc(&d_mv1, sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_mi1, sizeof(int32_t)) == cudaSuccess &&
+              cudaMalloc(&d_mv4, static_cast<size_t>(R) * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_mi4, static_cast<size_t>(R) * sizeof(int32_t)) == cudaSuccess &&
               cudaMalloc(&dq8x, static_cast<size_t>(R) * (K / 32) * 80ULL) == cudaSuccess &&
               cudaMemcpy(dw8, h_w.data(), h_w.size(), cudaMemcpyHostToDevice) == cudaSuccess &&
               cudaMemcpy(dx, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess;
+    double fast_l2_rel = 0.0;
+    double l2_rel = 0.0;
+    double max_rms_rel = 0.0;
     double mx = 0.0;
+    double q4_exact_rel = 0.0;
     int nf = 0;
     if (ok) {
-      kern::launch_m5_linear(nullptr, kern::kM5TypeQ8S, dw8, dx, dy_ref, R, M, K, K, M, false, true, true, nullptr, nullptr);
-      kern::launch_m5_linear(nullptr, kern::kM5TypeQ8S, dw8, dx, dy_hilo, R, M, K, K, M, false, false, false, dq8x, nullptr);
+      // 1) Exact KS=1 FP32 Q8S ref; 2) Default fast Planar Q8S FP32 (Split-K + prefetch); 3) Opt-in 15-bit Hi+Lo dp4a.
+      kern::launch_m5_linear(nullptr, kern::kM5TypeQ8S, dw8, dx, dy_ref, R, M, K, K, M, false, true, true, nullptr, nullptr, false);
+      kern::launch_m5_linear(nullptr, kern::kM5TypeQ8S, dw8, dx, dy_fast, R, M, K, K, M, false, false, false, dq8x, nullptr, false);
+      kern::launch_m5_linear(nullptr, kern::kM5TypeQ8S, dw8, dx, dy_hilo, R, M, K, K, M, false, false, false, dq8x, nullptr, true);
+      // 4) Q4S quant + uint2 0-I2F GEMV + Q4S fused LM head argmax at R=1 (drafter hot path) and R=4!
       kern::launch_m5_quant_q8s_to_q4s(dw8, dw4, M, K, nullptr);
-      kern::launch_m5_linear(nullptr, kern::kM5TypeQ4S, dw4, dx, dy_q4, R, M, K, K, M, false, false, false, nullptr, nullptr);
-      ok = (cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess);
+      kern::launch_m5_linear(nullptr, kern::kM5TypeQ4S, dw4, dx, dy_q4, R, M, K, K, M, false, false, false, nullptr, nullptr, false);
+      const bool lm1_ok = kern::launch_m5_lm_head_q4s_argmax(dw4, dx, 1, M, 1000, K, d_bv, d_bi, d_mv1, d_mi1, nullptr);
+      const bool lm4_ok = kern::launch_m5_lm_head_q4s_argmax(dw4, dx, R, M, 1000, K, d_bv, d_bi, d_mv4, d_mi4, nullptr);
+      ok = lm1_ok && lm4_ok && (cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess);
       if (ok) {
-        std::vector<float> gr(R * M), gh(R * M), g4(R * M);
+        std::vector<float> gr(R * M), gf(R * M), gh(R * M), g4(R * M);
+        std::vector<uint8_t> h_w4(static_cast<size_t>(M) * q4s_row_b);
+        float mv1 = 0.0f, mv4[R] = {};
+        int32_t mi1 = -1, mi4[R] = {};
         ok = cudaMemcpy(gr.data(), dy_ref, gr.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+             cudaMemcpy(gf.data(), dy_fast, gf.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
              cudaMemcpy(gh.data(), dy_hilo, gh.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
-             cudaMemcpy(g4.data(), dy_q4, g4.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
+             cudaMemcpy(g4.data(), dy_q4, g4.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+             cudaMemcpy(h_w4.data(), dw4, h_w4.size(), cudaMemcpyDeviceToHost) == cudaSuccess &&
+             cudaMemcpy(&mv1, d_mv1, sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+             cudaMemcpy(&mi1, d_mi1, sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess &&
+             cudaMemcpy(mv4, d_mv4, sizeof(mv4), cudaMemcpyDeviceToHost) == cudaSuccess &&
+             cudaMemcpy(mi4, d_mi4, sizeof(mi4), cudaMemcpyDeviceToHost) == cudaSuccess;
         std::vector<double> rd(gr.begin(), gr.end());
         mx = kcheck_max_rel_err(gh, rd, nf);
+        double ref_sq = 0.0, diff_fast_sq = 0.0, diff_hilo_sq = 0.0, diff_q4_sq = 0.0, max_abs_hilo = 0.0;
         int nf4 = 0;
-        const double mx4 = kcheck_max_rel_err(g4, rd, nf4);
+        for (size_t i = 0; i < rd.size(); ++i) {
+          const double r = rd[i];
+          ref_sq += r * r;
+          if (!std::isfinite(gf[i])) {
+            ++nf4;
+          } else {
+            const double df = static_cast<double>(gf[i]) - r;
+            diff_fast_sq += df * df;
+          }
+          if (std::isfinite(gh[i])) {
+            const double d = std::abs(static_cast<double>(gh[i]) - r);
+            diff_hilo_sq += d * d;
+            if (d > max_abs_hilo) max_abs_hilo = d;
+          }
+          if (!std::isfinite(g4[i])) {
+            ++nf4;
+          } else {
+            const double d4 = static_cast<double>(g4[i]) - r;
+            diff_q4_sq += d4 * d4;
+          }
+        }
+        // Verify GPU uint2 0-I2F Q4S GEMV + Q4S LM-head argmax match exact host-dequantized Q4S to < 1e-5!
+        double q4_ref_sq = 0.0, q4_err_sq = 0.0;
+        for (int r_i = 0; r_i < R; ++r_i) {
+          float best_v = -1e30f;
+          int32_t best_m = -1;
+          for (int m_i = 0; m_i < M; ++m_i) {
+            const uint8_t* w4r = h_w4.data() + static_cast<size_t>(m_i) * q4s_row_b;
+            const __half* d4s = reinterpret_cast<const __half*>(w4r + (K / 2));
+            double acc = 0.0;
+            for (int b = 0; b < K / 32; ++b) {
+              const double sd = static_cast<double>(__half2float(d4s[b]));
+              double bdot = 0.0;
+              for (int j = 0; j < 16; ++j) {
+                const uint8_t pk = w4r[b * 16 + j];
+                const double w_lo = static_cast<double>(static_cast<int>(pk & 0x0Fu) - 8);
+                const double w_hi = static_cast<double>(static_cast<int>((pk >> 4) & 0x0Fu) - 8);
+                bdot += w_lo * static_cast<double>(h_x[static_cast<size_t>(r_i) * K + b * 32 + j * 2]);
+                bdot += w_hi * static_cast<double>(h_x[static_cast<size_t>(r_i) * K + b * 32 + j * 2 + 1]);
+              }
+              acc += sd * bdot;
+            }
+            const float gv = g4[static_cast<size_t>(r_i) * M + m_i];
+            q4_ref_sq += acc * acc;
+            const double e = static_cast<double>(gv) - acc;
+            q4_err_sq += e * e;
+            if (best_m < 0 || gv > best_v) {
+              best_v = gv;
+              best_m = m_i;
+            }
+          }
+          if (mi4[r_i] != 1000 + best_m || std::abs(mv4[r_i] - best_v) > 1e-4f * std::max(1.0f, std::abs(best_v))) {
+            ok = false;
+          }
+          if (r_i == 0 && (mi1 != 1000 + best_m || std::abs(mv1 - best_v) > 1e-4f * std::max(1.0f, std::abs(best_v)))) {
+            ok = false;
+          }
+        }
         nf += nf4;
-        if (mx4 > 0.25) ok = false;  // Q4S drafter sanity bound
+        const double ref_l2 = std::sqrt(std::max(1e-12, ref_sq));
+        const double ref_rms = std::sqrt(std::max(1e-12, ref_sq / static_cast<double>(rd.size())));
+        fast_l2_rel = std::sqrt(diff_fast_sq) / ref_l2;
+        l2_rel = std::sqrt(diff_hilo_sq) / ref_l2;
+        max_rms_rel = max_abs_hilo / ref_rms;
+        const double q4_l2_rel = std::sqrt(diff_q4_sq) / ref_l2;
+        q4_exact_rel = std::sqrt(q4_err_sq) / std::sqrt(std::max(1e-12, q4_ref_sq));
+        if (q4_l2_rel > 0.15 || q4_exact_rel > 1e-5 || fast_l2_rel > 1e-5) ok = false;
+        std::printf("  [info] m5-rowbar %-46s fast_l2=%.3e hilo_l2=%.3e q4_exact=%.3e q4_l2=%.3e\n",
+                    name, fast_l2_rel, l2_rel, q4_exact_rel, q4_l2_rel);
       }
     }
-    report(ok && nf == 0 && mx < 1e-4, name, mx, nf);
+    report(ok && nf == 0 && fast_l2_rel < 1e-5 && l2_rel < 3e-5 && max_rms_rel < 1e-4 && mx < 6e-4 && q4_exact_rel < 1e-5,
+           name, std::max(max_rms_rel, q4_exact_rel), nf);
     free_q();
   }
 

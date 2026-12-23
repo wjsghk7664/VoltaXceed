@@ -13855,6 +13855,25 @@ int main(int argc, char** argv) {
           check(rel_err < 5e-5f,
                 "PASS 73B: 15-bit Hi+Lo dp4a Q8S dot matches exact FP32 within direct rel_err < 5e-5");
         }
+        // Exhaustively verify Wave 6A.1 0-I2F magic-float 4-nibble Q4S unpack across all 16 values x 4 positions!
+        {
+          auto u32_as_f32 = [](uint32_t u) -> float {
+            float f = 0.0f;
+            std::memcpy(&f, &u, sizeof(float));
+            return f;
+          };
+          bool q4_exact = true;
+          for (uint32_t n = 0; n < 16u; ++n) {
+            const float expected = static_cast<float>(static_cast<int>(n) - 8);
+            const uint32_t pq16 = n | (n << 4) | (n << 8) | (n << 12);
+            const float w0 = u32_as_f32((pq16 & 0x000Fu) | 0x4B000000u) - 8388616.0f;
+            const float w1 = std::fma(u32_as_f32((pq16 & 0x00F0u) | 0x4B000000u), 0.0625f, -524296.0f);
+            const float w2 = std::fma(u32_as_f32((pq16 & 0x0F00u) | 0x4B000000u), 0.00390625f, -32776.0f);
+            const float w3 = std::fma(u32_as_f32((pq16 & 0xF000u) | 0x4B000000u), 0.000244140625f, -2056.0f);
+            if (w0 != expected || w1 != expected || w2 != expected || w3 != expected) q4_exact = false;
+          }
+          check(q4_exact, "PASS 73B: Wave 6A.1 0-I2F magic-float Q4S unpack is 100% bit-exact for all 64 (nibble, pos) pairs");
+        }
       }
 
       // 73C: TP-4 SegRoute & TP-4 mtp.proj sharding eligibility + exact VRAM savings.
@@ -13901,7 +13920,46 @@ int main(int argc, char** argv) {
               "PASS 73D: explicit VX_M5_PREFILL_CHUNK env override honored and clamped to [64..4096]");
       }
 
-      std::puts("PASS 73 Mistral 5 Flash Wave 6A/6B tail-LL16, planar Q8S/Q4S Hi+Lo dp4a, TP-4 SegRoute/MTP, prefill_chunk verified");
+      // 73E: Strict-IOMMU P0 safety guard for RemoteAux worker P2P + decoupled Zero-P2P GPU-FP16 cast!
+      {
+        // epyc2 topology: 3x PCIe V100 (all_nvlink=false), strict AMD-Vi IOMMU ON, VX_M5_P2P=auto (0) -> MUST disable P2P!
+        check(!m5_worker_allow_p2p(/*n_gpus=*/3, /*can_access_all=*/true, /*all_nvlink=*/false,
+                                   /*strict_iommu=*/true, /*p2p_env=*/0),
+              "PASS 73E: strict-IOMMU non-NVLink worker MUST disable P2P by default (prevents IO_PAGE_FAULT/Xid 154)");
+        // Explicit VX_M5_P2P=0 disables P2P even on NVLink!
+        check(!m5_worker_allow_p2p(4, true, true, false, -1) &&
+                  !m5_worker_allow_p2p(4, true, true, true, -1),
+              "PASS 73E: VX_M5_P2P=0 unconditionally disables worker P2P");
+        // Verified NVLink bypasses host IOMMU -> P2P allowed even with strict IOMMU!
+        check(m5_worker_allow_p2p(4, true, true, true, 0),
+              "PASS 73E: verified NVLink worker allows P2P under strict IOMMU");
+        // Non-strict IOMMU (iommu=pt / off) allows PCIe P2P; explicit VX_M5_P2P=1 forces PCIe P2P; single GPU -> false.
+        check(m5_worker_allow_p2p(3, true, false, false, 0) &&
+                  m5_worker_allow_p2p(3, true, false, true, 1) &&
+                  !m5_worker_allow_p2p(1, true, true, false, 1) &&
+                  !m5_worker_allow_p2p(3, false, false, false, 1),
+              "PASS 73E: worker P2P guard handles non-strict IOMMU, explicit override, single-GPU, and non-peer pairs");
+
+        // Decoupled Zero-P2P GPU-FP16 cast: on strict-IOMMU epyc2 (p2p_all=false, n_active=3, R=512),
+        // worker STILL uses GpuFp16HostReduce (2x smaller FP16 D2H per GPU, ZERO P2P!), NOT GpuFp16P2pReduce!
+        check(m5_worker_select_out_mode(3, 512, true, true, false, /*p2p_all=*/false, true) ==
+                  M5WorkerOutMode::GpuFp16HostReduce,
+              "PASS 73E: strict-IOMMU 3-GPU worker uses zero-P2P GpuFp16HostReduce at prefill R>=64");
+        check(m5_worker_select_out_mode(1, 4, true, true, false, /*p2p_all=*/false, true) ==
+                  M5WorkerOutMode::GpuFp16Single,
+              "PASS 73E: 1-GPU worker uses zero-P2P GpuFp16Single even at decode R=4");
+        check(m5_worker_select_out_mode(3, 512, true, true, false, /*p2p_all=*/true, true) ==
+                  M5WorkerOutMode::GpuFp16P2pReduce,
+              "PASS 73E: verified-P2P worker uses GpuFp16P2pReduce at prefill R>=64");
+        check(m5_worker_select_out_mode(3, 4, true, true, false, /*p2p_all=*/false, true) ==
+                  M5WorkerOutMode::CpuFp32 &&
+                  m5_worker_select_out_mode(3, 512, false, true, false, true, true) == M5WorkerOutMode::CpuFp32 &&
+                  m5_worker_select_out_mode(3, 512, true, false, false, true, true) == M5WorkerOutMode::CpuFp32 &&
+                  m5_worker_select_out_mode(3, 512, true, true, true, true, true) == M5WorkerOutMode::CpuFp32,
+              "PASS 73E: decode multi-GPU, GPU_F16=0, det/FP32-req, and force_fp32 cleanly fall back to CpuFp32");
+      }
+
+      std::puts("PASS 73 Mistral 5 Flash Wave 6A/6B tail-LL16, planar Q8S/Q4S Hi+Lo dp4a, TP-4 SegRoute/MTP, prefill_chunk, IOMMU worker P2P guard verified");
     }
     std::puts("ALL_PLAN_FIXTURE_PASS: host ledger, planner, registry, and configuration checks verified");
     return 0;

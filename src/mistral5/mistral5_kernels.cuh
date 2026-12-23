@@ -51,7 +51,8 @@ constexpr uint32_t kM5TypeQ4S = 1004u;
 // `q8_x_scratch` must hold at least R * (K / 32) * 36 bytes when type == Q8_0 && !exact_mode && (det_mode || R < 16).
 void launch_m5_linear(CublasCtx* cb, uint32_t w_type, const void* W, const float* X, float* Y,
                       int R, int M, int K, int ld_x, int ld_y, bool add_to_y, bool exact_mode,
-                      bool det_mode, void* q8_x_scratch, cudaStream_t s);
+                      bool det_mode, void* q8_x_scratch, cudaStream_t s,
+                      bool force_hilo_dp4a = false);
 
 // Multi-output row-split descriptor for fused Q8S/float GEMVs (up to 4 disjoint output slices).
 struct M5SplitOut4 {
@@ -100,7 +101,7 @@ void launch_m5_lora_add(const M5LoraBinding& bind, const float* x, int ldx,
 // Fused vocab-sharded Q8S LM head + 2-stage Argmax (ZERO global d_logits write/read when !want_logits!).
 // Optional `mask_words` ([R, mask_stride_words], bit (v0+row) == 1 => allowed) skips masked weight rows completely!
 // `blk_val_scratch` and `blk_idx_scratch` hold at least R * 1024 floats / int32s (used for block reduction).
-// Optional `q8_x_scratch` enables lossless 15-bit Hi+Lo dp4a GEMV when R in [2..16] && !det_mode.
+// Optional `q8_x_scratch` enables opt-in (`VX_M5_HILO_DP4A=1`) 15-bit Hi+Lo dp4a GEMV when R in [2..16] && !det_mode.
 // Returns true if handled natively (w_type == kM5TypeQ8S && R <= 16); caller falls back to linear+argmax otherwise.
 bool launch_m5_lm_head_q8s_argmax(const void* W, const float* X, int R, int V_local, int v0, int K,
                                   float* blk_val_scratch, int32_t* blk_idx_scratch,
