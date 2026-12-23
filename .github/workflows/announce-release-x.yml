@@ -42,6 +42,7 @@ jobs:
           ENGINE_NAMES = (
               "VoltaXceed", "AmpereXceed", "VoltaXceed-Dense",
               "VoltaXceed-Diffusion", "BlackwellXceed-Dense", "AmpereXceed-Dense",
+              "AdaXceed-Dense", "CUDAXceed",
           )
           GITHUB = "https://api.github.com"
           STATE = "/repos/" + HUB + "/contents/state.json"
