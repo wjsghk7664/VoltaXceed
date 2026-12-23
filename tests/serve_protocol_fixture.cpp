@@ -12566,6 +12566,109 @@ void test_v040_usability_suite() {
 
     fs::remove_all(r11base, ec);
   }
+
+  // 18. Codex Round 12 regression suite:
+  //     - P1-2: Raw SafeTensors directory AND explicit `model.safetensors` with Llama tokenizer (`<|begin_of_text|>`,
+  //             `<|eot_id|>`) MUST refuse auto-binding (`tokenizer_path.empty()`) just like `.vxds`!
+  //     - P1-3: `core.vxds` + no `config.json` + HF BPE with actual `[INST]`/`[/INST]` special tokens in vocab
+  //             MUST refuse auto-binding (`tokenizer_path.empty()`) consistently with `is_ds41_compatible_tokenizer_dir()`!
+  //     - P1-4: Exported VoltaXceed tokenizer with `pre: "deepseek3"` alongside `core.vxds` MUST auto-bind cleanly!
+  //     - P1-5: Valid DS41 `config.json` + DS41 HF `tokenizer.json` + stale `tokenizer_config.json` (`tokenizer_class: "Qwen2Tokenizer"`
+  //             + `<|im_start|>` template) MUST still recognize `is_deepseek_model` & reject the stale Qwen template!
+  {
+    const fs::path r12base = fs::temp_directory_path() / "vx_r12_regressions";
+    std::error_code ec;
+    fs::remove_all(r12base, ec);
+    const vx::ds41::ResolveDs41Options core_only{false, false, false};
+
+    // 18a. R12 P1-2: Raw SafeTensors dir & explicit file reject Llama tokenizer!
+    {
+      const fs::path d_raw = r12base / "p12_raw_st_llama";
+      fs::create_directories(d_raw, ec);
+      { std::ofstream f(d_raw / "config.json", std::ios::binary); f << R"({"model_type":"deepseek_v41"})"; }
+      { std::ofstream f(d_raw / "model.safetensors", std::ios::binary); f << "raw-st"; }
+      { std::ofstream f(d_raw / "tokenizer.json", std::ios::binary);
+        f << R"({"model":{"type":"BPE","vocab":{"a":0,"<|begin_of_text|>":1,"<|eot_id|>":2,"b":3},"merges":[]}})"; }
+
+      vx::ds41::ResolvedDs41Paths rp_dir, rp_file;
+      std::string err1, err2;
+      check(vx::ds41::resolve_deepseek_v41_paths(d_raw, &rp_dir, &err1, core_only) &&
+                rp_dir.format == vx::ds41::SourceFormat::RawSafetensors &&
+                rp_dir.tokenizer_path.empty(),
+            "codex-r12 P1-2a: Raw SafeTensors directory refuses conflicting Llama tokenizer auto-bind");
+      check(vx::ds41::resolve_deepseek_v41_paths(d_raw / "model.safetensors", &rp_file, &err2, core_only) &&
+                rp_file.format == vx::ds41::SourceFormat::RawSafetensors &&
+                rp_file.tokenizer_path.empty(),
+            "codex-r12 P1-2b: explicit model.safetensors refuses conflicting Llama tokenizer auto-bind");
+    }
+
+    // 18b. R12 P1-3: `core.vxds` + no `config.json` + HF BPE with `[INST]`/`[/INST]` vocab tokens refused!
+    {
+      const fs::path d_inst = r12base / "p13_mistral_inst_vocab";
+      fs::create_directories(d_inst, ec);
+      { std::ofstream f(d_inst / "core.vxds", std::ios::binary); f << "vxds-core"; }
+      { std::ofstream f(d_inst / "tokenizer.json", std::ios::binary);
+        f << R"({"model":{"type":"BPE","vocab":{"a":0,"[INST]":1,"[/INST]":2,"b":3},"merges":[]}})"; }
+
+      vx::ds41::ResolvedDs41Paths rp;
+      std::string err;
+      check(!vx::ds41::is_ds41_compatible_tokenizer_dir(d_inst) &&
+                vx::ds41::resolve_deepseek_v41_paths(d_inst, &rp, &err, core_only) &&
+                rp.format == vx::ds41::SourceFormat::Vxds &&
+                rp.tokenizer_path.empty(),
+            "codex-r12 P1-3: core.vxds without config.json refuses HF BPE containing [INST]/[/INST] vocab tokens");
+    }
+
+    // 18c. R12 P1-4: Exported VoltaXceed tokenizer with `pre: "deepseek3"` auto-binds cleanly!
+    {
+      const fs::path d_ds3 = r12base / "p14_exported_deepseek3";
+      fs::create_directories(d_ds3, ec);
+      { std::ofstream f(d_ds3 / "core.vxds", std::ios::binary); f << "vxds-core"; }
+      { std::ofstream f(d_ds3 / "vocab.json", std::ios::binary); f << R"({"a":0,"b":1})"; }
+      { std::ofstream f(d_ds3 / "merges.txt", std::ios::binary); f << ""; }
+      { std::ofstream f(d_ds3 / "tokenizer.json", std::ios::binary);
+        f << R"({"model":"gpt2","pre":"deepseek3","vocab_size":2})"; }
+
+      vx::ds41::ResolvedDs41Paths rp;
+      std::string err;
+      check(vx::ds41::is_deepseek_v3_pre_name("deepseek3") &&
+                vx::ds41::is_ds41_compatible_tokenizer_dir(d_ds3) &&
+                vx::ds41::resolve_deepseek_v41_paths(d_ds3, &rp, &err, core_only) &&
+                rp.format == vx::ds41::SourceFormat::Vxds &&
+                rp.tokenizer_path == fs::weakly_canonical(d_ds3, ec),
+            "codex-r12 P1-4: exported tokenizer with pre='deepseek3' auto-binds cleanly");
+    }
+
+    // 18d. R12 P1-5: DS41 `config.json` + DS41 HF `tokenizer.json` + stale `tokenizer_class: "Qwen2Tokenizer"` & `<|im_start|>` template!
+    {
+      const fs::path d_qcls = r12base / "p15_stale_qwen_cls_and_tmpl";
+      fs::create_directories(d_qcls, ec);
+      { std::ofstream f(d_qcls / "core.vxds", std::ios::binary); f << "vxds-core"; }
+      { std::ofstream f(d_qcls / "config.json", std::ios::binary); f << R"({"model_type":"deepseek_v41"})"; }
+      { std::ofstream f(d_qcls / "tokenizer.json", std::ios::binary);
+        f << R"({"model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]},"added_tokens":[{"id":2,"content":"<｜begin▁of▁sentence｜>","special":true},{"id":3,"content":"<｜end▁of▁sentence｜>","special":true}]})"; }
+      { std::ofstream f(d_qcls / "tokenizer_config.json", std::ios::binary);
+        f << R"({"tokenizer_class":"Qwen2Tokenizer","chat_template":"{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}"})"; }
+
+      const vx::serve::VocabData v = vx::serve::load_vocab_dir(d_qcls);
+      check(vx::ds41::is_ds41_vocab_tokenizer_json(d_qcls) &&
+                v.pre == "deepseek-v3" &&
+                v.chat_template.empty(),
+            "codex-r12 P1-5: stale Qwen2Tokenizer class in tokenizer_config.json does NOT disable DS41 template conflict filter");
+    }
+
+    // 18e. WebUI R12 structural markers
+    {
+      const std::string& html = vx::serve::webui_playground_html();
+      check(html.find("activeDraftDeletedOrigin") != std::string::npos &&
+                html.find("evacuateRemoteDeletedChatDrafts") != std::string::npos &&
+                html.find("validateEditTargetForChat") != std::string::npos &&
+                html.find("memExtra") != std::string::npos,
+            "codex-r12 WebUI structural markers present");
+    }
+
+    fs::remove_all(r12base, ec);
+  }
 }
 
 }  // namespace

@@ -882,7 +882,7 @@ Tokenizer::Tokenizer(VocabData v) : impl_(std::make_unique<Impl>()) {
     m.pre = PreKind::Tekken;
   } else if (d.pre == "tekken-num3") {
     m.pre = PreKind::TekkenNum3;
-  } else if (d.pre == "deepseek-v3" || d.pre == "deepseek3") {
+  } else if (vx::ds41::is_deepseek_v3_pre_name(d.pre)) {
     m.pre = PreKind::DeepSeekV3;
   } else {
     fail("tokenizer: pre-tokenizer '{}' is not implemented (qwen35/qwen4/tekken/tekken-num3/deepseek-v3 only)", d.pre);
@@ -1187,25 +1187,29 @@ VocabData load_vocab_hf_dir(const fs::path& dir) {
   if (mtype != "BPE") fail("tokenizer: HuggingFace model.type '{}' is not BPE", mtype);
   v.model = "gpt2";
 
-  // R9 P1-1: Share ONE authoritative DeepSeek/DS41 tokenizer-identity verdict with `vxds_format.cpp`!
-  // Never infer DeepSeek identity (or discard a non-DeepSeek model's `config.json` special IDs) from a
-  // generic `\p{N}{1,3}` pre_tokenizer regex alone (which is also used by Tekken / other BPE families).
+  // R9 P1-1 & R12 P1-5: Identify DeepSeek/DS41 directly from the actual `tokenizer.json` vocabulary
+  // (`is_ds41_vocab_tokenizer_json(dir)`) so a stale `tokenizer_config.json` (`tokenizer_class: "Qwen2Tokenizer"`)
+  // NEVER clears `tok_is_deepseek` or disables stale template delimiter filtering!
   v.ignore_merges = mj.value("ignore_merges", false);
   v.pre = v.ignore_merges ? "qwen4" : "qwen35";
-  const bool tok_is_deepseek = vx::ds41::is_ds41_compatible_tokenizer_dir(dir);
-  if (tok_is_deepseek) {
+  const bool vocab_is_deepseek = vx::ds41::is_ds41_vocab_tokenizer_json(dir);
+  if (vocab_is_deepseek) {
     v.pre = "deepseek-v3";
   }
   json cfg_j = json::object();
   bool cfg_family_mismatched = false;
   if (fs::exists(dir / "config.json")) {
+    const auto ds41_cfg = vx::ds41::inspect_ds41_config_json(dir / "config.json");
+    if (ds41_cfg.identifies_ds41) {
+      v.pre = "deepseek-v3";
+    }
     try {
       cfg_j = parse_json_file(dir / "config.json");
       if (cfg_j.is_object()) {
         const std::string arch_t = cfg_j.value("model_type", std::string());
-        if (arch_t.starts_with("deepseek_v3") || arch_t.starts_with("deepseek_v4")) {
+        if (ds41_cfg.identifies_ds41 || arch_t.starts_with("deepseek_v3") || arch_t.starts_with("deepseek_v4")) {
           v.pre = "deepseek-v3";
-        } else if (tok_is_deepseek && !arch_t.empty()) {
+        } else if (vocab_is_deepseek && !arch_t.empty()) {
           // Mixed directory: do NOT apply a non-DeepSeek config.json's special token IDs onto a DeepSeek tokenizer!
           cfg_family_mismatched = true;
         }
@@ -1214,6 +1218,7 @@ VocabData load_vocab_hf_dir(const fs::path& dir) {
       cfg_j = json::object();
     }
   }
+  const bool is_deepseek_model = vocab_is_deepseek || vx::ds41::is_deepseek_v3_pre_name(v.pre);
 
   if (!mj.contains("vocab") || !mj["vocab"].is_object())
     fail("tokenizer: HuggingFace tokenizer.json missing model.vocab object");
@@ -1315,13 +1320,12 @@ VocabData load_vocab_hf_dir(const fs::path& dir) {
     }
   }
 
-  // R10 P1-3 & R11 P1-5: Scope stale-template conflict rejection strictly to unmistakable special-token
-  // family mismatches on DS41 tokenizers (e.g. stale Qwen `<|im_start|>` or Llama `<|begin_of_text|>` left in
-  // a mixed DS41 directory). NEVER reject normal HF templates like `[INST]{{ m.content }}[/INST]` where `[INST]`
-  // is encoded via multi-token BPE rather than registered as a single vocabulary entry!
+  // R10 P1-3, R11 P1-5 & R12 P1-5: Scope stale-template conflict rejection strictly to unmistakable special-token
+  // family mismatches whenever the loaded model/vocab is DeepSeek/DS41 (`is_deepseek_model`), REGARDLESS of any
+  // stale `tokenizer_config.json` `tokenizer_class`. NEVER reject normal HF templates like `[INST]{{ m.content }}[/INST]`!
   auto chat_template_compatible = [&](std::string_view tmpl) -> bool {
     if (tmpl.empty()) return false;
-    if (!tok_is_deepseek) return true;
+    if (!is_deepseek_model) return true;
     static constexpr std::string_view kNonDsSpecialDelims[] = {
         "<|im_start|>", "<|im_end|>", "<|begin_of_text|>", "<|eot_id|>",
         "<|start_header_id|>", "<|end_header_id|>", "<start_of_turn>", "<end_of_turn>",

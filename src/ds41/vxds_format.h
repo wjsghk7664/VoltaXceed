@@ -248,8 +248,16 @@ struct Ds41ConfigInspection {
 };
 Ds41ConfigInspection inspect_ds41_config_json(const std::filesystem::path& config_path);
 
-// R8 P1-1: Verify whether a directory's co-located `tokenizer.json` / `tokenizer_config.json` is genuinely
-// compatible with DeepSeek-V4.1 (vocab <= kVocabSize, positive DeepSeek tokenizer identity, no Qwen mismatch).
+// R8 P1-1 & R12 P1-2..P1-5: Unified DeepSeek/DS41 tokenizer predicates shared across `vxds_format.cpp`
+// and `tokenizer.cpp`:
+// - `is_deepseek_v3_pre_name(s)`: true for both `"deepseek-v3"` and `"deepseek3"`.
+// - `is_ds41_vocab_tokenizer_json(dir)`: inspects ONLY `tokenizer.json` actual vocabulary/added_tokens
+//   (ignoring any stale `tokenizer_config.json`), returning true iff `tokenizer.json` positively belongs
+//   to DeepSeek/DS41 with vocab <= kVocabSize and ZERO conflicting non-DS41 special tokens.
+// - `is_ds41_compatible_tokenizer_dir(dir)`: full directory compatibility check (`tokenizer.json` +
+//   structured `tokenizer_config.json` token/class fields, excluding `chat_template` bodies).
+bool is_deepseek_v3_pre_name(std::string_view pre);
+bool is_ds41_vocab_tokenizer_json(const std::filesystem::path& dir, std::string* reason_out = nullptr);
 bool is_ds41_compatible_tokenizer_dir(const std::filesystem::path& dir, std::string* reason_out = nullptr);
 
 }  // namespace vx::ds41
