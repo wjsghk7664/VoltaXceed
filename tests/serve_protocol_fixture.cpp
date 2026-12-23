@@ -25,6 +25,7 @@
 #include "serve/sched.h"
 #include "serve/selection_opts.h"
 #include "serve/tokenizer.h"
+#include "serve/webui_html.h"
 #include "spec/adaptive_relax.h"
 #include "spec/dmtp_policy.h"
 #include "spec/drafter_file.h"
@@ -12157,6 +12158,191 @@ void test_v040_usability_suite() {
     }
 
     fs::remove_all(r8base, ec);
+  }
+
+  // 15. Codex Round 9 regression suite:
+  //     - P0-8: `core.vxds` + incomplete DS41 GGUF `Q4-00001-of-00002.gguf` registers `ds41` in `RejectedDs41Dir`,
+  //             blocking alias fallback to `other/ds41.gguf`!
+  //     - P0-9: Junctioned `--cache-dir local -> weights` retains `"local"` in protected root labels,
+  //             blocking `vx rm local/m --cache-dir local --models-dir mirror` from deleting `local/local/m-00001..00002.gguf`!
+  //     - P1-1: Generic `\p{N}{1,3}` pre_tokenizer regex NEVER grants DS41 tokenizer identity (rejected in mixed dir & preserves
+  //             non-DS41 `config.json` BOS/EOS IDs in `load_vocab_dir()`), while genuine DeepSeek special tokens WITHOUT `\p{N}{1,3}`
+  //             are recognized identically by BOTH `is_ds41_compatible_tokenizer_dir()` and `load_vocab_dir()`!
+  //     - P1-2: Schema-first `load_vocab_dir()` loads valid DS41 HF `tokenizer.json` cleanly even when stale `vocab.json`/`merges.txt` coexist!
+  {
+    const fs::path r9base = fs::temp_directory_path() / "vx_r9_regressions";
+    std::error_code ec;
+    fs::remove_all(r9base, ec);
+
+    // 15a. R9 P0-8: Incomplete DS41 GGUF alongside `core.vxds` protects `other/ds41.gguf`!
+    {
+      const fs::path cache = r9base / "p08_cache";
+      const fs::path dsdir = cache / "ds41";
+      const fs::path other = cache / "other";
+      fs::create_directories(dsdir, ec);
+      fs::create_directories(other, ec);
+
+      { std::ofstream f(dsdir / "core.vxds", std::ios::binary); f << "vxds-core"; }
+      { std::ofstream f(dsdir / "tokenizer.json", std::ios::binary);
+        f << R"({"model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]},"added_tokens":[{"id":2,"content":"<｜begin▁of▁sentence｜>","special":true},{"id":3,"content":"<｜end▁of▁sentence｜>","special":true}]})"; }
+      // Write a minimal valid GGUF v3 shard 1 of 2 with `general.architecture = "deepseek_v41"` (shard 2 intentionally missing!).
+      {
+        std::ofstream f(dsdir / "Q4-00001-of-00002.gguf", std::ios::binary | std::ios::trunc);
+        auto put_u32 = [&](uint32_t v) { f.write(reinterpret_cast<const char*>(&v), 4); };
+        auto put_u64 = [&](uint64_t v) { f.write(reinterpret_cast<const char*>(&v), 8); };
+        auto put_u16 = [&](uint16_t v) { f.write(reinterpret_cast<const char*>(&v), 2); };
+        auto put_str = [&](std::string_view s) {
+          put_u64(static_cast<uint64_t>(s.size()));
+          f.write(s.data(), static_cast<std::streamsize>(s.size()));
+        };
+        put_u32(0x46554747u);  // "GGUF"
+        put_u32(3u);           // version 3
+        put_u64(0u);           // n_tensors
+        put_u64(3u);           // n_kv: general.architecture, split.no, split.count
+        put_str("general.architecture");
+        put_u32(static_cast<uint32_t>(vx::gguf::ValueType::STRING));
+        put_str("deepseek_v41");
+        put_str("split.no");
+        put_u32(static_cast<uint32_t>(vx::gguf::ValueType::U16));
+        put_u16(0u);
+        put_str("split.count");
+        put_u32(static_cast<uint32_t>(vx::gguf::ValueType::U16));
+        put_u16(2u);
+      }
+      { std::ofstream f(other / "ds41.gguf", std::ios::binary); f << "unrelated-other-gguf"; }
+
+      std::string rm_id, rm_err;
+      check(!vx::serve::remove_cached_serve_model("ds41", rm_id, rm_err, cache) &&
+                fs::exists(other / "ds41.gguf") &&
+                fs::exists(dsdir / "core.vxds") &&
+                fs::exists(dsdir / "Q4-00001-of-00002.gguf"),
+            "codex-r9 P0-8: core.vxds + incomplete DS41 GGUF registers ds41 in RejectedDs41Dir and protects other/ds41.gguf");
+    }
+
+    // 15b. R9 P0-9: Junctioned `--cache-dir local -> weights` protects `local/local/m-00001..00002.gguf`!
+    {
+      const fs::path work = r9base / "p09_cache_link";
+      const fs::path weights = work / "weights";
+      const fs::path local_link = work / "local";
+      const fs::path nested = weights / "local";
+      const fs::path mirror = work / "mirror";
+      fs::create_directories(nested, ec);
+      fs::create_directories(mirror, ec);
+      { std::ofstream f(weights / "m.gguf", std::ios::binary); f << "root-m"; }
+      { std::ofstream f(nested / "m-00001-of-00002.gguf", std::ios::binary); f << "nested-s1"; }
+      { std::ofstream f(nested / "m-00002-of-00002.gguf", std::ios::binary); f << "nested-s2"; }
+      { std::ofstream f(mirror / "m.gguf", std::ios::binary); f << "mirror-m"; }
+
+      bool link_created = false;
+#if defined(_WIN32)
+      {
+        const std::string cmd = "cmd /c mklink /J \"" + vx::platform::path_to_utf8(local_link) +
+                                "\" \"" + vx::platform::path_to_utf8(weights) + "\" >nul 2>&1";
+        link_created = (std::system(cmd.c_str()) == 0);
+      }
+#else
+      fs::create_directory_symlink(weights, local_link, ec);
+      link_created = !ec;
+#endif
+      if (link_created) {
+        std::string rm_id, rm_err;
+        check(!vx::serve::remove_cached_serve_model("local/m", rm_id, rm_err, local_link, {mirror}) &&
+                  fs::exists(weights / "m.gguf") &&
+                  fs::exists(nested / "m-00001-of-00002.gguf") &&
+                  fs::exists(nested / "m-00002-of-00002.gguf"),
+              "codex-r9 P0-9: junctioned --cache-dir local->weights retains 'local' label and refuses deleting nested split shards");
+        fs::remove(local_link, ec);
+      }
+    }
+
+    // 15c. R9 P1-1: Generic `\p{N}{1,3}` alone is NOT DS41 identity, while genuine DeepSeek special tokens ARE shared with load_vocab_dir!
+    {
+      const fs::path d_tek = r9base / "p11_tekken_num3";
+      const fs::path d_ds_no_regex = r9base / "p11_ds_special_only";
+      fs::create_directories(d_tek, ec);
+      fs::create_directories(d_ds_no_regex, ec);
+
+      // Non-DS41 BPE tokenizer with `\p{N}{1,3}` and NO DeepSeek special tokens + own config.json (bos=1, eos=2)
+      { std::ofstream f(d_tek / "core.vxds", std::ios::binary); f << "vxds-core"; }
+      { std::ofstream f(d_tek / "config.json", std::ios::binary);
+        f << R"({"model_type":"mistral","bos_token_id":1,"eos_token_id":2})"; }
+      { std::ofstream f(d_tek / "tokenizer.json", std::ios::binary);
+        f << R"({"pre_tokenizer":{"type":"Split","pattern":{"Regex":"\\p{N}{1,3}"}},"model":{"type":"BPE","vocab":{"a":0,"<s>":1,"</s>":2,"b":3},"merges":[]}})"; }
+
+      vx::ds41::ResolvedDs41Paths rp_tek;
+      std::string err_tek;
+      const vx::ds41::ResolveDs41Options core_only{false, false, false};
+      const vx::serve::VocabData v_tek = vx::serve::load_vocab_dir(d_tek);
+      check(!vx::ds41::is_ds41_compatible_tokenizer_dir(d_tek) &&
+                vx::ds41::resolve_deepseek_v41_paths(d_tek, &rp_tek, &err_tek, core_only) &&
+                rp_tek.format == vx::ds41::SourceFormat::Vxds &&
+                rp_tek.tokenizer_path.empty() &&
+                v_tek.pre != "deepseek-v3" &&
+                v_tek.bos == 1 && v_tek.eos == 2,
+            "codex-r9 P1-1a: generic \\p{N}{1,3} without DeepSeek special tokens is NOT DS41 and preserves non-DS41 config.json BOS/EOS");
+
+      // Genuine DS41 tokenizer WITHOUT `\p{N}{1,3}` in pre_tokenizer, mixed with Qwen config.json (bos=0, eos=1)
+      { std::ofstream f(d_ds_no_regex / "core.vxds", std::ios::binary); f << "vxds-core"; }
+      { std::ofstream f(d_ds_no_regex / "config.json", std::ios::binary);
+        f << R"({"model_type":"qwen3_moe","bos_token_id":0,"eos_token_id":1})"; }
+      { std::ofstream f(d_ds_no_regex / "tokenizer.json", std::ios::binary);
+        f << R"({"model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]},"added_tokens":[{"id":2,"content":"<｜begin▁of▁sentence｜>","special":true},{"id":3,"content":"<｜end▁of▁sentence｜>","special":true}]})"; }
+      { std::ofstream f(d_ds_no_regex / "tokenizer_config.json", std::ios::binary);
+        f << R"({"bos_token":"<｜begin▁of▁sentence｜>","eos_token":"<｜end▁of▁sentence｜>"})"; }
+
+      vx::ds41::ResolvedDs41Paths rp_ds;
+      std::string err_ds;
+      const vx::serve::VocabData v_ds = vx::serve::load_vocab_dir(d_ds_no_regex);
+      check(vx::ds41::is_ds41_compatible_tokenizer_dir(d_ds_no_regex) &&
+                vx::ds41::resolve_deepseek_v41_paths(d_ds_no_regex, &rp_ds, &err_ds, core_only) &&
+                rp_ds.tokenizer_path == fs::weakly_canonical(d_ds_no_regex, ec) &&
+                v_ds.pre == "deepseek-v3" &&
+                v_ds.bos == 2 && v_ds.eos == 3,
+            "codex-r9 P1-1b: DeepSeek special tokens without \\p{N}{1,3} shared by is_ds41_compatible_tokenizer_dir & load_vocab_dir (ignores Qwen config IDs)");
+    }
+
+    // 15d. R9 P1-2: Schema-first `load_vocab_dir()` loads valid DS41 HF `tokenizer.json` even when stale `vocab.json` & `merges.txt` coexist!
+    {
+      const fs::path d_stale = r9base / "p12_hf_with_stale_vocab";
+      fs::create_directories(d_stale, ec);
+      { std::ofstream f(d_stale / "core.vxds", std::ios::binary); f << "vxds-core"; }
+      { std::ofstream f(d_stale / "config.json", std::ios::binary); f << R"({"model_type":"qwen3_moe","bos_token_id":0,"eos_token_id":1})"; }
+      // Stale exported-format files left behind from another model in the mixed dir:
+      { std::ofstream f(d_stale / "vocab.json", std::ios::binary); f << R"({"stale0":0,"stale1":1})"; }
+      { std::ofstream f(d_stale / "merges.txt", std::ios::binary); f << "#version: 0.2\n"; }
+      // Valid DS41 HuggingFace tokenizer.json (`"model"` is an object, NOT a string!):
+      { std::ofstream f(d_stale / "tokenizer.json", std::ios::binary);
+        f << R"({"model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]},"added_tokens":[{"id":2,"content":"<｜begin▁of▁sentence｜>","special":true},{"id":3,"content":"<｜end▁of▁sentence｜>","special":true}]})"; }
+      { std::ofstream f(d_stale / "tokenizer_config.json", std::ios::binary);
+        f << R"({"bos_token":"<｜begin▁of▁sentence｜>","eos_token":"<｜end▁of▁sentence｜>"})"; }
+
+      vx::ds41::ResolvedDs41Paths rp_st;
+      std::string err_st;
+      const vx::ds41::ResolveDs41Options core_only{false, false, false};
+      const vx::serve::VocabData v_st = vx::serve::load_vocab_dir(d_stale);
+      check(vx::ds41::is_ds41_compatible_tokenizer_dir(d_stale) &&
+                vx::ds41::resolve_deepseek_v41_paths(d_stale, &rp_st, &err_st, core_only) &&
+                rp_st.format == vx::ds41::SourceFormat::Vxds &&
+                rp_st.tokenizer_path == fs::weakly_canonical(d_stale, ec) &&
+                v_st.pre == "deepseek-v3" &&
+                v_st.tokens.size() == 4 &&
+                v_st.bos == 2 && v_st.eos == 3,
+            "codex-r9 P1-2: schema-first load_vocab_dir loads DS41 HF tokenizer.json even when stale vocab.json/merges.txt coexist");
+    }
+
+    // 15e. WebUI R9 structural markers
+    {
+      const std::string& html = vx::serve::webui_playground_html();
+      check(html.find("buildTouchedCandidate") != std::string::npos &&
+                html.find("isUnmodifiedInFlightEdit") != std::string::npos &&
+                html.find("recKey") != std::string::npos &&
+                html.find("chatDraftGen") != std::string::npos &&
+                html.find("parentUserImages") != std::string::npos &&
+                html.find("skipSavePrev") != std::string::npos,
+            "codex-r9 WebUI structural markers present");
+    }
+
+    fs::remove_all(r9base, ec);
   }
 }
 

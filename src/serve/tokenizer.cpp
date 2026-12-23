@@ -21,6 +21,7 @@
 #include <nlohmann/json.hpp>
 
 #include "core/error.h"
+#include "ds41/vxds_format.h"
 #include "gguf/gguf.h"
 #include "llama/unicode-data.h"
 
@@ -1186,16 +1187,14 @@ VocabData load_vocab_hf_dir(const fs::path& dir) {
   if (mtype != "BPE") fail("tokenizer: HuggingFace model.type '{}' is not BPE", mtype);
   v.model = "gpt2";
 
-  // Auto-detect pre-tokenizer from tokenizer.json pre_tokenizer and optional config.json.
+  // R9 P1-1: Share ONE authoritative DeepSeek/DS41 tokenizer-identity verdict with `vxds_format.cpp`!
+  // Never infer DeepSeek identity (or discard a non-DeepSeek model's `config.json` special IDs) from a
+  // generic `\p{N}{1,3}` pre_tokenizer regex alone (which is also used by Tekken / other BPE families).
   v.ignore_merges = mj.value("ignore_merges", false);
   v.pre = v.ignore_merges ? "qwen4" : "qwen35";
-  bool tok_is_deepseek = false;
-  if (tj.contains("pre_tokenizer")) {
-    const std::string pt_dump = tj["pre_tokenizer"].dump();
-    if (pt_dump.find("\\p{N}{1,3}") != std::string::npos || pt_dump.find("\xE4\xB8\x80-\xE9\xBE\xA5") != std::string::npos) {
-      v.pre = "deepseek-v3";
-      tok_is_deepseek = true;
-    }
+  const bool tok_is_deepseek = vx::ds41::is_ds41_compatible_tokenizer_dir(dir);
+  if (tok_is_deepseek) {
+    v.pre = "deepseek-v3";
   }
   json cfg_j = json::object();
   bool cfg_family_mismatched = false;
@@ -1328,12 +1327,37 @@ VocabData load_vocab_hf_dir(const fs::path& dir) {
 
 VocabData load_vocab_dir(const fs::path& dir) {
   using nlohmann::json;
-  if (!fs::exists(dir / "vocab.json") && fs::exists(dir / "tokenizer.json")) {
-    return load_vocab_hf_dir(dir);
+  auto strip_utf8_bom_copy = [](std::string raw) -> std::string {
+    if (raw.size() >= 3 &&
+        static_cast<unsigned char>(raw[0]) == 0xEF &&
+        static_cast<unsigned char>(raw[1]) == 0xBB &&
+        static_cast<unsigned char>(raw[2]) == 0xBF) {
+      raw.erase(0, 3);
+    }
+    return raw;
+  };
+  // R9 P1-2: Schema-first dispatch on `tokenizer.json`!
+  // If `tokenizer.json` is HuggingFace format (`"model"` is a JSON object), ALWAYS load it with `load_vocab_hf_dir()`
+  // even when stale `vocab.json` / `merges.txt` coexist in a mixed directory!
+  if (fs::exists(dir / "tokenizer.json")) {
+    bool is_hf_tokenizer_json = !fs::exists(dir / "vocab.json");
+    if (!is_hf_tokenizer_json) {
+      try {
+        const json tj = json::parse(strip_utf8_bom_copy(read_file(dir / "tokenizer.json")));
+        if (tj.is_object() && tj.contains("model") && tj["model"].is_object()) {
+          is_hf_tokenizer_json = true;
+        }
+      } catch (const std::exception&) {
+        // Fall through so the appropriate loader surfaces the JSON parse error.
+      }
+    }
+    if (is_hf_tokenizer_json) {
+      return load_vocab_hf_dir(dir);
+    }
   }
   VocabData v;
   {
-    const json vocab = json::parse(read_file(dir / "vocab.json"));
+    const json vocab = json::parse(strip_utf8_bom_copy(read_file(dir / "vocab.json")));
     if (!vocab.is_object()) fail("tokenizer: {} is not an object", platform::path_to_utf8(dir / "vocab.json"));
     v.tokens.resize(vocab.size());
     std::vector<char> seen(vocab.size(), 0);
@@ -1363,7 +1387,7 @@ VocabData load_vocab_dir(const fs::path& dir) {
     for (const auto& t : types) v.types.push_back(t.get<int32_t>());
   }
   if (fs::exists(dir / "tokenizer.json")) {
-    const json cfg = json::parse(read_file(dir / "tokenizer.json"));
+    const json cfg = json::parse(strip_utf8_bom_copy(read_file(dir / "tokenizer.json")));
     v.model = cfg.value("model", v.model);
     v.pre = cfg.value("pre", v.pre);
     v.add_bos = cfg.value("add_bos_token", v.add_bos);

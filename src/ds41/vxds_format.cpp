@@ -1185,9 +1185,13 @@ bool is_ds41_compatible_tokenizer_dir(const std::filesystem::path& dir, std::str
            s.find("<\xEF\xBD\x9C" "User\xEF\xBD\x9C>") != std::string_view::npos ||
            s.find("<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C>") != std::string_view::npos;
   };
-  auto has_qwen_marker = [](std::string_view s) -> bool {
+  auto has_non_ds41_marker = [](std::string_view s) -> bool {
     return s.find("<|im_start|>") != std::string_view::npos ||
-           s.find("<|im_end|>") != std::string_view::npos;
+           s.find("<|im_end|>") != std::string_view::npos ||
+           s.find("[INST]") != std::string_view::npos ||
+           s.find("[/INST]") != std::string_view::npos ||
+           s.find("<|begin_of_text|>") != std::string_view::npos ||
+           s.find("<|eot_id|>") != std::string_view::npos;
   };
 
   bool positive_ds_identity = false;
@@ -1208,15 +1212,18 @@ bool is_ds41_compatible_tokenizer_dir(const std::filesystem::path& dir, std::str
       }
       if (tcj.contains("tokenizer_class") && tcj["tokenizer_class"].is_string()) {
         const std::string cls = tcj["tokenizer_class"].get<std::string>();
-        if (contains_ci_sv(cls, "qwen")) {
+        if (!contains_ci_sv(cls, "deepseek") &&
+            (contains_ci_sv(cls, "qwen") || contains_ci_sv(cls, "tekken") ||
+             contains_ci_sv(cls, "mistral") || contains_ci_sv(cls, "llama") ||
+             contains_ci_sv(cls, "gemma"))) {
           if (reason_out) *reason_out = "non-DS41 tokenizer_class '" + cls + "'";
           return false;
         }
       }
       const std::string dump_tc = tcj.dump();
       if (has_deepseek_marker(dump_tc)) positive_ds_identity = true;
-      if (has_qwen_marker(dump_tc) && !positive_ds_identity) {
-        if (reason_out) *reason_out = "Qwen special tokens/template detected in tokenizer_config.json";
+      if (has_non_ds41_marker(dump_tc) && !positive_ds_identity) {
+        if (reason_out) *reason_out = "non-DS41 special tokens/template detected in tokenizer_config.json";
         return false;
       }
     } catch (const std::exception&) {
@@ -1237,31 +1244,37 @@ bool is_ds41_compatible_tokenizer_dir(const std::filesystem::path& dir, std::str
       if (reason_out) *reason_out = "tokenizer.json is not a JSON object";
       return false;
     }
-    // Format A: VoltaXceed exported tokenizer (`pre` + `vocab_size`).
-    if (tj.contains("pre") && tj["pre"].is_string() && tj.contains("vocab_size") && tj["vocab_size"].is_number_integer()) {
+    // Format A: VoltaXceed exported tokenizer (`pre` + `vocab_size`, requires `vocab.json` & `merges.txt`).
+    if (tj.contains("pre") && tj["pre"].is_string() && tj.contains("vocab_size") && tj["vocab_size"].is_number_integer() &&
+        (!tj.contains("model") || !tj["model"].is_object())) {
       const std::string pre = tj["pre"].get<std::string>();
       const int64_t vsz = tj["vocab_size"].get<int64_t>();
-      if (pre == "deepseek-v3" && vsz > 0 && vsz <= Config::kVocabSize) {
+      if (pre == "deepseek-v3" && vsz > 0 && vsz <= Config::kVocabSize &&
+          std::filesystem::is_regular_file(dir / "vocab.json", ec) &&
+          std::filesystem::is_regular_file(dir / "merges.txt", ec)) {
         return true;
       }
-      if (reason_out) *reason_out = "exported tokenizer is not deepseek-v3/DS41 compatible";
+      if (reason_out) *reason_out = "exported tokenizer is not deepseek-v3/DS41 compatible or missing vocab.json/merges.txt";
       return false;
     }
-    // Format B: HuggingFace `tokenizer.json` (`model.vocab` + optional `pre_tokenizer` / `added_tokens`).
+    // Format B: HuggingFace `tokenizer.json` (`model.vocab` + `added_tokens`).
+    // R9 P1-1: Identify DS41 strictly by DeepSeek special tokens + vocab size upper bound — NEVER by
+    // generic pre_tokenizer regex patterns like `\p{N}{1,3}` (which are shared with Tekken / other BPE families)!
     if (!tj.contains("model") || !tj["model"].is_object() ||
         !tj["model"].contains("vocab") || !tj["model"]["vocab"].is_object()) {
       if (reason_out) *reason_out = "unrecognized tokenizer.json schema";
       return false;
     }
     int64_t max_id = -1;
+    bool saw_non_ds41_tok = false;
     const auto& vj = tj["model"]["vocab"];
     for (auto it = vj.begin(); it != vj.end(); ++it) {
       if (!it.value().is_number_integer()) continue;
       const int64_t id = it.value().get<int64_t>();
       if (id > max_id) max_id = id;
       if (!positive_ds_identity && has_deepseek_marker(it.key())) positive_ds_identity = true;
+      if (has_non_ds41_marker(it.key())) saw_non_ds41_tok = true;
     }
-    bool saw_qwen_tok = false;
     if (tj.contains("added_tokens") && tj["added_tokens"].is_array()) {
       for (const auto& a : tj["added_tokens"]) {
         if (!a.is_object()) continue;
@@ -1272,7 +1285,7 @@ bool is_ds41_compatible_tokenizer_dir(const std::filesystem::path& dir, std::str
         if (a.contains("content") && a["content"].is_string()) {
           const std::string c = a["content"].get<std::string>();
           if (has_deepseek_marker(c)) positive_ds_identity = true;
-          if (has_qwen_marker(c)) saw_qwen_tok = true;
+          if (has_non_ds41_marker(c)) saw_non_ds41_tok = true;
         }
       }
     }
@@ -1283,19 +1296,12 @@ bool is_ds41_compatible_tokenizer_dir(const std::filesystem::path& dir, std::str
       }
       return false;
     }
-    if (tj.contains("pre_tokenizer")) {
-      const std::string pt_dump = tj["pre_tokenizer"].dump();
-      if (pt_dump.find("\\p{N}{1,3}") != std::string::npos ||
-          pt_dump.find("\xE4\xB8\x80-\xE9\xBE\xA5") != std::string::npos) {
-        positive_ds_identity = true;
-      }
-    }
-    if (saw_qwen_tok && !positive_ds_identity) {
-      if (reason_out) *reason_out = "Qwen special tokens detected in tokenizer.json";
+    if (saw_non_ds41_tok && !positive_ds_identity) {
+      if (reason_out) *reason_out = "non-DS41 special tokens detected in tokenizer.json";
       return false;
     }
     if (!positive_ds_identity) {
-      if (reason_out) *reason_out = "cannot verify tokenizer.json belongs to DeepSeek-V4.1 in mixed directory";
+      if (reason_out) *reason_out = "cannot verify tokenizer.json belongs to DeepSeek-V4.1 (missing DeepSeek special tokens)";
       return false;
     }
     return true;

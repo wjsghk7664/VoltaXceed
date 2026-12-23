@@ -472,6 +472,7 @@ bool collect_ds41_bundle_files(const fs::path& dir,
   std::sort(entries.begin(), entries.end());
 
   bool has_split_safetensors = false;
+  bool has_ds41_gguf = false;
   for (const auto& p : entries) {
     const std::string fn = vx::platform::path_to_utf8(p.filename());
     const std::string lo = to_lower_ascii(fn);
@@ -481,10 +482,14 @@ bool collect_ds41_bundle_files(const fs::path& dir,
     if (ends_with_ci(lo, ".safetensors") && lo.find("-of-") != std::string::npos) {
       has_split_safetensors = true;
     }
+    if (!has_ds41_gguf && ends_with_ci(lo, ".gguf") && !is_ds41_aux_file(p, fn) &&
+        vx::ds41::is_deepseek_v41_model_path(p)) {
+      has_ds41_gguf = true;
+    }
   }
 
   const bool has_ds41_evidence =
-      has_core_vxds || has_manifest || manifest_identifies_ds41 || cfg_identifies_ds41;
+      has_core_vxds || has_manifest || manifest_identifies_ds41 || cfg_identifies_ds41 || has_ds41_gguf;
 
   if (has_idx_file) {
     // Parse `weight_map` from `model.safetensors.index.json` strictly matching `vxds_format.cpp` (BOM-safe).
@@ -554,14 +559,16 @@ bool collect_ds41_bundle_files(const fs::path& dir,
     damaged_raw_safetensors = true;
   }
 
-  if (damaged_ds41_out) *damaged_ds41_out = damaged_raw_safetensors;
-
-  // R8 P1-2: Share the EXACT format-selection decision with `vx::ds41::resolve_deepseek_v41_paths()`!
-  // Decouple deletion refusal (`damaged_raw_safetensors`) from actual VXDS servability: if the real loader
-  // selects `SourceFormat::Vxds` (e.g. healthy `core.vxds` alongside Qwen `config.json` + incomplete Qwen index),
-  // keep the VXDS model discoverable in `vx list` / Router Mode while `vx rm` still refuses deletion safely!
+  // R8 P1-2 & R9 P0-8: Share the EXACT format-selection decision with `vx::ds41::resolve_deepseek_v41_paths()`,
+  // AND decouple deletion protection (`*damaged_ds41_out`) from servability (`*can_serve_ds41_out`):
+  // - If the real loader selects `SourceFormat::Vxds`, keep the VXDS model discoverable even when co-located raw
+  //   SafeTensors are incomplete (while `vx rm` still refuses deletion safely).
+  // - Conversely, if DS41 core/evidence exists (e.g. `core.vxds` + incomplete DS41 GGUF shard `Q4-00001-of-00002.gguf`)
+  //   and unified DS41 resolution fails for ANY reason, ALWAYS mark `*damaged_ds41_out = true` so the directory is
+  //   registered in `RejectedDs41Dir` and `vx rm <dir>` NEVER falls through to deleting an unrelated `other/<dir>.gguf`!
   bool can_serve = false;
-  if (has_core_vxds || has_ds41_safetensors || has_manifest) {
+  bool ds41_resolution_failed = false;
+  if (has_core_vxds || has_ds41_safetensors || has_manifest || has_ds41_gguf) {
     vx::ds41::ResolvedDs41Paths rp;
     std::string rerr;
     const vx::ds41::ResolveDs41Options core_only{/*discover_dspark=*/false, /*discover_engram=*/false,
@@ -571,10 +578,16 @@ bool collect_ds41_bundle_files(const fs::path& dir,
       can_serve = true;
     } else if (resolved_ok && rp.format == vx::ds41::SourceFormat::RawSafetensors) {
       can_serve = has_ds41_safetensors && !damaged_raw_safetensors;
-    } else if (has_manifest && !damaged_raw_safetensors) {
+    } else if (resolved_ok && rp.format == vx::ds41::SourceFormat::VtqGguf) {
+      // Complete VTQ GGUF shards are already exposed as normal GGUF entries; not a damaged DS41 dir.
+      can_serve = false;
+    } else if (has_manifest && !damaged_raw_safetensors && !has_ds41_gguf && !has_core_vxds) {
       can_serve = true;
+    } else {
+      ds41_resolution_failed = true;
     }
   }
+  if (damaged_ds41_out) *damaged_ds41_out = damaged_raw_safetensors || ds41_resolution_failed;
   if (can_serve_ds41_out) *can_serve_ds41_out = can_serve;
 
   if (!has_core_vxds && !has_manifest && !has_ds41_safetensors) return false;
@@ -1393,6 +1406,9 @@ bool remove_cached_serve_model(std::string_view query,
       }
     }
   };
+  // R9 P0-9: Also register the un-canonicalized `--cache-dir` (`raw_root`) so when `--cache-dir local` is a
+  // symlink/junction to `weights`, BOTH `"local"` and `"weights"` stay in `root_labels_ci`!
+  record_root_label(raw_root, 1);
   for (size_t ri = 0; ri < scan_roots.size(); ++ri) {
     record_root_label(scan_roots[ri], ri + 1);
   }
@@ -1613,7 +1629,7 @@ bool remove_cached_serve_model(std::string_view query,
         if (nm == q || to_lower_ascii(nm) == q_low) {
           const std::string shown = !rdir_disc.empty() ? rdir_disc : (!rdir_cache.empty() ? rdir_cache : rd.base_name);
           err_out = "refusing to delete DS41 bundle '" + std::string(query) +
-                    "': damaged or invalid model.safetensors.index.json/config in directory '" + shown + "'";
+                    "': damaged or incomplete DS41 files/model.safetensors.index.json/config in directory '" + shown + "'";
           return false;
         }
       }
