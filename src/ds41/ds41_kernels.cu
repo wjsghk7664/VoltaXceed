@@ -4308,7 +4308,7 @@ __device__ __forceinline__ void dp4a_q14_accum_block_ldg(const uint32_t* sh_w,
   }
 }
 
-template <DType DT, int TM, bool USE_Q8>
+template <DType DT, int TM, bool USE_Q8, bool DIRECT_STORE = false>
 __device__ __forceinline__ void run_expert_down_dp4a_impl(
     const uint32_t* __restrict__ mid_q, const float* __restrict__ mid_sc, int inter_row_off,
     const int32_t* __restrict__ tok_ids, int n_tok, const uint8_t* __restrict__ w2_base,
@@ -4387,21 +4387,26 @@ __device__ __forceinline__ void run_expert_down_dp4a_impl(
       if (t < tc) {
         float v = warp_sum(acc[t]);
         if (lane == 0) {
-          atomicAdd(&y_accum[static_cast<size_t>(tok_ids[t0 + t]) * dim + row], v);
+          const size_t y_idx = static_cast<size_t>(tok_ids[t0 + t]) * dim + row;
+          if constexpr (DIRECT_STORE) {
+            y_accum[y_idx] = v;
+          } else {
+            atomicAdd(&y_accum[y_idx], v);
+          }
         }
       }
     }
   }
 }
 
-template <DType DT, int TM>
+template <DType DT, int TM, bool DIRECT_STORE = false>
 __device__ __forceinline__ void run_expert_down_q14dp4a(
     const uint32_t* __restrict__ mid_q14, const float* __restrict__ mid_sc, int inter_row_off,
     const int32_t* __restrict__ tok_ids, int n_tok, const uint8_t* __restrict__ w2_base,
     float* __restrict__ y_accum, int row, int dim, int inter_dim,
     uint32_t* sh_w, const float* s_e4m3, int lane) {
-  run_expert_down_dp4a_impl<DT, TM, false>(mid_q14, mid_sc, inter_row_off, tok_ids, n_tok, w2_base,
-                                           y_accum, row, dim, inter_dim, sh_w, s_e4m3, lane);
+  run_expert_down_dp4a_impl<DT, TM, false, DIRECT_STORE>(mid_q14, mid_sc, inter_row_off, tok_ids, n_tok, w2_base,
+                                                         y_accum, row, dim, inter_dim, sh_w, s_e4m3, lane);
 }
 
 template <DType DT, int TM>
@@ -4421,7 +4426,7 @@ void k_moe_expert_gu_sm70(const uint32_t* __restrict__ x_q8, const float* __rest
                              scratch_inter, row, dim, inter_dim, limit, sh_w[wid], s_e4m3, lane);
 }
 
-template <DType DT, int TM>
+template <DType DT, int TM, bool DIRECT_STORE = false>
 __global__ __launch_bounds__(128, (TM >= 4) ? 6 : 8)
 void k_moe_expert_down_sm70(const uint32_t* __restrict__ mid_q14, const float* __restrict__ mid_sc,
                             const int32_t* __restrict__ tok_ids, int n_tok,
@@ -4434,8 +4439,8 @@ void k_moe_expert_down_sm70(const uint32_t* __restrict__ mid_q14, const float* _
   const int lane = threadIdx.x & 31;
   const int row = blockIdx.x * 4 + wid;
   if (row >= dim) return;
-  run_expert_down_q14dp4a<DT, TM>(mid_q14, mid_sc, 0, tok_ids, n_tok, w2_base, y_accum,
-                                  row, dim, inter_dim, sh_w[wid], s_e4m3, lane);
+  run_expert_down_q14dp4a<DT, TM, DIRECT_STORE>(mid_q14, mid_sc, 0, tok_ids, n_tok, w2_base, y_accum,
+                                                row, dim, inter_dim, sh_w[wid], s_e4m3, lane);
 }
 
 template <DType DT, int TM>
@@ -4460,7 +4465,7 @@ void k_moe_experts_batched_gu(const uint32_t* __restrict__ x_q8, const float* __
                              w1, w3, scr, row, dim, inter_dim, limit, sh_w[wid], s_e4m3, lane);
 }
 
-template <DType DT, int TM>
+template <DType DT, int TM, bool DIRECT_STORE = false>
 __global__ __launch_bounds__(128, (TM >= 4) ? 6 : 8)
 void k_moe_experts_batched_down(const uint32_t* __restrict__ mid_q14, const float* __restrict__ mid_sc,
                                 const int32_t* __restrict__ tok_ids, const HotExpertTask* __restrict__ tasks,
@@ -4475,11 +4480,11 @@ void k_moe_experts_batched_down(const uint32_t* __restrict__ mid_q14, const floa
   const int row = blockIdx.x * 4 + wid;
   if (row >= dim) return;
   const uint8_t* w2 = tk.slab + off_w2;
-  run_expert_down_q14dp4a<DT, TM>(mid_q14, mid_sc, tk.inter_off, tok_ids + tk.tok_off, tk.n_tok, w2, y_accum,
-                                  row, dim, inter_dim, sh_w[wid], s_e4m3, lane);
+  run_expert_down_q14dp4a<DT, TM, DIRECT_STORE>(mid_q14, mid_sc, tk.inter_off, tok_ids + tk.tok_off, tk.n_tok, w2, y_accum,
+                                                row, dim, inter_dim, sh_w[wid], s_e4m3, lane);
 }
 
-template <DType DT, int TM>
+template <DType DT, int TM, bool DIRECT_STORE = false>
 __global__ __launch_bounds__(128, (TM >= 4) ? 6 : 8)
 void k_moe_experts_batched_down_q8(const uint32_t* __restrict__ mid_q8, const float* __restrict__ mid_sc,
                                    const int32_t* __restrict__ tok_ids, const HotExpertTask* __restrict__ tasks,
@@ -4494,8 +4499,8 @@ void k_moe_experts_batched_down_q8(const uint32_t* __restrict__ mid_q8, const fl
   const int row = blockIdx.x * 4 + wid;
   if (row >= dim) return;
   const uint8_t* w2 = tk.slab + off_w2;
-  run_expert_down_dp4a_impl<DT, TM, true>(mid_q8, mid_sc, tk.inter_off, tok_ids + tk.tok_off, tk.n_tok, w2, y_accum,
-                                          row, dim, inter_dim, sh_w[wid], s_e4m3, lane);
+  run_expert_down_dp4a_impl<DT, TM, true, DIRECT_STORE>(mid_q8, mid_sc, tk.inter_off, tok_ids + tk.tok_off, tk.n_tok, w2, y_accum,
+                                                        row, dim, inter_dim, sh_w[wid], s_e4m3, lane);
 }
 
 __global__ void k_swiglu_clamp_f16(const __half* __restrict__ gate, const __half* __restrict__ up,
@@ -4810,6 +4815,142 @@ __global__ void k_verify_relaxed_stage2(const float* __restrict__ logits,
     } else {
       out_tok[pos] = am;
     }
+  }
+}
+
+// Wave 6B P0-1: Single-pass unified mixed-tier 128-thread SMEM task builder with strictly deterministic
+// canonical `tid` ordering (zero non-deterministic rank races!), splitting active experts into `small` (nt<=2)
+// and `large` (nt>=3), emitting `task_tiers`, exact `counts[3] = {n_small, n_large, total_inter}`, canonical
+// `tok_slots`, and zero-memset `slot_mask`!
+__global__ void __launch_bounds__(128, 4)
+k_dspark_build_moe_tasks_unified(const int32_t* __restrict__ router_idx,
+                                 const float* __restrict__ router_w,
+                                 const uint8_t* const* __restrict__ expert_ptrs,
+                                 const uint8_t* __restrict__ expert_tier,
+                                 int n_experts, int B, int K,
+                                 HotExpertTask* __restrict__ tasks,
+                                 uint8_t* __restrict__ task_tiers,
+                                 int32_t* __restrict__ tok_ids,
+                                 float* __restrict__ tok_wts,
+                                 int32_t* __restrict__ tok_slots,
+                                 uint8_t* __restrict__ slot_mask,
+                                 int32_t* __restrict__ counts) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int total = B * K;  // <= 96 (<= 128), n_experts <= 512
+  __shared__ int16_t s_my_e[128];
+  __shared__ int s_cnt[512];
+  __shared__ int s_off[512];
+  __shared__ int sh_warp_s[4];
+  __shared__ int sh_warp_l[4];
+  __shared__ int sh_warp_t[4];
+  __shared__ int sh_n_small;
+
+  for (int e = tid; e < n_experts; e += 128) s_cnt[e] = 0;
+  int my_e = -1;
+  if (tid < total) {
+    const int e = router_idx[tid];
+    if (e >= 0 && e < n_experts && expert_ptrs[e] != nullptr) {
+      my_e = e;
+    }
+  }
+  s_my_e[tid] = static_cast<int16_t>(my_e);
+  if (slot_mask != nullptr && tid < total) {
+    slot_mask[tid] = (my_e >= 0) ? 1u : 0u;
+  }
+  __syncthreads();
+
+  int my_rank = 0;
+  if (my_e >= 0) {
+    for (int i = 0; i < tid; ++i) {
+      if (static_cast<int>(s_my_e[i]) == my_e) ++my_rank;
+    }
+    atomicAdd(&s_cnt[my_e], 1);
+  }
+  __syncthreads();
+
+  int c[4];
+  int us_sum = 0;
+  int ul_sum = 0;
+  int t_sum = 0;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int e = tid * 4 + j;
+    const int cnt = (e < n_experts) ? s_cnt[e] : 0;
+    c[j] = cnt;
+    if (cnt > 0) {
+      if (cnt <= 2) ++us_sum;
+      else ++ul_sum;
+      t_sum += cnt;
+    }
+  }
+
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  int us_inc = us_sum;
+  int ul_inc = ul_sum;
+  int t_inc = t_sum;
+#pragma unroll
+  for (int off = 1; off < 32; off <<= 1) {
+    const int vs = __shfl_up_sync(0xffffffffu, us_inc, off);
+    const int vl = __shfl_up_sync(0xffffffffu, ul_inc, off);
+    const int vt = __shfl_up_sync(0xffffffffu, t_inc, off);
+    if (lane >= off) {
+      us_inc += vs;
+      ul_inc += vl;
+      t_inc += vt;
+    }
+  }
+  if (lane == 31) {
+    sh_warp_s[warp] = us_inc;
+    sh_warp_l[warp] = ul_inc;
+    sh_warp_t[warp] = t_inc;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    int as = 0, al = 0, at = 0;
+    for (int w = 0; w < 4; ++w) {
+      const int ss = sh_warp_s[w];
+      const int sl = sh_warp_l[w];
+      const int st = sh_warp_t[w];
+      sh_warp_s[w] = as;
+      sh_warp_l[w] = al;
+      sh_warp_t[w] = at;
+      as += ss;
+      al += sl;
+      at += st;
+    }
+    sh_n_small = as;
+    counts[0] = as;
+    counts[1] = al;
+    counts[2] = at;
+  }
+  __syncthreads();
+
+  int us_cur = sh_warp_s[warp] + (us_inc - us_sum);
+  int ul_cur = sh_n_small + sh_warp_l[warp] + (ul_inc - ul_sum);
+  int t_cur = sh_warp_t[warp] + (t_inc - t_sum);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int cnt = c[j];
+    if (cnt > 0) {
+      const int e = tid * 4 + j;
+      s_off[e] = t_cur;
+      const int u_dst = (cnt <= 2) ? us_cur++ : ul_cur++;
+      tasks[u_dst].slab = expert_ptrs[e];
+      tasks[u_dst].tok_off = t_cur;
+      tasks[u_dst].n_tok = cnt;
+      tasks[u_dst].inter_off = t_cur;
+      task_tiers[u_dst] = (expert_tier != nullptr && expert_tier[e] != 0u) ? 1u : 0u;
+      t_cur += cnt;
+    }
+  }
+  __syncthreads();
+
+  if (my_e >= 0) {
+    const int p = s_off[my_e] + my_rank;
+    tok_ids[p] = tid / K;
+    tok_wts[p] = router_w[tid];
+    if (tok_slots != nullptr) tok_slots[p] = tid;
   }
 }
 
@@ -5622,6 +5763,43 @@ k_reduce_moe_slots_f32(const float* __restrict__ det_y_slots, float* __restrict_
   y_accum[static_cast<size_t>(m) * static_cast<size_t>(dim) + c] += sum;
 }
 
+__global__ void __launch_bounds__(256, 4)
+k_reduce_moe_slots_masked_f32(const float* __restrict__ det_y_slots,
+                              const uint8_t* __restrict__ slot_mask,
+                              float* __restrict__ y_accum,
+                              int M, int topk, int dim) {
+  const int m = static_cast<int>(blockIdx.y);
+  const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+  if (m >= M || c >= dim) return;
+  const size_t base_slot = static_cast<size_t>(m) * static_cast<size_t>(topk);
+  float sum = 0.0f;
+  for (int k = 0; k < topk; ++k) {
+    if (__ldg(slot_mask + base_slot + static_cast<size_t>(k)) != 0u) {
+      sum += __ldg(det_y_slots + (base_slot + static_cast<size_t>(k)) * static_cast<size_t>(dim) + c);
+    }
+  }
+  y_accum[static_cast<size_t>(m) * static_cast<size_t>(dim) + c] += sum;
+}
+
+__global__ void __launch_bounds__(256, 4)
+k_reduce_moe_slots_indexed_f32(const float* __restrict__ det_y_slots,
+                               const int32_t* __restrict__ slot_to_row,
+                               float* __restrict__ y_accum,
+                               int M, int topk, int dim) {
+  const int m = static_cast<int>(blockIdx.y);
+  const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+  if (m >= M || c >= dim) return;
+  const size_t base_slot = static_cast<size_t>(m) * static_cast<size_t>(topk);
+  float sum = 0.0f;
+  for (int k = 0; k < topk; ++k) {
+    const int32_t r = __ldg(slot_to_row + base_slot + static_cast<size_t>(k));
+    if (r >= 0) {
+      sum += __ldg(det_y_slots + static_cast<size_t>(r) * static_cast<size_t>(dim) + c);
+    }
+  }
+  y_accum[static_cast<size_t>(m) * static_cast<size_t>(dim) + c] += sum;
+}
+
 }  // namespace
 
 // ---- Host Launchers ----
@@ -6303,6 +6481,20 @@ void launch_reduce_moe_slots_f32(const float* det_y_slots, float* y_accum,
   k_reduce_moe_slots_f32<<<grd, 256, 0, stream>>>(det_y_slots, y_accum, M, topk, dim);
 }
 
+void launch_reduce_moe_slots_masked_f32(const float* det_y_slots, const uint8_t* slot_mask,
+                                        float* y_accum, int M, int topk, int dim, cudaStream_t stream) {
+  if (M <= 0 || topk <= 0 || dim <= 0 || !det_y_slots || !slot_mask || !y_accum) return;
+  const dim3 grd(static_cast<unsigned>((dim + 255) / 256), static_cast<unsigned>(M));
+  k_reduce_moe_slots_masked_f32<<<grd, 256, 0, stream>>>(det_y_slots, slot_mask, y_accum, M, topk, dim);
+}
+
+void launch_reduce_moe_slots_indexed_f32(const float* det_y_slots, const int32_t* slot_to_row,
+                                         float* y_accum, int M, int topk, int dim, cudaStream_t stream) {
+  if (M <= 0 || topk <= 0 || dim <= 0 || !det_y_slots || !slot_to_row || !y_accum) return;
+  const dim3 grd(static_cast<unsigned>((dim + 255) / 256), static_cast<unsigned>(M));
+  k_reduce_moe_slots_indexed_f32<<<grd, 256, 0, stream>>>(det_y_slots, slot_to_row, y_accum, M, topk, dim);
+}
+
 void launch_csa2_indexer_score(const __half* q_idx, const __half* k_cache, const float* weights,
                                const uint8_t* candidate_mask, float* scores_out,
                                int seqlen, int start_pos, int compress_len, int compress_ratio,
@@ -6694,57 +6886,59 @@ bool launch_moe_expert_prequant_sm70(const int32_t* tok_ids, const float* tok_we
   const int grd_gu = (inter_dim + 3) / 4;
   const int grd_dn = (dim + 3) / 4;
 
+  const bool direct_store = (down_tok_ids != nullptr);
+  auto launch_dn = [&]<DType DT, int TM>() {
+    if (direct_store) {
+      k_moe_expert_down_sm70<DT, TM, true><<<grd_dn, 128, 0, stream>>>(
+          scr.mid_q14, scr.mid_sc, dn_ids, n_tok, w2, y_accum, dim, inter_dim);
+    } else {
+      k_moe_expert_down_sm70<DT, TM, false><<<grd_dn, 128, 0, stream>>>(
+          scr.mid_q14, scr.mid_sc, dn_ids, n_tok, w2, y_accum, dim, inter_dim);
+    }
+  };
   if (expert_dtype == DType::MXFP4_BLK32) {
     if (n_tok == 1) {
       k_moe_expert_gu_sm70<DType::MXFP4_BLK32, 1><<<grd_gu, 128, 0, stream>>>(
           scr.x_q8, scr.x_sc, tok_ids, tok_weights, 1, w1, w3, scratch_inter, dim, inter_dim, swiglu_limit);
       k_quantize_rows_to_q14split<DType::MXFP4_BLK32><<<qm_grd, 128, 0, stream>>>(scratch_inter, 1, k_dn, scr.mid_q14, scr.mid_sc);
-      k_moe_expert_down_sm70<DType::MXFP4_BLK32, 1><<<grd_dn, 128, 0, stream>>>(
-          scr.mid_q14, scr.mid_sc, dn_ids, 1, w2, y_accum, dim, inter_dim);
+      launch_dn.template operator()<DType::MXFP4_BLK32, 1>();
     } else if (n_tok == 2) {
       k_moe_expert_gu_sm70<DType::MXFP4_BLK32, 2><<<grd_gu, 128, 0, stream>>>(
           scr.x_q8, scr.x_sc, tok_ids, tok_weights, 2, w1, w3, scratch_inter, dim, inter_dim, swiglu_limit);
       k_quantize_rows_to_q14split<DType::MXFP4_BLK32><<<qm_grd, 128, 0, stream>>>(scratch_inter, 2, k_dn, scr.mid_q14, scr.mid_sc);
-      k_moe_expert_down_sm70<DType::MXFP4_BLK32, 2><<<grd_dn, 128, 0, stream>>>(
-          scr.mid_q14, scr.mid_sc, dn_ids, 2, w2, y_accum, dim, inter_dim);
+      launch_dn.template operator()<DType::MXFP4_BLK32, 2>();
     } else if (n_tok <= 6) {
       k_moe_expert_gu_sm70<DType::MXFP4_BLK32, 6><<<grd_gu, 128, 0, stream>>>(
           scr.x_q8, scr.x_sc, tok_ids, tok_weights, n_tok, w1, w3, scratch_inter, dim, inter_dim, swiglu_limit);
       k_quantize_rows_to_q14split<DType::MXFP4_BLK32><<<qm_grd, 128, 0, stream>>>(scratch_inter, n_tok, k_dn, scr.mid_q14, scr.mid_sc);
-      k_moe_expert_down_sm70<DType::MXFP4_BLK32, 6><<<grd_dn, 128, 0, stream>>>(
-          scr.mid_q14, scr.mid_sc, dn_ids, n_tok, w2, y_accum, dim, inter_dim);
+      launch_dn.template operator()<DType::MXFP4_BLK32, 6>();
     } else {
       k_moe_expert_gu_sm70<DType::MXFP4_BLK32, 4><<<grd_gu, 128, 0, stream>>>(
           scr.x_q8, scr.x_sc, tok_ids, tok_weights, n_tok, w1, w3, scratch_inter, dim, inter_dim, swiglu_limit);
       k_quantize_rows_to_q14split<DType::MXFP4_BLK32><<<qm_grd, 128, 0, stream>>>(scratch_inter, n_tok, k_dn, scr.mid_q14, scr.mid_sc);
-      k_moe_expert_down_sm70<DType::MXFP4_BLK32, 4><<<grd_dn, 128, 0, stream>>>(
-          scr.mid_q14, scr.mid_sc, dn_ids, n_tok, w2, y_accum, dim, inter_dim);
+      launch_dn.template operator()<DType::MXFP4_BLK32, 4>();
     }
   } else {
     if (n_tok == 1) {
       k_moe_expert_gu_sm70<DType::NVFP3_BLK32, 1><<<grd_gu, 128, 0, stream>>>(
           scr.x_q8, scr.x_sc, tok_ids, tok_weights, 1, w1, w3, scratch_inter, dim, inter_dim, swiglu_limit);
       k_quantize_rows_to_q14split<DType::NVFP3_BLK32><<<qm_grd, 128, 0, stream>>>(scratch_inter, 1, k_dn, scr.mid_q14, scr.mid_sc);
-      k_moe_expert_down_sm70<DType::NVFP3_BLK32, 1><<<grd_dn, 128, 0, stream>>>(
-          scr.mid_q14, scr.mid_sc, dn_ids, 1, w2, y_accum, dim, inter_dim);
+      launch_dn.template operator()<DType::NVFP3_BLK32, 1>();
     } else if (n_tok == 2) {
       k_moe_expert_gu_sm70<DType::NVFP3_BLK32, 2><<<grd_gu, 128, 0, stream>>>(
           scr.x_q8, scr.x_sc, tok_ids, tok_weights, 2, w1, w3, scratch_inter, dim, inter_dim, swiglu_limit);
       k_quantize_rows_to_q14split<DType::NVFP3_BLK32><<<qm_grd, 128, 0, stream>>>(scratch_inter, 2, k_dn, scr.mid_q14, scr.mid_sc);
-      k_moe_expert_down_sm70<DType::NVFP3_BLK32, 2><<<grd_dn, 128, 0, stream>>>(
-          scr.mid_q14, scr.mid_sc, dn_ids, 2, w2, y_accum, dim, inter_dim);
+      launch_dn.template operator()<DType::NVFP3_BLK32, 2>();
     } else if (n_tok <= 6) {
       k_moe_expert_gu_sm70<DType::NVFP3_BLK32, 6><<<grd_gu, 128, 0, stream>>>(
           scr.x_q8, scr.x_sc, tok_ids, tok_weights, n_tok, w1, w3, scratch_inter, dim, inter_dim, swiglu_limit);
       k_quantize_rows_to_q14split<DType::NVFP3_BLK32><<<qm_grd, 128, 0, stream>>>(scratch_inter, n_tok, k_dn, scr.mid_q14, scr.mid_sc);
-      k_moe_expert_down_sm70<DType::NVFP3_BLK32, 6><<<grd_dn, 128, 0, stream>>>(
-          scr.mid_q14, scr.mid_sc, dn_ids, n_tok, w2, y_accum, dim, inter_dim);
+      launch_dn.template operator()<DType::NVFP3_BLK32, 6>();
     } else {
       k_moe_expert_gu_sm70<DType::NVFP3_BLK32, 4><<<grd_gu, 128, 0, stream>>>(
           scr.x_q8, scr.x_sc, tok_ids, tok_weights, n_tok, w1, w3, scratch_inter, dim, inter_dim, swiglu_limit);
       k_quantize_rows_to_q14split<DType::NVFP3_BLK32><<<qm_grd, 128, 0, stream>>>(scratch_inter, n_tok, k_dn, scr.mid_q14, scr.mid_sc);
-      k_moe_expert_down_sm70<DType::NVFP3_BLK32, 4><<<grd_dn, 128, 0, stream>>>(
-          scr.mid_q14, scr.mid_sc, dn_ids, n_tok, w2, y_accum, dim, inter_dim);
+      launch_dn.template operator()<DType::NVFP3_BLK32, 4>();
     }
   }
   return true;
@@ -6795,81 +6989,55 @@ bool launch_moe_experts_batched_sm70(const __half* x_all, const int32_t* tok_ids
   const bool w2_q8_cfg = (w2_q8_override >= 0) ? (w2_q8_override != 0) : get_runtime_w2_q8();
   const bool use_w2_q8 = (max_n_tok <= Config::kMaxSpecWindow) && w2_q8_cfg;
 
+  const bool direct_store = (down_tok_ids != nullptr);
+  auto launch_bdn = [&]<DType DT, int TM>() {
+    if (use_w2_q8) {
+      k_quantize_rows_to_q8<DT, float><<<qm_grd, 128, 0, stream>>>(scratch_inter, n_inter, k_dn, scr.mid_q14, scr.mid_sc);
+      if (direct_store) {
+        k_moe_experts_batched_down_q8<DT, TM, true><<<grd_dn, 128, 0, stream>>>(
+            scr.mid_q14, scr.mid_sc, dn_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
+      } else {
+        k_moe_experts_batched_down_q8<DT, TM, false><<<grd_dn, 128, 0, stream>>>(
+            scr.mid_q14, scr.mid_sc, dn_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
+      }
+    } else {
+      k_quantize_rows_to_q14split<DT><<<qm_grd, 128, 0, stream>>>(scratch_inter, n_inter, k_dn, scr.mid_q14, scr.mid_sc);
+      if (direct_store) {
+        k_moe_experts_batched_down<DT, TM, true><<<grd_dn, 128, 0, stream>>>(
+            scr.mid_q14, scr.mid_sc, dn_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
+      } else {
+        k_moe_experts_batched_down<DT, TM, false><<<grd_dn, 128, 0, stream>>>(
+            scr.mid_q14, scr.mid_sc, dn_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
+      }
+    }
+  };
   if (expert_dtype == DType::MXFP4_BLK32) {
     if (max_n_tok <= 1) {
       k_moe_experts_batched_gu<DType::MXFP4_BLK32, 1><<<grd_gu, 128, 0, stream>>>(
           scr.x_q8, scr.x_sc, tok_ids, tok_weights, tasks_dev, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
-      if (use_w2_q8) {
-        k_quantize_rows_to_q8<DType::MXFP4_BLK32, float><<<qm_grd, 128, 0, stream>>>(scratch_inter, n_inter, k_dn, scr.mid_q14, scr.mid_sc);
-        k_moe_experts_batched_down_q8<DType::MXFP4_BLK32, 1><<<grd_dn, 128, 0, stream>>>(
-            scr.mid_q14, scr.mid_sc, dn_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
-      } else {
-        k_quantize_rows_to_q14split<DType::MXFP4_BLK32><<<qm_grd, 128, 0, stream>>>(scratch_inter, n_inter, k_dn, scr.mid_q14, scr.mid_sc);
-        k_moe_experts_batched_down<DType::MXFP4_BLK32, 1><<<grd_dn, 128, 0, stream>>>(
-            scr.mid_q14, scr.mid_sc, dn_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
-      }
+      launch_bdn.template operator()<DType::MXFP4_BLK32, 1>();
     } else if (max_n_tok <= 2) {
       k_moe_experts_batched_gu<DType::MXFP4_BLK32, 2><<<grd_gu, 128, 0, stream>>>(
           scr.x_q8, scr.x_sc, tok_ids, tok_weights, tasks_dev, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
-      if (use_w2_q8) {
-        k_quantize_rows_to_q8<DType::MXFP4_BLK32, float><<<qm_grd, 128, 0, stream>>>(scratch_inter, n_inter, k_dn, scr.mid_q14, scr.mid_sc);
-        k_moe_experts_batched_down_q8<DType::MXFP4_BLK32, 2><<<grd_dn, 128, 0, stream>>>(
-            scr.mid_q14, scr.mid_sc, dn_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
-      } else {
-        k_quantize_rows_to_q14split<DType::MXFP4_BLK32><<<qm_grd, 128, 0, stream>>>(scratch_inter, n_inter, k_dn, scr.mid_q14, scr.mid_sc);
-        k_moe_experts_batched_down<DType::MXFP4_BLK32, 2><<<grd_dn, 128, 0, stream>>>(
-            scr.mid_q14, scr.mid_sc, dn_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
-      }
+      launch_bdn.template operator()<DType::MXFP4_BLK32, 2>();
     } else {
       k_moe_experts_batched_gu<DType::MXFP4_BLK32, 4><<<grd_gu, 128, 0, stream>>>(
           scr.x_q8, scr.x_sc, tok_ids, tok_weights, tasks_dev, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
-      if (use_w2_q8) {
-        k_quantize_rows_to_q8<DType::MXFP4_BLK32, float><<<qm_grd, 128, 0, stream>>>(scratch_inter, n_inter, k_dn, scr.mid_q14, scr.mid_sc);
-        k_moe_experts_batched_down_q8<DType::MXFP4_BLK32, 4><<<grd_dn, 128, 0, stream>>>(
-            scr.mid_q14, scr.mid_sc, dn_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
-      } else {
-        k_quantize_rows_to_q14split<DType::MXFP4_BLK32><<<qm_grd, 128, 0, stream>>>(scratch_inter, n_inter, k_dn, scr.mid_q14, scr.mid_sc);
-        k_moe_experts_batched_down<DType::MXFP4_BLK32, 4><<<grd_dn, 128, 0, stream>>>(
-            scr.mid_q14, scr.mid_sc, dn_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
-      }
+      launch_bdn.template operator()<DType::MXFP4_BLK32, 4>();
     }
   } else {
     if (max_n_tok <= 1) {
       k_moe_experts_batched_gu<DType::NVFP3_BLK32, 1><<<grd_gu, 128, 0, stream>>>(
           scr.x_q8, scr.x_sc, tok_ids, tok_weights, tasks_dev, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
-      if (use_w2_q8) {
-        k_quantize_rows_to_q8<DType::NVFP3_BLK32, float><<<qm_grd, 128, 0, stream>>>(scratch_inter, n_inter, k_dn, scr.mid_q14, scr.mid_sc);
-        k_moe_experts_batched_down_q8<DType::NVFP3_BLK32, 1><<<grd_dn, 128, 0, stream>>>(
-            scr.mid_q14, scr.mid_sc, dn_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
-      } else {
-        k_quantize_rows_to_q14split<DType::NVFP3_BLK32><<<qm_grd, 128, 0, stream>>>(scratch_inter, n_inter, k_dn, scr.mid_q14, scr.mid_sc);
-        k_moe_experts_batched_down<DType::NVFP3_BLK32, 1><<<grd_dn, 128, 0, stream>>>(
-            scr.mid_q14, scr.mid_sc, dn_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
-      }
+      launch_bdn.template operator()<DType::NVFP3_BLK32, 1>();
     } else if (max_n_tok <= 2) {
       k_moe_experts_batched_gu<DType::NVFP3_BLK32, 2><<<grd_gu, 128, 0, stream>>>(
           scr.x_q8, scr.x_sc, tok_ids, tok_weights, tasks_dev, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
-      if (use_w2_q8) {
-        k_quantize_rows_to_q8<DType::NVFP3_BLK32, float><<<qm_grd, 128, 0, stream>>>(scratch_inter, n_inter, k_dn, scr.mid_q14, scr.mid_sc);
-        k_moe_experts_batched_down_q8<DType::NVFP3_BLK32, 2><<<grd_dn, 128, 0, stream>>>(
-            scr.mid_q14, scr.mid_sc, dn_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
-      } else {
-        k_quantize_rows_to_q14split<DType::NVFP3_BLK32><<<qm_grd, 128, 0, stream>>>(scratch_inter, n_inter, k_dn, scr.mid_q14, scr.mid_sc);
-        k_moe_experts_batched_down<DType::NVFP3_BLK32, 2><<<grd_dn, 128, 0, stream>>>(
-            scr.mid_q14, scr.mid_sc, dn_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
-      }
+      launch_bdn.template operator()<DType::NVFP3_BLK32, 2>();
     } else {
       k_moe_experts_batched_gu<DType::NVFP3_BLK32, 4><<<grd_gu, 128, 0, stream>>>(
           scr.x_q8, scr.x_sc, tok_ids, tok_weights, tasks_dev, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
-      if (use_w2_q8) {
-        k_quantize_rows_to_q8<DType::NVFP3_BLK32, float><<<qm_grd, 128, 0, stream>>>(scratch_inter, n_inter, k_dn, scr.mid_q14, scr.mid_sc);
-        k_moe_experts_batched_down_q8<DType::NVFP3_BLK32, 4><<<grd_dn, 128, 0, stream>>>(
-            scr.mid_q14, scr.mid_sc, dn_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
-      } else {
-        k_quantize_rows_to_q14split<DType::NVFP3_BLK32><<<qm_grd, 128, 0, stream>>>(scratch_inter, n_inter, k_dn, scr.mid_q14, scr.mid_sc);
-        k_moe_experts_batched_down<DType::NVFP3_BLK32, 4><<<grd_dn, 128, 0, stream>>>(
-            scr.mid_q14, scr.mid_sc, dn_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
-      }
+      launch_bdn.template operator()<DType::NVFP3_BLK32, 4>();
     }
   }
   return true;
@@ -6954,15 +7122,43 @@ void launch_dspark_confidence_dot(const __half* x_f16, const __half* markov_f16,
   k_dspark_confidence_dot<<<1, 256, 0, stream>>>(x_f16, markov_f16, conf_w, out_conf, dim, markov_rank);
 }
 
+static bool ds41_unified_vtq_pair_ok(DType dt0, DType dt1) {
+  if (!is_vtq_dtype(dt0) || !is_vtq_dtype(dt1)) return false;
+  if (dt0 == dt1) return true;
+  if ((dt0 == DType::VTQ_T3 && dt1 == DType::VTQ_T2) || (dt0 == DType::VTQ_T2 && dt1 == DType::VTQ_T3)) return true;
+  if ((dt0 == DType::VTQ_T4 && dt1 == DType::VTQ_T2) || (dt0 == DType::VTQ_T2 && dt1 == DType::VTQ_T4)) return true;
+  if ((dt0 == DType::VTQ_T4 && dt1 == DType::VTQ_T3) || (dt0 == DType::VTQ_T3 && dt1 == DType::VTQ_T4)) return true;
+  if ((dt0 == DType::VTQ_T35 && dt1 == DType::VTQ_T2) || (dt0 == DType::VTQ_T2 && dt1 == DType::VTQ_T35)) return true;
+  if ((dt0 == DType::VTQ_T25 && dt1 == DType::VTQ_T2) || (dt0 == DType::VTQ_T2 && dt1 == DType::VTQ_T25)) return true;
+  return false;
+}
+
 bool launch_dspark_moe_gpu_sm70(const __half* x_dev, const int32_t* router_idx_dev, const float* router_w_dev,
                                 const uint8_t* const* expert_ptrs_dev, int n_experts,
                                 int B, int K, DType expert_dtype,
                                 float* y_accum, float* scratch_inter,
                                 HotExpertTask* tasks_dev, int32_t* tok_ids_dev, float* tok_wts_dev,
                                 int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
-                                bool strict_lossless) {
+                                bool strict_lossless,
+                                float* det_y_slots_dev,
+                                int32_t* tok_slots_dev,
+                                uint8_t* slot_mask_dev,
+                                uint8_t* task_tiers_dev,
+                                int32_t* moe_counts_dev) {
   const int total = B * K;
   if (total <= 0) return true;
+  if (is_vtq_dtype(expert_dtype) && B <= Config::kMaxSpecWindow && total <= 128 && n_experts <= 512 &&
+      task_tiers_dev != nullptr && moe_counts_dev != nullptr) {
+    k_dspark_build_moe_tasks_unified<<<1, 128, 0, stream>>>(
+        router_idx_dev, router_w_dev, expert_ptrs_dev, nullptr,
+        n_experts, B, K, tasks_dev, task_tiers_dev, tok_ids_dev, tok_wts_dev,
+        tok_slots_dev, slot_mask_dev, moe_counts_dev);
+    return launch_dspark_moe_gpu_unified_vtq_sm70(
+        x_dev, tok_ids_dev, tok_wts_dev, tasks_dev, task_tiers_dev, moe_counts_dev,
+        B, K, expert_dtype, expert_dtype, y_accum, scratch_inter,
+        dim, inter_dim, swiglu_limit, stream, strict_lossless,
+        det_y_slots_dev, tok_slots_dev, slot_mask_dev);
+  }
   k_dspark_build_moe_tasks<<<1, 128, 0, stream>>>(router_idx_dev, router_w_dev, expert_ptrs_dev,
                                                   n_experts, B, K, tasks_dev, tok_ids_dev, tok_wts_dev);
   const int max_m = is_vtq_dtype(expert_dtype)
@@ -6979,14 +7175,33 @@ bool launch_dspark_moe_gpu_mixed_sm70(const __half* x_dev, const int32_t* router
                                       float* y_accum, float* scratch_inter,
                                       HotExpertTask* tasks_dev, int32_t* tok_ids_dev, float* tok_wts_dev,
                                       int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
-                                      bool strict_lossless) {
+                                      bool strict_lossless,
+                                      float* det_y_slots_dev,
+                                      int32_t* tok_slots_dev,
+                                      uint8_t* slot_mask_dev,
+                                      uint8_t* task_tiers_dev,
+                                      int32_t* moe_counts_dev) {
   const int total = B * K;
   if (total <= 0) return true;
   if (dtype_tier0 == dtype_tier1 || expert_tier_dev == nullptr) {
     return launch_dspark_moe_gpu_sm70(x_dev, router_idx_dev, router_w_dev, expert_ptrs_dev, n_experts,
                                       B, K, dtype_tier0, y_accum, scratch_inter,
                                       tasks_dev, tok_ids_dev, tok_wts_dev, dim, inter_dim, swiglu_limit, stream,
-                                      strict_lossless);
+                                      strict_lossless, det_y_slots_dev, tok_slots_dev, slot_mask_dev,
+                                      task_tiers_dev, moe_counts_dev);
+  }
+  if (ds41_unified_vtq_pair_ok(dtype_tier0, dtype_tier1) &&
+      B <= Config::kMaxSpecWindow && total <= 128 && n_experts <= 512 &&
+      task_tiers_dev != nullptr && moe_counts_dev != nullptr) {
+    k_dspark_build_moe_tasks_unified<<<1, 128, 0, stream>>>(
+        router_idx_dev, router_w_dev, expert_ptrs_dev, expert_tier_dev,
+        n_experts, B, K, tasks_dev, task_tiers_dev, tok_ids_dev, tok_wts_dev,
+        tok_slots_dev, slot_mask_dev, moe_counts_dev);
+    return launch_dspark_moe_gpu_unified_vtq_sm70(
+        x_dev, tok_ids_dev, tok_wts_dev, tasks_dev, task_tiers_dev, moe_counts_dev,
+        B, K, dtype_tier0, dtype_tier1, y_accum, scratch_inter,
+        dim, inter_dim, swiglu_limit, stream, strict_lossless,
+        det_y_slots_dev, tok_slots_dev, slot_mask_dev);
   }
   const bool both_vtq = is_vtq_dtype(dtype_tier0) && is_vtq_dtype(dtype_tier1);
   const int max_m0 = is_vtq_dtype(dtype_tier0)

@@ -6336,6 +6336,88 @@ void test_wave6a_regressions() {
   std::printf("[PASS] Wave 6A regressions (split overlay headroom, S3-FIFO default, fixed split-K, tree bucket isolation, PreTp2/KV-source graphs, worker profile ABI) verified\n");
 }
 
+void test_wave6b_regressions() {
+  using namespace vx::ds41;
+
+  // 1) P0-2: Two-regime fixed CUDA Graph Split-K (short context < 192 avoids attn_part_o merge waste; >= 192 fills SMs)
+  {
+    require_true(ds41_graph_attn_splitk(4, 64, true, 100) == 1 &&
+                     ds41_graph_attn_splitk(8, 64, true, 128) == 1 &&
+                     ds41_graph_attn_splitk(8, 32, true, 100) == 1 &&
+                     ds41_graph_attn_splitk(4, 32, true, 100) == 2 &&
+                     ds41_graph_attn_splitk(1, 16, true, 100) == 2 &&
+                     ds41_graph_attn_splitk(5, 16, true, 100) == 2 &&
+                     ds41_graph_attn_splitk(8, 16, true, 191) == 2,
+                 "Wave 6B P0-2: short-context (<192) Split-K caps at 1 for base_blocks>=32 and 2 otherwise");
+    require_true(ds41_graph_attn_splitk(1, 16, true, 192) == 8 &&
+                     ds41_graph_attn_splitk(8, 16, true, 512) == 8 &&
+                     ds41_graph_attn_splitk(8, 16, false, 512) == 4 &&
+                     ds41_graph_attn_splitk(8, 32, true, 512) == 5 &&
+                     ds41_graph_attn_splitk(8, 64, true, 512) == 2,
+                 "Wave 6B P0-2: long-context (>=192) Split-K fills Volta SMs up to has_comp cap");
+  }
+
+  // 2) P0-2: VXDS_GRAPH_TREE_BUCKET defaults OFF (0) so exact M in {1..8} runs with zero dummy padding
+  {
+    require_true(!ds41_graph_tree_bucket_enabled(nullptr) &&
+                     !ds41_graph_tree_bucket_enabled("") &&
+                     !ds41_graph_tree_bucket_enabled("0") &&
+                     ds41_graph_tree_bucket_enabled("1"),
+                 "Wave 6B P0-2: ds41_graph_tree_bucket_enabled defaults false and honors explicit env");
+  }
+
+  // 3) P1-1: DSpark draft block width clamp B <= min(req_b, M_budget - 1, 8, pos_rem)
+  {
+    require_true(ds41_dspark_tree_eff_block(10, 8, 100) == 7 &&
+                     ds41_dspark_tree_eff_block(10, 12, 100) == 8 &&
+                     ds41_dspark_tree_eff_block(10, 8, 4) == 4 &&
+                     ds41_dspark_tree_eff_block(10, 6, 100) == 5 &&
+                     ds41_dspark_tree_eff_block(6, 8, 100) == 6 &&
+                     ds41_dspark_tree_eff_block(10, 8, 0) == 0 &&
+                     ds41_dspark_tree_eff_block(0, 8, 100) == 0,
+                 "Wave 6B P1-1: ds41_dspark_tree_eff_block clamps to min(req_b, M_budget-1, 8, pos_rem)");
+  }
+
+  // 4) P1-1: Drafter-only private FP8 lm_head toggle & VRAM headroom gate (target lm_head stays FP16!)
+  {
+    constexpr uint64_t kMiB = 1ULL << 20;
+    require_true(ds41_dspark_fp8_head_enabled(nullptr, true, false, 2000ULL * kMiB, 512ULL * kMiB) &&
+                     ds41_dspark_fp8_head_enabled("1", true, false, 1172ULL * kMiB, 512ULL * kMiB) &&
+                     !ds41_dspark_fp8_head_enabled("0", true, false, 20000ULL * kMiB, 512ULL * kMiB) &&
+                     !ds41_dspark_fp8_head_enabled(nullptr, false, false, 20000ULL * kMiB, 512ULL * kMiB) &&
+                     !ds41_dspark_fp8_head_enabled(nullptr, true, true, 20000ULL * kMiB, 512ULL * kMiB) &&
+                     !ds41_dspark_fp8_head_enabled(nullptr, true, false, 1171ULL * kMiB, 512ULL * kMiB),
+                 "Wave 6B P1-1: ds41_dspark_fp8_head_enabled defaults ON with 660 MiB VRAM headroom check");
+  }
+
+  // 5) P1-1: S3-FIFO default threshold lowered to 82% so epyc2 GPU 2 stays det=True with private FP8 drafter head
+  {
+    require_true(!ds41_default_s3_promo_enabled(2646, 3072, /*has_popularity_order=*/true) &&
+                     !ds41_default_s3_promo_enabled(2520, 3072, /*has_popularity_order=*/true) &&
+                     ds41_default_s3_promo_enabled(2518, 3072, /*has_popularity_order=*/true),
+                 "Wave 6B P1-1: S3-FIFO stays OFF at >=82% popularity-sorted VRAM and ON below 82%");
+  }
+
+  // 6) P1-2: VRAM-gated MB=1024 Super-Batched MoE eligibility & per-TP compacted det_y_slots scaling
+  {
+    constexpr uint64_t kMiB = 1ULL << 20;
+    const uint64_t need_tp4 = ds41_pp_super_mb_stage_need_bytes(1024, 4, true);
+    const uint64_t need_tp2 = ds41_pp_super_mb_stage_need_bytes(1024, 2, true);
+    const uint64_t need_tp1 = ds41_pp_super_mb_stage_need_bytes(1024, 1, true);
+    const uint64_t need_tp1_nodet = ds41_pp_super_mb_stage_need_bytes(1024, 1, false);
+    require_true(need_tp4 < need_tp2 && need_tp2 < need_tp1 && need_tp1_nodet < need_tp1,
+                 "Wave 6B P1-2: compacted det_y_slots scales inversely with TP size (TP4 < TP2 < TP1)");
+    require_true(ds41_pp_super_mb_vram_eligible(need_tp4, 1024, 4, 4096, true, true) &&
+                     !ds41_pp_super_mb_vram_eligible(need_tp4 - kMiB, 1024, 4, 4096, true, true) &&
+                     !ds41_pp_super_mb_vram_eligible(need_tp1 + (512ULL << 20), 1024, 1, 1536, true, true) &&
+                     !ds41_pp_super_mb_vram_eligible(need_tp1 + (512ULL << 20), 1024, 1, 4096, false, true) &&
+                     !ds41_pp_super_mb_vram_eligible(need_tp1 + (512ULL << 20), 512, 1, 4096, true, true),
+                 "Wave 6B P1-2: ds41_pp_super_mb_vram_eligible enforces VRAM, M_tot>=2*super_mb, super_mb>=1024, env");
+  }
+
+  std::printf("[PASS] Wave 6B regressions (2-regime split-K, tree bucket default off, DSpark B<=8 & FP8 drafter head, 82%% S3-FIFO, MB=1024 VRAM gate) verified\n");
+}
+
 }  // namespace
 
 int main() {
@@ -6354,6 +6436,7 @@ int main() {
   test_pp_phase3_pipeline_and_graphs();
   test_gate2a_iommu_p2p_vram_and_sort();
   test_wave6a_regressions();
+  test_wave6b_regressions();
   test_codex_r1_extreme_squeeze_regressions();
   test_codex_r2_regressions();
   test_codex_r4_regressions();

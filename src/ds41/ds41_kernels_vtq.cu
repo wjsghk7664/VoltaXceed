@@ -2153,6 +2153,37 @@ k_quantize_rows_to_vtq_act128(const InT* __restrict__ src, int n_rows, int nb_12
   vx::kern::vtq_k::quant_vtq_act128_in_reg(v0, v1, v2, v3, lane, dst + g_blk);
 }
 
+// Wave 6B P0-1: Device-count VtqAct128 row quantizer reading `*d_n_rows` so single-pass unified MoE
+// quantizes ONLY the exact active `total_inter` rows inside CUDA Graphs!
+template <typename InT>
+__global__ void __launch_bounds__(128, 8)
+k_quantize_rows_to_vtq_act128_dev(const InT* __restrict__ src, const int32_t* __restrict__ d_n_rows, int nb_128,
+                                  vx::kern::vtq_k::VtqAct128* __restrict__ dst) {
+  const int wid = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int n_rows = *d_n_rows;
+  const int g_blk = static_cast<int>(blockIdx.x) * 4 + wid;
+  if (g_blk >= n_rows * nb_128) return;
+
+  float v0, v1, v2, v3;
+  if constexpr (sizeof(InT) == 2) {
+    const uint2 raw = __ldg(reinterpret_cast<const uint2*>(src) + static_cast<size_t>(g_blk) * 32 + lane);
+    const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+    const float2 f23 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+    v0 = f01.x;
+    v1 = f01.y;
+    v2 = f23.x;
+    v3 = f23.y;
+  } else {
+    const float4 raw = __ldg(reinterpret_cast<const float4*>(src) + static_cast<size_t>(g_blk) * 32 + lane);
+    v0 = raw.x;
+    v1 = raw.y;
+    v2 = raw.z;
+    v3 = raw.w;
+  }
+  vx::kern::vtq_k::quant_vtq_act128_in_reg(v0, v1, v2, v3, lane, dst + g_blk);
+}
+
 // Register-specialized zero-SMEM decode / small-batch VTQ Gate+Up kernel:
 //   MAX_NC == 1: Pure 1-token dp4a (~38-44 regs -> 10-12 CTAs/SM on V100!)
 //   MAX_NC == 2: Lean 1..2-token dp4a (~48-56 regs -> 8-10 CTAs/SM on V100!)
@@ -2536,12 +2567,13 @@ __device__ __forceinline__ void run_vtq_expert_gu_tile(
 //   MAX_NC == 2: Lean 1..2-token dp4a (~44-50 regs -> 8-10 CTAs/SM on V100!)
 //   MAX_NC == 8: 1..2-token dp4a + 3..8-token 1-tile HMMA (~60 regs, 24 fewer regs than 2-tile!)
 //   MAX_NC == 16: Sequential Half-0 / Half-1 reuse of sub[8] & pk[8] (saves 16 regs, STACK:0 OOM fallback!)
-template <int VTYPE, int MAX_NC, bool SPLIT_K4 = false>
+template <int VTYPE, int MAX_NC, bool SPLIT_K4 = false, bool DIRECT_STORE = false>
 __device__ __forceinline__ void run_vtq_expert_down_tile(
     const vx::kern::vtq_k::VtqAct128* __restrict__ mid_vtq,
     const int32_t* __restrict__ tok_ids, HotExpertTask tk,
     float* __restrict__ y_accum, int dim, int inter_dim,
     size_t off_w2, int m_tile, int lane, int ks = 0) {
+  static_assert(!(DIRECT_STORE && SPLIT_K4), "DIRECT_STORE cannot combine with SPLIT_K4");
   using namespace vx::quant::vtq;
   using namespace vx::kern::vtq_k;
   constexpr int TB = Traits<VTYPE>::kTileBytes;
@@ -2580,7 +2612,9 @@ __device__ __forceinline__ void run_vtq_expert_down_tile(
         acc0 = fmaf(static_cast<float>(diff0), 0.5f * d * __ldg(&a0->scale), acc0);
       }
       if (q == 0) {
-        atomicAdd(&y_accum[static_cast<size_t>(__ldg(tids + ec)) * dim + row0 + j], acc0);
+        const size_t y_idx = static_cast<size_t>(__ldg(tids + ec)) * dim + row0 + j;
+        if constexpr (DIRECT_STORE) y_accum[y_idx] = acc0;
+        else atomicAdd(&y_accum[y_idx], acc0);
       }
     }
   } else {
@@ -2615,9 +2649,13 @@ __device__ __forceinline__ void run_vtq_expert_down_tile(
           }
         }
         if (q == 0) {
-          atomicAdd(&y_accum[static_cast<size_t>(__ldg(tids + ec)) * dim + row0 + j], acc0);
+          const size_t y0 = static_cast<size_t>(__ldg(tids + ec)) * dim + row0 + j;
+          if constexpr (DIRECT_STORE) y_accum[y0] = acc0;
+          else atomicAdd(&y_accum[y0], acc0);
           if (nc == 2) {
-            atomicAdd(&y_accum[static_cast<size_t>(__ldg(tids + ec + 1)) * dim + row0 + j], acc1);
+            const size_t y1 = static_cast<size_t>(__ldg(tids + ec + 1)) * dim + row0 + j;
+            if constexpr (DIRECT_STORE) y_accum[y1] = acc1;
+            else atomicAdd(&y_accum[y1], acc1);
           }
         }
       } else if constexpr (MAX_NC >= 8) {
@@ -2662,7 +2700,9 @@ __device__ __forceinline__ void run_vtq_expert_down_tile(
             acc[i] += __shfl_xor_sync(0xffffffffu, acc[i], 8);
             const int c = (lane & 2) + (i & 1) + (i & 4);
             if (q == 0 && c < nc) {
-              atomicAdd(&y_accum[static_cast<size_t>(__ldg(tids + ec + c)) * dim + row0 + ra + (i & 2)], acc[i]);
+              const size_t y_idx = static_cast<size_t>(__ldg(tids + ec + c)) * dim + row0 + ra + (i & 2);
+              if constexpr (DIRECT_STORE) y_accum[y_idx] = acc[i];
+              else atomicAdd(&y_accum[y_idx], acc[i]);
             }
           }
         } else if constexpr (MAX_NC >= 16) {
@@ -2733,9 +2773,13 @@ __device__ __forceinline__ void run_vtq_expert_down_tile(
             acc1[i] += __shfl_xor_sync(0xffffffffu, acc1[i], 8);
             const int c = (lane & 2) + (i & 1) + (i & 4);
             if (q == 0) {
-              atomicAdd(&y_accum[static_cast<size_t>(__ldg(tids + ec + c)) * dim + row0 + ra + (i & 2)], acc0[i]);
+              const size_t y0 = static_cast<size_t>(__ldg(tids + ec + c)) * dim + row0 + ra + (i & 2);
+              if constexpr (DIRECT_STORE) y_accum[y0] = acc0[i];
+              else atomicAdd(&y_accum[y0], acc0[i]);
               if (c < nc1) {
-                atomicAdd(&y_accum[static_cast<size_t>(__ldg(tids + ec + 8 + c)) * dim + row0 + ra + (i & 2)], acc1[i]);
+                const size_t y1 = static_cast<size_t>(__ldg(tids + ec + 8 + c)) * dim + row0 + ra + (i & 2);
+                if constexpr (DIRECT_STORE) y_accum[y1] = acc1[i];
+                else atomicAdd(&y_accum[y1], acc1[i]);
               }
             }
           }
@@ -2759,7 +2803,7 @@ k_moe_experts_batched_vtq_gu(const vx::kern::vtq_k::VtqAct128* __restrict__ x_vt
                                         dim, inter_dim, limit, sz_w1, m_tile, lane);
 }
 
-template <int VTYPE, int MAX_NC, bool SPLIT_K4 = false>
+template <int VTYPE, int MAX_NC, bool SPLIT_K4 = false, bool DIRECT_STORE = false>
 __global__ void __launch_bounds__(128, (MAX_NC == 1) ? 8 : ((MAX_NC == 2) ? 6 : 4))
 k_moe_experts_batched_vtq_down(const vx::kern::vtq_k::VtqAct128* __restrict__ mid_vtq,
                                const int32_t* __restrict__ tok_ids, const HotExpertTask* __restrict__ tasks,
@@ -2767,9 +2811,9 @@ k_moe_experts_batched_vtq_down(const vx::kern::vtq_k::VtqAct128* __restrict__ mi
   const HotExpertTask tk = tasks[blockIdx.y];
   const int m_tile = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
   const int lane = static_cast<int>(threadIdx.x) & 31;
-  run_vtq_expert_down_tile<VTYPE, MAX_NC, SPLIT_K4>(mid_vtq, tok_ids, tk, y_accum,
-                                                    dim, inter_dim, off_w2, m_tile, lane,
-                                                    SPLIT_K4 ? static_cast<int>(blockIdx.z) : 0);
+  run_vtq_expert_down_tile<VTYPE, MAX_NC, SPLIT_K4, DIRECT_STORE>(mid_vtq, tok_ids, tk, y_accum,
+                                                                  dim, inter_dim, off_w2, m_tile, lane,
+                                                                  SPLIT_K4 ? static_cast<int>(blockIdx.z) : 0);
 }
 
 template <int VTYPE, int MAX_NC>
@@ -2784,15 +2828,157 @@ k_moe_expert_single_vtq_gu(const vx::kern::vtq_k::VtqAct128* __restrict__ x_vtq,
                                         dim, inter_dim, limit, sz_w1, m_tile, lane);
 }
 
-template <int VTYPE, int MAX_NC, bool SPLIT_K4 = false>
+template <int VTYPE, int MAX_NC, bool SPLIT_K4 = false, bool DIRECT_STORE = false>
 __global__ void __launch_bounds__(128, (MAX_NC == 1) ? 8 : ((MAX_NC == 2) ? 6 : 4))
 k_moe_expert_single_vtq_down(const vx::kern::vtq_k::VtqAct128* __restrict__ mid_vtq,
                              const int32_t* __restrict__ tok_ids, HotExpertTask tk,
                              float* __restrict__ y_accum, int dim, int inter_dim, size_t off_w2) {
   const int m_tile = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
   const int lane = static_cast<int>(threadIdx.x) & 31;
-  run_vtq_expert_down_tile<VTYPE, MAX_NC, SPLIT_K4>(mid_vtq, tok_ids, tk, y_accum, dim, inter_dim, off_w2, m_tile, lane,
-                                                    SPLIT_K4 ? static_cast<int>(blockIdx.z) : 0);
+  run_vtq_expert_down_tile<VTYPE, MAX_NC, SPLIT_K4, DIRECT_STORE>(mid_vtq, tok_ids, tk, y_accum, dim, inter_dim, off_w2, m_tile, lane,
+                                                                  SPLIT_K4 ? static_cast<int>(blockIdx.z) : 0);
+}
+
+// ============================================================================================================
+// Wave 6B P0-1: Zero-Spill Persistent Single-Pass Mixed-Tier VTQ Decode Kernels
+//   - Eliminates 2-pass mixed-tier launch & 21,504 empty CTA grid explosion inside CUDA Graphs!
+//   - Dynamic `nt <= 2` (`dp4a`, 6 CTAs/SM) vs `nt >= 3` (`HMMA.884`, 4 CTAs/SM) specialization!
+//   - Optional `DIRECT_STORE` writes non-atomically into `det_y_slots_dev` (zero memset + det=True)!
+// ============================================================================================================
+template <int VTYPE0, int VTYPE1>
+__global__ void __launch_bounds__(128, (VTYPE0 == VTYPE1) ? 6 : 4)
+k_moe_vtq_persist_small_gu(const vx::kern::vtq_k::VtqAct128* __restrict__ x_vtq,
+                           const int32_t* __restrict__ tok_ids, const float* __restrict__ tok_weights,
+                           const HotExpertTask* __restrict__ tasks, const uint8_t* __restrict__ task_tiers,
+                           const int32_t* __restrict__ counts, float* __restrict__ scratch_inter,
+                           int dim, int inter_dim, float limit, size_t sz_w1_0, size_t sz_w1_1) {
+  const int n_small = counts[0];
+  if (n_small <= 0) return;
+  const int tiles_per_exp = ((inter_dim >> 3) + 3) >> 2;
+  const int total_work = n_small * tiles_per_exp;
+  const int wid = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  for (int w = static_cast<int>(blockIdx.x); w < total_work; w += static_cast<int>(gridDim.x)) {
+    const int ti = w / tiles_per_exp;
+    const int blk_x = w - ti * tiles_per_exp;
+    const HotExpertTask tk = tasks[ti];
+    const int m_tile = blk_x * 4 + wid;
+    if constexpr (VTYPE0 == VTYPE1) {
+      run_vtq_expert_gu_tile<VTYPE0, 2>(x_vtq, tok_ids, tok_weights, tk, scratch_inter,
+                                        dim, inter_dim, limit, sz_w1_0, m_tile, lane);
+    } else {
+      if (task_tiers[ti] == 0u) {
+        run_vtq_expert_gu_tile<VTYPE0, 2>(x_vtq, tok_ids, tok_weights, tk, scratch_inter,
+                                          dim, inter_dim, limit, sz_w1_0, m_tile, lane);
+      } else {
+        run_vtq_expert_gu_tile<VTYPE1, 2>(x_vtq, tok_ids, tok_weights, tk, scratch_inter,
+                                          dim, inter_dim, limit, sz_w1_1, m_tile, lane);
+      }
+    }
+  }
+}
+
+template <int VTYPE0, int VTYPE1>
+__global__ void __launch_bounds__(128, 4)
+k_moe_vtq_persist_large_gu(const vx::kern::vtq_k::VtqAct128* __restrict__ x_vtq,
+                           const int32_t* __restrict__ tok_ids, const float* __restrict__ tok_weights,
+                           const HotExpertTask* __restrict__ tasks, const uint8_t* __restrict__ task_tiers,
+                           const int32_t* __restrict__ counts, float* __restrict__ scratch_inter,
+                           int dim, int inter_dim, float limit, size_t sz_w1_0, size_t sz_w1_1) {
+  const int n_large = counts[1];
+  if (n_large <= 0) return;
+  const int n_small = counts[0];
+  const int tiles_per_exp = ((inter_dim >> 3) + 3) >> 2;
+  const int total_work = n_large * tiles_per_exp;
+  const int wid = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  for (int w = static_cast<int>(blockIdx.x); w < total_work; w += static_cast<int>(gridDim.x)) {
+    const int li = w / tiles_per_exp;
+    const int blk_x = w - li * tiles_per_exp;
+    const int ti = n_small + li;
+    const HotExpertTask tk = tasks[ti];
+    const int m_tile = blk_x * 4 + wid;
+    if constexpr (VTYPE0 == VTYPE1) {
+      run_vtq_expert_gu_tile<VTYPE0, 8>(x_vtq, tok_ids, tok_weights, tk, scratch_inter,
+                                        dim, inter_dim, limit, sz_w1_0, m_tile, lane);
+    } else {
+      if (task_tiers[ti] == 0u) {
+        run_vtq_expert_gu_tile<VTYPE0, 8>(x_vtq, tok_ids, tok_weights, tk, scratch_inter,
+                                          dim, inter_dim, limit, sz_w1_0, m_tile, lane);
+      } else {
+        run_vtq_expert_gu_tile<VTYPE1, 8>(x_vtq, tok_ids, tok_weights, tk, scratch_inter,
+                                          dim, inter_dim, limit, sz_w1_1, m_tile, lane);
+      }
+    }
+  }
+}
+
+template <int VTYPE0, int VTYPE1, bool DIRECT_STORE>
+__global__ void __launch_bounds__(128, (VTYPE0 == VTYPE1) ? 6 : 4)
+k_moe_vtq_persist_small_down(const vx::kern::vtq_k::VtqAct128* __restrict__ mid_vtq,
+                             const int32_t* __restrict__ tok_ids, const HotExpertTask* __restrict__ tasks,
+                             const uint8_t* __restrict__ task_tiers, const int32_t* __restrict__ counts,
+                             float* __restrict__ y_accum, int dim, int inter_dim,
+                             size_t off_w2_0, size_t off_w2_1) {
+  const int n_small = counts[0];
+  if (n_small <= 0) return;
+  const int tiles_per_exp = ((dim >> 3) + 3) >> 2;
+  const int total_work = n_small * tiles_per_exp;
+  const int wid = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  for (int w = static_cast<int>(blockIdx.x); w < total_work; w += static_cast<int>(gridDim.x)) {
+    const int ti = w / tiles_per_exp;
+    const int blk_x = w - ti * tiles_per_exp;
+    const HotExpertTask tk = tasks[ti];
+    const int m_tile = blk_x * 4 + wid;
+    if constexpr (VTYPE0 == VTYPE1) {
+      run_vtq_expert_down_tile<VTYPE0, 2, false, DIRECT_STORE>(
+          mid_vtq, tok_ids, tk, y_accum, dim, inter_dim, off_w2_0, m_tile, lane, 0);
+    } else {
+      if (task_tiers[ti] == 0u) {
+        run_vtq_expert_down_tile<VTYPE0, 2, false, DIRECT_STORE>(
+            mid_vtq, tok_ids, tk, y_accum, dim, inter_dim, off_w2_0, m_tile, lane, 0);
+      } else {
+        run_vtq_expert_down_tile<VTYPE1, 2, false, DIRECT_STORE>(
+            mid_vtq, tok_ids, tk, y_accum, dim, inter_dim, off_w2_1, m_tile, lane, 0);
+      }
+    }
+  }
+}
+
+template <int VTYPE0, int VTYPE1, bool DIRECT_STORE>
+__global__ void __launch_bounds__(128, 4)
+k_moe_vtq_persist_large_down(const vx::kern::vtq_k::VtqAct128* __restrict__ mid_vtq,
+                             const int32_t* __restrict__ tok_ids, const HotExpertTask* __restrict__ tasks,
+                             const uint8_t* __restrict__ task_tiers, const int32_t* __restrict__ counts,
+                             float* __restrict__ y_accum, int dim, int inter_dim,
+                             size_t off_w2_0, size_t off_w2_1) {
+  const int n_large = counts[1];
+  if (n_large <= 0) return;
+  const int n_small = counts[0];
+  const int tiles_per_exp = ((dim >> 3) + 3) >> 2;
+  const int total_work = n_large * tiles_per_exp;
+  const int wid = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  for (int w = static_cast<int>(blockIdx.x); w < total_work; w += static_cast<int>(gridDim.x)) {
+    const int li = w / tiles_per_exp;
+    const int blk_x = w - li * tiles_per_exp;
+    const int ti = n_small + li;
+    const HotExpertTask tk = tasks[ti];
+    const int m_tile = blk_x * 4 + wid;
+    if constexpr (VTYPE0 == VTYPE1) {
+      run_vtq_expert_down_tile<VTYPE0, 8, false, DIRECT_STORE>(
+          mid_vtq, tok_ids, tk, y_accum, dim, inter_dim, off_w2_0, m_tile, lane, 0);
+    } else {
+      if (task_tiers[ti] == 0u) {
+        run_vtq_expert_down_tile<VTYPE0, 8, false, DIRECT_STORE>(
+            mid_vtq, tok_ids, tk, y_accum, dim, inter_dim, off_w2_0, m_tile, lane, 0);
+      } else {
+        run_vtq_expert_down_tile<VTYPE1, 8, false, DIRECT_STORE>(
+            mid_vtq, tok_ids, tk, y_accum, dim, inter_dim, off_w2_1, m_tile, lane, 0);
+      }
+    }
+  }
 }
 
 // ============================================================================================================
@@ -2948,7 +3134,7 @@ __device__ __forceinline__ void ds_vtq_f16_gu_pass(
   }
 }
 
-template <int VTYPE, int NTILES, int MAX_CELLS>
+template <int VTYPE, int NTILES, int MAX_CELLS, bool DIRECT_STORE = false>
 __device__ __forceinline__ void ds_vtq_f16_down_pass(
     const uint8_t* __restrict__ w2, bool valid_tile,
     const vx::kern::vtq_k::DirectRegBook<VTYPE>& rbook,
@@ -3047,8 +3233,10 @@ __device__ __forceinline__ void ds_vtq_f16_down_pass(
         acc[t][i] += __shfl_xor_sync(0xffffffffu, acc[t][i], 8);
         const int c = (lane & 2) + (i & 1) + (i & 4);
         if (q == 0 && c < rem_t) {
-          atomicAdd(&y_accum[static_cast<size_t>(sh_tids[t * 8 + c]) * dim + row0 + ra + (i & 2)],
-                    acc[t][i] * 0.125f);
+          const size_t y_idx = static_cast<size_t>(sh_tids[t * 8 + c]) * dim + row0 + ra + (i & 2);
+          const float out_v = acc[t][i] * 0.125f;
+          if constexpr (DIRECT_STORE) y_accum[y_idx] = out_v;
+          else atomicAdd(&y_accum[y_idx], out_v);
         }
       }
     }
@@ -3140,7 +3328,7 @@ __device__ __forceinline__ void run_vtq_prefill_f16_gu_task(
   }
 }
 
-template <int VTYPE, int MAX_NTILES>
+template <int VTYPE, int MAX_NTILES, bool DIRECT_STORE = false>
 __device__ __forceinline__ void run_vtq_prefill_f16_down_task(
     const __half* __restrict__ mid_rot_f16,
     const int32_t* __restrict__ tok_ids, HotExpertTask tk,
@@ -3182,34 +3370,34 @@ __device__ __forceinline__ void run_vtq_prefill_f16_down_task(
                        ? ((rem + 1) >> 1)
                        : min(kMaxCells, rem);
     if constexpr (MAX_NTILES == 1) {
-      ds_vtq_f16_down_pass<VTYPE, 1, kMaxCells>(
+      ds_vtq_f16_down_pass<VTYPE, 1, kMaxCells, DIRECT_STORE>(
           w2, valid_tile, rbook, tids, mid_qp_u4, x_sm, sh_tids,
           tk.inter_off, ec, nc, NB, dim, row0, tid, lane, q, j, ra, y_accum);
     } else if constexpr (MAX_NTILES == 2) {
       if (nc <= 8) {
-        ds_vtq_f16_down_pass<VTYPE, 1, kMaxCells>(
+        ds_vtq_f16_down_pass<VTYPE, 1, kMaxCells, DIRECT_STORE>(
             w2, valid_tile, rbook, tids, mid_qp_u4, x_sm, sh_tids,
             tk.inter_off, ec, nc, NB, dim, row0, tid, lane, q, j, ra, y_accum);
       } else {
-        ds_vtq_f16_down_pass<VTYPE, 2, kMaxCells>(
+        ds_vtq_f16_down_pass<VTYPE, 2, kMaxCells, DIRECT_STORE>(
             w2, valid_tile, rbook, tids, mid_qp_u4, x_sm, sh_tids,
             tk.inter_off, ec, nc, NB, dim, row0, tid, lane, q, j, ra, y_accum);
       }
     } else {
       if (nc <= 8) {
-        ds_vtq_f16_down_pass<VTYPE, 1, kMaxCells>(
+        ds_vtq_f16_down_pass<VTYPE, 1, kMaxCells, DIRECT_STORE>(
             w2, valid_tile, rbook, tids, mid_qp_u4, x_sm, sh_tids,
             tk.inter_off, ec, nc, NB, dim, row0, tid, lane, q, j, ra, y_accum);
       } else if (nc <= 16) {
-        ds_vtq_f16_down_pass<VTYPE, 2, kMaxCells>(
+        ds_vtq_f16_down_pass<VTYPE, 2, kMaxCells, DIRECT_STORE>(
             w2, valid_tile, rbook, tids, mid_qp_u4, x_sm, sh_tids,
             tk.inter_off, ec, nc, NB, dim, row0, tid, lane, q, j, ra, y_accum);
       } else if (nc <= 24) {
-        ds_vtq_f16_down_pass<VTYPE, 3, kMaxCells>(
+        ds_vtq_f16_down_pass<VTYPE, 3, kMaxCells, DIRECT_STORE>(
             w2, valid_tile, rbook, tids, mid_qp_u4, x_sm, sh_tids,
             tk.inter_off, ec, nc, NB, dim, row0, tid, lane, q, j, ra, y_accum);
       } else {
-        ds_vtq_f16_down_pass<VTYPE, 4, kMaxCells>(
+        ds_vtq_f16_down_pass<VTYPE, 4, kMaxCells, DIRECT_STORE>(
             w2, valid_tile, rbook, tids, mid_qp_u4, x_sm, sh_tids,
             tk.inter_off, ec, nc, NB, dim, row0, tid, lane, q, j, ra, y_accum);
       }
@@ -3230,13 +3418,13 @@ k_moe_vtq_prefill_f16_batched_gu(const __half* __restrict__ x_rot_f16,
                                                  dim, inter_dim, limit, sz_w1);
 }
 
-template <int VTYPE, int MAX_NTILES>
+template <int VTYPE, int MAX_NTILES, bool DIRECT_STORE = false>
 __global__ void __launch_bounds__(256, (MAX_NTILES == 1) ? 4 : ((MAX_NTILES <= 2) ? 3 : 2))
 k_moe_vtq_prefill_f16_batched_down(const __half* __restrict__ mid_rot_f16,
                                    const int32_t* __restrict__ tok_ids, const HotExpertTask* __restrict__ tasks,
                                    float* __restrict__ y_accum, int dim, int inter_dim, size_t off_w2) {
   const HotExpertTask tk = tasks[blockIdx.y];
-  run_vtq_prefill_f16_down_task<VTYPE, MAX_NTILES>(mid_rot_f16, tok_ids, tk, y_accum, dim, inter_dim, off_w2);
+  run_vtq_prefill_f16_down_task<VTYPE, MAX_NTILES, DIRECT_STORE>(mid_rot_f16, tok_ids, tk, y_accum, dim, inter_dim, off_w2);
 }
 
 template <int VTYPE, int MAX_NTILES>
@@ -3249,12 +3437,12 @@ k_moe_vtq_prefill_f16_single_gu(const __half* __restrict__ x_rot_f16,
                                                  dim, inter_dim, limit, sz_w1);
 }
 
-template <int VTYPE, int MAX_NTILES>
+template <int VTYPE, int MAX_NTILES, bool DIRECT_STORE = false>
 __global__ void __launch_bounds__(256, (MAX_NTILES == 1) ? 4 : ((MAX_NTILES <= 2) ? 3 : 2))
 k_moe_vtq_prefill_f16_single_down(const __half* __restrict__ mid_rot_f16,
                                   const int32_t* __restrict__ tok_ids, HotExpertTask tk,
                                   float* __restrict__ y_accum, int dim, int inter_dim, size_t off_w2) {
-  run_vtq_prefill_f16_down_task<VTYPE, MAX_NTILES>(mid_rot_f16, tok_ids, tk, y_accum, dim, inter_dim, off_w2);
+  run_vtq_prefill_f16_down_task<VTYPE, MAX_NTILES, DIRECT_STORE>(mid_rot_f16, tok_ids, tk, y_accum, dim, inter_dim, off_w2);
 }
 
 // ============================================================================================================
@@ -3339,6 +3527,18 @@ k_scatter_add_f32_rows(const float* __restrict__ src_f32, const int32_t* __restr
   if (c >= dim) return;
   const float v = src_f32[static_cast<size_t>(row) * static_cast<size_t>(dim) + static_cast<size_t>(c)];
   atomicAdd(&y_accum[static_cast<size_t>(id) * static_cast<size_t>(dim) + static_cast<size_t>(c)], v);
+}
+
+__global__ void __launch_bounds__(256, 4)
+k_scatter_store_f32_rows(const float* __restrict__ src_f32, const int32_t* __restrict__ tok_ids,
+                         float* __restrict__ y_accum, int nc, int dim) {
+  const int row = static_cast<int>(blockIdx.y);
+  if (row >= nc) return;
+  const int id = __ldg(tok_ids + row);
+  const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+  if (c >= dim) return;
+  y_accum[static_cast<size_t>(id) * static_cast<size_t>(dim) + static_cast<size_t>(c)] =
+      src_f32[static_cast<size_t>(row) * static_cast<size_t>(dim) + static_cast<size_t>(c)];
 }
 
 template <int VTYPE>
@@ -3445,9 +3645,13 @@ static VtqCublasStatus try_vtq_cublas_single(DevVtqScratch& scr,
     }
 
     const dim3 grd_scat(static_cast<unsigned>((dim + 255) / 256), static_cast<unsigned>(nc));
-    const int32_t* const dn_ids = (down_tok_ids != nullptr) ? down_tok_ids : tok_ids;
-    k_scatter_add_f32_rows<<<grd_scat, 256, 0, stream>>>(
-        scr.cublas_tmp_f32, dn_ids + c0, y_accum, nc, dim);
+    if (down_tok_ids != nullptr) {
+      k_scatter_store_f32_rows<<<grd_scat, 256, 0, stream>>>(
+          scr.cublas_tmp_f32, down_tok_ids + c0, y_accum, nc, dim);
+    } else {
+      k_scatter_add_f32_rows<<<grd_scat, 256, 0, stream>>>(
+          scr.cublas_tmp_f32, tok_ids + c0, y_accum, nc, dim);
+    }
   }
   return VtqCublasStatus::Success;
 }
@@ -3545,77 +3749,83 @@ void dispatch_vtq_batched(const DevVtqScratch& scr, bool use_f16_prefill,
   const size_t off_w2 = 2 * sz_w1;
   const int qm_grd = (n_inter * nb_dn + 3) / 4;
 
+  const bool direct_store = (down_tok_ids != nullptr);
   if (use_f16_prefill) {
     const dim3 grd_gu(static_cast<unsigned>((inter_dim + 31) / 32), static_cast<unsigned>(n_tasks));
     const dim3 grd_dn(static_cast<unsigned>((dim + 63) / 64), static_cast<unsigned>(n_tasks));
+    auto launch_f16_dn = [&]<int NT>() {
+      if (direct_store) {
+        k_moe_vtq_prefill_f16_batched_down<VTYPE, NT, true><<<grd_dn, 256, 0, stream>>>(
+            scr.mid_rot_f16, dn_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
+      } else {
+        k_moe_vtq_prefill_f16_batched_down<VTYPE, NT, false><<<grd_dn, 256, 0, stream>>>(
+            scr.mid_rot_f16, dn_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
+      }
+    };
     if (max_n_tok <= 8) {
       k_moe_vtq_prefill_f16_batched_gu<VTYPE, 1><<<grd_gu, 256, 0, stream>>>(
           scr.x_rot_f16, tok_ids, tok_weights, tasks_dev, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
       k_rot_f32_to_f16_qp<<<qm_grd, 128, 0, stream>>>(scratch_inter, n_inter, nb_dn, scr.mid_rot_f16);
-      k_moe_vtq_prefill_f16_batched_down<VTYPE, 1><<<grd_dn, 256, 0, stream>>>(
-          scr.mid_rot_f16, dn_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
+      launch_f16_dn.template operator()<1>();
     } else if (max_n_tok <= 16) {
       k_moe_vtq_prefill_f16_batched_gu<VTYPE, 2><<<grd_gu, 256, 0, stream>>>(
           scr.x_rot_f16, tok_ids, tok_weights, tasks_dev, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
       k_rot_f32_to_f16_qp<<<qm_grd, 128, 0, stream>>>(scratch_inter, n_inter, nb_dn, scr.mid_rot_f16);
-      k_moe_vtq_prefill_f16_batched_down<VTYPE, 2><<<grd_dn, 256, 0, stream>>>(
-          scr.mid_rot_f16, dn_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
+      launch_f16_dn.template operator()<2>();
     } else {
       k_moe_vtq_prefill_f16_batched_gu<VTYPE, 4><<<grd_gu, 256, 0, stream>>>(
           scr.x_rot_f16, tok_ids, tok_weights, tasks_dev, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
       k_rot_f32_to_f16_qp<<<qm_grd, 128, 0, stream>>>(scratch_inter, n_inter, nb_dn, scr.mid_rot_f16);
-      k_moe_vtq_prefill_f16_batched_down<VTYPE, 4><<<grd_dn, 256, 0, stream>>>(
-          scr.mid_rot_f16, dn_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
+      launch_f16_dn.template operator()<4>();
     }
     return;
   }
 
   const dim3 grd_gu(static_cast<unsigned>(((inter_dim >> 3) + 3) >> 2), static_cast<unsigned>(n_tasks));
-  const bool use_split_k = (down_tok_ids == nullptr) && ds41_vtq_w2_use_split_k(n_tasks, max_n_tok, nb_dn, layer_M);
+  const bool use_split_k = !direct_store && ds41_vtq_w2_use_split_k(n_tasks, max_n_tok, nb_dn, layer_M);
+  auto launch_dec_dn = [&]<int NC>() {
+    if (direct_store) {
+      const dim3 grd_dn(static_cast<unsigned>(((dim >> 3) + 3) >> 2), static_cast<unsigned>(n_tasks));
+      k_moe_experts_batched_vtq_down<VTYPE, NC, false, true><<<grd_dn, 128, 0, stream>>>(
+          scr.mid_vtq, dn_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
+      return;
+    }
+    if constexpr (NC <= 2) {
+      if (use_split_k) {
+        const dim3 grd_dn(static_cast<unsigned>(((dim >> 3) + 3) >> 2), static_cast<unsigned>(n_tasks), 4u);
+        k_moe_experts_batched_vtq_down<VTYPE, NC, true, false><<<grd_dn, 128, 0, stream>>>(
+            scr.mid_vtq, dn_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
+        return;
+      }
+    }
+    const dim3 grd_dn(static_cast<unsigned>(((dim >> 3) + 3) >> 2), static_cast<unsigned>(n_tasks));
+    k_moe_experts_batched_vtq_down<VTYPE, NC, false, false><<<grd_dn, 128, 0, stream>>>(
+        scr.mid_vtq, dn_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
+  };
   if (max_n_tok <= 1) {
     k_moe_experts_batched_vtq_gu<VTYPE, 1><<<grd_gu, 128, 0, stream>>>(
         scr.x_vtq, tok_ids, tok_weights, tasks_dev, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
     k_quantize_rows_to_vtq_act128<float><<<qm_grd, 128, 0, stream>>>(
         scratch_inter, n_inter, nb_dn, scr.mid_vtq);
-    if (use_split_k) {
-      const dim3 grd_dn(static_cast<unsigned>(((dim >> 3) + 3) >> 2), static_cast<unsigned>(n_tasks), 4u);
-      k_moe_experts_batched_vtq_down<VTYPE, 1, true><<<grd_dn, 128, 0, stream>>>(
-          scr.mid_vtq, dn_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
-    } else {
-      const dim3 grd_dn(static_cast<unsigned>(((dim >> 3) + 3) >> 2), static_cast<unsigned>(n_tasks));
-      k_moe_experts_batched_vtq_down<VTYPE, 1, false><<<grd_dn, 128, 0, stream>>>(
-          scr.mid_vtq, dn_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
-    }
+    launch_dec_dn.template operator()<1>();
   } else if (max_n_tok == 2) {
     k_moe_experts_batched_vtq_gu<VTYPE, 2><<<grd_gu, 128, 0, stream>>>(
         scr.x_vtq, tok_ids, tok_weights, tasks_dev, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
     k_quantize_rows_to_vtq_act128<float><<<qm_grd, 128, 0, stream>>>(
         scratch_inter, n_inter, nb_dn, scr.mid_vtq);
-    if (use_split_k) {
-      const dim3 grd_dn(static_cast<unsigned>(((dim >> 3) + 3) >> 2), static_cast<unsigned>(n_tasks), 4u);
-      k_moe_experts_batched_vtq_down<VTYPE, 2, true><<<grd_dn, 128, 0, stream>>>(
-          scr.mid_vtq, dn_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
-    } else {
-      const dim3 grd_dn(static_cast<unsigned>(((dim >> 3) + 3) >> 2), static_cast<unsigned>(n_tasks));
-      k_moe_experts_batched_vtq_down<VTYPE, 2, false><<<grd_dn, 128, 0, stream>>>(
-          scr.mid_vtq, dn_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
-    }
+    launch_dec_dn.template operator()<2>();
   } else if (max_n_tok <= 8) {
     k_moe_experts_batched_vtq_gu<VTYPE, 8><<<grd_gu, 128, 0, stream>>>(
         scr.x_vtq, tok_ids, tok_weights, tasks_dev, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
     k_quantize_rows_to_vtq_act128<float><<<qm_grd, 128, 0, stream>>>(
         scratch_inter, n_inter, nb_dn, scr.mid_vtq);
-    const dim3 grd_dn(static_cast<unsigned>(((dim >> 3) + 3) >> 2), static_cast<unsigned>(n_tasks));
-    k_moe_experts_batched_vtq_down<VTYPE, 8, false><<<grd_dn, 128, 0, stream>>>(
-        scr.mid_vtq, dn_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
+    launch_dec_dn.template operator()<8>();
   } else {
     k_moe_experts_batched_vtq_gu<VTYPE, 16><<<grd_gu, 128, 0, stream>>>(
         scr.x_vtq, tok_ids, tok_weights, tasks_dev, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
     k_quantize_rows_to_vtq_act128<float><<<qm_grd, 128, 0, stream>>>(
         scratch_inter, n_inter, nb_dn, scr.mid_vtq);
-    const dim3 grd_dn(static_cast<unsigned>(((dim >> 3) + 3) >> 2), static_cast<unsigned>(n_tasks));
-    k_moe_experts_batched_vtq_down<VTYPE, 16, false><<<grd_dn, 128, 0, stream>>>(
-        scr.mid_vtq, dn_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
+    launch_dec_dn.template operator()<16>();
   }
 }
 
@@ -3630,7 +3840,8 @@ bool dispatch_vtq_single(DevVtqScratch& scr, bool use_f16_prefill,
   const int nb_gu = dim >> 7;
   const int nb_dn = inter_dim >> 7;
   if (nb_gu <= 0 || nb_dn <= 0) return true;
-  const int32_t* const dn_ids = (down_tok_ids != nullptr) ? down_tok_ids : tok_ids;
+  const bool direct_store = (down_tok_ids != nullptr);
+  const int32_t* const dn_ids = direct_store ? down_tok_ids : tok_ids;
   const size_t sz_w1 = static_cast<size_t>(inter_dim >> 3) * nb_gu * vx::quant::vtq::Traits<VTYPE>::kTileBytes;
   const size_t off_w2 = 2 * sz_w1;
   const HotExpertTask tk{packed_slab, 0, n_tok, 0};
@@ -3650,76 +3861,143 @@ bool dispatch_vtq_single(DevVtqScratch& scr, bool use_f16_prefill,
     }
     const unsigned grd_gu = static_cast<unsigned>((inter_dim + 31) / 32);
     const unsigned grd_dn = static_cast<unsigned>((dim + 63) / 64);
+    auto launch_s_f16_dn = [&]<int NT>() {
+      if (direct_store) {
+        k_moe_vtq_prefill_f16_single_down<VTYPE, NT, true><<<grd_dn, 256, 0, stream>>>(
+            scr.mid_rot_f16, dn_ids, tk, y_accum, dim, inter_dim, off_w2);
+      } else {
+        k_moe_vtq_prefill_f16_single_down<VTYPE, NT, false><<<grd_dn, 256, 0, stream>>>(
+            scr.mid_rot_f16, dn_ids, tk, y_accum, dim, inter_dim, off_w2);
+      }
+    };
     if (n_tok <= 8) {
       k_moe_vtq_prefill_f16_single_gu<VTYPE, 1><<<grd_gu, 256, 0, stream>>>(
           scr.x_rot_f16, tok_ids, tok_weights, tk, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
       k_rot_f32_to_f16_qp<<<qm_grd, 128, 0, stream>>>(scratch_inter, n_tok, nb_dn, scr.mid_rot_f16);
-      k_moe_vtq_prefill_f16_single_down<VTYPE, 1><<<grd_dn, 256, 0, stream>>>(
-          scr.mid_rot_f16, dn_ids, tk, y_accum, dim, inter_dim, off_w2);
+      launch_s_f16_dn.template operator()<1>();
     } else if (n_tok <= 16) {
       k_moe_vtq_prefill_f16_single_gu<VTYPE, 2><<<grd_gu, 256, 0, stream>>>(
           scr.x_rot_f16, tok_ids, tok_weights, tk, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
       k_rot_f32_to_f16_qp<<<qm_grd, 128, 0, stream>>>(scratch_inter, n_tok, nb_dn, scr.mid_rot_f16);
-      k_moe_vtq_prefill_f16_single_down<VTYPE, 2><<<grd_dn, 256, 0, stream>>>(
-          scr.mid_rot_f16, dn_ids, tk, y_accum, dim, inter_dim, off_w2);
+      launch_s_f16_dn.template operator()<2>();
     } else {
       k_moe_vtq_prefill_f16_single_gu<VTYPE, 4><<<grd_gu, 256, 0, stream>>>(
           scr.x_rot_f16, tok_ids, tok_weights, tk, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
       k_rot_f32_to_f16_qp<<<qm_grd, 128, 0, stream>>>(scratch_inter, n_tok, nb_dn, scr.mid_rot_f16);
-      k_moe_vtq_prefill_f16_single_down<VTYPE, 4><<<grd_dn, 256, 0, stream>>>(
-          scr.mid_rot_f16, dn_ids, tk, y_accum, dim, inter_dim, off_w2);
+      launch_s_f16_dn.template operator()<4>();
     }
     return true;
   }
 
   const unsigned grd_gu = static_cast<unsigned>(((inter_dim >> 3) + 3) >> 2);
-  const bool use_split_k = (down_tok_ids == nullptr) && ds41_vtq_w2_use_split_k(/*n_tasks=*/1, n_tok, nb_dn, layer_M);
+  const bool use_split_k = !direct_store && ds41_vtq_w2_use_split_k(/*n_tasks=*/1, n_tok, nb_dn, layer_M);
+  auto launch_s_dec_dn = [&]<int NC>() {
+    if (direct_store) {
+      const unsigned grd_dn = static_cast<unsigned>(((dim >> 3) + 3) >> 2);
+      k_moe_expert_single_vtq_down<VTYPE, NC, false, true><<<grd_dn, 128, 0, stream>>>(
+          scr.mid_vtq, dn_ids, tk, y_accum, dim, inter_dim, off_w2);
+      return;
+    }
+    if constexpr (NC <= 2) {
+      if (use_split_k) {
+        const dim3 grd_dn(static_cast<unsigned>(((dim >> 3) + 3) >> 2), 1u, 4u);
+        k_moe_expert_single_vtq_down<VTYPE, NC, true, false><<<grd_dn, 128, 0, stream>>>(
+            scr.mid_vtq, dn_ids, tk, y_accum, dim, inter_dim, off_w2);
+        return;
+      }
+    }
+    const unsigned grd_dn = static_cast<unsigned>(((dim >> 3) + 3) >> 2);
+    k_moe_expert_single_vtq_down<VTYPE, NC, false, false><<<grd_dn, 128, 0, stream>>>(
+        scr.mid_vtq, dn_ids, tk, y_accum, dim, inter_dim, off_w2);
+  };
   if (n_tok == 1) {
     k_moe_expert_single_vtq_gu<VTYPE, 1><<<grd_gu, 128, 0, stream>>>(
         scr.x_vtq, tok_ids, tok_weights, tk, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
     k_quantize_rows_to_vtq_act128<float><<<qm_grd, 128, 0, stream>>>(
         scratch_inter, n_tok, nb_dn, scr.mid_vtq);
-    if (use_split_k) {
-      const dim3 grd_dn(static_cast<unsigned>(((dim >> 3) + 3) >> 2), 1u, 4u);
-      k_moe_expert_single_vtq_down<VTYPE, 1, true><<<grd_dn, 128, 0, stream>>>(
-          scr.mid_vtq, dn_ids, tk, y_accum, dim, inter_dim, off_w2);
-    } else {
-      const unsigned grd_dn = static_cast<unsigned>(((dim >> 3) + 3) >> 2);
-      k_moe_expert_single_vtq_down<VTYPE, 1, false><<<grd_dn, 128, 0, stream>>>(
-          scr.mid_vtq, dn_ids, tk, y_accum, dim, inter_dim, off_w2);
-    }
+    launch_s_dec_dn.template operator()<1>();
   } else if (n_tok == 2) {
     k_moe_expert_single_vtq_gu<VTYPE, 2><<<grd_gu, 128, 0, stream>>>(
         scr.x_vtq, tok_ids, tok_weights, tk, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
     k_quantize_rows_to_vtq_act128<float><<<qm_grd, 128, 0, stream>>>(
         scratch_inter, n_tok, nb_dn, scr.mid_vtq);
-    if (use_split_k) {
-      const dim3 grd_dn(static_cast<unsigned>(((dim >> 3) + 3) >> 2), 1u, 4u);
-      k_moe_expert_single_vtq_down<VTYPE, 2, true><<<grd_dn, 128, 0, stream>>>(
-          scr.mid_vtq, dn_ids, tk, y_accum, dim, inter_dim, off_w2);
-    } else {
-      const unsigned grd_dn = static_cast<unsigned>(((dim >> 3) + 3) >> 2);
-      k_moe_expert_single_vtq_down<VTYPE, 2, false><<<grd_dn, 128, 0, stream>>>(
-          scr.mid_vtq, dn_ids, tk, y_accum, dim, inter_dim, off_w2);
-    }
+    launch_s_dec_dn.template operator()<2>();
   } else if (n_tok <= 8) {
     k_moe_expert_single_vtq_gu<VTYPE, 8><<<grd_gu, 128, 0, stream>>>(
         scr.x_vtq, tok_ids, tok_weights, tk, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
     k_quantize_rows_to_vtq_act128<float><<<qm_grd, 128, 0, stream>>>(
         scratch_inter, n_tok, nb_dn, scr.mid_vtq);
-    const unsigned grd_dn = static_cast<unsigned>(((dim >> 3) + 3) >> 2);
-    k_moe_expert_single_vtq_down<VTYPE, 8, false><<<grd_dn, 128, 0, stream>>>(
-        scr.mid_vtq, dn_ids, tk, y_accum, dim, inter_dim, off_w2);
+    launch_s_dec_dn.template operator()<8>();
   } else {
     k_moe_expert_single_vtq_gu<VTYPE, 16><<<grd_gu, 128, 0, stream>>>(
         scr.x_vtq, tok_ids, tok_weights, tk, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
     k_quantize_rows_to_vtq_act128<float><<<qm_grd, 128, 0, stream>>>(
         scratch_inter, n_tok, nb_dn, scr.mid_vtq);
-    const unsigned grd_dn = static_cast<unsigned>(((dim >> 3) + 3) >> 2);
-    k_moe_expert_single_vtq_down<VTYPE, 16, false><<<grd_dn, 128, 0, stream>>>(
-        scr.mid_vtq, dn_ids, tk, y_accum, dim, inter_dim, off_w2);
+    launch_s_dec_dn.template operator()<16>();
   }
   return true;
+}
+
+template <int VTYPE0, int VTYPE1>
+void dispatch_vtq_unified_pair(const DevVtqScratch& scr,
+                               const int32_t* tok_ids, const float* tok_weights,
+                               const HotExpertTask* tasks_dev, const uint8_t* task_tiers_dev,
+                               const int32_t* moe_counts_dev,
+                               int B, int K,
+                               float* y_accum, float* scratch_inter,
+                               int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
+                               float* det_y_slots_dev,
+                               const int32_t* tok_slots_dev,
+                               const uint8_t* slot_mask_dev) {
+  const int total = B * K;
+  const int nb_gu = dim >> 7;
+  const int nb_dn = inter_dim >> 7;
+  const int tiles_gu = ((inter_dim >> 3) + 3) >> 2;
+  const int tiles_dn = ((dim >> 3) + 3) >> 2;
+  const size_t sz_w1_0 = static_cast<size_t>(inter_dim >> 3) * nb_gu * vx::quant::vtq::Traits<VTYPE0>::kTileBytes;
+  const size_t sz_w1_1 = static_cast<size_t>(inter_dim >> 3) * nb_gu * vx::quant::vtq::Traits<VTYPE1>::kTileBytes;
+  const size_t off_w2_0 = 2 * sz_w1_0;
+  const size_t off_w2_1 = 2 * sz_w1_1;
+
+  const unsigned g_s_gu = static_cast<unsigned>(std::min(480, total * tiles_gu));
+  k_moe_vtq_persist_small_gu<VTYPE0, VTYPE1><<<g_s_gu, 128, 0, stream>>>(
+      scr.x_vtq, tok_ids, tok_weights, tasks_dev, task_tiers_dev, moe_counts_dev,
+      scratch_inter, dim, inter_dim, swiglu_limit, sz_w1_0, sz_w1_1);
+  if (B >= 3) {
+    const unsigned g_l_gu = static_cast<unsigned>(std::min(320, std::max(1, total / 3) * tiles_gu));
+    k_moe_vtq_persist_large_gu<VTYPE0, VTYPE1><<<g_l_gu, 128, 0, stream>>>(
+        scr.x_vtq, tok_ids, tok_weights, tasks_dev, task_tiers_dev, moe_counts_dev,
+        scratch_inter, dim, inter_dim, swiglu_limit, sz_w1_0, sz_w1_1);
+  }
+
+  const unsigned qm_grd = static_cast<unsigned>((total * nb_dn + 3) / 4);
+  k_quantize_rows_to_vtq_act128_dev<float><<<qm_grd, 128, 0, stream>>>(
+      scratch_inter, moe_counts_dev + 2, nb_dn, scr.mid_vtq);
+
+  const bool use_direct = (det_y_slots_dev != nullptr && tok_slots_dev != nullptr && slot_mask_dev != nullptr);
+  const unsigned g_s_dn = static_cast<unsigned>(std::min(480, total * tiles_dn));
+  if (use_direct) {
+    k_moe_vtq_persist_small_down<VTYPE0, VTYPE1, true><<<g_s_dn, 128, 0, stream>>>(
+        scr.mid_vtq, tok_slots_dev, tasks_dev, task_tiers_dev, moe_counts_dev,
+        det_y_slots_dev, dim, inter_dim, off_w2_0, off_w2_1);
+    if (B >= 3) {
+      const unsigned g_l_dn = static_cast<unsigned>(std::min(320, std::max(1, total / 3) * tiles_dn));
+      k_moe_vtq_persist_large_down<VTYPE0, VTYPE1, true><<<g_l_dn, 128, 0, stream>>>(
+          scr.mid_vtq, tok_slots_dev, tasks_dev, task_tiers_dev, moe_counts_dev,
+          det_y_slots_dev, dim, inter_dim, off_w2_0, off_w2_1);
+    }
+    launch_reduce_moe_slots_masked_f32(det_y_slots_dev, slot_mask_dev, y_accum, B, K, dim, stream);
+  } else {
+    k_moe_vtq_persist_small_down<VTYPE0, VTYPE1, false><<<g_s_dn, 128, 0, stream>>>(
+        scr.mid_vtq, tok_ids, tasks_dev, task_tiers_dev, moe_counts_dev,
+        y_accum, dim, inter_dim, off_w2_0, off_w2_1);
+    if (B >= 3) {
+      const unsigned g_l_dn = static_cast<unsigned>(std::min(320, std::max(1, total / 3) * tiles_dn));
+      k_moe_vtq_persist_large_down<VTYPE0, VTYPE1, false><<<g_l_dn, 128, 0, stream>>>(
+          scr.mid_vtq, tok_ids, tasks_dev, task_tiers_dev, moe_counts_dev,
+          y_accum, dim, inter_dim, off_w2_0, off_w2_1);
+    }
+  }
 }
 
 }  // namespace
@@ -4226,6 +4504,67 @@ bool launch_moe_experts_batched_vtq_sm70(const __half* x_all, const int32_t* tok
     default: break;
   }
   return true;
+}
+
+bool launch_dspark_moe_gpu_unified_vtq_sm70(
+    const __half* x_dev, const int32_t* tok_ids_dev, const float* tok_wts_dev,
+    const HotExpertTask* tasks_dev, const uint8_t* task_tiers_dev,
+    const int32_t* moe_counts_dev,
+    int B, int K, DType dtype_tier0, DType dtype_tier1,
+    float* y_accum, float* scratch_inter,
+    int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
+    bool strict_lossless,
+    float* det_y_slots_dev,
+    const int32_t* tok_slots_dev,
+    const uint8_t* slot_mask_dev) {
+  (void)strict_lossless;
+  const int total = B * K;
+  if (total <= 0) return true;
+  const int nb_gu = dim >> 7;
+  const int nb_dn = inter_dim >> 7;
+  if (nb_gu <= 0 || nb_dn <= 0 || !x_dev || !tasks_dev || !task_tiers_dev || !moe_counts_dev) return false;
+  const size_t x_blks = static_cast<size_t>(B) * static_cast<size_t>(nb_gu);
+  const size_t mid_blks = static_cast<size_t>(total) * static_cast<size_t>(nb_dn);
+  DevVtqScratch* scr = nullptr;
+  if (!ensure_dev_vtq_scratch(x_blks, mid_blks, 0ULL, 0ULL, false, &scr, false) ||
+      !scr || !scr->x_vtq || !scr->mid_vtq) {
+    return false;
+  }
+  const int qx_grd = (B * nb_gu + 3) / 4;
+  k_prequant_x_vtq_and_rot_f16<true, false><<<qx_grd, 128, 0, stream>>>(x_dev, B, nb_gu, scr->x_vtq, nullptr);
+  scr->x_f16_valid = false;
+  scr->x_f16_rows = 0;
+  scr->x_f16_nb = 0;
+
+  using namespace vx::quant::vtq;
+  auto go = [&]<int VT0, int VT1>() {
+    dispatch_vtq_unified_pair<VT0, VT1>(
+        *scr, tok_ids_dev, tok_wts_dev, tasks_dev, task_tiers_dev, moe_counts_dev,
+        B, K, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream,
+        det_y_slots_dev, tok_slots_dev, slot_mask_dev);
+  };
+  if (dtype_tier0 == dtype_tier1) {
+    switch (dtype_tier0) {
+      case DType::VTQ_T2:  go.template operator()<kVTQ_T2, kVTQ_T2>(); return true;
+      case DType::VTQ_T25: go.template operator()<kVTQ_T2P5, kVTQ_T2P5>(); return true;
+      case DType::VTQ_T3:  go.template operator()<kVTQ_T3, kVTQ_T3>(); return true;
+      case DType::VTQ_T35: go.template operator()<kVTQ_T3P5, kVTQ_T3P5>(); return true;
+      case DType::VTQ_T4:  go.template operator()<kVTQ_T4, kVTQ_T4>(); return true;
+      case DType::VTQ_T5:  go.template operator()<kVTQ_T5, kVTQ_T5>(); return true;
+      default: return false;
+    }
+  }
+  if (dtype_tier0 == DType::VTQ_T3 && dtype_tier1 == DType::VTQ_T2) { go.template operator()<kVTQ_T3, kVTQ_T2>(); return true; }
+  if (dtype_tier0 == DType::VTQ_T2 && dtype_tier1 == DType::VTQ_T3) { go.template operator()<kVTQ_T2, kVTQ_T3>(); return true; }
+  if (dtype_tier0 == DType::VTQ_T4 && dtype_tier1 == DType::VTQ_T2) { go.template operator()<kVTQ_T4, kVTQ_T2>(); return true; }
+  if (dtype_tier0 == DType::VTQ_T2 && dtype_tier1 == DType::VTQ_T4) { go.template operator()<kVTQ_T2, kVTQ_T4>(); return true; }
+  if (dtype_tier0 == DType::VTQ_T4 && dtype_tier1 == DType::VTQ_T3) { go.template operator()<kVTQ_T4, kVTQ_T3>(); return true; }
+  if (dtype_tier0 == DType::VTQ_T3 && dtype_tier1 == DType::VTQ_T4) { go.template operator()<kVTQ_T3, kVTQ_T4>(); return true; }
+  if (dtype_tier0 == DType::VTQ_T35 && dtype_tier1 == DType::VTQ_T2) { go.template operator()<kVTQ_T3P5, kVTQ_T2>(); return true; }
+  if (dtype_tier0 == DType::VTQ_T2 && dtype_tier1 == DType::VTQ_T35) { go.template operator()<kVTQ_T2, kVTQ_T3P5>(); return true; }
+  if (dtype_tier0 == DType::VTQ_T25 && dtype_tier1 == DType::VTQ_T2) { go.template operator()<kVTQ_T2P5, kVTQ_T2>(); return true; }
+  if (dtype_tier0 == DType::VTQ_T2 && dtype_tier1 == DType::VTQ_T25) { go.template operator()<kVTQ_T2, kVTQ_T2P5>(); return true; }
+  return false;
 }
 
 void launch_vtq_canon_to_qp_expert_sm70(DType expert_dtype, const uint8_t* src_canon, uint8_t* dst_qp,

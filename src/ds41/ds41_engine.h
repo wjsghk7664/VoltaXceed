@@ -710,6 +710,11 @@ class DsparkEngine {
     int32_t* d_gpu_tok_ids = nullptr;
     float* d_gpu_tok_wts = nullptr;
     float* d_gpu_scratch_inter = nullptr;
+    float* d_det_y_slots_dec = nullptr;
+    int32_t* d_gpu_tok_slots = nullptr;
+    uint8_t* d_gpu_slot_mask = nullptr;
+    uint8_t* d_gpu_task_tiers = nullptr;
+    int32_t* d_gpu_moe_counts = nullptr;
     float* rope_cos = nullptr;
     float* rope_sin = nullptr;
     __half* d_main_x = nullptr;
@@ -856,6 +861,8 @@ class DsparkEngine {
   const __half* lm_head_dev_ = nullptr;
   const uint8_t* lm_head_fp8_w_ = nullptr;
   const uint8_t* lm_head_fp8_s_ = nullptr;
+  uint8_t* own_lm_head_fp8_w_ = nullptr; // Wave 6B P1-1: Drafter-only private FP8 lm_head (target stays FP16!)
+  uint8_t* own_lm_head_fp8_s_ = nullptr;
   const uint16_t* embed_host_f16_ = nullptr;
 
   bool all_vram_gpu_moe_ = false;
@@ -865,6 +872,11 @@ class DsparkEngine {
   int32_t* d_gpu_tok_ids_ = nullptr;
   float* d_gpu_tok_wts_ = nullptr;
   float* d_gpu_scratch_inter_ = nullptr;
+  float* d_det_y_slots_dec_ = nullptr;
+  int32_t* d_gpu_tok_slots_ = nullptr;
+  uint8_t* d_gpu_slot_mask_ = nullptr;
+  uint8_t* d_gpu_task_tiers_ = nullptr;
+  int32_t* d_gpu_moe_counts_ = nullptr;
   uint16_t* h_emb_pin_ = nullptr;
   int32_t* h_draft_pin_ = nullptr;
   float* h_conf_pin_ = nullptr;
@@ -1150,6 +1162,11 @@ class Ds41StagePipeline {
     int32_t* d_gpu_tok_ids = nullptr;
     float* d_gpu_tok_wts = nullptr;
     float* d_gpu_scratch_inter = nullptr;
+    float* d_det_y_slots_dec = nullptr;
+    int32_t* d_gpu_tok_slots = nullptr;
+    uint8_t* d_gpu_slot_mask = nullptr;
+    uint8_t* d_gpu_task_tiers = nullptr;
+    int32_t* d_gpu_moe_counts = nullptr;
     int32_t* h_router_idx_pin = nullptr;
     float* h_router_w_pin = nullptr;
     uint16_t* h_x_pin = nullptr;
@@ -1489,6 +1506,25 @@ class Ds41StagePipeline {
                                int32_t* out_n_accepted, int32_t out_accepted[Config::kMaxSpecWindow],
                                SpecTree* out_next_tree, float out_draft_conf[Config::kMaxSpecWindow],
                                std::vector<float>* out_last_logits, std::string* err);
+  struct PpSuperMbRankBufs {
+    int dev = -1;
+    __half* d_h4 = nullptr;
+    __half* d_x = nullptr;
+    float* d_y = nullptr;
+    float* d_pre = nullptr;
+    float* d_post = nullptr;
+    float* d_comb = nullptr;
+    int32_t* d_topk = nullptr;
+  };
+  template <int TP_N>
+  bool run_pp_super_mb_layer(StageGpu* const* stp, TpepLaunchPool* pool,
+                             PpSuperMbRankBufs* rbufs,
+                             int32_t* h_ridx_sup, float* h_rw_sup,
+                             std::vector<uint8_t>* h_cand_sup,
+                             int layer_idx, int row_base, int cur_len, int cur_start, int chunk_end,
+                             const uint16_t* pre_eng,
+                             int* active_kv_slot, int* active_comp_len, int* active_topk_k,
+                             CedLayerCtx* ced, std::string* err);
   bool run_pp_pipelined_prefill(const int32_t* toks, int M_tot, int start_pos, int prompt_end_pos,
                                 bool is_final, bool run_dspark, const SamplingParams& samp,
                                 int32_t* out_n_accepted, int32_t out_accepted[Config::kMaxSpecWindow],

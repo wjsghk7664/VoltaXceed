@@ -484,8 +484,11 @@ class GpuExpertPool {
   int32_t* tok_ids_pin_ = nullptr;
   int32_t* tok_slots_pin_ = nullptr;
   float* tok_weights_pin_ = nullptr;
-  float* det_y_slots_dev_ = nullptr;     // [det_y_slots_cap_, dim] FP32 deterministic prefill MoE slots
+  float* det_y_slots_dev_ = nullptr;     // [det_y_slots_cap_, dim] FP32 compacted deterministic prefill MoE slots
   size_t det_y_slots_cap_ = 0;
+  int32_t* det_slot_to_row_dev_ = nullptr;  // [det_slot_to_row_cap_] maps canonical (m*topk+k) -> compact row or -1
+  int32_t* det_slot_to_row_pin_ = nullptr;
+  size_t det_slot_to_row_cap_ = 0;
   void* hot_tasks_dev_ = nullptr;        // HotExpertTask[max_hot_tasks_]
   void* hot_tasks_pin_ = nullptr;
   int max_hot_tasks_ = 0;

@@ -400,16 +400,40 @@ void launch_dspark_confidence_dot(const __half* x_f16, const __half* markov_f16,
                                               float* y_accum, float* scratch_inter,
                                               HotExpertTask* tasks_dev, int32_t* tok_ids_dev, float* tok_wts_dev,
                                               int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
-                                              bool strict_lossless);
+                                              bool strict_lossless,
+                                              float* det_y_slots_dev = nullptr,
+                                              int32_t* tok_slots_dev = nullptr,
+                                              uint8_t* slot_mask_dev = nullptr,
+                                              uint8_t* task_tiers_dev = nullptr,
+                                              int32_t* moe_counts_dev = nullptr);
 
-// Wave B.6: Mixed-tier All-VRAM GPU MoE dispatch (e.g., VTQ_T3 hot + VTQ_T2 cold) sharing 1 VtqAct128 prequant with ZERO host sync.
+// Wave B.6 + Wave 6B P0-1: Single-pass unified persistent mixed-tier VTQ All-VRAM GPU MoE dispatch
+// (e.g. VTQ_T3 hot + VTQ_T2 cold) with dynamic nt<=2 dp4a vs nt>=3 HMMA specialization and zero-memset deterministic
+// direct-store reduction (`det_y_slots_dev`) when supplied.
 [[nodiscard]] bool launch_dspark_moe_gpu_mixed_sm70(const __half* x_dev, const int32_t* router_idx_dev, const float* router_w_dev,
                                                     const uint8_t* const* expert_ptrs_dev, const uint8_t* expert_tier_dev,
                                                     int n_experts, int B, int K, DType dtype_tier0, DType dtype_tier1,
                                                     float* y_accum, float* scratch_inter,
                                                     HotExpertTask* tasks_dev, int32_t* tok_ids_dev, float* tok_wts_dev,
                                                     int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
-                                                    bool strict_lossless);
+                                                    bool strict_lossless,
+                                                    float* det_y_slots_dev = nullptr,
+                                                    int32_t* tok_slots_dev = nullptr,
+                                                    uint8_t* slot_mask_dev = nullptr,
+                                                    uint8_t* task_tiers_dev = nullptr,
+                                                    int32_t* moe_counts_dev = nullptr);
+
+[[nodiscard]] bool launch_dspark_moe_gpu_unified_vtq_sm70(
+    const __half* x_dev, const int32_t* tok_ids_dev, const float* tok_wts_dev,
+    const HotExpertTask* tasks_dev, const uint8_t* task_tiers_dev,
+    const int32_t* moe_counts_dev,
+    int B, int K, DType dtype_tier0, DType dtype_tier1,
+    float* y_accum, float* scratch_inter,
+    int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
+    bool strict_lossless,
+    float* det_y_slots_dev = nullptr,
+    const int32_t* tok_slots_dev = nullptr,
+    const uint8_t* slot_mask_dev = nullptr);
 
 void launch_dspark_markov_add_fp8_sm70(const int32_t* d_prev_tok, const __half* markov_embed,
                                        const uint8_t* w_fp8, const uint8_t* s_e8m0,
@@ -965,5 +989,12 @@ void launch_concat_attn_idxs_dev(const int32_t* win_idxs, const int32_t* topk_id
                                  const BackboneLayerGraphArgs* d_args, cudaStream_t stream);
 
 void launch_add_f16_to_f32_inplace(float* dst_f32, const __half* src_f16, int n, cudaStream_t stream);
+
+// Wave 6B P0-1 / P1-2: Zero-memset masked & compacted-index deterministic MoE slot reducers (strict canonical k=0..topk-1 order).
+void launch_reduce_moe_slots_masked_f32(const float* det_y_slots, const uint8_t* slot_mask,
+                                        float* y_accum, int M, int topk, int dim, cudaStream_t stream);
+
+void launch_reduce_moe_slots_indexed_f32(const float* det_y_slots, const int32_t* slot_to_row,
+                                         float* y_accum, int M, int topk, int dim, cudaStream_t stream);
 
 }  // namespace vx::ds41::kern

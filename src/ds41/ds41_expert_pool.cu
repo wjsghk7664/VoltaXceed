@@ -718,6 +718,9 @@ void GpuExpertPool::shutdown() {
   if (tok_weights_pin_) { cudaFreeHost(tok_weights_pin_); tok_weights_pin_ = nullptr; }
   if (det_y_slots_dev_) { cudaFree(det_y_slots_dev_); det_y_slots_dev_ = nullptr; }
   det_y_slots_cap_ = 0;
+  if (det_slot_to_row_dev_) { cudaFree(det_slot_to_row_dev_); det_slot_to_row_dev_ = nullptr; }
+  if (det_slot_to_row_pin_) { cudaFreeHost(det_slot_to_row_pin_); det_slot_to_row_pin_ = nullptr; }
+  det_slot_to_row_cap_ = 0;
   deferred_topk_ = 0;
   deferred_use_det_slots_ = false;
   if (hot_tasks_dev_) { cudaFree(hot_tasks_dev_); hot_tasks_dev_ = nullptr; }
@@ -800,9 +803,13 @@ void GpuExpertPool::copy_cold_expert_to_buf(int idx, uint8_t* dst) const {
 void GpuExpertPool::release_prefill_det_scratch() {
   if (det_y_slots_dev_) {
     cudaSetDevice(dev_);
-    cudaFree(det_y_slots_dev_);
-    det_y_slots_dev_ = nullptr;
-    det_y_slots_cap_ = 0;
+    size_t f_now = 0, t_now = 0;
+    const bool tight = (cudaMemGetInfo(&f_now, &t_now) != cudaSuccess) || (f_now < (96ULL << 20));
+    if (det_y_slots_cap_ > 1600ULL || tight) {
+      cudaFree(det_y_slots_dev_);
+      det_y_slots_dev_ = nullptr;
+      det_y_slots_cap_ = 0;
+    }
   }
 }
 
@@ -2386,8 +2393,8 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
     }
   }
 
-  // Wave 6A P0-2: Deterministic canonical `k = 0..topk-1` FP32 MoE down-projection reduction during prefill
-  // (eliminates unordered cross-CTA `atomicAdd` FP32 rounding drift across unprofiled vs profiled runs!).
+  // Wave 6A P0-2 + Wave 6B P1-2: Zero-memset compacted indexed canonical `k = 0..topk-1` FP32 MoE down-projection
+  // reduction during prefill (4x smaller VRAM on TP=4, 2x smaller on TP=2, 0 B cudaMemset, direct non-atomic STG.E!).
   static const int det_prefill_env = []() -> int {
     if (const char* e = std::getenv("VXDS_DET_PREFILL"); e && *e) return std::atoi(e);
     return -1;
@@ -2397,31 +2404,61 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
       ((det_prefill_env > 0 && M > 1) ||
        (det_prefill_env != 0 && strict_lossless_ && M > Config::kMaxSpecWindow));
   bool use_det_slots = false;
+  const size_t total_slots = static_cast<size_t>(M) * static_cast<size_t>(topk);
   if (want_det_slots) {
-    const size_t need_slots = static_cast<size_t>(M) * static_cast<size_t>(topk);
-    if (need_slots > det_y_slots_cap_) {
+    const size_t need_rows = static_cast<size_t>(total_pairs);
+    if (need_rows > det_y_slots_cap_) {
       size_t f_now = 0, t_now = 0;
-      const size_t need_bytes = need_slots * static_cast<size_t>(Config::kDim) * sizeof(float);
+      // Add modest 12.5% headroom when growing on TP>1 so minor router-imbalance variations avoid realloc churn.
+      const size_t try_rows = std::min(total_slots, need_rows + (need_rows >> 3) + 64ULL);
+      const size_t try_bytes = try_rows * static_cast<size_t>(Config::kDim) * sizeof(float);
+      const size_t min_bytes = need_rows * static_cast<size_t>(Config::kDim) * sizeof(float);
+      const size_t cur_bytes = det_y_slots_cap_ * static_cast<size_t>(Config::kDim) * sizeof(float);
       if (cudaMemGetInfo(&f_now, &t_now) == cudaSuccess &&
-          (f_now + det_y_slots_cap_ * static_cast<size_t>(Config::kDim) * sizeof(float)) >=
-              need_bytes + (24ULL << 20)) {
+          (f_now + cur_bytes) >= min_bytes + (24ULL << 20)) {
         cudaStreamSynchronize(compute_stream);
         if (det_y_slots_dev_) {
           cudaFree(det_y_slots_dev_);
           det_y_slots_dev_ = nullptr;
           det_y_slots_cap_ = 0;
         }
-        if (cudaMalloc(&det_y_slots_dev_, need_bytes) == cudaSuccess && det_y_slots_dev_ != nullptr) {
-          det_y_slots_cap_ = need_slots;
+        size_t alloc_rows = ((f_now + cur_bytes) >= try_bytes + (24ULL << 20)) ? try_rows : need_rows;
+        size_t alloc_bytes = alloc_rows * static_cast<size_t>(Config::kDim) * sizeof(float);
+        if (cudaMalloc(&det_y_slots_dev_, alloc_bytes) == cudaSuccess && det_y_slots_dev_ != nullptr) {
+          det_y_slots_cap_ = alloc_rows;
         } else {
           (void)cudaGetLastError();
           det_y_slots_dev_ = nullptr;
-          det_y_slots_cap_ = 0;
+          if (alloc_rows > need_rows &&
+              cudaMalloc(&det_y_slots_dev_, min_bytes) == cudaSuccess && det_y_slots_dev_ != nullptr) {
+            det_y_slots_cap_ = need_rows;
+          } else {
+            (void)cudaGetLastError();
+            det_y_slots_dev_ = nullptr;
+            det_y_slots_cap_ = 0;
+          }
         }
       }
     }
-    if (det_y_slots_dev_ != nullptr && det_y_slots_cap_ >= need_slots) {
-      cudaMemsetAsync(det_y_slots_dev_, 0, need_slots * static_cast<size_t>(Config::kDim) * sizeof(float), compute_stream);
+    if (det_y_slots_dev_ != nullptr && det_y_slots_cap_ >= need_rows && total_slots > det_slot_to_row_cap_) {
+      cudaStreamSynchronize(compute_stream);
+      if (det_slot_to_row_dev_) { cudaFree(det_slot_to_row_dev_); det_slot_to_row_dev_ = nullptr; }
+      if (det_slot_to_row_pin_) { cudaFreeHost(det_slot_to_row_pin_); det_slot_to_row_pin_ = nullptr; }
+      det_slot_to_row_cap_ = 0;
+      const size_t new_cap = std::max(total_slots, static_cast<size_t>(512 * Config::kNumExpertsPerTok));
+      if (cudaMalloc(&det_slot_to_row_dev_, new_cap * sizeof(int32_t)) == cudaSuccess && det_slot_to_row_dev_ &&
+          cudaMallocHost(&det_slot_to_row_pin_, new_cap * sizeof(int32_t)) == cudaSuccess && det_slot_to_row_pin_) {
+        det_slot_to_row_cap_ = new_cap;
+      } else {
+        (void)cudaGetLastError();
+        if (det_slot_to_row_dev_) { cudaFree(det_slot_to_row_dev_); det_slot_to_row_dev_ = nullptr; }
+        if (det_slot_to_row_pin_) { cudaFreeHost(det_slot_to_row_pin_); det_slot_to_row_pin_ = nullptr; }
+        det_slot_to_row_cap_ = 0;
+      }
+    }
+    if (det_y_slots_dev_ != nullptr && det_y_slots_cap_ >= need_rows &&
+        det_slot_to_row_dev_ != nullptr && det_slot_to_row_pin_ != nullptr && det_slot_to_row_cap_ >= total_slots) {
+      std::fill(det_slot_to_row_pin_, det_slot_to_row_pin_ + total_slots, -1);
       use_det_slots = true;
     }
   }
@@ -2437,7 +2474,13 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
     const int nt = hot_groups[i].size();
     std::memcpy(tok_ids_pin_ + cursor, hot_groups[i].tok_data(), static_cast<size_t>(nt) * sizeof(int32_t));
     if (use_det_slots) {
-      std::memcpy(tok_slots_pin_ + cursor, hot_groups[i].slot_data(), static_cast<size_t>(nt) * sizeof(int32_t));
+      const int32_t* sdata = hot_groups[i].slot_data();
+      for (int j = 0; j < nt; ++j) {
+        const int row_id = cursor + j;
+        tok_slots_pin_[row_id] = row_id;
+        const int32_t s = sdata[j];
+        if (s >= 0 && static_cast<size_t>(s) < total_slots) det_slot_to_row_pin_[s] = row_id;
+      }
     }
     std::memcpy(tok_weights_pin_ + cursor, hot_groups[i].wt_data(), static_cast<size_t>(nt) * sizeof(float));
     cursor += nt;
@@ -2447,7 +2490,13 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
     const int nt = gpu_cold[i]->size();
     std::memcpy(tok_ids_pin_ + cursor, gpu_cold[i]->tok_data(), static_cast<size_t>(nt) * sizeof(int32_t));
     if (use_det_slots) {
-      std::memcpy(tok_slots_pin_ + cursor, gpu_cold[i]->slot_data(), static_cast<size_t>(nt) * sizeof(int32_t));
+      const int32_t* sdata = gpu_cold[i]->slot_data();
+      for (int j = 0; j < nt; ++j) {
+        const int row_id = cursor + j;
+        tok_slots_pin_[row_id] = row_id;
+        const int32_t s = sdata[j];
+        if (s >= 0 && static_cast<size_t>(s) < total_slots) det_slot_to_row_pin_[s] = row_id;
+      }
     }
     std::memcpy(tok_weights_pin_ + cursor, gpu_cold[i]->wt_data(), static_cast<size_t>(nt) * sizeof(float));
     cursor += nt;
@@ -2457,6 +2506,8 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
                     cudaMemcpyHostToDevice, compute_stream);
     if (use_det_slots) {
       cudaMemcpyAsync(tok_slots_dev_, tok_slots_pin_, static_cast<size_t>(total_pairs) * sizeof(int32_t),
+                      cudaMemcpyHostToDevice, compute_stream);
+      cudaMemcpyAsync(det_slot_to_row_dev_, det_slot_to_row_pin_, total_slots * sizeof(int32_t),
                       cudaMemcpyHostToDevice, compute_stream);
     }
     cudaMemcpyAsync(tok_weights_dev_, tok_weights_pin_, static_cast<size_t>(total_pairs) * sizeof(float),
@@ -2754,7 +2805,7 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
     }
   }
   if (use_det_slots && deferred_gpu_cold_.empty()) {
-    kern::launch_reduce_moe_slots_f32(det_y_slots_dev_, y_accum_dev, M, topk, Config::kDim, compute_stream);
+    kern::launch_reduce_moe_slots_indexed_f32(det_y_slots_dev_, det_slot_to_row_dev_, y_accum_dev, M, topk, Config::kDim, compute_stream);
   }
 
   // Enqueue at most one non-blocking S3-FIFO dynamic VRAM promotion onto the background promo_thread_!
@@ -2983,8 +3034,8 @@ void GpuExpertPool::run_deferred_gpu_cold() {
   }
   cudaStreamSynchronize(h2d_stream_);
   cudaStreamWaitEvent(h2d_stream_, stage_done_[(n - 1) & 1], 0);
-  if (deferred_use_det_slots_ && det_y_slots_dev_ != nullptr) {
-    kern::launch_reduce_moe_slots_f32(det_y_slots_dev_, y_accum_dev, deferred_layer_M_, deferred_topk_, Config::kDim, compute_stream);
+  if (deferred_use_det_slots_ && det_y_slots_dev_ != nullptr && det_slot_to_row_dev_ != nullptr) {
+    kern::launch_reduce_moe_slots_indexed_f32(det_y_slots_dev_, det_slot_to_row_dev_, y_accum_dev, deferred_layer_M_, deferred_topk_, Config::kDim, compute_stream);
   }
   deferred_gpu_cold_.clear();
   deferred_x_dev_ = nullptr;

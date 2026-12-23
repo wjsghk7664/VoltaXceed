@@ -699,13 +699,22 @@ inline int ds41_graph_bucket_for_rows(int R) {
   return Config::kMaxSpecWindow;
 }
 
-// Wave 6A: Fixed CUDA Graph Split-K for decode (`M <= 16`) independent of `total_topk` so context growth
-// (`total_topk = 52 -> 384`) NEVER invalidates or recaptures graphs! Safe even when `total_topk < SK`
-// because `k_csa2_sparse_attn_mqa8_tc_d512` emits `sum_exp = 0.0f` on empty splits and merge skips them.
-inline constexpr int ds41_graph_attn_splitk(int M, int H, bool has_comp) {
+// Wave 6B P0-2: Two-regime fixed CUDA Graph Split-K for decode (`M <= 16`) with at most 2 graph keys
+// across 0..32K context:
+//   - Short context (`total_topk < 192`): cap `sk` at 1 when `base_blocks >= 32` (eliminating `attn_part_o` +
+//     merge overhead on TP=1 `M>=4` and TP=2 `M>=8`) and at 2 otherwise.
+//   - Long context (`total_topk >= 192`): full Volta SM fill up to `has_comp ? 8 : 4`.
+inline constexpr int ds41_graph_attn_splitk(int M, int H, bool has_comp, int total_topk = 512) {
   if (M <= 0 || (H & 7) != 0) return 1;
   const int base_blocks = M * (H >> 3);
   if (base_blocks >= 160) return 1;
+  if (total_topk < 192) {
+    if (base_blocks >= 32) return 1;
+    int sk = 160 / base_blocks;
+    if (sk > 2) sk = 2;
+    if (sk < 1) sk = 1;
+    return sk;
+  }
   int sk = 160 / base_blocks;
   const int cap = has_comp ? 8 : 4;
   if (sk > cap) sk = cap;
@@ -713,14 +722,68 @@ inline constexpr int ds41_graph_attn_splitk(int M, int H, bool has_comp) {
   return sk;
 }
 
-// Wave 6A: Bucket TreeSpark decode trees into `{1, 4, 8, 12, 16}` (primary `{1, 4, 8}` for typical B<=8)
-// using isolated dummy nodes (`parent[u] = -1`) so Master + Worker CUDA Graphs converge in <= 3 shapes.
+// Wave 6A: Bucket TreeSpark decode trees into `{1, 4, 8, 12, 16}` (opt-in via `VXDS_GRAPH_TREE_BUCKET=1`).
+// Wave 6B P0-2: Default OFF (`0`) so exact `M in {1..8}` runs with zero dummy MoE/attention padding waste.
 inline constexpr int ds41_graph_tree_bucket_m(int M) {
   if (M <= 1) return 1;
   if (M <= 4) return 4;
   if (M <= 8) return 8;
   if (M <= 12) return 12;
   return Config::kMaxSpecWindow;
+}
+
+inline bool ds41_graph_tree_bucket_enabled(const char* env_val) {
+  if (env_val != nullptr && *env_val != '\0') return std::atoi(env_val) != 0;
+  return false;
+}
+
+// Wave 6B P1-1: Effective TreeSpark draft block width `B` clamped to `min(req_b, M_budget - 1, 8, pos_rem)`.
+// Eliminates unreachable rows beyond tree depth `M_budget - 1` and keeps `B <= 8` (`NP = 1` lm_head occupancy
+// + VtqAct128 decode path in DSpark MoE).
+inline constexpr int ds41_dspark_tree_eff_block(int req_b, int m_budget, int pos_rem) {
+  if (req_b <= 0 || pos_rem <= 0) return 0;
+  int eff = req_b;
+  if (eff > pos_rem) eff = pos_rem;
+  if (m_budget >= 2) {
+    const int depth_cap = m_budget - 1;
+    if (eff > depth_cap) eff = depth_cap;
+  }
+  if (eff > 8) eff = 8;
+  return eff;
+}
+
+// Wave 6B P1-1: Drafter-only private FP8 `lm_head` (~632 MiB) quantized from target FP16 `lm_head` while
+// keeping target model verification `lm_head` 100% untouched FP16 (`--mode lossless`).
+inline bool ds41_dspark_fp8_head_enabled(const char* env_val, bool has_f16_head, bool already_has_fp8,
+                                         uint64_t free_bytes, uint64_t min_reserve_bytes) {
+  if (!has_f16_head || already_has_fp8) return false;
+  bool enabled = true;
+  if (env_val != nullptr && *env_val != '\0') enabled = (std::atoi(env_val) != 0);
+  if (!enabled) return false;
+  constexpr uint64_t kDsparkFp8HeadNeedBytes = 660ULL << 20;  // 631.9 MiB FP8 W+S + 28 MiB margin
+  return free_bytes >= (min_reserve_bytes + kDsparkFp8HeadNeedBytes);
+}
+
+// Wave 6B P1-2: Per-stage VRAM requirement & eligibility gate for `MB = 1024` Super-Batched MoE inside
+// `run_pp_pipelined_prefill` (512 sub-chunked Attention + 1024 MoE, auto-falling back to 512 if VRAM is tight).
+inline constexpr uint64_t ds41_pp_super_mb_stage_need_bytes(int super_mb, int tp_size, bool strict_det_slots) {
+  const uint64_t m = (super_mb > 0) ? static_cast<uint64_t>(super_mb) : 0ULL;
+  const uint64_t tp = (tp_size > 1) ? static_cast<uint64_t>(tp_size) : 1ULL;
+  // Stage super buffers (d_h4 40K + d_x 10K + d_y 20K + d_pre/post/comb/topk 4K) + x_rot_f16 growth (10K)
+  const uint64_t stage_bufs = m * (84ULL << 10);
+  // Compacted deterministic prefill MoE slots (`total_pairs * 5120 * 4 B`), with 16 MiB slack for TP>1 imbalance.
+  const uint64_t det_slots =
+      strict_det_slots
+          ? ((m * static_cast<uint64_t>(Config::kNumExpertsPerTok) * static_cast<uint64_t>(Config::kDim) * 4ULL) / tp +
+             ((tp > 1ULL) ? (16ULL << 20) : 0ULL))
+          : 0ULL;
+  return stage_bufs + det_slots + (48ULL << 20);
+}
+
+inline constexpr bool ds41_pp_super_mb_vram_eligible(uint64_t stage_free_bytes, int super_mb, int tp_size,
+                                                     int m_tot, bool env_enabled, bool strict_det_slots) {
+  if (!env_enabled || super_mb < 1024 || m_tot < super_mb * 2) return false;
+  return stage_free_bytes >= ds41_pp_super_mb_stage_need_bytes(super_mb, tp_size, strict_det_slots);
 }
 
 // Wave 6A P0-1: Split post-prewarm `overlay_headroom` from `base_reserve` so HotT3/overlay upgrades never
@@ -730,13 +793,13 @@ inline constexpr uint64_t ds41_compute_overlay_usable_vram(uint64_t live_free_by
   return (live_free_bytes > overlay_headroom_bytes) ? (live_free_bytes - overlay_headroom_bytes) : 0ULL;
 }
 
-// Wave 6A P1-2: Default S3-FIFO background promotion policy when `VXDS_S3_PROMO` env is unset.
-// When popularity-sorted static VRAM coverage is already >= 85% (yielding >= 95% runtime VRAM hit rate,
-// e.g. epyc2 GPU 2 with 2,716/3,072 = 88.4% experts), disable dynamic S3-FIFO evictions by default so
-// decode stays 100% deterministic (`det=True`), avoids eviction stalls, and keeps static `d_expert_ptrs` valid.
+// Wave 6A P1-2 + Wave 6B P1-1: Default S3-FIFO background promotion policy when `VXDS_S3_PROMO` env is unset.
+// When popularity-sorted static VRAM coverage is already >= 82% (yielding >= 95% runtime VRAM hit rate,
+// e.g. epyc2 GPU 2 with ~2,646-2,716/3,072 experts even with 632 MiB drafter-only FP8 lm_head), disable dynamic
+// S3-FIFO evictions by default so decode stays 100% deterministic (`det=True`) and keeps static `d_expert_ptrs` valid.
 inline constexpr bool ds41_default_s3_promo_enabled(int vram_slots, int total_experts, bool has_popularity_order) {
   if (total_experts <= 0 || vram_slots <= 0 || vram_slots >= total_experts) return false;
-  if (has_popularity_order && static_cast<uint64_t>(vram_slots) * 100ULL >= static_cast<uint64_t>(total_experts) * 85ULL) {
+  if (has_popularity_order && static_cast<uint64_t>(vram_slots) * 100ULL >= static_cast<uint64_t>(total_experts) * 82ULL) {
     return false;
   }
   return true;
