@@ -2555,7 +2555,11 @@ struct Session {
     cudaError_t e = cudaMallocHost(&h_stage, bytes);
     if (e != cudaSuccess) {
       stage_cap_rows = 0;
-      throw std::runtime_error(std::string("dflash2: cudaMallocHost failed: ") + cudaGetErrorString(e));
+      if (e == cudaErrorMemoryAllocation) {
+        (void)cudaGetLastError();
+        vx::fail_resource(-1, "dflash2: cudaMallocHost failed: {}", cudaGetErrorString(e));
+      }
+      vx::fail_device(draft_device, "dflash2: cudaMallocHost failed: {}", cudaGetErrorString(e));
     }
   }
 

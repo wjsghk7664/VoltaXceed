@@ -39,6 +39,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/error.h"
 #include "core/ggml_types.h"
 #include "platform/platform.h"
 #include "quant/dequant.h"
@@ -550,13 +551,31 @@ inline bool parse_d2_config_json(const std::string& model_dir, D2Config& out) {
   return true;
 }
 
-#define D2_CK(call)                                                                                     \
-  do {                                                                                                  \
-    cudaError_t _e = (call);                                                                            \
-    if (_e != cudaSuccess) {                                                                            \
-      std::fprintf(stderr, "dflash2 CUDA error %s:%d: %s\n", __FILE__, __LINE__, cudaGetErrorString(_e)); \
-      throw std::runtime_error(std::string("dflash2 CUDA error: ") + cudaGetErrorString(_e));           \
-    }                                                                                                   \
+inline constexpr const char* d2_file_basename(const char* path) noexcept {
+  if (!path) return "";
+  const char* base = path;
+  for (const char* p = path; *p != '\0'; ++p) {
+    if (*p == '/' || *p == '\\') base = p + 1;
+  }
+  return base;
+}
+
+#define D2_CK(call)                                                                                                  \
+  do {                                                                                                               \
+    const cudaError_t d2_e_ = (call);                                                                                \
+    if (d2_e_ != cudaSuccess) {                                                                                      \
+      const char* d2_file_ = ::vx::spec::dflash2::d2_file_basename(__FILE__);                                        \
+      std::fprintf(stderr, "dflash2 CUDA error %s:%d: %s\n", d2_file_, __LINE__, cudaGetErrorString(d2_e_));         \
+      if (d2_e_ == cudaErrorMemoryAllocation) {                                                                      \
+        (void)cudaGetLastError();                                                                                    \
+        ::vx::fail_resource(-1, "dflash2 CUDA {} at {}:{}: {}", #call, d2_file_, __LINE__,                           \
+                            cudaGetErrorString(d2_e_));                                                              \
+      }                                                                                                              \
+      int d2_dev_ = -1;                                                                                              \
+      if (cudaGetDevice(&d2_dev_) != cudaSuccess) d2_dev_ = -1;                                                      \
+      ::vx::fail_device(d2_dev_, "dflash2 CUDA {} at {}:{}: {}", #call, d2_file_, __LINE__,                          \
+                        cudaGetErrorString(d2_e_));                                                                  \
+    }                                                                                                                \
   } while (0)
 
 // ---- Dynamic cuBLAS loader (no static link dependency) ---------------------------------------------------------------
@@ -6234,6 +6253,9 @@ class DFlash2Engine {
   cudaGraphExec_t peer_graph_exec[17] = {};
   cudaGraphExec_t ingest_graph_exec[kMaxBatchReqs][17] = {};
   std::map<int, cudaGraphExec_t> batch_graph_exec;
+  bool graph_disabled[17] = {};
+  bool ingest_graph_disabled[kMaxBatchReqs][17] = {};
+  std::map<int, bool> batch_graph_disabled;
   bool use_zfull = false;
   bool zfull_explicit = false;
   float sel_prob_cap_mult = 0.0f;
@@ -6356,16 +6378,19 @@ class DFlash2Engine {
     cudaSetDevice(dev);
     for (int b = 0; b <= 16; ++b) {
       if (graph_exec[b]) { cudaGraphExecDestroy(graph_exec[b]); graph_exec[b] = nullptr; }
+      graph_disabled[b] = false;
     }
     for (int sl = 0; sl < kMaxBatchReqs; ++sl) {
       for (int b = 0; b <= 16; ++b) {
         if (ingest_graph_exec[sl][b]) { cudaGraphExecDestroy(ingest_graph_exec[sl][b]); ingest_graph_exec[sl][b] = nullptr; }
+        ingest_graph_disabled[sl][b] = false;
       }
     }
     for (auto& [k, g] : batch_graph_exec) {
       if (g) cudaGraphExecDestroy(g);
     }
     batch_graph_exec.clear();
+    batch_graph_disabled.clear();
     if (st) { (void)cudaStreamSynchronize(st); }
     if (handle && cublas.destroy_fn) { cublas.destroy_fn(handle); handle = nullptr; }
     if (cublas_ws) { cudaFree(cublas_ws); cublas_ws = nullptr; cublas_ws_bytes = 0; }
@@ -6633,11 +6658,13 @@ class DFlash2Engine {
     for (int b = 0; b <= 16; ++b) {
       if (graph_exec[b]) { cudaGraphExecDestroy(graph_exec[b]); graph_exec[b] = nullptr; }
       if (peer_graph_exec[b]) { cudaGraphExecDestroy(peer_graph_exec[b]); peer_graph_exec[b] = nullptr; }
+      graph_disabled[b] = false;
     }
     for (auto& [k, g] : batch_graph_exec) {
       if (g) cudaGraphExecDestroy(g);
     }
     batch_graph_exec.clear();
+    batch_graph_disabled.clear();
     const size_t need = static_cast<size_t>((kVocab + 31) / 32);
     std::vector<uint32_t> padded;
     if (bits && n_words > 0) {
@@ -7482,13 +7509,27 @@ class DFlash2Engine {
         const int gkey = (1 << 20) | (nb << 10) | (B << 5) | M_per;
         cudaGraph_t g = nullptr;
         cudaGraphExec_t ge = nullptr;
-        D2_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
         try {
+          D2_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
           enqueue_batch_standalone_body(nb, B, R_tot, M_per, M_tot);
           D2_CK(cudaStreamEndCapture(st, &g));
           D2_CK(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
           cudaGraphDestroy(g);
           g = nullptr;
+        } catch (const vx::ResourceExhaustedError& ex) {
+          cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+          if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
+            cudaGraph_t abandon = nullptr;
+            (void)cudaStreamEndCapture(st, &abandon);
+            if (abandon) cudaGraphDestroy(abandon);
+          }
+          (void)cudaGetLastError();
+          if (g) cudaGraphDestroy(g);
+          if (ge) cudaGraphExecDestroy(ge);
+          batch_graph_disabled[gkey] = true;
+          std::fprintf(stderr, "dflash2: [WARN] skipping batch graph pre-capture at nb=%d (%s); will run eager on demand\n",
+                       nb, ex.what());
+          break;
         } catch (...) {
           cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
           if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
@@ -7496,6 +7537,7 @@ class DFlash2Engine {
             (void)cudaStreamEndCapture(st, &abandon);
             if (abandon) cudaGraphDestroy(abandon);
           }
+          (void)cudaGetLastError();
           if (g) cudaGraphDestroy(g);
           if (ge) cudaGraphExecDestroy(ge);
           throw;
@@ -8044,19 +8086,32 @@ class DFlash2Engine {
   }
 
   void launch_ingest_chunk_graphed(int chunk, int slot) {
-    if (slot >= 0 && slot < kMaxBatchReqs && chunk >= 1 && chunk <= 16) {
+    if (slot >= 0 && slot < kMaxBatchReqs && chunk >= 1 && chunk <= 16 && !ingest_graph_disabled[slot][chunk]) {
       cudaGraphExec_t& ge = ingest_graph_exec[slot][chunk];
       if (!ge) {
         enqueue_ingest_body(chunk, slot);
         D2_CK(cudaStreamSynchronize(st));
         cudaGraph_t g = nullptr;
-        D2_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
         try {
+          D2_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
           enqueue_ingest_body(chunk, slot);
           D2_CK(cudaStreamEndCapture(st, &g));
           D2_CK(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
           cudaGraphDestroy(g);
           g = nullptr;
+        } catch (const vx::ResourceExhaustedError& ex) {
+          cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+          if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
+            cudaGraph_t abandoned = nullptr;
+            (void)cudaStreamEndCapture(st, &abandoned);
+            if (abandoned) cudaGraphDestroy(abandoned);
+          }
+          (void)cudaGetLastError();
+          if (g) cudaGraphDestroy(g);
+          if (ge) { cudaGraphExecDestroy(ge); ge = nullptr; }
+          ingest_graph_disabled[slot][chunk] = true;
+          std::fprintf(stderr, "dflash2: [WARN] ingest graph capture OOM (slot=%d chunk=%d: %s); falling back to eager\n",
+                       slot, chunk, ex.what());
         } catch (...) {
           cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
           if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
@@ -8066,6 +8121,7 @@ class DFlash2Engine {
           }
           (void)cudaGetLastError();
           if (g) cudaGraphDestroy(g);
+          if (ge) { cudaGraphExecDestroy(ge); ge = nullptr; }
           throw;
         }
       } else {
@@ -8681,17 +8737,36 @@ class DFlash2Engine {
       }
     }
 
+    if (graph_disabled[B]) {
+      enqueue_draft_body(B, true);
+      if (sync_after) D2_CK(cudaStreamSynchronize(st));
+      return;
+    }
+
     if (!graph_exec[B]) {
       enqueue_draft_body(B, true);
       D2_CK(cudaStreamSynchronize(st));
       cudaGraph_t g = nullptr;
-      D2_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
       try {
+        D2_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
         enqueue_draft_body(B, true);
         D2_CK(cudaStreamEndCapture(st, &g));
         D2_CK(cudaGraphInstantiate(&graph_exec[B], g, nullptr, nullptr, 0));
         cudaGraphDestroy(g);
         g = nullptr;
+      } catch (const vx::ResourceExhaustedError& ex) {
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
+          cudaGraph_t abandoned = nullptr;
+          (void)cudaStreamEndCapture(st, &abandoned);
+          if (abandoned) cudaGraphDestroy(abandoned);
+        }
+        (void)cudaGetLastError();
+        if (g) cudaGraphDestroy(g);
+        if (graph_exec[B]) { cudaGraphExecDestroy(graph_exec[B]); graph_exec[B] = nullptr; }
+        graph_disabled[B] = true;
+        std::fprintf(stderr, "dflash2: [WARN] draft graph capture OOM (B=%d: %s); falling back to eager\n",
+                     B, ex.what());
       } catch (...) {
         cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
@@ -8701,6 +8776,7 @@ class DFlash2Engine {
         }
         (void)cudaGetLastError();
         if (g) cudaGraphDestroy(g);
+        if (graph_exec[B]) { cudaGraphExecDestroy(graph_exec[B]); graph_exec[B] = nullptr; }
         throw;
       }
     } else {
@@ -8888,18 +8964,31 @@ class DFlash2Engine {
       }
     };
 
-    if (B >= 3 && B <= 16) {
+    if (B >= 3 && B <= 16 && !graph_disabled[B]) {
       if (!graph_exec[B]) {
         enqueue_draft_body(B, true);
         D2_CK(cudaStreamSynchronize(st));
         cudaGraph_t g = nullptr;
-        D2_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
         try {
+          D2_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
           enqueue_draft_body(B, true);
           D2_CK(cudaStreamEndCapture(st, &g));
           D2_CK(cudaGraphInstantiate(&graph_exec[B], g, nullptr, nullptr, 0));
           cudaGraphDestroy(g);
           g = nullptr;
+        } catch (const vx::ResourceExhaustedError& ex) {
+          cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+          if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
+            cudaGraph_t abandoned = nullptr;
+            (void)cudaStreamEndCapture(st, &abandoned);
+            if (abandoned) cudaGraphDestroy(abandoned);
+          }
+          (void)cudaGetLastError();
+          if (g) cudaGraphDestroy(g);
+          if (graph_exec[B]) { cudaGraphExecDestroy(graph_exec[B]); graph_exec[B] = nullptr; }
+          graph_disabled[B] = true;
+          std::fprintf(stderr, "dflash2: [WARN] DMTP draft graph capture OOM (B=%d: %s); falling back to eager\n",
+                       B, ex.what());
         } catch (...) {
           cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
           if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
@@ -8909,6 +8998,7 @@ class DFlash2Engine {
           }
           (void)cudaGetLastError();
           if (g) cudaGraphDestroy(g);
+          if (graph_exec[B]) { cudaGraphExecDestroy(graph_exec[B]); graph_exec[B] = nullptr; }
           throw;
         }
         if (out_topi) {
@@ -9188,35 +9278,53 @@ class DFlash2Engine {
     D2_CK(cudaMemcpyAsync(d_bctrl, h_bctrl, sizeof(D2BatchCtrl), cudaMemcpyHostToDevice, st));
 
     const int gkey = (n_batch << 10) | (B << 5) | M_score;
-    auto it = batch_graph_exec.find(gkey);
-    if (it == batch_graph_exec.end() || !it->second) {
+    if (batch_graph_disabled[gkey]) {
       enqueue_draft_batch_body(n_batch, B, M_score);
       D2_CK(cudaStreamSynchronize(st));
-      cudaGraph_t g = nullptr;
-      cudaGraphExec_t ge = nullptr;
-      D2_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
-      try {
-        enqueue_draft_batch_body(n_batch, B, M_score);
-        D2_CK(cudaStreamEndCapture(st, &g));
-        D2_CK(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
-        cudaGraphDestroy(g);
-        g = nullptr;
-        batch_graph_exec[gkey] = ge;
-      } catch (...) {
-        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
-          cudaGraph_t abandoned = nullptr;
-          (void)cudaStreamEndCapture(st, &abandoned);
-          if (abandoned) cudaGraphDestroy(abandoned);
-        }
-        (void)cudaGetLastError();
-        if (g) cudaGraphDestroy(g);
-        if (ge) cudaGraphExecDestroy(ge);
-        throw;
-      }
     } else {
-      D2_CK(cudaGraphLaunch(it->second, st));
-      D2_CK(cudaStreamSynchronize(st));
+      auto it = batch_graph_exec.find(gkey);
+      if (it == batch_graph_exec.end() || !it->second) {
+        enqueue_draft_batch_body(n_batch, B, M_score);
+        D2_CK(cudaStreamSynchronize(st));
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t ge = nullptr;
+        try {
+          D2_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
+          enqueue_draft_batch_body(n_batch, B, M_score);
+          D2_CK(cudaStreamEndCapture(st, &g));
+          D2_CK(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
+          cudaGraphDestroy(g);
+          g = nullptr;
+          batch_graph_exec[gkey] = ge;
+        } catch (const vx::ResourceExhaustedError& ex) {
+          cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+          if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
+            cudaGraph_t abandoned = nullptr;
+            (void)cudaStreamEndCapture(st, &abandoned);
+            if (abandoned) cudaGraphDestroy(abandoned);
+          }
+          (void)cudaGetLastError();
+          if (g) cudaGraphDestroy(g);
+          if (ge) cudaGraphExecDestroy(ge);
+          batch_graph_disabled[gkey] = true;
+          std::fprintf(stderr, "dflash2: [WARN] batch DMTP graph capture OOM (nb=%d B=%d: %s); falling back to eager\n",
+                       n_batch, B, ex.what());
+        } catch (...) {
+          cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+          if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
+            cudaGraph_t abandoned = nullptr;
+            (void)cudaStreamEndCapture(st, &abandoned);
+            if (abandoned) cudaGraphDestroy(abandoned);
+          }
+          (void)cudaGetLastError();
+          if (g) cudaGraphDestroy(g);
+          if (ge) cudaGraphExecDestroy(ge);
+          throw;
+        }
+      } else {
+        D2_CK(cudaGraphLaunch(it->second, st));
+        D2_CK(cudaStreamSynchronize(st));
+      }
     }
 
     for (int b = 0; b < n_batch; ++b) {
@@ -9446,35 +9554,53 @@ class DFlash2Engine {
 
     if (B >= 2 && B <= 16) {
       const int gkey = (1 << 20) | (n_batch << 10) | (B << 5) | M_per;
-      auto it = batch_graph_exec.find(gkey);
-      if (it == batch_graph_exec.end() || !it->second) {
+      if (batch_graph_disabled[gkey]) {
         enqueue_batch_standalone_body(n_batch, B, R_tot, M_per, M_tot);
         D2_CK(cudaStreamSynchronize(st));
-        cudaGraph_t g = nullptr;
-        cudaGraphExec_t ge = nullptr;
-        D2_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
-        try {
-          enqueue_batch_standalone_body(n_batch, B, R_tot, M_per, M_tot);
-          D2_CK(cudaStreamEndCapture(st, &g));
-          D2_CK(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
-          cudaGraphDestroy(g);
-          g = nullptr;
-          batch_graph_exec[gkey] = ge;
-        } catch (...) {
-          cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-          if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
-            cudaGraph_t abandoned = nullptr;
-            (void)cudaStreamEndCapture(st, &abandoned);
-            if (abandoned) cudaGraphDestroy(abandoned);
-          }
-          (void)cudaGetLastError();
-          if (g) cudaGraphDestroy(g);
-          if (ge) cudaGraphExecDestroy(ge);
-          throw;
-        }
       } else {
-        D2_CK(cudaGraphLaunch(it->second, st));
-        D2_CK(cudaStreamSynchronize(st));
+        auto it = batch_graph_exec.find(gkey);
+        if (it == batch_graph_exec.end() || !it->second) {
+          enqueue_batch_standalone_body(n_batch, B, R_tot, M_per, M_tot);
+          D2_CK(cudaStreamSynchronize(st));
+          cudaGraph_t g = nullptr;
+          cudaGraphExec_t ge = nullptr;
+          try {
+            D2_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
+            enqueue_batch_standalone_body(n_batch, B, R_tot, M_per, M_tot);
+            D2_CK(cudaStreamEndCapture(st, &g));
+            D2_CK(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
+            cudaGraphDestroy(g);
+            g = nullptr;
+            batch_graph_exec[gkey] = ge;
+          } catch (const vx::ResourceExhaustedError& ex) {
+            cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
+              cudaGraph_t abandoned = nullptr;
+              (void)cudaStreamEndCapture(st, &abandoned);
+              if (abandoned) cudaGraphDestroy(abandoned);
+            }
+            (void)cudaGetLastError();
+            if (g) cudaGraphDestroy(g);
+            if (ge) cudaGraphExecDestroy(ge);
+            batch_graph_disabled[gkey] = true;
+            std::fprintf(stderr, "dflash2: [WARN] batch standalone graph capture OOM (nb=%d B=%d: %s); falling back to eager\n",
+                         n_batch, B, ex.what());
+          } catch (...) {
+            cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
+              cudaGraph_t abandoned = nullptr;
+              (void)cudaStreamEndCapture(st, &abandoned);
+              if (abandoned) cudaGraphDestroy(abandoned);
+            }
+            (void)cudaGetLastError();
+            if (g) cudaGraphDestroy(g);
+            if (ge) cudaGraphExecDestroy(ge);
+            throw;
+          }
+        } else {
+          D2_CK(cudaGraphLaunch(it->second, st));
+          D2_CK(cudaStreamSynchronize(st));
+        }
       }
     } else {
       enqueue_batch_standalone_body(n_batch, B, R_tot, M_per, M_tot);
@@ -9539,33 +9665,56 @@ class DFlash2Engine {
 
     if (B >= 2 && B <= 16) {
       const int gkey = (1 << 20) | (n_batch << 10) | (B << 5) | M_per;
-      auto it = batch_graph_exec.find(gkey);
-      if (it == batch_graph_exec.end() || !it->second) {
-        cudaGraph_t g = nullptr;
-        cudaGraphExec_t ge = nullptr;
-        D2_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
-        try {
-          enqueue_batch_standalone_body(n_batch, B, R_tot, M_per, M_tot);
-          D2_CK(cudaStreamEndCapture(st, &g));
-          D2_CK(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
-          cudaGraphDestroy(g);
-          g = nullptr;
-          batch_graph_exec[gkey] = ge;
-        } catch (...) {
-          cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-          if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
-            cudaGraph_t abandoned = nullptr;
-            (void)cudaStreamEndCapture(st, &abandoned);
-            if (abandoned) cudaGraphDestroy(abandoned);
-          }
-          (void)cudaGetLastError();
-          if (g) cudaGraphDestroy(g);
-          if (ge) cudaGraphExecDestroy(ge);
-          throw;
-        }
-        D2_CK(cudaGraphLaunch(ge, st));
+      if (batch_graph_disabled[gkey]) {
+        enqueue_batch_standalone_body(n_batch, B, R_tot, M_per, M_tot);
       } else {
-        D2_CK(cudaGraphLaunch(it->second, st));
+        auto it = batch_graph_exec.find(gkey);
+        if (it == batch_graph_exec.end() || !it->second) {
+          cudaGraph_t g = nullptr;
+          cudaGraphExec_t ge = nullptr;
+          bool fell_back_eager = false;
+          try {
+            D2_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
+            enqueue_batch_standalone_body(n_batch, B, R_tot, M_per, M_tot);
+            D2_CK(cudaStreamEndCapture(st, &g));
+            D2_CK(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
+            cudaGraphDestroy(g);
+            g = nullptr;
+            batch_graph_exec[gkey] = ge;
+          } catch (const vx::ResourceExhaustedError& ex) {
+            cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
+              cudaGraph_t abandoned = nullptr;
+              (void)cudaStreamEndCapture(st, &abandoned);
+              if (abandoned) cudaGraphDestroy(abandoned);
+            }
+            (void)cudaGetLastError();
+            if (g) cudaGraphDestroy(g);
+            if (ge) cudaGraphExecDestroy(ge);
+            batch_graph_disabled[gkey] = true;
+            fell_back_eager = true;
+            std::fprintf(stderr, "dflash2: [WARN] batch lookahead graph capture OOM (nb=%d B=%d: %s); falling back to eager\n",
+                         n_batch, B, ex.what());
+          } catch (...) {
+            cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
+              cudaGraph_t abandoned = nullptr;
+              (void)cudaStreamEndCapture(st, &abandoned);
+              if (abandoned) cudaGraphDestroy(abandoned);
+            }
+            (void)cudaGetLastError();
+            if (g) cudaGraphDestroy(g);
+            if (ge) cudaGraphExecDestroy(ge);
+            throw;
+          }
+          if (fell_back_eager) {
+            enqueue_batch_standalone_body(n_batch, B, R_tot, M_per, M_tot);
+          } else {
+            D2_CK(cudaGraphLaunch(ge, st));
+          }
+        } else {
+          D2_CK(cudaGraphLaunch(it->second, st));
+        }
       }
     } else {
       enqueue_batch_standalone_body(n_batch, B, R_tot, M_per, M_tot);

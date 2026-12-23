@@ -1284,6 +1284,10 @@ void Scheduler::loop() {
             handle_tick_error(true, re.slot, re.http_status > 0 ? re.http_status : 400, re.what());
             er->ok = false;
             er->err = re.what();
+          } catch (const std::bad_alloc& ba) {
+            handle_tick_error(true, -1, 503, ba.what());
+            er->ok = false;
+            er->err = ba.what();
           } catch (const std::exception& e) {
             handle_tick_error(false, -1, 503, e.what());
             er->ok = false;

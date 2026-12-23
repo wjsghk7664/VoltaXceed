@@ -1743,6 +1743,8 @@ int main() try {
             bi.max_context = 2048;
             bi.max_rows = 8;
             bi.mode = "default";
+            bi.embeddings = true;
+            bi.n_embd = 2;
           }
           const vx::serve::BackendInfo& info() const override { return bi; }
           int open() override { return 0; }
@@ -1757,13 +1759,25 @@ int main() try {
             if (m == 1) vx::fail_request(items[0].slot, "request parameter rejected");
             if (m == 2) vx::fail_resource(items[0].slot, "temporary resource exhaustion");
             if (m == 3) vx::fail_device(0, "simulated sticky device fault");
+            if (m == 4) vx::fail_resource(-1, "CUDA cudaGraphInstantiateWithFlags: out of memory");
             for (auto& it : items) {
               it.logits.assign(static_cast<size_t>(bi.n_vocab), 0.0f);
               it.logits[65] = 10.0f;
             }
           }
+          std::atomic<int> decode_mode{0};
+          std::atomic<int> embed_mode{0};
           void decode(std::vector<vx::serve::DecodeItem>& items) override {
+            const int dm = decode_mode.exchange(0);
+            if (dm == 1) vx::fail_resource(-1, "dflash2 CUDA cudaGraphInstantiate: out of memory");
             for (auto& it : items) it.out = {bi.eos[0]};
+          }
+          bool compute_embedding(const std::vector<int32_t>&, std::vector<float>& out_vec, std::string&) override {
+            const int em = embed_mode.exchange(0);
+            if (em == 1) vx::fail_resource(-1, "embed CUDA out of memory");
+            if (em == 2) throw std::bad_alloc();
+            out_vec = {1.0f, 0.0f};
+            return true;
           }
           vx::serve::BackendStats stats() const override { return {}; }
         };
@@ -1871,6 +1885,36 @@ int main() try {
         check(fapi.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":2})").reply.status == 503);
         check(!fsched.backend_faulted());
         check(fapi.health().status == 200);
+        check(fapi.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":2})").reply.status == 200);
+
+        // Unslotted ResourceExhaustedError (-1) from VX_CK/D2_CK during prefill or decode must never latch backend_faulted_
+        tfb.mode.store(4);
+        check(fapi.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":2})").reply.status == 503);
+        check(!fsched.backend_faulted());
+        check(fapi.health().status == 200);
+        check(fapi.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":2})").reply.status == 200);
+
+        tfb.decode_mode.store(1);
+        check(fapi.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":2})").reply.status == 503);
+        check(!fsched.backend_faulted());
+        check(fapi.health().status == 200);
+        check(fapi.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":2})").reply.status == 200);
+
+        // Embedding OOM (ResourceExhaustedError and std::bad_alloc) must never latch backend_faulted_
+        tfb.embed_mode.store(1);
+        const auto emb_oom1 = fapi.embeddings(R"({"input":"hi"})");
+        check(tfb.embed_mode.load() == 0);
+        check(emb_oom1.status == 500 || emb_oom1.status == 503);
+        check(!fsched.backend_faulted());
+        check(fapi.health().status == 200);
+
+        tfb.embed_mode.store(2);
+        const auto emb_oom2 = fapi.embeddings(R"({"input":"hi"})");
+        check(tfb.embed_mode.load() == 0);
+        check(emb_oom2.status == 500 || emb_oom2.status == 503);
+        check(!fsched.backend_faulted());
+        check(fapi.health().status == 200);
+        check(fapi.embeddings(R"({"input":"hi"})").status == 200);
         check(fapi.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":2})").reply.status == 200);
 
         tfb.mode.store(3);

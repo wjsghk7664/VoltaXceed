@@ -1135,7 +1135,16 @@ struct Prefiller::Impl {
       const exec::WindowHeader mh{S, 0, 0, 0};
       VX_CK(cudaMemcpy(mtp_hdr, &mh, sizeof(mh), cudaMemcpyHostToDevice));
       // Read the row from mapped host memory so H2D on cs does not wait behind the expert copies on the copy engine
-      VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&mtp_xemb_h), embd_stride, cudaHostAllocMapped | cudaHostAllocPortable));
+      {
+        const cudaError_t ha_e =
+            cudaHostAlloc(reinterpret_cast<void**>(&mtp_xemb_h), embd_stride, cudaHostAllocMapped | cudaHostAllocPortable);
+        if (ha_e != cudaSuccess) {
+          (void)cudaGetLastError();
+          if (ha_e == cudaErrorMemoryAllocation)
+            throw PfWorkspaceOom("prefill workspace: out of mapped host memory for mtp_xemb_h");
+          VX_CK_ALLOC(ha_e);
+        }
+      }
       VX_CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&mtp_xemb), mtp_xemb_h, 0));
       VX_CK(cudaEventCreateWithFlags(&mtp_xemb_ev, cudaEventDisableTiming));
       VX_CK(cudaEventRecord(mtp_xemb_ev, cs));
@@ -5449,6 +5458,7 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
     if (e.D.max_blocks <= e.D.ix_top_blocks || free_b < (300ULL << 20)) cfg.idx_tc = false;
   }
   const int min_c = (tpep_stage || e.prefill_reserve_bytes == 0) ? 128 : kPfMinChunk;
+  const int oom_min_c = 128;
   const bool offload_shrink_sub_first = !tpep_stage && (e.n_ram > 0 || source != nullptr);
   if (!tpep_stage) {
     const bool d2_tap = e.last_stage && ::vx::spec::dflash2::enabled() && !::vx::spec::dflash2::tap_dump_enabled();
@@ -5465,16 +5475,14 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
       break;
     } catch (const PfWorkspaceOom&) {
       PfConfig next = cfg;
-      if (!pf_smaller_workspace(next, e.cfg.max_context, min_c, offload_shrink_sub_first)) {
+      if (!pf_smaller_workspace(next, e.cfg.max_context, oom_min_c, offload_shrink_sub_first)) {
         std::fprintf(stderr, "prefill workspace fallback: nothing fits (chunk %d, %d stream buffer(s)); this request fails, the engine stays up\n",
                      std::min(cfg.chunk, e.cfg.max_context), cfg.bufs);
         throw;
       }
       next.sub = std::min(next.sub, next.chunk);
-      if (tpep_stage || e.prefill_reserve_bytes == 0) {
-        next.sel_rows = std::min(next.sel_rows, next.sub);
-        if (next.chunk <= 256) next.idx_tc = false;
-      }
+      next.sel_rows = std::min(next.sel_rows, next.sub);
+      if (next.chunk <= 256) next.idx_tc = false;
       std::fprintf(stderr, "prefill workspace fallback: out of memory at chunk %d sub %d with %d stream buffer(s); retrying at chunk %d sub %d with %d\n",
                    std::min(cfg.chunk, e.cfg.max_context), std::min(cfg.sub, std::min(cfg.chunk, e.cfg.max_context)), cfg.bufs,
                    std::min(next.chunk, e.cfg.max_context), std::min(next.sub, std::min(next.chunk, e.cfg.max_context)), next.bufs);

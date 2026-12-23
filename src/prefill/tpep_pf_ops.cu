@@ -4906,7 +4906,7 @@ void pf_tpep_split_t64_to_t32(PfGemmArgs& a, dim3& grid, cudaStream_t s) {
         fail("prefill tp_ep: t64->t32 split scratch under-allocated mid-pass on dev {} (need={}, cap={}); ensure prewarm ran",
              dev, need, S.cap);
       }
-      if (!S.ntiles32) VX_CK(cudaMalloc(&S.ntiles32, 8 * sizeof(int32_t)));
+      if (!S.ntiles32) VX_CK_ALLOC(cudaMalloc(&S.ntiles32, 8 * sizeof(int32_t)));
       if (S.cap < need) {
         if (S.tiles32) {
           pf_tpep_sync_before_free(s);
@@ -4914,7 +4914,7 @@ void pf_tpep_split_t64_to_t32(PfGemmArgs& a, dim3& grid, cudaStream_t s) {
           S.tiles32 = nullptr;
           S.cap = 0;
         }
-        VX_CK(cudaMalloc(&S.tiles32, static_cast<size_t>(need) * sizeof(PfTile)));
+        VX_CK_ALLOC(cudaMalloc(&S.tiles32, static_cast<size_t>(need) * sizeof(PfTile)));
         S.cap = need;
       }
     }

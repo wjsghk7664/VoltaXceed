@@ -249,11 +249,11 @@ struct LsaDevState {
       dev = -1;
     };
     try {
-      VX_CK(cudaMalloc(&mu, static_cast<size_t>(kLsaMaxLayers) * kLsaMaxSb * 128 * sizeof(float)));
-      VX_CK(cudaMalloc(&rad, static_cast<size_t>(kLsaMaxLayers) * kLsaMaxSb * sizeof(float)));
-      VX_CK(cudaMalloc(&built_nc, static_cast<size_t>(kLsaMaxLayers) * 2 * sizeof(int32_t)));
-      VX_CK(cudaMalloc(&keep_mask, static_cast<size_t>(kLsaMaxGroups) * kLsaMaxSb * sizeof(uint8_t)));
-      VX_CK(cudaMalloc(&stats, 4 * sizeof(unsigned long long)));
+      VX_CK_ALLOC(cudaMalloc(&mu, static_cast<size_t>(kLsaMaxLayers) * kLsaMaxSb * 128 * sizeof(float)));
+      VX_CK_ALLOC(cudaMalloc(&rad, static_cast<size_t>(kLsaMaxLayers) * kLsaMaxSb * sizeof(float)));
+      VX_CK_ALLOC(cudaMalloc(&built_nc, static_cast<size_t>(kLsaMaxLayers) * 2 * sizeof(int32_t)));
+      VX_CK_ALLOC(cudaMalloc(&keep_mask, static_cast<size_t>(kLsaMaxGroups) * kLsaMaxSb * sizeof(uint8_t)));
+      VX_CK_ALLOC(cudaMalloc(&stats, 4 * sizeof(unsigned long long)));
       VX_CK(cudaMemset(built_nc, 0, static_cast<size_t>(kLsaMaxLayers) * 2 * sizeof(int32_t)));
       VX_CK(cudaMemset(keep_mask, 1, static_cast<size_t>(kLsaMaxGroups) * kLsaMaxSb * sizeof(uint8_t)));
       VX_CK(cudaMemset(stats, 0, 4 * sizeof(unsigned long long)));
