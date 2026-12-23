@@ -11415,8 +11415,12 @@ void test_v040_usability_suite() {
                   html.find("function commitEditStreamResult(") != std::string::npos &&
                   html.find("if (editingState) renderEditBanner();") != std::string::npos &&
                   html.find("const keepMissingExplicit = Boolean(userSelectedModelId && !hasPrevInCat);") != std::string::npos &&
-                  html.find("imgSig(pendingImages) === sentImagesSig") != std::string::npos,
-              "codex-r5 WebUI: non-destructive edit commit, sessionId cancel, renderEditBanner, explicit model pin & image draftEpoch present");
+                  html.find("imgSig(pendingImages) === sentImagesSig") != std::string::npos &&
+                  html.find("const canceledEditSessions = new Set();") != std::string::npos &&
+                  html.find("id=\"storageBanner\"") != std::string::npos &&
+                  html.find("reason: \"storage_full\"") != std::string::npos &&
+                  html.find("if (editCommit){\n      if (!cleanComplete){") != std::string::npos,
+              "codex-r6 WebUI: edit cleanComplete, clone-first storage_full, canceledEditSessions & dedicated storageBanner present");
         check(html.find("rIdx === nextIdx && rIdx === live.messages.length - 1") != std::string::npos,
               "codex-r3 P0-4: WebUI Regenerate refuses retroactive overwrite when follow-up turns exist");
         check(html.find("let loadedModel = targetId;") != std::string::npos &&
@@ -11701,6 +11705,136 @@ void test_v040_usability_suite() {
     }
 
     fs::remove_all(r5base, ec);
+  }
+
+  // 12. Codex Round 6 regression suite:
+  //     - P0-3: Structural JSON parsing for DS41 `config.json` (rejects `qwen3_moe` + `"_name_or_path":"D:/models/ds41"` and `deepseek_v3`)
+  //     - P0-4: Corrupt/empty `config.json` alongside DS41 `manifest.json` + valid index registers in `rejected_ds41` before alias fallback
+  //     - P0-5: Unconditional root-label prefix protection for single AND split files when `./models` disappears
+  //     - P1-2: Valid runnable `core.vxds` stays discoverable in Router even with incomplete raw SafeTensors while `vx rm` refuses deletion safely
+  {
+    const fs::path r6base = fs::temp_directory_path() / "vx_r6_regressions";
+    std::error_code ec;
+    fs::remove_all(r6base, ec);
+
+    // 12a. R6 P0-3: Co-located `qwen3_moe` with `_name_or_path: "D:/models/ds41"` AND `deepseek_v3` config.json
+    //      MUST NOT be treated as DS41-owned raw SafeTensors!
+    {
+      const fs::path cache = r6base / "p03_cache";
+      const fs::path d_qwen = cache / "ds_qwen_path";
+      const fs::path d_v3 = cache / "ds_v3_coloc";
+      fs::create_directories(d_qwen, ec);
+      fs::create_directories(d_v3, ec);
+
+      { std::ofstream f(d_qwen / "core.vxds"); f << "vxds-core"; }
+      { std::ofstream f(d_qwen / "manifest.json"); f << R"({"format":"deepseek_v41","version":1})"; }
+      { std::ofstream f(d_qwen / "config.json"); f << R"({"model_type":"qwen3_moe","_name_or_path":"D:/models/ds41"})"; }
+      { std::ofstream f(d_qwen / "model.safetensors"); f << "qwen-weights"; }
+      { std::ofstream f(d_qwen / "tokenizer.json"); f << R"({"model":"qwen"})"; }
+
+      { std::ofstream f(d_v3 / "core.vxds"); f << "vxds-core"; }
+      { std::ofstream f(d_v3 / "manifest.json"); f << R"({"format":"deepseek_v41","version":1})"; }
+      { std::ofstream f(d_v3 / "config.json"); f << R"({"model_type":"deepseek_v3","architectures":["DeepseekV3ForCausalLM"]})"; }
+      { std::ofstream f(d_v3 / "model.safetensors"); f << "v3-weights"; }
+      { std::ofstream f(d_v3 / "tokenizer.json"); f << R"({"model":"v3"})"; }
+
+      std::string rm_id, rm_err;
+      check(vx::serve::remove_cached_serve_model("ds_qwen_path", rm_id, rm_err, cache) &&
+                !fs::exists(d_qwen / "core.vxds") && !fs::exists(d_qwen / "manifest.json") &&
+                fs::exists(d_qwen / "config.json") && fs::exists(d_qwen / "model.safetensors") &&
+                fs::exists(d_qwen / "tokenizer.json"),
+            "codex-r6 P0-3: qwen3_moe with _name_or_path 'D:/models/ds41' preserved when deleting co-located DS41");
+      check(vx::serve::remove_cached_serve_model("ds_v3_coloc", rm_id, rm_err, cache) &&
+                !fs::exists(d_v3 / "core.vxds") && !fs::exists(d_v3 / "manifest.json") &&
+                fs::exists(d_v3 / "config.json") && fs::exists(d_v3 / "model.safetensors") &&
+                fs::exists(d_v3 / "tokenizer.json"),
+            "codex-r6 P0-3: deepseek_v3 config/weights/tokenizer preserved when deleting co-located DS41");
+    }
+
+    // 12b. R6 P0-4: DS41 `manifest.json` + empty/corrupt `config.json` + valid `model.safetensors.index.json`
+    //      MUST register in `rejected_ds41` so `vx rm ds41` refuses instead of deleting `other/ds41.gguf`!
+    {
+      const fs::path cache = r6base / "p04_cache";
+      const fs::path d_empty = cache / "ds41_empty_cfg";
+      const fs::path d_trunc = cache / "ds41_trunc_cfg";
+      const fs::path other = cache / "other";
+      fs::create_directories(d_empty, ec);
+      fs::create_directories(d_trunc, ec);
+      fs::create_directories(other, ec);
+
+      { std::ofstream f(d_empty / "manifest.json"); f << R"({"format":"deepseek_v41"})"; }
+      { std::ofstream f(d_empty / "config.json"); /* intentionally empty */ }
+      { std::ofstream f(d_empty / "model.safetensors.index.json"); f << R"({"weight_map":{"w":"model-00001-of-00001.safetensors"}})"; }
+      { std::ofstream f(d_empty / "model-00001-of-00001.safetensors"); f << "st-shard"; }
+      { std::ofstream f(other / "ds41_empty_cfg.gguf"); f << "other-empty"; }
+
+      { std::ofstream f(d_trunc / "manifest.json"); f << R"({"format":"deepseek_v41"})"; }
+      { std::ofstream f(d_trunc / "config.json"); f << R"({"model_type": "deepseek_v41")"; }
+      { std::ofstream f(d_trunc / "model.safetensors.index.json"); f << R"({"weight_map":{"w":"model-00001-of-00001.safetensors"}})"; }
+      { std::ofstream f(d_trunc / "model-00001-of-00001.safetensors"); f << "st-shard"; }
+      { std::ofstream f(other / "ds41_trunc_cfg.gguf"); f << "other-trunc"; }
+
+      std::string rm_id, rm_err;
+      check(!vx::serve::remove_cached_serve_model("ds41_empty_cfg", rm_id, rm_err, cache) &&
+                fs::exists(other / "ds41_empty_cfg.gguf"),
+            "codex-r6 P0-4: DS41 manifest + empty config.json + valid index refused before alias fallback");
+      check(!vx::serve::remove_cached_serve_model("ds41_trunc_cfg", rm_id, rm_err, cache) &&
+                fs::exists(other / "ds41_trunc_cfg.gguf"),
+            "codex-r6 P0-4: DS41 manifest + truncated config.json + valid index refused before alias fallback");
+    }
+
+    // 12c. R6 P0-5: Unconditional root-label prefix protection for single-file extension aliases when `./models` disappears!
+    {
+      const fs::path cache = r6base / "p05_cache";
+      const fs::path sub_models = cache / "models";
+      fs::create_directories(sub_models, ec);
+      { std::ofstream f(cache / "m.gguf"); f << "root-gguf"; }
+      { std::ofstream f(cache / "m.fitq"); f << "root-fitq"; }
+      { std::ofstream f(sub_models / "m.gguf"); f << "nested-single-gguf"; }
+
+      std::string rm_id, rm_err;
+      // External `./models` (which previously exposed `models/m.gguf`) is absent/unmounted (`extra_dirs = {}`):
+      check(!vx::serve::remove_cached_serve_model("models/m.gguf", rm_id, rm_err, cache) &&
+                fs::exists(sub_models / "m.gguf") && fs::exists(cache / "m.gguf") && fs::exists(cache / "m.fitq"),
+            "codex-r6 P0-5: rm 'models/m.gguf' with unmounted ./models refuses single-file extension alias and preserves cache/models/m.gguf");
+      // Exact listed ID `models/m` STILL deletes `cache/models/m.gguf` cleanly!
+      check(vx::serve::remove_cached_serve_model("models/m", rm_id, rm_err, cache) &&
+                !fs::exists(sub_models / "m.gguf") && fs::exists(cache / "m.gguf") && fs::exists(cache / "m.fitq"),
+            "codex-r6 P0-5: exact listed ID 'models/m' deletes cache/models/m.gguf cleanly");
+    }
+
+    // 12d. R6 P1-2: Valid runnable `core.vxds` + tokenizer + DS41 `config.json` + incomplete `model-00001-of-00002.safetensors`
+    //      MUST remain discoverable by `scan_serve_models_dirs()` / Router Mode, while `remove_cached_serve_model()` refuses deletion safely!
+    {
+      const fs::path cache = r6base / "p12_cache";
+      const fs::path d_vxds = cache / "ds41_runnable";
+      const fs::path other = cache / "other";
+      fs::create_directories(d_vxds, ec);
+      fs::create_directories(other, ec);
+
+      { std::ofstream f(d_vxds / "core.vxds"); f << "vxds-core-valid"; }
+      { std::ofstream f(d_vxds / "tokenizer.json"); f << R"({"version":"1.0"})"; }
+      { std::ofstream f(d_vxds / "config.json"); f << R"({"model_type":"deepseek_v41"})"; }
+      { std::ofstream f(d_vxds / "model-00001-of-00002.safetensors"); f << "interrupted-raw-st"; }
+      { std::ofstream f(other / "ds41_runnable.gguf"); f << "other-gguf"; }
+
+      const auto router_models = vx::serve::scan_serve_models_dirs({cache});
+      bool found_runnable = false;
+      for (const auto& b : router_models) {
+        if (b.model_id == "ds41_runnable" && b.is_ds41_dir) found_runnable = true;
+      }
+      check(found_runnable,
+            "codex-r6 P1-2: valid runnable core.vxds remains discoverable in Router catalog despite incomplete raw safetensors");
+
+      std::string rm_id, rm_err;
+      check(!vx::serve::remove_cached_serve_model("ds41_runnable", rm_id, rm_err, cache) &&
+                fs::exists(d_vxds / "core.vxds") &&
+                fs::exists(d_vxds / "model-00001-of-00002.safetensors") &&
+                fs::exists(other / "ds41_runnable.gguf"),
+            "codex-r6 P1-2: rm 'ds41_runnable' refuses deletion while raw safetensors are incomplete and preserves all files");
+    }
+
+    fs::remove_all(r6base, ec);
   }
 }
 
