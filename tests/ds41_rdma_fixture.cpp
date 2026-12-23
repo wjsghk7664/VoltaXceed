@@ -5742,15 +5742,15 @@ void test_pp_phase2_qsfp_loopback() {
     if (!srv.recv_payload(&th, sizeof(th), &serr)) return;
     std::vector<uint8_t> tbuf(static_cast<size_t>(th.nbytes));
     if (th.nbytes > 0 && !srv.recv_payload(tbuf.data(), th.nbytes, &serr)) return;
-    if (std::string(th.name) != "layers.24.norm.weight" || tbuf.size() != 128 || tbuf[0] != 0x3Cu) return;
+    if (std::string(th.name) != "layers.25.norm.weight" || tbuf.size() != 128 || tbuf[0] != 0x3Cu) return;
 
     if (!srv.recv_header(&fh, &serr) || static_cast<MsgType>(fh.type) != MsgType::PpLoadEnd) return;
     PpLoadAckMsg ack1{};
     ack1.status = 0;
-    ack1.l_begin = 24;
+    ack1.l_begin = 25;
     ack1.l_end = 40;
-    ack1.vram_slots = 6144;
-    ack1.total_experts = 6144;
+    ack1.vram_slots = 5760;
+    ack1.total_experts = 5760;
     ack1.flags = kPpAckFlagHasDspark | kPpAckFlagAllVram;
     if (!srv.send_frame(MsgType::PpLoadAck, &ack1, sizeof(ack1), &serr)) return;
 
@@ -5818,8 +5818,11 @@ void test_pp_phase2_qsfp_loopback() {
   require_true(cli.recv_header(&fh, &err) && static_cast<MsgType>(fh.type) == MsgType::PpCapsResp &&
                    cli.recv_payload(&cresp, sizeof(cresp), &err) && cresp.n_gpus == 3,
                "PP Phase2 loopback: recv PpCapsResp");
-  const int l_split = ds41_choose_pp_split_layer(96ULL << 30, cresp.total_bytes[0] + cresp.total_bytes[1] + cresp.total_bytes[2], true, false);
-  require_true(l_split == 24, "PP Phase2 loopback: negotiated split == L24");
+  const uint64_t rem_vram = cresp.total_bytes[0] + cresp.total_bytes[1] + cresp.total_bytes[2];
+  const int l_split_prefill = ds41_choose_pp_split_layer(96ULL << 30, rem_vram, /*has_dspark=*/false, false);
+  require_true(l_split_prefill == 24, "PP Phase2 loopback: negotiated split without DSpark == L24");
+  const int l_split = ds41_choose_pp_split_layer(96ULL << 30, rem_vram, /*has_dspark=*/true, false);
+  require_true(l_split == 25, "PP Phase2 loopback: negotiated split with VTQ-T2 DSpark == L25 (100% All-VRAM 4+4+7)");
 
   // 2. LoadBegin + Stream 1 tensor + LoadEnd
   PpLoadBeginMsg lb{};
@@ -5832,7 +5835,7 @@ void test_pp_phase2_qsfp_loopback() {
                    cli.recv_payload(&ack0, sizeof(ack0), &err) && ((ack0.flags & kPpAckFlagNeedStream) != 0u),
                "PP Phase2 loopback: recv initial PpLoadAck");
   PpLoadTensorHdr th{};
-  constexpr char kTestName[] = "layers.24.norm.weight";
+  constexpr char kTestName[] = "layers.25.norm.weight";
   std::memcpy(th.name, kTestName, sizeof(kTestName));
   th.dtype = static_cast<uint32_t>(DType::F32);
   th.ndim = 1;
@@ -5845,7 +5848,7 @@ void test_pp_phase2_qsfp_loopback() {
   require_true(cli.send_frame(MsgType::PpLoadEnd, nullptr, 0, &err), "PP Phase2 loopback: send PpLoadEnd");
   PpLoadAckMsg ack1{};
   require_true(cli.recv_header(&fh, &err) && static_cast<MsgType>(fh.type) == MsgType::PpLoadAck &&
-                   cli.recv_payload(&ack1, sizeof(ack1), &err) && ack1.vram_slots == 6144 &&
+                   cli.recv_payload(&ack1, sizeof(ack1), &err) && ack1.l_begin == 25 && ack1.vram_slots == 5760 &&
                    ((ack1.flags & kPpAckFlagAllVram) != 0u),
                "PP Phase2 loopback: recv final PpLoadAck");
 
