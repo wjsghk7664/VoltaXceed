@@ -11411,11 +11411,12 @@ void test_v040_usability_suite() {
                   std::string::npos &&
                   html.find("finishReason !== \"content_filter\" && hasFinalOutput;") != std::string::npos,
               "codex-r4 P0-3/P0-4: WebUI Regenerate requires clean terminal completion + final output");
-        check(html.find("editingState = { chatId, msgId: resolvedId, index: idx, tailMsgIds: tailIds };") != std::string::npos &&
-                  html.find("const inFlightLoads = new Map();") != std::string::npos &&
-                  html.find("if (sendingPending) return;") != std::string::npos &&
-                  html.find("curEdit && curEdit.chatId !== targetChatId") != std::string::npos,
-              "codex-r4 WebUI: editingState tailMsgIds + sendingPending + inFlightLoads + foreign edit guard present");
+        check(html.find("editingState = { chatId, msgId: resolvedId, index: idx, tailMsgIds: tailIds, sessionId: sid };") != std::string::npos &&
+                  html.find("function commitEditStreamResult(") != std::string::npos &&
+                  html.find("if (editingState) renderEditBanner();") != std::string::npos &&
+                  html.find("const keepMissingExplicit = Boolean(userSelectedModelId && !hasPrevInCat);") != std::string::npos &&
+                  html.find("imgSig(pendingImages) === sentImagesSig") != std::string::npos,
+              "codex-r5 WebUI: non-destructive edit commit, sessionId cancel, renderEditBanner, explicit model pin & image draftEpoch present");
         check(html.find("rIdx === nextIdx && rIdx === live.messages.length - 1") != std::string::npos,
               "codex-r3 P0-4: WebUI Regenerate refuses retroactive overwrite when follow-up turns exist");
         check(html.find("let loadedModel = targetId;") != std::string::npos &&
@@ -11612,6 +11613,94 @@ void test_v040_usability_suite() {
     }
 
     fs::remove_all(r4base, ec);
+  }
+
+  // 11. Codex Round 5 regression suite (P0-1 DS41 manifest co-located with Qwen config/safetensors/tokenizer,
+  //     P0-2a DS41 split safetensors missing index, P0-2b core.vxds + corrupt index + Q4.gguf,
+  //     P0-3 unmounted default `./models` root-label protection).
+  {
+    const fs::path r5base = fs::temp_directory_path() / "vx_r5_regressions";
+    std::error_code ec;
+    fs::remove_all(r5base, ec);
+
+    // 11a. R5 P0-1: DS41 `core.vxds` + `manifest.json` co-located with Qwen `config.json` / `model.safetensors` / `tokenizer.json`
+    //      -> `vx rm ds41` MUST delete ONLY DS41 files and PRESERVE all Qwen files!
+    {
+      const fs::path cache = r5base / "p01_cache";
+      const fs::path dsdir = cache / "ds41";
+      fs::create_directories(dsdir, ec);
+      { std::ofstream f(dsdir / "core.vxds"); f << "vxds-core"; }
+      { std::ofstream f(dsdir / "manifest.json"); f << R"({"format":"deepseek_v41","version":1})"; }
+      { std::ofstream f(dsdir / "config.json"); f << R"({"model_type":"qwen3_moe","architectures":["Qwen3MoeForCausalLM"]})"; }
+      { std::ofstream f(dsdir / "model.safetensors"); f << "qwen-weights"; }
+      { std::ofstream f(dsdir / "tokenizer.json"); f << R"({"model":"qwen"})"; }
+
+      std::string rm_id, rm_err;
+      const bool ok = vx::serve::remove_cached_serve_model("ds41", rm_id, rm_err, cache);
+      check(ok && !fs::exists(dsdir / "core.vxds") && !fs::exists(dsdir / "manifest.json"),
+            "codex-r5 P0-1: rm 'ds41' removes owned core.vxds and manifest.json");
+      check(fs::exists(dsdir / "config.json") && fs::exists(dsdir / "model.safetensors") &&
+                fs::exists(dsdir / "tokenizer.json"),
+            "codex-r5 P0-1: rm 'ds41' PRESERVES co-located Qwen config.json, model.safetensors, and tokenizer.json");
+    }
+
+    // 11b. R5 P0-2:
+    //      (a) DS41 config.json + split `model-00001-of-00002.safetensors` missing `model.safetensors.index.json`
+    //      (b) `core.vxds` + corrupt `model.safetensors.index.json` + `Q4.gguf` coexisting in same dir
+    //      In BOTH cases, `vx rm <dir>` MUST refuse before alias fallback and preserve `other/<dir>.gguf`!
+    {
+      const fs::path cache = r5base / "p02_cache";
+      const fs::path d_noidx = cache / "ds41_noidx";
+      const fs::path d_mixed = cache / "ds41_mixed";
+      const fs::path other = cache / "other";
+      fs::create_directories(d_noidx, ec);
+      fs::create_directories(d_mixed, ec);
+      fs::create_directories(other, ec);
+
+      { std::ofstream f(d_noidx / "config.json"); f << R"({"model_type":"deepseek_v41"})"; }
+      { std::ofstream f(d_noidx / "model-00001-of-00002.safetensors"); f << "split-st-1"; }
+      { std::ofstream f(other / "ds41_noidx.gguf"); f << "other-noidx"; }
+
+      { std::ofstream f(d_mixed / "core.vxds"); f << "vxds-core"; }
+      { std::ofstream f(d_mixed / "model.safetensors.index.json"); f << "{corrupt"; }
+      { std::ofstream f(d_mixed / "Q4.gguf"); f << "gguf-in-ds41"; }
+      { std::ofstream f(other / "ds41_mixed.gguf"); f << "other-mixed"; }
+
+      std::string rm_id, rm_err;
+      check(!vx::serve::remove_cached_serve_model("ds41_noidx", rm_id, rm_err, cache) &&
+                fs::exists(other / "ds41_noidx.gguf"),
+            "codex-r5 P0-2a: DS41 split safetensors missing index refused before alias fallback (other/ds41_noidx.gguf preserved)");
+      check(!vx::serve::remove_cached_serve_model("ds41_mixed", rm_id, rm_err, cache) &&
+                fs::exists(other / "ds41_mixed.gguf") && fs::exists(d_mixed / "Q4.gguf"),
+            "codex-r5 P0-2b: core.vxds + corrupt index + Q4.gguf refused before alias fallback (other/ds41_mixed.gguf preserved)");
+    }
+
+    // 11c. R5 P0-3: Default implicit `./models` absent/unmounted -> `vx rm models/m --cache-dir cache`
+    //      MUST NOT delete nested split `cache/models/m-00001..00002.gguf`!
+    {
+      const fs::path cache = r5base / "p03_cache";
+      const fs::path sub_models = cache / "models";
+      fs::create_directories(sub_models, ec);
+      { std::ofstream f(cache / "m.gguf"); f << "cache-root-m"; }
+      { std::ofstream f(sub_models / "m-00001-of-00002.gguf"); f << "split-s1"; }
+      { std::ofstream f(sub_models / "m-00002-of-00002.gguf"); f << "split-s2"; }
+
+      std::string rm_id, rm_err;
+      // Default extra_dirs = {} (representing `./models` disappeared)
+      check(!vx::serve::remove_cached_serve_model("models/m", rm_id, rm_err, cache) &&
+                fs::exists(cache / "m.gguf") &&
+                fs::exists(sub_models / "m-00001-of-00002.gguf") &&
+                fs::exists(sub_models / "m-00002-of-00002.gguf"),
+            "codex-r5 P0-3: rm 'models/m' with default ./models absent preserves root m.gguf and nested split shards");
+      // Explicit listed shard-1 ID STILL deletes the nested split model cleanly!
+      check(vx::serve::remove_cached_serve_model("models/m-00001-of-00002", rm_id, rm_err, cache) &&
+                !fs::exists(sub_models / "m-00001-of-00002.gguf") &&
+                !fs::exists(sub_models / "m-00002-of-00002.gguf") &&
+                fs::exists(cache / "m.gguf"),
+            "codex-r5 P0-3: explicit listed ID 'models/m-00001-of-00002' still removes split shards cleanly");
+    }
+
+    fs::remove_all(r5base, ec);
   }
 }
 

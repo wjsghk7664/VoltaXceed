@@ -2843,24 +2843,45 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
   httplib::Headers hd;
   const std::string key = a.get("api-key", std::getenv("VX_API_KEY") ? std::getenv("VX_API_KEY") : "");
   if (!key.empty()) hd.emplace("Authorization", "Bearer " + key);
-  std::string remote_model = a.get("model-id", "");
-  if (remote_model.empty()) {
+  const bool explicit_remote_model = a.has("model-id") && !a.get("model-id").empty();
+  std::string remote_model = explicit_remote_model ? a.get("model-id") : std::string();
+  auto try_discover_remote_model = [&]() -> bool {
     if (auto mres = cli.Get(base + "/models", hd); mres && mres->status == 200) {
       try {
         const json mj = json::parse(mres->body);
-        if (mj.contains("data") && mj["data"].is_array() && !mj["data"].empty() &&
-            mj["data"][0].is_object() && mj["data"][0].contains("id") && mj["data"][0]["id"].is_string()) {
-          remote_model = mj["data"][0]["id"].get<std::string>();
+        if (mj.contains("data") && mj["data"].is_array() && !mj["data"].empty()) {
+          std::string first_id;
+          for (const auto& item : mj["data"]) {
+            if (!item.is_object() || !item.contains("id") || !item["id"].is_string()) continue;
+            const std::string id = item["id"].get<std::string>();
+            if (id.empty()) continue;
+            if (first_id.empty()) first_id = id;
+            if (item.value("loaded", false)) {
+              remote_model = id;
+              return true;
+            }
+          }
+          if (!first_id.empty()) {
+            remote_model = first_id;
+            return true;
+          }
         }
       } catch (const std::exception&) {
       }
     }
-    if (remote_model.empty()) remote_model = "vx";
-  }
+    return false;
+  };
+  // R5 P1-2: When `--model-id` is NOT explicitly provided and initial `/v1/models` fails (e.g. 503 during startup),
+  // keep `model_resolved = false` instead of permanently pinning `"vx"`, and re-query `/v1/models` on each turn!
+  bool model_resolved = explicit_remote_model || try_discover_remote_model();
   std::string disp_model;
-  disp_model.reserve(remote_model.size());
-  for (unsigned char ch : remote_model) {
-    if (ch >= 0x20 && ch != 0x7f) disp_model.push_back(static_cast<char>(ch));
+  if (model_resolved) {
+    disp_model.reserve(remote_model.size());
+    for (unsigned char ch : remote_model) {
+      if (ch >= 0x20 && ch != 0x7f) disp_model.push_back(static_cast<char>(ch));
+    }
+  } else {
+    disp_model = "(pending)";
   }
   std::string system_prompt = a.get("system", "");
   json messages = json::array();
@@ -2883,6 +2904,14 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
       system_prompt = line.size() > 8 ? line.substr(8) : "";
       messages = json::array();
       if (!system_prompt.empty()) messages.push_back({{"role", "system"}, {"content", system_prompt}});
+      continue;
+    }
+    if (!model_resolved) {
+      model_resolved = try_discover_remote_model();
+    }
+    if (!model_resolved) {
+      std::fprintf(stderr, "vx chat: server model is still loading or unavailable at %s:%d%s/models; retry once ready (or pass --model-id)\n",
+                   host.c_str(), port, base.c_str());
       continue;
     }
     messages.push_back({{"role", "user"}, {"content", line}});
@@ -2978,6 +3007,10 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
       }
       while (!err_msg.empty() && (err_msg.back() == '\n' || err_msg.back() == '\r')) err_msg.pop_back();
       std::fprintf(stderr, "[HTTP %d] %s\n", res->status, err_msg.empty() ? "request failed" : err_msg.c_str());
+      if (!explicit_remote_model && res->status == 404) {
+        model_resolved = false;
+        remote_model.clear();
+      }
       messages.erase(messages.end() - 1);
       continue;
     }
@@ -4697,8 +4730,9 @@ std::vector<fs::path> resolve_cli_list_extra_dirs(const Args& a, bool include_po
   if (include_pos) {
     for (const auto& p : a.pos) extra_dirs.push_back(utf8_path(p));
   }
-  std::error_code ec;
-  if (extra_dirs.empty() && fs::is_directory(fs::path("models"), ec)) {
+  if (extra_dirs.empty()) {
+    // R5 P0-3: Always include default `./models` root label even if currently unmounted/absent so `vx rm models/m`
+    // retains root-label protection and never falls back to a nested split model `cache/models/m-00001..00002.gguf`!
     extra_dirs.push_back(fs::path("models"));
   }
   return extra_dirs;

@@ -294,7 +294,9 @@ let chats = readStoredChats().filter(c => !isChatDeleted(c.id, c.updatedAt, dele
 if (!chats.length) chats = [newChatObj()];
 let activeChatId = chats[0].id;
 let pendingImages = [];
-let editingState = null;  // { chatId, msgId, index, tailMsgIds }
+let editingState = null;  // { chatId, msgId, index, tailMsgIds, sessionId }
+let editSessionSeq = 0;
+let activeEditSessionId = 0;
 let abortCtrl = null;
 let sendingPending = false;
 let draftEpoch = 0;
@@ -403,8 +405,63 @@ function commitStreamResult(spec, msgSnapshot){
     return committed;
   });
 }
+function commitEditStreamResult(editCommit, spec, msgSnapshot){
+  // R5 P0-4 & P0-5: Atomically verify edit session validity, msgId existence, and unchanged tailMsgIds
+  // inside Web Locks ONLY AFTER the edit's HTTP 200 stream completes cleanly!
+  return withStoreLock(() => {
+    const latestStored = readStoredChats();
+    const latestDel = readDeletedTombstones();
+    const merged = mergeChats(chats, latestStored, deletedTombstones, latestDel);
+    chats = merged.chats;
+    deletedTombstones = merged.deleted;
+    const ce = editCommit && editCommit.editSpec;
+    if (!ce || ce.sessionId !== activeEditSessionId){
+      if (!chats.length) chats = [newChatObj()];
+      if (!chats.some(c => c.id === activeChatId)) activeChatId = chats[0].id;
+      persistMergedChats();
+      return { ok: false, reason: "canceled" };
+    }
+    if (!msgSnapshot || isChatDeleted(ce.chatId, spec ? spec.startedAt : Date.now(), deletedTombstones)){
+      if (!chats.length) chats = [newChatObj()];
+      if (!chats.some(c => c.id === activeChatId)) activeChatId = chats[0].id;
+      persistMergedChats();
+      return { ok: false, reason: "chat_deleted" };
+    }
+    const live = chats.find(x => x.id === ce.chatId);
+    if (!live || isChatDeleted(ce.chatId, live.updatedAt, deletedTombstones)){
+      if (!chats.length) chats = [newChatObj()];
+      if (!chats.some(c => c.id === activeChatId)) activeChatId = chats[0].id;
+      persistMergedChats();
+      return { ok: false, reason: "chat_deleted" };
+    }
+    const mIdx = ce.msgId
+      ? live.messages.findIndex(m => m && m.id === ce.msgId)
+      : (ce.index >= 0 && ce.index < live.messages.length ? ce.index : -1);
+    if (mIdx < 0){
+      persistMergedChats();
+      return { ok: false, reason: "msg_deleted" };
+    }
+    const liveTailIds = live.messages.slice(mIdx + 1).map(m => m ? m.id : "");
+    const expTailIds = Array.isArray(ce.tailMsgIds) ? ce.tailMsgIds : null;
+    const tailChanged = expTailIds !== null &&
+      (liveTailIds.length !== expTailIds.length || liveTailIds.some((id, i) => id !== expTailIds[i]));
+    if (tailChanged){
+      persistMergedChats();
+      return { ok: false, reason: "tail_changed" };
+    }
+    live.messages = live.messages.slice(0, mIdx);
+    if (!live.title) live.title = (editCommit.userMsg.text || "Image chat").slice(0, 34);
+    live.messages.push(editCommit.userMsg, msgSnapshot);
+    touchChat(live);
+    if (!chats.length) chats = [newChatObj()];
+    if (!chats.some(c => c.id === activeChatId)) activeChatId = chats[0].id;
+    persistMergedChats();
+    return { ok: true };
+  });
+}
 function clearEditMode(resetDraft = false){
   editingState = null;
+  activeEditSessionId = 0;
   const eb = $("editBanner");
   if (eb) eb.remove();
   if (resetDraft) {
@@ -415,14 +472,8 @@ function clearEditMode(resetDraft = false){
     renderImageStrip();
   }
 }
-function showEditMode(chatId, idx, msgId){
-  draftEpoch++;
-  const tc = chats.find(x => x.id === chatId);
-  const resolvedId = msgId || (tc && tc.messages && tc.messages[idx] ? tc.messages[idx].id : "");
-  const tailIds = (tc && tc.messages && idx >= 0 && idx < tc.messages.length)
-    ? tc.messages.slice(idx + 1).map(m => m ? m.id : "")
-    : [];
-  editingState = { chatId, msgId: resolvedId, index: idx, tailMsgIds: tailIds };
+function renderEditBanner(){
+  if (!editingState) return;
   let eb = $("editBanner");
   if (!eb) {
     eb = document.createElement("div");
@@ -430,6 +481,7 @@ function showEditMode(chatId, idx, msgId){
     eb.style.cssText = "display:flex;align-items:center;justify-content:space-between;padding:4px 10px;margin-bottom:6px;border-radius:8px;background:rgba(59,130,246,.14);font-size:12px;";
     promptEl.parentNode.insertBefore(eb, promptEl);
   }
+  const idx = editingState.index;
   const label = lang === "ko" ? `메시지 #${idx + 1} 편집 중 (전송 시 반영)` : `Editing message #${idx + 1} (applied on send)`;
   eb.innerHTML = `<span>${label}</span>`;
   const cb = document.createElement("button");
@@ -440,6 +492,18 @@ function showEditMode(chatId, idx, msgId){
   };
   eb.appendChild(cb);
 }
+function showEditMode(chatId, idx, msgId){
+  draftEpoch++;
+  const tc = chats.find(x => x.id === chatId);
+  const resolvedId = msgId || (tc && tc.messages && tc.messages[idx] ? tc.messages[idx].id : "");
+  const tailIds = (tc && tc.messages && idx >= 0 && idx < tc.messages.length)
+    ? tc.messages.slice(idx + 1).map(m => m ? m.id : "")
+    : [];
+  const sid = ++editSessionSeq;
+  activeEditSessionId = sid;
+  editingState = { chatId, msgId: resolvedId, index: idx, tailMsgIds: tailIds, sessionId: sid };
+  renderEditBanner();
+}
 
 function applyI18n(){
   $("newChatBtn").textContent = t("newChat");
@@ -449,7 +513,8 @@ function applyI18n(){
   $("themeBtn").textContent = theme === "dark" ? "Light" : "Dark";
   sendBtn.textContent = abortCtrl ? t("stop") : t("send");
   document.querySelectorAll("[data-i18n]").forEach(el => { el.textContent = t(el.dataset.i18n); });
-  if (editingState) showEditMode(editingState.chatId, editingState.index, editingState.msgId);
+  // R5 P0-6: Pure banner re-render only — NEVER re-capture `tailMsgIds` or `sessionId`!
+  if (editingState) renderEditBanner();
   renderChat();
 }
 
@@ -462,8 +527,9 @@ function applyTheme(){
 function escHtml(s){
   return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
 }
+)HTML";
 
-function renderMarkdown(src){
+    static constexpr std::string_view kPart3 = R"HTML(function renderMarkdown(src){
   if (!src) return { html: "", blocks: [] };
   const blocks = [];
   let text = String(src).replace(/\r\n/g, "\n");
@@ -552,9 +618,8 @@ function wireCopyButtons(container, blocks){
     };
   });
 }
-)HTML";
 
-    static constexpr std::string_view kPart3 = R"HTML(function renderSidebar(){
+function renderSidebar(){
   const list = $("chatList");
   list.innerHTML = "";
   for (const c of chats){
@@ -728,7 +793,7 @@ function renderImageStrip(){
     img.src = url;
     const rm = document.createElement("button");
     rm.innerHTML = "&times;";
-    rm.onclick = () => { pendingImages.splice(i, 1); renderImageStrip(); };
+    rm.onclick = () => { draftEpoch++; pendingImages.splice(i, 1); renderImageStrip(); };
     box.appendChild(img);
     box.appendChild(rm);
     strip.appendChild(box);
@@ -738,8 +803,9 @@ function renderImageStrip(){
 function addImageFiles(files){
   for (const f of files){
     if (!f || !f.type.startsWith("image/")) continue;
+    draftEpoch++;
     const r = new FileReader();
-    r.onload = () => { pendingImages.push(r.result); renderImageStrip(); };
+    r.onload = () => { draftEpoch++; pendingImages.push(r.result); renderImageStrip(); };
     r.readAsDataURL(f);
   }
 }
@@ -822,11 +888,14 @@ async function pollStatus(){
       if (d.loaded === false) {
         modelsCatalog = modelsCatalog.map(m => Object.assign({}, m, { loaded: false }));
       }
-      // P1-4: Ignore provisional 503 placeholder options when selecting the real loaded/catalog model ID.
+      // R5 P1-1 & P1-4: Ignore provisional 503 placeholders, but NEVER clear or auto-replace an explicitly
+      // chosen REAL model (`userSelectedModelId`) when it disappears from `/v1/models`!
       const prevRealVal = userSelectedModelId || getSelectedRealModelId();
-      const preferredVal = (prevRealVal && modelsCatalog.some(m => m.id === prevRealVal))
+      const hasPrevInCat = Boolean(prevRealVal && modelsCatalog.some(m => m.id === prevRealVal));
+      const keepMissingExplicit = Boolean(userSelectedModelId && !hasPrevInCat);
+      const preferredVal = hasPrevInCat
         ? prevRealVal
-        : (d.model || "");
+        : (keepMissingExplicit ? userSelectedModelId : (d.model || ""));
       ms.innerHTML = "";
       for (const m of modelsCatalog){
         const opt = document.createElement("option");
@@ -836,6 +905,15 @@ async function pollStatus(){
         if (m.id === preferredVal || (!preferredVal && m.loaded)) opt.selected = true;
         ms.appendChild(opt);
       }
+      if (keepMissingExplicit){
+        const opt = document.createElement("option");
+        opt.value = userSelectedModelId;
+        opt.textContent = userSelectedModelId + " (unavailable)";
+        opt.dataset.provisional = "0";
+        opt.dataset.unavailable = "1";
+        opt.selected = true;
+        ms.appendChild(opt);
+      }
       if (!ms.options.length && d.model){
         const opt = document.createElement("option");
         opt.value = d.model; opt.textContent = d.model; opt.dataset.provisional = "0"; opt.selected = true; ms.appendChild(opt);
@@ -843,9 +921,6 @@ async function pollStatus(){
       if (ms.options.length) {
         const chosenOpt = Array.from(ms.options).find(o => o.selected) || ms.options[0];
         ms.value = chosenOpt.value;
-      }
-      if (userSelectedModelId && !modelsCatalog.some(m => m.id === userSelectedModelId)) {
-        userSelectedModelId = "";
       }
     } else if (d.loaded === false && ms.options.length) {
       for (const opt of ms.options) opt.textContent = opt.value;
@@ -874,6 +949,9 @@ async function ensureModelLoaded(modelId){
   // - NEVER silently substitute another model when an explicitly selected real model disappears.
   // - Deduplicate concurrent `/v1/models/load` calls per model ID via `inFlightLoads`.
   const explicitId = (modelId && !isProvisionalModelId(modelId)) ? modelId : "";
+  if (explicitId && (modelsCatalog.length > 1 || (serverInfo.model && explicitId !== serverInfo.model))) {
+    userSelectedModelId = explicitId;
+  }
   if (explicitId && inFlightLoads.has(explicitId)) {
     return await inFlightLoads.get(explicitId);
   }
@@ -1162,11 +1240,51 @@ async function ensureModelLoaded(modelId){
     const hasReasoning = Boolean(aMsg.reasoning && aMsg.reasoning.trim());
     const hasContent = hasFinalOutput || hasReasoning;
     const isRegen = Boolean(streamSpec.replaceMsgId);
+    const editCommit = opts.editCommit || null;
     // R4 P0-4 proactive guard: Require strict final answer/tool output on Regenerate (so even reasoning-only
     // finish_reason="stop" or "length" preserves the existing good assistant answer!).
     const cleanComplete = !streamError && !modelMismatch && !aborted && sawDone && Boolean(finishReason) &&
       finishReason !== "error" && finishReason !== "content_filter" && hasFinalOutput;
-    if (modelMismatch || (isRegen && !cleanComplete)){
+    if (editCommit){
+      // R5 P0-4 & P0-5: Non-destructive Edit commit — ONLY truncate history & clear draft after HTTP 200 stream
+      // succeeds with valid content AND edit session + msgId + tailMsgIds are STILL intact under Web Locks!
+      const editOk = !streamError && !modelMismatch && !aborted && hasContent;
+      if (!editOk){
+        if (streamError){
+          stickyErrorBanner = true;
+          const b = $("loadBanner");
+          if (b){ b.textContent = "Error: " + streamError; b.classList.add("show"); }
+        }
+        renderSidebar(); renderChat();
+      } else {
+        const cres = await commitEditStreamResult(editCommit, streamSpec, aMsg);
+        if (cres && cres.ok){
+          clearEditMode(false);
+          if (activeChatId === streamChatId && draftEpoch === editCommit.sentDraftEpoch &&
+              promptEl.value === editCommit.sentPromptText && imgSig(pendingImages) === editCommit.sentImagesSig){
+            promptEl.value = "";
+            promptEl.style.height = "auto";
+            pendingImages = [];
+            renderImageStrip();
+          }
+          renderSidebar(); renderChat(); pollStatus();
+        } else {
+          if (cres && cres.reason && cres.reason !== "canceled"){
+            stickyErrorBanner = true;
+            const b = $("loadBanner");
+            if (b){
+              b.textContent = cres.reason === "tail_changed"
+                ? (lang === "ko" ? "다른 탭에서 새 대화가 추가되어 편집을 취소했습니다 — 초안을 보존했습니다." : "New messages were added in another tab — edit aborted and draft preserved.")
+                : (cres.reason === "msg_deleted"
+                    ? (lang === "ko" ? "편집 중인 메시지가 다른 탭에서 삭제되었습니다 — 초안을 보존했습니다." : "Edited message was deleted in another tab — draft preserved.")
+                    : (lang === "ko" ? "편집 중인 대화가 다른 탭에서 삭제되었습니다 — 초안을 보존했습니다." : "Edited chat was deleted in another tab — draft preserved."));
+              b.classList.add("show");
+            }
+          }
+          renderSidebar(); renderChat();
+        }
+      }
+    } else if (modelMismatch || (isRegen && !cleanComplete)){
       const regenErr = streamError || (!aborted ? "Stream ended before completion; previous response preserved." : "");
       if (regenErr){
         stickyErrorBanner = true;
@@ -1222,6 +1340,7 @@ async function ensureModelLoaded(modelId){
     return;
   }
   const imgsCopy = pendingImages.slice();
+  const sentImagesSig = imgSig(imgsCopy);
   const sentDraftEpoch = draftEpoch;
   const sentPromptText = promptEl.value;
   const requestedModel = getSelectedRealModelId();
@@ -1239,6 +1358,12 @@ async function ensureModelLoaded(modelId){
     if (b){ b.textContent = "Error: " + ((e && e.message) ? e.message : String(e)); b.classList.add("show"); }
     return;
   }
+  // R5 P0-5: If the user canceled or replaced edit mode while waiting for model load, abort immediately!
+  if (curEdit && curEdit.sessionId !== activeEditSessionId){
+    sendingPending = false;
+    sendBtn.disabled = false;
+    return;
+  }
   const userMsg = { id: makeMsgId(), role: "user", text, images: imgsCopy };
   let commitRes;
   try {
@@ -1246,6 +1371,9 @@ async function ensureModelLoaded(modelId){
       const merged = mergeChats(chats, readStoredChats(), deletedTombstones, readDeletedTombstones());
       chats = merged.chats.length ? merged.chats : [newChatObj()];
       deletedTombstones = merged.deleted;
+      if (curEdit && curEdit.sessionId !== activeEditSessionId){
+        return { ok: false, reason: "canceled" };
+      }
       const live = chats.find(x => x.id === targetChatId);
       if (!live || isChatDeleted(targetChatId, live.updatedAt, deletedTombstones)){
         if (!chats.some(x => x.id === activeChatId)) activeChatId = chats[0].id;
@@ -1269,7 +1397,11 @@ async function ensureModelLoaded(modelId){
           persistMergedChats();
           return { ok: false, reason: "tail_changed" };
         }
-        live.messages = live.messages.slice(0, mIdx);
+        // R5 P0-4: Non-destructive edit — build outgoing snapshot WITHOUT truncating `live.messages` or clearing draft yet!
+        const editSnap = live.messages.slice(0, mIdx).map(m => Object.assign({}, m));
+        editSnap.push(userMsg);
+        const startedAt = Math.max(Date.now(), Number(live.updatedAt) || 0);
+        return { ok: true, isEdit: true, chatId: live.id, messages: editSnap, startedAt };
       }
       if (!live.title) live.title = (text || "Image chat").slice(0, 34);
       live.messages.push(userMsg);
@@ -1277,30 +1409,46 @@ async function ensureModelLoaded(modelId){
       const msgSnap = live.messages.map(m => Object.assign({}, m));
       const startedAt = Math.max(Date.now(), Number(live.updatedAt) || 0);
       persistMergedChats();
-      return { ok: true, chatId: live.id, messages: msgSnap, startedAt };
+      return { ok: true, isEdit: false, chatId: live.id, messages: msgSnap, startedAt };
     });
   } finally {
     sendingPending = false;
     sendBtn.disabled = false;
   }
   if (!commitRes || !commitRes.ok){
-    stickyErrorBanner = true;
-    const b = $("loadBanner");
-    if (b){
-      const r = commitRes ? commitRes.reason : "chat_deleted";
-      b.textContent = r === "tail_changed"
-        ? (lang === "ko" ? "다른 탭에서 새 대화가 추가되어 편집을 취소했습니다 — 초안을 보존했습니다." : "New messages were added in another tab — edit aborted and draft preserved.")
-        : (r === "msg_deleted"
-            ? (lang === "ko" ? "편집 중인 메시지가 다른 탭에서 삭제되었습니다 — 초안을 보존했습니다." : "Edited message was deleted in another tab — draft preserved.")
-            : (lang === "ko" ? "편집 중인 대화가 다른 탭에서 삭제되었습니다 — 초안을 보존했습니다." : "Edited chat was deleted in another tab — draft preserved."));
-      b.classList.add("show");
+    const r = commitRes ? commitRes.reason : "chat_deleted";
+    if (r !== "canceled"){
+      stickyErrorBanner = true;
+      const b = $("loadBanner");
+      if (b){
+        b.textContent = r === "tail_changed"
+          ? (lang === "ko" ? "다른 탭에서 새 대화가 추가되어 편집을 취소했습니다 — 초안을 보존했습니다." : "New messages were added in another tab — edit aborted and draft preserved.")
+          : (r === "msg_deleted"
+              ? (lang === "ko" ? "편집 중인 메시지가 다른 탭에서 삭제되었습니다 — 초안을 보존했습니다." : "Edited message was deleted in another tab — draft preserved.")
+              : (lang === "ko" ? "편집 중인 대화가 다른 탭에서 삭제되었습니다 — 초안을 보존했습니다." : "Edited chat was deleted in another tab — draft preserved."));
+        b.classList.add("show");
+      }
     }
     renderSidebar(); renderChat();
     return;
   }
-  if (curEdit) clearEditMode(false);
-  // R4 P1-1: Only clear composer if user is STILL on `targetChatId` and has NOT edited the draft during await!
-  if (activeChatId === targetChatId && draftEpoch === sentDraftEpoch && promptEl.value === sentPromptText){
+  if (commitRes.isEdit){
+    // R5 P0-4 & P0-5: Pass `editCommit` into `runAssistantTurn()` so history truncation & draft clear happen
+    // ONLY AFTER HTTP 200 stream completion & lock re-verification!
+    if (curEdit.sessionId !== activeEditSessionId) return;
+    runAssistantTurn({
+      chatId: commitRes.chatId,
+      messagesSnapshot: commitRes.messages,
+      startedAt: commitRes.startedAt,
+      parentUserMsg: userMsg,
+      pinnedModel: chosenModel,
+      editCommit: { editSpec: curEdit, userMsg, sentDraftEpoch, sentPromptText, sentImagesSig }
+    });
+    return;
+  }
+  // R4 P1-1 & R5 P1-3: Only clear composer if user is STILL on `targetChatId` and neither text nor images changed during await!
+  if (activeChatId === targetChatId && draftEpoch === sentDraftEpoch &&
+      promptEl.value === sentPromptText && imgSig(pendingImages) === sentImagesSig){
     promptEl.value = "";
     promptEl.style.height = "auto";
     pendingImages = [];
