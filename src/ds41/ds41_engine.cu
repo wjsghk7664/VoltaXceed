@@ -3120,7 +3120,7 @@ int DsparkEngine::draft_block(int32_t last_token_id, const __half* main_hidden_d
       for (auto& ge : single_dspark_graphs_) {
         if (ge.key == gkey) { entry = &ge; break; }
       }
-      if (entry == nullptr && single_dspark_graphs_.size() < 32) {
+      if (entry == nullptr && single_dspark_graphs_.size() < 128) {
         single_dspark_graphs_.push_back(SingleDsparkGraphEntry{});
         entry = &single_dspark_graphs_.back();
         entry->key = gkey;
@@ -3684,7 +3684,7 @@ int DsparkEngine::draft_tree(int32_t last_token_id, const __half* main_hidden_de
       for (auto& ge : single_dspark_graphs_) {
         if (ge.key == gkey) { entry = &ge; break; }
       }
-      if (entry == nullptr && single_dspark_graphs_.size() < 48) {
+      if (entry == nullptr && single_dspark_graphs_.size() < 128) {
         single_dspark_graphs_.push_back(SingleDsparkGraphEntry{});
         entry = &single_dspark_graphs_.back();
         entry->key = gkey;
@@ -4783,7 +4783,7 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
       for (auto& ge : dspark_graphs_) {
         if (ge.key == gkey) { entry = &ge; break; }
       }
-      if (entry == nullptr && dspark_graphs_.size() < 48) {
+      if (entry == nullptr && dspark_graphs_.size() < 128) {
         dspark_graphs_.push_back(DsparkGraphEntry{});
         entry = &dspark_graphs_.back();
         entry->key = gkey;
@@ -6624,6 +6624,19 @@ void Ds41StagePipeline::destroy_local_aux_gpu(LocalAuxGpu& aux) {
   if (aux.stream) { cudaStreamDestroy(aux.stream); aux.stream = nullptr; }
 }
 
+void Ds41StagePipeline::free_pp_pin_pool() {
+  for (auto& sl : pp_pin_pool_) {
+    if (sl.x_fp16) { cudaFreeHost(sl.x_fp16); sl.x_fp16 = nullptr; }
+    if (sl.pre_mix) { cudaFreeHost(sl.pre_mix); sl.pre_mix = nullptr; }
+    for (int ei = 0; ei < 2; ++ei) {
+      if (sl.eng_f16[ei]) { cudaFreeHost(sl.eng_f16[ei]); sl.eng_f16[ei] = nullptr; }
+    }
+  }
+  pp_pin_pool_.clear();
+  pp_pin_pool_cap_ = 0;
+  pp_pin_pool_has_eng_ = false;
+}
+
 void Ds41StagePipeline::shutdown() {
   abort_decoder_pp_wave();
   bool any_s3_active = false;
@@ -6702,6 +6715,7 @@ void Ds41StagePipeline::shutdown() {
   preloaded_pop_order_.clear();
   pp_enc_x_.clear();
   pp_enc_pre_.clear();
+  free_pp_pin_pool();
   pp_mb_size_ = 0;
   pp_mb_explicit_ = false;
   pp_pipe_window_ = 0;
@@ -10343,14 +10357,16 @@ bool Ds41StagePipeline::run_l20_kv_only_tpep(std::vector<std::unique_ptr<StageGp
 bool Ds41StagePipeline::run_layer_on_stage(StageGpu& st, DenseLayerDev& ly, int seqlen, int start_pos,
                                            const uint8_t* img_mask_host, const int64_t* engram_hashes_host,
                                            int* active_kv_slot, int* active_comp_len, int* active_topk_k,
-                                           const SpecTree* tree, CedLayerCtx* ced, std::string* err) {
+                                           const SpecTree* tree, CedLayerCtx* ced, std::string* err,
+                                           const uint16_t* pre_gathered_eng_f16) {
   const int l = ly.layer_id;
   const bool is_tree = (tree != nullptr && tree->is_tree);
   const uint64_t pos_offs = is_tree ? tree->pack_depths() : 0ULL;
   cudaStream_t sm = st.stream;
 
   const int eng_i = Config::engram_index(l);
-  const bool has_eng_on_layer = (eng_i >= 0 && has_engram_ && engram_hashes_host != nullptr);
+  const bool has_eng_on_layer =
+      (eng_i >= 0 && has_engram_ && (pre_gathered_eng_f16 != nullptr || engram_hashes_host != nullptr));
   const int ratio = Config::compress_ratio(l);
   const size_t li_cur = static_cast<size_t>(l - st.l_begin);
   const bool b9_chunk_active =
@@ -10494,7 +10510,7 @@ bool Ds41StagePipeline::run_layer_on_stage(StageGpu& st, DenseLayerDev& ly, int 
         for (auto& e : st.tp1_layer_graphs) {
           if (e.key == gkey) { ent = &e; break; }
         }
-        if (ent == nullptr && st.tp1_layer_graphs.size() < 96) {
+        if (ent == nullptr && st.tp1_layer_graphs.size() < 256) {
           st.tp1_layer_graphs.push_back(StageGpu::Tp1LayerGraphEntry{});
           ent = &st.tp1_layer_graphs.back();
           ent->key = gkey;
@@ -10749,6 +10765,12 @@ bool Ds41StagePipeline::run_layer_on_stage(StageGpu& st, DenseLayerDev& ly, int 
                   if (ced) ced->topk_win_len = win_len_g;
                 }
               }
+              if (micro_prof_enabled_ && seqlen <= Config::kMaxSpecWindow) {
+                ++micro_prof_.decode.graph_hits;
+                ++micro_prof_.decode.layers;
+                micro_prof_.decode.total_lookups += static_cast<uint64_t>(seqlen) * Config::kNumExpertsPerTok;
+                micro_prof_.decode.vram_hits += static_cast<uint64_t>(seqlen) * Config::kNumExpertsPerTok;
+              }
               return true;
             }
           }
@@ -10756,21 +10778,28 @@ bool Ds41StagePipeline::run_layer_on_stage(StageGpu& st, DenseLayerDev& ly, int 
       }
     }
   }
+  if (micro_prof_enabled_ && seqlen <= Config::kMaxSpecWindow) {
+    ++micro_prof_.decode.graph_misses;
+  }
 
   if (has_eng_on_layer) {
-    uint16_t* eng_buf = nullptr;
+    const uint16_t* eng_buf = nullptr;
     thread_local std::vector<uint16_t> tls_engram_gather;
-    if (engram_prefetched_ && engram_pool_ && h_engram_pin_[eng_i] != nullptr && seqlen <= h_engram_pin_cap_) {
+    if (pre_gathered_eng_f16 != nullptr) {
+      eng_buf = pre_gathered_eng_f16;
+    } else if (engram_prefetched_ && engram_pool_ && h_engram_pin_[eng_i] != nullptr && seqlen <= h_engram_pin_cap_) {
       engram_pool_->wait_layer(eng_i);
       eng_buf = h_engram_pin_[eng_i];
     } else {
+      uint16_t* eng_dst = nullptr;
       if (h_engram_pin_[eng_i] != nullptr && seqlen <= h_engram_pin_cap_) {
-        eng_buf = h_engram_pin_[eng_i];
+        eng_dst = h_engram_pin_[eng_i];
       } else {
         tls_engram_gather.resize(static_cast<size_t>(seqlen) * EngramHostRuntime::kOutDim);
-        eng_buf = tls_engram_gather.data();
+        eng_dst = tls_engram_gather.data();
       }
-      engram_host_.gather_dequant_f16(eng_i, engram_hashes_host, seqlen, eng_buf);
+      engram_host_.gather_dequant_f16(eng_i, engram_hashes_host, seqlen, eng_dst);
+      eng_buf = eng_dst;
     }
     cudaMemcpyAsync(st.d_eng_in, eng_buf,
                     static_cast<size_t>(seqlen) * EngramHostRuntime::kOutDim * sizeof(uint16_t),
@@ -11227,7 +11256,7 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
                                        const uint8_t* img_mask_host, const int64_t* engram_hashes_host,
                                        int* active_kv_slot, int* active_comp_len, int* active_topk_k,
                                        const SpecTree* tree, CedLayerCtx* ced, std::string* err,
-                                       bool is_prefill) {
+                                       bool is_prefill, const uint16_t* pre_gathered_eng_f16) {
   StageGpu* stp[TP_N];
   for (int r = 0; r < TP_N; ++r) stp[r] = group[static_cast<size_t>(r)].get();
   const int l = stp[0]->layers[static_cast<size_t>(layer_idx)].layer_id;
@@ -11243,21 +11272,25 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
     return std::chrono::duration<double, std::micro>(b - a).count();
   };
   const auto mp_eng0 = do_mprof ? mp_now() : std::chrono::steady_clock::time_point{};
-  uint16_t* eng_buf = nullptr;
+  const uint16_t* eng_buf = nullptr;
   size_t eng_bytes = 0;
-  if (eng_i >= 0 && has_engram_ && engram_hashes_host != nullptr) {
-    if (engram_prefetched_ && engram_pool_ && h_engram_pin_[eng_i] != nullptr && seqlen <= h_engram_pin_cap_) {
+  if (eng_i >= 0 && has_engram_ && (pre_gathered_eng_f16 != nullptr || engram_hashes_host != nullptr)) {
+    if (pre_gathered_eng_f16 != nullptr) {
+      eng_buf = pre_gathered_eng_f16;
+    } else if (engram_prefetched_ && engram_pool_ && h_engram_pin_[eng_i] != nullptr && seqlen <= h_engram_pin_cap_) {
       engram_pool_->wait_layer(eng_i);
       eng_buf = h_engram_pin_[eng_i];
     } else {
+      uint16_t* eng_dst = nullptr;
       if (h_engram_pin_[eng_i] != nullptr && seqlen <= h_engram_pin_cap_) {
-        eng_buf = h_engram_pin_[eng_i];
+        eng_dst = h_engram_pin_[eng_i];
       } else {
         thread_local std::vector<uint16_t> tls_tp_engram_gather;
         tls_tp_engram_gather.resize(static_cast<size_t>(seqlen) * EngramHostRuntime::kOutDim);
-        eng_buf = tls_tp_engram_gather.data();
+        eng_dst = tls_tp_engram_gather.data();
       }
-      engram_host_.gather_dequant_f16(eng_i, engram_hashes_host, seqlen, eng_buf);
+      engram_host_.gather_dequant_f16(eng_i, engram_hashes_host, seqlen, eng_dst);
+      eng_buf = eng_dst;
     }
     eng_bytes = static_cast<size_t>(seqlen) * EngramHostRuntime::kOutDim * sizeof(uint16_t);
     if (do_mprof) mp_c->engram_us += mp_us(mp_eng0, mp_now());
@@ -11999,7 +12032,7 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
         for (auto& e : vec) {
           if (e.key == gkey) { ent[r] = &e; break; }
         }
-        if (ent[r] == nullptr && vec.size() < 96) {
+        if (ent[r] == nullptr && vec.size() < 512) {
           vec.push_back(StageGpu::PreMoeGraphEntry{});
           ent[r] = &vec.back();
           ent[r]->key = gkey;
@@ -15127,10 +15160,11 @@ bool Ds41StagePipeline::run_layer_tpep4(int layer_idx, int seqlen, int start_pos
                                         const uint8_t* img_mask_host, const int64_t* engram_hashes_host,
                                         int* active_kv_slot, int* active_comp_len, int* active_topk_k,
                                         const SpecTree* tree, CedLayerCtx* ced, std::string* err,
-                                        bool is_prefill) {
+                                        bool is_prefill, const uint16_t* pre_gathered_eng_f16) {
   return run_layer_tpep<4>(tpep_stages_, tpep_pool_.get(), ar_attn_in_flight_, ar_ffn_in_flight_,
                            layer_idx, seqlen, start_pos, img_mask_host, engram_hashes_host,
-                           active_kv_slot, active_comp_len, active_topk_k, tree, ced, err, is_prefill);
+                           active_kv_slot, active_comp_len, active_topk_k, tree, ced, err, is_prefill,
+                           pre_gathered_eng_f16);
 }
 
 
@@ -16825,6 +16859,8 @@ struct Ds41StagePipeline::PpDecoderWaveState {
 
   bool parallel_mode = false;
   std::chrono::steady_clock::time_point wave_t0{};
+  std::vector<double> stage_active_us;
+  std::vector<uint64_t> stage_active_mbs;
   std::vector<std::unique_ptr<Ds41SpscQueue<StagePkt>>> qs;
   std::vector<std::thread> threads;
   std::atomic<bool> failed{false};
@@ -16899,6 +16935,8 @@ bool Ds41StagePipeline::begin_decoder_pp_wave(std::string* err) {
   }
 
   const size_t S = stages_.size();
+  w->stage_active_us.assign(S, 0.0);
+  w->stage_active_mbs.assign(S, 0ULL);
   w->qs.reserve(S);
   for (size_t si = 0; si < S; ++si) {
     w->qs.push_back(std::make_unique<Ds41SpscQueue<PpDecoderWaveState::StagePkt>>(2));
@@ -16948,6 +16986,7 @@ bool Ds41StagePipeline::begin_decoder_pp_wave(std::string* err) {
       PpDecoderWaveState::StagePkt pkt;
       while (wptr->qs[si]->pop(&pkt)) {
         if (wptr->failed.load(std::memory_order_acquire)) break;
+        const auto t_pkt0 = std::chrono::steady_clock::now();
         const int chunk_end = pkt.orig_start_pos + pkt.orig_seqlen;
         const int eff_prompt_end =
             (pkt.prompt_total_end_pos > 0) ? std::max(pkt.prompt_total_end_pos, chunk_end) : chunk_end;
@@ -17164,6 +17203,9 @@ bool Ds41StagePipeline::begin_decoder_pp_wave(std::string* err) {
               !stage_ce(cudaGetLastError(), "stage handoff CUDA error")) {
             break;
           }
+          wptr->stage_active_us[si] +=
+              std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_pkt0).count();
+          ++wptr->stage_active_mbs[si];
           if (!wptr->qs[si + 1]->push(std::move(pkt))) break;
         } else {
           // Terminal stage (e.g. epyc2 GPU 2: L32..39 + lm_head + DSpark).
@@ -17205,13 +17247,18 @@ bool Ds41StagePipeline::begin_decoder_pp_wave(std::string* err) {
                 !stage_ce(cudaGetLastError(), "term non-final CUDA error")) {
               break;
             }
+            wptr->stage_active_us[si] +=
+                std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_pkt0).count();
+            ++wptr->stage_active_mbs[si];
             continue;
           }
 
           const auto t_head0 = std::chrono::steady_clock::now();
+          wptr->stage_active_us[si] +=
+              std::chrono::duration<double, std::micro>(t_head0 - t_pkt0).count();
+          ++wptr->stage_active_mbs[si];
           PpWorkerMbOutput out{};
-          out.prof.layers_ms = static_cast<float>(
-              std::chrono::duration<double, std::milli>(t_head0 - wptr->wave_t0).count());
+          out.prof.layers_ms = static_cast<float>(wptr->stage_active_us[si] * 1e-3);
           kern::launch_mhc_pre_rmsnorm_f16(st.d_h4, st.d_pre_mix, st.d_final_norm, st.d_x,
                                            pkt.cur_len, Config::kDim, Config::kRmsNormEps, st.stream);
           const __half* eval_x = st.d_x + static_cast<size_t>(pkt.cur_len - 1) * Config::kDim;
@@ -17417,6 +17464,27 @@ bool Ds41StagePipeline::finish_decoder_pp_wave(PpWorkerMbOutput* out, std::strin
     if (w->any_ced_pruned.load(std::memory_order_relaxed)) {
       kv_ced_pruned_ = true;
       kv_ced_target_end_pos_ = std::max(kv_ced_target_end_pos_, w->max_ced_target.load(std::memory_order_relaxed));
+    }
+    if (w->has_final_out) {
+      double max_stage_ms = 0.0;
+      for (double u : w->stage_active_us) {
+        max_stage_ms = std::max(max_stage_ms, u * 1e-3);
+      }
+      // Report true active worker stage compute time (excluding idle wait on Master's pipeline pace!).
+      w->final_out.prof.layers_ms = static_cast<float>(max_stage_ms);
+      if (vxds_profile_enabled()) {
+        const double wave_wall_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w->wave_t0).count();
+        std::fprintf(stderr, "[ds41-pp-worker][PP-WAVE] wall=%.1f ms max_stage_active=%.1f ms",
+                     wave_wall_ms, max_stage_ms);
+        for (size_t si = 0; si < w->stage_active_us.size(); ++si) {
+          std::fprintf(stderr, " | S%zu(L%d, %llu active mbs): %.1f ms",
+                       si, stages_[si]->l_begin,
+                       static_cast<unsigned long long>(w->stage_active_mbs[si]),
+                       w->stage_active_us[si] * 1e-3);
+        }
+        std::fprintf(stderr, "\n");
+      }
     }
   }
   if (w->failed.load(std::memory_order_acquire) || !w->has_final_out) {
@@ -17659,12 +17727,62 @@ bool Ds41StagePipeline::run_pp_pipelined_prefill(
   if (has_engram_) {
     batch_engram_hashes.resize(static_cast<size_t>(M_tot) * eng_stride);
     engram_host_.compute_hashes(toks, M_tot, start_pos, nullptr, batch_engram_hashes.data());
+    if (!engram_pool_) engram_pool_ = std::make_unique<EngramPrefetchPool>();
   }
 
+  const size_t N_st = mstages.size();
+  // Ensure cached pinned host bounce pool (`3*N_st + 4` slots >= max simultaneously live packets across queues + threads)
+  // so every stage-to-stage H2D/D2H and pre-gathered Engram H2D uses zero-fault 12.5 GB/s pinned DMA!
+  const size_t want_pin_slots = N_st * 3 + 4;
+  if (pp_pin_pool_.size() < want_pin_slots || pp_pin_pool_cap_ < eff_pp_mb ||
+      (has_engram_ && !pp_pin_pool_has_eng_)) {
+    if (pp_pin_pool_cap_ < eff_pp_mb || (has_engram_ && !pp_pin_pool_has_eng_)) {
+      free_pp_pin_pool();
+    }
+    const int alloc_cap = std::max(pp_pin_pool_cap_, eff_pp_mb);
+    const size_t x_bytes_cap = static_cast<size_t>(alloc_cap) * 4 * Config::kDim * sizeof(uint16_t);
+    const size_t p_bytes_cap = static_cast<size_t>(alloc_cap) * 4 * sizeof(float);
+    const size_t e_bytes_cap = static_cast<size_t>(alloc_cap) * EngramHostRuntime::kOutDim * sizeof(uint16_t);
+    bool alloc_ok = true;
+    while (pp_pin_pool_.size() < want_pin_slots) {
+      PpPinSlot sl{};
+      cudaError_t ce = cudaMallocHost(&sl.x_fp16, x_bytes_cap);
+      if (ce == cudaSuccess) ce = cudaMallocHost(&sl.pre_mix, p_bytes_cap);
+      if (ce == cudaSuccess && has_engram_) {
+        ce = cudaMallocHost(&sl.eng_f16[0], e_bytes_cap);
+        if (ce == cudaSuccess) ce = cudaMallocHost(&sl.eng_f16[1], e_bytes_cap);
+      }
+      if (ce != cudaSuccess || !sl.x_fp16 || !sl.pre_mix ||
+          (has_engram_ && (!sl.eng_f16[0] || !sl.eng_f16[1]))) {
+        (void)cudaGetLastError();
+        if (sl.x_fp16) cudaFreeHost(sl.x_fp16);
+        if (sl.pre_mix) cudaFreeHost(sl.pre_mix);
+        if (sl.eng_f16[0]) cudaFreeHost(sl.eng_f16[0]);
+        if (sl.eng_f16[1]) cudaFreeHost(sl.eng_f16[1]);
+        alloc_ok = false;
+        break;
+      }
+      pp_pin_pool_.push_back(sl);
+    }
+    if (alloc_ok) {
+      pp_pin_pool_cap_ = alloc_cap;
+      pp_pin_pool_has_eng_ = has_engram_;
+    } else {
+      free_pp_pin_pool();
+    }
+  }
+  const bool use_pin_pool = (pp_pin_pool_.size() >= want_pin_slots && pp_pin_pool_cap_ >= eff_pp_mb &&
+                             (!has_engram_ || pp_pin_pool_has_eng_));
+
   struct MasterPkt {
+    int pin_slot = -1;
+    size_t x_elems = 0;
+    size_t pre_elems = 0;
+    bool has_pre_eng = false;
     std::vector<uint16_t> emb_fp16;
     std::vector<uint16_t> x_fp16;
     std::vector<float> pre_mix;
+    std::vector<uint16_t> eng_f16_fb[2];
     Csa2Handoff csa2;
     const int64_t* engram_hashes = nullptr;
     int orig_start_pos = 0;
@@ -17680,6 +17798,19 @@ bool Ds41StagePipeline::run_pp_pipelined_prefill(
     bool is_wave_last = false;
     bool run_dspark = false;
     bool return_last_logits = false;
+  };
+  auto pkt_emb_ptr = [&](const MasterPkt& p) -> const uint16_t* {
+    return (p.pin_slot >= 0) ? pp_pin_pool_[static_cast<size_t>(p.pin_slot)].x_fp16 : p.emb_fp16.data();
+  };
+  auto pkt_x_ptr = [&](const MasterPkt& p) -> const uint16_t* {
+    return (p.pin_slot >= 0) ? pp_pin_pool_[static_cast<size_t>(p.pin_slot)].x_fp16 : p.x_fp16.data();
+  };
+  auto pkt_pre_ptr = [&](const MasterPkt& p) -> const float* {
+    return (p.pin_slot >= 0) ? pp_pin_pool_[static_cast<size_t>(p.pin_slot)].pre_mix : p.pre_mix.data();
+  };
+  auto pkt_eng_ptr = [&](const MasterPkt& p, int ei) -> const uint16_t* {
+    if (!p.has_pre_eng || ei < 0 || ei >= 2) return nullptr;
+    return (p.pin_slot >= 0) ? pp_pin_pool_[static_cast<size_t>(p.pin_slot)].eng_f16[ei] : p.eng_f16_fb[ei].data();
   };
 
   struct FlushGuard {
@@ -17697,11 +17828,18 @@ bool Ds41StagePipeline::run_pp_pipelined_prefill(
   } guard(in_super_flush_, micro_prof_enabled_);
   const auto pp_wall_t0 = guard.saved_mprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
-  const size_t N_st = mstages.size();
   std::vector<std::unique_ptr<Ds41SpscQueue<MasterPkt>>> qs;
   qs.reserve(N_st + 1);
   for (size_t i = 0; i <= N_st; ++i) {
     qs.push_back(std::make_unique<Ds41SpscQueue<MasterPkt>>(2));
+  }
+
+  std::mutex slot_mu;
+  std::condition_variable slot_cv;
+  std::vector<int> free_slots;
+  if (use_pin_pool) {
+    free_slots.reserve(want_pin_slots);
+    for (int s = static_cast<int>(want_pin_slots) - 1; s >= 0; --s) free_slots.push_back(s);
   }
 
   std::atomic<bool> failed{false};
@@ -17719,6 +17857,24 @@ bool Ds41StagePipeline::run_pp_pipelined_prefill(
     for (auto& q : qs) {
       if (q) q->abort();
     }
+    slot_cv.notify_all();
+  };
+  auto acquire_slot = [&]() -> int {
+    if (!use_pin_pool) return -1;
+    std::unique_lock<std::mutex> lk(slot_mu);
+    slot_cv.wait(lk, [&]() { return !free_slots.empty() || failed.load(std::memory_order_acquire); });
+    if (failed.load(std::memory_order_acquire) || free_slots.empty()) return -1;
+    const int s = free_slots.back();
+    free_slots.pop_back();
+    return s;
+  };
+  auto release_slot = [&](int s) {
+    if (s < 0) return;
+    {
+      std::lock_guard<std::mutex> lk(slot_mu);
+      free_slots.push_back(s);
+    }
+    slot_cv.notify_one();
   };
 
   int32_t net_n_acc = 0;
@@ -17779,13 +17935,18 @@ bool Ds41StagePipeline::run_pp_pipelined_prefill(
       };
       auto upload_stage_input = [&](StageGpu& st, const MasterPkt& pkt, bool is_first, int next_slot_needed) -> bool {
         cudaSetDevice(st.dev);
+        auto finish_up = [&](bool ok_v, const char* what) -> bool {
+          const cudaError_t lce = cudaGetLastError();
+          if (!ok_v) return false;
+          return stage_ce(lce, what);
+        };
         if (is_first) {
           const size_t eb = static_cast<size_t>(pkt.orig_seqlen) * Config::kDim * sizeof(uint16_t);
-          if (!stage_ce(cudaMemcpyAsync(st.d_x, pkt.emb_fp16.data(), eb, cudaMemcpyHostToDevice, st.stream), "H2D emb")) {
-            return false;
+          if (!stage_ce(cudaMemcpyAsync(st.d_x, pkt_emb_ptr(pkt), eb, cudaMemcpyHostToDevice, st.stream), "H2D emb")) {
+            return finish_up(false, "H2D emb");
           }
           kern::launch_mhc_expand_init(st.d_x, st.d_h4, st.d_pre_mix, pkt.orig_seqlen, Config::kDim, st.stream);
-          return stage_ce(cudaGetLastError(), "mhc_expand_init");
+          return finish_up(true, "mhc_expand_init");
         }
         if (next_slot_needed >= 0 && !pkt.csa2.comp_kv.empty() && !pkt.csa2.idx_k.empty() &&
             st.compress_kv[next_slot_needed] != nullptr && st.index_k[next_slot_needed] != nullptr) {
@@ -17799,22 +17960,22 @@ bool Ds41StagePipeline::run_pp_pipelined_prefill(
                                         pkt.csa2.idx_k.data(), pkt.csa2.idx_k.size() * sizeof(uint16_t),
                                         cudaMemcpyHostToDevice, st.stream),
                         "H2D stage idx_k")) {
-            return false;
+            return finish_up(false, "H2D stage KV");
           }
         }
-        if (pkt.ced_skipped_tail) return true;
+        if (pkt.ced_skipped_tail) return finish_up(true, "H2D skip tail");
         const size_t xb = static_cast<size_t>(pkt.cur_len) * 4 * Config::kDim * sizeof(uint16_t);
         const size_t pb = static_cast<size_t>(pkt.cur_len) * 4 * sizeof(float);
-        if (!stage_ce(cudaMemcpyAsync(st.d_h4, pkt.x_fp16.data(), xb, cudaMemcpyHostToDevice, st.stream), "H2D d_h4") ||
-            !stage_ce(cudaMemcpyAsync(st.d_pre_mix, pkt.pre_mix.data(), pb, cudaMemcpyHostToDevice, st.stream), "H2D d_pre_mix")) {
-          return false;
+        if (!stage_ce(cudaMemcpyAsync(st.d_h4, pkt_x_ptr(pkt), xb, cudaMemcpyHostToDevice, st.stream), "H2D d_h4") ||
+            !stage_ce(cudaMemcpyAsync(st.d_pre_mix, pkt_pre_ptr(pkt), pb, cudaMemcpyHostToDevice, st.stream), "H2D d_pre_mix")) {
+          return finish_up(false, "H2D d_h4/d_pre_mix");
         }
         if (!pkt.csa2.topk_idxs.empty() && !Config::is_index_source(st.l_begin) && st.shared_topk_idxs != nullptr) {
           if (!stage_ce(cudaMemcpyAsync(st.shared_topk_idxs, pkt.csa2.topk_idxs.data(),
                                         pkt.csa2.topk_idxs.size() * sizeof(int32_t),
                                         cudaMemcpyHostToDevice, st.stream),
                         "H2D stage topk_idxs")) {
-            return false;
+            return finish_up(false, "H2D stage topk_idxs");
           }
         }
         if (!pkt.csa2.cand_mask.empty() && st.candidate_mask != nullptr &&
@@ -17822,10 +17983,10 @@ bool Ds41StagePipeline::run_pp_pipelined_prefill(
           if (!stage_ce(cudaMemcpyAsync(st.candidate_mask, pkt.csa2.cand_mask.data(),
                                         pkt.csa2.cand_mask.size(), cudaMemcpyHostToDevice, st.stream),
                         "H2D stage cand_mask")) {
-            return false;
+            return finish_up(false, "H2D stage cand_mask");
           }
         }
-        return true;
+        return finish_up(true, "H2D upload");
       };
 
       std::vector<uint8_t> local_cand_d2h;
@@ -17899,9 +18060,15 @@ bool Ds41StagePipeline::run_pp_pipelined_prefill(
                 if (l == Config::kCandidateSourceLayer) ced.cand_row_offset = 0;
                 if (Config::is_index_source(l)) ced.topk_row_offset = 0;
               }
+              const int eng_idx = Config::engram_index(l);
+              const uint16_t* pre_eng =
+                  (eng_idx >= 0 && pkt.has_pre_eng &&
+                   pkt.cur_start == pkt.orig_start_pos && pkt.cur_len == pkt.orig_seqlen)
+                      ? pkt_eng_ptr(pkt, eng_idx)
+                      : nullptr;
               if (!run_layer_on_stage(st, ly, pkt.cur_len, pkt.cur_start, nullptr, pkt.engram_hashes,
                                       &pkt.active_kv_slot, &pkt.active_comp_len, &pkt.active_topk_k,
-                                      nullptr, &ced, &lerr)) {
+                                      nullptr, &ced, &lerr, pre_eng)) {
                 record_fail(lerr.empty() ? "PP master serial layer failed" : lerr);
                 ok = false;
                 break;
@@ -17911,8 +18078,16 @@ bool Ds41StagePipeline::run_pp_pipelined_prefill(
           }
         } else if (spec.kind == MasterStageKind::PreTp2) {
           last_rank0 = pre_tpep_stages_[0].get();
-          for (int r = 0; r < 2 && ok; ++r) {
-            if (!upload_stage_input(*pre_tpep_stages_[static_cast<size_t>(r)], pkt, is_first_ms, use_in_slot)) ok = false;
+          if (pre_tpep_pool_) {
+            bool up_ok[2] = {true, true};
+            pre_tpep_pool_->run_parallel([&](int r) {
+              up_ok[r] = upload_stage_input(*pre_tpep_stages_[static_cast<size_t>(r)], pkt, is_first_ms, use_in_slot);
+            });
+            ok = up_ok[0] && up_ok[1];
+          } else {
+            for (int r = 0; r < 2 && ok; ++r) {
+              if (!upload_stage_input(*pre_tpep_stages_[static_cast<size_t>(r)], pkt, is_first_ms, use_in_slot)) ok = false;
+            }
           }
           if (ok && !pkt.ced_skipped_tail) {
             const int n_ly = static_cast<int>(pre_tpep_stages_[0]->layers.size());
@@ -17957,10 +18132,16 @@ bool Ds41StagePipeline::run_pp_pipelined_prefill(
                 if (l == Config::kCandidateSourceLayer) ced.cand_row_offset = 0;
                 if (Config::is_index_source(l)) ced.topk_row_offset = 0;
               }
+              const int eng_idx = Config::engram_index(l);
+              const uint16_t* pre_eng =
+                  (eng_idx >= 0 && pkt.has_pre_eng &&
+                   pkt.cur_start == pkt.orig_start_pos && pkt.cur_len == pkt.orig_seqlen)
+                      ? pkt_eng_ptr(pkt, eng_idx)
+                      : nullptr;
               if (!run_layer_tpep<2>(pre_tpep_stages_, pre_tpep_pool_.get(), pre_ar_attn_in_flight_, pre_ar_ffn_in_flight_,
                                      li, pkt.cur_len, pkt.cur_start, nullptr, pkt.engram_hashes,
                                      &pkt.active_kv_slot, &pkt.active_comp_len, &pkt.active_topk_k,
-                                     nullptr, &ced, &lerr, /*is_prefill=*/true)) {
+                                     nullptr, &ced, &lerr, /*is_prefill=*/true, pre_eng)) {
                 record_fail(lerr.empty() ? "PP master TP2 layer failed" : lerr);
                 ok = false;
                 break;
@@ -17980,8 +18161,16 @@ bool Ds41StagePipeline::run_pp_pipelined_prefill(
         } else {
           // MasterStageKind::Tp4
           last_rank0 = tpep_stages_[0].get();
-          for (int r = 0; r < 4 && ok; ++r) {
-            if (!upload_stage_input(*tpep_stages_[static_cast<size_t>(r)], pkt, is_first_ms, use_in_slot)) ok = false;
+          if (tpep_pool_) {
+            bool up_ok[4] = {true, true, true, true};
+            tpep_pool_->run_parallel([&](int r) {
+              up_ok[r] = upload_stage_input(*tpep_stages_[static_cast<size_t>(r)], pkt, is_first_ms, use_in_slot);
+            });
+            ok = up_ok[0] && up_ok[1] && up_ok[2] && up_ok[3];
+          } else {
+            for (int r = 0; r < 4 && ok; ++r) {
+              if (!upload_stage_input(*tpep_stages_[static_cast<size_t>(r)], pkt, is_first_ms, use_in_slot)) ok = false;
+            }
           }
           if (ok && !pkt.ced_skipped_tail) {
             const int n_ly = static_cast<int>(tpep_stages_[0]->layers.size());
@@ -18026,9 +18215,15 @@ bool Ds41StagePipeline::run_pp_pipelined_prefill(
                 if (l == Config::kCandidateSourceLayer) ced.cand_row_offset = 0;
                 if (Config::is_index_source(l)) ced.topk_row_offset = 0;
               }
+              const int eng_idx = Config::engram_index(l);
+              const uint16_t* pre_eng =
+                  (eng_idx >= 0 && pkt.has_pre_eng &&
+                   pkt.cur_start == pkt.orig_start_pos && pkt.cur_len == pkt.orig_seqlen)
+                      ? pkt_eng_ptr(pkt, eng_idx)
+                      : nullptr;
               if (!run_layer_tpep4(li, pkt.cur_len, pkt.cur_start, nullptr, pkt.engram_hashes,
                                    &pkt.active_kv_slot, &pkt.active_comp_len, &pkt.active_topk_k,
-                                   nullptr, &ced, &lerr, /*is_prefill=*/true)) {
+                                   nullptr, &ced, &lerr, /*is_prefill=*/true, pre_eng)) {
                 record_fail(lerr.empty() ? "PP master TP4 layer failed" : lerr);
                 ok = false;
                 break;
@@ -18057,20 +18252,35 @@ bool Ds41StagePipeline::run_pp_pipelined_prefill(
         }
         const auto t_xfer0 = do_pp_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
-        // D2H outputs from `last_rank0` for downstream stage or RoCEv2 net thread.
+        // D2H outputs from `last_rank0` for downstream stage or RoCEv2 net thread (pinned zero-copy when pool active!).
         StageGpu& out_st = *last_rank0;
         cudaSetDevice(out_st.dev);
         pkt.emb_fp16.clear();
         if (pkt.ced_skipped_tail) {
-          pkt.x_fp16.clear();
-          pkt.pre_mix.clear();
+          pkt.x_elems = 0;
+          pkt.pre_elems = 0;
+          if (pkt.pin_slot < 0) {
+            pkt.x_fp16.clear();
+            pkt.pre_mix.clear();
+          }
         } else {
-          pkt.x_fp16.resize(static_cast<size_t>(pkt.cur_len) * 4 * Config::kDim);
-          pkt.pre_mix.resize(static_cast<size_t>(pkt.cur_len) * 4);
-          if (!stage_ce(cudaMemcpyAsync(pkt.x_fp16.data(), out_st.d_h4, pkt.x_fp16.size() * sizeof(uint16_t),
+          pkt.x_elems = static_cast<size_t>(pkt.cur_len) * 4 * Config::kDim;
+          pkt.pre_elems = static_cast<size_t>(pkt.cur_len) * 4;
+          uint16_t* dst_x = nullptr;
+          float* dst_pre = nullptr;
+          if (pkt.pin_slot >= 0) {
+            dst_x = pp_pin_pool_[static_cast<size_t>(pkt.pin_slot)].x_fp16;
+            dst_pre = pp_pin_pool_[static_cast<size_t>(pkt.pin_slot)].pre_mix;
+          } else {
+            pkt.x_fp16.resize(pkt.x_elems);
+            pkt.pre_mix.resize(pkt.pre_elems);
+            dst_x = pkt.x_fp16.data();
+            dst_pre = pkt.pre_mix.data();
+          }
+          if (!stage_ce(cudaMemcpyAsync(dst_x, out_st.d_h4, pkt.x_elems * sizeof(uint16_t),
                                         cudaMemcpyDeviceToHost, out_st.stream),
                         "D2H out d_h4") ||
-              !stage_ce(cudaMemcpyAsync(pkt.pre_mix.data(), out_st.d_pre_mix, pkt.pre_mix.size() * sizeof(float),
+              !stage_ce(cudaMemcpyAsync(dst_pre, out_st.d_pre_mix, pkt.pre_elems * sizeof(float),
                                         cudaMemcpyDeviceToHost, out_st.stream),
                         "D2H out d_pre_mix")) {
             break;
@@ -18170,17 +18380,24 @@ bool Ds41StagePipeline::run_pp_pipelined_prefill(
   std::thread pp_net_thread([&]() {
     MasterPkt pkt;
     while (qs[N_st]->pop(&pkt)) {
-      if (failed.load(std::memory_order_acquire)) break;
+      if (failed.load(std::memory_order_acquire)) {
+        release_slot(pkt.pin_slot);
+        pkt.pin_slot = -1;
+        break;
+      }
       std::string nerr;
       const auto t_ns0 = do_pp_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-      if (!remote_pp_->send_prefill_mb_pipelined(
-              pkt.x_fp16.empty() ? nullptr : pkt.x_fp16.data(), pkt.x_fp16.size(),
-              pkt.pre_mix.empty() ? nullptr : pkt.pre_mix.data(), pkt.pre_mix.size(),
-              pkt.orig_seqlen, pkt.orig_start_pos,
-              pkt.is_wave_last && pkt.run_dspark,
-              pkt.is_wave_last && pkt.return_last_logits,
-              /*expect_reply=*/pkt.is_wave_last,
-              samp, &pkt.csa2, eff_prompt_end, &nerr)) {
+      const bool send_ok = remote_pp_->send_prefill_mb_pipelined(
+          (pkt.x_elems > 0) ? pkt_x_ptr(pkt) : nullptr, pkt.x_elems,
+          (pkt.pre_elems > 0) ? pkt_pre_ptr(pkt) : nullptr, pkt.pre_elems,
+          pkt.orig_seqlen, pkt.orig_start_pos,
+          pkt.is_wave_last && pkt.run_dspark,
+          pkt.is_wave_last && pkt.return_last_logits,
+          /*expect_reply=*/pkt.is_wave_last,
+          samp, &pkt.csa2, eff_prompt_end, &nerr);
+      release_slot(pkt.pin_slot);
+      pkt.pin_slot = -1;
+      if (!send_ok) {
         record_fail(nerr.empty() ? "PP net send_prefill_mb_pipelined failed" : nerr);
         break;
       }
@@ -18208,12 +18425,16 @@ bool Ds41StagePipeline::run_pp_pipelined_prefill(
     }
   });
 
-  // Main thread feeds all planned micro-batches into stage 0 (gather embeddings -> bounded queue push).
+  // Main thread feeds all planned micro-batches into stage 0:
+  // Overlaps 4-thread DDR4 Engram pre-gather (`L1` + `L14`) with embedding gather into recycled pinned slots
+  // so `S0(L1)`, `S3(L14)`, `PreTp2(L1)`, and `Tp4(L14)` perform ZERO synchronous CPU Engram gather!
   for (size_t mi = 0; mi < plan.size(); ++mi) {
     if (failed.load(std::memory_order_acquire)) break;
     const auto& mp = plan[mi];
     const int off = mp.start_pos - start_pos;
     MasterPkt pkt{};
+    pkt.pin_slot = acquire_slot();
+    if (use_pin_pool && pkt.pin_slot < 0) break;  // failed fired while waiting for slot
     pkt.orig_start_pos = mp.start_pos;
     pkt.orig_seqlen = mp.len;
     pkt.cur_start = mp.start_pos;
@@ -18226,7 +18447,39 @@ bool Ds41StagePipeline::run_pp_pipelined_prefill(
                      (!need_chunk_outputs || (mp.start_pos + mp.len) >= eff_prompt_end) &&
                      !cfg_.collect_imatrix;
     pkt.engram_hashes = has_engram_ ? (batch_engram_hashes.data() + static_cast<size_t>(off) * eng_stride) : nullptr;
-    pkt.emb_fp16.resize(static_cast<size_t>(mp.len) * Config::kDim);
+
+    uint16_t* emb_dst = nullptr;
+    if (pkt.pin_slot >= 0) {
+      emb_dst = pp_pin_pool_[static_cast<size_t>(pkt.pin_slot)].x_fp16;
+    } else {
+      pkt.emb_fp16.resize(static_cast<size_t>(mp.len) * Config::kDim);
+      emb_dst = pkt.emb_fp16.data();
+    }
+
+    bool eng_started = false;
+    if (has_engram_ && pkt.engram_hashes != nullptr) {
+      uint16_t* eng0_dst = nullptr;
+      uint16_t* eng1_dst = nullptr;
+      if (pkt.pin_slot >= 0) {
+        eng0_dst = pp_pin_pool_[static_cast<size_t>(pkt.pin_slot)].eng_f16[0];
+        eng1_dst = pp_pin_pool_[static_cast<size_t>(pkt.pin_slot)].eng_f16[1];
+      } else {
+        const size_t eng_elems = static_cast<size_t>(mp.len) * EngramHostRuntime::kOutDim;
+        pkt.eng_f16_fb[0].resize(eng_elems);
+        pkt.eng_f16_fb[1].resize(eng_elems);
+        eng0_dst = pkt.eng_f16_fb[0].data();
+        eng1_dst = pkt.eng_f16_fb[1].data();
+      }
+      if (engram_pool_) {
+        engram_pool_->start(&engram_host_, pkt.engram_hashes, mp.len, eng0_dst, eng1_dst);
+        eng_started = true;
+      } else {
+        engram_host_.gather_dequant_f16(0, pkt.engram_hashes, mp.len, eng0_dst);
+        engram_host_.gather_dequant_f16(1, pkt.engram_hashes, mp.len, eng1_dst);
+        pkt.has_pre_eng = true;
+      }
+    }
+
     bool tok_ok = true;
     for (int i = 0; i < mp.len; ++i) {
       const int32_t tid = toks[off + i];
@@ -18235,11 +18488,19 @@ bool Ds41StagePipeline::run_pp_pipelined_prefill(
         tok_ok = false;
         break;
       }
-      std::memcpy(pkt.emb_fp16.data() + static_cast<size_t>(i) * Config::kDim,
+      std::memcpy(emb_dst + static_cast<size_t>(i) * Config::kDim,
                   embed_host_f16_ + static_cast<size_t>(tid) * Config::kDim,
                   Config::kDim * sizeof(uint16_t));
     }
-    if (!tok_ok) break;
+    if (eng_started) {
+      engram_pool_->wait_layer(0);
+      engram_pool_->wait_layer(1);
+      pkt.has_pre_eng = true;
+    }
+    if (!tok_ok) {
+      release_slot(pkt.pin_slot);
+      break;
+    }
     if (!qs[0]->push(std::move(pkt))) break;
   }
   qs[0]->close();
@@ -21253,6 +21514,23 @@ bool Ds41StagePipeline::forward_single_node(const int32_t* token_ids, int seqlen
     }
 
     if (out_n_accepted) *out_n_accepted = n_acc;
+    if (micro_prof_enabled_) {
+      const auto t_pp_done = std::chrono::steady_clock::now();
+      auto& mc = is_prefill ? micro_prof_.prefill : micro_prof_.decode;
+      ++mc.steps;
+      mc.tokens += static_cast<uint64_t>(seqlen);
+      mc.accepted_tokens += static_cast<uint64_t>(n_acc);
+      const double total_us = std::chrono::duration<double, std::micro>(t_pp_done - t_pp0).count();
+      const double remote_rtt_us = std::chrono::duration<double, std::micro>(t_pp_done - t_pp_enc).count();
+      const double worker_tot_us =
+          (static_cast<double>(dprof.layers_ms) + static_cast<double>(dprof.head_ms) +
+           static_cast<double>(dprof.dspark_ms)) * 1000.0;
+      mc.wall_us += total_us;
+      mc.remote_aux_worker_us += static_cast<double>(dprof.layers_ms) * 1000.0;
+      mc.remote_aux_rdma_wait_us += std::max(0.0, remote_rtt_us - worker_tot_us);
+      mc.dense_mhc_us += static_cast<double>(dprof.head_ms) * 1000.0;
+      mc.dspark_treespark_us += static_cast<double>(dprof.dspark_ms) * 1000.0;
+    }
     if (out_prof) {
       out_prof->pre_ms = static_cast<float>(std::chrono::duration<double, std::milli>(t_pp_enc - t_pp0).count());
       out_prof->tpep_ms = 0.0f;

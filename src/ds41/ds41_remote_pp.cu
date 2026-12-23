@@ -1026,10 +1026,16 @@ bool run_remote_pp_worker(const RemotePpWorkerConfig& cfg, std::string* err) {
     while (session_open) {
       FrameHeader fh{};
       std::string io_err;
+      // Wait indefinitely between client requests (`timeout_ms = -1`, matching ds41_remote_aux)
+      // while QsfpLink still polls peer socket liveness (TCP POLLHUP / RDMA tcp_peer_closed), so
+      // idle `vx serve` sessions survive indefinitely while peer crashes/disconnects fail promptly.
+      // Keep bounded IO timeout while an active pipelined prefill wave is in flight.
+      link.set_io_timeout_ms(pipe.decoder_pp_wave_active() ? remote_pp_io_timeout_ms() : -1);
       if (!link.recv_header(&fh, &io_err)) {
         std::fprintf(stderr, "[ds41-pp-worker] Session %s closed (%s)\n", peer_ip.c_str(), io_err.c_str());
         break;
       }
+      link.set_io_timeout_ms(remote_pp_io_timeout_ms());
       const MsgType mt = static_cast<MsgType>(fh.type);
 
       if (mt == MsgType::PpShutdown || mt == MsgType::Shutdown) {

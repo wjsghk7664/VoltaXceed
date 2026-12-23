@@ -57,19 +57,7 @@ const char* engram_io_env() {
 }
 
 bool should_use_pread_mode(bool has_valid_fds) {
-  if (!has_valid_fds) return false;
-  if (const char* env = engram_io_env()) {
-    if (std::strcmp(env, "ssd") == 0 || std::strcmp(env, "pread") == 0 ||
-        std::strcmp(env, "uring") == 0 || std::strcmp(env, "io_uring") == 0 ||
-        std::strcmp(env, "direct") == 0 || std::strcmp(env, "1") == 0) {
-      return true;
-    }
-    if (std::strcmp(env, "ram") == 0 || std::strcmp(env, "mmap") == 0 || std::strcmp(env, "0") == 0) {
-      return false;
-    }
-  }
-  const uint64_t ram_b = detect_host_ram_bytes();
-  return ram_b < (256ULL << 30);
+  return ds41_engram_should_use_ssd_mode(has_valid_fds, engram_io_env(), detect_host_ram_bytes());
 }
 
 #if defined(__linux__)
@@ -819,8 +807,28 @@ bool EngramHostRuntime::init_from_shard(const VxdsShard& shard, int max_seq_len,
 #endif
     }
     use_io_uring = probe_io_uring_supported();
-    std::fprintf(stderr, "[ds41 engram] mode=ssd backend=%s direct=%d\n",
-                 use_io_uring ? "io_uring" : "pread", use_direct_io ? 1 : 0);
+    std::fprintf(stderr, "[ds41 engram] mode=ssd backend=%s direct=%d (host_ram=%.1f GiB)\n",
+                 use_io_uring ? "io_uring" : "pread", use_direct_io ? 1 : 0,
+                 static_cast<double>(detect_host_ram_bytes()) / static_cast<double>(1ULL << 30));
+  } else {
+    const long page_sz = ::sysconf(_SC_PAGESIZE);
+    const uint64_t ps = (page_sz > 0) ? static_cast<uint64_t>(page_sz) : 4096ULL;
+    for (int li = 0; li < kNumLayers; ++li) {
+      const uint64_t wb = static_cast<uint64_t>(num_embeddings[li]) * kHeadDim;
+      const uint64_t sb = static_cast<uint64_t>(num_embeddings[li]) * kScaleCols;
+      if (weight_fp8[li] != nullptr && wb >= ps) {
+        const uintptr_t wa = (reinterpret_cast<uintptr_t>(weight_fp8[li]) + ps - 1) & ~(ps - 1);
+        const uintptr_t we = (reinterpret_cast<uintptr_t>(weight_fp8[li]) + wb) & ~(ps - 1);
+        if (we > wa) ::madvise(reinterpret_cast<void*>(wa), static_cast<size_t>(we - wa), MADV_RANDOM);
+      }
+      if (scale_e8m0[li] != nullptr && sb >= ps) {
+        const uintptr_t sa = (reinterpret_cast<uintptr_t>(scale_e8m0[li]) + ps - 1) & ~(ps - 1);
+        const uintptr_t se = (reinterpret_cast<uintptr_t>(scale_e8m0[li]) + sb) & ~(ps - 1);
+        if (se > sa) ::madvise(reinterpret_cast<void*>(sa), static_cast<size_t>(se - sa), MADV_RANDOM);
+      }
+    }
+    std::fprintf(stderr, "[ds41 engram] mode=ram (host_ram=%.1f GiB)\n",
+                 static_cast<double>(detect_host_ram_bytes()) / static_cast<double>(1ULL << 30));
   }
 #endif
 

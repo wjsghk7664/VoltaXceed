@@ -1195,6 +1195,31 @@ inline constexpr int ds41_merge_most_severe_cuda_err(int current_err, int new_er
   return current_err;
 }
 
+inline constexpr uint64_t kDs41EngramAutoSsdRamThresholdBytes = 192ULL << 30;
+
+// Pure-host Engram IO mode selector shared by EngramHostRuntime and unit tests:
+// Honors explicit env overrides (`ssd`/`pread`/`uring`/`io_uring`/`direct`/`1` vs `ram`/`mmap`/`0`),
+// and otherwise uses a 192 GiB threshold so 256 GB physical-RAM servers (whose Linux `sysconf(_SC_PHYS_PAGES)`
+// reports ~250..255 GiB usable pages after BIOS/ACPI/kernel holes) ALWAYS stay in fast DDR4 mmap RAM mode
+// instead of calling `MADV_DONTNEED` + random SATA SSD I/O!
+inline bool ds41_engram_should_use_ssd_mode(bool has_valid_fds,
+                                            const char* env_mode,
+                                            uint64_t host_ram_bytes) {
+  if (!has_valid_fds) return false;
+  if (env_mode != nullptr && *env_mode != '\0') {
+    if (std::strcmp(env_mode, "ssd") == 0 || std::strcmp(env_mode, "pread") == 0 ||
+        std::strcmp(env_mode, "uring") == 0 || std::strcmp(env_mode, "io_uring") == 0 ||
+        std::strcmp(env_mode, "direct") == 0 || std::strcmp(env_mode, "1") == 0) {
+      return true;
+    }
+    if (std::strcmp(env_mode, "ram") == 0 || std::strcmp(env_mode, "mmap") == 0 ||
+        std::strcmp(env_mode, "0") == 0) {
+      return false;
+    }
+  }
+  return host_ram_bytes < kDs41EngramAutoSsdRamThresholdBytes;
+}
+
 // 5. Strict-Lossless Adaptive TreeSpark Draft Budget (`VXDS_ADAPTIVE_TREE=1` default ON):
 //    Shrinks draft tree size M on low-acceptance Prose (E[tau] ~ 3.2..3.7 -> M=6) to reduce unique cold
 //    expert misses & Markov sweeps per step while keeping high-acceptance Code/Structured at full base_max_m!

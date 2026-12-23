@@ -1429,7 +1429,8 @@ class Ds41StagePipeline {
                           const uint8_t* img_mask_host, const int64_t* engram_hashes_host,
                           int* active_kv_slot, int* active_comp_len, int* active_topk_k,
                           const SpecTree* tree = nullptr, CedLayerCtx* ced = nullptr,
-                          std::string* err = nullptr);
+                          std::string* err = nullptr,
+                          const uint16_t* pre_gathered_eng_f16 = nullptr);
   template <int TP_N>
   bool run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& group, TpepLaunchPool* pool,
                       bool ar_attn[2], bool ar_ffn[2],
@@ -1437,12 +1438,14 @@ class Ds41StagePipeline {
                       const uint8_t* img_mask_host, const int64_t* engram_hashes_host,
                       int* active_kv_slot, int* active_comp_len, int* active_topk_k,
                       const SpecTree* tree = nullptr, CedLayerCtx* ced = nullptr,
-                      std::string* err = nullptr, bool is_prefill = false);
+                      std::string* err = nullptr, bool is_prefill = false,
+                      const uint16_t* pre_gathered_eng_f16 = nullptr);
   bool run_layer_tpep4(int layer_idx, int seqlen, int start_pos,
                        const uint8_t* img_mask_host, const int64_t* engram_hashes_host,
                        int* active_kv_slot, int* active_comp_len, int* active_topk_k,
                        const SpecTree* tree = nullptr, CedLayerCtx* ced = nullptr,
-                       std::string* err = nullptr, bool is_prefill = false);
+                       std::string* err = nullptr, bool is_prefill = false,
+                       const uint16_t* pre_gathered_eng_f16 = nullptr);
   bool flush_pending_prefill(std::string* err);
   bool run_super_chunk_prefill(const int32_t* toks, int M_tot, int start_pos, int prompt_end_pos,
                                bool is_final, bool run_dspark, const SamplingParams& samp,
@@ -1489,6 +1492,15 @@ class Ds41StagePipeline {
   int pp_mb_size_ = 0;
   bool pp_mb_explicit_ = false;
   int pp_pipe_window_ = 0;
+  struct PpPinSlot {
+    uint16_t* x_fp16 = nullptr;                // [cap * 4 * kDim] (reused as [cap * kDim] emb_fp16 on stage 0)
+    float* pre_mix = nullptr;                  // [cap * 4]
+    uint16_t* eng_f16[2] = {nullptr, nullptr}; // [cap * EngramHostRuntime::kOutDim] each
+  };
+  std::vector<PpPinSlot> pp_pin_pool_;
+  int pp_pin_pool_cap_ = 0;
+  bool pp_pin_pool_has_eng_ = false;
+  void free_pp_pin_pool();
   struct PpDecoderWaveState;
   std::unique_ptr<PpDecoderWaveState> pp_dec_wave_;
   bool ep_aux_mode_ = false;

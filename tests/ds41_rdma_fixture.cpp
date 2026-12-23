@@ -5488,16 +5488,16 @@ void test_pp_phase2_protocol_and_memory_shard() {
                  "PP Phase2: parse_pp_peer_spec rejects invalid inputs");
   }
 
-  // 3) Auto split layer planner (epyc-server 6x16G=96G + epyc2 16+16+32=64G:
-  //    prefill without DSpark -> L24 [100% All-VRAM 24L + 16L, 0B topk];
-  //    serve/VL with VTQ-T2 DSpark -> L25 [100% All-VRAM 4+4+7=15L + DSpark on epyc2, zero S3-FIFO!])
+  // 3) Auto split layer planner (epyc-server 6x16G=96G + epyc2 16+16+32=64G, VTQ-T2):
+  //    Live 9x V100 telemetry proved L24 fits BOTH nodes at 100.0% All-VRAM (Master L0..23: 8L TP2 + 16L NVLink4;
+  //    Worker L24..39: 4+4+8 = 14.5 / 14.5 / 28.2 GiB with DSpark + FP16 lm_head, S3-FIFO=OFF everywhere, 0 B topk!).
   {
     constexpr uint64_t kGiB = 1ULL << 30;
     const int s_prefill = ds41_choose_pp_split_layer(96ULL * kGiB, 64ULL * kGiB, /*dspark=*/false, /*vis=*/false);
     const int s_serve = ds41_choose_pp_split_layer(96ULL * kGiB, 64ULL * kGiB, /*dspark=*/true, /*vis=*/false);
     const int s_vl = ds41_choose_pp_split_layer(96ULL * kGiB, 64ULL * kGiB, /*dspark=*/true, /*vis=*/true);
-    require_true(s_prefill == 24 && s_serve == 25 && s_vl == 25,
-                 "PP Phase2: 96G+64G chooses L24 for prefill (no DSpark) and L25 for VTQ-T2 DSpark (100% All-VRAM 4+4+7)");
+    require_true(s_prefill == 24 && s_serve == 24 && s_vl == 24,
+                 "PP Phase2: 96G+64G VTQ-T2 chooses L24 across prefill, serve+DSpark, and VL (100% All-VRAM 15360/15360)");
     const int s_sym = ds41_choose_pp_split_layer(64ULL * kGiB, 64ULL * kGiB, /*dspark=*/false, /*vis=*/false);
     require_true(Config::is_index_source(s_sym) && (s_sym == 20 || s_sym == 24),
                  "PP Phase2: 64G+64G snaps to index-source boundary L20/L24");
@@ -5742,15 +5742,15 @@ void test_pp_phase2_qsfp_loopback() {
     if (!srv.recv_payload(&th, sizeof(th), &serr)) return;
     std::vector<uint8_t> tbuf(static_cast<size_t>(th.nbytes));
     if (th.nbytes > 0 && !srv.recv_payload(tbuf.data(), th.nbytes, &serr)) return;
-    if (std::string(th.name) != "layers.25.norm.weight" || tbuf.size() != 128 || tbuf[0] != 0x3Cu) return;
+    if (std::string(th.name) != "layers.24.norm.weight" || tbuf.size() != 128 || tbuf[0] != 0x3Cu) return;
 
     if (!srv.recv_header(&fh, &serr) || static_cast<MsgType>(fh.type) != MsgType::PpLoadEnd) return;
     PpLoadAckMsg ack1{};
     ack1.status = 0;
-    ack1.l_begin = 25;
+    ack1.l_begin = 24;
     ack1.l_end = 40;
-    ack1.vram_slots = 5760;
-    ack1.total_experts = 5760;
+    ack1.vram_slots = 6144;
+    ack1.total_experts = 6144;
     ack1.flags = kPpAckFlagHasDspark | kPpAckFlagAllVram;
     if (!srv.send_frame(MsgType::PpLoadAck, &ack1, sizeof(ack1), &serr)) return;
 
@@ -5822,7 +5822,7 @@ void test_pp_phase2_qsfp_loopback() {
   const int l_split_prefill = ds41_choose_pp_split_layer(96ULL << 30, rem_vram, /*has_dspark=*/false, false);
   require_true(l_split_prefill == 24, "PP Phase2 loopback: negotiated split without DSpark == L24");
   const int l_split = ds41_choose_pp_split_layer(96ULL << 30, rem_vram, /*has_dspark=*/true, false);
-  require_true(l_split == 25, "PP Phase2 loopback: negotiated split with VTQ-T2 DSpark == L25 (100% All-VRAM 4+4+7)");
+  require_true(l_split == 24, "PP Phase2 loopback: negotiated split with VTQ-T2 DSpark == L24 (100% All-VRAM 4+4+8)");
 
   // 2. LoadBegin + Stream 1 tensor + LoadEnd
   PpLoadBeginMsg lb{};
@@ -5835,7 +5835,7 @@ void test_pp_phase2_qsfp_loopback() {
                    cli.recv_payload(&ack0, sizeof(ack0), &err) && ((ack0.flags & kPpAckFlagNeedStream) != 0u),
                "PP Phase2 loopback: recv initial PpLoadAck");
   PpLoadTensorHdr th{};
-  constexpr char kTestName[] = "layers.25.norm.weight";
+  constexpr char kTestName[] = "layers.24.norm.weight";
   std::memcpy(th.name, kTestName, sizeof(kTestName));
   th.dtype = static_cast<uint32_t>(DType::F32);
   th.ndim = 1;
@@ -5848,7 +5848,7 @@ void test_pp_phase2_qsfp_loopback() {
   require_true(cli.send_frame(MsgType::PpLoadEnd, nullptr, 0, &err), "PP Phase2 loopback: send PpLoadEnd");
   PpLoadAckMsg ack1{};
   require_true(cli.recv_header(&fh, &err) && static_cast<MsgType>(fh.type) == MsgType::PpLoadAck &&
-                   cli.recv_payload(&ack1, sizeof(ack1), &err) && ack1.l_begin == 25 && ack1.vram_slots == 5760 &&
+                   cli.recv_payload(&ack1, sizeof(ack1), &err) && ack1.l_begin == 24 && ack1.vram_slots == 6144 &&
                    ((ack1.flags & kPpAckFlagAllVram) != 0u),
                "PP Phase2 loopback: recv final PpLoadAck");
 
@@ -5989,6 +5989,75 @@ void test_pp_phase3_pipelined_wave_loopback() {
   require_true(srv_ok.load(), "PP Phase3 loopback: server completed 4-MB unidirectional wave");
   std::printf("[PASS] PP Phase 3 Linux QsfpLink unidirectional 4-MB pipelined prefill wave loopback verified\n");
 }
+
+void test_pp_worker_idle_wait_and_disconnect() {
+  using namespace vx::ds41;
+  QsfpLink srv;
+  srv.set_rdma_allowed(false);
+  std::string err;
+  require_true(srv.bind_and_listen("127.0.0.1", 0, &err), "PP idle wait test: bind_and_listen");
+  const uint16_t port = srv.local_listen_port();
+  require_true(port > 0, "PP idle wait test: ephemeral port");
+
+  std::atomic<bool> ping_ok{false};
+  std::atomic<bool> disconnect_detected{false};
+  std::atomic<int64_t> disconnect_ms{-1};
+  std::thread srv_th([&]() {
+    std::string serr;
+    if (!srv.accept_next(&serr, nullptr)) return;
+    (void)srv.try_upgrade_rdma(true, nullptr);
+    // Start with a tight 80 ms active IO timeout, then switch to infinite idle wait (-1) between commands
+    // just like `ds41-pp-worker`! Must survive >300 ms idle and still detect abrupt peer close promptly.
+    srv.set_io_timeout_ms(80);
+
+    // 1. Wait indefinitely across >300 ms client silence (> 3.5x active timeout), then serve Ping -> Pong!
+    FrameHeader fh{};
+    srv.set_io_timeout_ms(-1);
+    if (!srv.recv_header(&fh, &serr) || static_cast<MsgType>(fh.type) != MsgType::Ping) return;
+    srv.set_io_timeout_ms(80);
+    std::vector<uint8_t> pay(static_cast<size_t>(fh.payload_bytes));
+    if (fh.payload_bytes > 0 && !srv.recv_payload(pay.data(), pay.size(), &serr)) return;
+    if (!srv.send_frame(MsgType::Pong, pay.data(), pay.size(), &serr)) return;
+    ping_ok.store(true);
+
+    // 2. Wait indefinitely again -> client abruptly closes socket -> server must detect EOF promptly!
+    const auto t_close0 = std::chrono::steady_clock::now();
+    srv.set_io_timeout_ms(-1);
+    const bool got_next = srv.recv_header(&fh, &serr);
+    const auto dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t_close0).count();
+    disconnect_ms.store(dt_ms);
+    if (!got_next) disconnect_detected.store(true);
+  });
+
+  QsfpLink cli;
+  cli.set_rdma_allowed(false);
+  require_true(cli.connect_to("127.0.0.1", port, 5000, &err), "PP idle wait test: connect_to");
+  (void)cli.try_upgrade_rdma(false, nullptr);
+  cli.set_io_timeout_ms(2000);
+
+  // Stay completely silent for 320 ms (4x the worker's 80 ms active RPC timeout!)
+  std::this_thread::sleep_for(std::chrono::milliseconds(320));
+  const uint32_t magic = 0x50504944u;
+  require_true(cli.send_frame(MsgType::Ping, &magic, sizeof(magic), &err),
+               "PP idle wait test: send Ping after idle");
+  FrameHeader fh{};
+  uint32_t echo = 0u;
+  require_true(cli.recv_header(&fh, &err) && static_cast<MsgType>(fh.type) == MsgType::Pong &&
+                   fh.payload_bytes == sizeof(echo) && cli.recv_payload(&echo, sizeof(echo), &err) &&
+                   echo == magic,
+               "PP idle wait test: worker stayed alive through 4x-timeout silence and answered Pong");
+
+  // Abruptly close client socket -> worker must notice promptly without hanging!
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  cli.close();
+  srv_th.join();
+  srv.close();
+  require_true(ping_ok.load() && disconnect_detected.load() && disconnect_ms.load() < 1500,
+               "PP idle wait test: infinite idle wait survives silence AND detects abrupt disconnect promptly");
+  std::printf("[PASS] PP worker infinite idle wait + prompt peer-disconnect detection verified (%lld ms)\n",
+              static_cast<long long>(disconnect_ms.load()));
+}
 #endif
 
 void test_gate2a_iommu_p2p_vram_and_sort() {
@@ -6110,7 +6179,23 @@ void test_gate2a_iommu_p2p_vram_and_sort() {
     sh.close();
   }
 
-  std::printf("[PASS] Gate 2A P0/PERF regressions (strict IOMMU P2P guard + DSpark VRAM split + embed UAF + seq stream sort) verified\n");
+  // 7) Phase B Engram auto-RAM threshold (256 GB Linux host reporting ~251.5 GiB stays in DDR4 RAM mode!)
+  {
+    constexpr uint64_t kGiB = 1ULL << 30;
+    require_true(!ds41_engram_should_use_ssd_mode(/*fds=*/true, nullptr, 251ULL * kGiB + (512ULL << 20)),
+                 "PhaseB Engram: 256 GB server reporting 251.5 GiB usable Linux RAM MUST stay in DDR4 RAM mode");
+    require_true(!ds41_engram_should_use_ssd_mode(/*fds=*/true, nullptr, 192ULL * kGiB),
+                 "PhaseB Engram: 192 GiB boundary stays in RAM mode");
+    require_true(ds41_engram_should_use_ssd_mode(/*fds=*/true, nullptr, 128ULL * kGiB),
+                 "PhaseB Engram: 128 GiB host auto-enables SSD mode");
+    require_true(ds41_engram_should_use_ssd_mode(/*fds=*/true, "ssd", 512ULL * kGiB) &&
+                     ds41_engram_should_use_ssd_mode(/*fds=*/true, "uring", 512ULL * kGiB) &&
+                     !ds41_engram_should_use_ssd_mode(/*fds=*/true, "ram", 64ULL * kGiB) &&
+                     !ds41_engram_should_use_ssd_mode(/*fds=*/false, "ssd", 64ULL * kGiB),
+                 "PhaseB Engram: explicit env overrides & fd availability honored");
+  }
+
+  std::printf("[PASS] Gate 2A/Phase B P0/PERF regressions (IOMMU P2P + L24 DSpark + Engram RAM + embed UAF + seq sort) verified\n");
 }
 
 }  // namespace
@@ -6149,6 +6234,7 @@ int main() {
   test_codex_r1_remote_aux_wire_compat_and_reconnect();
   test_pp_phase2_qsfp_loopback();
   test_pp_phase3_pipelined_wave_loopback();
+  test_pp_worker_idle_wait_and_disconnect();
 #if defined(VX_HAVE_DS41_REMOTE_AUX_CLIENT)
   test_codex_r2_real_remote_aux_client_loopback();
   test_codex_r11_real_remote_aux_client_loopback();
