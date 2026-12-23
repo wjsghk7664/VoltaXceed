@@ -4,10 +4,17 @@ VoltaXceed is MIT-licensed (see `LICENSE`). It includes or adapts the following 
 
 ## ggml & llama.cpp
 
-- `src/quant/ggml_tables.h` and `src/offload/e2cpu/vx_iq_tables.hpp` contain lookup grids and sign tables copied verbatim from ggml's `ggml-common.h` (https://github.com/ggml-org/ggml; commit `3cf03257f219afbe7334045ff7c6a06ac68c627d`), used under the MIT License.
-- `src/quant/dequant.cpp` implements block dequantization routines matching the GGUF format specifications in ggml's `ggml-quants.c` (commit `3cf03257f219afbe7334045ff7c6a06ac68c627d`), and `src/spec/drafter_file.cpp` adapts `quantize_row_q8_0_ref`, `quantize_row_iq4_nl_impl`, and `quantize_row_q4_K_ref` / `make_qkx2_quants` from `ggml-quants.c` (`3cf03257f219afbe7334045ff7c6a06ac68c627d`), under the MIT License.
-- `src/spec/sampler.h` and `src/spec/sampler.cpp` (`apply_dry`) adapt the DRY (Don't Repeat Yourself) n-gram repetition penalty parameters and suffix-match algorithm from llama.cpp's `src/llama-sampling.cpp` (https://github.com/ggml-org/llama.cpp; Copyright (c) 2023-2026 Georgi Gerganov and the ggml authors), used under the MIT License.
-- `src/kern/pf_gemm.cuh` (`pf_tab16`) adapts `get_int_from_table_16` from llama.cpp's `ggml/src/ggml-cuda/vecdotq.cuh` (https://github.com/ggml-org/llama.cpp), under the same MIT License:
+- **`src/quant/ggml_tables.h` & `src/offload/e2cpu/vx_iq_tables.hpp`**:
+  - Lookup grids and sign tables copied verbatim from ggml's `ggml-common.h` (MIT License).
+  - Upstream: https://github.com/ggml-org/ggml (commit `3cf03257f219afbe7334045ff7c6a06ac68c627d`).
+- **`src/quant/dequant.cpp` & `src/spec/drafter_file.cpp`** (MIT License; ggml `ggml-quants.c`, commit `3cf03257f219afbe7334045ff7c6a06ac68c627d`):
+  - `src/quant/dequant.cpp`: Implements block dequantization routines matching the GGUF format specifications in `ggml-quants.c`.
+  - `src/spec/drafter_file.cpp`: Adapts `quantize_row_q8_0_ref`, `quantize_row_iq4_nl_impl`, and `quantize_row_q4_K_ref` / `make_qkx2_quants`.
+- **`src/spec/sampler.h` & `src/spec/sampler.cpp` (`apply_dry`)**:
+  - Adapts DRY (Don't Repeat Yourself) n-gram repetition penalty parameters and suffix-match algorithm from llama.cpp's `src/llama-sampling.cpp`.
+  - Upstream: https://github.com/ggml-org/llama.cpp (Copyright (c) 2023-2026 Georgi Gerganov and the ggml authors, MIT License).
+- **`src/kern/pf_gemm.cuh` (`pf_tab16`)**:
+  - Adapts `get_int_from_table_16` from llama.cpp's `ggml/src/ggml-cuda/vecdotq.cuh` (https://github.com/ggml-org/llama.cpp), under the same MIT License:
 
 ```text
 MIT License
@@ -35,15 +42,35 @@ SOFTWARE.
 
 ## Strata
 
-Some kernels and functions are adapted from Strata (https://github.com/Niko1221/Strata; commit `8183c6b67162340c09b67360860177c577a65f2e`). Each adapted piece is marked at its definition with its Strata source file and function, including:
+Some kernels and functions are adapted from Strata (https://github.com/Niko1221/Strata; commit `8183c6b67162340c09b67360860177c577a65f2e`).
 
-- `src/kern/kv_q8.cuh`: INT8 KV cache group-64 `fp16` scale and symmetric `[-127, 127]` code layout adapted from `include/strata/kernels/kv_q8.hpp` and `src/kernels/cuda/kv_q8.cu` (`commit 8183c6b6`).
-- `src/platform/platform.h` and `src/platform/platform_common.cpp`: `ensure_cuda_runtime_env` (opt-in `CUDA_MODULE_LOADING=EAGER` when `VX_CUDA_EAGER_LOAD=1` and `CUDA_MODULE_LOADING` is unset, plus an always-on host `CUDA_LAUNCH_BLOCKING=1` diagnostic warning) adapted from `src/apps/generate.cpp` (`commit 8183c6b6`).
-- `src/offload/sched.h`, `src/offload/sched.cpp`, `src/offload/moe_stage.h`, `src/offload/moe_stage_host.cuh`, `src/offload/engine_track.cuh`, and `src/offload/s3_registry.cpp`: `SplitPolicy::Strata` PCIe/CPU miss-share rule adapted from `src/program/generate.cpp` (`PcieAuto` / `expert_source.cpp`) and cold-expert rank `>= 7` tail-skip rule (`STRATA_ROUTE_TAIL_SKIP` / `s3_tail_skip`, `commit 8183c6b6`).
-- `src/gpu/engine.cu`, `src/kern/ops.cuh`, `src/spec/spec_engine.h`, `src/spec/spec_drafter_kernels.cuh`, and `src/spec/tree_ops.cuh`: kernel shapes and GDN stream fork layout for `gdn_conv`, `gdn_step`, `moe_plan`, `argmax`, `stamp`, `tree_gdn_conv`, `tree_gdn_step`, `tree_moe_plan`, and `commit_gdn` adapted from `verify_kernels.cu` (`gdn_conv_l2_multi`, `gdn_step_split`, `resident_plan_par`, `argmax_rows_kernel`, `gpu_stamp_kernel`, `commit 8183c6b6`).
-- `src/kern/gemv.cuh`, `src/kern/dense_gemv.cuh`, `src/kern/dense_gdn_input.cuh`, `src/kern/dense_register.h`, `src/kern/dense_tc2.cuh`, `src/kern/dense_tc2_16816.cuh`, `src/kern/dense_tc2_dispatch.cuh`, and `src/kern/hc3_expert.cuh`: warp-per-row GEMV shape (`native_q6_k_mmvq_kernel`), s-ordered split tail and power-of-two activation scale, and `q8_1_finite` / `iq_kernels` / `swiglu_q8_1_entries_kernel` expert helpers (`commit 8183c6b6`).
-- `src/kern/pf_gemm.cuh`, `src/kern/pf_idx.cuh`, `src/kern/pf_ops.cuh`, and `src/prefill/pf_engine.cuh`: register-decode prefill GEMM technique, tensor-core indexer error-bound lineage, and prompt QSA attention on `mma.m8n8k4` (`commit 8183c6b6`).
-- `src/tier/pinned.cpp` (`should_use_madv_hugepage` adapted from `src/core/pinned.cu`, `commit 8183c6b6`), and `src/serve/tokenizer.h` / `src/serve/tokenizer.cpp` (BPE merge order, byte-level mapping, and special-token matching adapted from `tools/strata_tokenizer.py`, `commit 8183c6b6`).
+Each adapted piece is marked at its definition with its Strata source file and function, including:
+
+- **INT8 KV Cache (`src/kern/kv_q8.cuh`)**:
+  - Group-64 `fp16` scale and symmetric `[-127, 127]` code layout adapted from `include/strata/kernels/kv_q8.hpp` and `src/kernels/cuda/kv_q8.cu` (`commit 8183c6b6`).
+- **CUDA Runtime Env (`src/platform/platform.h`, `src/platform/platform_common.cpp`)**:
+  - `ensure_cuda_runtime_env` adapted from `src/apps/generate.cpp` (`commit 8183c6b6`).
+  - Opt-in `CUDA_MODULE_LOADING=EAGER` when `VX_CUDA_EAGER_LOAD=1` and `CUDA_MODULE_LOADING` is unset, plus an always-on host `CUDA_LAUNCH_BLOCKING=1` diagnostic warning.
+- **Offload Scheduling & Tail-Skip** (`commit 8183c6b6`):
+  - Core scheduler files: `src/offload/sched.h`, `src/offload/sched.cpp`, `src/offload/moe_stage.h`.
+  - Stage & tracking files: `src/offload/moe_stage_host.cuh`, `src/offload/engine_track.cuh`, `src/offload/s3_registry.cpp`.
+  - `SplitPolicy::Strata` PCIe/CPU miss-share rule adapted from `src/program/generate.cpp` (`PcieAuto` / `expert_source.cpp`).
+  - Cold-expert rank `>= 7` tail-skip rule (`STRATA_ROUTE_TAIL_SKIP` / `s3_tail_skip`).
+- **GDN Stream Fork & Spec/Verify Kernel Shapes** (`commit 8183c6b6`):
+  - Files: `src/gpu/engine.cu`, `src/kern/ops.cuh`, `src/spec/spec_engine.h`, `src/spec/spec_drafter_kernels.cuh`, `src/spec/tree_ops.cuh`.
+  - Kernels: `gdn_conv`, `gdn_step`, `moe_plan`, `argmax`, `stamp`, `tree_gdn_conv`, `tree_gdn_step`, `tree_moe_plan`, `commit_gdn`.
+  - Adapted from `verify_kernels.cu` (`gdn_conv_l2_multi`, `gdn_step_split`, `resident_plan_par`, `argmax_rows_kernel`, `gpu_stamp_kernel`).
+- **GEMV, Dense & Expert Helpers** (`commit 8183c6b6`):
+  - Core GEMV/dense files: `src/kern/gemv.cuh`, `src/kern/dense_gemv.cuh`, `src/kern/dense_gdn_input.cuh`, `src/kern/dense_register.h`.
+  - TC2 & HC3 files: `src/kern/dense_tc2.cuh`, `src/kern/dense_tc2_16816.cuh`, `src/kern/dense_tc2_dispatch.cuh`, `src/kern/hc3_expert.cuh`.
+  - Warp-per-row GEMV shape (`native_q6_k_mmvq_kernel`), s-ordered split tail, and power-of-two activation scale.
+  - Expert helpers: `q8_1_finite`, `iq_kernels`, and `swiglu_q8_1_entries_kernel`.
+- **Prefill GEMM, Indexer & Prompt QSA** (`commit 8183c6b6`):
+  - Files: `src/kern/pf_gemm.cuh`, `src/kern/pf_idx.cuh`, `src/kern/pf_ops.cuh`, `src/prefill/pf_engine.cuh`.
+  - Register-decode prefill GEMM technique, tensor-core indexer error-bound lineage, and prompt QSA attention on `mma.m8n8k4`.
+- **Pinned Memory & Tokenizer** (`commit 8183c6b6`):
+  - `src/tier/pinned.cpp`: `should_use_madv_hugepage` adapted from `src/core/pinned.cu`.
+  - `src/serve/tokenizer.h` & `src/serve/tokenizer.cpp`: BPE merge order, byte-level mapping, and special-token matching adapted from `tools/strata_tokenizer.py`.
 
 They are used under the MIT License:
 
@@ -73,33 +100,59 @@ SOFTWARE.
 
 ## Serving & Tokenizer Layer (`src/serve/`, `third_party/`)
 
-The serving layer (OpenAI-compatible API, chat template, structured output, tokenizer) uses the following MIT-licensed
-code. Vendored copies live in `third_party/` with their `LICENSE` file and a `SOURCE.txt` (origin, commit, and changes).
+The serving layer (OpenAI-compatible API, chat template, structured output, tokenizer) uses the following MIT-licensed code.
 
-- **nlohmann/json 3.12.0** (`third_party/nlohmann/`), Copyright (c) 2013-2025 Niels Lohmann, MIT (`third_party/nlohmann/LICENSE`).
-  From llama.cpp's `vendor/nlohmann` (`anyei/llamacpp-v100` `d6c02899`). Unchanged.
-- **stb_image.h 2.30** (`third_party/stb/`), Copyright (c) 2017 Sean Barrett, dual-licensed Public Domain / MIT (`third_party/stb/LICENSE`).
-  Used unchanged in `src/serve/ds41_backend.cpp` for in-memory image header validation (`stbi_info_from_memory`) and RGB decoding (`stbi_load_from_memory`).
-- **minja** (`third_party/minja/`), Copyright 2024 Google LLC, MIT (`third_party/minja/LICENSE`). From llama.cpp's `vendor/minja`
-  (via `lshAlgorithm/MoE-SpAc` `77bb9cf1`). Changes: added the `is undefined` test (used by the Qwen3.8 chat template) plus memory-safety, render work-budget, and hardening fixes listed in `third_party/minja/SOURCE.txt`.
-- **cpp-httplib 0.51.0** (`third_party/httplib/`), Copyright (c) 2017 yhirose, MIT (`third_party/httplib/LICENSE`).
-  From llama.cpp's `vendor/cpp-httplib` (`anyei/llamacpp-v100` `d6c02899`). Changes (detailed in `third_party/httplib/SOURCE.txt`): bounded `<= 64 KiB` / 50 ms unread-body draining on closing and keep-alive paths (via `Stream::set_max_read_timeout`); monotonic total pre-auth header deadline (`Server::set_header_read_timeout`, default 10 s, returning 408 on timeout) and RFC 9112 §6.3 zero-length body handling when neither `Content-Length` nor `Transfer-Encoding` is present; per-connection `SocketStream` reuse for HTTP/1.1 pipelining and shutdown-safe `keep_alive()` / `process_server_socket()`; malformed `Content-Length`, ambiguous/stacked/non-chunked `Transfer-Encoding`, and non-zero `Content-Length` combined with `Transfer-Encoding` rejection (closing keep-alive when `Content-Length: 0` accompanies chunked `Transfer-Encoding`); omission of `Content-Length: 0` on 1xx/204 responses, 400 on failed lengthless body reads, and overflow-safe `Range` parsing; case-insensitive HTTP/1.1+ `Expect: 100-continue` via `write_data()` (`length <= 0` guard) without 417 fallthrough or sending 100 to HTTP/1.0; case-insensitive multi-header `Connection` token handling and single-invocation WebSocket `pre_routing_handler_`; strict CRLF/chunk-ext/trailer validation in chunked decoding; hardened WebSocket partial read/write loops, pre-append continuation size check, and race-free pong-timeout teardown; atomic `svr_sock_` close in `Server::stop()` / `listen_internal()`; and `_WIN32` (including `_WIN64`) `INT_MAX` write clamping in `SocketStream::write()`.
-- **llama.cpp** (`third_party/llama/`), Copyright (c) 2023-2026 The ggml authors, MIT (`third_party/llama/LICENSE`),
-  `anyei/llamacpp-v100` `d6c02899`: `unicode-data.cpp/.h` (unchanged); `vx_gbnf.cpp/.h` adapted from `src/llama-grammar.cpp`
-  (GBNF parser and stack matcher, without vocabulary/sampler coupling; changes listed in `vx_gbnf.h`);
-  `vx_json_schema_to_grammar.cpp/.h` adapted from `common/json-schema-to-grammar.cpp` (changes listed in `vx_json_schema_to_grammar.cpp`). Pristine copies of the two
-  originals are kept next to them for comparison. `src/serve/tokenizer.cpp` follows `src/unicode.cpp`'s `qwen35`
-  and `tekken` / `tekken-num3` (Tekken v15) pre-tokenizers.
-- **Strata** (see the Strata section above for the license text): `src/serve/tokenizer.cpp` follows
-  `tools/strata_tokenizer.py` (BPE order, special-token rules, byte mapping) and was checked against it (0 mismatches);
-  `src/platform/platform_common.cpp` (`ensure_cuda_runtime_env`) adapts `src/apps/generate.cpp` (sets `CUDA_MODULE_LOADING=EAGER` on opt-in `VX_CUDA_EAGER_LOAD=1` when `CUDA_MODULE_LOADING` is unset, plus an always-on host `CUDA_LAUNCH_BLOCKING=1` diagnostic warning); `src/tier/pinned.cpp` (`should_use_madv_hugepage`, adapted from
-  `src/core/pinned.cu`) advises `MADV_HUGEPAGE` by default (`VX_THP=1` or unset), performs Linux
-  `/sys/kernel/mm/transparent_hugepage/enabled` and `/proc/buddyinfo` contiguous-2-MiB block checking under `VX_THP=auto`,
-  and disables `MADV_HUGEPAGE` via `VX_THP=0`.
+Vendored copies live in `third_party/` with their `LICENSE` file and a `SOURCE.txt` (origin, commit, and changes):
+
+- **nlohmann/json 3.12.0** (`third_party/nlohmann/`):
+  - Copyright (c) 2013-2025 Niels Lohmann, MIT (`third_party/nlohmann/LICENSE`).
+  - From llama.cpp's `vendor/nlohmann` (`anyei/llamacpp-v100` `d6c02899`). Unchanged.
+- **stb_image.h 2.30** (`third_party/stb/`):
+  - Copyright (c) 2017 Sean Barrett, dual-licensed Public Domain / MIT (`third_party/stb/LICENSE`).
+  - Used unchanged in `src/serve/ds41_backend.cpp` for in-memory image header validation (`stbi_info_from_memory`) and RGB decoding (`stbi_load_from_memory`).
+- **minja** (`third_party/minja/`):
+  - Copyright 2024 Google LLC, MIT (`third_party/minja/LICENSE`).
+  - From llama.cpp's `vendor/minja` (via `lshAlgorithm/MoE-SpAc` `77bb9cf1`).
+  - Changes (listed in `third_party/minja/SOURCE.txt`):
+    - Added the `is undefined` test (used by the Qwen3.8 chat template).
+    - Memory-safety, render work-budget, and hardening fixes.
+- **cpp-httplib 0.51.0** (`third_party/httplib/`):
+  - Copyright (c) 2017 yhirose, MIT (`third_party/httplib/LICENSE`).
+  - From llama.cpp's `vendor/cpp-httplib` (`anyei/llamacpp-v100` `d6c02899`).
+  - Changes (detailed in `third_party/httplib/SOURCE.txt`):
+    - **Body draining**: Bounded `<= 64 KiB` / 50 ms unread-body draining on closing and keep-alive paths (`Stream::set_max_read_timeout`).
+    - **Header deadline**: Monotonic total pre-auth header deadline (`Server::set_header_read_timeout`, default 10 s, returning 408 on timeout).
+    - **Lengthless bodies**: RFC 9112 §6.3 zero-length body handling when neither `Content-Length` nor `Transfer-Encoding` is present.
+    - **Pipelining & lifecycle**: Per-connection `SocketStream` reuse for HTTP/1.1 pipelining and shutdown-safe `keep_alive()` / `process_server_socket()`.
+    - **Request smuggling defense**: Rejects malformed `Content-Length`, ambiguous/stacked/non-chunked `Transfer-Encoding`, and non-zero `Content-Length` + `Transfer-Encoding`.
+    - **Chunked keep-alive close**: Closes keep-alive when `Content-Length: 0` accompanies chunked `Transfer-Encoding`.
+    - **Responses & Range**: Omits `Content-Length: 0` on 1xx/204 responses, returns 400 on failed lengthless body reads, and uses overflow-safe `Range` parsing.
+    - **100-continue**: Case-insensitive HTTP/1.1+ `Expect: 100-continue` via `write_data()` (`length <= 0` guard), without 417 fallthrough or sending 100 to HTTP/1.0.
+    - **Connection & routing**: Case-insensitive multi-header `Connection` token handling and single-invocation WebSocket `pre_routing_handler_`.
+    - **Chunked validation**: Strict CRLF/chunk-ext/trailer validation in chunked decoding.
+    - **WebSocket hardening**: Hardened partial read/write loops, pre-append continuation size check, and race-free pong-timeout teardown.
+    - **Socket & Win32 safety**: Atomic `svr_sock_` close in `Server::stop()` / `listen_internal()`, plus `_WIN32` (including `_WIN64`) `INT_MAX` write clamping in `SocketStream::write()`.
+- **llama.cpp** (`third_party/llama/`):
+  - Copyright (c) 2023-2026 The ggml authors, MIT (`third_party/llama/LICENSE`), from `anyei/llamacpp-v100` `d6c02899`.
+  - `unicode-data.cpp/.h`: Unchanged.
+  - `vx_gbnf.cpp/.h`: Adapted from `src/llama-grammar.cpp` (GBNF parser and stack matcher, without vocabulary/sampler coupling; changes listed in `vx_gbnf.h`).
+  - `vx_json_schema_to_grammar.cpp/.h`: Adapted from `common/json-schema-to-grammar.cpp` (changes listed in `vx_json_schema_to_grammar.cpp`).
+  - Pristine copies of the two originals are kept next to them for comparison.
+  - `src/serve/tokenizer.cpp`: Follows `src/unicode.cpp`'s `qwen35` and `tekken` / `tekken-num3` (Tekken v15) pre-tokenizers.
+- **Strata** (see the Strata section above for the license text):
+  - `src/serve/tokenizer.cpp`: Follows `tools/strata_tokenizer.py` (BPE order, special-token rules, byte mapping) and was checked against it (0 mismatches).
+  - `src/platform/platform_common.cpp` (`ensure_cuda_runtime_env`): Adapts `src/apps/generate.cpp`:
+    - Sets `CUDA_MODULE_LOADING=EAGER` on opt-in `VX_CUDA_EAGER_LOAD=1` when `CUDA_MODULE_LOADING` is unset, plus an always-on host `CUDA_LAUNCH_BLOCKING=1` diagnostic warning.
+  - `src/tier/pinned.cpp` (`should_use_madv_hugepage`, adapted from `src/core/pinned.cu`):
+    - Advises `MADV_HUGEPAGE` by default (`VX_THP=1` or unset) and disables `MADV_HUGEPAGE` via `VX_THP=0`.
+    - Under `VX_THP=auto`, checks Linux `/sys/kernel/mm/transparent_hugepage/enabled` and `/proc/buddyinfo` contiguous-2-MiB blocks.
 
 ## DFlash2 Architectural Reference
 
-- `src/spec/dflash2_engine.cuh` and `src/spec/dflash2_cuda.cu` are clean-room C++/CUDA implementations following the public 5-layer block-diffusion drafter architecture specification (`z-lab/dflash/dflash/model.py`; multi-layer hidden-state fusion `fc` + `hidden_norm`, bidirectional cross-attention KV conditioning, and parallel block-16 drafting). No upstream source code is copied.
+- **`src/spec/dflash2_engine.cuh` & `src/spec/dflash2_cuda.cu`**:
+  - Clean-room C++/CUDA implementations following the public 5-layer block-diffusion drafter architecture specification (`z-lab/dflash/dflash/model.py`).
+  - Covers multi-layer hidden-state fusion (`fc` + `hidden_norm`), bidirectional cross-attention KV conditioning, and parallel block-16 drafting.
+  - No upstream source code is copied.
 
 ## cpp-httplib
 
@@ -187,10 +240,13 @@ SOFTWARE.
 
 ## BASALT
 
-Deployment safety and serving admission ideas in `src/serve/sched.cpp`, `src/serve/openai.cpp`,
-`src/serve/cli.cpp`, and `src/spec/sampler.cpp` (`--max-queue`, `--queue-timeout-s`, `--ram-guard-gb`, `--max-think-tokens` /
-`reasoning_budget_tokens`, `--repeat-stop`, and optional `VX_STRICT_GRAMMAR_MASK=0` fallback) are adapted from BASALT
-(https://github.com/jesdga95/basalt; commit `588a4776ed4816aad7f825b754065e045c033b0f`), used under the MIT License:
+Deployment safety and serving admission ideas are adapted from BASALT under the MIT License:
+
+- **Upstream**: https://github.com/jesdga95/basalt (commit `588a4776ed4816aad7f825b754065e045c033b0f`).
+- **Files**: `src/serve/sched.cpp`, `src/serve/openai.cpp`, `src/serve/cli.cpp`, `src/spec/sampler.cpp`.
+- **Adapted Controls**:
+  - Queue & memory guards: `--max-queue`, `--queue-timeout-s`, `--ram-guard-gb`.
+  - Decoding & grammar guards: `--max-think-tokens` / `reasoning_budget_tokens`, `--repeat-stop`, and optional `VX_STRICT_GRAMMAR_MASK=0` fallback.
 
 ```text
 MIT License
@@ -218,13 +274,12 @@ SOFTWARE.
 
 ## GeulPUv2
 
-Algorithmic structure and safety ideas (no verbatim source code copied) are adapted from GeulPUv2
-(https://github.com/wwoosshh/GeulPUv2; commit `9680de93`, MIT License):
-- `src/spec/qsa_tree_fast.cuh`: shared-prefix KV tile reuse across consecutive request rows (`커널/생성줄128.gl`).
-- `src/spec/dsampler.h`, `src/spec/tree.cpp`, `src/spec/engine_track.cuh`: special/control token (`id >= 248044`) exclusion
-  from relaxed speculative verification (`R > 0`) and non-finite draft logit (`zt`) filtering (`엔진/추론기.gl`).
-- `src/spec/sampler.cpp`: grammar mask exhaustion fallback guard when all finite tokens are masked out (`commit 9680de93`,
-  alongside BASALT `src/AirLLM/guard.cpp`).
+Algorithmic structure and safety ideas (no verbatim source code copied) are adapted from GeulPUv2 (https://github.com/wwoosshh/GeulPUv2; commit `9680de93`, MIT License):
+
+- `src/spec/qsa_tree_fast.cuh`: Shared-prefix KV tile reuse across consecutive request rows (`커널/생성줄128.gl`).
+- `src/spec/dsampler.h`, `src/spec/tree.cpp`, `src/spec/engine_track.cuh` (`엔진/추론기.gl`):
+  - Excludes special/control tokens (`id >= 248044`) from relaxed speculative verification (`R > 0`) and filters non-finite draft logits (`zt`).
+- `src/spec/sampler.cpp`: Grammar mask exhaustion fallback guard when all finite tokens are masked out (`commit 9680de93`, alongside BASALT `src/AirLLM/guard.cpp`).
 
 ```text
 MIT License
@@ -252,22 +307,45 @@ SOFTWARE.
 
 ## FreeToken
 
-The hybrid CPU/PCIe water-filling split formula (`SplitPolicy::FreeToken` `q*` split ratio and host DRAM bandwidth contention
-term `B_H - B_P`) in `src/offload/sched.h`, `src/offload/sched.cpp`, `src/offload/engine_track.cuh`, and `src/offload/s3_registry.cpp`
-is adapted from FreeToken (https://github.com/FlashML-org/FreeToken, `python/freetoken/engine/engine.py`, `_resolve_hybrid_fetch`,
-commit `32056cf4`), Copyright 2026 FreeToken Authors, used under the Apache License, Version 2.0 (see the full `Apache License, Version 2.0` text below).
+The hybrid CPU/PCIe water-filling split formula is adapted from FreeToken under the Apache License, Version 2.0 (see the full `Apache License, Version 2.0` text below):
+
+- **Formula**: `SplitPolicy::FreeToken` `q*` split ratio and host DRAM bandwidth contention term `B_H - B_P`.
+- **Files**: `src/offload/sched.h`, `src/offload/sched.cpp`, `src/offload/engine_track.cuh`, `src/offload/s3_registry.cpp`.
+- **Upstream**: https://github.com/FlashML-org/FreeToken (`python/freetoken/engine/engine.py`, `_resolve_hybrid_fetch`, commit `32056cf4`).
+- **Copyright**: Copyright 2026 FreeToken Authors, Apache License, Version 2.0.
 
 ## Apache-2.0 Attributions & Clean-Room Algorithms
 
-- **Hugging Face Transformers** (`src/ref/ref_model.cpp`, `src/gpu/engine.cu`): The CPU FP32 reference forward pass follows the mathematical specification of `qwen4_exp` from Hugging Face `transformers` (https://github.com/huggingface/transformers, commit `50e35cc0`, Apache License 2.0, Copyright 2024 The Qwen team, Alibaba Group and The HuggingFace Inc. team).
-- **vLLM** (`src/spec/spec_engine.h`, `src/serve/backend.h`): The joint `4 x H` MTP hidden-state RMSNorm convention (`mtp_joint_norm`, matching `vllm/model_executor/models/*_mtp.py`) and OpenAI-compatible repetition/presence/frequency penalty semantics follow vLLM (https://github.com/vllm-project/vllm, Apache License 2.0, Copyright 2023-2026 The vLLM team and contributors to the vLLM project).
-- **FreeToken** (`src/offload/sched.h`, `src/offload/sched.cpp`, `src/offload/engine_track.cuh`, `src/offload/s3_registry.cpp`): See the `## FreeToken` section above (https://github.com/FlashML-org/FreeToken, `python/freetoken/engine/engine.py` `_resolve_hybrid_fetch`, commit `32056cf4`, Copyright 2026 FreeToken Authors, Apache License 2.0).
-- **KTransformers** (`src/ref/ref_model.h`, `src/ref/ref_model.cpp`): The reference-evaluator expert deferral rule (`defer_n` lowest-ranked non-resident experts added to the next layer) follows the `max_deferred_experts_per_token` concept in KTransformers `kt-kernel` (`python/experts_base.py`, https://github.com/kvcache-ai/ktransformers, commit `a694e718`, Copyright (c) 2024 KVCache.AI, Apache License 2.0).
-- **VTQ 1.0 (Volta Tensor Quant)** (`src/quant/vtq.h`, `src/kern/vtq_*.cuh`, `src/mistral5/mistral5_vtq.cuh`): Block layout, quadpair codebooks, and reference decoder conform to VTQ 1.0 (https://github.com/wjsghk7664/VTQ, Copyright 2026 VTQ Contributors, Apache License 2.0).
-- **FITQ 1.0** (`src/quant/fitq.h`, `src/kern/fitq_*.cuh`): Block descriptors, FWHT-128 Hadamard transform, and trellis codebooks conform to the FITQ 1.0 format specification (`FORMAT.md` sections 6.1–6.3, Apache License 2.0 reference decoder).
-- **Mistral 5 & Tekken v15** (`src/model/mistral5.cpp`, `src/mistral5/`, `src/serve/tokenizer.cpp`, `src/serve/openai.cpp`): Clean-room Volta `sm_70` C++/CUDA engine and serving support conforming to the public Mistral 5 (`NemoChonk-Nano-95B-A7B-Preview`, Gated Delta Product + Sparse MQA/DSA + Wide Residual + Latent MoE + `mistral5_mtp`), Tekken v15 (`tekken-num3`), and Mistral v15 `[THINK]` / `[TOOL_CALLS]` format specifications. No upstream source code is copied.
-- **S3-FIFO** (`src/offload/s3_fifo.h`): Clean-room C++20 implementation of the S3-FIFO eviction algorithm (Juncheng Yang, Yazhuo Zhang, Ziyue Qiu, Yao Yue, and Rashmi Vinayak, *"FIFO queues are all you need for cache eviction"*, SOSP 2023).
-- **Token Recycling** (`src/spec/token_recycling.h`): Clean-room C++20 implementation of adjacency/trigram draft cache techniques (inspired by Luo et al., *"Turning Trash into Treasure: Accelerating Inference of Large Language Models with Token Recycling"*, 2024, and REST, He et al., NAACL 2024).
+- **Hugging Face Transformers** (`src/ref/ref_model.cpp`, `src/gpu/engine.cu`):
+  - CPU FP32 reference forward pass follows the mathematical specification of `qwen4_exp` from Hugging Face `transformers`.
+  - Upstream: https://github.com/huggingface/transformers (commit `50e35cc0`, Apache License 2.0, Copyright 2024 The Qwen team, Alibaba Group and The HuggingFace Inc. team).
+- **vLLM** (`src/spec/spec_engine.h`, `src/serve/backend.h`):
+  - Joint `4 x H` MTP hidden-state RMSNorm convention (`mtp_joint_norm`, matching `vllm/model_executor/models/*_mtp.py`).
+  - OpenAI-compatible repetition/presence/frequency penalty semantics.
+  - Upstream: https://github.com/vllm-project/vllm (Apache License 2.0, Copyright 2023-2026 The vLLM team and contributors to the vLLM project).
+- **FreeToken** (`src/offload/sched.h`, `src/offload/sched.cpp`, `src/offload/engine_track.cuh`, `src/offload/s3_registry.cpp`):
+  - See the `## FreeToken` section above (`python/freetoken/engine/engine.py` `_resolve_hybrid_fetch`, commit `32056cf4`).
+  - Upstream: https://github.com/FlashML-org/FreeToken (Copyright 2026 FreeToken Authors, Apache License 2.0).
+- **KTransformers** (`src/ref/ref_model.h`, `src/ref/ref_model.cpp`):
+  - Reference-evaluator expert deferral rule (`defer_n` lowest-ranked non-resident experts added to the next layer).
+  - Follows the `max_deferred_experts_per_token` concept in KTransformers `kt-kernel` (`python/experts_base.py`).
+  - Upstream: https://github.com/kvcache-ai/ktransformers (commit `a694e718`, Copyright (c) 2024 KVCache.AI, Apache License 2.0).
+- **VTQ 1.0 (Volta Tensor Quant)** (`src/quant/vtq.h`, `src/kern/vtq_*.cuh`, `src/mistral5/mistral5_vtq.cuh`):
+  - Block layout, quadpair codebooks, and reference decoder conform to VTQ 1.0.
+  - Upstream: https://github.com/wjsghk7664/VTQ (Copyright 2026 VTQ Contributors, Apache License 2.0).
+- **FITQ 1.0** (`src/quant/fitq.h`, `src/kern/fitq_*.cuh`):
+  - Block descriptors, FWHT-128 Hadamard transform, and trellis codebooks conform to the FITQ 1.0 format specification.
+  - Reference: `FORMAT.md` sections 6.1–6.3 (Apache License 2.0 reference decoder).
+- **Mistral 5 & Tekken v15** (`src/model/mistral5.cpp`, `src/mistral5/`, `src/serve/tokenizer.cpp`, `src/serve/openai.cpp`):
+  - Clean-room Volta `sm_70` C++/CUDA engine and serving support conforming to public Mistral 5 (`NemoChonk-Nano-95B-A7B-Preview`) specifications.
+  - Covers Gated Delta Product + Sparse MQA/DSA + Wide Residual + Latent MoE + `mistral5_mtp`, Tekken v15 (`tekken-num3`), and Mistral v15 `[THINK]` / `[TOOL_CALLS]` formats.
+  - No upstream source code is copied.
+- **S3-FIFO** (`src/offload/s3_fifo.h`):
+  - Clean-room C++20 implementation of the S3-FIFO eviction algorithm.
+  - Reference: Juncheng Yang, Yazhuo Zhang, Ziyue Qiu, Yao Yue, and Rashmi Vinayak, *"FIFO queues are all you need for cache eviction"*, SOSP 2023.
+- **Token Recycling** (`src/spec/token_recycling.h`):
+  - Clean-room C++20 implementation of adjacency/trigram draft cache techniques.
+  - Inspired by Luo et al., *"Turning Trash into Treasure: Accelerating Inference of Large Language Models with Token Recycling"*, 2024, and REST, He et al., NAACL 2024.
 
 ### Apache License, Version 2.0
 
@@ -452,11 +530,12 @@ commit `32056cf4`), Copyright 2026 FreeToken Authors, used under the Apache Lice
 
 ## Random123 (Philox4x32-10 Reference & Test Vectors)
 
-`src/spec/philox.h` implements the Philox-4x32-10 counter-based PRNG from its published specification (John K. Salmon,
-Mark A. Moraes, Ron O. Dror, and David E. Shaw, *"Parallel random numbers: as easy as 1, 2, 3"*, Proceedings of the
-International Conference for High Performance Computing, Networking, Storage and Analysis (SC '11), 2011), and
-`src/spec/selftest.cpp` verifies `philox4x32_10` against the official Random123 known-answer test (KAT) vectors
-(https://github.com/DEShawResearch/random123), used under the BSD 3-Clause License:
+- **`src/spec/philox.h`**: Implements the Philox-4x32-10 counter-based PRNG from its published specification:
+  - John K. Salmon, Mark A. Moraes, Ron O. Dror, and David E. Shaw, *"Parallel random numbers: as easy as 1, 2, 3"*, SC '11, 2011.
+  - Proceedings of the International Conference for High Performance Computing, Networking, Storage and Analysis.
+- **`src/spec/selftest.cpp`**:
+  - Verifies `philox4x32_10` against the official Random123 known-answer test (KAT) vectors (https://github.com/DEShawResearch/random123).
+  - Used under the BSD 3-Clause License:
 
 ```text
 Copyright 2010-2012, D. E. Shaw Research.

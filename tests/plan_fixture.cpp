@@ -7049,6 +7049,159 @@ int main(int argc, char** argv) {
       std::puts("PASS 60 Wave-4 env registry & R=32/64 single_high_res 5th-arg contract verified");
     }
 
+    // PASS topology: vx plan topology advisor (PCIe width/gen, NUMA NODE vs SYS, NVLink, TP-EP VRAM fit)
+    {
+      vx::plan::Inputs pin_base;
+      pin_base.dense = 4'670'000'000ull;
+      pin_base.routed_expert = 77'380'000'000ull;  // 5.1bpw ~82.7 GB total
+      pin_base.per_card_fixed = 1'100'000'000ull;
+      pin_base.kv_bytes_per_token = 26100;
+      pin_base.ctx = 4096;
+      pin_base.requests = 1;
+      pin_base.state_bytes = 118'000'000ull;
+      pin_base.mtp_bytes = 1'930'000'000ull;
+
+      auto mk_card = [](int idx, uint64_t vram_gb, int gen, int w, int gmax, int wmax, int numa, bool nv = false) {
+        vx::plan::TopologyCard c;
+        c.index = idx;
+        c.name = "V100";
+        c.vram_bytes = vram_gb * 1'000'000'000ull;
+        c.pcie_gen = gen; c.pcie_width = w;
+        c.pcie_gen_max = gmax; c.pcie_width_max = wmax;
+        c.numa_node = numa; c.has_nvlink = nv;
+        return c;
+      };
+
+      // 1) 3x32GB Pure PCIe Cross-Socket SYS (GPU 0,1 on NUMA 0; GPU 2 on NUMA 1) + 5.1bpw -> PP-3 + SYS + VRAM warnings
+      {
+        const std::vector<vx::plan::TopologyCard> cs = {
+            mk_card(0, 33, 3, 16, 3, 16, 0), mk_card(1, 33, 3, 16, 3, 16, 0), mk_card(2, 33, 3, 16, 3, 16, 1)};
+        const auto adv = vx::plan::evaluate_topology_advice(pin_base, cs, /*any_sys=*/true, false, false, false);
+        check(adv.link_class == vx::plan::LinkClass::CrossSocketSysPcie && adv.recommended_parallel == "pp" &&
+                  adv.recommended_flags.find("--parallel pp") != std::string::npos && !adv.tp_ep_vram_fits &&
+                  adv.warnings.size() >= 2,
+              "PASS topology: 3x32GB SYS PCIe 5.1bpw recommends PP-3 with SYS and TP-EP VRAM warnings");
+      }
+      // 2) Minority NUMA card placed first (GPU 2 on NUMA 1, GPU 0,1 on NUMA 0) -> triggers stage-order NUMA warning
+      {
+        auto pin34 = pin_base;
+        pin34.routed_expert = 50'000'000'000ull;
+        const std::vector<vx::plan::TopologyCard> cs = {
+            mk_card(2, 33, 3, 16, 3, 16, 1), mk_card(0, 33, 3, 16, 3, 16, 0), mk_card(1, 33, 3, 16, 3, 16, 0)};
+        const auto adv = vx::plan::evaluate_topology_advice(pin34, cs, true, false, false, false);
+        bool has_order_warn = false;
+        for (const auto& w : adv.warnings) if (w.find("minority NUMA") != std::string::npos) has_order_warn = true;
+        check(adv.recommended_parallel == "pp" && adv.tp_ep_vram_fits && has_order_warn,
+              "PASS topology: minority NUMA stage-0 ordering warning fires on asymmetric dual-socket rig");
+      }
+      // 3) 2x16GB Same-NUMA PHB x16 fitting 35B -> recommends TP-EP-2 with --stage-link host
+      {
+        auto pin35b = pin_base;
+        pin35b.dense = 2'000'000'000ull;
+        pin35b.routed_expert = 22'000'000'000ull;
+        pin35b.mtp_bytes = 0;
+        const std::vector<vx::plan::TopologyCard> cs = {
+            mk_card(0, 16, 3, 16, 3, 16, 0), mk_card(1, 16, 3, 16, 3, 16, 0)};
+        const auto adv = vx::plan::evaluate_topology_advice(pin35b, cs, false, false, false, false);
+        check(adv.link_class == vx::plan::LinkClass::SameNodePcie && adv.recommended_parallel == "tp_ep" &&
+                  adv.recommended_flags == "--parallel tp_ep --stage-link host" && adv.warnings.empty(),
+              "PASS topology: 2x16GB same-NUMA x16 recommends TP-EP-2 host-mailbox cleanly");
+      }
+      // 4) 2x16GB Same-NUMA with down-negotiated x4 link -> warns and recommends PP-2
+      {
+        auto pin35b = pin_base;
+        pin35b.dense = 2'000'000'000ull;
+        pin35b.routed_expert = 22'000'000'000ull;
+        pin35b.mtp_bytes = 0;
+        const std::vector<vx::plan::TopologyCard> cs = {
+            mk_card(0, 16, 3, 16, 3, 16, 0), mk_card(1, 16, 3, 4, 3, 16, 0)};
+        const auto adv = vx::plan::evaluate_topology_advice(pin35b, cs, false, false, false, false);
+        bool has_down = false, has_narrow = false;
+        for (const auto& w : adv.warnings) {
+          if (w.find("down-negotiated") != std::string::npos) has_down = true;
+          if (w.find("Narrow PCIe x4") != std::string::npos) has_narrow = true;
+        }
+        check(adv.recommended_parallel == "pp" && has_down && has_narrow,
+              "PASS topology: down-negotiated x4 PCIe link warns and recommends PP over TP-EP");
+      }
+      // 5) 4x16GB NVLink 2.0 full mesh -> recommends TP-EP-4
+      {
+        auto pin34 = pin_base;
+        pin34.dense = 4670000000ULL;
+        pin34.routed_expert = 50380000000ULL;
+        pin34.tp_dense_sharded = 4470000000ULL;
+        pin34.tp_state_sharded = 110000000ULL;
+        pin34.tp = {16, 48, 32, 4, 128, 128, 4, 248320};
+        pin34.ctx = 4096;
+        pin34.mtp_bytes = 1930000000ULL;
+
+        std::vector<vx::plan::TopologyCard> cs;
+        for (int i = 0; i < 4; ++i) {
+          auto c = mk_card(i, 16, 3, 16, 3, 16, 0, true);
+          c.vram_bytes = 15800000000ULL;
+          cs.push_back(c);
+        }
+
+        auto advice = vx::plan::evaluate_topology_advice(pin34, cs, false, true, true, false);
+        check(advice.recommended_parallel == "tp_ep", "tp_ep recommended");
+        check(advice.tp_ep_vram_fits, "tp_ep vram fits");
+
+        for (int count : {3, 5, 6, 7}) {
+          std::vector<vx::plan::TopologyCard> pci;
+          for (int i = 0; i < count; ++i) {
+            pci.push_back(mk_card(i, 33, 3, 16, 3, 16, 0));
+          }
+          const auto a = vx::plan::evaluate_topology_advice(pin34, pci, false, false, false, false);
+          check(a.tp_ep_vram_fits && a.recommended_parallel == "pp", "non-power-of-two PCIe ranks prefer PP");
+        }
+
+        pin34.tp.q_heads = 31;
+        auto bad = vx::plan::evaluate_topology_advice(pin34, cs, false, true, true, false);
+        check(!bad.tp_ep_vram_fits, "q_heads=31 must fail fit");
+
+        pin34 = {};
+        pin34.dense = 1000;
+        pin34.routed_expert = 4000;
+        pin34.kv_page = 64;
+        pin34.kv_bytes_per_token = 10;
+        pin34.requests = 2;
+        pin34.state_bytes = 100;
+        pin34.ctx = 65;
+        pin34.per_card_fixed = 0;
+        pin34.mtp_bytes = 0;
+        pin34.workspace_bytes = 0;
+
+        cs.clear();
+        for (int i = 0; i < 4; ++i) {
+          auto c = mk_card(i, 16, 3, 16, 3, 16, 0, true);
+          c.vram_bytes = 4760;
+          cs.push_back(c);
+        }
+
+        auto fit = vx::plan::evaluate_topology_advice(pin34, cs, false, true, true, false);
+        check(fit.tp_ep_vram_fits, "4760 per card must fit");
+
+        cs.back().vram_bytes = 4759;
+        auto nofit = vx::plan::evaluate_topology_advice(pin34, cs, false, true, true, false);
+        check(!nofit.tp_ep_vram_fits, "4759 last card must fail");
+      }
+
+      // 6) 5x Hybrid NVLink + PCIe + ACS warning -> recommends hybrid (--parallel auto) and surfaces ACS warning
+      {
+        const std::vector<vx::plan::TopologyCard> cs = {
+            mk_card(0, 16, 3, 16, 3, 16, 0, false), mk_card(1, 16, 3, 16, 3, 16, 0, true),
+            mk_card(2, 16, 3, 16, 3, 16, 0, true), mk_card(3, 16, 3, 16, 3, 16, 0, true),
+            mk_card(4, 16, 3, 16, 3, 16, 0, true)};
+        const auto adv = vx::plan::evaluate_topology_advice(pin_base, cs, false, false, true, /*acs=*/true);
+        bool has_acs = false;
+        for (const auto& w : adv.warnings) if (w.find("ACS/IOMMU") != std::string::npos) has_acs = true;
+        check(adv.link_class == vx::plan::LinkClass::HybridNvLinkPcie && adv.recommended_parallel == "hybrid" &&
+                  adv.recommended_flags == "--parallel auto" && has_acs,
+              "PASS topology: Hybrid NVLink+PCIe recommends --parallel auto and surfaces ACS warning");
+      }
+      std::puts("PASS topology vx plan topology advisor (PCIe width/gen, NUMA NODE vs SYS, NVLink, TP-EP VRAM fit) verified");
+    }
+
     // PASS 61: PR #48 Round 1 P1 regression tests (LoRA content_hash, HOBBIT CpuLane gating, kv_token_dump_bytes, VX_AUTO_VRAM_PLAN=lossless)
     {
       // 61.1 (P1-04): LoraSet content_hash distinguishes adapters with identical metadata but different A/B weights

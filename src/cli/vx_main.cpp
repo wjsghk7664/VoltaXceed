@@ -543,10 +543,12 @@ int cmd_plan(const Args& a) {
       if (est_hbm > 0.0) in.bw_hbm = est_hbm;
     }
   }
+  std::optional<probe::Result> probed_res;
   int min_cc_major = 7, min_cc_minor = 0;
   std::vector<int> probed_card_devs;
   if (a.has("probe") || !a.has("cards")) {
-    const auto r = run_probe(a);
+    probed_res = run_probe(a);
+    const auto& r = *probed_res;
     std::vector<int> sel_devs;
     if (!a.has("cards")) {
       const std::string st_s = a.get("stages", "");
@@ -573,16 +575,24 @@ int cmd_plan(const Args& a) {
       }
     }
     if (!a.has("cards")) {
-      for (const auto& g : r.gpus)
-        if (g.error.empty() && dev_selected(g.index)) {
-          const bool ctx_created = std::any_of(r.links.begin(), r.links.end(),
-                                               [&](const auto& l) { return l.gpu == g.index; });
-          const uint64_t eff_vram =
-              plan::effective_card_vram_budget(g.vram_total, g.vram_free, g.driver_model, g.index,
-                                               nullptr, ctx_created);
-          in.cards.push_back({eff_vram, "GPU " + std::to_string(g.index) + " " + g.name, g.integrated});
-          probed_card_devs.push_back(g.index);
-        }
+      if (sel_devs.empty()) {
+        for (const auto& g : r.gpus)
+          if (g.error.empty()) sel_devs.push_back(g.index);
+      }
+      for (const auto id : sel_devs) {
+        const auto it = std::find_if(r.gpus.begin(), r.gpus.end(),
+                                     [&](const auto& g) { return g.index == id && g.error.empty(); });
+        if (it == r.gpus.end())
+          fail("GPU {} unavailable", id);
+        const auto& g = *it;
+        const bool ctx_created = std::any_of(r.links.begin(), r.links.end(),
+                                             [&](const auto& l) { return l.gpu == g.index; });
+        const uint64_t eff_vram =
+            plan::effective_card_vram_budget(g.vram_total, g.vram_free, g.driver_model, g.index,
+                                             nullptr, ctx_created);
+        in.cards.push_back({eff_vram, "GPU " + std::to_string(g.index) + " " + g.name, g.integrated});
+        probed_card_devs.push_back(g.index);
+      }
       in.per_card_fixed = 1100000000ull;  // vram_free already excludes the context; keep workspace [assumption]
       const auto rp = platform::ram_probe();
       in.ram_total = rp.cg_limit > 0 ? std::min(r.mem.total, rp.cg_limit) : r.mem.total;
@@ -641,6 +651,59 @@ int cmd_plan(const Args& a) {
   }
   const auto r = plan::compute(in);
   plan::print(in, r);
+  if (probed_res.has_value() && !a.has("cards")) {
+    std::vector<plan::TopologyCard> tcards;
+    std::vector<int> devs;
+    std::vector<double> solo_h2d;
+    for (size_t k = 0; k < probed_card_devs.size(); ++k) {
+      const auto it = std::find_if(probed_res->gpus.begin(), probed_res->gpus.end(),
+        [&](const auto& g) { return g.index == probed_card_devs[k] && g.error.empty(); });
+      if (it == probed_res->gpus.end()) {
+        fail("GPU {} unavailable", probed_card_devs[k]);
+      }
+      const auto& g = *it;
+      plan::TopologyCard tc;
+      tc.index = g.index;
+      tc.name = g.name;
+      tc.vram_bytes = in.cards.at(k).vram;
+      tc.pcie_gen = g.pcie_gen;
+      tc.pcie_width = g.pcie_width;
+      tc.pcie_gen_max = g.pcie_gen_max;
+      tc.pcie_width_max = g.pcie_width_max;
+      tc.numa_node = g.numa_node;
+      devs.push_back(g.index);
+      double h2d = 0.0;
+      for (const auto& lm : probed_res->links) {
+        if (lm.gpu == g.index && lm.h2d_gbs > 0.0) { h2d = lm.h2d_gbs; break; }
+      }
+      solo_h2d.push_back(h2d);
+      tcards.push_back(std::move(tc));
+    }
+    bool any_sys = false, any_nv = false, any_acs = false;
+    int nv_pairs = 0;
+    const int ng = static_cast<int>(tcards.size());
+#ifdef VX_HAVE_CUDA
+    if (ng >= 2) {
+      const auto mp = probe::probe_multi_topology(devs, probed_res->gpus, solo_h2d);
+      for (size_t i = 0; i < tcards.size() && i < mp.has_nvlink.size(); ++i) {
+        tcards[i].has_nvlink = mp.has_nvlink[i];
+      }
+      for (const auto& pr_p : mp.pairs) {
+        if (pr_p.topo == probe::PairTopo::Sys) any_sys = true;
+        if (pr_p.nvlink_active || pr_p.topo == probe::PairTopo::NvLink) { any_nv = true; ++nv_pairs; }
+        if (pr_p.acs_warning) any_acs = true;
+      }
+    }
+#else
+    (void)devs;
+    (void)solo_h2d;
+#endif
+    const bool full_nv = (ng >= 2) && (nv_pairs >= ng * (ng - 1) / 2);
+    if (!tcards.empty()) {
+      const auto adv = plan::evaluate_topology_advice(in, tcards, any_sys, full_nv, any_nv, any_acs);
+      plan::print_topology_advice(adv);
+    }
+  }
   plan::BranchInputs policy;
   const std::string storage = a.get("storage", "");
   if (storage == "ssd") policy.storage = plan::Storage::Ssd;
