@@ -300,7 +300,9 @@ let editSessionSeq = 0;
 let activeEditSessionId = 0;
 const canceledEditSessions = new Set();
 const inFlightEditDrafts = new Map();
-const pendingEditRestore = new Map();
+const chatDrafts = new Map();
+const recoveredEdits = new Map();
+const unsavedAssistantTurns = new Map();
 let abortCtrl = null;
 let sendingPending = false;
 let draftEpoch = 0;
@@ -353,12 +355,67 @@ function setStorageBanner(full){
     if (wasFull && lb && lb.textContent === msg){ lb.classList.remove("show"); }
   }
 }
+function unsavedKey(chatId, parentUserMsgId){
+  return String(chatId || "") + "::" + String(parentUserMsgId || "");
+}
+function reconcileUnsavedTurns(targetChats, delMap, storedChats){
+  // R8 P0-3: Protect quota-unsaved assistant turns across multi-tab `storage` events & `mergeChats()`!
+  // Re-attach cleanly when parent user message has no conflicting assistant reply; otherwise mark conflicted
+  // and keep available in recovery UI (Copy / Save to New Chat / Dismiss) — NEVER drop silently!
+  if (!unsavedAssistantTurns.size) return;
+  for (const [key, u] of Array.from(unsavedAssistantTurns.entries())){
+    if (Array.isArray(storedChats)) {
+      const sc = storedChats.find(x => x && x.id === u.chatId);
+      if (sc && Array.isArray(sc.messages) && sc.messages.some(m => m && m.id === u.msg.id)) {
+        unsavedAssistantTurns.delete(key);
+        continue;
+      }
+    }
+    const c = targetChats.find(x => x && x.id === u.chatId);
+    if (!c || isChatDeleted(u.chatId, u.startedAt, delMap)) {
+      u.conflicted = true;
+      continue;
+    }
+    if (c.messages.some(m => m && m.id === u.msg.id)) {
+      u.conflicted = false;
+      continue;
+    }
+    const pIdx = findLiveParentIdx(c, u.parentUserMsgId, u.parentUserText, u.parentUserImgSig);
+    if (pIdx < 0) {
+      u.conflicted = true;
+      continue;
+    }
+    const nextIdx = pIdx + 1;
+    if (nextIdx === c.messages.length) {
+      c.messages.push(Object.assign({}, u.msg));
+      u.conflicted = false;
+    } else if (c.messages[nextIdx] && c.messages[nextIdx].role === "user") {
+      // Tab B appended a follow-up user turn directly after our parent user turn while A3 was unsaved;
+      // splice A3 cleanly right after its parent user turn WITHOUT inflating rev/updatedAt so subsequent
+      // remote updates (e.g. A4) still merge cleanly!
+      c.messages.splice(nextIdx, 0, Object.assign({}, u.msg));
+      u.conflicted = false;
+    } else if (u.replaceMsgId && c.messages[nextIdx] && c.messages[nextIdx].id === u.replaceMsgId && nextIdx === c.messages.length - 1) {
+      c.messages[nextIdx] = Object.assign({}, u.msg);
+      u.conflicted = false;
+    } else {
+      u.conflicted = true;
+    }
+  }
+}
 function persistMergedChats(nextChats = chats, nextDeleted = deletedTombstones){
   const prevChatsRaw = localStorage.getItem(CHATS_KEY);
   const prevDelRaw = localStorage.getItem(DELETED_KEY);
   try {
     localStorage.setItem(CHATS_KEY, JSON.stringify(nextChats));
     localStorage.setItem(DELETED_KEY, JSON.stringify(nextDeleted));
+    for (const [key, u] of Array.from(unsavedAssistantTurns.entries())){
+      if (u.conflicted) continue;
+      const c = nextChats.find(x => x && x.id === u.chatId);
+      if (c && Array.isArray(c.messages) && c.messages.some(m => m && m.id === u.msg.id)) {
+        unsavedAssistantTurns.delete(key);
+      }
+    }
     setStorageBanner(false);
     return true;
   } catch (e) {
@@ -376,9 +433,11 @@ function persistMergedChats(nextChats = chats, nextDeleted = deletedTombstones){
 }
 function saveChatsSync(){
   // Merge-on-write with latest localStorage + tombstones so concurrent tabs never wipe each other's chats.
-  const merged = mergeChats(chats, readStoredChats(), deletedTombstones, readDeletedTombstones());
+  const latestStored = readStoredChats();
+  const merged = mergeChats(chats, latestStored, deletedTombstones, readDeletedTombstones());
   chats = merged.chats.length ? merged.chats : [newChatObj()];
   deletedTombstones = merged.deleted;
+  reconcileUnsavedTurns(chats, deletedTombstones, latestStored);
   if (!chats.some(c => c.id === activeChatId)) activeChatId = chats[0].id;
   return persistMergedChats(chats, deletedTombstones);
 }
@@ -397,6 +456,7 @@ function commitStreamResult(spec, msgSnapshot){
     const merged = mergeChats(chats, latestStored, deletedTombstones, latestDel);
     const baseChats = merged.chats.length ? merged.chats : [newChatObj()];
     const baseDeleted = merged.deleted;
+    reconcileUnsavedTurns(baseChats, baseDeleted, latestStored);
     let nextChats = baseChats;
     let committed = false;
     if (spec && msgSnapshot && !isChatDeleted(spec.chatId, spec.startedAt, baseDeleted)) {
@@ -432,16 +492,38 @@ function commitStreamResult(spec, msgSnapshot){
       }
     }
     const saved = persistMergedChats(nextChats, baseDeleted);
-    // R7 P0-1: On normal/regenerate assistant responses, if localStorage hits QuotaExceededError,
-    // keep `nextChats` (with incremented `rev`) in live memory so the generated reply stays visible,
-    // copyable, and automatically merged & persisted on the next turn once space is freed!
+    // R7 P0-1 & R8 P0-3: If localStorage hits QuotaExceededError, keep `nextChats` in live memory (reverting
+    // unpersisted rev/updatedAt back to the last persisted base revision so remote turns like Tab B's Q4/A4
+    // never get shadowed!) AND record the unsaved turn in `unsavedAssistantTurns` keyed by `chatId + parentUserMsgId`!
+    if (committed && !saved && spec && msgSnapshot) {
+      const baseLive = baseChats.find(x => x && x.id === spec.chatId);
+      const nextLive = nextChats.find(x => x && x.id === spec.chatId);
+      if (baseLive && nextLive) {
+        nextLive.rev = baseLive.rev;
+        nextLive.updatedAt = baseLive.updatedAt;
+      }
+      const uk = unsavedKey(spec.chatId, spec.parentUserMsgId || msgSnapshot.id);
+      unsavedAssistantTurns.set(uk, {
+        key: uk,
+        chatId: spec.chatId,
+        parentUserMsgId: spec.parentUserMsgId || "",
+        parentUserText: spec.parentUserText || "",
+        parentUserImgSig: spec.parentUserImgSig || "[]",
+        replaceMsgId: spec.replaceMsgId || "",
+        startedAt: spec.startedAt || Date.now(),
+        msg: Object.assign({}, msgSnapshot),
+        conflicted: false
+      });
+    }
     chats = nextChats;
     deletedTombstones = baseDeleted;
     if (!chats.some(c => c.id === activeChatId)) activeChatId = chats[0].id;
     return committed && saved;
   });
 }
-function commitEditStreamResult(editCommit, spec, msgSnapshot){
+)HTML";
+
+    static constexpr std::string_view kPart3 = R"HTML(function commitEditStreamResult(editCommit, spec, msgSnapshot){
   // R5 P0-4/P0-5 & R6 P0-2/P1-1: Verify session was NOT explicitly canceled, msgId exists, and tailMsgIds match;
   // construct the updated chat on a clone FIRST and update live state ONLY if `persistMergedChats()` succeeds!
   return withStoreLock(() => {
@@ -493,13 +575,109 @@ function commitEditStreamResult(editCommit, spec, msgSnapshot){
     return { ok: true };
   });
 }
-)HTML";
-
-    static constexpr std::string_view kPart3 = R"HTML(function clearSavedEditForChat(chatId, sessionId){
+function clearSavedEditForChat(chatId, sessionId){
   const cur = inFlightEditDrafts.get(chatId);
   if (cur && (!sessionId || cur.editSpec.sessionId === sessionId)) inFlightEditDrafts.delete(chatId);
-  const pr = pendingEditRestore.get(chatId);
-  if (pr && (!sessionId || pr.editSpec.sessionId === sessionId)) pendingEditRestore.delete(chatId);
+  const rec = recoveredEdits.get(chatId);
+  if (rec && (!sessionId || rec.editSpec.sessionId === sessionId)) recoveredEdits.delete(chatId);
+  const cd = chatDrafts.get(chatId);
+  if (cd && cd.editingState && (!sessionId || cd.editingState.sessionId === sessionId)) {
+    chatDrafts.delete(chatId);
+  }
+}
+function clearUnsavedTurnsForChat(chatId){
+  for (const [k, u] of Array.from(unsavedAssistantTurns.entries())) {
+    if (u.chatId === chatId) unsavedAssistantTurns.delete(k);
+  }
+}
+function renderRecoveryBanner(){
+  let rb = $("recoveryBanner");
+  const rec = recoveredEdits.get(activeChatId);
+  if (!rec || canceledEditSessions.has(rec.editSpec.sessionId)){
+    if (rb) rb.remove();
+    return;
+  }
+  if (!rb) {
+    rb = document.createElement("div");
+    rb.id = "recoveryBanner";
+    rb.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 10px;margin-bottom:6px;border-radius:8px;background:rgba(245,158,11,.15);font-size:12px;";
+    promptEl.parentNode.insertBefore(rb, promptEl);
+  }
+  const msg = lang === "ko"
+    ? `실패한 메시지 #${rec.editSpec.index + 1} 편집 초안이 보관되어 있습니다.`
+    : `Failed edit draft for message #${rec.editSpec.index + 1} preserved.`;
+  rb.innerHTML = `<span>${msg}</span>`;
+  const grp = document.createElement("div");
+  grp.style.cssText = "display:flex;gap:6px;";
+  const rBtn = document.createElement("button");
+  rBtn.className = "msg-act";
+  rBtn.textContent = lang === "ko" ? "복원" : "Restore";
+  rBtn.onclick = () => {
+    const curRec = recoveredEdits.get(activeChatId);
+    if (!curRec) return;
+    recoveredEdits.delete(activeChatId);
+    draftEpoch++;
+    editingState = Object.assign({}, curRec.editSpec);
+    activeEditSessionId = editingState.sessionId;
+    promptEl.value = curRec.text;
+    pendingImages = curRec.images.slice();
+    renderImageStrip();
+    renderEditBanner();
+    renderRecoveryBanner();
+  };
+  const dBtn = document.createElement("button");
+  dBtn.className = "msg-act";
+  dBtn.textContent = lang === "ko" ? "폐기" : "Discard";
+  dBtn.onclick = () => {
+    recoveredEdits.delete(activeChatId);
+    renderRecoveryBanner();
+  };
+  grp.appendChild(rBtn);
+  grp.appendChild(dBtn);
+  rb.appendChild(grp);
+}
+function saveComposerDraft(fromId){
+  if (!fromId) return;
+  const inFl = inFlightEditDrafts.get(fromId);
+  const isInFlightEdit = Boolean(inFl && editingState && editingState.sessionId === inFl.editSpec.sessionId);
+  if (isInFlightEdit) {
+    chatDrafts.delete(fromId);
+    return;
+  }
+  const txt = promptEl.value || "";
+  const imgs = pendingImages.slice();
+  const ed = (editingState && editingState.chatId === fromId) ? Object.assign({}, editingState) : null;
+  if (txt || imgs.length || ed) {
+    chatDrafts.set(fromId, { text: txt, images: imgs, editingState: ed });
+  } else {
+    chatDrafts.delete(fromId);
+  }
+}
+function switchToChat(nextId){
+  const prevId = activeChatId;
+  if (prevId === nextId) {
+    $("sidebar").classList.remove("open");
+    return;
+  }
+  if (prevId) saveComposerDraft(prevId);
+  draftEpoch++;
+  clearEditMode(true, false);
+  activeChatId = nextId;
+  const saved = chatDrafts.get(nextId);
+  if (saved) {
+    const validEdit = saved.editingState && !canceledEditSessions.has(saved.editingState.sessionId);
+    if (validEdit) {
+      editingState = Object.assign({}, saved.editingState);
+      activeEditSessionId = editingState.sessionId;
+      renderEditBanner();
+    }
+    promptEl.value = saved.text || "";
+    pendingImages = Array.isArray(saved.images) ? saved.images.slice() : [];
+    renderImageStrip();
+  }
+  renderRecoveryBanner();
+  $("sidebar").classList.remove("open");
+  renderSidebar(); renderChat();
 }
 function parkFailedEditDraft(chatId, sessionId){
   const saved = inFlightEditDrafts.get(chatId);
@@ -508,19 +686,37 @@ function parkFailedEditDraft(chatId, sessionId){
   if (canceledEditSessions.has(saved.editSpec.sessionId)) return;
   if (!chats.some(x => x.id === chatId)) return;
   if (activeChatId === chatId) {
-    if (!editingState) {
+    // R8 P0-1: Treat `editingState` and `(text, images)` as ONE atomic unit!
+    // If composer already holds a new plain question or attachments (e.g. Q3), NEVER activate `editingState` —
+    // park the failed edit separately in `recoveredEdits` so Q3 stays a plain message!
+    const alreadySameEdit = Boolean(editingState && editingState.sessionId === saved.editSpec.sessionId);
+    if (alreadySameEdit) return;
+    if (!editingState && !promptEl.value && !pendingImages.length) {
+      draftEpoch++;
       editingState = Object.assign({}, saved.editSpec);
       activeEditSessionId = editingState.sessionId;
-      renderEditBanner();
-    }
-    if (!promptEl.value && !pendingImages.length) {
-      draftEpoch++;
       promptEl.value = saved.text;
       pendingImages = saved.images.slice();
       renderImageStrip();
+      renderEditBanner();
+    } else {
+      recoveredEdits.set(chatId, saved);
+      renderRecoveryBanner();
     }
   } else {
-    pendingEditRestore.set(chatId, saved);
+    // R8 P0-2: Preserve any existing per-chat draft for X; if X had no draft, save X's failed edit into `chatDrafts`
+    // so returning to X restores it and subsequent switches preserve BOTH X and Z!
+    const existingX = chatDrafts.get(chatId);
+    const xHasDraft = Boolean(existingX && (existingX.text || (existingX.images && existingX.images.length) || existingX.editingState));
+    if (xHasDraft) {
+      recoveredEdits.set(chatId, saved);
+    } else {
+      chatDrafts.set(chatId, {
+        text: saved.text,
+        images: saved.images.slice(),
+        editingState: Object.assign({}, saved.editSpec)
+      });
+    }
   }
 }
 function clearEditMode(resetDraft = false, explicitCancel = true){
@@ -539,6 +735,7 @@ function clearEditMode(resetDraft = false, explicitCancel = true){
     pendingImages = [];
     renderImageStrip();
   }
+  if (explicitCancel) renderRecoveryBanner();
 }
 function renderEditBanner(){
   if (!editingState) return;
@@ -583,6 +780,7 @@ function applyI18n(){
   document.querySelectorAll("[data-i18n]").forEach(el => { el.textContent = t(el.dataset.i18n); });
   // R5 P0-6: Pure banner re-render only — NEVER re-capture `tailMsgIds` or `sessionId`!
   if (editingState) renderEditBanner();
+  renderRecoveryBanner();
   if (storageFullError) setStorageBanner(true);
   renderChat();
 }
@@ -596,8 +794,9 @@ function applyTheme(){
 function escHtml(s){
   return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
 }
+)HTML";
 
-function renderMarkdown(src){
+    static constexpr std::string_view kPart4 = R"HTML(function renderMarkdown(src){
   if (!src) return { html: "", blocks: [] };
   const blocks = [];
   let text = String(src).replace(/\r\n/g, "\n");
@@ -703,6 +902,8 @@ function renderSidebar(){
       e.stopPropagation();
       const deletingEdited = Boolean(editingState && editingState.chatId === c.id);
       clearSavedEditForChat(c.id);
+      chatDrafts.delete(c.id);
+      clearUnsavedTurnsForChat(c.id);
       if (deletingEdited || c.id === activeChatId) {
         clearEditMode(deletingEdited, deletingEdited);
       }
@@ -710,27 +911,10 @@ function renderSidebar(){
       chats = chats.filter(x => x.id !== c.id);
       if (!chats.length) chats.push(newChatObj());
       if (activeChatId === c.id) activeChatId = chats[0].id;
-      saveChats(); renderSidebar(); renderChat();
+      saveChats(); renderRecoveryBanner(); renderSidebar(); renderChat();
     };
     item.onclick = () => {
-      draftEpoch++;
-      // R6 P1-1 & R7 P0-2: Switching chats clears the UI edit banner/draft for the new view WITHOUT canceling
-      // an in-flight submitted edit, and restores any parked failed-edit draft/images when returning to its chat!
-      if (editingState && editingState.chatId !== c.id) clearEditMode(true, false);
-      else if (c.id !== activeChatId) clearEditMode(Boolean(editingState), false);
-      activeChatId = c.id;
-      const restored = pendingEditRestore.get(c.id);
-      if (restored && !canceledEditSessions.has(restored.editSpec.sessionId)) {
-        pendingEditRestore.delete(c.id);
-        editingState = Object.assign({}, restored.editSpec);
-        activeEditSessionId = editingState.sessionId;
-        promptEl.value = restored.text;
-        pendingImages = restored.images.slice();
-        renderImageStrip();
-        renderEditBanner();
-      }
-      $("sidebar").classList.remove("open");
-      renderSidebar(); renderChat();
+      switchToChat(c.id);
     };
     item.appendChild(title);
     item.appendChild(del);
@@ -856,11 +1040,67 @@ function buildMsgNode(msg, idx){
 function renderChat(){
   chatEl.innerHTML = "";
   const c = activeChat();
-  if (!c.messages.length){
+  const pendingForChat = Array.from(unsavedAssistantTurns.values()).filter(u => u.chatId === c.id);
+  if (!c.messages.length && !pendingForChat.length){
     chatEl.innerHTML = `<div class="empty"><h2>${t("emptyTitle")}</h2><p>${t("emptyDesc")}</p></div>`;
     return;
   }
   c.messages.forEach((m, i) => chatEl.appendChild(buildMsgNode(m, i).wrap));
+  // R8 P0-3: Render non-destructive recovery controls for any quota-unsaved assistant turns on this chat
+  // (including conflicted turns whose parent was edited/deleted in another tab!) so answers are NEVER silently lost.
+  for (const u of pendingForChat){
+    const card = document.createElement("div");
+    card.className = "msg assistant unsaved-recovery";
+    const head = document.createElement("div");
+    head.className = "msg-head";
+    const note = u.conflicted
+      ? (lang === "ko" ? "미저장 답변 (다른 탭 변경과 충돌 — 보관 중)" : "Unsaved reply (remote conflict — preserved)")
+      : (lang === "ko" ? "미저장 답변 (저장 공간 확보 후 재저장 가능)" : "Unsaved reply (free space & retry save)");
+    head.innerHTML = `<span>${note}</span>`;
+    const acts = document.createElement("div");
+    acts.className = "msg-actions";
+    const cpBtn = document.createElement("button");
+    cpBtn.className = "msg-act";
+    cpBtn.textContent = t("copy");
+    cpBtn.onclick = () => { navigator.clipboard?.writeText(u.msg.text || ""); };
+    const retryBtn = document.createElement("button");
+    retryBtn.className = "msg-act";
+    retryBtn.textContent = lang === "ko" ? "재저장" : "Retry Save";
+    retryBtn.onclick = async () => {
+      if (u.conflicted) {
+        const nc = newChatObj();
+        nc.title = (u.parentUserText || "Recovered reply").slice(0, 34);
+        if (u.parentUserText) nc.messages.push({ id: makeMsgId(), role: "user", text: u.parentUserText, images: [] });
+        nc.messages.push(Object.assign({}, u.msg));
+        touchChat(nc);
+        chats.unshift(nc);
+        const ok = await saveChats();
+        if (ok) { unsavedAssistantTurns.delete(u.key); activeChatId = nc.id; }
+        else { chats = chats.filter(x => x.id !== nc.id); }
+      } else {
+        const tc = chats.find(x => x && x.id === u.chatId);
+        if (tc) touchChat(tc);
+        await saveChats();
+      }
+      renderSidebar(); renderChat();
+    };
+    const disBtn = document.createElement("button");
+    disBtn.className = "msg-act";
+    disBtn.textContent = lang === "ko" ? "닫기" : "Dismiss";
+    disBtn.onclick = () => { unsavedAssistantTurns.delete(u.key); renderChat(); };
+    acts.appendChild(cpBtn);
+    acts.appendChild(retryBtn);
+    acts.appendChild(disBtn);
+    head.appendChild(acts);
+    card.appendChild(head);
+    if (u.conflicted) {
+      const body = document.createElement("div");
+      body.className = "md";
+      body.textContent = u.msg.text || "";
+      card.appendChild(body);
+    }
+    chatEl.appendChild(card);
+  }
   chatEl.scrollTop = chatEl.scrollHeight;
 }
 
@@ -899,7 +1139,7 @@ function authHeaders(){
 }
 )HTML";
 
-    static constexpr std::string_view kPart4 = R"HTML(function getSelectedRealModelId(){
+    static constexpr std::string_view kPart5 = R"HTML(function getSelectedRealModelId(){
   const ms = $("modelSelect");
   if (!ms || !ms.value) return "";
   const opts = Array.from(ms.options || []);
@@ -1100,7 +1340,7 @@ async function ensureModelLoaded(modelId){
 }
 )HTML";
 
-    static constexpr std::string_view kPart5 = R"HTML(async function runAssistantTurn(opts = {}){
+    static constexpr std::string_view kPart6 = R"HTML(async function runAssistantTurn(opts = {}){
   stickyErrorBanner = false;
   // R4 P1-1: Pin target chat & message snapshot explicitly; never re-read `activeChat()` after async awaits!
   const targetChat = (opts.chatId && chats.find(x => x.id === opts.chatId)) || activeChat();
@@ -1410,7 +1650,7 @@ async function ensureModelLoaded(modelId){
 }
 )HTML";
 
-    static constexpr std::string_view kPart6 = R"HTML(async function sendOrStop(){
+    static constexpr std::string_view kPart7 = R"HTML(async function sendOrStop(){
   if (abortCtrl){ abortCtrl.abort(); return; }
   if (sendingPending) return;
   const text = promptEl.value.trim();
@@ -1436,12 +1676,14 @@ async function ensureModelLoaded(modelId){
   const sentPromptText = promptEl.value;
   const requestedModel = getSelectedRealModelId();
   if (curEdit) {
-    pendingEditRestore.delete(targetChatId);
+    recoveredEdits.delete(targetChatId);
+    chatDrafts.delete(targetChatId);
     inFlightEditDrafts.set(targetChatId, {
       editSpec: Object.assign({}, curEdit),
       text: sentPromptText,
       images: imgsCopy.slice()
     });
+    renderRecoveryBanner();
   }
   sendingPending = true;
   sendBtn.disabled = true;
@@ -1469,9 +1711,11 @@ async function ensureModelLoaded(modelId){
   let commitRes;
   try {
     commitRes = await withStoreLock(() => {
-      const merged = mergeChats(chats, readStoredChats(), deletedTombstones, readDeletedTombstones());
+      const latestStored = readStoredChats();
+      const merged = mergeChats(chats, latestStored, deletedTombstones, readDeletedTombstones());
       const baseChats = merged.chats.length ? merged.chats : [newChatObj()];
       const baseDeleted = merged.deleted;
+      reconcileUnsavedTurns(baseChats, baseDeleted, latestStored);
       if (curEdit && canceledEditSessions.has(curEdit.sessionId)){
         chats = baseChats;
         deletedTombstones = baseDeleted;
@@ -1572,7 +1816,13 @@ async function ensureModelLoaded(modelId){
     });
     return;
   }
-  // R4 P1-1 & R5 P1-3: Only clear composer if user is STILL on `targetChatId` and neither text nor images changed during await!
+  // R4 P1-1, R5 P1-3 & R8 P0-2: Only clear composer if user is STILL on `targetChatId` and neither text nor images changed!
+  // Also drop any identical parked copy of this just-sent plain message from `chatDrafts` if user switched chats during await.
+  const parkedPlain = chatDrafts.get(targetChatId);
+  if (parkedPlain && !parkedPlain.editingState &&
+      parkedPlain.text === sentPromptText && imgSig(parkedPlain.images) === sentImagesSig) {
+    chatDrafts.delete(targetChatId);
+  }
   if (activeChatId === targetChatId && draftEpoch === sentDraftEpoch &&
       promptEl.value === sentPromptText && imgSig(pendingImages) === sentImagesSig){
     promptEl.value = "";
@@ -1618,13 +1868,10 @@ $("attachBtn").onclick = () => $("imgFile").click();
 $("imgFile").onchange = e => { addImageFiles(e.target.files || []); e.target.value = ""; };
 $("maxTok").onchange = () => { $("maxTok").dataset.touched = "1"; };
 $("newChatBtn").onclick = () => {
-  draftEpoch++;
-  // R6 P1-1: Creating a new chat clears UI edit banner without canceling an in-flight submitted edit on another chat!
-  clearEditMode(Boolean(editingState), false);
   const nc = newChatObj();
-  chats.unshift(nc); activeChatId = nc.id;
-  saveChats(); renderSidebar(); renderChat();
-  $("sidebar").classList.remove("open");
+  chats.unshift(nc);
+  switchToChat(nc.id);
+  saveChats();
 };
 $("exportMdBtn").onclick = () => {
   const c = activeChat();
@@ -1658,9 +1905,12 @@ $("modelSelect").onchange = async () => {
 
 window.addEventListener("storage", e => {
   if (e.key === CHATS_KEY || e.key === DELETED_KEY) {
-    const merged = mergeChats(chats, readStoredChats(), deletedTombstones, readDeletedTombstones());
+    const latestStored = readStoredChats();
+    const merged = mergeChats(chats, latestStored, deletedTombstones, readDeletedTombstones());
     chats = merged.chats.length ? merged.chats : [newChatObj()];
     deletedTombstones = merged.deleted;
+    // R8 P0-3: Reconcile any quota-unsaved assistant turns so another tab's storage event NEVER wipes them!
+    reconcileUnsavedTurns(chats, deletedTombstones, latestStored);
     // P0-2: Do NOT re-inject an uncommitted activeStream into `chats`; if another tab edited or deleted
     // the parent user message, `commitStreamResult` will cleanly discard the stale stream on completion.
     if (!chats.some(c => c.id === activeChatId)) {
@@ -1676,6 +1926,7 @@ window.addEventListener("storage", e => {
       }
       activeChatId = chats[0].id;
     }
+    renderRecoveryBanner();
     renderSidebar();
     if (!abortCtrl) renderChat();
   } else if (e.key === "vx_lang" && e.newValue && e.newValue !== lang) {
@@ -1699,13 +1950,14 @@ setInterval(pollStatus, 4000);
 )HTML";
 
     std::string combined;
-    combined.reserve(kPart1.size() + kPart2.size() + kPart3.size() + kPart4.size() + kPart5.size() + kPart6.size());
+    combined.reserve(kPart1.size() + kPart2.size() + kPart3.size() + kPart4.size() + kPart5.size() + kPart6.size() + kPart7.size());
     combined.append(kPart1);
     combined.append(kPart2);
     combined.append(kPart3);
     combined.append(kPart4);
     combined.append(kPart5);
     combined.append(kPart6);
+    combined.append(kPart7);
     return combined;
   }();
   return html;

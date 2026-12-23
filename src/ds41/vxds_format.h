@@ -239,4 +239,17 @@ std::filesystem::path find_bundled_asset(const std::filesystem::path& model_dir,
                                          const char* env_name,
                                          const char* filename);
 
+// R8 P1-2/P1-3: Unified structural `config.json` inspection (UTF-8 BOM safe) shared by DS41 path resolution
+// and `bundle_discovery.cpp` so discovery, deletion safety, and loading always make identical format decisions.
+struct Ds41ConfigInspection {
+  bool file_exists = false;
+  bool json_valid = false;
+  bool identifies_ds41 = false;
+};
+Ds41ConfigInspection inspect_ds41_config_json(const std::filesystem::path& config_path);
+
+// R8 P1-1: Verify whether a directory's co-located `tokenizer.json` / `tokenizer_config.json` is genuinely
+// compatible with DeepSeek-V4.1 (vocab <= kVocabSize, positive DeepSeek tokenizer identity, no Qwen mismatch).
+bool is_ds41_compatible_tokenizer_dir(const std::filesystem::path& dir, std::string* reason_out = nullptr);
+
 }  // namespace vx::ds41

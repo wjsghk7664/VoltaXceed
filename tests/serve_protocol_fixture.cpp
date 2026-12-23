@@ -11421,8 +11421,13 @@ void test_v040_usability_suite() {
                   html.find("reason: \"storage_full\"") != std::string::npos &&
                   html.find("if (editCommit){\n      if (!cleanComplete){") != std::string::npos &&
                   html.find("const inFlightEditDrafts = new Map();") != std::string::npos &&
+                  html.find("const chatDrafts = new Map();") != std::string::npos &&
+                  html.find("const recoveredEdits = new Map();") != std::string::npos &&
+                  html.find("const unsavedAssistantTurns = new Map();") != std::string::npos &&
+                  html.find("function reconcileUnsavedTurns(") != std::string::npos &&
+                  html.find("function switchToChat(") != std::string::npos &&
                   html.find("function parkFailedEditDraft(") != std::string::npos,
-              "codex-r7 WebUI: edit cleanComplete, clone-first storage_full, canceledEditSessions, dedicated storageBanner & inFlightEditDrafts present");
+              "codex-r8 WebUI: atomic edit recovery, per-chat chatDrafts, and conflict-safe unsavedAssistantTurns present");
         check(html.find("rIdx === nextIdx && rIdx === live.messages.length - 1") != std::string::npos,
               "codex-r3 P0-4: WebUI Regenerate refuses retroactive overwrite when follow-up turns exist");
         check(html.find("let loadedModel = targetId;") != std::string::npos &&
@@ -11973,16 +11978,185 @@ void test_v040_usability_suite() {
       check(vx::ds41::resolve_deepseek_v41_paths(d_qwen, &rp_qwen, &err_q, core_only) &&
                 rp_qwen.format == vx::ds41::SourceFormat::Vxds &&
                 rp_qwen.core_paths.size() == 1 &&
-                rp_qwen.core_paths[0].filename() == "core.vxds",
-            "codex-r7 P1-2: mixed dir with Qwen config.json + model.safetensors resolves to SourceFormat::Vxds (core.vxds)");
+                rp_qwen.core_paths[0].filename() == "core.vxds" &&
+                rp_qwen.tokenizer_path.empty(),
+            "codex-r7/r8 P1-2/P1-1: mixed dir with Qwen config.json + unverified tokenizer resolves to SourceFormat::Vxds and leaves tokenizer_path empty");
       check(vx::ds41::resolve_deepseek_v41_paths(d_v3, &rp_v3, &err_v3, core_only) &&
                 rp_v3.format == vx::ds41::SourceFormat::Vxds &&
                 rp_v3.core_paths.size() == 1 &&
-                rp_v3.core_paths[0].filename() == "core.vxds",
-            "codex-r7 P1-2: mixed dir with DeepSeek-V3 config.json + model.safetensors resolves to SourceFormat::Vxds (core.vxds)");
+                rp_v3.core_paths[0].filename() == "core.vxds" &&
+                rp_v3.tokenizer_path.empty(),
+            "codex-r7/r8 P1-2/P1-1: mixed dir with DeepSeek-V3 config.json + unverified tokenizer resolves to SourceFormat::Vxds and leaves tokenizer_path empty");
     }
 
     fs::remove_all(r7base, ec);
+  }
+
+  // 14. Codex Round 8 regression suite:
+  //     - P0-4: Damaged DS41 in nested `--models-dir cache/org/repo` AND external `--models-dir mirror` block alias fallback
+  //     - P0-5: Symlink/junction `./models -> ./weights` retains BOTH `"models"` and `"weights"` root-label protection
+  //     - P1-1: Mixed dir with Qwen tokenizer leaves `tokenizer_path` empty (requiring `--tok-dir`), while compatible DS41 tokenizer binds cleanly
+  //     - P1-2: Mixed dir (`core.vxds` + compatible DS41 tokenizer + Qwen `config.json` + incomplete Qwen `model.safetensors.index.json`)
+  //             stays discoverable in Router catalog AND refuses deletion via `vx rm`
+  //     - P1-3: UTF-8 BOM `{"model_type":"deepseek_v41"}` `config.json` resolves cleanly to `SourceFormat::RawSafetensors` & `inspect_ds41_config_json`!
+  {
+    const fs::path r8base = fs::temp_directory_path() / "vx_r8_regressions";
+    std::error_code ec;
+    fs::remove_all(r8base, ec);
+
+    // 14a. R8 P0-4: Damaged nested `--models-dir cache/org/repo` (`team/ds41`) AND external `--models-dir mirror` (`ds41`)
+    {
+      const fs::path cache = r8base / "p04_cache";
+      const fs::path extra_nested = cache / "org" / "repo";
+      const fs::path dmg_nested = extra_nested / "team" / "ds41";
+      const fs::path cache_split = cache / "team";
+      const fs::path mirror = r8base / "p04_mirror";
+      const fs::path dmg_ext = mirror / "ds41";
+      const fs::path cache_other = cache / "other";
+      fs::create_directories(dmg_nested, ec);
+      fs::create_directories(cache_split, ec);
+      fs::create_directories(dmg_ext, ec);
+      fs::create_directories(cache_other, ec);
+
+      { std::ofstream f(dmg_nested / "config.json"); f << R"({"model_type":"deepseek_v41"})"; }
+      { std::ofstream f(dmg_nested / "model.safetensors.index.json");
+        f << R"({"weight_map":{"a":"model-00001-of-00002.safetensors","b":"model-00002-of-00002.safetensors"}})"; }
+      { std::ofstream f(dmg_nested / "model-00001-of-00002.safetensors"); f << "s1"; }
+      { std::ofstream f(cache_split / "ds41-00001-of-00002.gguf"); f << "split1"; }
+      { std::ofstream f(cache_split / "ds41-00002-of-00002.gguf"); f << "split2"; }
+
+      { std::ofstream f(dmg_ext / "config.json"); f << R"({"model_type":"deepseek_v41"})"; }
+      { std::ofstream f(dmg_ext / "model.safetensors.index.json");
+        f << R"({"weight_map":{"a":"model-00001-of-00002.safetensors","b":"model-00002-of-00002.safetensors"}})"; }
+      { std::ofstream f(dmg_ext / "model-00001-of-00002.safetensors"); f << "s1"; }
+      { std::ofstream f(cache_other / "ds41.gguf"); f << "other-gguf"; }
+
+      std::string rm_id, rm_err;
+      check(!vx::serve::remove_cached_serve_model("team/ds41", rm_id, rm_err, cache, {extra_nested}) &&
+                fs::exists(cache_split / "ds41-00001-of-00002.gguf") &&
+                fs::exists(cache_split / "ds41-00002-of-00002.gguf"),
+            "codex-r8 P0-4a: damaged nested extra root 'team/ds41' refused before split-GGUF alias fallback");
+      check(!vx::serve::remove_cached_serve_model("ds41", rm_id, rm_err, cache, {mirror}) &&
+                fs::exists(cache_other / "ds41.gguf"),
+            "codex-r8 P0-4b: damaged external root 'mirror/ds41' refused before 'other/ds41.gguf' alias fallback");
+    }
+
+    // 14b. R8 P0-5: Symlink/junction `./models -> ./weights` retains `"models"` root-label protection!
+    {
+      const fs::path work = r8base / "p05_link";
+      const fs::path weights = work / "weights";
+      const fs::path models_link = work / "models";
+      const fs::path cache = work / "cache";
+      const fs::path nested = cache / "models";
+      fs::create_directories(weights, ec);
+      fs::create_directories(nested, ec);
+      { std::ofstream f(cache / "m.gguf"); f << "cache-m"; }
+      { std::ofstream f(nested / "m-00001-of-00002.gguf"); f << "split1"; }
+      { std::ofstream f(nested / "m-00002-of-00002.gguf"); f << "split2"; }
+
+      bool link_created = false;
+#if defined(_WIN32)
+      {
+        const std::string cmd = "cmd /c mklink /J \"" + vx::platform::path_to_utf8(models_link) +
+                                "\" \"" + vx::platform::path_to_utf8(weights) + "\" >nul 2>&1";
+        link_created = (std::system(cmd.c_str()) == 0);
+      }
+#else
+      fs::create_directory_symlink(weights, models_link, ec);
+      link_created = !ec;
+#endif
+      if (link_created) {
+        std::string rm_id, rm_err;
+        check(!vx::serve::remove_cached_serve_model("models/m", rm_id, rm_err, cache, {models_link}) &&
+                  fs::exists(nested / "m-00001-of-00002.gguf") &&
+                  fs::exists(nested / "m-00002-of-00002.gguf"),
+              "codex-r8 P0-5: symlink/junction models->weights retains 'models' root label and protects nested split shards");
+        // Clean up junction safely before fs::remove_all
+        fs::remove(models_link, ec);
+      }
+    }
+
+    // 14c. R8 P1-1 & P1-2: Mixed dir with Qwen tokenizer vs compatible DS41 tokenizer + incomplete Qwen index!
+    {
+      const fs::path cache = r8base / "p11_p12_cache";
+      const fs::path d_qtok = cache / "mix_qwen_tok";
+      const fs::path d_dstok = cache / "mix_ds41_tok_inc_idx";
+      fs::create_directories(d_qtok, ec);
+      fs::create_directories(d_dstok, ec);
+
+      // Mixed dir 1 (P1-1): core.vxds + Qwen config + Qwen tokenizer.json & tokenizer_config.json
+      { std::ofstream f(d_qtok / "core.vxds"); f << "vxds-core"; }
+      { std::ofstream f(d_qtok / "config.json"); f << R"({"model_type":"qwen3_moe"})"; }
+      { std::ofstream f(d_qtok / "tokenizer_config.json");
+        f << R"({"tokenizer_class":"Qwen2TokenizerFast","eos_token":"<|im_end|>"})"; }
+      { std::ofstream f(d_qtok / "tokenizer.json");
+        f << R"({"model":{"type":"BPE","vocab":{"a":0,"<|im_start|>":151644,"<|im_end|>":151645},"merges":[]}})"; }
+
+      vx::ds41::ResolvedDs41Paths rp_q;
+      std::string err_q;
+      const vx::ds41::ResolveDs41Options core_only{false, false, false};
+      check(vx::ds41::resolve_deepseek_v41_paths(d_qtok, &rp_q, &err_q, core_only) &&
+                rp_q.format == vx::ds41::SourceFormat::Vxds &&
+                rp_q.tokenizer_path.empty() &&
+                !vx::ds41::is_ds41_compatible_tokenizer_dir(d_qtok),
+            "codex-r8 P1-1: mixed dir with Qwen tokenizer does NOT auto-bind tokenizer_path (requires --tok-dir)");
+
+      // Mixed dir 2 (P1-2): core.vxds + compatible DS41 tokenizer + Qwen config.json + incomplete Qwen model.safetensors.index.json!
+      { std::ofstream f(d_dstok / "core.vxds"); f << "vxds-core"; }
+      { std::ofstream f(d_dstok / "config.json"); f << R"({"model_type":"qwen3_moe","eos_token_id":151645})"; }
+      { std::ofstream f(d_dstok / "model.safetensors.index.json");
+        f << R"({"weight_map":{"a":"model-00001-of-00002.safetensors","b":"model-00002-of-00002.safetensors"}})"; }
+      { std::ofstream f(d_dstok / "model-00001-of-00002.safetensors"); f << "qwen-s1-only"; }
+      { std::ofstream f(d_dstok / "tokenizer.json");
+        f << R"({"pre_tokenizer":{"type":"Split","pattern":{"Regex":"\\p{N}{1,3}"}},"model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]},"added_tokens":[{"id":2,"content":"<｜begin▁of▁sentence｜>","special":true},{"id":3,"content":"<｜end▁of▁sentence｜>","special":true}]})"; }
+      { std::ofstream f(d_dstok / "tokenizer_config.json");
+        f << R"({"bos_token":"<｜begin▁of▁sentence｜>","eos_token":"<｜end▁of▁sentence｜>"})"; }
+
+      vx::ds41::ResolvedDs41Paths rp_ds;
+      std::string err_ds;
+      check(vx::ds41::resolve_deepseek_v41_paths(d_dstok, &rp_ds, &err_ds, core_only) &&
+                rp_ds.format == vx::ds41::SourceFormat::Vxds &&
+                rp_ds.tokenizer_path == fs::weakly_canonical(d_dstok, ec),
+            "codex-r8 P1-1/P1-2: mixed dir with verified DS41 tokenizer + incomplete Qwen index resolves to Vxds with dir tokenizer");
+
+      const auto cat = vx::serve::scan_serve_models_dirs({cache});
+      bool found_dstok = false;
+      for (const auto& b : cat) {
+        if (b.model_id == "mix_ds41_tok_inc_idx" && b.is_ds41_dir) found_dstok = true;
+      }
+      std::string rm_id, rm_err;
+      check(found_dstok &&
+                !vx::serve::remove_cached_serve_model("mix_ds41_tok_inc_idx", rm_id, rm_err, cache) &&
+                fs::exists(d_dstok / "core.vxds") &&
+                fs::exists(d_dstok / "model-00001-of-00002.safetensors"),
+            "codex-r8 P1-2: healthy core.vxds alongside incomplete Qwen index stays discoverable in Router catalog while vx rm refuses safely");
+    }
+
+    // 14d. R8 P1-3: UTF-8 BOM `{"model_type":"deepseek_v41"}` `config.json` + `model.safetensors`!
+    {
+      const fs::path d_bom = r8base / "p13_bom_ds41";
+      fs::create_directories(d_bom, ec);
+      {
+        std::ofstream f(d_bom / "config.json", std::ios::binary);
+        f.write("\xEF\xBB\xBF", 3);
+        f << R"({"model_type":"deepseek_v41"})";
+      }
+      { std::ofstream f(d_bom / "model.safetensors", std::ios::binary); f << "raw-st"; }
+
+      const auto ci = vx::ds41::inspect_ds41_config_json(d_bom / "config.json");
+      vx::ds41::ResolvedDs41Paths rp_bom;
+      std::string err_bom;
+      const vx::ds41::ResolveDs41Options core_only{false, false, false};
+      check(ci.file_exists && ci.json_valid && ci.identifies_ds41 &&
+                vx::ds41::is_deepseek_v41_model_path(d_bom) &&
+                vx::ds41::resolve_deepseek_v41_paths(d_bom, &rp_bom, &err_bom, core_only) &&
+                rp_bom.format == vx::ds41::SourceFormat::RawSafetensors &&
+                rp_bom.core_paths.size() == 1 &&
+                rp_bom.core_paths[0].filename() == "model.safetensors",
+            "codex-r8 P1-3: UTF-8 BOM config.json resolves cleanly to SourceFormat::RawSafetensors");
+    }
+
+    fs::remove_all(r8base, ec);
   }
 }
 

@@ -23,6 +23,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "ds41/vxds_format.h"
+
 #include "gguf/gguf.h"
 #include "platform/platform.h"
 
@@ -383,65 +385,14 @@ bool is_hf_dflash_dir(const fs::path& dir) {
 // - If `model.safetensors.index.json` exists, parse `weight_map` and own ONLY those exact referenced shard filenames
 //   (+ index/config/tokenizer sidecars); refuse ownership if index is malformed/empty/traversal.
 // - Else if single-file `model.safetensors` exists, own ONLY `model.safetensors` (+ config/tokenizer sidecars).
-// R6 P0-3 & P0-4: Structural JSON inspection of `config.json` and `manifest.json` for DS41 ownership.
-// NEVER uses raw substring searches like `"ds41"` (which can match `"_name_or_path": "D:/models/ds41"`)
-// or `"deepseek_v3"` / `"DeepseekV3"` (which belongs to a different model family)!
-bool is_ds41_model_type_str(std::string_view raw) {
-  const std::string lo = to_lower_ascii(raw);
-  return lo == "deepseek_v4" || lo == "deepseek_v41" || lo == "deepseek_v4_1" || lo == "deepseek_v4.1" ||
-         lo.starts_with("deepseek_v4");
-}
-
-bool is_ds41_arch_str(std::string_view raw) {
-  const std::string lo = to_lower_ascii(raw);
-  return lo.starts_with("deepseekv4") || lo.starts_with("deepseek_v4");
-}
-
-bool json_obj_identifies_ds41(const nlohmann::ordered_json& obj) {
-  if (!obj.is_object()) return false;
-  if (obj.contains("engram_layer_ids") || obj.contains("csa_kv_source_layer_ids")) {
-    return true;
+std::string_view strip_utf8_bom_sv(std::string_view s) {
+  if (s.size() >= 3 &&
+      static_cast<unsigned char>(s[0]) == 0xEF &&
+      static_cast<unsigned char>(s[1]) == 0xBB &&
+      static_cast<unsigned char>(s[2]) == 0xBF) {
+    return s.substr(3);
   }
-  if (obj.contains("model_type") && obj["model_type"].is_string() &&
-      is_ds41_model_type_str(obj["model_type"].get<std::string>())) {
-    return true;
-  }
-  if (obj.contains("architectures") && obj["architectures"].is_array()) {
-    for (const auto& item : obj["architectures"]) {
-      if (item.is_string() && is_ds41_arch_str(item.get<std::string>())) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-void inspect_ds41_config_json(const fs::path& cfg_path, bool& valid_json_out, bool& is_ds41_out) {
-  valid_json_out = false;
-  is_ds41_out = false;
-  try {
-    std::ifstream f(cfg_path, std::ios::binary);
-    if (!f) return;
-    std::ostringstream ss;
-    ss << f.rdbuf();
-    const std::string raw = ss.str();
-    if (raw.empty()) return;
-    const auto j = nlohmann::ordered_json::parse(raw);
-    if (!j.is_object()) return;
-    valid_json_out = true;
-    if (json_obj_identifies_ds41(j)) {
-      is_ds41_out = true;
-      return;
-    }
-    if (j.contains("text_config") && j["text_config"].is_object() &&
-        json_obj_identifies_ds41(j["text_config"])) {
-      is_ds41_out = true;
-      return;
-    }
-  } catch (const std::exception&) {
-    valid_json_out = false;
-    is_ds41_out = false;
-  }
+  return s;
 }
 
 bool inspect_ds41_manifest_json(const fs::path& manifest_path) {
@@ -451,8 +402,9 @@ bool inspect_ds41_manifest_json(const fs::path& manifest_path) {
     std::ostringstream ss;
     ss << mf.rdbuf();
     const std::string raw = ss.str();
-    if (raw.empty()) return false;
-    const auto j = nlohmann::ordered_json::parse(raw);
+    const std::string_view sv = strip_utf8_bom_sv(raw);
+    if (sv.empty()) return false;
+    const auto j = nlohmann::ordered_json::parse(sv.begin(), sv.end());
     if (j.is_object()) {
       for (const char* key : {"format", "model_type", "arch", "architecture", "family", "model"}) {
         if (j.contains(key) && j[key].is_string()) {
@@ -463,7 +415,7 @@ bool inspect_ds41_manifest_json(const fs::path& manifest_path) {
           }
         }
       }
-      if (json_obj_identifies_ds41(j)) return true;
+      if (j.contains("engram_layer_ids") || j.contains("csa_kv_source_layer_ids")) return true;
     }
     return false;
   } catch (const std::exception&) {
@@ -498,20 +450,14 @@ bool collect_ds41_bundle_files(const fs::path& dir,
   const fs::path idx_path = dir / "model.safetensors.index.json";
   const fs::path single_st_path = dir / "model.safetensors";
   const fs::path manifest_path = dir / "manifest.json";
-  const bool has_cfg_file = fs::is_regular_file(cfg_path, ec);
   const bool has_idx_file = fs::is_regular_file(idx_path, ec);
   const bool has_single_st = fs::is_regular_file(single_st_path, ec);
 
-  // R5 P0-1/P0-2 & R6 P0-3/P0-4/P1-2:
-  // - Separate `has_cfg_file` vs `cfg_json_valid` vs structural `cfg_identifies_ds41` (NO raw substring matching!).
-  // - Track `damaged_raw_safetensors` independently from `can_serve_ds41` so valid runnable `core.vxds` stays
-  //   discoverable in Router Mode even when co-located raw SafeTensors are incomplete, while deletion still
-  //   refuses/protects damaged DS41 directories before alias fallback!
-  bool cfg_json_valid = false;
-  bool cfg_identifies_ds41 = false;
-  if (has_cfg_file) {
-    inspect_ds41_config_json(cfg_path, cfg_json_valid, cfg_identifies_ds41);
-  }
+  // R8 P1-2 & P1-3: Share ONE unified UTF-8 BOM-safe structural `config.json` inspector with `vxds_format.cpp`!
+  const vx::ds41::Ds41ConfigInspection cfg_info = vx::ds41::inspect_ds41_config_json(cfg_path);
+  const bool has_cfg_file = cfg_info.file_exists;
+  const bool cfg_json_valid = cfg_info.json_valid;
+  const bool cfg_identifies_ds41 = cfg_info.identifies_ds41;
   const bool cfg_corrupt = has_cfg_file && !cfg_json_valid;
 
   bool manifest_identifies_ds41 = false;
@@ -541,13 +487,15 @@ bool collect_ds41_bundle_files(const fs::path& dir,
       has_core_vxds || has_manifest || manifest_identifies_ds41 || cfg_identifies_ds41;
 
   if (has_idx_file) {
-    // Parse `weight_map` from `model.safetensors.index.json` strictly matching `vxds_format.cpp`.
+    // Parse `weight_map` from `model.safetensors.index.json` strictly matching `vxds_format.cpp` (BOM-safe).
     bool index_valid = false;
     try {
       std::ifstream idxf(idx_path, std::ios::binary);
       std::ostringstream ss;
       ss << idxf.rdbuf();
-      const auto j = nlohmann::ordered_json::parse(ss.str());
+      const std::string raw_idx = ss.str();
+      const std::string_view sv_idx = strip_utf8_bom_sv(raw_idx);
+      const auto j = nlohmann::ordered_json::parse(sv_idx.begin(), sv_idx.end());
       if (j.is_object() && j.contains("weight_map") && j["weight_map"].is_object() && !j["weight_map"].empty()) {
         index_valid = true;
         for (const auto& [_, fv] : j["weight_map"].items()) {
@@ -608,12 +556,25 @@ bool collect_ds41_bundle_files(const fs::path& dir,
 
   if (damaged_ds41_out) *damaged_ds41_out = damaged_raw_safetensors;
 
-  // R6 P1-2: Separate runnable VXDS discovery from raw SafeTensors deletion refusal!
-  // In `vxds_format.cpp:1208-1265`, Case 3 (`model.safetensors.index.json` / `model.safetensors`) takes precedence
-  // over Case 4 (`.vxds`), so an orphan incomplete split `.safetensors` WITHOUT index/single-st does NOT block
-  // serving `core.vxds` in Router Mode!
-  const bool vxds_servable = has_core_vxds && (!has_idx_file || !damaged_raw_safetensors);
-  const bool can_serve = vxds_servable || ((has_ds41_safetensors || has_manifest) && !damaged_raw_safetensors);
+  // R8 P1-2: Share the EXACT format-selection decision with `vx::ds41::resolve_deepseek_v41_paths()`!
+  // Decouple deletion refusal (`damaged_raw_safetensors`) from actual VXDS servability: if the real loader
+  // selects `SourceFormat::Vxds` (e.g. healthy `core.vxds` alongside Qwen `config.json` + incomplete Qwen index),
+  // keep the VXDS model discoverable in `vx list` / Router Mode while `vx rm` still refuses deletion safely!
+  bool can_serve = false;
+  if (has_core_vxds || has_ds41_safetensors || has_manifest) {
+    vx::ds41::ResolvedDs41Paths rp;
+    std::string rerr;
+    const vx::ds41::ResolveDs41Options core_only{/*discover_dspark=*/false, /*discover_engram=*/false,
+                                                 /*discover_vision=*/false};
+    const bool resolved_ok = vx::ds41::resolve_deepseek_v41_paths(dir, &rp, &rerr, core_only);
+    if (resolved_ok && rp.format == vx::ds41::SourceFormat::Vxds) {
+      can_serve = true;
+    } else if (resolved_ok && rp.format == vx::ds41::SourceFormat::RawSafetensors) {
+      can_serve = has_ds41_safetensors && !damaged_raw_safetensors;
+    } else if (has_manifest && !damaged_raw_safetensors) {
+      can_serve = true;
+    }
+  }
   if (can_serve_ds41_out) *can_serve_ds41_out = can_serve;
 
   if (!has_core_vxds && !has_manifest && !has_ds41_safetensors) return false;
@@ -755,6 +716,8 @@ struct ScannedServeEntry {
 
 struct RejectedSplitGroup {
   fs::path dir;
+  fs::path discovery_root;
+  std::string discovery_root_label;
   std::string base_stem;
   int shard_total = 0;
   size_t idx_width = 5;
@@ -764,6 +727,8 @@ struct RejectedSplitGroup {
 
 struct RejectedDs41Dir {
   fs::path dir;
+  fs::path discovery_root;
+  std::string discovery_root_label;
   std::string base_name;
 };
 
@@ -853,7 +818,8 @@ std::vector<ScannedServeEntry> scan_runnable_entries_in_dir(
                        g.shard_paths.rbegin()->first == shard_total;
     if (!valid) {
       if (rejected_splits) {
-        rejected_splits->push_back(RejectedSplitGroup{dir, stem, shard_total, g.idx_width, g.cnt_width, g.duplicate_shard});
+        rejected_splits->push_back(
+            RejectedSplitGroup{dir, {}, {}, stem, shard_total, g.idx_width, g.cnt_width, g.duplicate_shard});
       }
       continue;
     }
@@ -880,7 +846,7 @@ std::vector<ScannedServeEntry> scan_runnable_entries_in_dir(
     // R5 P0-2 & R6 P0-4/P1-2: Track damaged raw SafeTensors / corrupt config independently of runnable VXDS discovery!
     if (damaged_ds41 && rejected_ds41) {
       const fs::path clean_dir = strip_trailing_separators(dir);
-      rejected_ds41->push_back(RejectedDs41Dir{clean_dir, dir_label_for_model_id(clean_dir)});
+      rejected_ds41->push_back(RejectedDs41Dir{clean_dir, {}, {}, dir_label_for_model_id(clean_dir)});
     }
     if (has_ds41 && can_serve_ds41) {
       ScannedServeEntry ds;
@@ -899,7 +865,7 @@ std::vector<ScannedServeEntry> scan_runnable_entries_in_dir(
     (void)collect_ds41_bundle_files(dir, unused_files, unused_sum, &damaged_ds41, nullptr);
     if (damaged_ds41) {
       const fs::path clean_dir = strip_trailing_separators(dir);
-      rejected_ds41->push_back(RejectedDs41Dir{clean_dir, dir_label_for_model_id(clean_dir)});
+      rejected_ds41->push_back(RejectedDs41Dir{clean_dir, {}, {}, dir_label_for_model_id(clean_dir)});
     }
   }
   return out;
@@ -1190,14 +1156,27 @@ std::vector<UnifiedScannedBundle> scan_serve_models_dirs_unified(
     const fs::path root = resolve_existing_dir_canonical(dirs[ri]);
     if (root.empty()) continue;
     const std::string rlabel = compute_root_label(root, ri + 1);
-    // R7 P0-5: Collect rejected DS41/split entries across EVERY search root whose canonical path lies inside cache!
-    const bool root_in_cache =
-        (cache_canon_root != nullptr && !cache_canon_root->empty() &&
-         path_has_canonical_prefix(root, *cache_canon_root, /*allow_equal=*/true));
+    // R8 P0-4: Collect rejected DS41/split entries across EVERY search root (cache, nested --models-dir, AND
+    // external --models-dir), stamping each entry's discovery root and root label so damaged models NEVER fall
+    // through to deleting unrelated cached models via alias resolution!
+    const size_t prev_rs = cache_rejected_splits ? cache_rejected_splits->size() : 0;
+    const size_t prev_rd = cache_rejected_ds41 ? cache_rejected_ds41->size() : 0;
     auto found = scan_serve_models_dir_impl(
         root, no_drafter, no_vision,
-        root_in_cache ? cache_rejected_splits : nullptr,
-        root_in_cache ? cache_rejected_ds41 : nullptr);
+        cache_rejected_splits,
+        cache_rejected_ds41);
+    if (cache_rejected_splits) {
+      for (size_t i = prev_rs; i < cache_rejected_splits->size(); ++i) {
+        (*cache_rejected_splits)[i].discovery_root = root;
+        (*cache_rejected_splits)[i].discovery_root_label = rlabel;
+      }
+    }
+    if (cache_rejected_ds41) {
+      for (size_t i = prev_rd; i < cache_rejected_ds41->size(); ++i) {
+        (*cache_rejected_ds41)[i].discovery_root = root;
+        (*cache_rejected_ds41)[i].discovery_root_label = rlabel;
+      }
+    }
     for (auto& b : found) {
       std::error_code cec;
       const fs::path cp = strip_trailing_separators(fs::weakly_canonical(b.model_path, cec));
@@ -1393,18 +1372,31 @@ bool remove_cached_serve_model(std::string_view query,
   const auto unified = scan_serve_models_dirs_unified(
       scan_roots, false, false, &root, &rejected_splits, &rejected_ds41);
   const std::string cache_root_label = compute_root_label(root, 1);
-  // R4 P0-2 & R7 P0-4: Collect ALL configured root labels via shared `compute_root_label()` (including relative
-  // roots like `--models-dir .` or `..` and unmounted/disappeared dirs) so a root-prefixed disambiguated query
-  // like `mirror/m` or `models/m.gguf` is NEVER reinterpreted as a cache alias!
+  // R4 P0-2, R7 P0-4 & R8 P0-5: Register BOTH canonical AND lexical/configured basenames for EVERY root
+  // (so `--models-dir .` inside `mirror/` protects `"mirror"`, AND symlinked `./models -> ./weights` protects
+  // BOTH `"models"` AND `"weights"`!) and always keep default `"models"` protected when implicit.
   std::set<std::string> root_labels_ci;
   auto record_root_label = [&](const fs::path& p, size_t idx_1based) {
-    const std::string lbl = compute_root_label(p, idx_1based);
-    if (!lbl.empty()) root_labels_ci.insert(to_lower_ascii(lbl));
+    const std::string canon_lbl = compute_root_label(p, idx_1based);
+    if (!canon_lbl.empty()) root_labels_ci.insert(to_lower_ascii(canon_lbl));
+    const fs::path lex_clean = strip_trailing_separators(p);
+    const std::string lex_lbl = vx::platform::path_to_utf8(lex_clean.filename());
+    if (!lex_lbl.empty() && lex_lbl != "." && lex_lbl != "..") {
+      root_labels_ci.insert(to_lower_ascii(lex_lbl));
+    }
+    std::error_code aec;
+    const fs::path abs_lex = strip_trailing_separators(fs::absolute(p, aec).lexically_normal());
+    if (!aec) {
+      const std::string abs_lbl = vx::platform::path_to_utf8(abs_lex.filename());
+      if (!abs_lbl.empty() && abs_lbl != "." && abs_lbl != "..") {
+        root_labels_ci.insert(to_lower_ascii(abs_lbl));
+      }
+    }
   };
   for (size_t ri = 0; ri < scan_roots.size(); ++ri) {
     record_root_label(scan_roots[ri], ri + 1);
   }
-  // R5 P0-3: Preserve the default implicit `./models` search root label even when `./models` is currently absent/unmounted!
+  // R5 P0-3 & R8 P0-5: Preserve the default implicit `./models` search root label even when `./models` is absent/unmounted!
   if (extra_dirs.empty()) {
     root_labels_ci.insert("models");
   }
@@ -1594,40 +1586,57 @@ bool remove_cached_serve_model(std::string_view query,
     return false;
   }
 
-  // Tier 2 (P0-1 & P0-3): Check rejected/damaged DS41 directories and rejected duplicate/incomplete split GGUFs
-  // STRICTLY BEFORE alias or case-insensitive fallback, so a damaged `cache/ds41/` NEVER redirects `vx rm ds41`
-  // onto an unrelated `cache/other/ds41.gguf`!
+  // Tier 2 (P0-1, P0-3 & R8 P0-4): Check rejected/damaged DS41 directories and rejected duplicate/incomplete split GGUFs
+  // across ALL search roots (cache, nested --models-dir, AND external --models-dir) STRICTLY BEFORE alias fallback!
   if (target == nullptr) {
     for (const auto& rd : rejected_ds41) {
-      const std::string rdir = rel_dir_from_canonical_root(rd.dir, root);
+      const std::string rdir_cache = rel_dir_from_canonical_root(rd.dir, root);
+      const std::string rdir_disc = !rd.discovery_root.empty()
+                                        ? rel_dir_from_canonical_root(rd.dir, rd.discovery_root)
+                                        : std::string{};
       std::vector<std::string> names;
-      if (!rdir.empty()) names.push_back(rdir);
-      if (!rd.base_name.empty()) names.push_back(rd.base_name);
+      auto push_unique = [&](const std::string& s) {
+        if (!s.empty()) names.push_back(s);
+      };
+      push_unique(rdir_cache);
+      push_unique(rdir_disc);
+      push_unique(rd.base_name);
       if (!cache_root_label.empty()) {
-        if (!rdir.empty()) names.push_back(cache_root_label + "/" + rdir);
-        if (!rd.base_name.empty()) names.push_back(cache_root_label + "/" + rd.base_name);
+        if (!rdir_cache.empty()) push_unique(cache_root_label + "/" + rdir_cache);
+        if (!rd.base_name.empty()) push_unique(cache_root_label + "/" + rd.base_name);
+      }
+      if (!rd.discovery_root_label.empty()) {
+        if (!rdir_disc.empty()) push_unique(rd.discovery_root_label + "/" + rdir_disc);
+        if (!rd.base_name.empty()) push_unique(rd.discovery_root_label + "/" + rd.base_name);
       }
       for (const auto& nm : names) {
         if (nm == q || to_lower_ascii(nm) == q_low) {
+          const std::string shown = !rdir_disc.empty() ? rdir_disc : (!rdir_cache.empty() ? rdir_cache : rd.base_name);
           err_out = "refusing to delete DS41 bundle '" + std::string(query) +
-                    "': damaged or invalid model.safetensors.index.json in directory '" +
-                    (rdir.empty() ? rd.base_name : rdir) + "'";
+                    "': damaged or invalid model.safetensors.index.json/config in directory '" + shown + "'";
           return false;
         }
       }
     }
     for (const auto& rs : rejected_splits) {
-      const std::string rdir = rel_dir_from_canonical_root(rs.dir, root);
+      const std::string rdir_cache = rel_dir_from_canonical_root(rs.dir, root);
+      const std::string rdir_disc = !rs.discovery_root.empty()
+                                        ? rel_dir_from_canonical_root(rs.dir, rs.discovery_root)
+                                        : std::string{};
       const std::string s1 = format_shard1_stem(rs.base_stem, rs.shard_total, rs.idx_width, rs.cnt_width);
       std::vector<std::string> names = {s1, rs.base_stem};
-      if (!rdir.empty()) {
-        names.push_back(rdir + "/" + s1);
-        names.push_back(rdir + "/" + rs.base_stem);
-      }
-      if (!cache_root_label.empty()) {
-        names.push_back(cache_root_label + "/" + (rdir.empty() ? s1 : (rdir + "/" + s1)));
-        names.push_back(cache_root_label + "/" + (rdir.empty() ? rs.base_stem : (rdir + "/" + rs.base_stem)));
-      }
+      auto add_dir_variants = [&](const std::string& rdir, const std::string& rlbl) {
+        if (!rdir.empty()) {
+          names.push_back(rdir + "/" + s1);
+          names.push_back(rdir + "/" + rs.base_stem);
+        }
+        if (!rlbl.empty()) {
+          names.push_back(rlbl + "/" + (rdir.empty() ? s1 : (rdir + "/" + s1)));
+          names.push_back(rlbl + "/" + (rdir.empty() ? rs.base_stem : (rdir + "/" + rs.base_stem)));
+        }
+      };
+      add_dir_variants(rdir_cache, cache_root_label);
+      add_dir_variants(rdir_disc, rs.discovery_root_label);
       for (const auto& nm : names) {
         if (nm == q || to_lower_ascii(nm) == q_low) {
           err_out = rs.duplicate_shard_idx
@@ -1757,6 +1766,15 @@ bool remove_cached_serve_model(std::string_view query,
       if (target_damaged) {
         err_out = "refusing to delete DS41 bundle '" + target->model_id +
                   "': damaged or incomplete raw safetensors/config in directory";
+        return false;
+      }
+      auto sorted_paths = [](std::vector<fs::path> v) {
+        std::sort(v.begin(), v.end());
+        return v;
+      };
+      if (recheck_files.empty() || sorted_paths(recheck_files) != sorted_paths(target->shard_paths)) {
+        err_out = "refusing to delete DS41 bundle '" + target->model_id +
+                  "': bundle file set changed during verification";
         return false;
       }
       if (target->shard_paths.empty()) {

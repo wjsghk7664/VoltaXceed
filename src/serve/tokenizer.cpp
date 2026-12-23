@@ -1167,8 +1167,18 @@ namespace {
 
 VocabData load_vocab_hf_dir(const fs::path& dir) {
   using nlohmann::json;
+  auto parse_json_file = [](const fs::path& p) -> json {
+    std::string raw = read_file(p);
+    if (raw.size() >= 3 &&
+        static_cast<unsigned char>(raw[0]) == 0xEF &&
+        static_cast<unsigned char>(raw[1]) == 0xBB &&
+        static_cast<unsigned char>(raw[2]) == 0xBF) {
+      raw.erase(0, 3);
+    }
+    return json::parse(raw);
+  };
   VocabData v;
-  const json tj = json::parse(read_file(dir / "tokenizer.json"));
+  const json tj = parse_json_file(dir / "tokenizer.json");
   if (!tj.is_object() || !tj.contains("model") || !tj["model"].is_object())
     fail("tokenizer: {} is not a valid HuggingFace tokenizer.json", (dir / "tokenizer.json").string());
   const json& mj = tj["model"];
@@ -1179,17 +1189,31 @@ VocabData load_vocab_hf_dir(const fs::path& dir) {
   // Auto-detect pre-tokenizer from tokenizer.json pre_tokenizer and optional config.json.
   v.ignore_merges = mj.value("ignore_merges", false);
   v.pre = v.ignore_merges ? "qwen4" : "qwen35";
+  bool tok_is_deepseek = false;
   if (tj.contains("pre_tokenizer")) {
     const std::string pt_dump = tj["pre_tokenizer"].dump();
     if (pt_dump.find("\\p{N}{1,3}") != std::string::npos || pt_dump.find("\xE4\xB8\x80-\xE9\xBE\xA5") != std::string::npos) {
       v.pre = "deepseek-v3";
+      tok_is_deepseek = true;
     }
   }
   json cfg_j = json::object();
+  bool cfg_family_mismatched = false;
   if (fs::exists(dir / "config.json")) {
-    cfg_j = json::parse(read_file(dir / "config.json"));
-    const std::string arch_t = cfg_j.value("model_type", std::string());
-    if (arch_t.starts_with("deepseek_v3") || arch_t.starts_with("deepseek_v4")) v.pre = "deepseek-v3";
+    try {
+      cfg_j = parse_json_file(dir / "config.json");
+      if (cfg_j.is_object()) {
+        const std::string arch_t = cfg_j.value("model_type", std::string());
+        if (arch_t.starts_with("deepseek_v3") || arch_t.starts_with("deepseek_v4")) {
+          v.pre = "deepseek-v3";
+        } else if (tok_is_deepseek && !arch_t.empty()) {
+          // Mixed directory: do NOT apply a non-DeepSeek config.json's special token IDs onto a DeepSeek tokenizer!
+          cfg_family_mismatched = true;
+        }
+      }
+    } catch (const std::exception&) {
+      cfg_j = json::object();
+    }
   }
 
   if (!mj.contains("vocab") || !mj["vocab"].is_object())
@@ -1254,20 +1278,25 @@ VocabData load_vocab_hf_dir(const fs::path& dir) {
 
   auto read_cfg_ids = [&](const json& cj) {
     if (!cj.is_object()) return;
-    if (cj.contains("bos_token_id") && cj["bos_token_id"].is_number_integer()) v.bos = cj["bos_token_id"].get<int32_t>();
-    if (cj.contains("eos_token_id") && cj["eos_token_id"].is_number_integer()) v.eos = cj["eos_token_id"].get<int32_t>();
+    auto assign_in_range = [&](int64_t id, int32_t& dst) {
+      if (id >= 0 && static_cast<size_t>(id) < n_tok) dst = static_cast<int32_t>(id);
+    };
+    if (cj.contains("bos_token_id") && cj["bos_token_id"].is_number_integer()) assign_in_range(cj["bos_token_id"].get<int64_t>(), v.bos);
+    if (cj.contains("eos_token_id") && cj["eos_token_id"].is_number_integer()) assign_in_range(cj["eos_token_id"].get<int64_t>(), v.eos);
     else if (cj.contains("eos_token_id") && cj["eos_token_id"].is_array() && !cj["eos_token_id"].empty() &&
              cj["eos_token_id"][0].is_number_integer()) {
-      v.eos = cj["eos_token_id"][0].get<int32_t>();
+      assign_in_range(cj["eos_token_id"][0].get<int64_t>(), v.eos);
     }
-    if (cj.contains("pad_token_id") && cj["pad_token_id"].is_number_integer()) v.pad = cj["pad_token_id"].get<int32_t>();
+    if (cj.contains("pad_token_id") && cj["pad_token_id"].is_number_integer()) assign_in_range(cj["pad_token_id"].get<int64_t>(), v.pad);
   };
-  if (cfg_j.contains("text_config") && cfg_j["text_config"].is_object()) read_cfg_ids(cfg_j["text_config"]);
-  read_cfg_ids(cfg_j);
+  if (!cfg_family_mismatched) {
+    if (cfg_j.contains("text_config") && cfg_j["text_config"].is_object()) read_cfg_ids(cfg_j["text_config"]);
+    read_cfg_ids(cfg_j);
+  }
 
   json tcfg_j = json::object();
   if (fs::exists(dir / "tokenizer_config.json")) {
-    tcfg_j = json::parse(read_file(dir / "tokenizer_config.json"));
+    tcfg_j = parse_json_file(dir / "tokenizer_config.json");
     if (tcfg_j.is_object()) {
       v.add_bos = tcfg_j.value("add_bos_token", v.add_bos);
       auto resolve_tok = [&](const char* key, int32_t& dst) {

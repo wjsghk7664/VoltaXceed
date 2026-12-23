@@ -12,6 +12,8 @@
 #include <set>
 #include <stdexcept>
 
+#include <nlohmann/json.hpp>
+
 #if defined(__linux__)
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -494,6 +496,15 @@ struct JsonCur {
   const char* p = nullptr;
   const char* end = nullptr;
 
+  // R8 P1-3: Skip leading UTF-8 BOM (0xEF 0xBB 0xBF) so Windows UTF-8 BOM JSON files parse cleanly!
+  void skip_bom() {
+    if (p && end && (end - p) >= 3 &&
+        static_cast<unsigned char>(p[0]) == 0xEF &&
+        static_cast<unsigned char>(p[1]) == 0xBB &&
+        static_cast<unsigned char>(p[2]) == 0xBF) {
+      p += 3;
+    }
+  }
   void ws() {
     while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) ++p;
   }
@@ -1047,62 +1058,51 @@ bool is_dir_metadata_json_filename(const std::filesystem::path& p) {
   return fn == "config.json" || fn == "manifest.json";
 }
 
-// R7 P1-2: Structural `config.json` inspection matching `bundle_discovery.cpp` so Case 3 (`RawSafetensors`)
-// NEVER hijacks a mixed directory containing valid DS41 `.vxds` cores alongside a non-DS41 (e.g. Qwen / DeepSeek-V3)
-// `config.json` + `model.safetensors`!
-bool json_obj_is_ds41_config(JsonCur& cur) {
-  if (!cur.consume('{')) return false;
-  if (cur.consume('}')) return false;
-  bool found_ds41 = false;
-  while (true) {
-    std::string key;
-    if (!cur.parse_string(&key) || !cur.consume(':')) return false;
-    if (key == "engram_layer_ids" || key == "csa_kv_source_layer_ids") {
-      found_ds41 = true;
-      if (!cur.skip_value()) return false;
-    } else if (key == "model_type") {
-      cur.ws();
-      if (cur.p < cur.end && *cur.p == '"') {
-        std::string val;
-        if (!cur.parse_string(&val)) return false;
-        if (starts_with(to_lower_ascii(val), "deepseek_v4")) found_ds41 = true;
-      } else {
-        if (!cur.skip_value()) return false;
-      }
-    } else if (key == "architectures") {
-      cur.ws();
-      if (cur.consume('[')) {
-        if (!cur.consume(']')) {
-          while (true) {
-            cur.ws();
-            if (cur.p < cur.end && *cur.p == '"') {
-              std::string a;
-              if (!cur.parse_string(&a)) return false;
-              const std::string al = to_lower_ascii(a);
-              if (starts_with(al, "deepseekv4") || starts_with(al, "deepseek_v4")) found_ds41 = true;
-            } else {
-              if (!cur.skip_value()) return false;
-            }
-            if (cur.consume(']')) break;
-            if (!cur.consume(',')) return false;
-          }
-        }
-      } else {
-        if (!cur.skip_value()) return false;
-      }
-    } else if (key == "text_config") {
-      cur.ws();
-      if (cur.p < cur.end && *cur.p == '{') {
-        if (json_obj_is_ds41_config(cur)) found_ds41 = true;
-      } else {
-        if (!cur.skip_value()) return false;
-      }
-    } else {
-      if (!cur.skip_value()) return false;
-    }
-    if (cur.consume('}')) return found_ds41;
-    if (!cur.consume(',')) return false;
+std::string_view strip_utf8_bom_sv(std::string_view s) {
+  if (s.size() >= 3 &&
+      static_cast<unsigned char>(s[0]) == 0xEF &&
+      static_cast<unsigned char>(s[1]) == 0xBB &&
+      static_cast<unsigned char>(s[2]) == 0xBF) {
+    return s.substr(3);
   }
+  return s;
+}
+
+bool contains_ci_sv(std::string_view hay, std::string_view needle) {
+  if (needle.empty()) return true;
+  const std::string h = to_lower_ascii(std::string(hay));
+  const std::string n = to_lower_ascii(std::string(needle));
+  return h.find(n) != std::string::npos;
+}
+
+bool is_ds41_model_type_sv(std::string_view raw) {
+  const std::string lo = to_lower_ascii(std::string(raw));
+  return lo == "deepseek_v4" || lo == "deepseek_v41" || lo == "deepseek_v4_1" || lo == "deepseek_v4.1" ||
+         starts_with(lo, "deepseek_v4");
+}
+
+bool is_ds41_arch_sv(std::string_view raw) {
+  const std::string lo = to_lower_ascii(std::string(raw));
+  return starts_with(lo, "deepseekv4") || starts_with(lo, "deepseek_v4");
+}
+
+bool nlohmann_obj_identifies_ds41(const nlohmann::ordered_json& obj) {
+  if (!obj.is_object()) return false;
+  if (obj.contains("engram_layer_ids") || obj.contains("csa_kv_source_layer_ids")) {
+    return true;
+  }
+  if (obj.contains("model_type") && obj["model_type"].is_string() &&
+      is_ds41_model_type_sv(obj["model_type"].get<std::string>())) {
+    return true;
+  }
+  if (obj.contains("architectures") && obj["architectures"].is_array()) {
+    for (const auto& item : obj["architectures"]) {
+      if (item.is_string() && is_ds41_arch_sv(item.get<std::string>())) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 bool dir_has_vxds_core_file(const std::filesystem::path& dir) {
@@ -1116,19 +1116,194 @@ bool dir_has_vxds_core_file(const std::filesystem::path& dir) {
 }
 
 bool config_json_allows_ds41_raw_safetensors(const std::filesystem::path& dir) {
-  std::error_code ec;
-  const auto cfg_path = dir / "config.json";
-  if (!std::filesystem::is_regular_file(cfg_path, ec)) {
+  const Ds41ConfigInspection cfg = inspect_ds41_config_json(dir / "config.json");
+  if (!cfg.file_exists) {
     // Preserve raw-safetensors-only directories without config.json, but prefer `.vxds` cores if present.
     return !dir_has_vxds_core_file(dir);
   }
-  const std::string txt = read_small_file_text(cfg_path, 1ULL << 20);
-  if (txt.empty()) return false;
-  JsonCur cur{txt.data(), txt.data() + txt.size()};
-  return json_obj_is_ds41_config(cur);
+  return cfg.json_valid && cfg.identifies_ds41;
+}
+
+// R8 P1-1: For mixed directories (containing a non-DS41 or corrupt `config.json`), only auto-bind `dir`
+// as `out->tokenizer_path` if the co-located tokenizer is positively verified as DS41-compatible!
+// Otherwise leave empty (or `fallback_gguf` for VTQ GGUF) so callers require explicit `--tok-dir DIR`.
+std::filesystem::path resolve_ds41_tokenizer_dir(const std::filesystem::path& dir,
+                                                 const std::filesystem::path& fallback = {}) {
+  const Ds41ConfigInspection cfg = inspect_ds41_config_json(dir / "config.json");
+  const bool mixed_non_ds41 = cfg.file_exists && (!cfg.json_valid || !cfg.identifies_ds41);
+  if (!mixed_non_ds41) {
+    return dir;
+  }
+  if (is_ds41_compatible_tokenizer_dir(dir)) {
+    return dir;
+  }
+  return fallback;
 }
 
 }  // namespace
+
+Ds41ConfigInspection inspect_ds41_config_json(const std::filesystem::path& config_path) {
+  Ds41ConfigInspection out;
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(config_path, ec)) return out;
+  out.file_exists = true;
+  try {
+    const std::string raw = read_small_file_text(config_path, 4ULL << 20);
+    const std::string_view sv = strip_utf8_bom_sv(raw);
+    if (sv.empty()) return out;
+    const auto j = nlohmann::ordered_json::parse(sv.begin(), sv.end());
+    if (!j.is_object()) return out;
+    out.json_valid = true;
+    if (nlohmann_obj_identifies_ds41(j)) {
+      out.identifies_ds41 = true;
+      return out;
+    }
+    if (j.contains("text_config") && j["text_config"].is_object() &&
+        nlohmann_obj_identifies_ds41(j["text_config"])) {
+      out.identifies_ds41 = true;
+      return out;
+    }
+  } catch (const std::exception&) {
+    out.json_valid = false;
+    out.identifies_ds41 = false;
+  }
+  return out;
+}
+
+bool is_ds41_compatible_tokenizer_dir(const std::filesystem::path& dir, std::string* reason_out) {
+  std::error_code ec;
+  const auto tok_path = dir / "tokenizer.json";
+  if (!std::filesystem::is_regular_file(tok_path, ec)) {
+    if (reason_out) *reason_out = "tokenizer.json not found";
+    return false;
+  }
+
+  auto has_deepseek_marker = [](std::string_view s) -> bool {
+    return s.find("<\xEF\xBD\x9C" "begin\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>") != std::string_view::npos ||
+           s.find("<\xEF\xBD\x9C" "end\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>") != std::string_view::npos ||
+           s.find("<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>") != std::string_view::npos ||
+           s.find("<\xEF\xBD\x9C" "User\xEF\xBD\x9C>") != std::string_view::npos ||
+           s.find("<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C>") != std::string_view::npos;
+  };
+  auto has_qwen_marker = [](std::string_view s) -> bool {
+    return s.find("<|im_start|>") != std::string_view::npos ||
+           s.find("<|im_end|>") != std::string_view::npos;
+  };
+
+  bool positive_ds_identity = false;
+
+  const auto tcfg_path = dir / "tokenizer_config.json";
+  if (std::filesystem::is_regular_file(tcfg_path, ec)) {
+    try {
+      const std::string raw_tc = read_small_file_text(tcfg_path, 4ULL << 20);
+      const std::string_view sv_tc = strip_utf8_bom_sv(raw_tc);
+      if (sv_tc.empty()) {
+        if (reason_out) *reason_out = "empty tokenizer_config.json";
+        return false;
+      }
+      const auto tcj = nlohmann::json::parse(sv_tc.begin(), sv_tc.end());
+      if (!tcj.is_object()) {
+        if (reason_out) *reason_out = "tokenizer_config.json is not a JSON object";
+        return false;
+      }
+      if (tcj.contains("tokenizer_class") && tcj["tokenizer_class"].is_string()) {
+        const std::string cls = tcj["tokenizer_class"].get<std::string>();
+        if (contains_ci_sv(cls, "qwen")) {
+          if (reason_out) *reason_out = "non-DS41 tokenizer_class '" + cls + "'";
+          return false;
+        }
+      }
+      const std::string dump_tc = tcj.dump();
+      if (has_deepseek_marker(dump_tc)) positive_ds_identity = true;
+      if (has_qwen_marker(dump_tc) && !positive_ds_identity) {
+        if (reason_out) *reason_out = "Qwen special tokens/template detected in tokenizer_config.json";
+        return false;
+      }
+    } catch (const std::exception&) {
+      if (reason_out) *reason_out = "invalid JSON in tokenizer_config.json";
+      return false;
+    }
+  }
+
+  try {
+    const std::string raw_t = read_small_file_text(tok_path, 32ULL << 20);
+    const std::string_view sv_t = strip_utf8_bom_sv(raw_t);
+    if (sv_t.empty()) {
+      if (reason_out) *reason_out = "empty tokenizer.json";
+      return false;
+    }
+    const auto tj = nlohmann::json::parse(sv_t.begin(), sv_t.end());
+    if (!tj.is_object()) {
+      if (reason_out) *reason_out = "tokenizer.json is not a JSON object";
+      return false;
+    }
+    // Format A: VoltaXceed exported tokenizer (`pre` + `vocab_size`).
+    if (tj.contains("pre") && tj["pre"].is_string() && tj.contains("vocab_size") && tj["vocab_size"].is_number_integer()) {
+      const std::string pre = tj["pre"].get<std::string>();
+      const int64_t vsz = tj["vocab_size"].get<int64_t>();
+      if (pre == "deepseek-v3" && vsz > 0 && vsz <= Config::kVocabSize) {
+        return true;
+      }
+      if (reason_out) *reason_out = "exported tokenizer is not deepseek-v3/DS41 compatible";
+      return false;
+    }
+    // Format B: HuggingFace `tokenizer.json` (`model.vocab` + optional `pre_tokenizer` / `added_tokens`).
+    if (!tj.contains("model") || !tj["model"].is_object() ||
+        !tj["model"].contains("vocab") || !tj["model"]["vocab"].is_object()) {
+      if (reason_out) *reason_out = "unrecognized tokenizer.json schema";
+      return false;
+    }
+    int64_t max_id = -1;
+    const auto& vj = tj["model"]["vocab"];
+    for (auto it = vj.begin(); it != vj.end(); ++it) {
+      if (!it.value().is_number_integer()) continue;
+      const int64_t id = it.value().get<int64_t>();
+      if (id > max_id) max_id = id;
+      if (!positive_ds_identity && has_deepseek_marker(it.key())) positive_ds_identity = true;
+    }
+    bool saw_qwen_tok = false;
+    if (tj.contains("added_tokens") && tj["added_tokens"].is_array()) {
+      for (const auto& a : tj["added_tokens"]) {
+        if (!a.is_object()) continue;
+        if (a.contains("id") && a["id"].is_number_integer()) {
+          const int64_t id = a["id"].get<int64_t>();
+          if (id > max_id) max_id = id;
+        }
+        if (a.contains("content") && a["content"].is_string()) {
+          const std::string c = a["content"].get<std::string>();
+          if (has_deepseek_marker(c)) positive_ds_identity = true;
+          if (has_qwen_marker(c)) saw_qwen_tok = true;
+        }
+      }
+    }
+    if (max_id < 0 || (max_id + 1) > Config::kVocabSize) {
+      if (reason_out) {
+        *reason_out = "tokenizer vocab size (" + std::to_string(max_id + 1) +
+                      ") exceeds DS41 kVocabSize (" + std::to_string(Config::kVocabSize) + ")";
+      }
+      return false;
+    }
+    if (tj.contains("pre_tokenizer")) {
+      const std::string pt_dump = tj["pre_tokenizer"].dump();
+      if (pt_dump.find("\\p{N}{1,3}") != std::string::npos ||
+          pt_dump.find("\xE4\xB8\x80-\xE9\xBE\xA5") != std::string::npos) {
+        positive_ds_identity = true;
+      }
+    }
+    if (saw_qwen_tok && !positive_ds_identity) {
+      if (reason_out) *reason_out = "Qwen special tokens detected in tokenizer.json";
+      return false;
+    }
+    if (!positive_ds_identity) {
+      if (reason_out) *reason_out = "cannot verify tokenizer.json belongs to DeepSeek-V4.1 in mixed directory";
+      return false;
+    }
+    return true;
+  } catch (const std::exception&) {
+    if (reason_out) *reason_out = "invalid JSON in tokenizer.json";
+    return false;
+  }
+}
 
 bool is_deepseek_v41_model_path(const std::filesystem::path& path) {
   std::error_code ec;
@@ -1149,15 +1324,8 @@ bool is_deepseek_v41_model_path(const std::filesystem::path& path) {
 
   if (std::filesystem::is_directory(path, ec)) {
     const std::filesystem::path norm_dir = normalize_existing_dir(path);
-    const auto cfg_txt = read_small_file_text(norm_dir / "config.json", 65536);
-    if (!cfg_txt.empty()) {
-      if (cfg_txt.find("engram_layer_ids") != std::string::npos ||
-          cfg_txt.find("csa_kv_source_layer_ids") != std::string::npos ||
-          cfg_txt.find("deepseek_v41") != std::string::npos ||
-          cfg_txt.find("DeepseekV4") != std::string::npos) {
-        return true;
-      }
-    }
+    const Ds41ConfigInspection cfg_info = inspect_ds41_config_json(norm_dir / "config.json");
+    if (cfg_info.json_valid && cfg_info.identifies_ds41) return true;
     const auto man_txt = read_small_file_text(norm_dir / "manifest.json", 65536);
     if (!man_txt.empty() && man_txt.find("deepseek_v41") != std::string::npos) {
       return true;
@@ -1225,7 +1393,7 @@ bool resolve_deepseek_v41_paths(const std::filesystem::path& input_path,
   if (!is_dir && raw_is_file && input_ext == ".vxds") {
     out->format = SourceFormat::Vxds;
     out->core_paths.push_back(norm_input);
-    out->tokenizer_path = dir;
+    out->tokenizer_path = resolve_ds41_tokenizer_dir(dir);
     const std::vector<std::string> own_cores = {core_stem_lower_from_path(norm_input)};
     const std::vector<std::string> other_cores = collect_other_core_stems_lower(dir, out->core_paths, SourceFormat::Vxds);
     std::vector<std::filesystem::path> engram_hits, vision_hits, dspark_hits;
@@ -1278,7 +1446,7 @@ bool resolve_deepseek_v41_paths(const std::filesystem::path& input_path,
         if (!find_sidecar_gguf(dir, {"vision", "mmproj"}, out->core_paths, own_cores, other_cores, "Vision", &out->vision_path, err)) return false;
       }
       if (std::filesystem::is_regular_file(dir / "tokenizer.json", ec)) {
-        out->tokenizer_path = dir;
+        out->tokenizer_path = resolve_ds41_tokenizer_dir(dir, out->core_paths.front());
       } else {
         out->tokenizer_path = out->core_paths.front();
       }
@@ -1333,7 +1501,7 @@ bool resolve_deepseek_v41_paths(const std::filesystem::path& input_path,
       out->format = SourceFormat::Vxds;
       out->core_paths = std::move(vxds_cores);
       const std::vector<std::string> other_cores = collect_other_core_stems_lower(dir, out->core_paths, SourceFormat::Vxds);
-      out->tokenizer_path = dir;
+      out->tokenizer_path = resolve_ds41_tokenizer_dir(dir);
       if (opts.discover_engram) {
         if (explicit_engram_override.empty()) {
           if (!pick_unambiguous_sidecar(engram_hits, own_cores, other_cores, "Engram", dir, &out->engram_path, err)) return false;
@@ -2116,6 +2284,7 @@ bool VxdsShard::open_safetensors_dir(const std::filesystem::path& dir_or_entry_p
       return false;
     }
     JsonCur cur{txt.data(), txt.data() + txt.size()};
+    cur.skip_bom();
     if (!cur.consume('{')) {
       if (err) *err = "invalid JSON in " + path_u8(idx_to_parse);
       return false;
