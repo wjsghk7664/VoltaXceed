@@ -4087,23 +4087,42 @@ M5RemoteRebalanceStats rebalance_m5_3tier_remote_first(
     }
   }
 
-  auto layer_exact_cost = [&](size_t l) -> double {
+  auto layer_exact_cost_custom = [&](size_t l, int mod_r1, int64_t d_r1, int mod_r2, int64_t d_r2,
+                                     int64_t d_rem) -> double {
+    auto eval_rl = [&](int r) -> uint64_t {
+      uint64_t v = rl_bytes[static_cast<size_t>(r)][l];
+      if (r == mod_r1) {
+        if (d_r1 >= 0) v += static_cast<uint64_t>(d_r1);
+        else v = (v > static_cast<uint64_t>(-d_r1)) ? (v - static_cast<uint64_t>(-d_r1)) : 0ULL;
+      }
+      if (r == mod_r2) {
+        if (d_r2 >= 0) v += static_cast<uint64_t>(d_r2);
+        else v = (v > static_cast<uint64_t>(-d_r2)) ? (v - static_cast<uint64_t>(-d_r2)) : 0ULL;
+      }
+      return v;
+    };
     uint64_t max_nv = 0ULL;
-    for (int r = 0; r < n_nv; ++r) max_nv = std::max(max_nv, rl_bytes[static_cast<size_t>(r)][l]);
+    for (int r = 0; r < n_nv; ++r) max_nv = std::max(max_nv, eval_rl(r));
     uint64_t max_aux = 0ULL;
-    for (int r = n_nv; r < W; ++r) max_aux = std::max(max_aux, rl_bytes[static_cast<size_t>(r)][l]);
+    for (int r = n_nv; r < W; ++r) max_aux = std::max(max_aux, eval_rl(r));
+    uint64_t rem_b = rem_layer_bytes[l];
+    if (d_rem >= 0) rem_b += static_cast<uint64_t>(d_rem);
+    else rem_b = (rem_b > static_cast<uint64_t>(-d_rem)) ? (rem_b - static_cast<uint64_t>(-d_rem)) : 0ULL;
     const double t_nv = nv_w * static_cast<double>(max_nv);
     const double t_aux = static_cast<double>(max_aux);
-    const double t_rem = rem_coef * static_cast<double>(rem_layer_bytes[l]);
+    const double t_rem = rem_coef * static_cast<double>(rem_b);
     return std::max(t_nv, std::max(t_aux, t_rem));
+  };
+  auto layer_exact_cost = [&](size_t l) -> double {
+    return layer_exact_cost_custom(l, -1, 0, -1, 0, 0);
   };
   auto total_exact_cost = [&]() -> double {
     double s = 0.0;
     for (size_t l = 0; l < nL; ++l) s += layer_exact_cost(l);
     return s;
   };
-  // Smooth critical-path cost blends 75% tier max + 25% tier mean so symmetric 4x NVLink ranks
-  // avoid flat plateaus during single-rank steps while exact J gates final monotonicity.
+  // Smooth critical-path cost adds a tiny (1e-4) tier-mean tie-breaker ON TOP of exact max cost so it
+  // NEVER underestimates max_nv/max_aux relative to t_rem while still breaking flat multi-rank plateaus.
   auto layer_smooth_cost_custom = [&](size_t l, int mod_r1, int64_t d_r1, int mod_r2, int64_t d_r2,
                                       int64_t d_rem) -> double {
     auto eval_rl = [&](int r) -> uint64_t {
@@ -4125,26 +4144,23 @@ M5RemoteRebalanceStats rebalance_m5_3tier_remote_first(
       if (v > max_nv) max_nv = v;
       sum_nv += static_cast<double>(v);
     }
-    const double t_nv =
-        nv_w * (0.75 * static_cast<double>(max_nv) + 0.25 * (sum_nv / static_cast<double>(n_nv)));
-
-    double t_aux = 0.0;
-    if (n_aux > 0) {
-      uint64_t max_aux = 0ULL;
-      double sum_aux = 0.0;
-      for (int r = n_nv; r < W; ++r) {
-        const uint64_t v = eval_rl(r);
-        if (v > max_aux) max_aux = v;
-        sum_aux += static_cast<double>(v);
-      }
-      t_aux = 0.75 * static_cast<double>(max_aux) + 0.25 * (sum_aux / static_cast<double>(n_aux));
+    uint64_t max_aux = 0ULL;
+    double sum_aux = 0.0;
+    for (int r = n_nv; r < W; ++r) {
+      const uint64_t v = eval_rl(r);
+      if (v > max_aux) max_aux = v;
+      sum_aux += static_cast<double>(v);
     }
-
     uint64_t rem_b = rem_layer_bytes[l];
     if (d_rem >= 0) rem_b += static_cast<uint64_t>(d_rem);
     else rem_b = (rem_b > static_cast<uint64_t>(-d_rem)) ? (rem_b - static_cast<uint64_t>(-d_rem)) : 0ULL;
-    const double t_rem = rem_coef * static_cast<double>(rem_b);
-    return std::max(t_nv, std::max(t_aux, t_rem));
+    const double exact =
+        std::max(nv_w * static_cast<double>(max_nv),
+                 std::max(static_cast<double>(max_aux), rem_coef * static_cast<double>(rem_b)));
+    const double mean_tie =
+        nv_w * (sum_nv / static_cast<double>(n_nv)) +
+        ((n_aux > 0) ? (sum_aux / static_cast<double>(n_aux)) : 0.0);
+    return exact + 1e-4 * mean_tie;
   };
 
   stats.crit_path_before = total_exact_cost();
@@ -4687,47 +4703,52 @@ M5RemoteRebalanceStats rebalance_m5_3tier_remote_first(
       const size_t ru = static_cast<size_t>(r);
       const double rw = (r < n_nv) ? nv_w : 1.0;
 
-      // Pick up to 2 best Remote-heavy candidate pull layers for rank r:
-      // (A) max per-byte smooth-cost reduction on pull; (B) max (t_rem - t_rank_self).
-      size_t cand_pull_l[2] = {nL, nL};
-      int n_cand_pull = 0;
-      {
-        size_t best_a = nL;
-        double best_dpb = 1e-6;
-        uint64_t best_a_rem = 0ULL;
-        size_t best_b = nL;
-        double best_exc = 1e-3;
-        uint64_t best_b_rem = 0ULL;
-        for (size_t l = 0; l < nL; ++l) {
-          const auto& rv = rem_pool[ru][l];
-          if (rv.empty()) continue;
-          const uint64_t pb = experts[rv.back()].pair_bytes();
-          const double c0 = layer_smooth_cost_custom(l, -1, 0, -1, 0, 0);
-          const double c1 =
-              layer_smooth_cost_custom(l, r, static_cast<int64_t>(pb), -1, 0, -static_cast<int64_t>(pb));
-          const double dpb = (c0 - c1) / static_cast<double>(pb);
-          if (dpb > best_dpb + 1e-9 ||
-              (best_a < nL && std::fabs(dpb - best_dpb) <= 1e-9 && rem_layer_bytes[l] > best_a_rem)) {
-            best_a = l;
-            best_dpb = dpb;
-            best_a_rem = rem_layer_bytes[l];
-          }
+      // Rank up to 4 best Remote-heavy candidate pull layers for rank r where pulling does NOT regress
+      // exact layer cost, breaking ties on SMALLEST rl_bytes[ru][l] so pulls spread evenly across ranks
+      // instead of creating single-rank spikes (e.g. [0, 12, 0, 0]).
+      struct PullCand {
+        int tier_pri = 0;
+        double score = 0.0;
+        uint64_t self_rl_b = 0ULL;
+        uint64_t rem_b = 0ULL;
+        size_t layer = 0u;
+      };
+      std::vector<PullCand> pull_cands;
+      pull_cands.reserve(nL);
+      for (size_t l = 0; l < nL; ++l) {
+        const auto& rv = rem_pool[ru][l];
+        if (rv.empty()) continue;
+        const uint64_t pb = experts[rv.back()].pair_bytes();
+        const double e0 = layer_exact_cost_custom(l, -1, 0, -1, 0, 0);
+        const double e1 =
+            layer_exact_cost_custom(l, r, static_cast<int64_t>(pb), -1, 0, -static_cast<int64_t>(pb));
+        const double edpb = (e0 - e1) / static_cast<double>(pb);
+        const uint64_t rem_after = (rem_layer_bytes[l] > pb) ? (rem_layer_bytes[l] - pb) : 0ULL;
+        const double t_rem_after = rem_coef * static_cast<double>(rem_after);
+        const double t_self_after = rw * static_cast<double>(rl_bytes[ru][l] + pb);
+        if (edpb > 1e-9) {
+          pull_cands.push_back({2, edpb, rl_bytes[ru][l], rem_layer_bytes[l], l});
+        } else if (edpb >= -1e-9 && t_self_after <= t_rem_after + 1e-3) {
           const double exc =
               rem_coef * static_cast<double>(rem_layer_bytes[l]) - rw * static_cast<double>(rl_bytes[ru][l]);
-          if (exc > best_exc + 1e-3 ||
-              (best_b < nL && std::fabs(exc - best_exc) <= 1e-3 && rem_layer_bytes[l] > best_b_rem)) {
-            best_b = l;
-            best_exc = exc;
-            best_b_rem = rem_layer_bytes[l];
+          if (exc > 1e-3) {
+            pull_cands.push_back({1, exc, rl_bytes[ru][l], rem_layer_bytes[l], l});
           }
         }
-        if (best_a < nL) cand_pull_l[n_cand_pull++] = best_a;
-        if (best_b < nL && best_b != best_a) cand_pull_l[n_cand_pull++] = best_b;
       }
-      if (n_cand_pull == 0) return false;
+      if (pull_cands.empty()) return false;
+      std::sort(pull_cands.begin(), pull_cands.end(), [](const PullCand& a, const PullCand& b) {
+        if (a.tier_pri != b.tier_pri) return a.tier_pri > b.tier_pri;
+        const double tol = (a.tier_pri == 2) ? 1e-9 : 1e-3;
+        if (std::fabs(a.score - b.score) > tol) return a.score > b.score;
+        if (a.self_rl_b != b.self_rl_b) return a.self_rl_b < b.self_rl_b;
+        if (a.rem_b != b.rem_b) return a.rem_b > b.rem_b;
+        return a.layer < b.layer;
+      });
+      const size_t n_cand_pull = std::min<size_t>(4u, pull_cands.size());
 
-      for (int ci = 0; ci < n_cand_pull; ++ci) {
-        const size_t l_rem = cand_pull_l[ci];
+      for (size_t ci = 0u; ci < n_cand_pull; ++ci) {
+        const size_t l_rem = pull_cands[ci].layer;
         const auto& rpool = rem_pool[ru][l_rem];
         const size_t max_m = std::min<size_t>(4u, rpool.size());
         for (size_t m_pull = 1u; m_pull <= max_m; ++m_pull) {
@@ -4772,7 +4793,8 @@ M5RemoteRebalanceStats rebalance_m5_3tier_remote_first(
             size_t best_pl = 0u;
             size_t best_pidx = 0u;
             int best_pg = -1;
-            double best_dpb = -1e300;
+            double best_edpb = -1e300;
+            double best_sdpb = -1e300;
             double best_loc_exc = -1e300;
             uint64_t best_rl_b = 0ULL;
 
@@ -4794,10 +4816,14 @@ M5RemoteRebalanceStats rebalance_m5_3tier_remote_first(
 
               const int64_t cur_drl = trial_rl_delta[l];
               const int64_t cur_drem = trial_rem_delta[l];
+              const double e0 = layer_exact_cost_custom(l, r, cur_drl, -1, 0, cur_drem);
+              const double e1 = layer_exact_cost_custom(
+                  l, r, cur_drl - static_cast<int64_t>(cpb), -1, 0, cur_drem + static_cast<int64_t>(cpb));
+              const double edpb = (e0 - e1) / static_cast<double>(cpb);
               const double c0 = layer_smooth_cost_custom(l, r, cur_drl, -1, 0, cur_drem);
               const double c1 = layer_smooth_cost_custom(
                   l, r, cur_drl - static_cast<int64_t>(cpb), -1, 0, cur_drem + static_cast<int64_t>(cpb));
-              const double dpb = (c0 - c1) / static_cast<double>(cpb);
+              const double sdpb = (c0 - c1) / static_cast<double>(cpb);
               const uint64_t cur_rlb =
                   (cur_drl >= 0)
                       ? (rl_bytes[ru][l] + static_cast<uint64_t>(cur_drl))
@@ -4814,12 +4840,15 @@ M5RemoteRebalanceStats rebalance_m5_3tier_remote_first(
 
               bool better = !found_push;
               if (!better) {
-                if (dpb > best_dpb + 1e-9) better = true;
-                else if (std::fabs(dpb - best_dpb) <= 1e-9) {
-                  if (loc_exc > best_loc_exc + 1e-3) better = true;
-                  else if (std::fabs(loc_exc - best_loc_exc) <= 1e-3) {
-                    if (cur_rlb != best_rl_b) better = (cur_rlb > best_rl_b);
-                    else better = (l < best_pl);
+                if (edpb > best_edpb + 1e-9) better = true;
+                else if (std::fabs(edpb - best_edpb) <= 1e-9) {
+                  if (sdpb > best_sdpb + 1e-9) better = true;
+                  else if (std::fabs(sdpb - best_sdpb) <= 1e-9) {
+                    if (loc_exc > best_loc_exc + 1e-3) better = true;
+                    else if (std::fabs(loc_exc - best_loc_exc) <= 1e-3) {
+                      if (cur_rlb != best_rl_b) better = (cur_rlb > best_rl_b);
+                      else better = (l < best_pl);
+                    }
                   }
                 }
               }
@@ -4828,7 +4857,8 @@ M5RemoteRebalanceStats rebalance_m5_3tier_remote_first(
                 best_pl = l;
                 best_pidx = cidx;
                 best_pg = cg;
-                best_dpb = dpb;
+                best_edpb = edpb;
+                best_sdpb = sdpb;
                 best_loc_exc = loc_exc;
                 best_rl_b = cur_rlb;
               }
@@ -4846,10 +4876,15 @@ M5RemoteRebalanceStats rebalance_m5_3tier_remote_first(
             push_picks.push_back({best_pidx, static_cast<int32_t>(best_pg)});
           }
 
+          double total_delta_exact = -1.0;
           double total_delta_smooth = -1.0;
           if (sum_push_pb >= min_push_bytes) {
+            total_delta_exact = 0.0;
             total_delta_smooth = 0.0;
             for (size_t tl : touched_layers) {
+              const double e0 = layer_exact_cost_custom(tl, -1, 0, -1, 0, 0);
+              const double e1 = layer_exact_cost_custom(tl, r, trial_rl_delta[tl], -1, 0, trial_rem_delta[tl]);
+              total_delta_exact += (e0 - e1);
               const double c0 = layer_smooth_cost_custom(tl, -1, 0, -1, 0, 0);
               const double c1 = layer_smooth_cost_custom(tl, r, trial_rl_delta[tl], -1, 0, trial_rem_delta[tl]);
               total_delta_smooth += (c0 - c1);
@@ -4864,13 +4899,14 @@ M5RemoteRebalanceStats rebalance_m5_3tier_remote_first(
             layer_touched[tl] = 0u;
           }
 
-          if (sum_push_pb >= min_push_bytes && total_delta_smooth > 1e-3 &&
+          if (sum_push_pb >= min_push_bytes && total_delta_exact >= -1e-3 &&
+              (total_delta_exact > 1e-3 || total_delta_smooth > 1e-3) &&
               static_cast<size_t>(plan.remote_vram_count) + push_picks.size() > m_pull) {
             for (size_t k = 0u; k < m_pull; ++k) apply_pull(pull_idxs[k]);
             for (const auto& pp : push_picks) apply_push(pp.first, pp.second);
             return true;
           }
-          // If sum_push_pb >= min_push_bytes already fit into worker GPUs but didn't improve smooth cost,
+          // If sum_push_pb >= min_push_bytes already fit into worker GPUs but didn't improve exact/smooth cost,
           // pulling even more experts from l_rem won't help; stop escalating m_pull for this l_rem.
           if (sum_push_pb >= min_push_bytes) break;
         }
@@ -4884,7 +4920,7 @@ M5RemoteRebalanceStats rebalance_m5_3tier_remote_first(
     uint32_t pending_swaps = 0u;
     int stale_sweeps = 0;
     constexpr int kMaxSweeps = 2048;
-    constexpr int kMaxStaleSweeps = 2;
+    constexpr int kMaxStaleSweeps = 8;
 
     for (int sweep = 0; sweep < kMaxSweeps; ++sweep) {
       uint32_t sweep_swaps = 0u;
