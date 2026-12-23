@@ -1180,19 +1180,71 @@ TokenizerJsonVerdict inspect_ds41_tokenizer_json(const std::filesystem::path& di
     }
     out.parsed = true;
     // Format A: VoltaXceed exported tokenizer (`pre` + `vocab_size`, requires `vocab.json` & `merges.txt`).
+    // R13 P1-2 & P1-3: Require BOTH `vocab.json` & `merges.txt` AND inspect actual `vocab.json` entries for
+    // vocab upper bound and non-DS41 special token conflicts (matching HF `tokenizer.json` protection!).
     if (tj.contains("pre") && tj["pre"].is_string() && tj.contains("vocab_size") && tj["vocab_size"].is_number_integer() &&
         (!tj.contains("model") || !tj["model"].is_object())) {
       out.is_exported = true;
       const std::string pre = tj["pre"].get<std::string>();
       const int64_t vsz = tj["vocab_size"].get<int64_t>();
-      if (is_deepseek_v3_pre_name(pre) && vsz > 0 && vsz <= Config::kVocabSize &&
-          std::filesystem::is_regular_file(dir / "vocab.json", ec) &&
-          std::filesystem::is_regular_file(dir / "merges.txt", ec)) {
+      if (!is_deepseek_v3_pre_name(pre) || vsz <= 0 || vsz > Config::kVocabSize) {
+        out.has_conflict = true;
+        out.vocab_too_large = vsz > Config::kVocabSize;
+        out.reason = "exported tokenizer is not deepseek-v3/DS41 compatible or exceeds DS41 kVocabSize";
+        return out;
+      }
+      const auto vocab_path = dir / "vocab.json";
+      const auto merges_path = dir / "merges.txt";
+      if (!std::filesystem::is_regular_file(vocab_path, ec) ||
+          !std::filesystem::is_regular_file(merges_path, ec)) {
+        out.reason = "exported tokenizer is missing vocab.json or merges.txt";
+        return out;
+      }
+      try {
+        const std::string raw_v = read_small_file_text(vocab_path, 32ULL << 20);
+        const std::string_view sv_v = strip_utf8_bom_sv(raw_v);
+        if (sv_v.empty()) {
+          out.has_conflict = true;
+          out.reason = "empty vocab.json in exported tokenizer";
+          return out;
+        }
+        const auto vj = nlohmann::json::parse(sv_v.begin(), sv_v.end());
+        if (!vj.is_object() || vj.empty()) {
+          out.has_conflict = true;
+          out.reason = "vocab.json is not a non-empty JSON object";
+          return out;
+        }
+        for (auto it = vj.begin(); it != vj.end(); ++it) {
+          if (!it.value().is_number_integer()) {
+            out.has_conflict = true;
+            out.reason = "non-integer token id in vocab.json";
+            return out;
+          }
+          const int64_t id = it.value().get<int64_t>();
+          if (id < 0 || id >= Config::kVocabSize) {
+            out.vocab_too_large = true;
+            out.has_conflict = true;
+          }
+          if (id > out.max_id) out.max_id = id;
+          if (!out.has_deepseek_identity && has_deepseek_special_token(it.key())) out.has_deepseek_identity = true;
+          if (has_non_ds41_special_token(it.key())) out.has_conflict = true;
+        }
+        if (out.vocab_too_large || out.max_id < 0 || (out.max_id + 1) > Config::kVocabSize ||
+            static_cast<int64_t>(vj.size()) > Config::kVocabSize) {
+          out.vocab_too_large = true;
+          out.has_conflict = true;
+          out.reason = "exported vocab.json size exceeds DS41 kVocabSize";
+          return out;
+        }
+        if (out.has_conflict) {
+          out.reason = "conflicting non-DS41 special tokens detected in exported vocab.json";
+          return out;
+        }
         out.exported_ok = true;
         out.has_deepseek_identity = true;
-      } else {
-        out.has_conflict = !is_deepseek_v3_pre_name(pre) || vsz <= 0 || vsz > Config::kVocabSize;
-        out.reason = "exported tokenizer is not deepseek-v3/DS41 compatible or missing vocab.json/merges.txt";
+      } catch (const std::exception&) {
+        out.has_conflict = true;
+        out.reason = "invalid JSON in exported vocab.json";
       }
       return out;
     }
@@ -1248,6 +1300,11 @@ std::filesystem::path resolve_ds41_tokenizer_dir(const std::filesystem::path& di
                                                  const std::filesystem::path& fallback = {}) {
   const TokenizerJsonVerdict tv = inspect_ds41_tokenizer_json(dir);
   if (tv.parsed && tv.has_conflict) {
+    return fallback;
+  }
+  // R13 P1-2: Incomplete exported tokenizer (e.g. `pre: "deepseek3"` missing `vocab.json` or `merges.txt`)
+  // MUST NOT auto-bind `dir` — cleanly return `fallback` (e.g. VTQ GGUF embedded vocab)!
+  if (tv.is_exported && !tv.exported_ok) {
     return fallback;
   }
   const Ds41ConfigInspection cfg = inspect_ds41_config_json(dir / "config.json");

@@ -12639,7 +12639,8 @@ void test_v040_usability_suite() {
             "codex-r12 P1-4: exported tokenizer with pre='deepseek3' auto-binds cleanly");
     }
 
-    // 18d. R12 P1-5: DS41 `config.json` + DS41 HF `tokenizer.json` + stale `tokenizer_class: "Qwen2Tokenizer"` & `<|im_start|>` template!
+    // 18d. R12 P1-5 & R13 P1-4: DS41 `config.json` + DS41 HF `tokenizer.json` + stale `tokenizer_class: "Qwen2Tokenizer"`
+    // & `<|im_start|>` template! Verifies BOTH stale template rejection AND undetermined DS41 BOS/EOS backfill (v.bos == 2, v.eos == 3)!
     {
       const fs::path d_qcls = r12base / "p15_stale_qwen_cls_and_tmpl";
       fs::create_directories(d_qcls, ec);
@@ -12653,8 +12654,10 @@ void test_v040_usability_suite() {
       const vx::serve::VocabData v = vx::serve::load_vocab_dir(d_qcls);
       check(vx::ds41::is_ds41_vocab_tokenizer_json(d_qcls) &&
                 v.pre == "deepseek-v3" &&
-                v.chat_template.empty(),
-            "codex-r12 P1-5: stale Qwen2Tokenizer class in tokenizer_config.json does NOT disable DS41 template conflict filter");
+                v.chat_template.empty() &&
+                v.bos == 2 &&
+                v.eos == 3,
+            "codex-r12 P1-5 & r13 P1-4: stale Qwen2Tokenizer rejects Qwen template AND backfills DS41 BOS=2 / EOS=3");
     }
 
     // 18e. WebUI R12 structural markers
@@ -12668,6 +12671,140 @@ void test_v040_usability_suite() {
     }
 
     fs::remove_all(r12base, ec);
+  }
+
+  // 19. Codex Round 13 regressions:
+  //     - P1-2: Incomplete exported `pre: "deepseek3"` dir (missing `merges.txt`) MUST NOT auto-bind `dir` —
+  //             VTQ GGUF MUST cleanly fall back to its embedded GGUF vocabulary!
+  //     - P1-3: Exported `pre: "deepseek3"` dir with Qwen/Mistral special tokens in `vocab.json` MUST be rejected,
+  //             AND clean exported `deepseek3` dir MUST reject stale Qwen `<|im_start|>` `chat_template.jinja`!
+  //     - P1-4: Full 256-byte BPE DS41 HF vocab with stale Qwen `tokenizer_config.json` (omitting bos/eos) MUST
+  //             backfill `v.bos`/`v.eos` so rendered DS41 fallback prompt starts with the exact BOS token ID!
+  {
+    const fs::path r13base = fs::temp_directory_path() / "vx_r13_regressions";
+    std::error_code ec;
+    fs::remove_all(r13base, ec);
+    const vx::ds41::ResolveDs41Options core_only{false, false, false};
+
+    // 19a. R13 P1-2: VTQ GGUF + incomplete exported `deepseek3` (missing `merges.txt`) falls back to GGUF vocab!
+    {
+      const fs::path d_inc = r13base / "p12_incomplete_exported_gguf";
+      fs::create_directories(d_inc, ec);
+      const fs::path gguf_p = d_inc / "model.gguf";
+      {
+        std::ofstream f(gguf_p, std::ios::binary | std::ios::trunc);
+        auto put_u32 = [&](uint32_t v) { f.write(reinterpret_cast<const char*>(&v), 4); };
+        auto put_u64 = [&](uint64_t v) { f.write(reinterpret_cast<const char*>(&v), 8); };
+        auto put_str = [&](std::string_view s) {
+          put_u64(static_cast<uint64_t>(s.size()));
+          f.write(s.data(), static_cast<std::streamsize>(s.size()));
+        };
+        put_u32(0x46554747u);
+        put_u32(3u);
+        put_u64(0u);
+        put_u64(1u);
+        put_str("general.architecture");
+        put_u32(static_cast<uint32_t>(vx::gguf::ValueType::STRING));
+        put_str("deepseek_v41");
+      }
+      { std::ofstream f(d_inc / "tokenizer.json", std::ios::binary);
+        f << R"({"model":"gpt2","pre":"deepseek3","vocab_size":2})"; }
+      { std::ofstream f(d_inc / "vocab.json", std::ios::binary); f << R"({"a":0,"b":1})"; }
+      // Intentionally omit `merges.txt`!
+
+      vx::ds41::ResolvedDs41Paths rp;
+      std::string err;
+      check(vx::ds41::resolve_deepseek_v41_paths(d_inc, &rp, &err, core_only) &&
+                rp.format == vx::ds41::SourceFormat::VtqGguf &&
+                rp.tokenizer_path == rp.core_paths.front(),
+            "codex-r13 P1-2: incomplete exported deepseek3 (missing merges.txt) falls back to VTQ GGUF embedded vocab");
+    }
+
+    // 19b. R13 P1-3: Exported `deepseek3` vocab.json conflict rejection + stale Qwen chat_template.jinja filter!
+    {
+      const fs::path d_qwen_v = r13base / "p13_exported_qwen_vocab";
+      fs::create_directories(d_qwen_v, ec);
+      { std::ofstream f(d_qwen_v / "core.vxds", std::ios::binary); f << "vxds-core"; }
+      { std::ofstream f(d_qwen_v / "tokenizer.json", std::ios::binary);
+        f << R"({"model":"gpt2","pre":"deepseek3","vocab_size":3})"; }
+      { std::ofstream f(d_qwen_v / "vocab.json", std::ios::binary);
+        f << R"({"a":0,"<|im_start|>":1,"<|im_end|>":2})"; }
+      { std::ofstream f(d_qwen_v / "merges.txt", std::ios::binary); f << ""; }
+
+      vx::ds41::ResolvedDs41Paths rp_q;
+      std::string err_q;
+      check(!vx::ds41::is_ds41_compatible_tokenizer_dir(d_qwen_v) &&
+                vx::ds41::resolve_deepseek_v41_paths(d_qwen_v, &rp_q, &err_q, core_only) &&
+                rp_q.tokenizer_path.empty(),
+            "codex-r13 P1-3a: exported deepseek3 with Qwen special tokens in vocab.json is rejected");
+
+      const fs::path d_exp_tmpl = r13base / "p13_exported_stale_qwen_tmpl";
+      fs::create_directories(d_exp_tmpl, ec);
+      { std::ofstream f(d_exp_tmpl / "core.vxds", std::ios::binary); f << "vxds-core"; }
+      { std::ofstream f(d_exp_tmpl / "tokenizer.json", std::ios::binary);
+        f << R"({"model":"gpt2","pre":"deepseek3","vocab_size":4})"; }
+      { std::ofstream f(d_exp_tmpl / "vocab.json", std::ios::binary);
+        f << R"({"a":0,"b":1,"<｜begin▁of▁sentence｜>":2,"<｜end▁of▁sentence｜>":3})"; }
+      { std::ofstream f(d_exp_tmpl / "merges.txt", std::ios::binary); f << ""; }
+      { std::ofstream f(d_exp_tmpl / "chat_template.jinja", std::ios::binary);
+        f << "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}"; }
+
+      const vx::serve::VocabData ve = vx::serve::load_vocab_dir(d_exp_tmpl);
+      check(ve.pre == "deepseek3" && ve.chat_template.empty() && ve.bos == 2 && ve.eos == 3,
+            "codex-r13 P1-3b: exported deepseek3 rejects stale Qwen chat_template.jinja & backfills BOS=2/EOS=3");
+    }
+
+    // 19c. R13 P1-4: Full 256-byte BPE DS41 HF vocab with stale Qwen tokenizer_config renders prompt starting with BOS ID!
+    {
+      const fs::path d_bos = r13base / "p14_full_bpe_bos_render";
+      fs::create_directories(d_bos, ec);
+      vx::serve::VocabData base_vd = make_test_vocab("");
+      nlohmann::json vocab_obj = nlohmann::json::object();
+      for (int i = 0; i < 256; ++i) vocab_obj[base_vd.tokens[static_cast<size_t>(i)]] = i;
+      const int32_t kBosId = 256;
+      const int32_t kEosId = 257;
+      nlohmann::json tj = {
+          {"version", "1.0"},
+          {"model", {{"type", "BPE"}, {"vocab", vocab_obj}, {"merges", nlohmann::json::array()}}},
+          {"added_tokens", nlohmann::json::array({
+              {{"id", kBosId}, {"content", "<\xEF\xBD\x9C" "begin\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>"}, {"special", true}},
+              {{"id", kEosId}, {"content", "<\xEF\xBD\x9C" "end\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>"}, {"special", true}},
+              {{"id", 258}, {"content", "<\xEF\xBD\x9C" "User\xEF\xBD\x9C>"}, {"special", true}},
+              {{"id", 259}, {"content", "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>"}, {"special", true}},
+          })}
+      };
+      { std::ofstream f(d_bos / "config.json", std::ios::binary); f << R"({"model_type":"deepseek_v41"})"; }
+      { std::ofstream f(d_bos / "tokenizer.json", std::ios::binary); f << tj.dump(); }
+      { std::ofstream f(d_bos / "tokenizer_config.json", std::ios::binary);
+        f << R"({"tokenizer_class":"Qwen2Tokenizer","chat_template":"{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}"})"; }
+
+      const vx::serve::VocabData loaded = vx::serve::load_vocab_dir(d_bos);
+      check(loaded.pre == "deepseek-v3" && loaded.chat_template.empty() &&
+                loaded.bos == kBosId && loaded.eos == kEosId,
+            "codex-r13 P1-4a: full 256-byte DS41 HF vocab backfills bos=256/eos=257 with stale Qwen tokenizer_config");
+      vx::serve::Tokenizer ds_tok(loaded);
+      const std::string bos_str = ds_tok.token_bytes(ds_tok.data().bos);
+      const std::string eos_str = ds_tok.token_bytes(ds_tok.data().eos);
+      vx::serve::ChatTemplate ds_tmpl(
+          "{{- bos_token -}}{%- for m in messages -%}<\xEF\xBD\x9C" "User\xEF\xBD\x9C>{{ m['content'] }}{%- endfor -%}<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>",
+          bos_str, eos_str);
+      nlohmann::ordered_json msgs = nlohmann::ordered_json::array({nlohmann::ordered_json{{"role", "user"}, {"content", "hi"}}});
+      const std::string rendered = ds_tmpl.render(msgs, nullptr, true, nlohmann::ordered_json::object());
+      const auto ids = ds_tok.encode(rendered, true);
+      check(!ids.empty() && ids[0] == kBosId && ids.size() >= 2 && ids[1] == 258,
+            "codex-r13 P1-4b: rendered DS41 fallback prompt begins with exact BOS token ID 256 followed by <｜User｜>");
+    }
+
+    // 19d. WebUI R13 structural markers
+    {
+      const std::string& html = vx::serve::webui_playground_html();
+      check(html.find("evacuateAllDeletedChats") != std::string::npos &&
+                html.find("parkIndependentDeletedDraft") != std::string::npos &&
+                html.find("attachments: sentSlots.slice()") != std::string::npos,
+            "codex-r13 WebUI structural markers present");
+    }
+
+    fs::remove_all(r13base, ec);
   }
 }
 

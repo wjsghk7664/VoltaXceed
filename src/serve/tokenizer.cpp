@@ -1166,6 +1166,90 @@ std::string StreamDecoder::flush() {
 // ---------------------------------------------------------------- loading
 namespace {
 
+// R10 P1-3, R11 P1-5, R12 P1-5 & R13 P1-3/P1-4: Shared DS41 template conflict filter & BOS/EOS backfill helpers
+// used identically by BOTH HuggingFace (`load_vocab_hf_dir`) and exported (`load_vocab_dir`) tokenizers!
+bool is_chat_template_compatible_for_vocab(
+    std::string_view tmpl, bool is_deepseek_model,
+    const std::unordered_map<std::string_view, int32_t>& tok2id) {
+  if (tmpl.empty()) return false;
+  if (!is_deepseek_model) return true;
+  static constexpr std::string_view kNonDsSpecialDelims[] = {
+      "<|im_start|>", "<|im_end|>", "<|begin_of_text|>", "<|eot_id|>",
+      "<|start_header_id|>", "<|end_header_id|>", "<start_of_turn>", "<end_of_turn>",
+  };
+  for (std::string_view m : kNonDsSpecialDelims) {
+    if (tmpl.find(m) != std::string_view::npos && tok2id.find(m) == tok2id.end()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void fill_missing_ds41_bos_eos(VocabData& v, bool is_deepseek_model,
+                               const std::unordered_map<std::string_view, int32_t>& tok2id) {
+  if (!is_deepseek_model) return;
+  auto mark_special_if_normal = [&](int32_t id) {
+    if (id < 0 || static_cast<size_t>(id) >= v.tokens.size()) return;
+    if (v.types.size() < v.tokens.size()) v.types.resize(v.tokens.size(), kTokNormal);
+    if (v.types[static_cast<size_t>(id)] == kTokNormal) {
+      v.types[static_cast<size_t>(id)] = kTokControl;
+    }
+  };
+  if (v.bos < 0) {
+    static constexpr std::string_view kDsBosTokens[] = {
+        "<\xEF\xBD\x9C" "begin\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>",
+        "<\xEF\xBD\x9C" "begin_of_sentence\xEF\xBD\x9C>",
+        "<|begin_of_sentence|>",
+    };
+    for (std::string_view tok : kDsBosTokens) {
+      auto it = tok2id.find(tok);
+      if (it != tok2id.end()) {
+        v.bos = it->second;
+        mark_special_if_normal(v.bos);
+        break;
+      }
+    }
+  }
+  if (v.eos < 0) {
+    static constexpr std::string_view kDsEosTokens[] = {
+        "<\xEF\xBD\x9C" "end\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>",
+        "<\xEF\xBD\x9C" "end_of_sentence\xEF\xBD\x9C>",
+        "<|end_of_sentence|>",
+    };
+    for (std::string_view tok : kDsEosTokens) {
+      auto it = tok2id.find(tok);
+      if (it != tok2id.end()) {
+        v.eos = it->second;
+        mark_special_if_normal(v.eos);
+        break;
+      }
+    }
+  }
+}
+
+bool tokenizer_class_conflicts_with_ds41(std::string_view cls) {
+  if (cls.empty()) return false;
+  auto contains_ci = [](std::string_view hay, std::string_view needle) {
+    if (needle.empty() || needle.size() > hay.size()) return false;
+    for (size_t i = 0; i + needle.size() <= hay.size(); ++i) {
+      bool ok = true;
+      for (size_t j = 0; j < needle.size(); ++j) {
+        unsigned char a = static_cast<unsigned char>(hay[i + j]);
+        unsigned char b = static_cast<unsigned char>(needle[j]);
+        if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b - 'A' + 'a');
+        if (a != b) { ok = false; break; }
+      }
+      if (ok) return true;
+    }
+    return false;
+  };
+  if (contains_ci(cls, "deepseek")) return false;
+  return contains_ci(cls, "qwen") || contains_ci(cls, "tekken") ||
+         contains_ci(cls, "mistral") || contains_ci(cls, "llama") ||
+         contains_ci(cls, "gemma");
+}
+
 VocabData load_vocab_hf_dir(const fs::path& dir) {
   using nlohmann::json;
   auto parse_json_file = [](const fs::path& p) -> json {
@@ -1302,48 +1386,38 @@ VocabData load_vocab_hf_dir(const fs::path& dir) {
   if (fs::exists(dir / "tokenizer_config.json")) {
     tcfg_j = parse_json_file(dir / "tokenizer_config.json");
     if (tcfg_j.is_object()) {
-      v.add_bos = tcfg_j.value("add_bos_token", v.add_bos);
-      auto resolve_tok = [&](const char* key, int32_t& dst) {
-        if (dst >= 0 || !tcfg_j.contains(key)) return;
-        std::string s;
-        if (tcfg_j[key].is_string()) s = tcfg_j[key].get<std::string>();
-        else if (tcfg_j[key].is_object() && tcfg_j[key].contains("content") && tcfg_j[key]["content"].is_string())
-          s = tcfg_j[key]["content"].get<std::string>();
-        if (!s.empty()) {
-          auto it = tok2id.find(s);
-          if (it != tok2id.end()) dst = it->second;
-        }
-      };
-      resolve_tok("bos_token", v.bos);
-      resolve_tok("eos_token", v.eos);
-      resolve_tok("pad_token", v.pad);
-    }
-  }
-
-  // R10 P1-3, R11 P1-5 & R12 P1-5: Scope stale-template conflict rejection strictly to unmistakable special-token
-  // family mismatches whenever the loaded model/vocab is DeepSeek/DS41 (`is_deepseek_model`), REGARDLESS of any
-  // stale `tokenizer_config.json` `tokenizer_class`. NEVER reject normal HF templates like `[INST]{{ m.content }}[/INST]`!
-  auto chat_template_compatible = [&](std::string_view tmpl) -> bool {
-    if (tmpl.empty()) return false;
-    if (!is_deepseek_model) return true;
-    static constexpr std::string_view kNonDsSpecialDelims[] = {
-        "<|im_start|>", "<|im_end|>", "<|begin_of_text|>", "<|eot_id|>",
-        "<|start_header_id|>", "<|end_header_id|>", "<start_of_turn>", "<end_of_turn>",
-    };
-    for (std::string_view m : kNonDsSpecialDelims) {
-      if (tmpl.find(m) != std::string_view::npos && tok2id.find(m) == tok2id.end()) {
-        return false;
+      const std::string tcls = tcfg_j.value("tokenizer_class", std::string());
+      const bool tcfg_family_mismatched = is_deepseek_model && tokenizer_class_conflicts_with_ds41(tcls);
+      if (!tcfg_family_mismatched) {
+        v.add_bos = tcfg_j.value("add_bos_token", v.add_bos);
+        auto resolve_tok = [&](const char* key, int32_t& dst) {
+          if (dst >= 0 || !tcfg_j.contains(key)) return;
+          std::string s;
+          if (tcfg_j[key].is_string()) s = tcfg_j[key].get<std::string>();
+          else if (tcfg_j[key].is_object() && tcfg_j[key].contains("content") && tcfg_j[key]["content"].is_string())
+            s = tcfg_j[key]["content"].get<std::string>();
+          if (!s.empty()) {
+            auto it = tok2id.find(s);
+            if (it != tok2id.end()) dst = it->second;
+          }
+        };
+        resolve_tok("bos_token", v.bos);
+        resolve_tok("eos_token", v.eos);
+        resolve_tok("pad_token", v.pad);
       }
     }
-    return true;
-  };
+  }
+  // R13 P1-4: Backfill undetermined DS41 BOS/EOS directly from the loaded DeepSeek vocabulary tokens so
+  // `default_deepseek_v41_chat_template()`'s `{{ bos_token }}` never resolves to empty string!
+  fill_missing_ds41_bos_eos(v, is_deepseek_model, tok2id);
+
   if (fs::exists(dir / "chat_template.jinja")) {
     const std::string cand = read_file(dir / "chat_template.jinja");
-    if (chat_template_compatible(cand)) v.chat_template = cand;
+    if (is_chat_template_compatible_for_vocab(cand, is_deepseek_model, tok2id)) v.chat_template = cand;
   }
   if (v.chat_template.empty() && tcfg_j.is_object() && tcfg_j.contains("chat_template") && tcfg_j["chat_template"].is_string()) {
     const std::string cand = tcfg_j["chat_template"].get<std::string>();
-    if (chat_template_compatible(cand)) v.chat_template = cand;
+    if (is_chat_template_compatible_for_vocab(cand, is_deepseek_model, tok2id)) v.chat_template = cand;
   }
   return v;
 }
@@ -1424,7 +1498,19 @@ VocabData load_vocab_dir(const fs::path& dir) {
       v.pad = sp.value("tokenizer.ggml.padding_token_id", v.pad);
     }
   }
-  if (fs::exists(dir / "chat_template.jinja")) v.chat_template = read_file(dir / "chat_template.jinja");
+  std::unordered_map<std::string_view, int32_t> tok2id;
+  tok2id.reserve(v.tokens.size());
+  for (size_t i = 0; i < v.tokens.size(); ++i) tok2id.emplace(v.tokens[i], static_cast<int32_t>(i));
+  const bool is_deepseek_exported =
+      vx::ds41::is_deepseek_v3_pre_name(v.pre) ||
+      vx::ds41::inspect_ds41_config_json(dir / "config.json").identifies_ds41;
+  fill_missing_ds41_bos_eos(v, is_deepseek_exported, tok2id);
+  if (fs::exists(dir / "chat_template.jinja")) {
+    const std::string cand = read_file(dir / "chat_template.jinja");
+    if (is_chat_template_compatible_for_vocab(cand, is_deepseek_exported, tok2id)) {
+      v.chat_template = cand;
+    }
+  }
   return v;
 }
 

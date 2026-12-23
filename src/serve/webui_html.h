@@ -520,10 +520,23 @@ function buildTouchedCandidate(baseChats, dirtyIds){
   return copy;
 }
 function parkIndependentDeletedDraft(text, attachments, draftId){
-  const hasContent = Boolean(text || (attachments && attachments.length));
+  const slots = Array.isArray(attachments) ? attachments.slice() : [];
+  const hasContent = Boolean(text || slots.length);
   if (!hasContent) {
     if (draftId) safeInvalidateDraftId(draftId);
     return;
+  }
+  const tVal = text || "";
+  const sSig = slotIdsSig(slots);
+  // R13 P0-1: Deduplicate identical `(draftId, text, slotIds)` so staying on a remotely deleted chat with an
+  // in-flight edit NEVER creates duplicate recovery cards!
+  if (draftId) {
+    for (const rec of recoveredEdits.values()) {
+      if (rec && rec.deletedOrigin && rec.draftId === draftId &&
+          (rec.text || "") === tVal && slotIdsSig(rec.attachments) === sSig) {
+        return;
+      }
+    }
   }
   const rid = makeRecoveryId();
   recoveredEdits.set(rid, {
@@ -532,15 +545,16 @@ function parkIndependentDeletedDraft(text, attachments, draftId){
     ownerChatId: null,
     deletedOrigin: true,
     editSpec: null,
-    text: text || "",
-    attachments: Array.isArray(attachments) ? attachments.slice() : [],
+    text: tVal,
+    attachments: slots,
     isPlain: true
   });
 }
 function evacuateRemoteDeletedChatDrafts(deadChatId){
-  // R12 P0-3: On remote deletion of `deadChatId`, convert ALL existing `recoveredEdits`, parked `chatDrafts`,
-  // and non-canceled `inFlightEditDrafts` owned by `deadChatId` into independent `deletedOrigin: true` plain drafts
-  // so parked `v1`, active `v2`, and in-flight edits ALL survive remote deletion AND subsequent deletion of any other chat!
+  // R12 P0-3 & R13 P0-1/P0-2: Single unified remote-delete evacuation! Convert ALL existing `recoveredEdits`,
+  // parked `chatDrafts`, and non-canceled `inFlightEditDrafts` (preserving full `sentSlots` incl. pending FileReaders
+  // AND original `draftId` ownership!) into independent `deletedOrigin: true` plain drafts.
+  if (!deadChatId) return;
   for (const rec of recoveredEdits.values()) {
     if (!rec || rec.deletedOrigin) continue;
     if ((rec.editSpec && rec.editSpec.chatId === deadChatId) || rec.ownerChatId === deadChatId) {
@@ -558,30 +572,39 @@ function evacuateRemoteDeletedChatDrafts(deadChatId){
   const inf = inFlightEditDrafts.get(deadChatId);
   if (inf) {
     inFlightEditDrafts.delete(deadChatId);
-    if (!canceledEditSessions.has(inf.editSpec.sessionId) && (inf.text || (inf.images && inf.images.length))) {
-      const freshDid = makeDraftId();
-      const readySlots = (inf.images || []).map(u => makeReadySlot(u, freshDid));
-      parkIndependentDeletedDraft(inf.text || "", readySlots, freshDid);
+    if (!canceledEditSessions.has(inf.editSpec.sessionId)) {
+      const infSlots = Array.isArray(inf.attachments) && inf.attachments.length
+        ? inf.attachments.slice()
+        : (inf.images || []).map(u => makeReadySlot(u, inf.draftId || makeDraftId()));
+      if (inf.text || infSlots.length) {
+        parkIndependentDeletedDraft(inf.text || "", infSlots, inf.draftId || makeDraftId());
+      }
+    }
+  }
+}
+function evacuateAllDeletedChats(delMap, liveChats){
+  for (const [deadId, ts] of Object.entries(delMap || {})) {
+    if (Number(ts) > 0 && !(liveChats || []).some(c => c && c.id === deadId)) {
+      evacuateRemoteDeletedChatDrafts(deadId);
     }
   }
 }
 function evacuateForeignEditAndSwitch(deadChatId, nextId, skipRender = true){
-  // R10 P0-4, R11 P0-2 & R12 P0-3: NEVER assign `activeChatId` directly! Preserve all parked drafts of
-  // `deadChatId` AND evacuate active edit or restored deleted-origin draft into an independent `deletedOrigin` plain draft!
+  // R10 P0-4, R11 P0-2, R12 P0-3 & R13 P0-1/P0-3: NEVER assign `activeChatId` directly! Preserve all parked drafts of
+  // `deadChatId` AND evacuate ANY non-empty active composer draft (edit, target-missing converted edit, deletedOrigin,
+  // or plain draft with text/images!) into an independent `deletedOrigin` recovery draft (deduplicated by draftId).
   evacuateRemoteDeletedChatDrafts(deadChatId);
   const hasForeignEdit = Boolean(editingState && editingState.chatId === deadChatId);
-  const hasActiveDeletedOrigin = Boolean(activeDraftDeletedOrigin && (promptEl.value || activeAttachments.length));
-  if (hasForeignEdit || hasActiveDeletedOrigin) {
+  const hasComposerContent = Boolean((promptEl.value || "").length || activeAttachments.length);
+  if (hasForeignEdit || hasComposerContent) {
     parkIndependentDeletedDraft(promptEl.value || "", activeAttachments, activeDraftId);
-    if (hasForeignEdit) {
-      stickyErrorBanner = true;
-      const b = $("loadBanner");
-      if (b){
-        b.textContent = lang === "ko"
-          ? "편집 중인 대화가 다른 탭에서 삭제되었습니다 — 일반 초안으로 보관했습니다."
-          : "Edited chat was deleted in another tab — draft preserved as a plain draft.";
-        b.classList.add("show");
-      }
+    stickyErrorBanner = true;
+    const b = $("loadBanner");
+    if (b){
+      b.textContent = lang === "ko"
+        ? "현재 대화가 다른 탭에서 삭제되었습니다 — 작성 중인 초안을 보관했습니다."
+        : "Active chat was deleted in another tab — draft preserved as a plain draft.";
+      b.classList.add("show");
     }
   }
   switchToChat(nextId, { skipSavePrev: true, explicitCancelPrev: false, skipRender });
@@ -801,12 +824,13 @@ function deleteChatTransaction(delId){
       chats = memChats;
       deletedTombstones = baseDeleted;
     }
+    evacuateAllDeletedChats(baseDeleted, chats);
     ensureActiveChatExists(true);
     return committed && saved;
   });
 }
 function commitEditStreamResult(editCommit, spec, msgSnapshot){
-  // R5 P0-4/P0-5, R6 P0-2/P1-1 & R9 P0-1/P0-2: Verify session was NOT explicitly canceled, msgId exists,
+  // R5 P0-4/P0-5, R6 P0-2/P1-1, R9 P0-1/P0-2 & R13 P0-2/P1-1: Verify session was NOT explicitly canceled, msgId exists,
   // and tailMsgIds match; build mutated clones FIRST and commit live state ONLY if `persistMergedChats()` succeeds!
   return withStoreLock(() => {
     const latestStored = readStoredChats();
@@ -821,6 +845,8 @@ function commitEditStreamResult(editCommit, spec, msgSnapshot){
       const okU = persistMergedChats(candU, baseDeleted);
       chats = okU ? candU : baseChats;
       deletedTombstones = baseDeleted;
+      evacuateAllDeletedChats(baseDeleted, chats);
+      if (reason === "chat_deleted" && ce && ce.chatId) evacuateRemoteDeletedChatDrafts(ce.chatId);
       ensureActiveChatExists(true);
       return { ok: false, reason };
     };
@@ -850,14 +876,16 @@ function commitEditStreamResult(editCommit, spec, msgSnapshot){
     if (!persistMergedChats(candChats, baseDeleted)){
       chats = baseChats;
       deletedTombstones = baseDeleted;
+      evacuateAllDeletedChats(baseDeleted, chats);
       ensureActiveChatExists(true);
       return { ok: false, reason: "storage_full" };
     }
     chats = candChats;
     deletedTombstones = baseDeleted;
+    evacuateAllDeletedChats(baseDeleted, chats);
     ensureActiveChatExists(true);
-    // R11 P1-1 & R12 P1-1: Rebind ALL edit drafts targeting `(ce.chatId, ce.msgId)` — across `recoveredEdits`,
-    // `chatDrafts`, AND live `editingState` (if another edit revision like `v2` was restored while `v1` streamed)!
+    // R11 P1-1, R12 P1-1 & R13 P1-1: Rebind ALL edit drafts targeting `(ce.chatId, ce.msgId)` AND re-validate ALL
+    // other edit targets in `ce.chatId` (converting truncated downstream edits like Q2 into sendable plain drafts!).
     const newTailIds = nextChat.messages.slice(mIdx + 1).map(m => m ? m.id : "");
     const rebindSpec = sp => Object.assign({}, sp, {
       msgId: editCommit.userMsg.id,
@@ -865,19 +893,37 @@ function commitEditStreamResult(editCommit, spec, msgSnapshot){
       tailMsgIds: newTailIds.slice()
     });
     for (const rec of recoveredEdits.values()) {
-      if (rec && !rec.isPlain && !rec.deletedOrigin && rec.editSpec &&
-          rec.editSpec.chatId === ce.chatId && rec.editSpec.msgId === ce.msgId) {
+      if (!rec || rec.isPlain || rec.deletedOrigin || !rec.editSpec || rec.editSpec.chatId !== ce.chatId) continue;
+      if (rec.editSpec.msgId === ce.msgId) {
         rec.editSpec = rebindSpec(rec.editSpec);
+      } else if (!validateEditTargetForChat(ce.chatId, rec.editSpec, false)) {
+        rec.editSpec = null;
+        rec.isPlain = true;
+        rec.ownerChatId = ce.chatId;
       }
     }
     const parkedCd = chatDrafts.get(ce.chatId);
-    if (parkedCd && parkedCd.editingState && parkedCd.editingState.msgId === ce.msgId) {
-      parkedCd.editingState = rebindSpec(parkedCd.editingState);
+    if (parkedCd && parkedCd.editingState) {
+      if (parkedCd.editingState.msgId === ce.msgId) {
+        parkedCd.editingState = rebindSpec(parkedCd.editingState);
+      } else if (!validateEditTargetForChat(ce.chatId, parkedCd.editingState, false)) {
+        parkedCd.editingState = null;
+      }
     }
-    if (editingState && editingState.chatId === ce.chatId && editingState.msgId === ce.msgId &&
-        editingState.sessionId !== ce.sessionId) {
-      editingState = rebindSpec(editingState);
-      renderEditBanner();
+    if (editingState && editingState.chatId === ce.chatId && editingState.sessionId !== ce.sessionId) {
+      if (editingState.msgId === ce.msgId) {
+        editingState = rebindSpec(editingState);
+        renderEditBanner();
+      } else {
+        const stillValid = validateEditTargetForChat(ce.chatId, editingState, true);
+        if (stillValid) {
+          editingState = stillValid;
+          renderEditBanner();
+        } else {
+          clearEditMode(false, false);
+          activeDraftDeletedOrigin = true;
+        }
+      }
     }
     return { ok: true, newMsgId: editCommit.userMsg.id, newTailIds };
   });
@@ -929,9 +975,8 @@ function getRecoveredEditsForChat(chatId){
       list.push([rk, rec]);
       continue;
     }
-    if (!rec.editSpec) continue;
-    if (canceledEditSessions.has(rec.editSpec.sessionId)) continue;
-    const matchChat = rec.ownerChatId === chatId || rec.editSpec.chatId === chatId;
+    if (rec.editSpec && canceledEditSessions.has(rec.editSpec.sessionId)) continue;
+    const matchChat = rec.ownerChatId === chatId || (rec.editSpec && rec.editSpec.chatId === chatId);
     if (matchChat) list.push([rk, rec]);
   }
   return list;
@@ -1012,6 +1057,7 @@ function renderRecoveryBanner(){
         : null;
       if (!resolvedSpec) {
         clearEditMode(false, false);
+        if (!curRec.isPlain && !curRec.deletedOrigin) activeDraftDeletedOrigin = true;
         promptEl.value = curRec.text || "";
       } else {
         editingState = resolvedSpec;
@@ -1110,6 +1156,9 @@ function switchToChat(nextId, opts = {}){
       editingState = validEdit;
       activeEditSessionId = editingState.sessionId;
       renderEditBanner();
+    } else if (saved.editingState) {
+      // R13 P0-3: Edit converted to plain draft because its target disappeared inherits independent protection!
+      activeDraftDeletedOrigin = true;
     }
     promptEl.value = saved.text || "";
     activeAttachments = Array.isArray(saved.attachments) ? saved.attachments.slice() : [];
@@ -2145,9 +2194,14 @@ async function ensureModelLoaded(modelId){
             renderImageStrip();
             safeInvalidateDraftId(oldDid);
           }
-          renderSidebar(); renderChat(); pollStatus();
+          renderRecoveryBanner(); renderSidebar(); renderChat(); pollStatus();
         } else {
-          if (cres && (cres.reason === "canceled" || cres.reason === "chat_deleted")) {
+          if (cres && cres.reason === "chat_deleted") {
+            // R13 P0-2: Evacuate remote-deleted chat drafts BEFORE clearing `inFlightEditDrafts`!
+            evacuateRemoteDeletedChatDrafts(streamChatId);
+            clearSavedEditForChat(streamChatId, editCommit.editSpec.sessionId, "", editCommit);
+            renderRecoveryBanner();
+          } else if (cres && cres.reason === "canceled") {
             clearSavedEditForChat(streamChatId, editCommit.editSpec.sessionId, "", editCommit);
           } else {
             parkFailedEditDraft(streamChatId, editCommit.editSpec.sessionId);
@@ -2195,7 +2249,7 @@ async function ensureModelLoaded(modelId){
     } else {
       if (streamError) aMsg.text += `\n[Error: ${streamError}]`;
       await commitStreamResult(streamSpec, aMsg);
-      renderSidebar(); renderChat(); pollStatus();
+      renderRecoveryBanner(); renderSidebar(); renderChat(); pollStatus();
     }
     promptEl.focus();
   }
@@ -2255,6 +2309,7 @@ async function ensureModelLoaded(modelId){
       draftId: sentDraftId,
       editSpec: Object.assign({}, curEdit),
       text: sentPromptText,
+      attachments: sentSlots.slice(),
       images: sentSlots.filter(s => s && s.status === "ready" && s.dataUrl).map(s => s.dataUrl),
       sentImagesSig: "",
       sentSlotIdsSig,
@@ -2273,6 +2328,11 @@ async function ensureModelLoaded(modelId){
   if (invalidatedDraftIds.has(sentDraftId) ||
       (curEdit && canceledEditSessions.has(curEdit.sessionId)) ||
       !chats.some(x => x.id === targetChatId)) {
+    const chatGone = !chats.some(x => x.id === targetChatId);
+    if (chatGone && !(curEdit && canceledEditSessions.has(curEdit.sessionId))) {
+      evacuateRemoteDeletedChatDrafts(targetChatId);
+      renderRecoveryBanner();
+    }
     if (curEdit) {
       const inf = inFlightEditDrafts.get(targetChatId);
       if (inf && inf.editSpec.sessionId === curEdit.sessionId) inFlightEditDrafts.delete(targetChatId);
@@ -2350,11 +2410,13 @@ async function ensureModelLoaded(modelId){
       const baseChats = merged.chats.length ? merged.chats : [newChatObj()];
       const baseDeleted = merged.deleted;
       const dirtyIds = reconcileUnsavedTurns(baseChats, baseDeleted, latestStored);
-      const finalizeUnchanged = () => {
+      const finalizeUnchanged = (isChatDeletedReason = false) => {
         const candU = buildTouchedCandidate(baseChats, dirtyIds);
         const okU = persistMergedChats(candU, baseDeleted);
         chats = okU ? candU : baseChats;
         deletedTombstones = baseDeleted;
+        evacuateAllDeletedChats(baseDeleted, chats);
+        if (isChatDeletedReason) evacuateRemoteDeletedChatDrafts(targetChatId);
         ensureActiveChatExists(true);
       };
       if (curEdit && canceledEditSessions.has(curEdit.sessionId)){
@@ -2365,7 +2427,7 @@ async function ensureModelLoaded(modelId){
       const liveIdx = baseChats.findIndex(x => x.id === targetChatId);
       const live = liveIdx >= 0 ? baseChats[liveIdx] : null;
       if (!live || isChatDeleted(targetChatId, live.updatedAt, baseDeleted)){
-        finalizeUnchanged();
+        finalizeUnchanged(true);
         return { ok: false, reason: "chat_deleted" };
       }
       if (curEdit){
@@ -2420,8 +2482,15 @@ async function ensureModelLoaded(modelId){
   }
   if (!commitRes || !commitRes.ok){
     const r = commitRes ? commitRes.reason : "chat_deleted";
-    if (curEdit) {
-      if (r === "canceled" || r === "chat_deleted") clearSavedEditForChat(targetChatId, curEdit.sessionId);
+    if (r === "chat_deleted") {
+      // R13 P0-2: Evacuate remote-deleted chat drafts BEFORE clearing `inFlightEditDrafts`!
+      if (!(curEdit && canceledEditSessions.has(curEdit.sessionId))) {
+        evacuateRemoteDeletedChatDrafts(targetChatId);
+      }
+      if (curEdit) clearSavedEditForChat(targetChatId, curEdit.sessionId);
+      renderRecoveryBanner();
+    } else if (curEdit) {
+      if (r === "canceled") clearSavedEditForChat(targetChatId, curEdit.sessionId);
       else parkFailedEditDraft(targetChatId, curEdit.sessionId);
     }
     if (r !== "canceled" && r !== "storage_full"){
@@ -2557,13 +2626,8 @@ window.addEventListener("storage", e => {
     reconcileUnsavedTurns(chats, deletedTombstones, latestStored);
     // P0-2: Do NOT re-inject an uncommitted activeStream into `chats`; if another tab edited or deleted
     // the parent user message, `commitStreamResult` will cleanly discard the stale stream on completion.
-    // R12 P0-3: Evacuate parked drafts & recovered edits of ANY remotely deleted chat (not only activeChatId!)
-    // so parked `v1` and active `v2` BOTH survive remote deletion as independent `deletedOrigin` plain drafts!
-    for (const [deadId, ts] of Object.entries(deletedTombstones || {})) {
-      if (Number(ts) > 0 && !chats.some(c => c.id === deadId)) {
-        evacuateRemoteDeletedChatDrafts(deadId);
-      }
-    }
+    // R12 P0-3 & R13 P0-1/P0-2: Unified remote-delete evacuation for ALL tombstoned chats!
+    evacuateAllDeletedChats(deletedTombstones, chats);
     const prevActiveId = activeChatId;
     if (!chats.some(c => c.id === prevActiveId)) {
       evacuateForeignEditAndSwitch(prevActiveId, chats[0].id, true);
