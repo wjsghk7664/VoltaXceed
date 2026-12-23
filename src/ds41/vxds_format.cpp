@@ -1182,7 +1182,7 @@ TokenizerJsonVerdict inspect_ds41_tokenizer_json(const std::filesystem::path& di
     out.parsed = true;
     // Format A: VoltaXceed exported tokenizer (`pre` + `vocab_size`, requires `vocab.json` & `merges.txt`).
     // R13 P1-2/P1-3, R14 P1-3 & R15 P1-2/P1-3:
-    // - Separate required exported schema fields (`pre`, `vocab_size`, `model`, `n_merges`) from optional metadata:
+    // - Separate required exported schema fields (`pre`, `vocab_size`) from optional validated fields (`model`, `n_merges`, `special_ids`):
     //   `"pre": null`, missing/non-string `pre`, or missing/non-integer `vocab_size` MUST reject export auto-selection!
     // - Validate EVERY line in `merges.txt` is a valid `lhs rhs` pair with `lhs`, `rhs`, AND `lhs+rhs` in `vocab.json`
     //   (matching `Tokenizer` constructor rules verbatim!) so truncated/malformed merges fall back cleanly to GGUF vocab!

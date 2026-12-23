@@ -1187,13 +1187,6 @@ bool json_opt_bool(const nlohmann::json& j, const char* key, bool def) {
   if (j.is_object() && j.contains(key) && j[key].is_boolean()) return j[key].get<bool>();
   return def;
 }
-int32_t json_opt_i32(const nlohmann::json& j, const char* key, int32_t def) {
-  if (j.is_object() && j.contains(key) && j[key].is_number_integer()) {
-    const int64_t val = j[key].get<int64_t>();
-    if (val >= INT32_MIN && val <= INT32_MAX) return static_cast<int32_t>(val);
-  }
-  return def;
-}
 
 bool is_chat_template_compatible_for_vocab(
     std::string_view tmpl, bool is_deepseek_model,
