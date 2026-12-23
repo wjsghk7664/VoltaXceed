@@ -402,55 +402,84 @@ bool collect_ds41_bundle_files(const fs::path& dir,
   const fs::path cfg_path = dir / "config.json";
   const fs::path idx_path = dir / "model.safetensors.index.json";
   const fs::path single_st_path = dir / "model.safetensors";
-  if (fs::is_regular_file(cfg_path, ec) &&
-      (fs::is_regular_file(idx_path, ec) || fs::is_regular_file(single_st_path, ec))) {
+  const fs::path manifest_path = dir / "manifest.json";
+  const bool has_cfg_file = fs::is_regular_file(cfg_path, ec);
+  const bool has_idx_file = fs::is_regular_file(idx_path, ec);
+  const bool has_single_st = fs::is_regular_file(single_st_path, ec);
+
+  // R4 P0-1: Mirror `src/ds41/vxds_format.cpp:1071-1083` exact DS41 config/manifest identifiers
+  // (`engram_layer_ids`, `csa_kv_source_layer_ids`, `deepseek_v41`, `DeepseekV4`, etc.) AND protect
+  // ANY directory whose `model.safetensors.index.json` cannot be validated (including interrupted downloads
+  // missing `config.json`) in `damaged_ds41_out` BEFORE alias resolution!
+  bool is_ds41_cfg = false;
+  if (has_cfg_file) {
     std::ifstream f(cfg_path);
-    std::string head(4096, '\0');
+    std::string head(65536, '\0');
     f.read(head.data(), static_cast<std::streamsize>(head.size()));
     head.resize(static_cast<size_t>(f.gcount()));
-    if (contains_ci(head, "deepseek_v41") || contains_ci(head, "deepseek_v3") ||
-        contains_ci(head, "deepseekv3") || contains_ci(head, "deepseekv4") || contains_ci(head, "ds41")) {
-      if (fs::is_regular_file(idx_path, ec)) {
-        // Parse `weight_map` from `model.safetensors.index.json` strictly matching `vxds_format.cpp`.
-        bool index_valid = false;
-        try {
-          std::ifstream idxf(idx_path, std::ios::binary);
-          std::ostringstream ss;
-          ss << idxf.rdbuf();
-          const auto j = nlohmann::ordered_json::parse(ss.str());
-          if (j.is_object() && j.contains("weight_map") && j["weight_map"].is_object() && !j["weight_map"].empty()) {
-            index_valid = true;
-            for (const auto& [_, fv] : j["weight_map"].items()) {
-              if (!fv.is_string()) {
-                index_valid = false;
-                break;
-              }
-              const std::string sfn = fv.get<std::string>();
-              if (sfn.empty() || !ends_with_ci(sfn, ".safetensors") ||
-                  sfn.find('/') != std::string::npos || sfn.find('\\') != std::string::npos ||
-                  sfn == "." || sfn == ".." || sfn.find("..") != std::string::npos) {
-                index_valid = false;
-                break;
-              }
-              owned_st_filenames.insert(sfn);
-            }
+    is_ds41_cfg = contains_ci(head, "engram_layer_ids") ||
+                  contains_ci(head, "csa_kv_source_layer_ids") ||
+                  contains_ci(head, "deepseek_v41") ||
+                  contains_ci(head, "deepseek_v4") ||
+                  contains_ci(head, "deepseek_v3") ||
+                  contains_ci(head, "deepseekv4") ||
+                  contains_ci(head, "deepseekv3") ||
+                  contains_ci(head, "ds41");
+  }
+  if (!is_ds41_cfg && fs::is_regular_file(manifest_path, ec)) {
+    std::ifstream mf(manifest_path);
+    std::string mhead(65536, '\0');
+    mf.read(mhead.data(), static_cast<std::streamsize>(mhead.size()));
+    mhead.resize(static_cast<size_t>(mf.gcount()));
+    if (contains_ci(mhead, "deepseek_v41") || contains_ci(mhead, "ds41")) {
+      is_ds41_cfg = true;
+    }
+  }
+
+  if (has_idx_file) {
+    // Parse `weight_map` from `model.safetensors.index.json` strictly matching `vxds_format.cpp`.
+    bool index_valid = false;
+    try {
+      std::ifstream idxf(idx_path, std::ios::binary);
+      std::ostringstream ss;
+      ss << idxf.rdbuf();
+      const auto j = nlohmann::ordered_json::parse(ss.str());
+      if (j.is_object() && j.contains("weight_map") && j["weight_map"].is_object() && !j["weight_map"].empty()) {
+        index_valid = true;
+        for (const auto& [_, fv] : j["weight_map"].items()) {
+          if (!fv.is_string()) {
+            index_valid = false;
+            break;
           }
-        } catch (const std::exception&) {
-          index_valid = false;
+          const std::string sfn = fv.get<std::string>();
+          if (sfn.empty() || !ends_with_ci(sfn, ".safetensors") ||
+              sfn.find('/') != std::string::npos || sfn.find('\\') != std::string::npos ||
+              sfn == "." || sfn == ".." || sfn.find("..") != std::string::npos) {
+            index_valid = false;
+            break;
+          }
+          owned_st_filenames.insert(sfn);
         }
-        if (index_valid && !owned_st_filenames.empty()) {
-          has_ds41_safetensors = true;
-          ds41_st_uses_index = true;
-        } else {
-          owned_st_filenames.clear();
-          if (damaged_ds41_out) *damaged_ds41_out = true;
+      }
+    } catch (const std::exception&) {
+      index_valid = false;
+    }
+    if (has_cfg_file && is_ds41_cfg && index_valid && !owned_st_filenames.empty()) {
+      has_ds41_safetensors = true;
+      ds41_st_uses_index = true;
+    } else {
+      owned_st_filenames.clear();
+      // Protect any directory with a corrupt/invalid index OR missing `config.json` alongside an index!
+      if (!index_valid || owned_st_filenames.empty() || !has_cfg_file) {
+        if (damaged_ds41_out && (!index_valid || !has_cfg_file || is_ds41_cfg)) {
+          *damaged_ds41_out = true;
         }
-      } else if (fs::is_regular_file(single_st_path, ec)) {
-        has_ds41_safetensors = true;
-        ds41_st_uses_index = false;
-        owned_st_filenames.insert("model.safetensors");
       }
     }
+  } else if (has_cfg_file && is_ds41_cfg && has_single_st) {
+    has_ds41_safetensors = true;
+    ds41_st_uses_index = false;
+    owned_st_filenames.insert("model.safetensors");
   }
 
   std::vector<fs::path> entries;
@@ -1213,6 +1242,27 @@ bool remove_cached_serve_model(std::string_view query,
   const auto unified = scan_serve_models_dirs_unified(
       scan_roots, false, false, &root, &rejected_splits, &rejected_ds41);
   const std::string cache_root_label = vx::platform::path_to_utf8(root.filename());
+  // R4 P0-2: Collect ALL configured root labels (cache root + every extra dir, even if an external root
+  // was unmounted/disappeared) so a root-prefixed disambiguated query like `models/m` is NEVER reinterpreted
+  // as a shortened split-GGUF alias (`models/models/m-00001-of-00002.gguf`)!
+  std::set<std::string> root_labels_ci;
+  auto record_root_label = [&](const fs::path& p) {
+    const fs::path clean = strip_trailing_separators(p);
+    const std::string lbl = vx::platform::path_to_utf8(clean.filename());
+    if (!lbl.empty() && lbl != "." && lbl != "..") root_labels_ci.insert(to_lower_ascii(lbl));
+  };
+  record_root_label(root);
+  for (const auto& ed : extra_dirs) {
+    if (!ed.empty()) record_root_label(ed);
+  }
+  auto has_root_label_prefix = [&](const std::string& s_low) -> bool {
+    const size_t sl = s_low.find('/');
+    if (sl == std::string::npos || sl == 0) return false;
+    std::string head = s_low.substr(0, sl);
+    if (const size_t hash = head.find('#'); hash != std::string::npos) head.resize(hash);
+    return root_labels_ci.count(head) > 0;
+  };
+  const bool query_has_root_prefix = has_root_label_prefix(q_low);
 
   // Pass 1: Finalize ALL listed final IDs (cache + external), external raw IDs, and global filename/dir stem counts
   // so NO cache alias can shadow any exact listed ID or external model.
@@ -1282,7 +1332,10 @@ bool remove_cached_serve_model(std::string_view query,
 
     if (in_subdir && !b.is_ds41_dir) {
       add_alias(rel_dir + "/" + shard1_stem, true, true);
-      if (stem_unique_in_dir) {
+      // R4 P0-2: For nested split GGUFs under a directory matching any root label (e.g. `models/models/m-00001-of-00002.gguf`),
+      // NEVER register the shortened `rel_dir + "/" + display_name` alias (`models/m`) — require the exact listed shard-1 ID!
+      const bool rel_dir_is_root_label = has_root_label_prefix(to_lower_ascii(rel_dir) + "/x");
+      if (stem_unique_in_dir && !(b.shard_count > 1 && rel_dir_is_root_label)) {
         add_alias(rel_dir + "/" + b.display_name, true, true);
       }
       // Bare short stem for subdirectory models (P0-2): allowed ONLY if it does not shadow an exact
@@ -1428,6 +1481,16 @@ bool remove_cached_serve_model(std::string_view query,
   if (target == nullptr) {
     if (alias_exact_matches.size() == 1) {
       const UnifiedScannedBundle* cand = alias_exact_matches[0];
+      // R4 P0-2: Guard root-label-prefixed queries from matching shortened split-GGUF aliases!
+      if (query_has_root_prefix && cand->bundle.shard_count > 1) {
+        const std::string shard1_stem = vx::platform::path_to_utf8(cand->bundle.model_path.stem());
+        const std::string rel_d = rel_dir_from_canonical_root(vx::platform::utf8_path(cand->bundle.source_dir), root);
+        if (q != (rel_d + "/" + shard1_stem)) {
+          err_out = "no cached model matched '" + std::string(query) +
+                    "'; pass the exact listed ID from `vx list` (e.g. '" + cand->bundle.model_id + "')";
+          return false;
+        }
+      }
       if (q.find('/') == std::string::npos) {
         // BX P0-1: Check physical stem / display_name across ALL unified bundles (including root duplicate-ext singles
         // like `m.gguf` + `m.fitq`, split short stems, and external entries) so `vx rm m` NEVER deletes `org/m.gguf`

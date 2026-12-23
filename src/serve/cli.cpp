@@ -1759,17 +1759,21 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
     fail("vx serve: specify a model path, directory, --tok-dir, or --models-dir <dir>");
   }
 
-  // P1-2 & P1-5: Predict initial model's resolved public ID (explicit `--alias`/`--model-id`, DS41 default, or
-  // GGUF header metadata mirroring `api_config()` + `bind_model()`) BEFORE starting HTTP or loading weights so any
-  // collision with a DIFFERENT physical file in `--models-dir` catalog aborts startup immediately with exit code 1!
-  const fs::path initial_model_path = [&]() -> fs::path {
-    const std::string raw = a_serve.has("model") ? a_serve.get("model") : (!a_serve.pos.empty() ? a_serve.pos[0] : std::string());
+  // P1-2, P1-4 & P1-5: Unified model path canonicalizer, public ID predictor, and public ID collision checker
+  // shared across initial startup AND live hot-swap (`POST /v1/models/swap` & `/v1/models/load`)!
+  auto canonical_path_of = [](const std::string& raw) -> fs::path {
     if (raw.empty()) return {};
     std::error_code ec;
     const fs::path p = utf8_path(raw);
     const fs::path cp = fs::weakly_canonical(p, ec);
     return ec ? p : cp;
-  }();
+  };
+  auto canonical_args_model_path = [&](const Args& a_in) -> fs::path {
+    if (a_in.has("model")) return canonical_path_of(a_in.get("model"));
+    if (!a_in.pos.empty()) return canonical_path_of(a_in.pos[0]);
+    return {};
+  };
+  const fs::path initial_model_path = canonical_args_model_path(a_serve);
   auto predict_initial_public_model_id = [](const Args& a_in, const fs::path& mp) -> std::string {
     if (a_in.has("model-id")) return a_in.get("model-id");
     std::string def_id = ApiConfig{}.model_id;
@@ -1815,15 +1819,55 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   };
   const std::string predicted_initial_id =
       has_initial_model ? predict_initial_public_model_id(a_serve, initial_model_path) : std::string();
-  if (has_initial_model && !catalog_map.empty() && !predicted_initial_id.empty()) {
-    if (auto cit = catalog_map.find(predicted_initial_id); cit != catalog_map.end()) {
+  std::string initial_public_model_id;
+  std::map<std::string, Args> published_alias_args;
+  auto same_physical_model = [](const fs::path& a_p, const fs::path& b_p) -> bool {
+    if (a_p.empty() && b_p.empty()) return true;
+    if (a_p.empty() || b_p.empty()) return false;
+    return a_p == b_p;
+  };
+  auto check_public_id_conflict = [&](const std::string& pub_id,
+                                      const fs::path& cand_path,
+                                      bool check_initial_and_aliases,
+                                      std::string& err_out) -> bool {
+    if (pub_id.empty()) return false;
+    if (auto cit = catalog_map.find(pub_id); cit != catalog_map.end()) {
       std::error_code ec;
       const fs::path cp_cat = fs::weakly_canonical(cit->second.model_path, ec);
       const fs::path cat_cmp = ec ? cit->second.model_path : cp_cat;
-      if (initial_model_path.empty() || cat_cmp != initial_model_path) {
-        fail("vx serve: initial model public ID '{}' conflicts with different catalog model '{}'; pass a distinct --alias / --model-id",
-             predicted_initial_id, path_to_utf8(cit->second.model_path));
+      if (cand_path.empty() || cat_cmp != cand_path) {
+        err_out = std::format(
+            "initial/swap model public ID '{}' conflicts with different catalog model '{}'; pass a distinct --alias / --model-id",
+            pub_id, path_to_utf8(cit->second.model_path));
+        return true;
       }
+    }
+    if (check_initial_and_aliases && has_initial_model) {
+      const std::string init_id = !initial_public_model_id.empty() ? initial_public_model_id : predicted_initial_id;
+      if (!init_id.empty() && pub_id == init_id && !same_physical_model(cand_path, initial_model_path)) {
+        err_out = std::format(
+            "swap model public ID '{}' conflicts with different initial model '{}'; pass a distinct --model-id",
+            pub_id, initial_model_path.empty() ? std::string("<initial-mock>") : path_to_utf8(initial_model_path));
+        return true;
+      }
+    }
+    if (check_initial_and_aliases) {
+      if (auto pit = published_alias_args.find(pub_id); pit != published_alias_args.end()) {
+        const fs::path prev_path = canonical_args_model_path(pit->second);
+        if (!same_physical_model(cand_path, prev_path)) {
+          err_out = std::format(
+              "swap model public ID '{}' conflicts with previously published alias for different model '{}'; pass a distinct --model-id",
+              pub_id, prev_path.empty() ? std::string("<mock>") : path_to_utf8(prev_path));
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+  if (has_initial_model && !catalog_map.empty() && !predicted_initial_id.empty()) {
+    std::string conflict_err;
+    if (check_public_id_conflict(predicted_initial_id, initial_model_path, /*check_initial_and_aliases=*/false, conflict_err)) {
+      fail("vx serve: {}", conflict_err);
     }
   }
 
@@ -1956,7 +2000,6 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   std::string init_load_error;
   std::atomic<bool> fatal_startup_conflict{false};
   std::string initial_pending_id;
-  std::string initial_public_model_id;
   ApiConfig serve_ac;
 
   HttpServer http(nullptr, hc);
@@ -2057,6 +2100,10 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       if (!no_vision_cli && !explicit_vision_cli && !b.vision_path.empty()) {
         next_a.opt["mmproj"] = path_to_utf8(b.vision_path);
       }
+    } else if (auto pit = published_alias_args.find(req_model); pit != published_alias_args.end()) {
+      // R4 P1-4: Reload a previously published verified alias (initial model or non-colliding custom swap alias).
+      next_a = pit->second;
+      set_pos_from_model = false;
     } else if (matches_last_published) {
       // P1-1: Reload the last successfully published model (including custom `--model-id` / `--ctx` swaps).
       next_a = last_published_args;
@@ -2229,12 +2276,20 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       }
     }
 
-    // Phase 2: Pre-load candidate model metadata/tokenizer & validate api_config/embedded drafter BEFORE tearing down `rt`.
+    // Phase 2: Pre-load candidate model metadata/tokenizer & validate api_config/public ID conflicts/embedded drafter BEFORE tearing down `rt`.
     auto next_rt = std::make_unique<ServeRuntime>();
     try {
       load_model(next_a, next_rt->m, want_gpu);
       validate_backend_feature_support(want_gpu ? "gpu" : "mock", next_a, next_rt->m);
-      (void)api_config(next_a, &next_rt->m);
+      const ApiConfig next_ac = api_config(next_a, &next_rt->m);
+      // R4 P1-4: Enforce unified public ID collision check against catalog, initial model, and published aliases
+      // BEFORE unloading the active runtime so `swap B --model-id A` can never hijack `A`'s reload target!
+      const fs::path cand_path = !next_ac.model_path.empty() ? canonical_path_of(next_ac.model_path)
+                                                             : canonical_args_model_path(next_a);
+      std::string conflict_err;
+      if (check_public_id_conflict(next_ac.model_id, cand_path, /*check_initial_and_aliases=*/true, conflict_err)) {
+        fail("{}", conflict_err);
+      }
       if (want_gpu && next_a.has("drafter") && spec::is_embedded_drafter_spec(next_a.get("drafter"))) {
         if (!next_rt->m.mf || !next_rt->m.mb) {
           fail("drafter '{}' requested, but candidate model metadata was not loaded", next_a.get("drafter"));
@@ -2286,6 +2341,22 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       cur_args = std::move(next_a);
       last_published_model_id = rt->api->model_id();
       last_published_args = cur_args;
+      if (!last_published_model_id.empty()) {
+        published_alias_args[last_published_model_id] = cur_args;
+        if (!http_catalog.empty()) {
+          const bool already_in_http_cat = std::any_of(
+              http_catalog.begin(), http_catalog.end(),
+              [&](const HttpModelEntry& e) { return e.id == last_published_model_id; });
+          if (!already_in_http_cat) {
+            HttpModelEntry alias_entry;
+            alias_entry.id = last_published_model_id;
+            alias_entry.meta = rt->api->model_meta();
+            alias_entry.loaded = true;
+            http_catalog.push_back(std::move(alias_entry));
+            http.set_model_catalog(http_catalog);
+          }
+        }
+      }
       publish(rt->api.get());
     } catch (const std::exception& swap_ex) {
       next_rt.reset();
@@ -2420,19 +2491,15 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
             }
             std::fflush(stdout);
             initial_public_model_id = rt->api->model_id();
-            // P1-2 & P1-5: Verify initial model's resolved public ID does not silently collide with a DIFFERENT physical
-            // catalog file; treat any collision as a fatal configuration error that ALWAYS aborts startup!
+            // P1-2 & P1-4: Unified public ID collision check against `--models-dir` catalog; treat any collision
+            // as a fatal startup error that ALWAYS aborts startup with exit code 1!
             if (!http_catalog.empty() && !initial_public_model_id.empty()) {
-              if (auto cit = catalog_map.find(initial_public_model_id); cit != catalog_map.end()) {
-                std::error_code ec;
-                const fs::path cp_cat = fs::weakly_canonical(cit->second.model_path, ec);
-                const fs::path cat_cmp = ec ? cit->second.model_path : cp_cat;
-                if (initial_model_path.empty() || cat_cmp != initial_model_path) {
-                  fatal_startup_conflict.store(true, std::memory_order_release);
-                  fail("initial model public ID '{}' conflicts with different catalog model '{}'; pass a distinct --alias / --model-id",
-                       initial_public_model_id, path_to_utf8(cit->second.model_path));
-                }
-              } else {
+              std::string conflict_err;
+              if (check_public_id_conflict(initial_public_model_id, initial_model_path, /*check_initial_and_aliases=*/false, conflict_err)) {
+                fatal_startup_conflict.store(true, std::memory_order_release);
+                fail("{}", conflict_err);
+              }
+              if (catalog_map.find(initial_public_model_id) == catalog_map.end()) {
                 HttpModelEntry init_entry;
                 init_entry.id = initial_public_model_id;
                 init_entry.meta = rt->api->model_meta();
@@ -2443,6 +2510,9 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
             }
             last_published_model_id = initial_public_model_id;
             last_published_args = a_serve;
+            if (!initial_public_model_id.empty()) {
+              published_alias_args[initial_public_model_id] = a_serve;
+            }
             return rt->api.get();
           },
           init_load_error);

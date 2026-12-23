@@ -11407,13 +11407,15 @@ void test_v040_usability_suite() {
       check(r_ui && r_ui->status == 200, "codex-r3 WebUI: GET /ui -> 200");
       if (r_ui && r_ui->status == 200) {
         const std::string& html = r_ui->body;
-        check(html.find("const cleanComplete = !streamError && !aborted && sawDone && Boolean(finishReason)") !=
+        check(html.find("const cleanComplete = !streamError && !modelMismatch && !aborted && sawDone && Boolean(finishReason)") !=
                   std::string::npos &&
-                  html.find("finishReason !== \"length\" && hasReasoning") != std::string::npos,
-              "codex-r3 P0-3: WebUI Regenerate requires clean terminal completion & rejects reasoning-only length truncation");
-        check(html.find("editingState = { chatId, msgId: resolvedId, index: idx };") != std::string::npos &&
-                  html.find("curEdit && curEdit.chatId !== c.id") != std::string::npos,
-              "codex-r3 WebUI: editingState pinned by msgId & foreign edit conflict preserves draft");
+                  html.find("finishReason !== \"content_filter\" && hasFinalOutput;") != std::string::npos,
+              "codex-r4 P0-3/P0-4: WebUI Regenerate requires clean terminal completion + final output");
+        check(html.find("editingState = { chatId, msgId: resolvedId, index: idx, tailMsgIds: tailIds };") != std::string::npos &&
+                  html.find("const inFlightLoads = new Map();") != std::string::npos &&
+                  html.find("if (sendingPending) return;") != std::string::npos &&
+                  html.find("curEdit && curEdit.chatId !== targetChatId") != std::string::npos,
+              "codex-r4 WebUI: editingState tailMsgIds + sendingPending + inFlightLoads + foreign edit guard present");
         check(html.find("rIdx === nextIdx && rIdx === live.messages.length - 1") != std::string::npos,
               "codex-r3 P0-4: WebUI Regenerate refuses retroactive overwrite when follow-up turns exist");
         check(html.find("let loadedModel = targetId;") != std::string::npos &&
@@ -11452,6 +11454,164 @@ void test_v040_usability_suite() {
     }
 
     fs::remove_all(r3base, ec);
+  }
+
+  // 10. Codex Round 4 regression suite (P0-1 DS41 engram/csa/missing-config protection,
+  //     P0-2 disappeared external root / repeated `rm models/m` protection,
+  //     P1-3 single-model explicit model mismatch 404, P1-5 idempotent `/v1/models/load`).
+  {
+    const fs::path r4base = fs::temp_directory_path() / "vx_r4_regressions";
+    std::error_code ec;
+    fs::remove_all(r4base, ec);
+
+    // 10a. R4 P0-1: DS41 with `engram_layer_ids` / `csa_kv_source_layer_ids` + corrupt index, AND missing `config.json` + corrupt index
+    {
+      const fs::path cache = r4base / "p01_cache";
+      const fs::path d_eng = cache / "ds41_eng";
+      const fs::path d_nocfg = cache / "ds41_nocfg";
+      const fs::path d_csa = cache / "ds41_csa";
+      const fs::path other = cache / "other";
+      fs::create_directories(d_eng, ec);
+      fs::create_directories(d_nocfg, ec);
+      fs::create_directories(d_csa, ec);
+      fs::create_directories(other, ec);
+
+      { std::ofstream f(d_eng / "config.json"); f << R"({"model_type":"deepseek_v4","engram_layer_ids":[1,2]})"; }
+      { std::ofstream f(d_eng / "model.safetensors.index.json"); f << "{corrupt"; }
+      { std::ofstream f(d_eng / "model-00001-of-00002.safetensors"); f << "s1"; }
+      { std::ofstream f(other / "ds41_eng.gguf"); f << "other-eng"; }
+
+      // Interrupted download: missing config.json + corrupt index
+      { std::ofstream f(d_nocfg / "model.safetensors.index.json"); f << "{corrupt"; }
+      { std::ofstream f(d_nocfg / "model-00001-of-00002.safetensors"); f << "s1"; }
+      { std::ofstream f(other / "ds41_nocfg.gguf"); f << "other-nocfg"; }
+
+      // Valid DS41 identified via `csa_kv_source_layer_ids`
+      { std::ofstream f(d_csa / "config.json"); f << R"({"model_type":"deepseek_v4","csa_kv_source_layer_ids":[0,1]})"; }
+      { std::ofstream f(d_csa / "model.safetensors.index.json"); f << R"({"weight_map":{"w":"model-00001-of-00001.safetensors"}})"; }
+      { std::ofstream f(d_csa / "model-00001-of-00001.safetensors"); f << "csa-shard"; }
+
+      std::string rm_id, rm_err;
+      check(!vx::serve::remove_cached_serve_model("ds41_eng", rm_id, rm_err, cache) &&
+                fs::exists(other / "ds41_eng.gguf"),
+            "codex-r4 P0-1: engram_layer_ids + corrupt index refused before alias fallback (other/ds41_eng.gguf preserved)");
+      check(!vx::serve::remove_cached_serve_model("ds41_nocfg", rm_id, rm_err, cache) &&
+                fs::exists(other / "ds41_nocfg.gguf"),
+            "codex-r4 P0-1: missing config.json + corrupt index refused before alias fallback (other/ds41_nocfg.gguf preserved)");
+
+      const auto scanned = vx::serve::scan_serve_models_dir(cache);
+      bool found_csa = false;
+      for (const auto& b : scanned) {
+        if (b.model_id == "ds41_csa" && b.is_ds41_dir) found_csa = true;
+      }
+      check(found_csa, "codex-r4 P0-1: valid DS41 with csa_kv_source_layer_ids discovered cleanly");
+    }
+
+    // 10b. R4 P0-2: Disappeared external root (`mirror`) OR repeated `vx rm models/m` MUST NOT delete nested split `models/models/m-00001..00002.gguf`!
+    {
+      const fs::path models_dir = r4base / "p02" / "models";
+      const fs::path sub_split = models_dir / "models";
+      const fs::path missing_mirror = r4base / "p02" / "mirror";  // does NOT exist (unmounted!)
+      fs::create_directories(sub_split, ec);
+      { std::ofstream f(models_dir / "m.gguf"); f << "root-m"; }
+      { std::ofstream f(sub_split / "m-00001-of-00002.gguf"); f << "s1"; }
+      { std::ofstream f(sub_split / "m-00002-of-00002.gguf"); f << "s2"; }
+
+      std::string rm_id, rm_err;
+      // Mirror disappeared: `models/m` MUST refuse and preserve BOTH root `m.gguf` and nested split shards!
+      check(!vx::serve::remove_cached_serve_model("models/m", rm_id, rm_err, models_dir, {missing_mirror}),
+            "codex-r4 P0-2: rm 'models/m' with missing external mirror refuses cleanly");
+      check(fs::exists(models_dir / "m.gguf") &&
+                fs::exists(sub_split / "m-00001-of-00002.gguf") &&
+                fs::exists(sub_split / "m-00002-of-00002.gguf"),
+            "codex-r4 P0-2: rm 'models/m' without mirror preserves root m.gguf and both nested split shards");
+
+      // Also without any extra_dirs at all:
+      check(!vx::serve::remove_cached_serve_model("models/m", rm_id, rm_err, models_dir) &&
+                fs::exists(models_dir / "m.gguf") &&
+                fs::exists(sub_split / "m-00001-of-00002.gguf") &&
+                fs::exists(sub_split / "m-00002-of-00002.gguf"),
+            "codex-r4 P0-2: single-root rm 'models/m' refuses and preserves all files");
+
+      // Now mount mirror, delete `models/m` once (succeeds on root `m.gguf`), then repeat `rm models/m` -> MUST refuse & preserve split shards!
+      fs::create_directories(missing_mirror, ec);
+      { std::ofstream f(missing_mirror / "m.gguf"); f << "mirror-m"; }
+      check(vx::serve::remove_cached_serve_model("models/m", rm_id, rm_err, models_dir, {missing_mirror}) &&
+                !fs::exists(models_dir / "m.gguf"),
+            "codex-r4 P0-2: first rm 'models/m' with mirror deletes root m.gguf");
+      check(!vx::serve::remove_cached_serve_model("models/m", rm_id, rm_err, models_dir, {missing_mirror}) &&
+                fs::exists(sub_split / "m-00001-of-00002.gguf") &&
+                fs::exists(sub_split / "m-00002-of-00002.gguf"),
+            "codex-r4 P0-2: repeated rm 'models/m' refuses and preserves nested split shards");
+    }
+
+    // 10c. R4 P1-3 & P1-5: Single-model explicit model mismatch returns 404 (never silently executes on A),
+    //      and `/v1/models/load {"model": active_id}` is idempotent without invoking swap_fn!
+    {
+      const std::string tmpl_src =
+          "{%- for m in messages -%}<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n{%- endfor -%}"
+          "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+      auto vd = make_test_vocab(tmpl_src);
+      vx::serve::Tokenizer tok(vd);
+      vx::serve::ChatTemplate tmpl(tmpl_src, "", "<|im_end|>");
+      auto trie = make_trie(tok);
+      ScriptedBackend sb(tok.n_vocab(), tok.data().eos);
+      vx::serve::SchedConfig sc;
+      sc.max_active = 2;
+      sc.park_slots = 0;
+      vx::serve::Scheduler sched(sb, sc);
+      vx::serve::ApiConfig ac_a;
+      ac_a.model_id = "single-active-A";
+      vx::serve::Api api_a(sched, tok, &tmpl, trie, ac_a);
+
+      vx::serve::HttpConfig hc;
+      hc.host = "127.0.0.1";
+      hc.port = 0;
+      hc.threads = 4;
+      vx::serve::HttpServer svr(api_a, hc);
+      std::atomic<int> swap_calls{0};
+      svr.set_swap_handler([&](const std::string&, std::function<void(vx::serve::Api*)> publish) -> vx::serve::HttpReply {
+        swap_calls.fetch_add(1);
+        publish(&api_a);
+        return vx::serve::HttpReply{200, "application/json", R"({"status":"swapped","loaded":true,"model":"single-active-A"})"};
+      });
+      svr.start();
+      httplib::Client cli("127.0.0.1", svr.port());
+      cli.set_read_timeout(5);
+
+      // P1-3: explicit mismatched model B on single-model active A -> 404 (NEVER 200 on A!)
+      auto r_mis_chat = cli.Post("/v1/chat/completions",
+                                 R"({"model":"wrong-B","messages":[{"role":"user","content":"hi"}],"max_tokens":4})",
+                                 "application/json");
+      auto r_mis_oll = cli.Post("/api/chat",
+                                R"({"model":"wrong-B","stream":false,"messages":[{"role":"user","content":"hi"}]})",
+                                "application/json");
+      check(r_mis_chat && r_mis_chat->status == 404 && r_mis_oll && r_mis_oll->status == 404,
+            "codex-r4 P1-3: single-model server rejects explicit mismatched model 'wrong-B' with 404");
+
+      // Matching model A (or empty model) still returns 200!
+      auto r_ok = cli.Post("/v1/chat/completions",
+                           R"({"model":"single-active-A","messages":[{"role":"user","content":"hi"}],"max_tokens":2,"temperature":0})",
+                           "application/json");
+      check(r_ok && r_ok->status == 200, "codex-r4 P1-3: matching model 'single-active-A' succeeds 200");
+
+      // P1-5: idempotent POST /v1/models/load {"model":"single-active-A"} returns 200 already_loaded=true with 0 swap_fn calls!
+      auto r_idem = cli.Post("/v1/models/load", R"({"model":"single-active-A"})", "application/json");
+      check(r_idem && r_idem->status == 200 &&
+                r_idem->body.find("\"already_loaded\":true") != std::string::npos &&
+                swap_calls.load() == 0,
+            "codex-r4 P1-5: POST /v1/models/load for already-active model is idempotent with 0 swap calls");
+
+      // Whereas POST /v1/models/swap or load with overrides still invokes swap_fn!
+      auto r_sw = cli.Post("/v1/models/swap", R"({"model":"single-active-A","ctx":4096})", "application/json");
+      check(r_sw && r_sw->status == 200 && swap_calls.load() == 1,
+            "codex-r4 P1-5: POST /v1/models/swap with overrides still runs swap_fn");
+
+      svr.stop();
+      sched.stop();
+    }
+
+    fs::remove_all(r4base, ec);
   }
 }
 

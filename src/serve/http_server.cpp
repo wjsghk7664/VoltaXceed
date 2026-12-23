@@ -688,7 +688,7 @@ struct HttpServer::Impl {
             want = resolve_want_locked(raw_model, in_cat);
             const bool has_cat = !catalog.empty();
             const bool active_matches = (active_api != nullptr) && (want.empty() || active_api->model_id() == want);
-            if (active_matches || (!has_cat && active_api != nullptr)) {
+            if (active_matches) {
               if (!exempt_overload && max_concurrent_req > 0 && inflight >= max_concurrent_req) {
                 set_retry_after = true;
                 err_reply = unavailable_reply_locked(true);
@@ -696,24 +696,24 @@ struct HttpServer::Impl {
                 ++inflight;
                 return ApiLease(this, active_api);
               }
-            } else if (!has_cat || want.empty()) {
-              err_reply = unavailable_reply_locked(false);
-            } else if (!in_cat) {
-              err_reply = model_not_found_reply(raw_model);
-            } else if (!swap_fn) {
-              if (active_api) {
-                if (!exempt_overload && max_concurrent_req > 0 && inflight >= max_concurrent_req) {
-                  set_retry_after = true;
-                  err_reply = unavailable_reply_locked(true);
-                } else {
-                  ++inflight;
-                  return ApiLease(this, active_api);
-                }
-              } else {
+            } else if (active_api == nullptr) {
+              if (!has_cat || want.empty()) {
                 err_reply = unavailable_reply_locked(false);
+              } else if (!in_cat) {
+                err_reply = model_not_found_reply(raw_model);
+              } else if (!swap_fn) {
+                err_reply = unavailable_reply_locked(false);
+              } else {
+                need_swap = true;
               }
             } else {
-              need_swap = true;
+              // R4 P1-3: `active_api` is loaded AND caller explicitly requested a DIFFERENT non-empty `model`!
+              // NEVER silently execute `model:"B"` on active runtime `A` (even when catalog is empty)!
+              if (has_cat && in_cat && swap_fn) {
+                need_swap = true;
+              } else {
+                err_reply = model_not_found_reply(raw_model);
+              }
             }
           }
         }
@@ -785,7 +785,7 @@ struct HttpServer::Impl {
           std::lock_guard lk(state_mu);
           if (shutting_down) {
             err_reply = HttpReply{503, "application/json", R"({"error":{"message":"server is shutting down","type":"server_error"}})"};
-          } else if (active_api) {
+          } else if (active_api && (want.empty() || active_api->model_id() == want)) {
             if (!exempt_overload && max_concurrent_req > 0 && inflight >= max_concurrent_req) {
               set_retry_after = true;
               err_reply = unavailable_reply_locked(true);
@@ -793,6 +793,8 @@ struct HttpServer::Impl {
               ++inflight;
               return ApiLease(this, active_api);
             }
+          } else if (active_api) {
+            err_reply = model_not_found_reply(raw_model);
           }
         }
         if (err_reply.has_value()) {
@@ -1023,6 +1025,35 @@ struct HttpServer::Impl {
       if (!fn_copy) {
         reply(res, HttpReply{501, "application/json", R"({"error":{"message":"model hot-swap not enabled on this server","type":"invalid_request_error"}})"});
         return;
+      }
+      // R4 P1-5: Make plain `POST /v1/models/load {"model": active_id}` (with no swap override fields) idempotent
+      // without tearing down or re-running `swap_fn` when `active_id` is already loaded!
+      if (req.path == "/v1/models/load" && !active_id.empty()) {
+        try {
+          const auto lj = nlohmann::json::parse(req.body);
+          if (lj.is_object() && lj.contains("model") && lj["model"].is_string() &&
+              lj["model"].get<std::string>() == active_id) {
+            bool has_overrides = false;
+            for (const char* k : {"model_id", "kv", "drafter", "lora", "slots", "ctx"}) {
+              if (lj.contains(k) && !lj[k].is_null()) {
+                has_overrides = true;
+                break;
+              }
+            }
+            if (!has_overrides) {
+              nlohmann::ordered_json out = {
+                  {"status", "loaded"},
+                  {"loaded", true},
+                  {"model", active_id},
+                  {"already_loaded", true},
+              };
+              reply(res, HttpReply{200, "application/json",
+                                   out.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)});
+              return;
+            }
+          }
+        } catch (...) {
+        }
       }
       // In Router Mode (`!catalog.empty()`), strictly restrict `/v1/models/load|swap` to known catalog IDs, the
       // active model, or the last published public ID (BX P0-5 + R3 P1-1), rejecting unknown models / arbitrary
