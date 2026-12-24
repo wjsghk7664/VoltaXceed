@@ -168,6 +168,7 @@ HardwareEnvelope envelope_from_probe(const vx::probe::Result& pr, int gpu_idx) {
     env.cc_major = g.cc_major;
     env.cc_minor = g.cc_minor;
     env.is_wddm = (g.driver_model == "WDDM");
+    env.is_unified = g.integrated || (g.cc_major == 12 && g.cc_minor == 1);
     env.vram_total_bytes = g.vram_total;
     env.vram_free_bytes = g.vram_free > 0 ? g.vram_free : static_cast<uint64_t>(g.vram_total * 0.94);
     const uint64_t nvml_free = query_nvml_physical_free_vram(g.pci_bus_id, g.index);

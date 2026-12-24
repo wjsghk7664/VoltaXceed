@@ -1518,6 +1518,8 @@ inline FitqSpScratchRegistry& fitq_sp_scratch_registry() {
   return reg;
 }
 
+inline int current_device_cc_major();
+
 inline VoltaSplitKScratch alloc_volta_splitk_for_entry(FitqSpStreamScratchEntry& e, cudaStream_t s,
                                                        bool large_splitk) {
   if (e.sk.d_ws && e.sk.d_cnt) return e.sk;

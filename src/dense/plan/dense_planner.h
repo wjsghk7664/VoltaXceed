@@ -93,6 +93,7 @@ struct HardwareEnvelope {
   int cc_major = 8;
   int cc_minor = 6;
   bool is_wddm = true;
+  bool is_unified = false;  // Unified-memory GPU (e.g. DGX Spark GB10 sm_121a)
   uint64_t vram_total_bytes = 12ull * 1024 * 1024 * 1024;
   uint64_t vram_free_bytes = 11500ull * 1024 * 1024;
   uint64_t host_ram_avail_bytes = 46ull * 1024 * 1024 * 1024;
