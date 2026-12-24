@@ -49,15 +49,23 @@ struct VisionGridGeometry {
 // Decode RFC 4648 base64 string (ignores ASCII whitespace).
 std::vector<uint8_t> base64_decode(std::string_view b64);
 
+// Encode raw bytes into standard RFC 4648 base64 string.
+std::string base64_encode(std::span<const uint8_t> bytes);
+
+// Deterministic offline SSRF IP classifier: returns `true` ONLY for public global unicast IPv4/IPv6 literals
+// (rejecting loopback, RFC1918, link-local / cloud metadata 169.254.0.0/16, CGNAT, multicast, reserved,
+// ULA, IPv4-mapped/compatible private, NAT64, 6to4 private, Teredo, etc.).
+bool is_public_unicast_ip_literal(std::string_view ip_str);
+
 // Decode PNG / JPEG / BMP / GIF / TGA / PNM bytes into packed RGB uint8.
 RgbImage decode_image_bytes(std::span<const uint8_t> bytes);
 
-// Fetch raw image bytes over HTTP/HTTPS (WinHTTP on Windows, `execvp("curl", ...)` without shell on Linux).
+// Fetch raw image bytes over HTTP/HTTPS with zero-TOCTOU SSRF protection (IP pinning, no proxy, validated redirects).
 std::vector<uint8_t> fetch_remote_image_bytes(std::string_view url, size_t max_bytes = 64ull * 1024 * 1024);
 
 // Load an image from:
 //   - "data:image/...;base64,<payload>" data URI
-//   - "http://..." or "https://..." remote URL (only when `allow_remote_urls == true`)
+//   - "http://..." or "https://..." remote URL (only when `allow_remote_urls == true`; zero-TOCTOU SSRF-hardened)
 //   - "file:///path/to/img.png" or local filesystem path (only when `allow_local_files == true`)
 RgbImage load_image_from_source(std::string_view src,
                                 bool allow_local_files = true,

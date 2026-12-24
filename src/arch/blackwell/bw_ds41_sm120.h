@@ -26,7 +26,8 @@ bool bw_ds41_try_fused_gate_up_swiglu_fp8(const __half* A,
                                           cudaStream_t stream);
 
 // Record `x_all` for Blackwell MXFP4 experts (skips Volta Q8/Q14 scratch quantization completely on sm_120a/121a!).
-bool bw_ds41_cache_prequant_x(const __half* x_all, int M, int dim, vx::ds41::DType expert_dtype);
+bool bw_ds41_cache_prequant_x(const __half* x_all, int M, int dim, vx::ds41::DType expert_dtype,
+                              bool skip_blackwell = false);
 
 // Single MXFP4_BLK32 expert (`w1 | w3 | w2`, 17 B / 32 elems, SplitHalf32):
 //   - n_tok < 16: 1-cycle cvt.rn.f16x2.e2m1x2 (0 Q8/Q14 quantize launches, FP16 activations)
@@ -34,17 +35,20 @@ bool bw_ds41_cache_prequant_x(const __half* x_all, int M, int dim, vx::ds41::DTy
 bool bw_ds41_try_moe_mxfp4_single(const __half* x_all, const int32_t* tok_ids, const float* tok_weights,
                                   int n_tok, const uint8_t* packed_slab, vx::ds41::DType expert_dtype,
                                   float* y_accum, float* scratch_inter,
-                                  int dim, int inter_dim, float swiglu_limit, cudaStream_t stream);
+                                  int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
+                                  bool skip_blackwell = false);
 
 bool bw_ds41_try_moe_mxfp4_prequant(const int32_t* tok_ids, const float* tok_weights,
                                     int n_tok, const uint8_t* packed_slab, vx::ds41::DType expert_dtype,
                                     float* y_accum, float* scratch_inter,
-                                    int dim, int inter_dim, float swiglu_limit, cudaStream_t stream);
+                                    int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
+                                    bool skip_blackwell = false);
 
 // Batched hot MXFP4_BLK32 experts (`HotExpertTask[]`) using 1-cycle e2m1x2 (<16) or 5th-gen m16n8k64 (>=16).
 bool bw_ds41_try_moe_mxfp4_batched(const __half* x_all, const int32_t* tok_ids, const float* tok_weights,
                                    const vx::ds41::kern::HotExpertTask* tasks_dev, int n_tasks, int max_n_tok,
                                    vx::ds41::DType expert_dtype, float* y_accum, float* scratch_inter,
-                                   int dim, int inter_dim, float swiglu_limit, cudaStream_t stream);
+                                   int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
+                                   bool skip_blackwell = false);
 
 }  // namespace vx::arch::blackwell

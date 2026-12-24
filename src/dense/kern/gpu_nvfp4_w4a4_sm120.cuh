@@ -20,12 +20,14 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <type_traits>
 
 #include "kern/arch_policy.cuh"
@@ -1233,7 +1235,10 @@ __global__ void __launch_bounds__(256, 2) k_nvfp4_w4a4_gemm_sm120(
         for (int j = 0; j < 4; ++j) {
           float sum = 0.0f;
           for (int s = 0; s < eff_sk; ++s) {
-            sum += d_split_partial[tile_base + static_cast<size_t>(s) * kTileElems + ridx * 256 + tid];
+            const float* src_p = d_split_partial + tile_base + static_cast<size_t>(s) * kTileElems + ridx * 256 + tid;
+            float v_cg;
+            asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(v_cg) : "l"(src_p));
+            sum += v_cg;
           }
           acc[mm][mn][j] = sum;
           ++ridx;
@@ -1638,13 +1643,23 @@ struct HwAdaptiveW4A4Caps {
   int gm_override = 0;    // 0=auto, >0=force group_m
 };
 
+inline bool stream_not_capturing(cudaStream_t st) {
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  return (cudaStreamGetCaptureInfo(st, &cap, nullptr) == cudaSuccess) &&
+         (cap == cudaStreamCaptureStatusNone);
+}
+
 inline HwAdaptiveW4A4Caps query_hw_adaptive_w4a4_caps() {
-  static bool valid[16] = {};
+  static std::atomic<bool> valid[16] = {};
   static HwAdaptiveW4A4Caps cached[16] = {};
+  static std::mutex mu;
   int dev = 0;
   (void)cudaGetDevice(&dev);
   const int slot = (dev >= 0 && dev < 16) ? dev : 0;
-  if (valid[slot]) return cached[slot];
+  if (valid[slot].load(std::memory_order_acquire)) return cached[slot];
+
+  std::lock_guard<std::mutex> lk(mu);
+  if (valid[slot].load(std::memory_order_relaxed)) return cached[slot];
 
   HwAdaptiveW4A4Caps c;
   int v = 0;
@@ -1662,7 +1677,7 @@ inline HwAdaptiveW4A4Caps query_hw_adaptive_w4a4_caps() {
     if (g > 0) c.gm_override = g;
   }
   cached[slot] = c;
-  valid[slot] = true;
+  valid[slot].store(true, std::memory_order_release);
   return cached[slot];
 }
 
@@ -1759,14 +1774,32 @@ inline bool launch_glu_quant_nvfp4_f16_sm120(
   const size_t smem_b = static_cast<size_t>(K) * sizeof(__half);
   bool use_smem = (smem_b <= 65536ull);
   if (use_smem && smem_b > 48000ull) {
-    const cudaError_t err = two_term
-        ? cudaFuncSetAttribute(k_glu_quant_nvfp4_f16_sm120<true, true>,
-                               cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_b))
-        : cudaFuncSetAttribute(k_glu_quant_nvfp4_f16_sm120<false, true>,
-                               cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_b));
-    if (err != cudaSuccess) {
-      (void)cudaGetLastError();
-      use_smem = false;
+    static std::atomic<int> smem_configured[16][2] = {};
+    static std::mutex attr_mu;
+    int dev = 0;
+    (void)cudaGetDevice(&dev);
+    const int d_slot = (dev >= 0 && dev < 16) ? dev : 0;
+    const int t_slot = two_term ? 1 : 0;
+    const int need_b = static_cast<int>(smem_b);
+    if (smem_configured[d_slot][t_slot].load(std::memory_order_acquire) < need_b) {
+      if (!stream_not_capturing(stream)) {
+        use_smem = false;
+      } else {
+        std::lock_guard<std::mutex> lk(attr_mu);
+        if (smem_configured[d_slot][t_slot].load(std::memory_order_relaxed) < need_b) {
+          const cudaError_t err = two_term
+              ? cudaFuncSetAttribute(k_glu_quant_nvfp4_f16_sm120<true, true>,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize, need_b)
+              : cudaFuncSetAttribute(k_glu_quant_nvfp4_f16_sm120<false, true>,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize, need_b);
+          if (err != cudaSuccess) {
+            (void)cudaGetLastError();
+            use_smem = false;
+          } else {
+            smem_configured[d_slot][t_slot].store(need_b, std::memory_order_release);
+          }
+        }
+      }
     }
   }
   if (two_term) {
@@ -1873,12 +1906,11 @@ struct W4A4SplitKScratch {
 };
 
 inline bool bxd_w4a4_splitk_enabled() {
-  static int cached = -1;
-  if (cached < 0) {
+  static const bool enabled = []() {
     const char* s = std::getenv("BXD_W4A4_SPLITK");
-    cached = (!s || std::atoi(s) != 0) ? 1 : 0;
-  }
-  return cached != 0;
+    return (!s || std::atoi(s) != 0);
+  }();
+  return enabled;
 }
 
 inline W4A4SplitKScratch get_w4a4_splitk_scratch(int dev, cudaStream_t stream) {
@@ -1888,6 +1920,8 @@ inline W4A4SplitKScratch get_w4a4_splitk_scratch(int dev, cudaStream_t stream) {
     W4A4SplitKScratch sc{};
   };
   static Slot table[16][4] = {};
+  static std::mutex table_mu;
+  std::lock_guard<std::mutex> lk(table_mu);
   const int d = (dev >= 0 && dev < 16) ? dev : 0;
   for (int i = 0; i < 4; ++i) {
     if (table[d][i].used && table[d][i].st == stream) return table[d][i].sc;
@@ -1897,8 +1931,7 @@ inline W4A4SplitKScratch get_w4a4_splitk_scratch(int dev, cudaStream_t stream) {
     if (!table[d][i].used) { free_idx = i; break; }
   }
   if (free_idx < 0) return W4A4SplitKScratch{};
-  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-  if (cudaStreamGetCaptureInfo(stream, &cap, nullptr) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+  if (!stream_not_capturing(stream)) {
     return W4A4SplitKScratch{};
   }
   size_t free_b = 0, total_b = 0;
@@ -1979,7 +2012,7 @@ inline bool launch_nvfp4_w4a4_gemm_sm120(
   // One-time empirical per-SKU micro-autotuner (~2-4 ms once on Layer 0):
   // Directly times Compact 2-CTA/SM (`128x128` / `64x128` S=2) vs Large 1-CTA/SM (`128x256` / `128x128` S=3 512t)
   // on the user's actual Blackwell GPU (5060 / 5060 Ti / 5070 / 5080 / 5090 / PRO 6000) and caches the winner!
-  static int8_t autotune_cache[8][2][3][2][2] = {};  // [dev&7][two_term][m_bucket][wide_n][deep_k]: 0=untuned, 1=large, 2=compact
+  static std::atomic<int8_t> autotune_cache[8][2][3][2][2] = {};  // [dev&7][two_term][m_bucket][wide_n][deep_k]: 0=untuned, 1=large, 2=compact
   int cur_dev = 0;
   (void)cudaGetDevice(&cur_dev);
   const int dev_slot = cur_dev & 7;
@@ -1987,12 +2020,8 @@ inline bool launch_nvfp4_w4a4_gemm_sm120(
   const int wide_n = (N >= 16384) ? 1 : 0;
   const int deep_k = (K >= 12288) ? 1 : 0;
   const int t_slot = two_term ? 1 : 0;
-  int8_t& cached_choice = autotune_cache[dev_slot][t_slot][m_bucket][wide_n][deep_k];
-
-  auto stream_not_capturing = [&](cudaStream_t st) -> bool {
-    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    return (cudaStreamGetCaptureInfo(st, &cap, nullptr) == cudaSuccess) && (cap == cudaStreamCaptureStatusNone);
-  };
+  std::atomic<int8_t>& cached_choice_ref = autotune_cache[dev_slot][t_slot][m_bucket][wide_n][deep_k];
+  int8_t cached_choice = cached_choice_ref.load(std::memory_order_relaxed);
 
   if (two_term) {
     if (!pre_quantized) {
@@ -2004,21 +2033,28 @@ inline bool launch_nvfp4_w4a4_gemm_sm120(
             d_x_f32, ldx_f32, M, K, bufs.a_scale2, bufs.a1_codes, bufs.a1_scales, bufs.a2_codes, bufs.a2_scales);
       }
     }
-    static int large_2t_ready[16] = {};  // 0=uninit, 1=ok, -1=fallback
+    static std::atomic<int> large_2t_ready[16] = {};  // 0=uninit, 1=ok, -1=fallback
+    static std::mutex large_2t_mu;
     const int r_slot = (cur_dev >= 0 && cur_dev < 16) ? cur_dev : 0;
-    if (large_2t_ready[r_slot] == 0 && (plan.use_large || plan.can_autotune)) {
-      constexpr int kSmem = static_cast<int>(sizeof(Nvfp4W4A4SmemLarge2T));
-      const cudaError_t e1 = cudaFuncSetAttribute(
-          k_nvfp4_w4a4_gemm_2t_128x128_s3_sm120<OutSegT>,
-          cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem);
-      (void)cudaFuncSetAttribute(
-          k_nvfp4_w4a4_gemm_2t_128x128_s3_sm120<OutSegT>,
-          cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-      if (e1 == cudaSuccess) {
-        large_2t_ready[r_slot] = 1;
-      } else {
-        (void)cudaGetLastError();
-        large_2t_ready[r_slot] = -1;
+    int ready_2t = large_2t_ready[r_slot].load(std::memory_order_acquire);
+    if (ready_2t == 0 && (plan.use_large || plan.can_autotune) && stream_not_capturing(stream)) {
+      std::lock_guard<std::mutex> lk(large_2t_mu);
+      ready_2t = large_2t_ready[r_slot].load(std::memory_order_relaxed);
+      if (ready_2t == 0) {
+        constexpr int kSmem = static_cast<int>(sizeof(Nvfp4W4A4SmemLarge2T));
+        const cudaError_t e1 = cudaFuncSetAttribute(
+            k_nvfp4_w4a4_gemm_2t_128x128_s3_sm120<OutSegT>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem);
+        (void)cudaFuncSetAttribute(
+            k_nvfp4_w4a4_gemm_2t_128x128_s3_sm120<OutSegT>,
+            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        if (e1 == cudaSuccess) {
+          ready_2t = 1;
+        } else {
+          (void)cudaGetLastError();
+          ready_2t = -1;
+        }
+        large_2t_ready[r_slot].store(ready_2t, std::memory_order_release);
       }
     }
     auto run_2t_large = [&]() {
@@ -2056,7 +2092,7 @@ inline bool launch_nvfp4_w4a4_gemm_sm120(
           d_weight_sp, N, K, bufs.a1_codes, bufs.a1_scales, bufs.a2_codes, bufs.a2_scales,
           bufs.a_scale2, M, bufs.a_scale_stride, plan.gm_compact, out_segs, accumulate);
     };
-    if (plan.can_autotune && large_2t_ready[r_slot] == 1 && !accumulate && cached_choice == 0 && stream_not_capturing(stream)) {
+    if (plan.can_autotune && ready_2t == 1 && !accumulate && cached_choice == 0 && stream_not_capturing(stream)) {
       cudaEvent_t ev0 = nullptr, ev1 = nullptr;
       if (cudaEventCreate(&ev0) == cudaSuccess && cudaEventCreate(&ev1) == cudaSuccess) {
         run_2t_compact();
@@ -2076,6 +2112,7 @@ inline bool launch_nvfp4_w4a4_gemm_sm120(
         (void)cudaEventElapsedTime(&ms_l, ev0, ev1);
 
         cached_choice = (ms_l < ms_c) ? 1 : 2;
+        cached_choice_ref.store(cached_choice, std::memory_order_relaxed);
         if (std::getenv("BXD_W4A4_VERBOSE")) {
           std::printf("[W4A4-AUTOTUNE] 2T M=%d N=%d K=%d: compact=%.3fms (gm=%d) vs large=%.3fms (gm=%d) -> %s\n",
                       M, N, K, ms_c, plan.gm_compact, ms_l, plan.gm_large, cached_choice == 1 ? "LARGE" : "COMPACT");
@@ -2087,7 +2124,7 @@ inline bool launch_nvfp4_w4a4_gemm_sm120(
       if (ev0) (void)cudaEventDestroy(ev0);
       if (ev1) (void)cudaEventDestroy(ev1);
     }
-    const bool run_large = (large_2t_ready[r_slot] == 1) &&
+    const bool run_large = (ready_2t == 1) &&
                            (plan.can_autotune && cached_choice != 0 ? (cached_choice == 1) : plan.use_large);
     if (run_large) run_2t_large();
     else run_2t_compact();
@@ -2101,21 +2138,28 @@ inline bool launch_nvfp4_w4a4_gemm_sm120(
             d_x_f32, ldx_f32, M, K, bufs.a_scale2, bufs.a1_codes, bufs.a1_scales, nullptr, nullptr);
       }
     }
-    static int large_1t_ready[16] = {};  // 0=uninit, 1=ok, -1=fallback
+    static std::atomic<int> large_1t_ready[16] = {};  // 0=uninit, 1=ok, -1=fallback
+    static std::mutex large_1t_mu;
     const int r_slot = (cur_dev >= 0 && cur_dev < 16) ? cur_dev : 0;
-    if (large_1t_ready[r_slot] == 0 && (plan.use_large || plan.can_autotune)) {
-      constexpr int kSmem = static_cast<int>(sizeof(Nvfp4W4A4SmemLarge1T));
-      const cudaError_t e1 = cudaFuncSetAttribute(
-          k_nvfp4_w4a4_gemm_1t_128x256_s3_sm120<OutSegT>,
-          cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem);
-      (void)cudaFuncSetAttribute(
-          k_nvfp4_w4a4_gemm_1t_128x256_s3_sm120<OutSegT>,
-          cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-      if (e1 == cudaSuccess) {
-        large_1t_ready[r_slot] = 1;
-      } else {
-        (void)cudaGetLastError();
-        large_1t_ready[r_slot] = -1;
+    int ready_1t = large_1t_ready[r_slot].load(std::memory_order_acquire);
+    if (ready_1t == 0 && (plan.use_large || plan.can_autotune) && stream_not_capturing(stream)) {
+      std::lock_guard<std::mutex> lk(large_1t_mu);
+      ready_1t = large_1t_ready[r_slot].load(std::memory_order_relaxed);
+      if (ready_1t == 0) {
+        constexpr int kSmem = static_cast<int>(sizeof(Nvfp4W4A4SmemLarge1T));
+        const cudaError_t e1 = cudaFuncSetAttribute(
+            k_nvfp4_w4a4_gemm_1t_128x256_s3_sm120<OutSegT>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem);
+        (void)cudaFuncSetAttribute(
+            k_nvfp4_w4a4_gemm_1t_128x256_s3_sm120<OutSegT>,
+            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        if (e1 == cudaSuccess) {
+          ready_1t = 1;
+        } else {
+          (void)cudaGetLastError();
+          ready_1t = -1;
+        }
+        large_1t_ready[r_slot].store(ready_1t, std::memory_order_release);
       }
     }
     auto run_1t_large = [&]() {
@@ -2151,7 +2195,7 @@ inline bool launch_nvfp4_w4a4_gemm_sm120(
           d_weight_sp, N, K, bufs.a1_codes, bufs.a1_scales, nullptr, nullptr,
           bufs.a_scale2, M, bufs.a_scale_stride, plan.gm_compact, out_segs, accumulate);
     };
-    if (plan.can_autotune && large_1t_ready[r_slot] == 1 && !accumulate && cached_choice == 0 && stream_not_capturing(stream)) {
+    if (plan.can_autotune && ready_1t == 1 && !accumulate && cached_choice == 0 && stream_not_capturing(stream)) {
       cudaEvent_t ev0 = nullptr, ev1 = nullptr;
       if (cudaEventCreate(&ev0) == cudaSuccess && cudaEventCreate(&ev1) == cudaSuccess) {
         run_1t_compact();
@@ -2171,6 +2215,7 @@ inline bool launch_nvfp4_w4a4_gemm_sm120(
         (void)cudaEventElapsedTime(&ms_l, ev0, ev1);
 
         cached_choice = (ms_l < ms_c) ? 1 : 2;
+        cached_choice_ref.store(cached_choice, std::memory_order_relaxed);
         if (std::getenv("BXD_W4A4_VERBOSE")) {
           std::printf("[W4A4-AUTOTUNE] 1T M=%d N=%d K=%d: compact=%.3fms (gm=%d) vs large=%.3fms (gm=%d) -> %s\n",
                       M, N, K, ms_c, plan.gm_compact, ms_l, plan.gm_large, cached_choice == 1 ? "LARGE" : "COMPACT");
@@ -2182,7 +2227,7 @@ inline bool launch_nvfp4_w4a4_gemm_sm120(
       if (ev0) (void)cudaEventDestroy(ev0);
       if (ev1) (void)cudaEventDestroy(ev1);
     }
-    const bool run_large = (large_1t_ready[r_slot] == 1) &&
+    const bool run_large = (ready_1t == 1) &&
                            (plan.can_autotune && cached_choice != 0 ? (cached_choice == 1) : plan.use_large);
     if (run_large) run_1t_large();
     else run_1t_compact();

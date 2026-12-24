@@ -283,7 +283,8 @@ bool launch_moe_expert_sm70(const __half* x_all, const int32_t* tok_ids, const f
                             int layer_M, bool strict_lossless);
 
 bool launch_moe_prequant_x_sm70(const __half* x_all, int M, int dim, DType expert_dtype, cudaStream_t stream,
-                                int vtq_prefill_f16_override, bool strict_lossless, bool need_f16_scratch);
+                                int vtq_prefill_f16_override, bool strict_lossless, bool need_f16_scratch,
+                                bool skip_blackwell = false);
 
 bool launch_moe_expert_prequant_sm70(const int32_t* tok_ids, const float* tok_weights,
                                      int n_tok, const uint8_t* packed_slab, DType expert_dtype,

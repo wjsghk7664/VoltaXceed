@@ -3978,30 +3978,54 @@ void DFlashDrafter::propose_chained_continuation(int32_t root_token,
     }
     if (entry) {
       if (entry->exec) {
-        AXD_DF_CK(cudaGraphLaunch(entry->exec, impl_->stream));
-        launched_graph = true;
+        const cudaError_t lerr = cudaGraphLaunch(entry->exec, impl_->stream);
+        if (lerr == cudaSuccess) {
+          launched_graph = true;
+        } else {
+          if (lerr != cudaErrorMemoryAllocation) AXD_DF_CK(lerr);
+          (void)cudaGetLastError();
+          AXD_DF_CK(cudaStreamSynchronize(impl_->stream));
+          impl_->clear_propose_graphs();
+          impl_->cuda_graph_disabled = true;
+        }
       } else if (entry->seen == 0) {
         entry->seen = 1;
         emit_chain_gpu();
         launched_graph = true;
       } else {
+        cudaError_t launch_err = cudaSuccess;
         cudaGraph_t graph = nullptr;
-        if (cudaStreamBeginCapture(impl_->stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-          emit_chain_gpu();
-          if (cudaStreamEndCapture(impl_->stream, &graph) == cudaSuccess && graph != nullptr) {
-            cudaGraphExec_t exec = nullptr;
-            if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess && exec != nullptr) {
-              entry->exec = exec;
-              (void)cudaGraphDestroy(graph);
-              AXD_DF_CK(cudaGraphLaunch(entry->exec, impl_->stream));
-              launched_graph = true;
-            } else {
+        {
+          vx::gpu::ScopedStreamCapture cap(impl_->stream);
+          if (cap.active) {
+            emit_chain_gpu();
+            const cudaError_t cap_end = cap.end(&graph);
+            if (cap_end == cudaSuccess && graph != nullptr) {
+              cudaGraphExec_t exec = nullptr;
+              if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess && exec != nullptr) {
+                (void)cudaGraphDestroy(graph);
+                launch_err = cudaGraphLaunch(exec, impl_->stream);
+                if (launch_err == cudaSuccess) {
+                  entry->exec = exec;
+                  launched_graph = true;
+                } else {
+                  (void)cudaGraphExecDestroy(exec);
+                }
+              } else {
+                (void)cudaGraphDestroy(graph);
+              }
+            } else if (graph != nullptr) {
               (void)cudaGraphDestroy(graph);
             }
           }
         }
         if (!launched_graph) {
+          if (launch_err != cudaSuccess && launch_err != cudaErrorMemoryAllocation) {
+            AXD_DF_CK(launch_err);
+          }
           (void)cudaGetLastError();
+          AXD_DF_CK(cudaStreamSynchronize(impl_->stream));
+          impl_->clear_propose_graphs();
           impl_->cuda_graph_disabled = true;
         }
       }

@@ -22,7 +22,7 @@ inline constexpr const char* kTc2FmtLabels[kNumTc2Fmts] = {
 };
 
 inline constexpr uint64_t kTc2StaticDeviceBytes =
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) && !defined(CX_ARCH_PACK_VOLTA)
     static_cast<uint64_t>(kTc2Slots) * (sizeof(float) * (16 * 32768) + sizeof(unsigned) * 4096);
 #else
     static_cast<uint64_t>(kTc2Slots) * (sizeof(float) * (8 * 12288) + sizeof(unsigned) * 192) +
@@ -118,7 +118,13 @@ bool try_launch_r16(int type, const GemvArgs& a, int R, const EpCombine& ep, cud
 bool try_launch_head_argmax(int type, const GemvArgs& a, int R, float* am_v, int32_t* am_i, int max_parts, int* out_parts, cudaStream_t st);
 }  // namespace tc2_16816
 
+namespace tc2v3 {
+void ws_ptrs(int slot, float*& ws, unsigned*& cnt);
+}  // namespace tc2v3
+
 namespace tc2x {
+bool tx_is_sm70();
+bool tx_has_tc();
 bool tx_on();
 bool l2_txq_on();
 bool tx_winner(int type, int K, int M, int R);

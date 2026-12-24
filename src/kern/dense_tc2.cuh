@@ -318,7 +318,7 @@ template <> struct Tc2Ok<T_Q6_K> { static constexpr bool value = true; };
 // split scratch: per stream slot (launches on one stream are ordered; different streams get different slots).
 // Counters are zero at module load and reset by the last block of a tile.
 inline constexpr int kTc2WsFloats = 8 * 12288, kTc2MaxTiles = 192;
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) && !defined(CX_ARCH_PACK_VOLTA)
 __device__ float g_tc2_ws[1][1];
 __device__ unsigned g_tc2_cnt[1][1];
 #else
@@ -644,7 +644,7 @@ void tc2_release_slot(int dev, cudaStream_t st) noexcept {
 // per shape must come before graph capture) and the resident blocks per SM at that size
 template <int F, int NP, class EP, int PROBE = 0>
 inline int tc2_prepare(size_t smem) {
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) && !defined(CX_ARCH_PACK_VOLTA)
   (void)smem;
   return 1;
 #else
@@ -671,7 +671,7 @@ inline int tc2_prepare(size_t smem) {
 }
 template <int F, class EP = EpStore, int PROBE = 0>
 inline void tc2_launch_f(const GemvArgs& a, int T, cudaStream_t st, const EP& ep = EP{}) {
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) && !defined(CX_ARCH_PACK_VOLTA)
   (void)a; (void)T; (void)st; (void)ep;
 #else
   if constexpr (Tc2Ok<F>::value) {

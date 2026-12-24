@@ -151,15 +151,18 @@ inline int tc2_dispatch_variant(int type, const GemvArgs& one, int R) {
   if (st.tuned_mask & (1u << static_cast<unsigned>(fi))) {
     const uint8_t w = st.win_fmt[fi][sc][b];
     if (w == 3) return tc2_16816::supported(type, one, R) ? 3 : 0;
-#if !defined(CX_ARCH_PACK_AMPERE)
+#if !defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_VOLTA)
     if (w == 2) return (type == T_Q6_K && tc2v3::tc2_supported(type, one, R)) ? 2 : 0;
     if (w == 1) return (type == T_Q6_K && tc2_dispatch_safe(type, one, R)) ? 1 : 0;
 #endif
     return 0;
   }
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) && !defined(CX_ARCH_PACK_VOLTA)
   return 0;
 #else
+#if defined(CX_ARCH_PACK_AMPERE)
+  if (st.cc_major != 7 || st.cc_minor != 0) return 0;
+#endif
   if (type != T_Q6_K) return 0;
   if (st.active) {
     const uint8_t w = st.win[sc][b];
@@ -764,11 +767,19 @@ void tc2_maybe_autotune(cudaStream_t st, Registry* reg, const CardKey* card, uin
           }
         };
 
-#if !defined(CX_ARCH_PACK_AMPERE)
-        if (fmt == T_Q6_K && tc2_supported(T_Q6_K, vK, vM) && tc2_np_fits(vK, vM, Tc2<T_Q6_K>::QK, T > 4 ? 2 : 1)) {
+#if !defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_VOLTA)
+        if (
+#if defined(CX_ARCH_PACK_AMPERE)
+            cc == 70 &&
+#endif
+            fmt == T_Q6_K && tc2_supported(T_Q6_K, vK, vM) && tc2_np_fits(vK, vM, Tc2<T_Q6_K>::QK, T > 4 ? 2 : 1)) {
           check_cand(1, [&] { launch_tc2_ep(T_Q6_K, va, T, EpStore{}, st); });
         }
-        if (fmt == T_Q6_K && T <= 4 && tc2v3::tc2_supported(T_Q6_K, va, T)) {
+        if (
+#if defined(CX_ARCH_PACK_AMPERE)
+            cc == 70 &&
+#endif
+            fmt == T_Q6_K && T <= 4 && tc2v3::tc2_supported(T_Q6_K, va, T)) {
           check_cand(2, [&] { tc2v3::launch_tc2_ep(T_Q6_K, va, T, EpStore{}, st); });
         }
 #endif
@@ -803,12 +814,20 @@ void tc2_maybe_autotune(cudaStream_t st, Registry* reg, const CardKey* card, uin
         launch_gemv2_ep(fmt, a, T, EpStore{}, st);
         cands[b][n_cands[b]++].code = 0;
 
-#if !defined(CX_ARCH_PACK_AMPERE)
-        if (valid_code[b][1] && fmt == T_Q6_K && tc2_supported(T_Q6_K, K, M) && tc2_np_fits(K, M, Tc2<T_Q6_K>::QK, T > 4 ? 2 : 1)) {
+#if !defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_VOLTA)
+        if (
+#if defined(CX_ARCH_PACK_AMPERE)
+            cc == 70 &&
+#endif
+            valid_code[b][1] && fmt == T_Q6_K && tc2_supported(T_Q6_K, K, M) && tc2_np_fits(K, M, Tc2<T_Q6_K>::QK, T > 4 ? 2 : 1)) {
           launch_tc2_ep(T_Q6_K, a, T, EpStore{}, st);
           cands[b][n_cands[b]++].code = 1;
         }
-        if (valid_code[b][2] && fmt == T_Q6_K && T <= 4 && tc2v3::tc2_supported(T_Q6_K, a, T)) {
+        if (
+#if defined(CX_ARCH_PACK_AMPERE)
+            cc == 70 &&
+#endif
+            valid_code[b][2] && fmt == T_Q6_K && T <= 4 && tc2v3::tc2_supported(T_Q6_K, a, T)) {
           tc2v3::launch_tc2_ep(T_Q6_K, a, T, EpStore{}, st);
           cands[b][n_cands[b]++].code = 2;
         }

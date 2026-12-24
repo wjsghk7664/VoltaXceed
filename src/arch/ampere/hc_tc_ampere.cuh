@@ -67,7 +67,7 @@ inline bool is_ampere(int dev = -1) {
 
 }  // namespace vx::arch::ampere
 
-namespace vx::kern::dense::p15 {
+namespace vx::kern::dense::p15::ampere {
 
 inline bool hc_q8s_on() {
   static const int env = [] {
@@ -99,58 +99,14 @@ inline bool fused_rp_on() {
   return vx::arch::ampere::device_cc_code() >= 80;
 }
 
-inline constexpr int kQ8sDownRowBytes = 40 * 272;
-inline constexpr int kQ8sUpRowBytes = 352;
-inline constexpr int q8s_down_row_bytes(int K) { return (K / 256) * 272; }
-inline constexpr int q8s_up_row_bytes(int K) {
-  return (K == 256) ? 272 : (((K + (K / 32) * 2) + 15) & ~15);
-}
-inline constexpr int kQ8sSlots = kTc2Slots;  // 6 multi-stream slots
-
-inline void pack_q8_to_q8s_down(const uint8_t* q8, uint8_t* q8s, int M, int K) {
-  const int nsb = K / 256;
-  const size_t rb = static_cast<size_t>(nsb) * 272;
-  for (int r = 0; r < M; ++r) {
-    const uint8_t* srow = q8 + static_cast<size_t>(r) * rb;
-    uint8_t* drow = q8s + static_cast<size_t>(r) * rb;
-    for (int sb = 0; sb < nsb; ++sb) {
-      const uint8_t* sp = srow + static_cast<size_t>(sb) * 272;
-      uint8_t* dp = drow + static_cast<size_t>(sb) * 272;
-      for (int b = 0; b < 8; ++b) {
-        const uint8_t* blk = sp + b * 34;
-        std::memcpy(dp + 256 + b * 2, blk, 2);
-        std::memcpy(dp + b * 32, blk + 2, 32);
-      }
-    }
-  }
-}
-
-inline void pack_q8_to_q8s_up(const uint8_t* q8, uint8_t* q8s, int M, int K) {
-  const int nb = K / 32;
-  const size_t srb = static_cast<size_t>(nb) * 34;
-  const size_t drb = static_cast<size_t>(q8s_up_row_bytes(K));
-  for (int r = 0; r < M; ++r) {
-    const uint8_t* sp = q8 + static_cast<size_t>(r) * srb;
-    uint8_t* dp = q8s + static_cast<size_t>(r) * drb;
-    for (int b = 0; b < nb; ++b) {
-      const uint8_t* blk = sp + b * 34;
-      std::memcpy(dp + static_cast<size_t>(K) + b * 2, blk, 2);
-      std::memcpy(dp + b * 32, blk + 2, 32);
-    }
-    if (drb > srb) std::memset(dp + srb, 0, drb - srb);
-  }
-}
-
 // =================================================================================================
 // Native Ampere (sm_80+) 16B-Aligned Split-Q8_0 (Q8S) Fused Hyper-Connections (HC=4, H=2048/2560)
 //   - R=1:     Zero-Split-K, zero-atomic full-warp 256B coalesced down + up_mix (rel-L2 ~5e-7, 0 spill).
 //   - R=2..16: 1-pass native mma.m16n8k16.f32.f16.f16.f32 2-limb (hi+lo) with SMEM-staged B & coalesced
 //              uint2 Q8S weight loads (rel-L2 ~4-9e-7, 0 spill, 6-12x faster than scalar Q8_0!).
 //   - Also compatible with multi-GPU fused allreduce_inject_ss4 (pre_ss=true -> skips hc_ss4_hyp4s).
+//   - Shared Q8S packers and g_q8s_ss4 / g_q8s_ss4_ffn live in parent vx::kern::dense::p15.
 // =================================================================================================
-inline constexpr int kQ8sSs4MaxRows = vx::multi::kSs4MaxRows;
-__device__ float g_q8s_ss4[kQ8sSlots][kQ8sSs4MaxRows * 4 * 10];
-static __device__ float g_q8s_ss4_ffn[kQ8sSlots][kQ8sSs4MaxRows * 4 * 10];
 static __device__ float g_q8s_ws[kQ8sSlots][40 * 16 * 320];
 static __device__ unsigned g_q8s_cnt[kQ8sSlots][8];
 // Parallel 8-way K-split workspace for HC inject rows (eliminates 4-CTA tail straggler across R=2..16).
@@ -163,40 +119,6 @@ static __device__ uint4 g_q8s_xq[kQ8sSlots][320 * 4];
 static __device__ unsigned g_hc_bar_cnt[kQ8sSlots];
 static __device__ unsigned g_hc_bar_phase[kQ8sSlots];
 static __device__ float2 g_q8s_xd[kQ8sSlots][320];
-
-inline float* hc_q8s_ffn_ss4_ptr(int slot) {
-  int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 || slot < 0 || slot >= kQ8sSlots) return nullptr;
-  static std::atomic<uintptr_t> s_base[64] = {};
-  uintptr_t base = s_base[dev].load(std::memory_order_relaxed);
-  if (!base) {
-    void* p = nullptr;
-    if (cudaGetSymbolAddress(&p, g_q8s_ss4_ffn) != cudaSuccess || !p) {
-      (void)cudaGetLastError();
-      return nullptr;
-    }
-    base = reinterpret_cast<uintptr_t>(p);
-    s_base[dev].store(base, std::memory_order_relaxed);
-  }
-  return reinterpret_cast<float*>(base) + static_cast<size_t>(slot) * (kQ8sSs4MaxRows * 4 * 10);
-}
-
-inline float* hc_q8s_ss4_ptr(int slot) {
-  int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 || slot < 0 || slot >= kQ8sSlots) return nullptr;
-  static std::atomic<uintptr_t> s_base[64] = {};
-  uintptr_t base = s_base[dev].load(std::memory_order_relaxed);
-  if (!base) {
-    void* p = nullptr;
-    if (cudaGetSymbolAddress(&p, g_q8s_ss4) != cudaSuccess || !p) {
-      (void)cudaGetLastError();
-      return nullptr;
-    }
-    base = reinterpret_cast<uintptr_t>(p);
-    s_base[dev].store(base, std::memory_order_relaxed);
-  }
-  return reinterpret_cast<float*>(base) + static_cast<size_t>(slot) * (kQ8sSs4MaxRows * 4 * 10);
-}
 
 inline bool hc_q8s_r1_dp4a_on() {
   static const bool on = [] {
@@ -2485,19 +2407,14 @@ inline constexpr bool l1x_try_launch(int, const GemvArgs&, int, cudaStream_t) { 
 inline constexpr bool try_launch_router_f16_hilo(int, const GemvArgs&, int, cudaStream_t) { return false; }
 inline void init_device() {}
 
-}  // namespace vx::kern::dense::p15
+}  // namespace vx::kern::dense::p15::ampere
 
-namespace vx::kern::dense::hc_tc {
+namespace vx::kern::dense::hc_tc::ampere {
 
-inline constexpr int kSlots = kTc2Slots;
 inline constexpr int kBf16MaxTiles = 64;   // covers M <= 1024 (router 512+1 / 256+1, shared expert 640 / 512)
 inline constexpr int kBf16MaxSplits = 8;
 inline constexpr int kBf16MaxR = 16;
 inline constexpr int kBf16WsFloats = kBf16MaxTiles * kBf16MaxSplits * 16 * kBf16MaxR;
-
-// Placeholder device symbols so multi-GPU fused kernels compile cleanly; never written when hc_tc_fp16_on() == false.
-__device__ __half g_hc_xnh[1][1];
-__device__ float g_hc_xnscl[1][1];
 
 // Static Split-K reduction workspace for native Ampere BF16 TC router/GEMM (6 slots x 512 KiB = 3 MiB).
 static __device__ float g_bf16_ws[kSlots][kBf16WsFloats];
@@ -2755,4 +2672,4 @@ inline void launch_hc_tc(
     const float*, int, float*, int, cudaStream_t,
     bool = false) {}
 
-}  // namespace vx::kern::dense::hc_tc
+}  // namespace vx::kern::dense::hc_tc::ampere

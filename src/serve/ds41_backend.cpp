@@ -2,26 +2,6 @@
 
 #include "core/error.h"
 
-#if !defined(__linux__) || !defined(__x86_64__)
-
-namespace vx::serve {
-
-std::unique_ptr<Backend> make_ds41_backend(
-    const std::string& model_path,
-    const std::vector<int32_t>& eos_tokens,
-    const std::map<std::string, std::string>& opt,
-    std::string& notes) {
-  (void)model_path;
-  (void)eos_tokens;
-  (void)opt;
-  (void)notes;
-  fail("DeepSeek-V4.1 Volta (sm_70) GPU backend requires Linux x86_64");
-}
-
-}  // namespace vx::serve
-
-#else
-
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -40,9 +20,13 @@ std::unique_ptr<Backend> make_ds41_backend(
 #include <string_view>
 #include <unordered_map>
 
+#define STB_IMAGE_STATIC
 #define STBI_NO_STDIO
 #define STB_IMAGE_IMPLEMENTATION
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4100 4244 4267 4456 4505 4701 4702)
+#elif defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
 #pragma GCC diagnostic ignored "-Wsign-compare"
@@ -55,7 +39,9 @@ std::unique_ptr<Backend> make_ds41_backend(
 #endif
 #endif
 #include "stb/stb_image.h"
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#elif defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic pop
 #endif
 
@@ -3235,5 +3221,3 @@ std::unique_ptr<Backend> make_ds41_backend(
 }
 
 }  // namespace vx::serve
-
-#endif  // defined(__linux__) && defined(__x86_64__)

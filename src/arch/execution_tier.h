@@ -16,6 +16,7 @@ namespace vx::arch {
 enum class ExecutionTier {
   NativeSpecialized = 0,
   PortableCompat = 1,
+  Unsupported = 2,
 };
 
 enum class ModelFamily {
@@ -121,16 +122,21 @@ inline SupportStatus query_model_support(ModelFamily family, int cc_major, int c
               "Portable CUDA fallback execution (native specialization available on Ampere sm_80/86 & Ada sm_89)"};
 
     case ModelFamily::DeepSeekV41:
+#if !defined(CX_ENABLE_DS41)
+      return {ExecutionTier::Unsupported, "unsupported",
+              "DeepSeek-V4.1 backend disabled in this build (CX_ENABLE_DS41=OFF)"};
+#else
       if (has_blackwell_sm12x) {
         return {ExecutionTier::NativeSpecialized, "native_specialized",
                 "Blackwell sm_120a/121a 5th-gen MXFP4/NVFP4 & Full-Rate MXFP8 CED MoE specialized"};
       }
-      if (is_volta_sm) {
+      if (has_volta) {
         return {ExecutionTier::NativeSpecialized, "native_specialized",
                 "Volta sm_70 native HMMA.884 Register-FP8/MXFP4 & Zero-Serial specialized"};
       }
       return {ExecutionTier::PortableCompat, "portable_compat",
               "Portable CUDA fallback execution (native specialization available on Volta sm_70 & Blackwell sm_120a/121a)"};
+#endif
   }
   return {};
 }

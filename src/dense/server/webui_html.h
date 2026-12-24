@@ -1263,7 +1263,9 @@ function buildMsgNode(msg, idx){
   d.className = "msg " + msg.role;
   const head = document.createElement("div");
   head.className = "msg-head";
-  head.innerHTML = `<span>${msg.role === "user" ? (lang==="ko"?"사용자":"User") : (msg.model || serverInfo.model)}</span>`;
+  const headLabel = document.createElement("span");
+  headLabel.textContent = msg.role === "user" ? (lang==="ko"?"사용자":"User") : (msg.model || serverInfo.model || "");
+  head.appendChild(headLabel);
   const acts = document.createElement("div");
   acts.className = "msg-actions";
   const cpBtn = document.createElement("button");

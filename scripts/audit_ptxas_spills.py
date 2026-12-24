@@ -417,6 +417,16 @@ def format_summary(
     return "\n".join(lines)
 
 
+def read_log_text(path: Path) -> str:
+    """Read a build log file, auto-detecting UTF-16LE/BE (PowerShell `>`) and UTF-8 BOMs."""
+    raw = path.read_bytes()
+    if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
+        return raw.decode("utf-16", errors="replace")
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig", errors="replace")
+    return raw.decode("utf-8", errors="replace")
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Audit nvcc -Xptxas=-v logs for spills and register ceilings.")
     ap.add_argument("log_files", nargs="+", type=Path, help="Build log file(s) containing ptxas -v output (or '-' for stdin).")
@@ -438,7 +448,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if str(lf) == "-":
             all_lines.extend(sys.stdin.read().splitlines())
         else:
-            all_lines.extend(lf.read_text(encoding="utf-8", errors="replace").splitlines())
+            all_lines.extend(read_log_text(lf).splitlines())
 
     raw_records = parse_ptxas_log_raw(all_lines)
     records = merge_ptxas_records(raw_records)

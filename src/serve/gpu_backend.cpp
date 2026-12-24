@@ -2339,6 +2339,7 @@ class GpuBackend final : public Backend {
     info_.radix_cache = paged_ckpt_ok && snaps_allowed;
     info_.snapshots = (pp ? paged_ckpt_ok : eng::can_snapshot(*se_)) && snaps_allowed;
     info_.snapshots_survive_sleep = (!pp && info_.snapshots);
+    info_.logprobs = true;
     const auto env_gdn_fp16_off = []() -> bool {
       if (const char* s = std::getenv("VX_GDN_STATE_FP16"); s && *s) {
         const std::string_view v(s);

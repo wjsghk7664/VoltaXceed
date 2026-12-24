@@ -27,9 +27,11 @@
 #endif
 
 #include "core/error.h"
+#include "gpu/device_ctx.cuh"
 #include "kern/fitq_sp.cuh"
 #include "kern/gpu_dense_ops.cuh"
 #include "kern/gpu_fitq_sm86.cuh"
+#include "kern/gpu_nvfp4_sm120.cuh"
 #include "kern/gpu_tp2_nvlink.cuh"
 #include "kern/gpu_vtq_sm70.cuh"
 #include "dense/multi/collective_policy.h"
@@ -39,6 +41,7 @@
 #include "probe/probe.h"
 #include "quant/dequant.h"
 #include "quant/fitq.h"
+#include "quant/nvfp4.h"
 #include "quant/vtq.h"
 
 namespace axd::engine {
@@ -87,6 +90,14 @@ inline float* upload_raw_as_fp32(const ref::RawTensor& t) {
 inline constexpr int kKvFmtFp16 = 0;
 inline constexpr int kKvFmtInt8 = 1;
 inline constexpr int kKvFmtQ4Fwht = 2;
+
+static __global__ void __launch_bounds__(256) k_tp2_scale_f32_inplace(
+    float* __restrict__ d_x, int total, float scale) {
+  const int idx = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+  if (idx < total) {
+    d_x[idx] *= scale;
+  }
+}
 
 // Unified physical token index helper for SWA ring, contiguous Global KV, and Paged Global KV (`page_size = 16`).
 __device__ __forceinline__ size_t kv_phys_token_idx(
@@ -1297,6 +1308,9 @@ uint8_t* upload_fitq_sp_concat(uint32_t type,
   } else if (is_vtq_type(type) && (ncols % 128 == 0)) {
     kern::vtq_gpu::pack_vtq_concat_qp(type, segs, src_rb, host_buf.data(), ncols / 128);
     out_is_sp = true;
+  } else if (vx::quant::nvfp4::is_nvfp4(static_cast<int>(type)) && (ncols % 64 == 0)) {
+    kern::nvfp4_gpu::pack_nvfp4_concat_sp(segs, src_rb, host_buf.data(), ncols / 64);
+    out_is_sp = true;
   } else {
     size_t off = 0;
     for (const auto& sg : segs) {
@@ -1777,6 +1791,8 @@ struct GgufTpState {
     int qkvg_rows_local = 0;
     bool qkvg_is_sp = false;
     bool wo_is_sp = false;
+    float qkvg_scale2[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    float wo_scale2 = 1.0f;
     uint8_t* d_qkvg = nullptr;
     uint8_t* d_wo = nullptr;
 
@@ -1794,6 +1810,9 @@ struct GgufTpState {
     size_t rb_down_local = 0;
     bool gu_is_sp = false;
     bool down_is_sp = false;
+    float gate_scale2 = 1.0f;
+    float up_scale2 = 1.0f;
+    float down_scale2 = 1.0f;
     uint8_t* d_gate_up = nullptr;
     uint8_t* d_down = nullptr;
 
@@ -2534,6 +2553,7 @@ struct GgufTpState {
       // Output norm & vocab-sharded LM head (`Rank 0` keeps full head when needed for single-GPU DFlash sharing!)
       rs.d_output_norm = upload_fp32_slice(rw.output_norm);
       rs.head_type = rw.output_head.type;
+      rs.head_scale2 = rw.output_head.scale2;
       rs.head_rb = rw.output_head.row_bytes();
       vocab_shard(r, rs.head_vocab_off, rs.head_local_rows);
       rs.head_alloc_rows = (r == 0 && keep_r0_full_head) ? spec.n_vocab : rs.head_local_rows;
@@ -2599,7 +2619,7 @@ struct GgufTpState {
         }
 
         const uint32_t ft = lw.ffn_gate.type;
-        const int ffn_unit = is_trellis128_type(ft) ? 128 : 32;
+        const int ffn_unit = is_trellis128_type(ft) ? 128 : (vx::quant::nvfp4::is_nvfp4(static_cast<int>(ft)) ? 64 : 32);
         const int tot_blks = ls.n_ff / ffn_unit;
         const int fb0 = (r * tot_blks) / world;
         const int fb1 = ((r + 1) * tot_blks) / world;
@@ -2653,18 +2673,24 @@ struct GgufTpState {
         rt.rb_qkv_in = lw.wq.row_bytes();
         {
           std::vector<std::pair<const uint8_t*, int>> qkvg_segs;
+          int s2i = 0;
           qkvg_segs.emplace_back(lw.wq.ptr() + static_cast<size_t>(q_off) * rt.rb_qkv_in, rt.q_local);
+          rt.qkvg_scale2[s2i++] = lw.wq.scale2;
           qkvg_segs.emplace_back(lw.wk.ptr() + static_cast<size_t>(kv_off) * rt.rb_qkv_in, rt.kv_local);
+          rt.qkvg_scale2[s2i++] = lw.wk.scale2;
           if (!ls.k_eq_v) {
             qkvg_segs.emplace_back(lw.wv.ptr() + static_cast<size_t>(kv_off) * rt.rb_qkv_in, rt.kv_local);
+            rt.qkvg_scale2[s2i++] = lw.wv.scale2;
           }
           if (ls.has_attn_gate && lw.wgate.ptr()) {
             qkvg_segs.emplace_back(lw.wgate.ptr() + static_cast<size_t>(q_off) * rt.rb_qkv_in, rt.q_local);
+            rt.qkvg_scale2[s2i++] = lw.wgate.scale2;
           }
           rt.qkvg_rows_local = 0;
           for (const auto& sg : qkvg_segs) rt.qkvg_rows_local += sg.second;
           rt.d_qkvg = upload_fitq_sp_concat(rt.attn_type, qkvg_segs, rt.rb_qkv_in, spec.n_embd, rt.qkvg_is_sp, &rs.w_arena);
         }
+        rt.wo_scale2 = lw.wo.scale2;
 
         // Row-parallel Wo column slice `[q_off, q_off + q_local)`
         const size_t full_wo_rb = lw.wo.row_bytes();
@@ -2701,7 +2727,10 @@ struct GgufTpState {
 
         // Column-parallel Gate+Up & Row-parallel Down FFN sharding (`W in {2, 4}`)
         rt.ffn_type = lw.ffn_gate.type;
-        const int ffn_unit = is_trellis128_type(rt.ffn_type) ? 128 : 32;
+        rt.gate_scale2 = lw.ffn_gate.scale2;
+        rt.up_scale2 = lw.ffn_up.scale2;
+        rt.down_scale2 = lw.ffn_down.scale2;
+        const int ffn_unit = is_trellis128_type(rt.ffn_type) ? 128 : (vx::quant::nvfp4::is_nvfp4(static_cast<int>(rt.ffn_type)) ? 64 : 32);
         const int tot_blks = ls.n_ff / ffn_unit;
         const int fb0 = (r * tot_blks) / world;
         const int fb1 = ((r + 1) * tot_blks) / world;
@@ -3148,8 +3177,8 @@ struct GgufTpState {
     for (int m = 0; m < M; ++m) {
       const int32_t tid = tokens[m];
       float* dst = dst_base + static_cast<size_t>(m) * static_cast<size_t>(total_ple);
-      vx::quant::dequant_row(ple_table_type, h_ple_table.data() + static_cast<size_t>(tid) * ple_table_rb,
-                             total_ple, dst);
+      vx::quant::dequant_row_scaled(ple_table_type, h_ple_table.data() + static_cast<size_t>(tid) * ple_table_rb,
+                                    total_ple, ple_table_scale2, dst);
       for (int i = 0; i < total_ple; ++i) dst[i] *= tok_sc;
     }
     AXD_TP2_CK(cudaMemcpyAsync(rs.d_ple_tok, dst_base,
@@ -3273,8 +3302,9 @@ struct GgufTpState {
       const int32_t tid = tokens[m];
       if (tid < 0 || tid >= spec.n_vocab) vx::fail("Tp2Impl: token_id {} out of range [0, {})", tid, spec.n_vocab);
       float* dst = dst_base + static_cast<size_t>(m) * spec.n_embd;
-      vx::quant::dequant_row(embd_type, h_token_embd.data() + static_cast<size_t>(tid) * embd_rb, spec.n_embd, dst);
-      if (spec.embd_scale != 1.0f) {
+      vx::quant::dequant_row_scaled(embd_type, h_token_embd.data() + static_cast<size_t>(tid) * embd_rb,
+                                    spec.n_embd, embd_scale2, dst);
+      if (!spec.has_embed_norm && spec.embd_scale != 1.0f) {
         for (int i = 0; i < spec.n_embd; ++i) dst[i] *= spec.embd_scale;
       }
     }
@@ -3291,13 +3321,18 @@ struct GgufTpState {
   void run_embedding_gpu_ops(int r, int M, bool gpu_vtq_deq) {
     auto& rs = rk[r];
     if (gpu_vtq_deq) {
+      const float pre_sc = spec.has_embed_norm ? 1.0f : spec.embd_scale;
       (void)kern::vtq_gpu::launch_dequant_vtq_rows_f32(
-          rs.compute_stream, embd_type, rs.d_embd_raw_stage, M, spec.n_embd, spec.embd_scale, rs.d_x);
+          rs.compute_stream, embd_type, rs.d_embd_raw_stage, M, spec.n_embd, pre_sc, rs.d_x);
     }
     if (spec.has_embed_norm) {
       kern::gpu::k_rmsnorm_rows<<<M, 256, 0, rs.compute_stream>>>(
           rs.d_x, spec.n_embd, nullptr, spec.n_embd, spec.rms_eps, /*add_unit_offset=*/false,
           rs.d_x, spec.n_embd);
+      if (spec.embd_scale != 1.0f) {
+        const int tot = M * spec.n_embd;
+        k_tp2_scale_f32_inplace<<<(tot + 255) / 256, 256, 0, rs.compute_stream>>>(rs.d_x, tot, spec.embd_scale);
+      }
     }
   }
 
@@ -3349,8 +3384,8 @@ struct GgufTpState {
 
   void linear_gpu(int r, uint32_t type, const uint8_t* d_w, size_t rb, int N, int K,
                   const float* d_in, int ld, int M, float* d_out, int ldy, bool accumulate,
-                  bool in_ffn_phase = false, bool fitq_sp = false) {
-    linear_gpu_segs(r, type, d_w, rb, N, K, d_in, ld, M, kern::gpu::OutSeg4::single(d_out, N, ldy),
+                  bool in_ffn_phase = false, bool fitq_sp = false, float out_scale = 1.0f) {
+    linear_gpu_segs(r, type, d_w, rb, N, K, d_in, ld, M, kern::gpu::OutSeg4::single(d_out, N, ldy, out_scale),
                     accumulate, in_ffn_phase, fitq_sp);
   }
 
@@ -4141,6 +4176,8 @@ struct GgufTpState {
     }
 
     std::atomic<bool> capture_failed{false};
+    std::array<cudaError_t, kMaxTpWorld> rank_launch_err{};
+    rank_launch_err.fill(cudaSuccess);
     // Pipelined Token-Ring D2H for 4-GPU sharded full-vocab logits (`T > 0` / Grammar-Guided):
     // Prevents 4-way simultaneous PCIe switch/root DMA arbitration thrashing (`13.6-17.3 ms` -> `~1.1 ms` on 4x V100)
     // while overlapping rank `r`'s host `std::memcpy` with rank `r+1`'s PCIe D2H transfer (TP=2 stays parallel, faster by ~2.5%).
@@ -4255,9 +4292,14 @@ struct GgufTpState {
           const bool layer_has_ple = has_ple && rt.d_ple_inp_gate != nullptr && rt.d_ple_proj != nullptr;
 
           // ---- 1. Attention Sub-Layer (Sharded Q/K/V/Gate + Local FlashAttn + Row-Parallel Wo) ----
+          const int qkvg_nseg = 2 + (ls.k_eq_v ? 0 : 1) + (ls.has_attn_gate ? 1 : 0);
+          bool qkvg_uniform_scale2 = true;
+          for (int s2i = 1; s2i < qkvg_nseg; ++s2i) {
+            if (rt.qkvg_scale2[s2i] != rt.qkvg_scale2[0]) qkvg_uniform_scale2 = false;
+          }
           const bool packed_qkvg = is_prefill_chunk && (M >= 32) && (rs.d_w_full_f16 != nullptr) &&
                                    (rs.d_gate_buf != nullptr) && (rt.qkvg_rows_local <= 2 * rs.max_ff_local) &&
-                                   !layer_attn_lora &&
+                                   !layer_attn_lora && qkvg_uniform_scale2 &&
                                    (!ls.has_attn_gate || (is_trellis128_type(rt.attn_type) && (rt.q_local % 128 == 0)));
           if (l == 0) {
             maybe_prefetch_vtq_strip0(r, rt.attn_type, rt.d_qkvg, rt.qkvg_rows_local, spec.n_embd,
@@ -4293,7 +4335,8 @@ struct GgufTpState {
           pt0();
           if (packed_qkvg) {
             linear_gpu(r, rt.attn_type, rt.d_qkvg, rt.rb_qkv_in, rt.qkvg_rows_local, spec.n_embd,
-                       rs.d_x_norm, spec.n_embd, M, rs.d_gate_buf, rt.qkvg_rows_local, false, false, rt.qkvg_is_sp);
+                       rs.d_x_norm, spec.n_embd, M, rs.d_gate_buf, rt.qkvg_rows_local, false, false, rt.qkvg_is_sp,
+                       rt.qkvg_scale2[0]);
           } else {
             kern::gpu::OutSeg4 qkvg_segs;
             int cur_end = 0;
@@ -4302,12 +4345,14 @@ struct GgufTpState {
             cur_end += rt.q_local;
             qkvg_segs.end_row[si] = cur_end;
             qkvg_segs.ldy[si] = rt.q_local;
+            qkvg_segs.scale[si] = rt.qkvg_scale2[si];
             ++si;
 
             qkvg_segs.y[si] = rs.d_k_raw;
             cur_end += rt.kv_local;
             qkvg_segs.end_row[si] = cur_end;
             qkvg_segs.ldy[si] = rt.kv_local;
+            qkvg_segs.scale[si] = rt.qkvg_scale2[si];
             ++si;
 
             if (!ls.k_eq_v) {
@@ -4315,6 +4360,7 @@ struct GgufTpState {
               cur_end += rt.kv_local;
               qkvg_segs.end_row[si] = cur_end;
               qkvg_segs.ldy[si] = rt.kv_local;
+              qkvg_segs.scale[si] = rt.qkvg_scale2[si];
               ++si;
             }
             if (ls.has_attn_gate) {
@@ -4322,6 +4368,7 @@ struct GgufTpState {
               cur_end += rt.q_local;
               qkvg_segs.end_row[si] = cur_end;
               qkvg_segs.ldy[si] = rt.q_local;
+              qkvg_segs.scale[si] = rt.qkvg_scale2[si];
               ++si;
             }
             qkvg_segs.nseg = si;
@@ -4473,7 +4520,7 @@ struct GgufTpState {
           pt0();
           linear_gpu(r, rt.attn_type, rt.d_wo, rt.rb_wo_local, spec.n_embd, rt.q_local,
                      rs.d_attn_out, rt.q_local, M, rs.d_proj_tmp, spec.n_embd,
-                     /*accumulate=*/false, false, rt.wo_is_sp);
+                     /*accumulate=*/false, false, rt.wo_is_sp, rt.wo_scale2);
           if (need_attn_out_for_lora) {
             apply_lora_gpu(r, rt.lora_wo, rs.d_attn_out, rt.q_local, rs.d_proj_tmp, spec.n_embd, M);
           }
@@ -4555,8 +4602,8 @@ struct GgufTpState {
           pt0();
           {
             kern::gpu::OutSeg4 gu_segs;
-            gu_segs.y[0] = rs.d_gate_buf; gu_segs.end_row[0] = rt.ff_local; gu_segs.ldy[0] = rt.ff_local;
-            gu_segs.y[1] = rs.d_up_buf;   gu_segs.end_row[1] = 2 * rt.ff_local; gu_segs.ldy[1] = rt.ff_local;
+            gu_segs.y[0] = rs.d_gate_buf; gu_segs.end_row[0] = rt.ff_local; gu_segs.ldy[0] = rt.ff_local; gu_segs.scale[0] = rt.gate_scale2;
+            gu_segs.y[1] = rs.d_up_buf;   gu_segs.end_row[1] = 2 * rt.ff_local; gu_segs.ldy[1] = rt.ff_local; gu_segs.scale[1] = rt.up_scale2;
             gu_segs.nseg = 2;
             linear_gpu_segs(r, rt.ffn_type, rt.d_gate_up, rt.rb_gu, 2 * rt.ff_local, spec.n_embd,
                             rs.d_x_norm, spec.n_embd, M, gu_segs, false, true, rt.gu_is_sp);
@@ -4592,7 +4639,7 @@ struct GgufTpState {
           pt0();
           linear_gpu(r, rt.ffn_type, rt.d_down, rt.rb_down_local, spec.n_embd, rt.ff_local,
                      rs.d_h_buf, rt.ff_local, M, rs.d_ffn_accum, spec.n_embd,
-                     /*accumulate=*/false, true, rt.down_is_sp);
+                     /*accumulate=*/false, true, rt.down_is_sp, rt.down_scale2);
           if (need_h_for_lora) {
             apply_lora_gpu(r, rt.lora_ffn_down, rs.d_h_buf, rt.ff_local, rs.d_ffn_accum, spec.n_embd, M);
           }
@@ -4752,7 +4799,8 @@ struct GgufTpState {
             }
           }
           linear_gpu(r, rs.head_type, rs.d_output_head, rs.head_rb, rs.head_local_rows, spec.n_embd,
-                     rs.d_x_norm, spec.n_embd, logit_rows, rs.d_logits, rs.head_local_rows, false, false, rs.head_is_sp);
+                     rs.d_x_norm, spec.n_embd, logit_rows, rs.d_logits, rs.head_local_rows, false, false, rs.head_is_sp,
+                     rs.head_scale2);
           pt1(15);  // LMHead_Lin
 
           pt0();
@@ -4787,17 +4835,48 @@ struct GgufTpState {
       };
 
       if (action == GraphAction::Replay) {
-        AXD_TP2_CK(cudaGraphLaunch(rs.decode_graphs[static_cast<size_t>(graph_idx)].exec, rs.compute_stream));
+        rank_launch_err[r] = cudaGraphLaunch(rs.decode_graphs[static_cast<size_t>(graph_idx)].exec, rs.compute_stream);
+        if (rank_launch_err[r] != cudaSuccess) (void)cudaGetLastError();
+        exec->host_barrier(r);
+        cudaError_t fatal_err = cudaSuccess;
+        bool any_oom = false;
+        for (int k = 0; k < world; ++k) {
+          if (rank_launch_err[k] == cudaErrorMemoryAllocation) any_oom = true;
+          else if (rank_launch_err[k] != cudaSuccess && fatal_err == cudaSuccess) fatal_err = rank_launch_err[k];
+        }
+        if (fatal_err != cudaSuccess) {
+          AXD_TP2_CK(fatal_err);
+        }
+        if (any_oom) {
+          if (rank_launch_err[r] == cudaErrorMemoryAllocation) emit_gpu_forward();
+          AXD_TP2_CK(cudaStreamSynchronize(rs.compute_stream));
+          for (auto& g : rs.decode_graphs) {
+            if (g.exec) (void)cudaGraphExecDestroy(g.exec);
+          }
+          rs.decode_graphs.clear();
+          if (r == 0) cuda_graph_disabled = true;
+          exec->host_barrier(r);
+        }
       } else if (action == GraphAction::CaptureAndLaunch) {
         cudaGraph_t graph = nullptr;
         cudaGraphExec_t gexec = nullptr;
-        if (cudaStreamBeginCapture(rs.compute_stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-          emit_gpu_forward();
-          if (cudaStreamEndCapture(rs.compute_stream, &graph) == cudaSuccess && graph != nullptr) {
-            if (cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0) != cudaSuccess) {
-              gexec = nullptr;
+        {
+          vx::gpu::ScopedStreamCapture cap(rs.compute_stream);
+          if (cap.active) {
+            bool body_ok = false;
+            try {
+              emit_gpu_forward();
+              body_ok = true;
+            } catch (...) {
+              body_ok = false;
             }
-            (void)cudaGraphDestroy(graph);
+            const cudaError_t cap_end = cap.end(&graph);
+            if (body_ok && cap_end == cudaSuccess && graph != nullptr) {
+              if (cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0) != cudaSuccess) {
+                gexec = nullptr;
+              }
+            }
+            if (graph != nullptr) (void)cudaGraphDestroy(graph);
           }
         }
         if (!gexec) {
@@ -4806,11 +4885,41 @@ struct GgufTpState {
         }
         exec->host_barrier(r);
         if (!capture_failed.load(std::memory_order_acquire)) {
-          rs.decode_graphs[static_cast<size_t>(graph_idx)].exec = gexec;
-          AXD_TP2_CK(cudaGraphLaunch(gexec, rs.compute_stream));
+          rank_launch_err[r] = cudaGraphLaunch(gexec, rs.compute_stream);
+          if (rank_launch_err[r] != cudaSuccess) (void)cudaGetLastError();
+          exec->host_barrier(r);
+          cudaError_t fatal_err = cudaSuccess;
+          bool any_oom = false;
+          for (int k = 0; k < world; ++k) {
+            if (rank_launch_err[k] == cudaErrorMemoryAllocation) any_oom = true;
+            else if (rank_launch_err[k] != cudaSuccess && fatal_err == cudaSuccess) fatal_err = rank_launch_err[k];
+          }
+          if (fatal_err != cudaSuccess) {
+            (void)cudaGraphExecDestroy(gexec);
+            AXD_TP2_CK(fatal_err);
+          }
+          if (any_oom) {
+            if (rank_launch_err[r] == cudaErrorMemoryAllocation) emit_gpu_forward();
+            AXD_TP2_CK(cudaStreamSynchronize(rs.compute_stream));
+            (void)cudaGraphExecDestroy(gexec);
+            for (auto& g : rs.decode_graphs) {
+              if (g.exec) (void)cudaGraphExecDestroy(g.exec);
+            }
+            rs.decode_graphs.clear();
+            if (r == 0) cuda_graph_disabled = true;
+            exec->host_barrier(r);
+          } else {
+            rs.decode_graphs[static_cast<size_t>(graph_idx)].exec = gexec;
+          }
         } else {
           if (gexec) (void)cudaGraphExecDestroy(gexec);
+          AXD_TP2_CK(cudaStreamSynchronize(rs.compute_stream));
+          for (auto& g : rs.decode_graphs) {
+            if (g.exec) (void)cudaGraphExecDestroy(g.exec);
+          }
+          rs.decode_graphs.clear();
           if (r == 0) cuda_graph_disabled = true;
+          exec->host_barrier(r);
           emit_gpu_forward();
         }
       } else {
@@ -4965,13 +5074,13 @@ struct GgufTpState {
     page_table_dirty = true;
     last_tree_m = 0;
     if (!cleanup_err.empty()) {
-      vx::fail("Tp2Impl::{}: TP={} collective peer wait timed out ({}); "
-               "recovery CUDA error(s): {}",
-               caller, world, flags_str, cleanup_err);
+      vx::fail_kv_invalidated("Tp2Impl::{}: TP={} collective peer wait timed out ({}); "
+                              "recovery CUDA error(s): {}",
+                              caller, world, flags_str, cleanup_err);
     }
-    vx::fail("Tp2Impl::{}: TP={} collective peer wait timed out ({}); "
-             "row barriers, inboxes, KV state, and decode graphs reset",
-             caller, world, flags_str);
+    vx::fail_kv_invalidated("Tp2Impl::{}: TP={} collective peer wait timed out ({}); "
+                            "row barriers, inboxes, KV state, and decode graphs reset",
+                            caller, world, flags_str);
   }
 
   void merge_sharded_argmax(int M, int32_t* out_argmax) const {

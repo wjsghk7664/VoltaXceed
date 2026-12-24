@@ -28,19 +28,21 @@ struct JsonGrammarFrame {
   uint8_t phase = 0;
   uint8_t sub = 0;
   uint16_t key_pos = 0;
-  uint16_t pad = 0;
+  uint16_t aux = 0;  // explicit field eliminates 2-byte uninitialized struct padding
   uint64_t seen_mask = 0;
   uint64_t cand_mask = 0;
 
   bool operator==(const JsonGrammarFrame& o) const {
     return node_idx == o.node_idx && phase == o.phase && sub == o.sub &&
-           key_pos == o.key_pos && seen_mask == o.seen_mask && cand_mask == o.cand_mask;
+           key_pos == o.key_pos && aux == o.aux && seen_mask == o.seen_mask &&
+           cand_mask == o.cand_mask;
   }
 };
 static_assert(sizeof(JsonGrammarFrame) == 24, "JsonGrammarFrame must have zero uninitialized padding");
 
 struct JsonGrammarState {
   std::vector<JsonGrammarFrame> frames;
+  uint16_t key_hi_surr = 0;  // Pending UTF-16 high surrogate (0xD800..0xDBFF) inside escaped JSON object key
   uint8_t utf8_rem = 0;
   uint8_t utf8_min = 0x80;
   uint8_t utf8_max = 0xBF;
@@ -48,8 +50,9 @@ struct JsonGrammarState {
   bool dead = false;
 
   bool operator==(const JsonGrammarState& o) const {
-    return dead == o.dead && utf8_rem == o.utf8_rem && utf8_min == o.utf8_min &&
-           utf8_max == o.utf8_max && ws_run == o.ws_run && frames == o.frames;
+    return dead == o.dead && key_hi_surr == o.key_hi_surr && utf8_rem == o.utf8_rem &&
+           utf8_min == o.utf8_min && utf8_max == o.utf8_max && ws_run == o.ws_run &&
+           frames == o.frames;
   }
 };
 
@@ -141,12 +144,19 @@ class JsonSchemaGrammar {
     std::vector<std::string> literals;
     std::vector<int> alts;
     uint64_t required_mask = 0;
+    std::vector<uint64_t> required_any_of;  // For object schemas with sibling `anyOf`/`oneOf` required refinements
+    bool required_one_of = false;
     bool additional_props = true;
     bool exclusive_union = false;  // true for `oneOf` (branches must be mutually exclusive), false for `anyOf`
   };
 
   void push_node(JsonGrammarState& st, int idx) const;
   bool node_accepts_first_byte(int idx, uint8_t b, int depth = 0) const;
+  static size_t count_req_any_matched(const SchemaNode& sn, uint64_t seen_mask);
+  static bool obj_required_satisfied(const SchemaNode& sn, uint64_t seen_mask);
+  static bool can_complete_one_of(const SchemaNode& sn, uint64_t next_seen);
+  static uint64_t valid_next_key_mask(const SchemaNode& sn, uint64_t seen_mask);
+  static bool has_any_valid_next_key(const SchemaNode& sn, uint64_t seen_mask);
   static std::string serialize_state(const JsonGrammarState& st);
 
   std::shared_ptr<const VocabByteTrie> trie_;

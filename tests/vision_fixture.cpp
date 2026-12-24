@@ -2,12 +2,18 @@
 // OpenAI/Ollama multimodal APIs, prefix-cache image isolation, logprobs/top_logprobs, and completions echo.
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -285,6 +291,7 @@ struct VisionMockBackend final : vx::serve::Backend {
     bi.max_rows = 8;
     bi.snapshots = false;
     bi.radix_cache = false;
+    bi.logprobs = true;
     bi.mode = "mock";
     bi.has_vision = (enc != nullptr);
     bi.vision_device = -1;  // force CPU in deterministic mock test
@@ -612,6 +619,26 @@ void test_vit_encoder_and_serving() {
   check(jc["choices"][0]["logprobs"]["tokens"].is_array() && !jc["choices"][0]["logprobs"]["tokens"].empty(),
         "completions logprobs returned");
 
+  // SSRF uppercase-scheme & leading-whitespace bypass regression in OpenAI chat image_url
+  {
+    vx::serve::ApiConfig ac_ssrf = ac;
+    ac_ssrf.remote_images.enabled = true;
+    ac_ssrf.remote_images.allow_private = false;
+    vx::serve::Api api_ssrf(sched, tok, &tmpl, nullptr, ac_ssrf);
+    for (const char* tricky_url : {
+             "HTTP://127.0.0.1:8080/secret.png",
+             "  HTTPS://169.254.169.254/latest/meta-data  ",
+             " Http://[::1]:8080/secret.png"}) {
+      json r_ssrf = req1;
+      r_ssrf.erase("logprobs");
+      r_ssrf.erase("top_logprobs");
+      r_ssrf["messages"][0]["content"][0]["image_url"]["url"] = tricky_url;
+      const auto rep_ssrf = api_ssrf.chat(r_ssrf.dump());
+      check(rep_ssrf.reply.status == 400 && rep_ssrf.reply.body.find("SSRF") != std::string::npos,
+            "OpenAI chat routes uppercase/whitespace http(s) URL through fetch_remote_image_ssrf_safe");
+    }
+  }
+
   sched.stop();
 
   // 3. BOS prepending (`add_bos = true`) shifts vision_spans token_offset identically to inserted BOS token
@@ -652,29 +679,51 @@ void test_vit_encoder_and_serving() {
 }
 
 void test_ssrf_and_gemma4_preprocess() {
-  // 1. SSRF IP literal classifier (IPv4 + IPv6 + IPv4-mapped IPv6)
+  // 1. SSRF IP literal classifier (IPv4 + IPv6 + IPv4-mapped/translated + NAT64 + 6to4 + discard-only)
   for (const char* blocked : {
            "127.0.0.1", "127.255.255.254", "0.0.0.0", "10.0.0.1", "10.255.255.255",
            "172.16.0.1", "172.31.255.255", "192.168.0.1", "192.168.1.100",
            "100.64.0.1", "100.127.255.254", "169.254.169.254", "224.0.0.1", "255.255.255.255",
            "::1", "::", "fc00::1", "fd12:3456::1", "fe80::1", "ff02::1",
-           "::ffff:127.0.0.1", "::ffff:169.254.169.254", "::ffff:10.0.0.5", "::ffff:192.168.1.1"}) {
+           "::ffff:127.0.0.1", "::ffff:169.254.169.254", "::ffff:10.0.0.5", "::ffff:192.168.1.1",
+           "::ffff:0:127.0.0.1", "::ffff:0:10.0.0.1", "64:ff9b:1::1",
+           "2002:7f00:0001::1", "2002:a9fe:a9fe::1", "100::1"}) {
     check(vx::vision::is_ssrf_blocked_ip(blocked), blocked);
   }
   for (const char* allowed : {
            "8.8.8.8", "1.1.1.1", "93.184.216.34", "172.15.255.255", "172.32.0.1",
            "100.63.255.255", "100.128.0.1", "2606:4700:4700::1111", "2001:4860:4860::8888",
-           "::ffff:8.8.8.8"}) {
+           "::ffff:8.8.8.8", "::ffff:0:8.8.8.8", "2002:0808:0808::1"}) {
     check(!vx::vision::is_ssrf_blocked_ip(allowed), allowed);
   }
 
-  // 2. decode_image_source() policy enforcement
+  // 2. decode_image_source() policy enforcement + VX_ALLOW_REMOTE_IMAGES=0 kill-switch + backslash authority rejection
   {
     vx::vision::RemoteImagePolicy pol;
     pol.enabled = false;
     bool threw = false;
     try { (void)vx::vision::decode_image_source("https://example.com/a.png", pol); } catch (const std::exception&) { threw = true; }
     check(threw, "decode_image_source rejects https URL when remote images disabled");
+  }
+  {
+    const auto prev_env = vx::platform::env_utf8("VX_ALLOW_REMOTE_IMAGES");
+#if defined(_WIN32)
+    _putenv_s("VX_ALLOW_REMOTE_IMAGES", "0");
+#else
+    ::setenv("VX_ALLOW_REMOTE_IMAGES", "0", 1);
+#endif
+    vx::vision::RemoteImagePolicy pol;
+    pol.enabled = true;
+    pol.allow_private = true;
+    bool threw = false;
+    try { (void)vx::vision::decode_image_source("https://example.com/a.png", pol); } catch (const std::exception&) { threw = true; }
+#if defined(_WIN32)
+    _putenv_s("VX_ALLOW_REMOTE_IMAGES", prev_env ? prev_env->c_str() : "");
+#else
+    if (prev_env) ::setenv("VX_ALLOW_REMOTE_IMAGES", prev_env->c_str(), 1);
+    else ::unsetenv("VX_ALLOW_REMOTE_IMAGES");
+#endif
+    check(threw, "decode_image_source honors VX_ALLOW_REMOTE_IMAGES=0 kill-switch");
   }
   {
     vx::vision::RemoteImagePolicy pol;
@@ -684,6 +733,8 @@ void test_ssrf_and_gemma4_preprocess() {
              "http://127.0.0.1:8080/secret.png",
              "http://169.254.169.254/latest/meta-data",
              "http://[::1]:8080/secret.png",
+             "http://example.com\\@127.0.0.1/secret.png",
+             "http://evil.com\\127.0.0.1/a.png",
              "file:///etc/passwd"}) {
       bool threw = false;
       try { (void)vx::vision::decode_image_source(bad_url, pol); } catch (const std::exception&) { threw = true; }
@@ -839,7 +890,15 @@ void test_mistral5_pixtral_vision_and_serving() {
         "Pixtral preprocess patch buffer layout");
 
   // 2. Synthetic Pixtral mmproj: FP16 vs Int8Row vs Q4_0 memory savings + numerical parity + CUDA parity
-  const auto tmp_dir = std::filesystem::temp_directory_path() / "vx_m5_vision_test";
+#if defined(_WIN32)
+  const auto pid_tag = static_cast<long long>(_getpid());
+#else
+  const auto pid_tag = static_cast<long long>(::getpid());
+#endif
+  const auto ts_tag = static_cast<long long>(
+      std::chrono::steady_clock::now().time_since_epoch().count());
+  const auto tmp_dir = std::filesystem::temp_directory_path() /
+                       ("vx_m5_vision_test_" + std::to_string(pid_tag) + "_" + std::to_string(ts_tag));
   std::filesystem::create_directories(tmp_dir);
   const auto mm_path = tmp_dir / "mmproj_pixtral_test.gguf";
   write_tiny_mistral5_mmproj_gguf(mm_path);

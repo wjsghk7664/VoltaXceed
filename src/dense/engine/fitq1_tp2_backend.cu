@@ -41,6 +41,7 @@
 
 #include "core/error.h"
 #include "fitq/fitq_dense_model.h"
+#include "gpu/device_ctx.cuh"
 #include "kern/gpu_dense_ops.cuh"
 #include "kern/gpu_fitq1.cuh"
 #include "kern/gpu_tp2_collective.cuh"
@@ -4895,22 +4896,45 @@ class Fitq1Tp2Backend final : public EngineBackend {
       }
       if (ent) {
         if (ent->exec[0] != nullptr && ent->exec[1] != nullptr) {
+          cudaError_t lerr[2] = {cudaSuccess, cudaSuccess};
           exec_->run_both([&](int r) {
-            AXD_TP2_CK(cudaGraphLaunch(ent->exec[r], ranks_[r].compute_stream));
+            lerr[r] = cudaGraphLaunch(ent->exec[r], ranks_[r].compute_stream);
+            if (lerr[r] != cudaSuccess) (void)cudaGetLastError();
           });
-          return;
+          if (lerr[0] == cudaSuccess && lerr[1] == cudaSuccess) {
+            return;
+          }
+          for (int r = 0; r < 2; ++r) {
+            if (lerr[r] != cudaSuccess && lerr[r] != cudaErrorMemoryAllocation) AXD_TP2_CK(lerr[r]);
+          }
+          // WDDM OOM on one or both ranks: finish any unlaunched rank eagerly, sync, then drop graphs cleanly.
+          if (lerr[0] == cudaErrorMemoryAllocation || lerr[1] == cudaErrorMemoryAllocation) {
+            exec_->run_both([&](int r) {
+              if (lerr[r] == cudaErrorMemoryAllocation) {
+                run_tp2_body_rank(r, M, prefix_before, h_slots_swa != nullptr, h_slots_glob != nullptr,
+                                  h_tree_mask != nullptr, is_prefill_chunk, last_token_logits_only,
+                                  need_host_logits, want_top20, skip_lm_head, keep_device_logits,
+                                  allow_ll128, nullptr, batch_args, single_paged_slot, has_vision_blocks, prof_step);
+              }
+            });
+            sync_both_streams();
+            invalidate_cuda_graphs();
+            cuda_graph_disabled_ = true;
+            return;
+          }
         }
         if (ent->seen == 0) {
           ent->seen = 1;
         } else {
-          // Warmup done -> capture BOTH ranks simultaneously in thread-local mode!
+          // Warmup done -> capture BOTH ranks simultaneously in thread-local mode (RAII ScopedStreamCapture)!
           sync_both_streams();
           cudaGraph_t graphs[2] = {nullptr, nullptr};
           cudaGraphExec_t execs[2] = {nullptr, nullptr};
           bool cap_ok[2] = {false, false};
           exec_->run_both([&](int r) {
             auto& rs = ranks_[r];
-            if (cudaStreamBeginCapture(rs.compute_stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+            vx::gpu::ScopedStreamCapture cap(rs.compute_stream);
+            if (cap.active) {
               bool body_ok = false;
               try {
                 run_tp2_body_rank(r, M, prefix_before, h_slots_swa != nullptr, h_slots_glob != nullptr,
@@ -4922,7 +4946,7 @@ class Fitq1Tp2Backend final : public EngineBackend {
               } catch (...) {
                 body_ok = false;
               }
-              const cudaError_t end_rc = cudaStreamEndCapture(rs.compute_stream, &graphs[r]);
+              const cudaError_t end_rc = cap.end(&graphs[r]);
               if (body_ok && end_rc == cudaSuccess && graphs[r] != nullptr) {
                 if (cudaGraphInstantiate(&execs[r], graphs[r], nullptr, nullptr, 0) == cudaSuccess) {
                   cap_ok[r] = true;
@@ -4934,11 +4958,48 @@ class Fitq1Tp2Backend final : public EngineBackend {
           });
 
           if (cap_ok[0] && cap_ok[1]) {
-            ent->exec[0] = execs[0];
-            ent->exec[1] = execs[1];
+            cudaError_t lerr[2] = {cudaSuccess, cudaSuccess};
             exec_->run_both([&](int r) {
-              AXD_TP2_CK(cudaGraphLaunch(ent->exec[r], ranks_[r].compute_stream));
+              lerr[r] = cudaGraphLaunch(execs[r], ranks_[r].compute_stream);
+              if (lerr[r] != cudaSuccess) (void)cudaGetLastError();
             });
+            if (lerr[0] == cudaSuccess && lerr[1] == cudaSuccess) {
+              ent->exec[0] = execs[0];
+              ent->exec[1] = execs[1];
+              return;
+            }
+            cudaError_t fatal_err = cudaSuccess;
+            for (int r = 0; r < 2; ++r) {
+              if (lerr[r] != cudaSuccess && lerr[r] != cudaErrorMemoryAllocation && fatal_err == cudaSuccess) {
+                fatal_err = lerr[r];
+              }
+            }
+            if (fatal_err != cudaSuccess) {
+              for (int r = 0; r < 2; ++r) {
+                if (execs[r]) {
+                  (void)cudaSetDevice(ranks_[r].dev);
+                  (void)cudaGraphExecDestroy(execs[r]);
+                }
+              }
+              AXD_TP2_CK(fatal_err);
+            }
+            exec_->run_both([&](int r) {
+              if (lerr[r] == cudaErrorMemoryAllocation) {
+                run_tp2_body_rank(r, M, prefix_before, h_slots_swa != nullptr, h_slots_glob != nullptr,
+                                  h_tree_mask != nullptr, is_prefill_chunk, last_token_logits_only,
+                                  need_host_logits, want_top20, skip_lm_head, keep_device_logits,
+                                  allow_ll128, nullptr, batch_args, single_paged_slot, has_vision_blocks, prof_step);
+              }
+            });
+            sync_both_streams();
+            for (int r = 0; r < 2; ++r) {
+              if (execs[r]) {
+                (void)cudaSetDevice(ranks_[r].dev);
+                (void)cudaGraphExecDestroy(execs[r]);
+              }
+            }
+            invalidate_cuda_graphs();
+            cuda_graph_disabled_ = true;
             return;
           }
           for (int r = 0; r < 2; ++r) {
@@ -4947,6 +5008,7 @@ class Fitq1Tp2Backend final : public EngineBackend {
               (void)cudaGraphExecDestroy(execs[r]);
             }
           }
+          invalidate_cuda_graphs();
           cuda_graph_disabled_ = true;
         }
       }

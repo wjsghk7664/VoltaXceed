@@ -49,12 +49,17 @@ def main() -> int:
         assert (dst_vxd / "src" / "engine" / "pp_engine.cu").is_file()
         assert (dst_vxd / "src" / "arch" / "arch_pack_dense_stub.cpp").is_file()
         assert (dst_vxd / ".github" / "workflows" / "ci.yml").is_file()
+        assert (dst_vxd / "tools" / "fitq128" / "convert_hf_dflash_fitq.py").is_file()
+        assert (dst_vxd / "tools" / "vtq128" / "convert_hf_dense_vtq.py").is_file()
+        assert not (dst_vxd / "tools" / "blackwell").exists()
+        assert (dst_vxd / "scripts" / "install.sh").is_file()
+        assert (dst_vxd / "scripts" / "install.ps1").is_file()
         # Must NOT contain MoE dead weight
         assert not (dst_vxd / "src" / "ds41").exists()
         assert not (dst_vxd / "src" / "mistral5").exists()
         assert not (dst_vxd / "src" / "gemma4").exists()
         files_vxd = [p for p in dst_vxd.rglob("*") if p.is_file()]
-        assert 100 <= len(files_vxd) <= 220, f"Unexpected lean dense file count: {len(files_vxd)}"
+        assert 100 <= len(files_vxd) <= 240, f"Unexpected lean dense file count: {len(files_vxd)}"
         assert_exported_include_closure(dst_vxd, root)
 
         # 2. Test AdaXceed-Dense lean export
@@ -66,6 +71,18 @@ def main() -> int:
         cm_adx = (dst_adx / "CMakeLists.txt").read_text(encoding="utf-8")
         assert "project(AdaXceedDense VERSION 1.0.0" in cm_adx
         assert "add_executable(adx " in cm_adx
+        assert "src/server/protocol_adapters.cpp" in cm_adx
+        assert "src/server/openai_server.cpp" in cm_adx
+        assert "CX_PTXAS_AUDIT" in cm_adx
+        assert "CMAKE_CUDA_ARCHITECTURES" in cm_adx
+        assert 'CMAKE_VERSION VERSION_LESS "3.26"' in cm_adx
+        assert (dst_adx / "tools" / "blackwell" / "convert_hf_dense_blackwell.py").is_file()
+        assert (dst_adx / "tools" / "blackwell" / "convert_hf_dflash_blackwell.py").is_file()
+        assert (dst_adx / "tools" / "blackwell" / "convert_hf_gemma4_mmproj_blackwell.py").is_file()
+        assert (dst_adx / "tools" / "blackwell" / "convert_hf_mmproj_blackwell.py").is_file()
+        assert (dst_adx / "tools" / "blackwell" / "convert_hf_muse_glimmer_blackwell.py").is_file()
+        assert not (dst_adx / "tools" / "blackwell" / "convert_hf_mistral5_blackwell.py").exists()
+        assert not (dst_adx / "tools" / "blackwell" / "convert_hf_qwen4exp_blackwell.py").exists()
 
         # 3. Test BlackwellXceed-Dense ARM64 sm_121a + CI
         dst_bxd = out_root / "BlackwellXceed-Dense"
@@ -75,6 +92,8 @@ def main() -> int:
         )
         ci_bxd = (dst_bxd / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         assert "build-linux-arm64-sm121a" in ci_bxd
+        assert "fitq_encoder vtq_encoder" in ci_bxd
+        assert (dst_bxd / "tools" / "blackwell" / "convert_hf_dense_blackwell.py").is_file()
 
         # 4. Test MoE profile export (amperexceed)
         dst_ax = out_root / "AmpereXceed"
@@ -85,6 +104,11 @@ def main() -> int:
         prof_ax = (dst_ax / "fork" / "profile.cmake").read_text(encoding="utf-8")
         assert 'CX_BRAND_NAME "AmpereXceed"' in prof_ax
         assert 'CX_FORK_VERSION "1.0.0"' in prof_ax
+        ci_ax = (dst_ax / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        assert "share/amperexceed/" in ci_ax
+        assert "licenses/amperexceed/" in ci_ax
+        assert "share/cudaxceed" not in ci_ax
+        assert "licenses/cudaxceed" not in ci_ax
 
     print("test_export_fork: ALL PASS")
     return 0

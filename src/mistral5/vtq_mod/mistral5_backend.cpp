@@ -1065,7 +1065,7 @@ class Mistral5GpuBackend final : public serve::Backend {
                 std::vector<float> z_lp = (row_lg_code[k] != 0) ? z_work : so.logits[k];
                 spec::apply_mask_and_penalties(z_lp, cfg, cur_st);
                 it.logprobs.push_back(
-                    serve::compute_sampling_logprob(z_lp, cfg.temperature, next_tok, it.want_top_logprobs));
+                    serve::compute_token_logprob(z_lp.data(), z_lp.size(), next_tok, it.want_top_logprobs));
               }
             }
             commit_sampler_state(it.st, cfg, it.root, {});
@@ -2256,7 +2256,7 @@ class Mistral5GpuBackend final : public serve::Backend {
                 if (wave_lg_code[k] != 0) spec::apply_lang_guard_logits(z_lp, lg_mask_, wave_lg_code[k]);
                 spec::apply_mask_and_penalties(z_lp, cfgs[k], lp_s);
                 pc.out_logprobs.push_back(
-                    serve::compute_sampling_logprob(z_lp, cfgs[k].temperature, ar.tokens[j], it.want_top_logprobs));
+                    serve::compute_token_logprob(z_lp.data(), z_lp.size(), ar.tokens[j], it.want_top_logprobs));
                 if (j < ar.path.size()) lp_s = spec::advance(lp_s, cfgs[k], ar.tokens[j]);
               }
             }
@@ -2607,10 +2607,31 @@ class Mistral5GpuBackend final : public serve::Backend {
 
   bool embed(const std::vector<int32_t>& tokens, std::vector<float>& out_vec) override {
     out_vec.clear();
-    if (!eng_) fail("mistral5: backend is sleeping");
     std::lock_guard<std::mutex> lk(mu_);
+    if (!eng_) fail("mistral5: backend is sleeping");
+    if (tokens.empty()) {
+      fail_request(-1, "mistral5: embedding input must not be empty");
+    }
+    if (static_cast<int>(tokens.size()) > info_.max_context) {
+      fail_request(-1, "mistral5: embedding input of {} tokens exceeds max_context ({})",
+                   tokens.size(), info_.max_context);
+    }
+    for (size_t i = 0; i < tokens.size(); ++i) {
+      if (tokens[i] < 0 || tokens[i] >= info_.n_vocab) {
+        fail_request(-1, "mistral5: embedding token {} at index {} outside active vocabulary ({})",
+                     tokens[i], i, info_.n_vocab);
+      }
+    }
     std::string err;
     if (!eng_->compute_embedding(tokens, out_vec, err)) {
+      if (err.find("no free backend slot") != std::string::npos) {
+        fail_resource(-1, "mistral5: {}", err);
+      }
+      if (err.find("must not be empty") != std::string::npos ||
+          err.find("exceeds max_context") != std::string::npos ||
+          err.find("outside active vocabulary") != std::string::npos) {
+        fail_request(-1, "mistral5: {}", err);
+      }
       fail("mistral5: {}", err.empty() ? "embeddings are not supported by this backend" : err);
     }
     return true;

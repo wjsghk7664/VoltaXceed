@@ -274,6 +274,20 @@ ptxas info    : Used 248 registers, used 1 barriers, 712 bytes cmem[0]
         r16 = run_audit(script, str(clean_gch6_log), "--allowlist", str(real_allowlist), "--require-kernels")
         assert r16.returncode == 0, f"expected rc=0 for 0B-spill pf_gdn_gch6_kernel, got {r16.returncode}\n{r16.stdout}\n{r16.stderr}"
 
+        # 13. UTF-16LE / UTF-16BE (Windows PowerShell `>` redirection) & UTF-8 BOM log decoding.
+        utf16le_log = tmp / "clean_utf16le.log"
+        utf16be_log = tmp / "clean_utf16be.log"
+        utf8bom_log = tmp / "clean_utf8bom.log"
+        utf16le_log.write_bytes(b"\xff\xfe" + SYNTHETIC_CLEAN_LOG.encode("utf-16-le"))
+        utf16be_log.write_bytes(b"\xfe\xff" + SYNTHETIC_CLEAN_LOG.encode("utf-16-be"))
+        utf8bom_log.write_bytes(b"\xef\xbb\xbf" + SYNTHETIC_CLEAN_LOG.encode("utf-8"))
+        for enc_tag, enc_path in (("utf16le", utf16le_log), ("utf16be", utf16be_log), ("utf8bom", utf8bom_log)):
+            enc_dump = tmp / f"metrics_{enc_tag}.json"
+            r_enc = run_audit(script, str(enc_path), "--require-kernels", "--json-out", str(enc_dump))
+            assert r_enc.returncode == 0, f"{enc_tag} log failed: rc={r_enc.returncode}\n{r_enc.stdout}\n{r_enc.stderr}"
+            enc_metrics = json.loads(enc_dump.read_text(encoding="utf-8"))
+            assert len(enc_metrics) == 2, f"{enc_tag}: expected 2 parsed kernels, got {len(enc_metrics)}"
+
     print("PASS: test_audit_ptxas_spills offline parser, allowlist, and regression checks verified")
     return 0
 

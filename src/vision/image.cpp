@@ -48,6 +48,7 @@
 #endif
 #endif
 
+#define STB_IMAGE_STATIC
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_STDIO
 #define STBI_FAILURE_USERMSG
@@ -532,17 +533,34 @@ bool is_ssrf_blocked_ipv6_bytes(const uint8_t b[16]) {
   if (v4_mapped && b[10] == 0xFFu && b[11] == 0xFFu) {
     return is_ssrf_blocked_ipv4_bytes(b + 12);
   }
+  // IPv4-translated ::ffff:0:0:0/96
+  bool v4_trans = true;
+  for (int i = 0; i < 8; ++i) if (b[i] != 0) v4_trans = false;
+  if (v4_trans && b[8] == 0xFFu && b[9] == 0xFFu && b[10] == 0u && b[11] == 0u) {
+    return is_ssrf_blocked_ipv4_bytes(b + 12);
+  }
   // 64:ff9b::/96 (NAT64 well-known prefix -> embedded IPv4)
   if (b[0] == 0x00u && b[1] == 0x64u && b[2] == 0xFFu && b[3] == 0x9Bu) {
     bool mid_zero = true;
     for (int i = 4; i < 12; ++i) if (b[i] != 0) mid_zero = false;
     if (mid_zero) return is_ssrf_blocked_ipv4_bytes(b + 12);
   }
+  // 64:ff9b:1::/48 (local-use NAT64)
+  if (b[0] == 0x00u && b[1] == 0x64u && b[2] == 0xFFu && b[3] == 0x9Bu &&
+      b[4] == 0x00u && b[5] == 0x01u) {
+    return true;
+  }
+  // 2002::/16 (6to4 embeds IPv4 in bytes 2..5)
+  if (b[0] == 0x20u && b[1] == 0x02u) {
+    if (is_ssrf_blocked_ipv4_bytes(b + 2)) return true;
+  }
   if ((b[0] & 0xFEu) == 0xFCu) return true;                 // fc00::/7 (ULA private)
   if (b[0] == 0xFEu && (b[1] & 0xC0u) == 0x80u) return true; // fe80::/10 (link-local)
   if (b[0] == 0xFEu && (b[1] & 0xC0u) == 0xC0u) return true; // fec0::/10 (site-local deprecated)
   if (b[0] == 0xFFu) return true;                            // ff00::/8 (multicast)
   if (b[0] == 0x20u && b[1] == 0x01u && b[2] == 0x0Du && b[3] == 0xB8u) return true;  // 2001:db8::/32 (doc)
+  if (b[0] == 0x01u && b[1] == 0u && b[2] == 0u && b[3] == 0u &&
+      b[4] == 0u && b[5] == 0u && b[6] == 0u && b[7] == 0u) return true;  // 100::/64 (discard-only)
   return false;
 }
 
@@ -578,6 +596,9 @@ ParsedUrl parse_http_url(std::string_view raw) {
   if (authority.empty()) fail("vision: remote image URL missing host");
   if (authority.find('@') != std::string_view::npos) {
     fail("vision: remote image URL must not contain userinfo '@'");
+  }
+  if (authority.find('\\') != std::string_view::npos) {
+    fail("vision: remote image URL authority must not contain backslashes");
   }
   if (authority.front() == '[') {
     const size_t rb = authority.find(']');
@@ -696,6 +717,7 @@ CurlHopResult fetch_single_hop_curl(const ParsedUrl& u, const std::string& pinne
       "--show-error",
       "--include",
       "--proto", "=http,https",
+      "--noproxy", "*",
       "--max-redirs", "0",
       "--connect-timeout", std::to_string(connect_s),
       "--max-time", std::to_string(timeout_s),
@@ -903,8 +925,15 @@ bool is_ssrf_blocked_ip(std::string_view ip_str) {
 }
 
 std::vector<uint8_t> fetch_remote_image_url(std::string_view url, const RemoteImagePolicy& policy) {
-  if (!policy.enabled) {
-    fail("vision: remote http(s):// image URLs are disabled; pass a base64 data:image/...;base64,... URI or enable remote images");
+  bool allow_remote = policy.enabled;
+  if (const auto env_allow = platform::env_utf8("VX_ALLOW_REMOTE_IMAGES"); env_allow && !env_allow->empty()) {
+    std::string lo = *env_allow;
+    for (char& ch : lo) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (lo == "0" || lo == "false" || lo == "no" || lo == "off") allow_remote = false;
+  }
+  if (!allow_remote) {
+    fail("vision: remote http(s):// image URLs are disabled (--no-remote-images / VX_ALLOW_REMOTE_IMAGES=0); "
+         "pass a base64 data:image/...;base64,... URI or enable remote images");
   }
   std::string cur_url(url);
   for (int hop = 0; hop <= std::max(0, policy.max_redirects); ++hop) {

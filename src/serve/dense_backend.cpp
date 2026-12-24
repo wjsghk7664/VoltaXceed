@@ -278,6 +278,7 @@ class DenseBackend final : public Backend {
     info_.device_sampler = false;
     info_.drafter = false;
     info_.snapshots = false;
+    info_.logprobs = true;
     info_.kv_mode = kv_fp4 ? KvMode::Q4 : (kv_int8 ? KvMode::Int8 : KvMode::F16);
     info_.mode = mode_str;
     if (kv_fp4) info_.lossy.push_back("kv-q4");

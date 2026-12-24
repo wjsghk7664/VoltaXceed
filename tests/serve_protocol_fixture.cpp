@@ -1,3 +1,5 @@
+#include "arch/execution_tier.h"
+#include "arch/rank_route.h"
 #include "core/env_registry.h"
 #include "core/parse_util.h"
 #include "serve/anthropic.h"
@@ -31,6 +33,11 @@
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 #include <format>
 #include <fstream>
 #include <iostream>
@@ -117,6 +124,7 @@ struct ScriptedBackend : vx::serve::Backend {
     bi.max_slots = 4;
     bi.max_context = 4096;
     bi.max_rows = 8;
+    bi.logprobs = true;
     bi.mode = "default";
     pos_by_slot.assign(4, 0);
     script_idx.assign(4, 0);
@@ -192,6 +200,11 @@ struct ScriptedBackend : vx::serve::Backend {
       size_t& idx = script_idx[static_cast<size_t>(it.slot)];
       const int32_t nxt = idx < script.size() ? script[idx++] : bi.eos[0];
       it.out = {nxt};
+      if (it.want_top_logprobs >= 0) {
+        std::vector<float> z(static_cast<size_t>(bi.n_vocab), -10.f);
+        if (nxt >= 0 && nxt < bi.n_vocab) z[static_cast<size_t>(nxt)] = 20.f;
+        it.logprobs.push_back(vx::serve::compute_token_logprob(z.data(), z.size(), nxt, it.want_top_logprobs));
+      }
     }
   }
 
@@ -5957,6 +5970,7 @@ void test_v080_production_completeness() {
         bi.max_slots = 2;
         bi.max_context = 1024;
         bi.max_rows = 2;
+        bi.logprobs = true;
       }
       const vx::serve::BackendInfo& info() const override { return bi; }
       int open() override { if (used) return -1; used = true; pos = 0; idx = 0; return 0; }
@@ -7612,7 +7626,15 @@ void test_v100_wave2_serve_convergence() {
   }
   // 4. Hardened multi-root scan_serve_models_dirs deterministic disambiguation
   {
-    const auto root = std::filesystem::temp_directory_path() / "vx_wave2_multiroot_test";
+#if defined(_WIN32)
+    const auto pid_tag = static_cast<long long>(_getpid());
+#else
+    const auto pid_tag = static_cast<long long>(::getpid());
+#endif
+    const auto ts_tag = static_cast<long long>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto root = std::filesystem::temp_directory_path() /
+                      ("vx_wave2_multiroot_test_" + std::to_string(pid_tag) + "_" + std::to_string(ts_tag));
     std::error_code ec;
     std::filesystem::remove_all(root, ec);
     const auto d1 = root / "alpha";
@@ -7631,6 +7653,103 @@ void test_v100_wave2_serve_convergence() {
     check(found.size() == 2, "bundle_discovery: multi-root scan retains both colliding bundles");
     check(found[0].model_id != found[1].model_id, "bundle_discovery: colliding IDs across roots are deterministically disambiguated");
     std::filesystem::remove_all(root, ec);
+  }
+}
+
+void test_v100_audit_moe_serve_regressions() {
+  // 1. OpenAI logprobs contract: reject logprobs=true/N with HTTP 400 when backend advertises info_.logprobs == false
+  {
+    const std::string kSimpleTmpl = "{% for m in messages %}{{ m.content }}{% endfor %}";
+    const auto vd = make_test_vocab(kSimpleTmpl);
+    vx::serve::Tokenizer tok(vd);
+    vx::serve::ChatTemplate tmpl(kSimpleTmpl, "", "<|im_end|>");
+    vx::serve::MockConfig mc;
+    mc.n_vocab = tok.n_vocab();
+    mc.eos = {vd.eos};
+    mc.max_slots = 2;
+    mc.max_context = 256;
+    mc.max_rows = 2;
+    mc.logprobs = false;
+    auto be = vx::serve::make_mock_backend(mc);
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    vx::serve::Scheduler sched(*be, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "ds41-no-lp";
+    ac.temperature = 0.0f;
+    vx::serve::Api api(sched, tok, &tmpl, nullptr, ac);
+
+    const auto chat_lp = api.chat(
+        R"({"model":"ds41-no-lp","messages":[{"role":"user","content":"hi"}],"max_tokens":2,"logprobs":true,"stream":false})");
+    check(chat_lp.reply.status == 400 && chat_lp.reply.body.find("logprobs") != std::string::npos,
+          "logprobs contract: chat logprobs=true returns HTTP 400 when backend.info().logprobs == false");
+
+    const auto cmpl_lp = api.completions(
+        R"({"model":"ds41-no-lp","prompt":"hi","max_tokens":2,"logprobs":2,"stream":false})");
+    check(cmpl_lp.reply.status == 400 && cmpl_lp.reply.body.find("logprobs") != std::string::npos,
+          "logprobs contract: completions logprobs=2 returns HTTP 400 when backend.info().logprobs == false");
+
+    const auto chat_ok = api.chat(
+        R"({"model":"ds41-no-lp","messages":[{"role":"user","content":"hi"}],"max_tokens":2,"logprobs":false,"stream":false})");
+    check(chat_ok.reply.status == 200,
+          "logprobs contract: chat logprobs=false still returns HTTP 200 when backend.info().logprobs == false");
+    sched.stop();
+  }
+
+  // 2. DeepSeekV41 ExecutionTier & RankRoute gating on CX_ENABLE_DS41 and volta pack
+  {
+    const auto ds_v100 = vx::arch::query_model_support(vx::arch::ModelFamily::DeepSeekV41, 7, 0);
+    const auto ds_5090 = vx::arch::query_model_support(vx::arch::ModelFamily::DeepSeekV41, 12, 0);
+    const auto rr_v100 = vx::arch::resolve_rank_route(
+        vx::arch::ModelFamily::DeepSeekV41, 0, 0, 7, 0, 80, 0, 32ULL << 30, 900.0, "V100");
+#if defined(CX_ENABLE_DS41)
+    const bool has_v = vx::arch::is_pack_compiled("volta");
+    const bool has_b = vx::arch::is_pack_compiled("blackwell");
+    check(ds_v100.tier == (has_v ? vx::arch::ExecutionTier::NativeSpecialized : vx::arch::ExecutionTier::PortableCompat),
+          "DeepSeekV41 sm_70 tier gated on volta pack when CX_ENABLE_DS41=ON");
+    check(ds_5090.tier == (has_b ? vx::arch::ExecutionTier::NativeSpecialized : vx::arch::ExecutionTier::PortableCompat),
+          "DeepSeekV41 sm_120 tier gated on blackwell pack when CX_ENABLE_DS41=ON");
+    check(std::string(rr_v100.active_pack) == (has_v ? "volta" : "portable"),
+          "DeepSeekV41 sm_70 rank_route active_pack requires volta pack");
+#else
+    check(ds_v100.tier == vx::arch::ExecutionTier::Unsupported,
+          "DeepSeekV41 sm_70 returns Unsupported when CX_ENABLE_DS41=OFF");
+    check(ds_5090.tier == vx::arch::ExecutionTier::Unsupported,
+          "DeepSeekV41 sm_120 returns Unsupported when CX_ENABLE_DS41=OFF");
+    check(rr_v100.tier == vx::arch::ExecutionTier::Unsupported && std::string(rr_v100.active_pack) == "none",
+          "DeepSeekV41 rank_route returns Unsupported/none when CX_ENABLE_DS41=OFF");
+#endif
+  }
+
+  // 3. ThinkFenceTracker embedded lead-byte rescan on mismatched think_tag_tail
+  {
+    vx::serve::ThinkFenceTracker tt;
+    tt.reset(/*in_reasoning=*/false, /*enable_tool_tracking=*/false, /*mistral_dialect=*/false);
+    bool open_allowed = true;
+    // Enter once, exit, then feed embedded double-lead "<<think>" across chunks: must rescan and enter!
+    check(tt.feed_content_check_open_think("<think>", open_allowed, true),
+          "think_tracker: initial <think> opens reasoning");
+    check(tt.feed_reasoning_token("</think>").closed, "think_tracker: </think> closes reasoning");
+    check(!tt.feed_content_check_open_think("<<", open_allowed, true),
+          "think_tracker: '<<' shifts first '<' and retains second '<'");
+    check(tt.feed_content_check_open_think("think>", open_allowed, true),
+          "think_tracker: trailing 'think>' completes re-entry");
+    check(tt.feed_reasoning_token("</think>").closed, "think_tracker: second </think> closes reasoning");
+    check(!tt.feed_content_check_open_think("<t<thi", open_allowed, true),
+          "think_tracker: '<t<thi' rescans to '<thi'");
+    check(tt.feed_content_check_open_think("nk>", open_allowed, true),
+          "think_tracker: 'nk>' completes '<think>' after '<t<thi'");
+  }
+  {
+    vx::serve::ThinkFenceTracker tt;
+    tt.reset(/*in_reasoning=*/false, /*enable_tool_tracking=*/false, /*mistral_dialect=*/false);
+    bool open_allowed = true;
+    // Line-start rescan after newline inside partial tag: "<t\n<think>"
+    check(!tt.feed_content_check_open_think("<t\n<thi", open_allowed, true),
+          "think_tracker: '<t\\n<thi' rescans at newline boundary");
+    check(tt.feed_content_check_open_think("nk>", open_allowed, true),
+          "think_tracker: newline-preceded '<think>' enters reasoning");
   }
 }
 
@@ -7670,6 +7789,7 @@ int main() {
     test_v080_codex_r1_regressions();
     test_v040_usability_suite();
     test_v100_wave2_serve_convergence();
+    test_v100_audit_moe_serve_regressions();
     std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";
     return 0;
   } catch (const std::exception& e) {

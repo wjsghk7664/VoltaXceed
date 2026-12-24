@@ -188,16 +188,23 @@ struct ThinkFenceTracker {
               open_tag.compare(0, think_tag_tail.size(), think_tag_tail) == 0) {
             continue;
           }
-          // Not an open tag: flush the buffered bytes as ordinary content.
+          // Not an open tag: shift out mismatched leading bytes as ordinary content,
+          // preserving the longest valid prefix of `open_tag` at an eligible boundary.
           std::string flushed;
           flushed.swap(think_tag_tail);
-          feed_content(flushed);
-          if (think_open_allowed) {
-            for (char fc : flushed) {
-              if (fc != ' ' && fc != '\t' && fc != '\n' && fc != '\r') {
-                think_open_allowed = false;
-                break;
-              }
+          size_t pos = 0;
+          while (pos < flushed.size()) {
+            const char fc = flushed[pos++];
+            feed_content(std::string_view(&fc, 1));
+            if (think_open_allowed && fc != ' ' && fc != '\t' && fc != '\n' && fc != '\r') {
+              think_open_allowed = false;
+            }
+            const std::string_view rem(flushed.data() + pos, flushed.size() - pos);
+            if (!rem.empty() && rem.size() < open_tag.size() &&
+                open_tag.compare(0, rem.size(), rem) == 0 &&
+                (think_open_allowed || (allow_mid_think && can_reenter_after()))) {
+              think_tag_tail.assign(rem);
+              break;
             }
           }
           continue;

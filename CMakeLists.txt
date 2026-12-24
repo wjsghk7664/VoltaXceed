@@ -106,7 +106,6 @@ set_source_files_properties(
   src/serve/anthropic.cpp
   src/serve/http_server.cpp
   src/serve/gpu_backend.cpp
-  src/dense/cli/axd_main.cpp
   src/dense/server/protocol_adapters.cpp
   src/dense/server/openai_server.cpp
   src/spec/vx_spec_main.cpp
@@ -453,7 +452,10 @@ if(VX_CUDA)
     set(CMAKE_CUDA_HOST_COMPILER "${CMAKE_CXX_COMPILER}" CACHE FILEPATH "CUDA host compiler" FORCE)
   endif()
   if(MSVC)
-    add_link_options(/NODEFAULTLIB:LIBCMT)
+    add_link_options(
+      "$<$<CONFIG:Debug>:/NODEFAULTLIB:LIBCMTD>"
+      "$<$<NOT:$<CONFIG:Debug>>:/NODEFAULTLIB:LIBCMT>"
+    )
   endif()
   enable_language(CUDA)
   if(_VX_NVCC_VER AND CMAKE_CUDA_COMPILER_VERSION MATCHES "^([0-9]+\\.[0-9]+)")
@@ -580,7 +582,7 @@ if(NOT CX_ENABLE_MOE_MODELS)
   target_include_directories(vxhost PUBLIC src)
   target_include_directories(vxhost SYSTEM PRIVATE third_party)
   if(WIN32)
-    target_link_libraries(vxhost PUBLIC synchronization ws2_32)
+    target_link_libraries(vxhost PUBLIC synchronization ws2_32 secur32 crypt32)
   endif()
   if(UNIX)
     find_package(Threads REQUIRED)

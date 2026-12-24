@@ -336,7 +336,7 @@ inline bool tc2_supported(int type, const GemvArgs& a, int R = 4) {
 // per shape must come before graph capture) and the resident blocks per SM at that size
 template <int F, int NP, class EP, int PROBE = 0>
 inline int tc2_prepare(size_t smem) {
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) && !defined(CX_ARCH_PACK_VOLTA)
   (void)smem;
   return 1;
 #else
@@ -363,7 +363,7 @@ inline int tc2_prepare(size_t smem) {
 }
 template <int F, class EP = EpStore, int PROBE = 0>
 inline void tc2_launch_f(const GemvArgs& a, int T, cudaStream_t st, const EP& ep = EP{}) {
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) && !defined(CX_ARCH_PACK_VOLTA)
   (void)a; (void)T; (void)st; (void)ep;
 #else
   if constexpr (Tc2Ok<F>::value) {

@@ -2716,7 +2716,8 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
                                          : (!hot_by_dt[di].empty() || (!gc_list.empty() && !defer_gpu_cold));
     if (need_eager_prequant) {
       if (!kern::launch_moe_prequant_x_sm70(x_dev, M, Config::kDim, dt, compute_stream, -1, strict_lossless_,
-                                            is_vtq_dtype(dt) ? vtq_need_f16 : false)) {
+                                            is_vtq_dtype(dt) ? vtq_need_f16 : false,
+                                            strict_lossless_ || use_det_slots)) {
         const cudaError_t ce = cudaGetLastError();
         if (!gc_list.empty() && !defer_gpu_cold) (void)cudaStreamSynchronize(h2d_stream_);
         last_err_ = (ce != cudaSuccess) ? ce : cudaErrorMemoryAllocation;
@@ -3028,7 +3029,8 @@ void GpuExpertPool::run_deferred_gpu_cold() {
     if (ds41_deferred_cold_needs_q8_reprequant(active_non_vtq_q8_dt, itc.dt)) {
       if (deferred_x_dev_ == nullptr || deferred_layer_M_ <= 0 ||
           !kern::launch_moe_prequant_x_sm70(deferred_x_dev_, deferred_layer_M_, Config::kDim, itc.dt,
-                                            compute_stream, -1, strict_lossless_, /*need_f16_scratch=*/false)) {
+                                            compute_stream, -1, strict_lossless_, /*need_f16_scratch=*/false,
+                                            strict_lossless_ || deferred_use_det_slots_)) {
         const cudaError_t ce = cudaGetLastError();
         (void)cudaStreamSynchronize(h2d_stream_);
         deferred_gpu_cold_.clear();

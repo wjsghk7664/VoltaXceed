@@ -832,6 +832,7 @@ void ContinuousBatchScheduler::process_embeddings_if_ready() {
       res.error = e.what();
       handle_kv_invalidated(e.what());
       emb.handle->finish(std::move(res));
+      active_emb_handle_.reset();
       return;
     } catch (const std::exception& e) {
       res.embedding.clear();

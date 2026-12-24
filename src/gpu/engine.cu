@@ -150,6 +150,7 @@ size_t set_weight_cache(bool on) {
 }
 }  // namespace vx::gpu
 
+#define VX_ENGINE_TU 1
 #include "gpu/engine_impl.cuh"
 #include "gpu/engine_api.cuh"
 #include "gpu/tracks.cuh"  // the tracks' engine code (hook v1), one include per track in merge order

@@ -256,7 +256,22 @@ DENSE_SHARED_TEST_FILES = [
 DENSE_SHARED_SCRIPT_FILES = [
     "audit_ptxas_spills.py",
     "ptxas_spill_allowlist.json",
+    "install.sh",
+    "install.ps1",
 ]
+
+DENSE_COMMON_TOOL_DIRS = (
+    "fitq128",
+    "vtq128",
+)
+
+DENSE_BLACKWELL_TOOL_FILES = (
+    "blackwell/convert_hf_dense_blackwell.py",
+    "blackwell/convert_hf_dflash_blackwell.py",
+    "blackwell/convert_hf_gemma4_mmproj_blackwell.py",
+    "blackwell/convert_hf_mmproj_blackwell.py",
+    "blackwell/convert_hf_muse_glimmer_blackwell.py",
+)
 
 CODE_SUFFIXES = {".h", ".hpp", ".cuh", ".cpp", ".cu", ".inl", ".c"}
 
@@ -328,6 +343,8 @@ def render_dense_cmakelists(spec: TargetSpec) -> str:
       set({pfx}_CUDA_ARCH "${{VX_CUDA_ARCH}}")
     elseif(DEFINED CX_CUDA_ARCH)
       set({pfx}_CUDA_ARCH "${{CX_CUDA_ARCH}}")
+    elseif(DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT "${{CMAKE_CUDA_ARCHITECTURES}}" STREQUAL "" AND NOT "${{CMAKE_CUDA_ARCHITECTURES}}" STREQUAL "52")
+      set({pfx}_CUDA_ARCH "${{CMAKE_CUDA_ARCHITECTURES}}")
     elseif(CUDAToolkit_VERSION VERSION_LESS "13.0")
       set({pfx}_CUDA_ARCH "70-real")
     else()
@@ -341,6 +358,8 @@ def render_dense_cmakelists(spec: TargetSpec) -> str:
       set({pfx}_CUDA_ARCH "${{VX_CUDA_ARCH}}")
     elseif(DEFINED CX_CUDA_ARCH)
       set({pfx}_CUDA_ARCH "${{CX_CUDA_ARCH}}")
+    elseif(DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT "${{CMAKE_CUDA_ARCHITECTURES}}" STREQUAL "" AND NOT "${{CMAKE_CUDA_ARCHITECTURES}}" STREQUAL "52")
+      set({pfx}_CUDA_ARCH "${{CMAKE_CUDA_ARCHITECTURES}}")
     elseif(_XCEED_IS_ARM64)
       if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.9")
         set({pfx}_CUDA_ARCH "121a-real")
@@ -367,6 +386,8 @@ def render_dense_cmakelists(spec: TargetSpec) -> str:
       set({pfx}_CUDA_ARCH "${{VX_CUDA_ARCH}}")
     elseif(DEFINED CX_CUDA_ARCH)
       set({pfx}_CUDA_ARCH "${{CX_CUDA_ARCH}}")
+    elseif(DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT "${{CMAKE_CUDA_ARCHITECTURES}}" STREQUAL "" AND NOT "${{CMAKE_CUDA_ARCHITECTURES}}" STREQUAL "52")
+      set({pfx}_CUDA_ARCH "${{CMAKE_CUDA_ARCHITECTURES}}")
     else()
       set({pfx}_CUDA_ARCH "{spec.default_cuda_arch}")
     endif()
@@ -380,24 +401,30 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-option({pfx}_CUDA "Enable CUDA GPU execution ({spec.cuda_desc})" ON)
-option({pfx}_WERROR "Treat compiler warnings as errors" OFF)
-option({pfx}_PTXAS_AUDIT "Emit verbose ptxas register/spill telemetry (-Xptxas=-v)" OFF)
-
-# Accept unified VX_* / CX_* aliases cleanly across all Xceed engines.
+# Accept unified VX_* / CX_* aliases as defaults without letting stale cached aliases
+# silently override an explicit -D{pfx}_CUDA / -D{pfx}_WERROR / -D{pfx}_PTXAS_AUDIT.
+set(_XCEED_DEFAULT_CUDA ON)
 if(DEFINED VX_CUDA)
-  set({pfx}_CUDA "${{VX_CUDA}}")
+  set(_XCEED_DEFAULT_CUDA "${{VX_CUDA}}")
 elseif(DEFINED CX_CUDA)
-  set({pfx}_CUDA "${{CX_CUDA}}")
+  set(_XCEED_DEFAULT_CUDA "${{CX_CUDA}}")
 endif()
+set(_XCEED_DEFAULT_WERROR OFF)
 if(DEFINED VX_WERROR)
-  set({pfx}_WERROR "${{VX_WERROR}}")
+  set(_XCEED_DEFAULT_WERROR "${{VX_WERROR}}")
 elseif(DEFINED CX_WERROR)
-  set({pfx}_WERROR "${{CX_WERROR}}")
+  set(_XCEED_DEFAULT_WERROR "${{CX_WERROR}}")
 endif()
+set(_XCEED_DEFAULT_PTXAS_AUDIT OFF)
 if(DEFINED VX_PTXAS_AUDIT)
-  set({pfx}_PTXAS_AUDIT "${{VX_PTXAS_AUDIT}}")
+  set(_XCEED_DEFAULT_PTXAS_AUDIT "${{VX_PTXAS_AUDIT}}")
+elseif(DEFINED CX_PTXAS_AUDIT)
+  set(_XCEED_DEFAULT_PTXAS_AUDIT "${{CX_PTXAS_AUDIT}}")
 endif()
+
+option({pfx}_CUDA "Enable CUDA GPU execution ({spec.cuda_desc})" "${{_XCEED_DEFAULT_CUDA}}")
+option({pfx}_WERROR "Treat compiler warnings as errors" "${{_XCEED_DEFAULT_WERROR}}")
+option({pfx}_PTXAS_AUDIT "Emit verbose ptxas register/spill telemetry (-Xptxas=-v)" "${{_XCEED_DEFAULT_PTXAS_AUDIT}}")
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release)
@@ -448,6 +475,9 @@ endif()
 if({pfx}_CUDA)
   find_package(CUDAToolkit REQUIRED)
 {arch_select_block}
+  if({pfx}_CUDA_ARCH MATCHES "(^|;)[0-9]+a(-|;|$)" AND CMAKE_VERSION VERSION_LESS "3.26")
+    message(FATAL_ERROR "{spec.brand_name}: CUDA architecture 'a' targets (${{{pfx}_CUDA_ARCH}}) require CMake >= 3.26 (found ${{CMAKE_VERSION}}).")
+  endif()
   set(CMAKE_CUDA_ARCHITECTURES "${{{pfx}_CUDA_ARCH}}")
   set(CMAKE_CUDA_RUNTIME_LIBRARY Static)
   if(MSVC)
@@ -498,6 +528,8 @@ set_source_files_properties(
   src/cli/axd_main.cpp
   src/plan/dense_planner.cpp
   src/probe/probe_host.cpp
+  src/server/protocol_adapters.cpp
+  src/server/openai_server.cpp
   PROPERTIES COMPILE_DEFINITIONS
     "VX_VERSION_STR=\\"${{PROJECT_VERSION}}\\";CX_BRAND_NAME=\\"{spec.brand_name}\\";CX_BRAND_SLUG=\\"{spec.slug}\\""
 )
@@ -538,7 +570,7 @@ target_include_directories({host_lib} PUBLIC "${{CMAKE_CURRENT_SOURCE_DIR}}/src"
 target_include_directories({host_lib} SYSTEM PRIVATE "${{CMAKE_CURRENT_SOURCE_DIR}}/third_party")
 target_compile_definitions({host_lib} PUBLIC {pack_defs_str})
 if(WIN32)
-  target_link_libraries({host_lib} PUBLIC synchronization ws2_32 shell32 winhttp secur32 crypt32)
+  target_link_libraries({host_lib} PUBLIC synchronization ws2_32 shell32 secur32 crypt32)
 else()
   find_package(Threads REQUIRED)
   target_link_libraries({host_lib} PUBLIC Threads::Threads ${{CMAKE_DL_LIBS}})
@@ -662,7 +694,7 @@ def render_dense_ci_yml(spec: TargetSpec) -> str:
           set -euo pipefail
           cmake -S . -B build-arm64 -G Ninja -DCMAKE_BUILD_TYPE=Release \\
             -D{pfx}_CUDA=ON -D{pfx}_CUDA_ARCH=121a-real -D{pfx}_WERROR=ON
-          cmake --build build-arm64 --target {bin_name} {test_bin} dense_hyper_w3_fixture -j
+          cmake --build build-arm64 --target {bin_name} {test_bin} dense_hyper_w3_fixture fitq_encoder vtq_encoder -j
           ctest --test-dir build-arm64 --output-on-failure
 """
 
@@ -713,7 +745,7 @@ jobs:
           set -euo pipefail
           cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release \\
             -D{pfx}_CUDA=ON -D{pfx}_CUDA_ARCH={spec.ci_cuda_arch} -D{pfx}_WERROR=ON
-          cmake --build build-cuda --target {bin_name} {test_bin} dense_hyper_w3_fixture -j
+          cmake --build build-cuda --target {bin_name} {test_bin} dense_hyper_w3_fixture fitq_encoder vtq_encoder -j
           ctest --test-dir build-cuda --output-on-failure
 {arm64_job}"""
 
@@ -722,7 +754,7 @@ def export_dense_target(cx_root: Path, spec: TargetSpec, dest: Path, sync_existi
     dest.mkdir(parents=True, exist_ok=True)
     if sync_existing:
         # Clean only managed code directories so repo-specific docs/benchmarks/assets/.git stay intact.
-        for d in ("src", "tests", "third_party", "cmake", "fork", "profiles", "benchmarks/prompts"):
+        for d in ("src", "tests", "third_party", "cmake", "fork", "profiles", "tools", "benchmarks/prompts"):
             p = dest / d
             if p.exists() and d != "benchmarks/prompts":
                 clean_dir_if_exists(p)
@@ -773,12 +805,30 @@ def export_dense_target(cx_root: Path, spec: TargetSpec, dest: Path, sync_existi
         copy_file_maybe_rewrite(manifest, dest / "cmake" / "utf8.manifest")
         copied += 1
 
-    # 7. Copy scripts/ (zero-spill ptxas gate)
+    # 7. Copy scripts/ (zero-spill ptxas gate + install helpers)
     for rel_sc in DENSE_SHARED_SCRIPT_FILES:
         sf = cx_root / "scripts" / rel_sc
         if sf.is_file():
             copy_file_maybe_rewrite(sf, dest / "scripts" / rel_sc)
             copied += 1
+
+    # 7b. Copy per-target Dense converter tools/
+    for tdir in DENSE_COMMON_TOOL_DIRS:
+        src_td = cx_root / "tools" / tdir
+        if not src_td.is_dir():
+            continue
+        for tf in sorted(src_td.rglob("*")):
+            if not tf.is_file() or "__pycache__" in tf.parts:
+                continue
+            rel = tf.relative_to(cx_root)
+            copy_file_maybe_rewrite(tf, dest / rel)
+            copied += 1
+    if spec.slug in ("adaxceed-dense", "blackwellxceed-dense"):
+        for rel_bt in DENSE_BLACKWELL_TOOL_FILES:
+            btf = cx_root / "tools" / rel_bt
+            if btf.is_file():
+                copy_file_maybe_rewrite(btf, dest / "tools" / rel_bt)
+                copied += 1
 
     # 8. Copy tests/
     for rel_ts in DENSE_SHARED_TEST_FILES:
@@ -843,10 +893,13 @@ def export_moe_target(cx_root: Path, spec: TargetSpec, dest: Path, sync_existing
     copy_file_maybe_rewrite(prof_src, dest / "fork" / "profile.cmake")
     copied += 1
 
-    # Copy upstream CI workflow if target lacks one (or keep unified CI synced)
+    # Copy & render upstream CI workflow with target fork brand slug for install layout checks.
     ci_src = cx_root / ".github" / "workflows" / "ci.yml"
     if ci_src.is_file():
-        copy_file_maybe_rewrite(ci_src, dest / ".github" / "workflows" / "ci.yml")
+        ci_txt = ci_src.read_text(encoding="utf-8")
+        ci_txt = ci_txt.replace("share/cudaxceed", f"share/{spec.slug}")
+        ci_txt = ci_txt.replace("licenses/cudaxceed", f"licenses/{spec.slug}")
+        write_text_lf(dest / ".github" / "workflows" / "ci.yml", ci_txt)
         copied += 1
 
     total_files = sum(1 for p in dest.rglob("*") if p.is_file() and ".git" not in p.parts)

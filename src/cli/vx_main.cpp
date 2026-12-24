@@ -2542,11 +2542,17 @@ int cmd_arch_matrix(const Args& a) {
   struct FamRow { vx::arch::ModelFamily fam; const char* id; const char* label; };
   struct ArchCol { int maj; int min; const char* id; const char* label; };
   static constexpr FamRow kFams[] = {
+#if defined(CX_ENABLE_DENSE_MODELS)
       {vx::arch::ModelFamily::Dense, "dense", "Universal Dense / VLM"},
+#endif
+#if defined(CX_ENABLE_MOE_MODELS)
       {vx::arch::ModelFamily::Qwen4Exp, "qwen4exp", "Qwen4-MoE (35B / 125B)"},
       {vx::arch::ModelFamily::Mistral5, "mistral5", "Mistral 5 (NemoChonk-95B)"},
       {vx::arch::ModelFamily::Gemma4Moe, "gemma4_moe", "Gemma 4 MoE (26B-A4B)"},
+#if defined(CX_ENABLE_DS41)
       {vx::arch::ModelFamily::DeepSeekV41, "ds41", "DeepSeek-V4.1 (CED+Engram)"},
+#endif
+#endif
   };
   static constexpr ArchCol kArchs[] = {
       {7, 0, "sm_70", "Volta (sm_70)"},

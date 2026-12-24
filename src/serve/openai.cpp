@@ -1585,6 +1585,7 @@ struct MultiStreamState {
   double max_queue_ms = 0.0;
   bool have_ttft = false;
   bool any_cancelled = false;
+  bool any_error = false;
   bool finished_stream = false;
 };
 
@@ -1875,6 +1876,7 @@ struct ApiSink final : Sink {
           multi->have_ttft = true;
         }
         if (f == Finish::Error) {
+          multi->any_error = true;
           const int st_code = (u.error_status > 0) ? u.error_status : 500;
           const char* etype = (st_code >= 400 && st_code < 500) ? "invalid_request_error" : "server_error";
           std::string pub_err = err;
@@ -1885,12 +1887,13 @@ struct ApiSink final : Sink {
           q->push(json{{"error", {{"message", pub_err}, {"type", etype}, {"param", nullptr}, {"code", nullptr}}}}.dump(-1, ' ', false, json::error_handler_t::replace));
         } else if (f == Finish::Cancel) {
           multi->any_cancelled = true;
+          q->mark_cancelled();
         } else {
           push_delta(chat ? json::object() : json(""), finish_reason(), drain_stream_lp());
         }
         if (--multi->remaining <= 0 && !multi->finished_stream) {
           multi->finished_stream = true;
-          if (multi->include_usage && !multi->any_cancelled) {
+          if (multi->include_usage && !multi->any_cancelled && !multi->any_error) {
             json c = chunk_base();
             c["choices"] = json::array();
             const double gen_s = (multi->max_total_ms - multi->min_ttft_ms) / 1000.0;
@@ -2421,6 +2424,9 @@ struct Api::Impl {
       if (tlp > 0 && !want_lp)
         throw ApiError(400, "top_logprobs requires logprobs=true", "invalid_request_error", "top_logprobs");
       if (want_lp) top_lp = std::max(top_lp, tlp);
+    }
+    if (want_lp && !s.backend().info().logprobs) {
+      throw ApiError(400, "logprobs is not supported by the active model backend", "invalid_request_error", "logprobs");
     }
     g.want_top_logprobs = want_lp ? top_lp : -1;
     int mt = default_max;
@@ -3322,20 +3328,38 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
                              "invalid_request_error", "messages");
             }
             std::vector<uint8_t> raw_bytes;
-            const bool is_http_url =
-                (url.size() >= 7 &&
-                 (url.compare(0, 7, "http://") == 0 || (url.size() >= 8 && url.compare(0, 8, "https://") == 0)));
+            std::string_view url_trimmed(url);
+            while (!url_trimmed.empty() &&
+                   (url_trimmed.front() == ' ' || url_trimmed.front() == '\t' ||
+                    url_trimmed.front() == '\r' || url_trimmed.front() == '\n')) {
+              url_trimmed.remove_prefix(1);
+            }
+            while (!url_trimmed.empty() &&
+                   (url_trimmed.back() == ' ' || url_trimmed.back() == '\t' ||
+                    url_trimmed.back() == '\r' || url_trimmed.back() == '\n')) {
+              url_trimmed.remove_suffix(1);
+            }
+            auto starts_ci = [](std::string_view sv, std::string_view pfx) -> bool {
+              if (sv.size() < pfx.size()) return false;
+              for (size_t k = 0; k < pfx.size(); ++k) {
+                const unsigned char a = static_cast<unsigned char>(sv[k]);
+                const unsigned char b = static_cast<unsigned char>(pfx[k]);
+                if (std::tolower(a) != std::tolower(b)) return false;
+              }
+              return true;
+            };
+            const bool is_http_url = starts_ci(url_trimmed, "http://") || starts_ci(url_trimmed, "https://");
             if (is_http_url && !c.remote_images.allow_private) {
               std::string rerr;
               int rstatus = 400;
-              if (!fetch_remote_image_ssrf_safe(url, kDefaultMaxRemoteImageBytes, raw_bytes, rerr, &rstatus,
+              if (!fetch_remote_image_ssrf_safe(url_trimmed, kDefaultMaxRemoteImageBytes, raw_bytes, rerr, &rstatus,
                                                 c.remote_images.enabled)) {
                 throw ApiError(rstatus, rerr.empty() ? "remote image fetch failed" : rerr,
                                rstatus >= 500 ? "server_error" : "invalid_request_error", "messages");
               }
             } else {
               try {
-                raw_bytes = vision::decode_image_source(url, c.remote_images);
+                raw_bytes = vision::decode_image_source(url_trimmed, c.remote_images);
               } catch (const std::exception& e) {
                 throw ApiError(400, e.what(), "invalid_request_error", "messages");
               }

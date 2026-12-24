@@ -21,13 +21,11 @@
 #include "kern/dense_ops.cuh"
 #include "l1x_tc2_volta.cuh"
 
-namespace vx::kern::dense::hc_tc {
+namespace vx::kern::dense::hc_tc::volta {
 
-inline constexpr int kSlots = 6, kWsFloats = 327680, kMaxM = 640, kMaxTiles = 64;
+inline constexpr int kWsFloats = 327680, kMaxM = 640, kMaxTiles = 64;
 __device__ float g_hc_ws[kSlots][kWsFloats];
 __device__ unsigned g_hc_cnt[kSlots][kMaxTiles];
-__device__ __half g_hc_xnh[kSlots][8 * 10240];
-__device__ float g_hc_xnscl[kSlots][8 * 4];
 
 inline bool hc_tc_on() {
   static const int env = [] {
@@ -942,8 +940,8 @@ __global__ void __launch_bounds__(128, NP <= 2 ? 4 : 2) router_tc_bf16_kernel(co
 }
 
 inline bool try_launch_router_bf16_tc(int t, const GemvArgs& a, int rc, cudaStream_t st) {
-  if (t == T_F16 && p15::try_launch_router_f16_hilo(t, a, rc, st)) return true;
-  if (t == T_BF16 && p15::try_launch_router_bf16_hilo(t, a, rc, st)) return true;
+  if (t == T_F16 && p15::volta::try_launch_router_f16_hilo(t, a, rc, st)) return true;
+  if (t == T_BF16 && p15::volta::try_launch_router_bf16_hilo(t, a, rc, st)) return true;
   const int mode = router_bf16_tc_mode();
   if (mode <= 0 || t != T_BF16 || rc != 16) return false;
   if (a.ncols != 2560 || a.nseg < 1 || a.nseg > 2 || a.seg[0].rows != 512 || a.seg[0].epi != EPI_NONE) return false;
@@ -960,8 +958,8 @@ inline bool try_launch_router_bf16_tc(int t, const GemvArgs& a, int rc, cudaStre
 
 inline bool try_launch_f16_or_q8_tc(int t, const GemvArgs& a, int rc, cudaStream_t st) {
   if (rc < 1 || rc > 16) return false;
-  if (t == T_F16 && rc >= 3 && p15::try_launch_router_f16_hilo(t, a, rc, st)) return true;
-  if (t == T_BF16 && rc >= 3 && p15::try_launch_router_bf16_hilo(t, a, rc, st)) return true;
+  if (t == T_F16 && rc >= 3 && p15::volta::try_launch_router_f16_hilo(t, a, rc, st)) return true;
+  if (t == T_BF16 && rc >= 3 && p15::volta::try_launch_router_bf16_hilo(t, a, rc, st)) return true;
   if (rc > 8) return false;
   // Router + shg only (avoid qsa_fork iq+ik contention with q on main stream; R >= router_f16_min_r)
   if (t == T_F16 && router_f16_tc_on() && rc >= router_f16_min_r() && a.ncols == 2560 &&
@@ -1432,4 +1430,4 @@ inline void init_device() {
                              cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kMaxUpSmem4));
 }
 
-}  // namespace vx::kern::dense::hc_tc
+}  // namespace vx::kern::dense::hc_tc::volta

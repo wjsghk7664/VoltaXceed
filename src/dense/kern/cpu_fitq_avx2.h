@@ -144,6 +144,10 @@ struct CpuFfnSlice {
   float skip_ratio = 0.0f;
   // Optional GPU-produced rotated INT8 activations `[M, n_embd / 128]` (eliminates CPU Phase-0 FWHT + quant!).
   const CpuPreQuantAct128* prequant_x = nullptr;
+  // Optional tensor-wide Blackwell NVFP4 `weight_scale_2` scalars (1.0f for FITQ/VTQ/Q8_0):
+  float gate_scale2 = 1.0f;
+  float up_scale2 = 1.0f;
+  float down_scale2 = 1.0f;
 };
 
 // General single-threaded or worker-range matrix-vector / small-batch GEMM (`y[M, N] = x[M, K] * W[N, K]^T`).
@@ -152,7 +156,7 @@ void dense_linear_cpu(uint32_t type, const uint8_t* weight, size_t rb,
                       int row_begin, int row_end, int ncols,
                       const float* x, int ldx, int M,
                       float* y, int ldy, bool accumulate = false,
-                      bool exact_fp32 = true);
+                      bool exact_fp32 = true, float scale2 = 1.0f);
 
 // Persistent multi-threaded NUMA-pinned CPU FFN worker pool with ~80 ns spin-then-park doorbell:
 class CpuFfnPool {

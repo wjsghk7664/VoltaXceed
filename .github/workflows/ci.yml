@@ -79,15 +79,15 @@ jobs:
           test -x /tmp/vx-install/bin/vx
           test -x /tmp/vx-install/bin/vx-serve
           test -x /tmp/vx-install/bin/vx-spec
-          test -f /tmp/vx-install/share/cudaxceed/assets/qwen38fn_popularity.txt
-          test -f /tmp/vx-install/share/cudaxceed/assets/qwen4_popularity.txt
-          test -f /tmp/vx-install/share/cudaxceed/assets/qwen38fn_vocab64k_ids.txt
-          test -f /tmp/vx-install/share/cudaxceed/assets/qwen4_ko_vocab64k_ids.txt
-          test -f /tmp/vx-install/share/cudaxceed/assets/deepseek_v41_engram_meta.bin
-          test -f /tmp/vx-install/share/cudaxceed/assets/deepseek_v41_popularity_L0_39.bin
-          test -x /tmp/vx-install/share/cudaxceed/scripts/vx_mtp_fetch.py
-          test -s /tmp/vx-install/share/licenses/cudaxceed/LICENSE
-          test -s /tmp/vx-install/share/licenses/cudaxceed/THIRD_PARTY_NOTICES.md
+          test -f /tmp/vx-install/share/voltaxceed/assets/qwen38fn_popularity.txt
+          test -f /tmp/vx-install/share/voltaxceed/assets/qwen4_popularity.txt
+          test -f /tmp/vx-install/share/voltaxceed/assets/qwen38fn_vocab64k_ids.txt
+          test -f /tmp/vx-install/share/voltaxceed/assets/qwen4_ko_vocab64k_ids.txt
+          test -f /tmp/vx-install/share/voltaxceed/assets/deepseek_v41_engram_meta.bin
+          test -f /tmp/vx-install/share/voltaxceed/assets/deepseek_v41_popularity_L0_39.bin
+          test -x /tmp/vx-install/share/voltaxceed/scripts/vx_mtp_fetch.py
+          test -s /tmp/vx-install/share/licenses/voltaxceed/LICENSE
+          test -s /tmp/vx-install/share/licenses/voltaxceed/THIRD_PARTY_NOTICES.md
           TEST_SCRIPT="$(pwd)/tests/test_mtp_fetch_offline.py"
           (
             cd /tmp
@@ -99,5 +99,5 @@ jobs:
             python3 -I "$TEST_SCRIPT" \
               --vx /tmp/vx-install/bin/vx \
               --vx-spec /tmp/vx-install/bin/vx-spec \
-              --script /tmp/vx-install/share/cudaxceed/scripts/vx_mtp_fetch.py
+              --script /tmp/vx-install/share/voltaxceed/scripts/vx_mtp_fetch.py
           )

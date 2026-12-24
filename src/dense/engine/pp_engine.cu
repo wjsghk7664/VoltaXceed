@@ -212,11 +212,30 @@ class PipelineEngineBackend final : public EngineBackend {
         const bool is_final = (i + 1 == stages_.size());
         const float* in_p = is_first ? nullptr : ((i & 1u) ? bounce_a_ptr() : bounce_b_ptr());
         float* out_p = is_final ? nullptr : ((i & 1u) ? bounce_b_ptr() : bounce_a_ptr());
-        stages_[i]->pipeline_prefill_chunk(slot_id, prompt_tokens.subspan(off, chunk), chunk_mm,
-                                           in_p, out_p, is_last, is_last,
-                                           is_final ? last_logits_out : nullptr,
-                                           is_final && keep_device_logits,
-                                           is_final ? &next_tok : nullptr);
+        try {
+          stages_[i]->pipeline_prefill_chunk(slot_id, prompt_tokens.subspan(off, chunk), chunk_mm,
+                                             in_p, out_p, is_last, is_last,
+                                             is_final ? last_logits_out : nullptr,
+                                             is_final && keep_device_logits,
+                                             is_final ? &next_tok : nullptr);
+        } catch (const vx::KvInvalidatedError&) {
+          reset_all_stages_nothrow();
+          throw;
+        } catch (const std::exception& e) {
+          if (i > 0 || off > 0) {
+            reset_all_stages_nothrow();
+            vx::fail_kv_invalidated("PipelineEngineBackend::prefill_slot: stage {} failed mid-prefill ({}); "
+                                    "all pipeline stages reset", i, e.what());
+          }
+          throw;
+        } catch (...) {
+          if (i > 0 || off > 0) {
+            reset_all_stages_nothrow();
+            vx::fail_kv_invalidated("PipelineEngineBackend::prefill_slot: stage {} failed mid-prefill; "
+                                    "all pipeline stages reset", i);
+          }
+          throw;
+        }
       }
       off += chunk;
     }
@@ -279,8 +298,13 @@ class PipelineEngineBackend final : public EngineBackend {
       const bool is_final = (i + 1 == stages_.size());
       const float* in_p = is_first ? nullptr : ((i & 1u) ? bounce_a_ptr() : bounce_b_ptr());
       float* out_p = is_final ? nullptr : ((i & 1u) ? bounce_b_ptr() : bounce_a_ptr());
-      stages_[i]->pipeline_eval_batch(windows, in_p, out_p, is_final ? argmax_out : nullptr,
-                                      is_final && keep_device_logits);
+      try {
+        stages_[i]->pipeline_eval_batch(windows, in_p, out_p, is_final ? argmax_out : nullptr,
+                                        is_final && keep_device_logits);
+      } catch (const vx::KvInvalidatedError&) {
+        reset_all_stages_nothrow();
+        throw;
+      }
     }
     const auto t1 = std::chrono::steady_clock::now();
     stats_.decode_steps += 1;
@@ -288,7 +312,28 @@ class PipelineEngineBackend final : public EngineBackend {
   }
 
   void commit_batch_paths(std::span<const BatchSlotCommit> commits) override {
-    for (auto& s : stages_) s->commit_batch_paths(commits);
+    for (size_t i = 0; i < stages_.size(); ++i) {
+      try {
+        stages_[i]->commit_batch_paths(commits);
+      } catch (const vx::KvInvalidatedError&) {
+        reset_all_stages_nothrow();
+        throw;
+      } catch (const std::exception& e) {
+        if (i > 0) {
+          reset_all_stages_nothrow();
+          vx::fail_kv_invalidated("PipelineEngineBackend::commit_batch_paths: stage {} failed after earlier stage "
+                                  "commit ({}); all pipeline stages reset", i, e.what());
+        }
+        throw;
+      } catch (...) {
+        if (i > 0) {
+          reset_all_stages_nothrow();
+          vx::fail_kv_invalidated("PipelineEngineBackend::commit_batch_paths: stage {} failed after earlier stage "
+                                  "commit; all pipeline stages reset", i);
+        }
+        throw;
+      }
+    }
     for (const auto& c : commits) stats_.decode_tokens += c.accepted_nodes.size();
   }
 
@@ -337,6 +382,15 @@ class PipelineEngineBackend final : public EngineBackend {
   }
 
  private:
+  void reset_all_stages_nothrow() noexcept {
+    for (auto& st : stages_) {
+      try {
+        if (st) st->reset_kv();
+      } catch (...) {
+      }
+    }
+  }
+
   void ensure_pinned_bounce(size_t elems) {
     if (elems <= bounce_cap_) return;
     const size_t bytes = elems * sizeof(float);
@@ -356,6 +410,15 @@ class PipelineEngineBackend final : public EngineBackend {
     if (na) (void)cudaFreeHost(na);
     if (nb) (void)cudaFreeHost(nb);
     (void)cudaGetLastError();
+    if (h_bounce_a_) {
+      (void)cudaFreeHost(h_bounce_a_);
+      h_bounce_a_ = nullptr;
+    }
+    if (h_bounce_b_) {
+      (void)cudaFreeHost(h_bounce_b_);
+      h_bounce_b_ = nullptr;
+    }
+    bounce_cap_ = 0;
     hidden_bounce_.resize(elems);
     hidden_bounce2_.resize(elems);
     bounce_cap_ = elems;

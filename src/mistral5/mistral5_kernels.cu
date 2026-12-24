@@ -6234,10 +6234,64 @@ __device__ __forceinline__ uint3 m5_ll16_spin_wait(const uint4* mp, uint32_t seq
   return m5_ld_ll16_payload(mp);
 }
 
+// Device-scope PTX ISA §8.2/§8.4 acquire/release/relaxed primitives (sm_70+, 0 MEMBAR.ALL.SYS!).
+__device__ __forceinline__ uint32_t m5_atom_add_u32_acq_rel_gpu(uint32_t* p, uint32_t v) {
+  uint32_t old;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+  asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;" : "=r"(old) : "l"(p), "r"(v) : "memory");
+#else
+  __threadfence();
+  old = atomicAdd(p, v);
+  __threadfence();
+#endif
+  return old;
+}
+__device__ __forceinline__ void m5_st_u32_rel_gpu(uint32_t* p, uint32_t v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+  asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+#else
+  __threadfence();
+  asm volatile("st.volatile.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+#endif
+}
+__device__ __forceinline__ uint32_t m5_ld_u32_acq_gpu(const uint32_t* p) {
+  uint32_t v;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+  asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+#else
+  asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+  __threadfence();
+#endif
+  return v;
+}
+__device__ __forceinline__ void m5_st_u32_rlx_gpu(uint32_t* p, uint32_t v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+  asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+#else
+  asm volatile("st.volatile.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+#endif
+}
+__device__ __forceinline__ void m5_st_f32_rlx_gpu(float* p, float v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+  asm volatile("st.relaxed.gpu.global.f32 [%0], %1;" ::"l"(p), "f"(v) : "memory");
+#else
+  asm volatile("st.volatile.global.f32 [%0], %1;" ::"l"(p), "f"(v) : "memory");
+#endif
+}
+__device__ __forceinline__ float m5_ld_f32_rlx_gpu(const float* p) {
+  float v;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+  asm volatile("ld.relaxed.gpu.global.f32 %0, [%1];" : "=f"(v) : "l"(p) : "memory");
+#else
+  asm volatile("ld.volatile.global.f32 %0, [%1];" : "=f"(v) : "l"(p) : "memory");
+#endif
+  return v;
+}
+
 __device__ __forceinline__ void m5_rowbar_wait(const uint32_t* p_seq, uint32_t seq, unsigned long long& t_end) {
   constexpr unsigned long long kTimeoutNs = 15ULL * 1000ULL * 1000ULL * 1000ULL;
   uint32_t spins = 0u;
-  while (m5_ld_u32_vol(p_seq) != seq) {
+  while (m5_ld_u32_acq_gpu(p_seq) != seq) {
     if ((++spins & 16383u) == 0u) {
       if (!t_end) t_end = m5_gtime() + kTimeoutNs;
       else if (m5_gtime() > t_end) {
@@ -6450,11 +6504,14 @@ __device__ __forceinline__ bool m5_bf16_ar_slice_smem(
 }
 
 // Deterministic self-resetting multi-CTA RowBar reduction for 1 or 2 norms (blockDim == 128 = 4 warps).
+// All cross-CTA barrier payloads use PTX GPU-scoped relaxed/acq_rel/release/acquire ops (bypassing SM L1 to coherent L2).
+// Broadcast of inv_a/inv_b across __syncthreads() uses a dedicated volatile shared buffer (`sh_inv[2]`)
+// rather than reusing `wsum_a[0]` so nvcc PRE cannot hoist an LDS before BAR.SYNC 0x0 on tid != 0 edges.
 template <bool DUAL_BAR>
 __device__ __forceinline__ void m5_rowbar_finalize(
     float sq_a, float sq_b, int r, int cta_id, int C, int D, float eps,
-    uint32_t seq, M5RowBar* __restrict__ d_row_bars,
-    float* __restrict__ wsum_a, float* __restrict__ wsum_b,
+    uint32_t seq, M5RowBar* d_row_bars,
+    float* wsum_a, float* wsum_b, volatile float* sh_inv,
     unsigned long long& t_end, float& inv_a_out, float& inv_b_out) {
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
@@ -6470,40 +6527,38 @@ __device__ __forceinline__ void m5_rowbar_finalize(
     const float cta_a = wsum_a[0] + wsum_a[1] + wsum_a[2] + wsum_a[3];
     const float cta_b = DUAL_BAR ? (wsum_b[0] + wsum_b[1] + wsum_b[2] + wsum_b[3]) : 0.0f;
     if (C == 1) {
-      wsum_a[0] = rsqrtf(cta_a / static_cast<float>(D) + eps);
-      if constexpr (DUAL_BAR) wsum_b[0] = rsqrtf(cta_b / static_cast<float>(D) + eps);
+      sh_inv[0] = rsqrtf(cta_a / static_cast<float>(D) + eps);
+      if constexpr (DUAL_BAR) sh_inv[1] = rsqrtf(cta_b / static_cast<float>(D) + eps);
     } else {
       M5RowBar& bar = d_row_bars[r];
-      bar.partial_a[cta_id] = cta_a;
-      if constexpr (DUAL_BAR) bar.partial_b[cta_id] = cta_b;
-      __threadfence();
-      const uint32_t arrived = atomicAdd(&bar.cnt, 1u) + 1u;
+      m5_st_f32_rlx_gpu(&bar.partial_a[cta_id], cta_a);
+      if constexpr (DUAL_BAR) m5_st_f32_rlx_gpu(&bar.partial_b[cta_id], cta_b);
+      const uint32_t arrived = m5_atom_add_u32_acq_rel_gpu(&bar.cnt, 1u) + 1u;
       if (arrived == static_cast<uint32_t>(C)) {
         float full_a = 0.0f;
         float full_b = 0.0f;
         for (int c = 0; c < C; ++c) {
-          full_a += m5_ld_f32_vol(&bar.partial_a[c]);
-          if constexpr (DUAL_BAR) full_b += m5_ld_f32_vol(&bar.partial_b[c]);
+          full_a += m5_ld_f32_rlx_gpu(&bar.partial_a[c]);
+          if constexpr (DUAL_BAR) full_b += m5_ld_f32_rlx_gpu(&bar.partial_b[c]);
         }
         const float ia = rsqrtf(full_a / static_cast<float>(D) + eps);
         const float ib = DUAL_BAR ? rsqrtf(full_b / static_cast<float>(D) + eps) : 0.0f;
-        bar.cnt = 0u;
-        bar.inv_a = ia;
-        if constexpr (DUAL_BAR) bar.inv_b = ib;
-        __threadfence();
-        m5_st_u32_vol(&bar.seq, seq);
-        wsum_a[0] = ia;
-        if constexpr (DUAL_BAR) wsum_b[0] = ib;
+        m5_st_u32_rlx_gpu(&bar.cnt, 0u);
+        m5_st_f32_rlx_gpu(&bar.inv_a, ia);
+        if constexpr (DUAL_BAR) m5_st_f32_rlx_gpu(&bar.inv_b, ib);
+        m5_st_u32_rel_gpu(&bar.seq, seq);
+        sh_inv[0] = ia;
+        if constexpr (DUAL_BAR) sh_inv[1] = ib;
       } else {
         m5_rowbar_wait(&bar.seq, seq, t_end);
-        wsum_a[0] = m5_ld_f32_vol(&bar.inv_a);
-        if constexpr (DUAL_BAR) wsum_b[0] = m5_ld_f32_vol(&bar.inv_b);
+        sh_inv[0] = m5_ld_f32_rlx_gpu(&bar.inv_a);
+        if constexpr (DUAL_BAR) sh_inv[1] = m5_ld_f32_rlx_gpu(&bar.inv_b);
       }
     }
   }
   __syncthreads();
-  inv_a_out = wsum_a[0];
-  inv_b_out = DUAL_BAR ? wsum_b[0] : 0.0f;
+  inv_a_out = sh_inv[0];
+  inv_b_out = DUAL_BAR ? sh_inv[1] : 0.0f;
 }
 
 // Kernel A: Full Fused LL16/LL8-BF16 AllReduce + WideResWrite + [Dual]ReadRMSNorm.
@@ -6579,8 +6634,9 @@ __global__ void __launch_bounds__(128) m5_ll16_bf16_ar_wide_res_rmsnorm_kernel(
   }
 
   // Step 3: Deterministic self-resetting RowBar reduction.
+  __shared__ volatile float sh_inv[2];
   float inv_a = 1.0f, inv_b = 1.0f;
-  m5_rowbar_finalize<DUAL_READ>(sq_a, sq_b, r, cta_id, C, D, eps, seq, d_row_bars, wsum_a, wsum_b, t_end, inv_a, inv_b);
+  m5_rowbar_finalize<DUAL_READ>(sq_a, sq_b, r, cta_id, C, D, eps, seq, d_row_bars, wsum_a, wsum_b, sh_inv, t_end, inv_a, inv_b);
 
   // Step 4: Coalesced float4 normalized output stores.
   const float4* wa4 = reinterpret_cast<const float4*>(nwa + col0);
@@ -6610,6 +6666,7 @@ __global__ void __launch_bounds__(128) m5_ll16_bf16_ar_moe_routed_norm_kernel(
     int R, int D_lat, int D) {
   extern __shared__ float s_buf[];
   __shared__ float wsum[4];
+  __shared__ volatile float sh_inv;
 
   const int bx = static_cast<int>(blockIdx.x);
   const int r = static_cast<int>(blockIdx.y);
@@ -6639,10 +6696,10 @@ __global__ void __launch_bounds__(128) m5_ll16_bf16_ar_moe_routed_norm_kernel(
     __syncthreads();
     if (tid == 0) {
       const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
-      wsum[0] = rsqrtf(ss / static_cast<float>(D_lat) + eps);
+      sh_inv = rsqrtf(ss / static_cast<float>(D_lat) + eps);
     }
     __syncthreads();
-    const float inv = wsum[0];
+    const float inv = sh_inv;
     const float4* nw4 = reinterpret_cast<const float4*>(routed_norm_w);
     float4* dst4 = reinterpret_cast<float4*>(z_norm_out + z_off);
     for (int i = tid; i < e4; i += 128) {
@@ -6722,8 +6779,9 @@ __global__ void __launch_bounds__(128, 4) m5_ll16_bf16_ar_add2_rmsnorm_kernel(
     sq_b = fmaf(mx.x, mx.x, fmaf(mx.y, mx.y, fmaf(mx.z, mx.z, fmaf(mx.w, mx.w, sq_b))));
   }
 
+  __shared__ volatile float sh_inv[2];
   float inv_a = 1.0f, inv_b = 1.0f;
-  m5_rowbar_finalize<true>(sq_a, sq_b, r, cta_id, C, D, eps, seq, d_row_bars, wsum_a, wsum_b, t_end, inv_a, inv_b);
+  m5_rowbar_finalize<true>(sq_a, sq_b, r, cta_id, C, D, eps, seq, d_row_bars, wsum_a, wsum_b, sh_inv, t_end, inv_a, inv_b);
 
   const float4* wa4 = reinterpret_cast<const float4*>(ffn_norm_w + col0);
   const float4* wb4 = reinterpret_cast<const float4*>(sc_norm_w + col0);

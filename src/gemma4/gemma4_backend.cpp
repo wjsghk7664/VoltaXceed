@@ -549,6 +549,7 @@ class Gemma4GpuBackend final : public serve::Backend {
     info_.offloading = ei.offloading;
     info_.tp_ep = ei.tp_ep;
     info_.expert_residency = ei.expert_residency;
+    info_.logprobs = true;
     info_.supports_ko_en_penalty = false;
     switch (ei.kv_mode) {
       case KvMode::F16: info_.lossy.push_back("kv_fp16"); break;

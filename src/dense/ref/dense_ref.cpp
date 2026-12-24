@@ -167,6 +167,8 @@ RawTensor slice_raw_rows(const RawTensor& src, int r0, int nrows) {
   dst.type = src.type;
   dst.nrows = nrows;
   dst.ncols = src.ncols;
+  dst.scale2 = src.scale2;
+  dst.input_scale = src.input_scale;
   dst.data = src.ptr() + static_cast<size_t>(r0) * src.row_bytes();
   return dst;
 }
@@ -175,7 +177,7 @@ void ref_matvec(const RawTensor& W, const float* x, float* y) {
   std::vector<float> row(static_cast<size_t>(W.ncols));
   const size_t rb = W.row_bytes();
   for (int r = 0; r < W.nrows; ++r) {
-    vx::quant::dequant_row(W.type, W.ptr() + static_cast<size_t>(r) * rb, W.ncols, row.data());
+    vx::quant::dequant_row_scaled(W.type, W.ptr() + static_cast<size_t>(r) * rb, W.ncols, W.scale2, row.data());
     double s = 0.0;
     for (int k = 0; k < W.ncols; ++k) s += static_cast<double>(row[k]) * x[k];
     y[r] = static_cast<float>(s);
@@ -317,6 +319,7 @@ RawDenseWeights make_synthetic_gemma4_fitq(int n_layer, int n_embd, int n_ff, in
   rw.output_head.type = fitq_type;
   rw.output_head.nrows = n_vocab;
   rw.output_head.ncols = n_embd;
+  rw.output_head.scale2 = rw.token_embd.scale2;
   rw.output_head.data = rw.token_embd.ptr();
   rw.output_norm = rand_norm(static_cast<size_t>(n_embd));
 
@@ -537,9 +540,9 @@ void GoldenCpuReference::forward_token(int32_t token_id, float* logits_out) {
   const float post_eps = s.effective_post_rms_eps();
 
   std::vector<float> x(static_cast<size_t>(s.n_embd));
-  vx::quant::dequant_row(w_.token_embd.type,
-                         w_.token_embd.ptr() + static_cast<size_t>(token_id) * w_.token_embd.row_bytes(),
-                         s.n_embd, x.data());
+  vx::quant::dequant_row_scaled(w_.token_embd.type,
+                                w_.token_embd.ptr() + static_cast<size_t>(token_id) * w_.token_embd.row_bytes(),
+                                s.n_embd, w_.token_embd.scale2, x.data());
   if (s.has_embed_norm) {
     ref_rmsnorm(x.data(), empty_w, s.n_embd, s.rms_eps, false, x.data());
   }
@@ -552,9 +555,9 @@ void GoldenCpuReference::forward_token(int32_t token_id, float* logits_out) {
     const int tot_ple = s.n_layer * s.ple_dim;
     ple_all.assign(static_cast<size_t>(tot_ple), 0.0f);
     std::vector<float> ple_tok(static_cast<size_t>(tot_ple), 0.0f);
-    vx::quant::dequant_row(w_.ple_table.type,
-                           w_.ple_table.ptr() + static_cast<size_t>(token_id) * w_.ple_table.row_bytes(),
-                           tot_ple, ple_tok.data());
+    vx::quant::dequant_row_scaled(w_.ple_table.type,
+                                  w_.ple_table.ptr() + static_cast<size_t>(token_id) * w_.ple_table.row_bytes(),
+                                  tot_ple, w_.ple_table.scale2, ple_tok.data());
     const float tok_sc = std::sqrt(static_cast<float>(s.ple_dim));
     for (float& v : ple_tok) v *= tok_sc;
 

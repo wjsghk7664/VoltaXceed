@@ -3,6 +3,8 @@
 #include "mistral5/mistral5_engine.h"
 #include "mistral5/vtq_mod/mistral5_engine.h"
 
+#include <cuda_runtime.h>
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -559,6 +561,7 @@ class Mistral5GpuBackend final : public serve::Backend {
     info_.offloading = ei.offloading;
     info_.tp_ep = ei.tp_ep;
     info_.expert_residency = ei.expert_residency;
+    info_.logprobs = true;
     info_.supports_ko_en_penalty = false;
     switch (ei.kv_mode) {
       case KvMode::F16: info_.lossy.push_back("kv_fp16"); break;
@@ -720,6 +723,39 @@ class Mistral5GpuBackend final : public serve::Backend {
     return eng_ ? eng_->position(slot) : 0;
   }
 
+  static bool m5_is_sticky_cuda_fault(cudaError_t ce) {
+    switch (ce) {
+      case cudaErrorIllegalAddress:
+      case cudaErrorAssert:
+      case cudaErrorHardwareStackError:
+      case cudaErrorLaunchFailure:
+      case cudaErrorIllegalInstruction:
+      case cudaErrorMisalignedAddress:
+      case cudaErrorECCUncorrectable:
+      case cudaErrorDevicesUnavailable:
+      case cudaErrorUnknown:
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  [[noreturn]] static void rethrow_m5_classified_error(int slot, const char* op, const std::exception& e) {
+    const cudaError_t ce = cudaPeekAtLastError();
+    if (m5_is_sticky_cuda_fault(ce)) {
+      fail_device(-1, "mistral5 {} fatal CUDA fault ({}): {}", op, cudaGetErrorString(ce), e.what());
+    }
+    (void)cudaGetLastError();
+    const std::string msg = e.what();
+    const bool is_oom = (ce == cudaErrorMemoryAllocation) ||
+                        (msg.find("out of memory") != std::string::npos) ||
+                        (msg.find("cudaMalloc") != std::string::npos);
+    if (is_oom) {
+      fail_resource(slot, "mistral5 {} out of memory: {}", op, msg);
+    }
+    throw RequestError(slot, std::format("mistral5 {} failed: {}", op, msg), 500);
+  }
+
   void prefill(std::vector<serve::PrefillItem>& items) override {
     std::lock_guard<std::mutex> lk(mu_);
     if (!eng_) fail("mistral5: backend is sleeping");
@@ -730,9 +766,21 @@ class Mistral5GpuBackend final : public serve::Backend {
         slot_p_acc_[static_cast<size_t>(it.slot)] = 0.85;
         slot_probe_skip_[static_cast<size_t>(it.slot)] = 0u;
       }
-      eng_->prefill(it.slot, it.tokens, it.want_logits, it.want_logits ? &it.logits : nullptr,
-                    nullptr, false, nullptr, it.cancel_fn,
-                    it.vision_spans.empty() ? nullptr : &it.vision_spans);
+      try {
+        eng_->prefill(it.slot, it.tokens, it.want_logits, it.want_logits ? &it.logits : nullptr,
+                      nullptr, false, nullptr, it.cancel_fn,
+                      it.vision_spans.empty() ? nullptr : &it.vision_spans);
+      } catch (const DeviceFaultError&) {
+        throw;
+      } catch (const ResourceExhaustedError& e) {
+        fail_resource(it.slot, "{}", e.what());
+      } catch (const RequestError& e) {
+        throw RequestError(it.slot, e.what(), e.http_status);
+      } catch (const std::bad_alloc& e) {
+        fail_resource(it.slot, "mistral5 prefill host out of memory: {}", e.what());
+      } catch (const std::runtime_error& e) {
+        rethrow_m5_classified_error(it.slot, "prefill", e);
+      }
       append_slot_hist(it.slot, it.tokens.data(), it.tokens.size());
       st_.prefill_tokens += it.tokens.size();
     }
@@ -891,7 +939,19 @@ class Mistral5GpuBackend final : public serve::Backend {
           }
         }
         StepOut so;
-        eng_->decode_batch(rows, so);
+        try {
+          eng_->decode_batch(rows, so);
+        } catch (const DeviceFaultError&) {
+          throw;
+        } catch (const ResourceExhaustedError&) {
+          throw;
+        } catch (const RequestError&) {
+          throw;
+        } catch (const std::bad_alloc& e) {
+          fail_resource(-1, "mistral5 decode_batch host out of memory: {}", e.what());
+        } catch (const std::runtime_error& e) {
+          rethrow_m5_classified_error(-1, "decode_batch", e);
+        }
         for (size_t k = 0; k < pb; ++k) {
           auto& it = items[plain_idx[p0 + k]];
           const spec::SamplerConfig dflt{};
@@ -933,6 +993,10 @@ class Mistral5GpuBackend final : public serve::Backend {
             append_slot_hist(it.slot, &it.root, 1);
             it.out.push_back(next_tok);
             it.flags = check_eos_flags(it, it.out);
+          } catch (const DeviceFaultError&) {
+            throw;
+          } catch (const ResourceExhaustedError&) {
+            throw;
           } catch (const RequestError& re) {
             append_slot_hist(it.slot, &it.root, 1);
             it.error_status = re.http_status;
@@ -1118,7 +1182,19 @@ class Mistral5GpuBackend final : public serve::Backend {
             if (shape_ok) {
               std::vector<TopKRow> d_tk;
               std::vector<int32_t> d_argmax;
-              eng_->mtp_draft_batch_shaped(d_slots, d_toks, step == 0, batch_topk, d_shapes, d_tk, d_argmax);
+              try {
+                eng_->mtp_draft_batch_shaped(d_slots, d_toks, step == 0, batch_topk, d_shapes, d_tk, d_argmax);
+              } catch (const DeviceFaultError&) {
+                throw;
+              } catch (const ResourceExhaustedError&) {
+                throw;
+              } catch (const RequestError&) {
+                throw;
+              } catch (const std::bad_alloc& e) {
+                fail_resource(-1, "mistral5 draft_step host out of memory: {}", e.what());
+              } catch (const std::runtime_error& e) {
+                rethrow_m5_classified_error(-1, "draft_step", e);
+              }
               for (size_t ak = 0; ak < active_k.size(); ++ak) {
                 const size_t k = active_k[ak];
                 spec::Dist q;
@@ -1140,7 +1216,19 @@ class Mistral5GpuBackend final : public serve::Backend {
 
           std::vector<std::vector<float>> d_logits;
           std::vector<int32_t> d_argmax;
-          eng_->mtp_draft_batch(d_slots, d_toks, step == 0, any_want_lg, d_logits, d_argmax);
+          try {
+            eng_->mtp_draft_batch(d_slots, d_toks, step == 0, any_want_lg, d_logits, d_argmax);
+          } catch (const DeviceFaultError&) {
+            throw;
+          } catch (const ResourceExhaustedError&) {
+            throw;
+          } catch (const RequestError&) {
+            throw;
+          } catch (const std::bad_alloc& e) {
+            fail_resource(-1, "mistral5 draft_step host out of memory: {}", e.what());
+          } catch (const std::runtime_error& e) {
+            rethrow_m5_classified_error(-1, "draft_step", e);
+          }
 
           for (size_t ak = 0; ak < active_k.size(); ++ak) {
             const size_t k = active_k[ak];
@@ -1282,7 +1370,19 @@ class Mistral5GpuBackend final : public serve::Backend {
         }
 
         std::vector<ChainVerifyOut> vout;
-        eng_->verify_chains(vin, vout);
+        try {
+          eng_->verify_chains(vin, vout);
+        } catch (const DeviceFaultError&) {
+          throw;
+        } catch (const ResourceExhaustedError&) {
+          throw;
+        } catch (const RequestError&) {
+          throw;
+        } catch (const std::bad_alloc& e) {
+          fail_resource(-1, "mistral5 verify_chains host out of memory: {}", e.what());
+        } catch (const std::runtime_error& e) {
+          rethrow_m5_classified_error(-1, "verify_chains", e);
+        }
 
         // Verify each tree and build commits
         std::vector<ChainCommitIn> commits(wb);
@@ -1382,6 +1482,10 @@ class Mistral5GpuBackend final : public serve::Backend {
               const double alpha = (p_obs < p_ema && p_ema >= 0.90) ? 0.25 : 0.40;
               p_ema = (1.0 - alpha) * p_ema + alpha * p_obs;
             }
+          } catch (const DeviceFaultError&) {
+            throw;
+          } catch (const ResourceExhaustedError&) {
+            throw;
           } catch (const RequestError& re) {
             append_slot_hist(wave_slots[k], &it.root, 1);
             it.error_status = re.http_status;
@@ -1398,7 +1502,19 @@ class Mistral5GpuBackend final : public serve::Backend {
             commits[k].n_accept_total = 1;
           }
         }
-        eng_->commit_chains(commits);
+        try {
+          eng_->commit_chains(commits);
+        } catch (const DeviceFaultError&) {
+          throw;
+        } catch (const ResourceExhaustedError&) {
+          throw;
+        } catch (const RequestError&) {
+          throw;
+        } catch (const std::bad_alloc& e) {
+          fail_resource(-1, "mistral5 commit_chains host out of memory: {}", e.what());
+        } catch (const std::runtime_error& e) {
+          rethrow_m5_classified_error(-1, "commit_chains", e);
+        }
         w0 += wb;
       }
     }
@@ -1463,7 +1579,19 @@ class Mistral5GpuBackend final : public serve::Backend {
   bool embed(const std::vector<int32_t>& tokens, std::vector<float>& out) override {
     std::lock_guard<std::mutex> lk(mu_);
     if (!eng_) fail("mistral5: backend is sleeping");
-    eng_->embed(tokens, out);
+    try {
+      eng_->embed(tokens, out);
+    } catch (const DeviceFaultError&) {
+      throw;
+    } catch (const ResourceExhaustedError&) {
+      throw;
+    } catch (const RequestError&) {
+      throw;
+    } catch (const std::bad_alloc& e) {
+      fail_resource(-1, "mistral5 embed host out of memory: {}", e.what());
+    } catch (const std::runtime_error& e) {
+      rethrow_m5_classified_error(-1, "embed", e);
+    }
     return true;
   }
 
@@ -1724,22 +1852,61 @@ DecodeSeqResult run_decode_sequence(Mistral5Engine& eng,
 // Runtime dispatch between primary FITQ1/Ampere/Ada/Blackwell/Pixtral/Hetero Mistral 5 engine (`vx::mistral5`)
 // and Volta/VTQ/VTQ_NM/RemoteAux/1-Graph-MTP/DFlash2/DMTP/LoRA modular engine (`vx::mistral5::vtq_mod`).
 bool should_use_vtq_mod_engine(const gguf::ModelFiles& mf, const Opt& opt) {
-  if (mf.is_fitq()) return false;
+  bool has_up_exps = false;
+  bool has_dn_exps = false;
+  bool all_routed_vtq = true;
+  if (!mf.is_fitq()) {
+    for (const auto* t : mf.tensors()) {
+      if (!t) continue;
+      const std::string_view nm = t->name;
+      if (nm.find("ffn_up_exps") != std::string_view::npos) {
+        has_up_exps = true;
+        if (!quant::vtq::is_vtq(static_cast<int>(t->type))) all_routed_vtq = false;
+      } else if (nm.find("ffn_down_exps") != std::string_view::npos) {
+        has_dn_exps = true;
+        if (!quant::vtq::is_vtq(static_cast<int>(t->type))) all_routed_vtq = false;
+      }
+    }
+  }
+  const bool has_vtq_routed_experts = !mf.is_fitq() && has_up_exps && has_dn_exps && all_routed_vtq;
+
+  const bool want_lora = has_opt(opt, "lora");
+  const bool want_remote_aux =
+      has_opt(opt, "remote-aux") || (std::getenv("VX_M5_REMOTE_AUX") && *std::getenv("VX_M5_REMOTE_AUX"));
+  const bool want_dflash2 =
+      (std::getenv("VX_DFLASH2_MODEL") && *std::getenv("VX_DFLASH2_MODEL")) ||
+      (std::getenv("VX_DFLASH2_TAP_DIR") && *std::getenv("VX_DFLASH2_TAP_DIR"));
+
+  if ((want_lora || want_remote_aux) && !has_vtq_routed_experts) {
+    fail("mistral5: {} requires a VTQ-quantized Mistral 5 GGUF (routed ffn_up_exps/ffn_down_exps in VTQ format); "
+         "non-VTQ/FITQ models are not supported by vtq_mod",
+         want_lora ? "--lora" : "--remote-aux");
+  }
+
   if (const char* env = std::getenv("VX_M5_ENGINE"); env && *env) {
     std::string low(cli::trim_ascii(env));
     for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    if (low == "vtq" || low == "volta" || low == "vtq_mod" || low == "mod") return true;
+    if (low == "vtq" || low == "volta" || low == "vtq_mod" || low == "mod") {
+      if (!has_vtq_routed_experts) {
+        fail("mistral5: VX_M5_ENGINE='{}' requires a VTQ-quantized Mistral 5 GGUF "
+             "(routed ffn_up_exps/ffn_down_exps in VTQ format)",
+             env);
+      }
+      return true;
+    }
     if (low == "ampere" || low == "fitq" || low == "primary" || low == "blackwell" || low == "ada") return false;
   }
-  // VTQ / VTQ_NM GGUF tensors are natively executed by vtq_mod.
-  for (const auto* t : mf.tensors()) {
-    if (t && quant::vtq::is_vtq(static_cast<int>(t->type))) return true;
-  }
+
+  // vtq_mod strictly requires VTQ routed experts; never route FITQ or non-VTQ GGUF models there.
+  if (!has_vtq_routed_experts) return false;
+
   // 40GbE RemoteAux, LoRA adapters, and DFlash2/DMTP Mistral 5 features live in vtq_mod.
-  if (has_opt(opt, "remote-aux") || has_opt(opt, "lora")) return true;
-  if (const char* ra = std::getenv("VX_M5_REMOTE_AUX"); ra && *ra) return true;
-  // Route Volta sm_70 GGUFs (without Pixtral vision) to the sm_70 HMMA.884 / Wave 6C-2 engine.
-  const std::vector<int> devs = parse_device_list(opt, /*probe_devices=*/true);
+  if (want_lora || want_remote_aux || want_dflash2) return true;
+
+  // Normalize GPU selection aliases (--device / --gpus / --devices / --tensor-split) before probing.
+  Opt norm = opt;
+  plan::normalize_cli_gpu_selection_opts(norm);
+  const std::vector<int> devs = parse_device_list(norm, /*probe_devices=*/true);
   if (!devs.empty()) {
     probe::Result pr;
     probe::Options po;
@@ -1748,7 +1915,9 @@ bool should_use_vtq_mod_engine(const gguf::ModelFiles& mf, const Opt& opt) {
     probe::probe_gpus(pr, po);
     for (const auto& g : pr.gpus) {
       if (g.index == devs[0] && g.error.empty()) {
-        if (g.cc_major == 7 && !vision::has_vision_tensors(mf)) return true;
+        // Route Volta sm_70 VTQ GGUFs (without Pixtral vision) to the sm_70 HMMA.884 / Wave 6C-2 engine.
+        // Keep Blackwell sm_12x (and Ampere/Ada) VTQ models on primary vx::mistral5 so bw_mistral5_sm120 executes.
+        if (g.cc_major == 7 && g.cc_minor == 0 && !vision::has_vision_tensors(mf)) return true;
         break;
       }
     }

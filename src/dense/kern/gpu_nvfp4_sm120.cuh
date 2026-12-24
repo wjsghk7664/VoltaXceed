@@ -187,7 +187,7 @@ template <bool FUSE_RMSNORM>
 static __global__ void __launch_bounds__(256, 4) k_gather_dequant_nvfp4_embd_f32(
     const uint8_t* __restrict__ embd_table, int n_vocab,
     const int32_t* __restrict__ token_ids, int M, int K,
-    float total_scale, float rms_eps, float* __restrict__ dst_f32) {
+    float pre_scale, float post_scale, float rms_eps, float* __restrict__ dst_f32) {
   __shared__ float s_wsum[8];
   __shared__ float s_row_f32[FUSE_RMSNORM ? 8192 : 1];
 
@@ -208,10 +208,11 @@ static __global__ void __launch_bounds__(256, 4) k_gather_dequant_nvfp4_embd_f32
   if constexpr (!FUSE_RMSNORM) {
     (void)s_wsum;
     (void)s_row_f32;
+    (void)post_scale;
     (void)rms_eps;
     for (int b = warp; b < nb; b += 8) {
       const uint8_t* blk = row_raw + static_cast<size_t>(b) * kNvfp4BlockBytes;
-      const float sc = ue4m3_to_f32_dev(blk[sb]) * total_scale;
+      const float sc = ue4m3_to_f32_dev(blk[sb]) * pre_scale;
       const float2 fv = __half22float2(fp4x2_to_half2(blk[4 + lane]));
       const int col = b * 64 + sb * 16 + byte_in_sb * 2;
       out_row[col + 0] = fv.x * sc;
@@ -223,7 +224,7 @@ static __global__ void __launch_bounds__(256, 4) k_gather_dequant_nvfp4_embd_f32
     float sum_sq = 0.0f;
     for (int b = warp; b < nb; b += 8) {
       const uint8_t* blk = row_raw + static_cast<size_t>(b) * kNvfp4BlockBytes;
-      const float sc = ue4m3_to_f32_dev(blk[sb]) * total_scale;
+      const float sc = ue4m3_to_f32_dev(blk[sb]) * pre_scale;
       const float2 fv = __half22float2(fp4x2_to_half2(blk[4 + lane]));
       const float v0 = fv.x * sc;
       const float v1 = fv.y * sc;
@@ -245,7 +246,7 @@ static __global__ void __launch_bounds__(256, 4) k_gather_dequant_nvfp4_embd_f32
       for (int mask = 4; mask > 0; mask >>= 1) {
         tot += __shfl_xor_sync(0xFFFFFFFFu, tot, mask);
       }
-      if (lane == 0) s_wsum[0] = rsqrtf(tot / static_cast<float>(K) + rms_eps);
+      if (lane == 0) s_wsum[0] = rsqrtf(tot / static_cast<float>(K) + rms_eps) * post_scale;
     }
     __syncthreads();
     const float inv_rms = s_wsum[0];
@@ -268,10 +269,10 @@ inline bool launch_gather_dequant_nvfp4_embd_f32(cudaStream_t stream,
   const unsigned grid = static_cast<unsigned>(M);
   if (fuse_weightless_rmsnorm) {
     k_gather_dequant_nvfp4_embd_f32<true><<<grid, 256, 0, stream>>>(
-        d_embd_table, n_vocab, d_token_ids, M, K, scale2 * embd_scale, rms_eps, d_dst_f32);
+        d_embd_table, n_vocab, d_token_ids, M, K, scale2, embd_scale, rms_eps, d_dst_f32);
   } else {
     k_gather_dequant_nvfp4_embd_f32<false><<<grid, 256, 0, stream>>>(
-        d_embd_table, n_vocab, d_token_ids, M, K, scale2 * embd_scale, 0.0f, d_dst_f32);
+        d_embd_table, n_vocab, d_token_ids, M, K, scale2 * embd_scale, 1.0f, 0.0f, d_dst_f32);
   }
   return true;
 }

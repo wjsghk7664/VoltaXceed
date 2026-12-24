@@ -230,6 +230,113 @@ class MuseOutputStreamParser {
   bool content_seg_started_ = false;
 };
 
+// Parses Hermes / Qwen / Llama / Mistral / Phi JSON `<tool_call>` payloads (`{"name": ..., "arguments": ...}`
+// or array of tool calls) into OpenAI-compatible `ToolCall` structs.
+std::vector<ToolCall> parse_json_tool_calls(std::string_view text);
+
+// Parses a native Gemma 4 `<|tool_call>call:name{k:<|"|>v<|"|>,n:42}<tool_call|>` payload (recursive-descent
+// parser converting Gemma 4's unquoted keys and `<|"|>`-delimited strings into strict RFC 8259 JSON `arguments`).
+// Falls back to `parse_json_tool_calls` if a fine-tuned Gemma 4 variant emits JSON inside `<|tool_call>`.
+// Returns empty vector on malformed or truncated payloads (e.g. hit `max_tokens`).
+std::vector<ToolCall> parse_gemma4_tool_calls(std::string_view text);
+
+struct Gemma4ControlTokens {
+  int32_t channel_open_id = -1;     // `<|channel>`
+  int32_t channel_close_id = -1;    // `<channel|>`
+  int32_t tool_call_open_id = -1;   // `<|tool_call>`
+  int32_t tool_call_close_id = -1;  // `<tool_call|>`
+  int32_t tool_resp_open_id = -1;   // `<|tool_response>`
+  int32_t tool_resp_close_id = -1;  // `<tool_response|>`
+  int32_t quote_escape_id = -1;     // `<|"|>`
+};
+
+// Native streaming output parser for Gemma 4 (`<|channel>thought\n...<channel|>`, `<|tool_call>call:...<tool_call|>`,
+// `<|"|>`, and `<|tool_response>...<tool_response|>`).
+// Handles BOTH special-token-ID streaming (`push_token`) AND raw text streaming (`push_text`).
+class Gemma4OutputStreamParser {
+ public:
+  Gemma4OutputStreamParser(const tok::Tokenizer* tok,
+                           Gemma4ControlTokens ctrl = {},
+                           bool parse_channels = true,
+                           bool initial_in_thought = false,
+                           std::vector<ToolDef> tools = {},
+                           bool tools_enabled = false,
+                           ToolChoiceMode tool_choice = ToolChoiceMode::Auto,
+                           std::string forced_tool_name = "",
+                           bool parallel_tool_calls = true);
+
+  void push_token(int32_t tok_id, MuseParsedChunk& out);
+  void push_text(std::string_view text, MuseParsedChunk& out);
+  void finish(MuseParsedChunk& out);
+
+ private:
+  enum class State : uint8_t { Content, ChannelName, Thought, ChannelOther, ToolCall, DiscardToolResp };
+
+  void process(MuseParsedChunk& out, bool final_flush);
+  void emit_content(std::string_view s, MuseParsedChunk& out);
+  void emit_reasoning(std::string_view s, MuseParsedChunk& out);
+  void emit_parsed_tool_calls(std::vector<ToolCall>& parsed, MuseParsedChunk& out);
+
+  std::unique_ptr<tok::StreamDecoder> dec_;
+  Gemma4ControlTokens ctrl_;
+  bool parse_channels_ = true;
+  std::vector<ToolDef> tools_;
+  bool tools_enabled_ = false;
+  ToolChoiceMode tool_choice_ = ToolChoiceMode::Auto;
+  std::string forced_tool_name_;
+  bool parallel_tool_calls_ = true;
+  size_t emitted_tool_calls_ = 0;
+
+  State state_ = State::Content;
+  std::string buf_;
+  bool trim_leading_content_nl_ = false;
+  bool has_emitted_content_ = false;
+  bool has_emitted_reasoning_ = false;
+  bool reasoning_seg_started_ = false;
+};
+
+// Universal streaming output parser for non-Muse/non-Gemma4 Dense models (Qwen, DeepSeek, Llama, Mistral, Phi, EXAONE):
+//   - Separates `<think>...</think>` and `<thought>...</thought>` into `reasoning_delta` with prefix holdback.
+//   - Parses `<tool_call>...</tool_call>` blocks into OpenAI `tool_calls` with `tool_choice`/`parallel_tool_calls`.
+class TagOutputStreamParser {
+ public:
+  TagOutputStreamParser(bool parse_think_tags = true,
+                        bool initial_in_think = false,
+                        std::vector<ToolDef> tools = {},
+                        bool tools_enabled = false,
+                        ToolChoiceMode tool_choice = ToolChoiceMode::Auto,
+                        std::string forced_tool_name = "",
+                        bool parallel_tool_calls = true);
+
+  void push_text(std::string_view text, MuseParsedChunk& out);
+  void push_token(int32_t tok_id, const struct ThinkSpecialIds& ids, tok::StreamDecoder& dec, MuseParsedChunk& out);
+  void finish(MuseParsedChunk& out);
+
+ private:
+  enum class State : uint8_t { Content, Think, ToolCall };
+
+  void process(MuseParsedChunk& out, bool final_flush);
+  void emit_content(std::string_view s, MuseParsedChunk& out);
+  void emit_reasoning(std::string_view s, MuseParsedChunk& out);
+  void emit_parsed_tool_calls(std::vector<ToolCall>& parsed, MuseParsedChunk& out);
+
+  bool parse_think_tags_ = true;
+  std::vector<ToolDef> tools_;
+  bool tools_enabled_ = false;
+  ToolChoiceMode tool_choice_ = ToolChoiceMode::Auto;
+  std::string forced_tool_name_;
+  bool parallel_tool_calls_ = true;
+  size_t emitted_tool_calls_ = 0;
+
+  State state_ = State::Content;
+  std::string think_close_tag_ = "</think>";
+  std::string buf_;
+  bool trim_leading_content_nl_ = false;
+  bool has_emitted_content_ = false;
+  bool has_emitted_reasoning_ = false;
+  bool reasoning_seg_started_ = false;
+};
+
 // Resolves effective chat template kind from model family + optional jinja-detected hint.
 model::ChatTemplateKind resolve_chat_template(model::Family family,
                                               model::ChatTemplateKind hint = model::ChatTemplateKind::Auto);
@@ -437,6 +544,7 @@ class OpenAIServer {
     int32_t start_tok_id = -1;
     int32_t thought_end_tok_id = -1;
     int32_t content_start_tok_id = -1;
+    Gemma4ControlTokens gemma4_ctrl;
     ThinkSpecialIds think_ids;
     std::mutex trie_mu;
     std::shared_ptr<const spec::VocabByteTrie> vocab_trie;

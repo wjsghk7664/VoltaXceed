@@ -2,21 +2,44 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <cerrno>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <set>
 
 #include "core/error.h"
 #include "platform/platform.h"
 
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef SECURITY_WIN32
+#define SECURITY_WIN32
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
-#include <winhttp.h>
+#include <security.h>
+#include <schannel.h>
 #else
-#include <sys/types.h>
-#include <sys/wait.h>
+#include <arpa/inet.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 #endif
 
@@ -211,6 +234,926 @@ std::vector<uint8_t> base64_decode(std::string_view b64) {
   return out;
 }
 
+std::string base64_encode(std::span<const uint8_t> bytes) {
+  static constexpr char kAlpha[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  out.reserve(((bytes.size() + 2u) / 3u) * 4u);
+  size_t i = 0;
+  while (i + 3u <= bytes.size()) {
+    const uint32_t v = (static_cast<uint32_t>(bytes[i]) << 16) |
+                       (static_cast<uint32_t>(bytes[i + 1u]) << 8) |
+                       static_cast<uint32_t>(bytes[i + 2u]);
+    out.push_back(kAlpha[(v >> 18) & 0x3Fu]);
+    out.push_back(kAlpha[(v >> 12) & 0x3Fu]);
+    out.push_back(kAlpha[(v >> 6) & 0x3Fu]);
+    out.push_back(kAlpha[v & 0x3Fu]);
+    i += 3u;
+  }
+  const size_t rem = bytes.size() - i;
+  if (rem == 1u) {
+    const uint32_t v = static_cast<uint32_t>(bytes[i]) << 16;
+    out.push_back(kAlpha[(v >> 18) & 0x3Fu]);
+    out.push_back(kAlpha[(v >> 12) & 0x3Fu]);
+    out.push_back('=');
+    out.push_back('=');
+  } else if (rem == 2u) {
+    const uint32_t v = (static_cast<uint32_t>(bytes[i]) << 16) |
+                       (static_cast<uint32_t>(bytes[i + 1u]) << 8);
+    out.push_back(kAlpha[(v >> 18) & 0x3Fu]);
+    out.push_back(kAlpha[(v >> 12) & 0x3Fu]);
+    out.push_back(kAlpha[(v >> 6) & 0x3Fu]);
+    out.push_back('=');
+  }
+  return out;
+}
+
+namespace {
+
+#if defined(_WIN32)
+using VisSock = SOCKET;
+constexpr VisSock kVisInvalidSock = INVALID_SOCKET;
+using VisSockLen = int;
+void vis_close_sock(VisSock s) {
+  if (s != kVisInvalidSock) ::closesocket(s);
+}
+void ensure_vision_net_init() {
+  static std::once_flag once;
+  std::call_once(once, []() {
+    WSADATA wsa{};
+    if (::WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+      vx::fail("vision: WSAStartup(2.2) failed");
+    }
+  });
+}
+#else
+using VisSock = int;
+constexpr VisSock kVisInvalidSock = -1;
+using VisSockLen = socklen_t;
+void vis_close_sock(VisSock s) {
+  if (s >= 0) ::close(s);
+}
+void ensure_vision_net_init() {}
+#endif
+
+uint32_t read_u32_be(const uint8_t* p) {
+  return (static_cast<uint32_t>(p[0]) << 24) |
+         (static_cast<uint32_t>(p[1]) << 16) |
+         (static_cast<uint32_t>(p[2]) << 8) |
+         static_cast<uint32_t>(p[3]);
+}
+
+bool vis_starts_with_ci(std::string_view s, std::string_view prefix) {
+  if (s.size() < prefix.size()) return false;
+  for (size_t i = 0; i < prefix.size(); ++i) {
+    unsigned char a = static_cast<unsigned char>(s[i]);
+    unsigned char b = static_cast<unsigned char>(prefix[i]);
+    if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+    if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b - 'A' + 'a');
+    if (a != b) return false;
+  }
+  return true;
+}
+
+bool is_public_ipv4_host_order(uint32_t ip) {
+  if ((ip >> 24) == 0u) return false;                    // 0.0.0.0/8 ("this" network / unspecified)
+  if ((ip >> 24) == 10u) return false;                   // 10.0.0.0/8 (RFC 1918 private)
+  if ((ip & 0xFFC00000u) == 0x64400000u) return false;   // 100.64.0.0/10 (CGNAT RFC 6598)
+  if ((ip >> 24) == 127u) return false;                  // 127.0.0.0/8 (loopback)
+  if ((ip & 0xFFFF0000u) == 0xA9FE0000u) return false;   // 169.254.0.0/16 (link-local / cloud IMDS)
+  if ((ip & 0xFFF00000u) == 0xAC100000u) return false;   // 172.16.0.0/12 (RFC 1918 private)
+  if ((ip & 0xFFFFFF00u) == 0xC0000000u) return false;   // 192.0.0.0/24 (IETF protocol assignments)
+  if ((ip & 0xFFFFFF00u) == 0xC0000200u) return false;   // 192.0.2.0/24 (TEST-NET-1)
+  if ((ip & 0xFFFF0000u) == 0xC0A80000u) return false;   // 192.168.0.0/16 (RFC 1918 private)
+  if ((ip & 0xFFFE0000u) == 0xC6120000u) return false;   // 198.18.0.0/15 (benchmarking)
+  if ((ip & 0xFFFFFF00u) == 0xC6336400u) return false;   // 198.51.100.0/24 (TEST-NET-2)
+  if ((ip & 0xFFFFFF00u) == 0xCB007100u) return false;   // 203.0.113.0/24 (TEST-NET-3)
+  if ((ip & 0xF0000000u) == 0xE0000000u) return false;   // 224.0.0.0/4 (multicast)
+  if ((ip & 0xF0000000u) == 0xF0000000u) return false;   // 240.0.0.0/4 (reserved / broadcast)
+  return true;
+}
+
+bool is_public_ipv6_bytes(const uint8_t b[16]) {
+  // IPv4-mapped `::ffff:w.x.y.z`
+  bool z10 = true;
+  for (int i = 0; i < 10; ++i) {
+    if (b[i] != 0u) { z10 = false; break; }
+  }
+  if (z10 && b[10] == 0xFFu && b[11] == 0xFFu) {
+    return is_public_ipv4_host_order(read_u32_be(b + 12));
+  }
+  // IPv4-translated `::ffff:0:w.x.y.z`
+  bool z8 = true;
+  for (int i = 0; i < 8; ++i) {
+    if (b[i] != 0u) { z8 = false; break; }
+  }
+  if (z8 && b[8] == 0xFFu && b[9] == 0xFFu && b[10] == 0u && b[11] == 0u) {
+    return is_public_ipv4_host_order(read_u32_be(b + 12));
+  }
+  // Reject `::/96` (includes `::`, `::1`, and deprecated IPv4-compatible `::w.x.y.z`)
+  if (z10 && b[10] == 0u && b[11] == 0u) return false;
+
+  // Reject NAT64 `64:ff9b::/96` and `64:ff9b:1::/48` unconditionally (internal NAT64 translators)
+  if (b[0] == 0x00u && b[1] == 0x64u && b[2] == 0xFFu && b[3] == 0x9Bu) return false;
+
+  // 6to4 `2002::/16`: validate embedded IPv4 in bits 16..47
+  if (b[0] == 0x20u && b[1] == 0x02u) {
+    return is_public_ipv4_host_order(read_u32_be(b + 2));
+  }
+  // Teredo `2001:0000::/32`: reject tunnel addresses
+  if (b[0] == 0x20u && b[1] == 0x01u && b[2] == 0x00u && b[3] == 0x00u) return false;
+  // Documentation `2001:db8::/32`
+  if (b[0] == 0x20u && b[1] == 0x01u && b[2] == 0x0Du && b[3] == 0xB8u) return false;
+  // Benchmarking `2001:2::/48`
+  if (b[0] == 0x20u && b[1] == 0x01u && b[2] == 0x00u && b[3] == 0x02u && b[4] == 0x00u && b[5] == 0x00u) {
+    return false;
+  }
+  // Discard-only `100::/64`
+  if (b[0] == 0x01u && b[1] == 0x00u && b[2] == 0u && b[3] == 0u &&
+      b[4] == 0u && b[5] == 0u && b[6] == 0u && b[7] == 0u) {
+    return false;
+  }
+  // Unique Local `fc00::/7`, Link-Local `fe80::/10`, Site-Local `fec0::/10`, Multicast `ff00::/8`
+  if ((b[0] & 0xFEu) == 0xFCu) return false;
+  if (b[0] == 0xFEu && (b[1] & 0xC0u) == 0x80u) return false;
+  if (b[0] == 0xFEu && (b[1] & 0xC0u) == 0xC0u) return false;
+  if (b[0] == 0xFFu) return false;
+
+  // Require IANA Global Unicast `2000::/3`
+  if ((b[0] & 0xE0u) != 0x20u) return false;
+  return true;
+}
+
+bool is_public_sockaddr(const sockaddr* sa) {
+  if (!sa) return false;
+  if (sa->sa_family == AF_INET) {
+    const auto* sin = reinterpret_cast<const sockaddr_in*>(sa);
+    const uint32_t ip_host = ntohl(sin->sin_addr.s_addr);
+    return is_public_ipv4_host_order(ip_host);
+  }
+  if (sa->sa_family == AF_INET6) {
+    const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(sa);
+    if (sin6->sin6_scope_id != 0) return false;
+    return is_public_ipv6_bytes(sin6->sin6_addr.s6_addr);
+  }
+  return false;
+}
+
+struct ParsedHttpUrl {
+  bool https = false;
+  std::string host;       // Bare hostname or IPv6 literal without `[...]`
+  std::string host_hdr;   // Host header value (includes `[ipv6]` and `:port` if non-default)
+  uint16_t port = 80;
+  std::string target;     // `/path?query`
+};
+
+ParsedHttpUrl parse_http_url(std::string_view url) {
+  if (url.size() > 8192) {
+    vx::fail("vision: remote image URL exceeds 8192 byte limit");
+  }
+  for (unsigned char ch : url) {
+    if (ch <= 0x20u || ch == 0x7Fu || ch == '\\') {
+      vx::fail("vision: remote image URL contains invalid control, whitespace, or backslash character");
+    }
+  }
+  ParsedHttpUrl u;
+  std::string_view rest;
+  if (vis_starts_with_ci(url, "http://")) {
+    u.https = false;
+    u.port = 80;
+    rest = url.substr(7);
+  } else if (vis_starts_with_ci(url, "https://")) {
+    u.https = true;
+    u.port = 443;
+    rest = url.substr(8);
+  } else {
+    vx::fail("vision: unsupported URL scheme in '{}' (only http:// and https:// allowed)", url);
+  }
+
+  size_t path_pos = rest.find_first_of("/?#");
+  std::string_view authority = (path_pos == std::string_view::npos) ? rest : rest.substr(0, path_pos);
+  std::string_view tail = (path_pos == std::string_view::npos) ? std::string_view{} : rest.substr(path_pos);
+  if (const size_t frag = tail.find('#'); frag != std::string_view::npos) {
+    tail = tail.substr(0, frag);
+  }
+  if (tail.empty()) {
+    u.target = "/";
+  } else if (tail.front() == '?') {
+    u.target = "/" + std::string(tail);
+  } else {
+    u.target = std::string(tail);
+  }
+  for (unsigned char ch : u.target) {
+    if (ch <= 0x20u || ch == 0x7Fu) vx::fail("vision: control character or space in URL target");
+  }
+
+  if (authority.empty()) vx::fail("vision: empty host in URL '{}'", url);
+  if (authority.find('@') != std::string_view::npos) {
+    vx::fail("vision: userinfo credentials in URL are prohibited for SSRF safety");
+  }
+
+  std::string_view port_sv;
+  bool is_v6_lit = false;
+  if (authority.front() == '[') {
+    const size_t rb = authority.find(']');
+    if (rb == std::string_view::npos || rb <= 1) vx::fail("vision: malformed IPv6 literal in URL '{}'", url);
+    u.host = std::string(authority.substr(1, rb - 1));
+    is_v6_lit = true;
+    if (rb + 1 < authority.size()) {
+      if (authority[rb + 1] != ':') vx::fail("vision: malformed port after IPv6 literal in URL '{}'", url);
+      port_sv = authority.substr(rb + 2);
+    }
+  } else {
+    const size_t colon = authority.rfind(':');
+    if (colon != std::string_view::npos) {
+      u.host = std::string(authority.substr(0, colon));
+      port_sv = authority.substr(colon + 1);
+    } else {
+      u.host = std::string(authority);
+    }
+  }
+  if (u.host.empty() || u.host.find('%') != std::string_view::npos) {
+    vx::fail("vision: invalid or zone-scoped host in URL '{}'", url);
+  }
+  for (unsigned char ch : u.host) {
+    if (ch <= 0x20u || ch >= 0x7Fu) vx::fail("vision: invalid character in URL host");
+  }
+  if (!port_sv.empty()) {
+    for (char ch : port_sv) {
+      if (ch < '0' || ch > '9') vx::fail("vision: non-numeric port '{}' in URL", port_sv);
+    }
+    const unsigned long pv = std::strtoul(std::string(port_sv).c_str(), nullptr, 10);
+    if (pv == 0 || pv > 65535) vx::fail("vision: port {} out of range [1, 65535]", pv);
+    u.port = static_cast<uint16_t>(pv);
+  }
+  const uint16_t def_port = u.https ? 443 : 80;
+  const std::string bracketed = is_v6_lit ? ("[" + u.host + "]") : u.host;
+  u.host_hdr = (u.port == def_port) ? bracketed : (bracketed + ":" + std::to_string(u.port));
+  return u;
+}
+
+std::string resolve_redirect_url(const ParsedHttpUrl& base, std::string_view loc) {
+  while (!loc.empty() && (loc.front() == ' ' || loc.front() == '\t')) loc.remove_prefix(1);
+  while (!loc.empty() && (loc.back() == ' ' || loc.back() == '\t' || loc.back() == '\r' || loc.back() == '\n')) {
+    loc.remove_suffix(1);
+  }
+  if (loc.empty()) vx::fail("vision: empty HTTP redirect Location header");
+  if (vis_starts_with_ci(loc, "http://") || vis_starts_with_ci(loc, "https://")) return std::string(loc);
+  if (loc.starts_with("//")) {
+    return (base.https ? "https:" : "http:") + std::string(loc);
+  }
+  const std::string origin = (base.https ? "https://" : "http://") + base.host_hdr;
+  if (loc.front() == '/') return origin + std::string(loc);
+  std::string base_dir = base.target;
+  if (const size_t q = base_dir.find('?'); q != std::string::npos) base_dir.resize(q);
+  const size_t sl = base_dir.rfind('/');
+  if (sl == std::string::npos) base_dir = "/";
+  else base_dir.resize(sl + 1);
+  return origin + base_dir + std::string(loc);
+}
+
+void set_vis_sock_timeouts(VisSock s, int timeout_ms) {
+#if defined(_WIN32)
+  const DWORD tv = static_cast<DWORD>(timeout_ms);
+  (void)::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+  (void)::setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+#else
+  struct timeval tv{};
+  tv.tv_sec = timeout_ms / 1000;
+  tv.tv_usec = (timeout_ms % 1000) * 1000;
+  (void)::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  (void)::setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+}
+
+VisSock connect_validated_sockaddr(const sockaddr* sa, VisSockLen salen, int timeout_ms) {
+  VisSock s = ::socket(sa->sa_family, SOCK_STREAM, IPPROTO_TCP);
+  if (s == kVisInvalidSock) return kVisInvalidSock;
+
+  int nodelay = 1;
+#if defined(_WIN32)
+  (void)::setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+  u_long nb = 1;
+  (void)::ioctlsocket(s, FIONBIO, &nb);
+#else
+  (void)::setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+  const int flags = ::fcntl(s, F_GETFL, 0);
+  if (flags >= 0) (void)::fcntl(s, F_SETFL, flags | O_NONBLOCK);
+#endif
+
+  const int rc = ::connect(s, sa, salen);
+  if (rc != 0) {
+#if defined(_WIN32)
+    const int err = ::WSAGetLastError();
+    if (err != WSAEWOULDBLOCK && err != WSAEINPROGRESS) {
+      vis_close_sock(s);
+      return kVisInvalidSock;
+    }
+    WSAPOLLFD pfd{};
+    pfd.fd = s;
+    pfd.events = POLLWRNORM;
+    const int prc = ::WSAPoll(&pfd, 1, timeout_ms);
+#else
+    if (errno != EINPROGRESS) {
+      vis_close_sock(s);
+      return kVisInvalidSock;
+    }
+    struct pollfd pfd{};
+    pfd.fd = s;
+    pfd.events = POLLOUT;
+    const int prc = ::poll(&pfd, 1, timeout_ms);
+#endif
+    if (prc <= 0) {
+      vis_close_sock(s);
+      return kVisInvalidSock;
+    }
+    int so_err = 0;
+    VisSockLen optlen = static_cast<VisSockLen>(sizeof(so_err));
+#if defined(_WIN32)
+    if (::getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_err), &optlen) != 0 || so_err != 0)
+#else
+    if (::getsockopt(s, SOL_SOCKET, SO_ERROR, &so_err, &optlen) != 0 || so_err != 0)
+#endif
+    {
+      vis_close_sock(s);
+      return kVisInvalidSock;
+    }
+  }
+
+#if defined(_WIN32)
+  u_long nb_off = 0;
+  (void)::ioctlsocket(s, FIONBIO, &nb_off);
+#else
+  if (flags >= 0) (void)::fcntl(s, F_SETFL, flags);
+#endif
+  set_vis_sock_timeouts(s, timeout_ms);
+  return s;
+}
+
+bool vis_send_all(VisSock s, const void* data, size_t len) {
+  const auto* p = static_cast<const char*>(data);
+  size_t off = 0;
+  while (off < len) {
+    const size_t rem = len - off;
+#if defined(_WIN32)
+    const int n = ::send(s, p + off, static_cast<int>(std::min<size_t>(rem, 1u << 20)), 0);
+#elif defined(MSG_NOSIGNAL)
+    const ssize_t n = ::send(s, p + off, rem, MSG_NOSIGNAL);
+#else
+    const ssize_t n = ::send(s, p + off, rem, 0);
+#endif
+    if (n <= 0) return false;
+    off += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+#if !defined(_WIN32)
+struct DynOpenSsl {
+  std::once_flag once;
+  bool ok = false;
+  int (*OPENSSL_init_ssl)(uint64_t, const void*) = nullptr;
+  const void* (*TLS_client_method)() = nullptr;
+  void* (*SSL_CTX_new)(const void*) = nullptr;
+  void (*SSL_CTX_free)(void*) = nullptr;
+  int (*SSL_CTX_set_default_verify_paths)(void*) = nullptr;
+  void (*SSL_CTX_set_verify)(void*, int, void*) = nullptr;
+  void* (*SSL_new)(void*) = nullptr;
+  void (*SSL_free)(void*) = nullptr;
+  int (*SSL_set_fd)(void*, int) = nullptr;
+  long (*SSL_ctrl)(void*, int, long, void*) = nullptr;
+  int (*SSL_set1_host)(void*, const char*) = nullptr;
+  long (*SSL_get_verify_result)(const void*) = nullptr;
+  int (*SSL_connect)(void*) = nullptr;
+  int (*SSL_write)(void*, const void*, int) = nullptr;
+  int (*SSL_read)(void*, void*, int) = nullptr;
+  int (*SSL_shutdown)(void*) = nullptr;
+
+  void init() {
+    std::call_once(once, [this]() {
+      void* h = ::dlopen("libssl.so.3", RTLD_LAZY);
+      if (!h) h = ::dlopen("libssl.so.1.1", RTLD_LAZY);
+      if (!h) h = ::dlopen("libssl.so", RTLD_LAZY);
+      if (!h) return;
+      auto sym = [&](const char* name) -> void* { return ::dlsym(h, name); };
+      OPENSSL_init_ssl = reinterpret_cast<decltype(OPENSSL_init_ssl)>(sym("OPENSSL_init_ssl"));
+      TLS_client_method = reinterpret_cast<decltype(TLS_client_method)>(sym("TLS_client_method"));
+      SSL_CTX_new = reinterpret_cast<decltype(SSL_CTX_new)>(sym("SSL_CTX_new"));
+      SSL_CTX_free = reinterpret_cast<decltype(SSL_CTX_free)>(sym("SSL_CTX_free"));
+      SSL_CTX_set_default_verify_paths =
+          reinterpret_cast<decltype(SSL_CTX_set_default_verify_paths)>(sym("SSL_CTX_set_default_verify_paths"));
+      SSL_CTX_set_verify = reinterpret_cast<decltype(SSL_CTX_set_verify)>(sym("SSL_CTX_set_verify"));
+      SSL_new = reinterpret_cast<decltype(SSL_new)>(sym("SSL_new"));
+      SSL_free = reinterpret_cast<decltype(SSL_free)>(sym("SSL_free"));
+      SSL_set_fd = reinterpret_cast<decltype(SSL_set_fd)>(sym("SSL_set_fd"));
+      SSL_ctrl = reinterpret_cast<decltype(SSL_ctrl)>(sym("SSL_ctrl"));
+      SSL_set1_host = reinterpret_cast<decltype(SSL_set1_host)>(sym("SSL_set1_host"));
+      SSL_get_verify_result = reinterpret_cast<decltype(SSL_get_verify_result)>(sym("SSL_get_verify_result"));
+      SSL_connect = reinterpret_cast<decltype(SSL_connect)>(sym("SSL_connect"));
+      SSL_write = reinterpret_cast<decltype(SSL_write)>(sym("SSL_write"));
+      SSL_read = reinterpret_cast<decltype(SSL_read)>(sym("SSL_read"));
+      SSL_shutdown = reinterpret_cast<decltype(SSL_shutdown)>(sym("SSL_shutdown"));
+      if (OPENSSL_init_ssl) (void)OPENSSL_init_ssl(0, nullptr);
+      ok = TLS_client_method && SSL_CTX_new && SSL_CTX_free && SSL_CTX_set_default_verify_paths &&
+           SSL_CTX_set_verify && SSL_new && SSL_free && SSL_set_fd && SSL_ctrl &&
+           SSL_set1_host && SSL_get_verify_result && SSL_connect && SSL_write && SSL_read && SSL_shutdown;
+    });
+  }
+};
+#endif
+
+std::string exchange_http_over_socket(VisSock s,
+                                      bool use_https,
+                                      const std::string& host,
+                                      const std::string& req_bytes,
+                                      size_t max_resp_bytes) {
+  if (!use_https) {
+    if (!vis_send_all(s, req_bytes.data(), req_bytes.size())) {
+      vx::fail("vision: failed to send HTTP request to '{}'", host);
+    }
+    std::string resp;
+    char buf[16384];
+    while (true) {
+#if defined(_WIN32)
+      const int n = ::recv(s, buf, sizeof(buf), 0);
+#else
+      const ssize_t n = ::recv(s, buf, sizeof(buf), 0);
+#endif
+      if (n == 0) break;
+      if (n < 0) vx::fail("vision: socket read error/timeout from '{}'", host);
+      if (resp.size() + static_cast<size_t>(n) > max_resp_bytes) {
+        vx::fail("vision: remote image response exceeds size limit");
+      }
+      resp.append(buf, static_cast<size_t>(n));
+    }
+    return resp;
+  }
+
+#if defined(_WIN32)
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+  const int wlen = ::MultiByteToWideChar(CP_UTF8, 0, host.c_str(), -1, nullptr, 0);
+  if (wlen <= 1) vx::fail("vision: invalid UTF-8 hostname '{}'", host);
+  std::wstring whost(static_cast<size_t>(wlen), L'\0');
+  (void)::MultiByteToWideChar(CP_UTF8, 0, host.c_str(), -1, whost.data(), wlen);
+
+  SCHANNEL_CRED scred{};
+  scred.dwVersion = SCHANNEL_CRED_VERSION;
+  scred.dwFlags = SCH_CRED_AUTO_CRED_VALIDATION | SCH_CRED_NO_DEFAULT_CREDS | SCH_USE_STRONG_CRYPTO;
+
+  CredHandle cred{};
+  TimeStamp exp{};
+  SECURITY_STATUS ss = ::AcquireCredentialsHandleW(
+      nullptr, const_cast<LPWSTR>(UNISP_NAME_W), SECPKG_CRED_OUTBOUND,
+      nullptr, &scred, nullptr, nullptr, &cred, &exp);
+  if (ss != SEC_E_OK) vx::fail("vision: Schannel AcquireCredentialsHandle failed (0x{:08x})", static_cast<uint32_t>(ss));
+
+  CtxtHandle ctx{};
+  bool have_ctx = false;
+  struct SchannelGuard {
+    CredHandle* cred_p;
+    CtxtHandle* ctx_p;
+    bool* have_ctx_p;
+    ~SchannelGuard() {
+      if (*have_ctx_p) ::DeleteSecurityContext(ctx_p);
+      ::FreeCredentialsHandle(cred_p);
+    }
+  } guard{&cred, &ctx, &have_ctx};
+
+  const DWORD req_flags = ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT | ISC_REQ_CONFIDENTIALITY |
+                          ISC_REQ_EXTENDED_ERROR | ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM;
+  DWORD ret_flags = 0;
+
+  SecBuffer out_buf{};
+  out_buf.BufferType = SECBUFFER_TOKEN;
+  SecBufferDesc out_desc{SECBUFFER_VERSION, 1, &out_buf};
+
+  ss = ::InitializeSecurityContextW(
+      &cred, nullptr, whost.data(), req_flags, 0, 0, nullptr, 0, &ctx, &out_desc, &ret_flags, &exp);
+  if (ss == SEC_I_CONTINUE_NEEDED || ss == SEC_E_OK) have_ctx = true;
+  if (out_buf.pvBuffer && out_buf.cbBuffer > 0) {
+    const bool ok_send = vis_send_all(s, out_buf.pvBuffer, out_buf.cbBuffer);
+    ::FreeContextBuffer(out_buf.pvBuffer);
+    out_buf.pvBuffer = nullptr;
+    if (!ok_send) vx::fail("vision: TLS ClientHello send failed to '{}'", host);
+  } else if (out_buf.pvBuffer) {
+    ::FreeContextBuffer(out_buf.pvBuffer);
+    out_buf.pvBuffer = nullptr;
+  }
+  if (ss != SEC_I_CONTINUE_NEEDED && ss != SEC_E_OK) {
+    vx::fail("vision: TLS handshake init failed for '{}' (0x{:08x})", host, static_cast<uint32_t>(ss));
+  }
+
+  std::vector<char> rx_enc;
+  rx_enc.reserve(32768);
+  char net_buf[16384];
+  while (ss == SEC_I_CONTINUE_NEEDED || ss == SEC_E_INCOMPLETE_MESSAGE) {
+    if (ss == SEC_E_INCOMPLETE_MESSAGE || rx_enc.empty()) {
+      const int n = ::recv(s, net_buf, sizeof(net_buf), 0);
+      if (n <= 0) vx::fail("vision: TLS handshake disconnected from '{}'", host);
+      rx_enc.insert(rx_enc.end(), net_buf, net_buf + n);
+      if (rx_enc.size() > (1u << 20)) vx::fail("vision: oversized TLS handshake from '{}'", host);
+    }
+    SecBuffer in_bufs[2]{};
+    in_bufs[0].cbBuffer = static_cast<unsigned long>(rx_enc.size());
+    in_bufs[0].BufferType = SECBUFFER_TOKEN;
+    in_bufs[0].pvBuffer = rx_enc.data();
+    in_bufs[1].BufferType = SECBUFFER_EMPTY;
+    SecBufferDesc in_desc{SECBUFFER_VERSION, 2, in_bufs};
+
+    out_buf = SecBuffer{};
+    out_buf.BufferType = SECBUFFER_TOKEN;
+    out_desc = SecBufferDesc{SECBUFFER_VERSION, 1, &out_buf};
+
+    ss = ::InitializeSecurityContextW(
+        &cred, &ctx, whost.data(), req_flags, 0, 0, &in_desc, 0, nullptr, &out_desc, &ret_flags, &exp);
+    if (ss == SEC_E_INCOMPLETE_MESSAGE) continue;
+
+    if (out_buf.pvBuffer && out_buf.cbBuffer > 0) {
+      const bool ok_send = vis_send_all(s, out_buf.pvBuffer, out_buf.cbBuffer);
+      ::FreeContextBuffer(out_buf.pvBuffer);
+      out_buf.pvBuffer = nullptr;
+      if (!ok_send) vx::fail("vision: TLS handshake send failed to '{}'", host);
+    } else if (out_buf.pvBuffer) {
+      ::FreeContextBuffer(out_buf.pvBuffer);
+      out_buf.pvBuffer = nullptr;
+    }
+
+    if (in_bufs[1].BufferType == SECBUFFER_EXTRA && in_bufs[1].cbBuffer > 0 &&
+        in_bufs[1].cbBuffer <= rx_enc.size()) {
+      const size_t keep = in_bufs[1].cbBuffer;
+      std::memmove(rx_enc.data(), rx_enc.data() + (rx_enc.size() - keep), keep);
+      rx_enc.resize(keep);
+    } else {
+      rx_enc.clear();
+    }
+
+    if (ss == SEC_E_OK) break;
+    if (ss != SEC_I_CONTINUE_NEEDED) {
+      vx::fail("vision: TLS certificate/handshake verification failed for '{}' (0x{:08x})",
+               host, static_cast<uint32_t>(ss));
+    }
+  }
+
+  SecPkgContext_StreamSizes sizes{};
+  if (::QueryContextAttributesW(&ctx, SECPKG_ATTR_STREAM_SIZES, &sizes) != SEC_E_OK ||
+      sizes.cbMaximumMessage == 0) {
+    vx::fail("vision: Schannel SECPKG_ATTR_STREAM_SIZES failed");
+  }
+
+  // Encrypt & transmit HTTP request
+  std::vector<char> tx_pkt(sizes.cbHeader + sizes.cbMaximumMessage + sizes.cbTrailer);
+  size_t tx_off = 0;
+  while (tx_off < req_bytes.size()) {
+    const size_t chunk = std::min<size_t>(req_bytes.size() - tx_off, sizes.cbMaximumMessage);
+    std::memcpy(tx_pkt.data() + sizes.cbHeader, req_bytes.data() + tx_off, chunk);
+    SecBuffer ebufs[4]{};
+    ebufs[0] = {sizes.cbHeader, SECBUFFER_STREAM_HEADER, tx_pkt.data()};
+    ebufs[1] = {static_cast<unsigned long>(chunk), SECBUFFER_DATA, tx_pkt.data() + sizes.cbHeader};
+    ebufs[2] = {sizes.cbTrailer, SECBUFFER_STREAM_TRAILER, tx_pkt.data() + sizes.cbHeader + chunk};
+    ebufs[3] = {0, SECBUFFER_EMPTY, nullptr};
+    SecBufferDesc edesc{SECBUFFER_VERSION, 4, ebufs};
+    if (::EncryptMessage(&ctx, 0, &edesc, 0) != SEC_E_OK) {
+      vx::fail("vision: TLS EncryptMessage failed");
+    }
+    const size_t pkt_len = static_cast<size_t>(ebufs[0].cbBuffer) + ebufs[1].cbBuffer + ebufs[2].cbBuffer;
+    if (!vis_send_all(s, tx_pkt.data(), pkt_len)) {
+      vx::fail("vision: TLS request send failed to '{}'", host);
+    }
+    tx_off += chunk;
+  }
+
+  std::string resp;
+  while (true) {
+    if (rx_enc.empty()) {
+      const int n = ::recv(s, net_buf, sizeof(net_buf), 0);
+      if (n == 0) break;
+      if (n < 0) vx::fail("vision: TLS socket read error/timeout from '{}'", host);
+      rx_enc.insert(rx_enc.end(), net_buf, net_buf + n);
+    }
+    SecBuffer dbufs[4]{};
+    dbufs[0] = {static_cast<unsigned long>(rx_enc.size()), SECBUFFER_DATA, rx_enc.data()};
+    dbufs[1].BufferType = SECBUFFER_EMPTY;
+    dbufs[2].BufferType = SECBUFFER_EMPTY;
+    dbufs[3].BufferType = SECBUFFER_EMPTY;
+    SecBufferDesc ddesc{SECBUFFER_VERSION, 4, dbufs};
+    const SECURITY_STATUS dss = ::DecryptMessage(&ctx, &ddesc, 0, nullptr);
+    if (dss == SEC_E_INCOMPLETE_MESSAGE) {
+      const int n = ::recv(s, net_buf, sizeof(net_buf), 0);
+      if (n == 0) break;
+      if (n < 0) vx::fail("vision: TLS truncated stream from '{}'", host);
+      rx_enc.insert(rx_enc.end(), net_buf, net_buf + n);
+      continue;
+    }
+    if (dss != SEC_E_OK && dss != SEC_I_CONTEXT_EXPIRED && dss != SEC_I_RENEGOTIATE) {
+      vx::fail("vision: TLS DecryptMessage failed from '{}' (0x{:08x})", host, static_cast<uint32_t>(dss));
+    }
+    size_t extra_len = 0;
+    const char* extra_ptr = nullptr;
+    for (int bi = 0; bi < 4; ++bi) {
+      if (dbufs[bi].BufferType == SECBUFFER_DATA && dbufs[bi].cbBuffer > 0) {
+        if (resp.size() + dbufs[bi].cbBuffer > max_resp_bytes) {
+          vx::fail("vision: remote HTTPS image response exceeds size limit");
+        }
+        resp.append(static_cast<const char*>(dbufs[bi].pvBuffer), dbufs[bi].cbBuffer);
+      } else if (dbufs[bi].BufferType == SECBUFFER_EXTRA && dbufs[bi].cbBuffer > 0) {
+        extra_len = dbufs[bi].cbBuffer;
+        extra_ptr = static_cast<const char*>(dbufs[bi].pvBuffer);
+      }
+    }
+    if (extra_ptr && extra_len > 0 && extra_len <= rx_enc.size()) {
+      std::memmove(rx_enc.data(), extra_ptr, extra_len);
+      rx_enc.resize(extra_len);
+    } else {
+      rx_enc.clear();
+    }
+    if (dss == SEC_I_CONTEXT_EXPIRED || dss == SEC_I_RENEGOTIATE) break;
+  }
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+  return resp;
+#else
+  static DynOpenSsl ssl_api;
+  ssl_api.init();
+  if (!ssl_api.ok) {
+    vx::fail("vision: OpenSSL (libssl.so.3 / libssl.so.1.1) not available for https:// fetch");
+  }
+  void* ctx = ssl_api.SSL_CTX_new(ssl_api.TLS_client_method());
+  if (!ctx) vx::fail("vision: SSL_CTX_new failed");
+  struct CtxGuard {
+    DynOpenSsl* api;
+    void* c;
+    ~CtxGuard() { if (c) api->SSL_CTX_free(c); }
+  } ctx_g{&ssl_api, ctx};
+
+  (void)ssl_api.SSL_CTX_set_default_verify_paths(ctx);
+  ssl_api.SSL_CTX_set_verify(ctx, 1 /*SSL_VERIFY_PEER*/, nullptr);
+
+  void* ssl = ssl_api.SSL_new(ctx);
+  if (!ssl) vx::fail("vision: SSL_new failed");
+  struct SslGuard {
+    DynOpenSsl* api;
+    void* h;
+    ~SslGuard() {
+      if (h) {
+        (void)api->SSL_shutdown(h);
+        api->SSL_free(h);
+      }
+    }
+  } ssl_g{&ssl_api, ssl};
+
+  if (ssl_api.SSL_set_fd(ssl, s) != 1) vx::fail("vision: SSL_set_fd failed");
+  if (ssl_api.SSL_set1_host(ssl, host.c_str()) != 1) vx::fail("vision: SSL_set1_host failed");
+  // SSL_CTRL_SET_TLSEXT_HOSTNAME = 55, TLSEXT_NAMETYPE_host_name = 0
+  (void)ssl_api.SSL_ctrl(ssl, 55, 0, const_cast<char*>(host.c_str()));
+  if (ssl_api.SSL_connect(ssl) != 1 || ssl_api.SSL_get_verify_result(ssl) != 0) {
+    vx::fail("vision: TLS handshake or X.509 certificate verification failed for '{}'", host);
+  }
+  size_t off = 0;
+  while (off < req_bytes.size()) {
+    const int chunk = static_cast<int>(std::min<size_t>(req_bytes.size() - off, 1u << 16));
+    const int nw = ssl_api.SSL_write(ssl, req_bytes.data() + off, chunk);
+    if (nw <= 0) vx::fail("vision: SSL_write failed to '{}'", host);
+    off += static_cast<size_t>(nw);
+  }
+  std::string resp;
+  char buf[16384];
+  while (true) {
+    const int nr = ssl_api.SSL_read(ssl, buf, sizeof(buf));
+    if (nr == 0) break;
+    if (nr < 0) vx::fail("vision: SSL_read error/timeout from '{}'", host);
+    if (resp.size() + static_cast<size_t>(nr) > max_resp_bytes) {
+      vx::fail("vision: remote HTTPS image response exceeds size limit");
+    }
+    resp.append(buf, static_cast<size_t>(nr));
+  }
+  return resp;
+#endif
+}
+
+std::string vis_ascii_lower(std::string_view sv) {
+  std::string out(sv);
+  for (char& c : out) {
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  }
+  return out;
+}
+
+std::string_view vis_trim(std::string_view sv) {
+  while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
+    sv.remove_prefix(1);
+  }
+  while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n')) {
+    sv.remove_suffix(1);
+  }
+  return sv;
+}
+
+std::vector<uint8_t> decode_chunked_http_body(std::string_view raw, size_t max_bytes) {
+  std::vector<uint8_t> out;
+  size_t p = 0;
+  while (p < raw.size()) {
+    const size_t crlf = raw.find("\r\n", p);
+    if (crlf == std::string_view::npos) vx::fail("vision: malformed chunked HTTP body");
+    std::string_view sz_line = vis_trim(raw.substr(p, crlf - p));
+    if (const size_t semi = sz_line.find(';'); semi != std::string_view::npos) {
+      sz_line = vis_trim(sz_line.substr(0, semi));
+    }
+    if (sz_line.empty()) vx::fail("vision: empty chunk size in HTTP response");
+    for (char ch : sz_line) {
+      if (!std::isxdigit(static_cast<unsigned char>(ch))) vx::fail("vision: invalid hex chunk size");
+    }
+    const unsigned long long csz = std::strtoull(std::string(sz_line).c_str(), nullptr, 16);
+    p = crlf + 2;
+    if (csz == 0) break;
+    if (csz > max_bytes || out.size() + static_cast<size_t>(csz) > max_bytes) {
+      vx::fail("vision: chunked image response exceeds {} MiB limit", max_bytes / (1024 * 1024));
+    }
+    if (p + static_cast<size_t>(csz) + 2 > raw.size()) {
+      vx::fail("vision: truncated chunked HTTP response body");
+    }
+    out.insert(out.end(),
+               reinterpret_cast<const uint8_t*>(raw.data() + p),
+               reinterpret_cast<const uint8_t*>(raw.data() + p + static_cast<size_t>(csz)));
+    p += static_cast<size_t>(csz) + 2;
+  }
+  return out;
+}
+
+std::vector<uint8_t> fetch_remote_image_ssrf_safe(std::string_view initial_url, size_t max_bytes) {
+  ensure_vision_net_init();
+  constexpr int kTimeoutMs = 15000;
+  constexpr int kMaxRedirects = 3;
+  std::string cur_url(initial_url);
+
+  for (int hop = 0; hop <= kMaxRedirects; ++hop) {
+    const ParsedHttpUrl u = parse_http_url(cur_url);
+
+    // Fast pre-check if `u.host` is already an IP literal: fail closed before DNS if non-public!
+    {
+      in_addr v4{};
+      in6_addr v6{};
+      if (::inet_pton(AF_INET, u.host.c_str(), &v4) == 1) {
+        if (!is_public_ipv4_host_order(ntohl(v4.s_addr))) {
+          vx::fail("vision: SSRF protection blocked non-public IPv4 address '{}'", u.host);
+        }
+      } else if (::inet_pton(AF_INET6, u.host.c_str(), &v6) == 1) {
+        if (!is_public_ipv6_bytes(v6.s6_addr)) {
+          vx::fail("vision: SSRF protection blocked non-public IPv6 address '{}'", u.host);
+        }
+      }
+    }
+
+    struct addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    const std::string port_str = std::to_string(u.port);
+    struct addrinfo* ai_head = nullptr;
+    const int gai = ::getaddrinfo(u.host.c_str(), port_str.c_str(), &hints, &ai_head);
+    if (gai != 0 || !ai_head) {
+      vx::fail("vision: DNS resolution failed for '{}' (rc={})", u.host, gai);
+    }
+    struct AddrInfoGuard {
+      addrinfo* p;
+      ~AddrInfoGuard() { if (p) ::freeaddrinfo(p); }
+    } ai_g{ai_head};
+
+    // Fail closed if ANY resolved record for `u.host` points to a private/loopback/link-local/reserved IP!
+    for (const addrinfo* ai = ai_head; ai != nullptr; ai = ai->ai_next) {
+      if (!is_public_sockaddr(ai->ai_addr)) {
+        vx::fail("vision: SSRF protection blocked non-public resolved IP for host '{}'", u.host);
+      }
+    }
+
+    // Zero-TOCTOU connect directly to the validated `sockaddr` (never re-resolving hostname or using proxy!).
+    VisSock sock = kVisInvalidSock;
+    for (const addrinfo* ai = ai_head; ai != nullptr; ai = ai->ai_next) {
+      sock = connect_validated_sockaddr(ai->ai_addr, static_cast<VisSockLen>(ai->ai_addrlen), kTimeoutMs);
+      if (sock != kVisInvalidSock) break;
+    }
+    if (sock == kVisInvalidSock) {
+      vx::fail("vision: TCP connect failed/timed out to '{}:{}'", u.host, u.port);
+    }
+    struct SockGuard {
+      VisSock s;
+      ~SockGuard() { vis_close_sock(s); }
+    } sock_g{sock};
+
+    std::string req;
+    req.reserve(256 + u.target.size() + u.host_hdr.size());
+    req += "GET " + u.target + " HTTP/1.1\r\n";
+    req += "Host: " + u.host_hdr + "\r\n";
+    req += "User-Agent: CUDAXceed/1.0\r\n";
+    req += "Accept: image/*,*/*;q=0.8\r\n";
+    req += "Accept-Encoding: identity\r\n";
+    req += "Connection: close\r\n\r\n";
+
+    const std::string raw_resp =
+        exchange_http_over_socket(sock, u.https, u.host, req, max_bytes + (256u << 10));
+    const size_t hdr_end = raw_resp.find("\r\n\r\n");
+    if (hdr_end == std::string::npos) {
+      vx::fail("vision: malformed HTTP response from '{}'", u.host);
+    }
+
+    const std::string_view hdr_sv(raw_resp.data(), hdr_end);
+    const size_t l0 = hdr_sv.find("\r\n");
+    const std::string_view status_line = (l0 == std::string_view::npos) ? hdr_sv : hdr_sv.substr(0, l0);
+    const size_t sp1 = status_line.find(' ');
+    if (sp1 == std::string_view::npos || !status_line.starts_with("HTTP/")) {
+      vx::fail("vision: invalid HTTP status line from '{}'", u.host);
+    }
+    const std::string_view code_sv = vis_trim(status_line.substr(sp1 + 1)).substr(0, 3);
+    const int status_code = std::atoi(std::string(code_sv).c_str());
+
+    std::string location;
+    bool is_chunked = false;
+    bool has_cl = false;
+    size_t content_len = 0;
+
+    size_t hcur = (l0 == std::string_view::npos) ? hdr_sv.size() : (l0 + 2);
+    while (hcur < hdr_sv.size()) {
+      const size_t nl = hdr_sv.find("\r\n", hcur);
+      const std::string_view line = (nl == std::string_view::npos) ? hdr_sv.substr(hcur) : hdr_sv.substr(hcur, nl - hcur);
+      if (const size_t col = line.find(':'); col != std::string_view::npos) {
+        const std::string hk = vis_ascii_lower(vis_trim(line.substr(0, col)));
+        const std::string_view hv = vis_trim(line.substr(col + 1));
+        if (hk == "location") {
+          location = std::string(hv);
+        } else if (hk == "transfer-encoding") {
+          if (vis_ascii_lower(hv).find("chunked") != std::string::npos) is_chunked = true;
+        } else if (hk == "content-length") {
+          const unsigned long long cl = std::strtoull(std::string(hv).c_str(), nullptr, 10);
+          if (cl > max_bytes) {
+            vx::fail("vision: remote image Content-Length ({}) exceeds {} MiB limit",
+                     cl, max_bytes / (1024 * 1024));
+          }
+          content_len = static_cast<size_t>(cl);
+          has_cl = true;
+        }
+      }
+      if (nl == std::string_view::npos) break;
+      hcur = nl + 2;
+    }
+
+    if (status_code == 301 || status_code == 302 || status_code == 303 ||
+        status_code == 307 || status_code == 308) {
+      if (hop == kMaxRedirects) {
+        vx::fail("vision: exceeded maximum HTTP redirect limit ({})", kMaxRedirects);
+      }
+      cur_url = resolve_redirect_url(u, location);
+      continue;
+    }
+    if (status_code < 200 || status_code >= 300) {
+      vx::fail("vision: HTTP {} fetching remote image from '{}'", status_code, u.host);
+    }
+
+    const std::string_view body_sv(raw_resp.data() + hdr_end + 4, raw_resp.size() - (hdr_end + 4));
+    if (is_chunked) {
+      return decode_chunked_http_body(body_sv, max_bytes);
+    }
+    if (has_cl) {
+      if (body_sv.size() < content_len) {
+        vx::fail("vision: truncated HTTP image body ({} < {} bytes)", body_sv.size(), content_len);
+      }
+      return std::vector<uint8_t>(
+          reinterpret_cast<const uint8_t*>(body_sv.data()),
+          reinterpret_cast<const uint8_t*>(body_sv.data() + content_len));
+    }
+    if (body_sv.size() > max_bytes) {
+      vx::fail("vision: remote image body exceeds {} MiB limit", max_bytes / (1024 * 1024));
+    }
+    return std::vector<uint8_t>(
+        reinterpret_cast<const uint8_t*>(body_sv.data()),
+        reinterpret_cast<const uint8_t*>(body_sv.data() + body_sv.size()));
+  }
+  vx::fail("vision: redirect loop fetching '{}'", initial_url);
+}
+
+}  // namespace
+
+bool is_public_unicast_ip_literal(std::string_view ip_str) {
+  ensure_vision_net_init();
+  ip_str = vis_trim(ip_str);
+  if (ip_str.size() >= 2 && ip_str.front() == '[' && ip_str.back() == ']') {
+    ip_str = ip_str.substr(1, ip_str.size() - 2);
+  }
+  if (ip_str.empty() || ip_str.find('%') != std::string_view::npos) return false;
+  const std::string s(ip_str);
+  in_addr v4{};
+  if (::inet_pton(AF_INET, s.c_str(), &v4) == 1) {
+    return is_public_ipv4_host_order(ntohl(v4.s_addr));
+  }
+  in6_addr v6{};
+  if (::inet_pton(AF_INET6, s.c_str(), &v6) == 1) {
+    return is_public_ipv6_bytes(v6.s6_addr);
+  }
+  return false;
+}
+
 RgbImage decode_image_bytes(std::span<const uint8_t> bytes) {
   if (bytes.empty()) vx::fail("vision: empty image buffer");
   if (bytes.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
@@ -232,181 +1175,21 @@ RgbImage decode_image_bytes(std::span<const uint8_t> bytes) {
 }
 
 std::vector<uint8_t> fetch_remote_image_bytes(std::string_view url, size_t max_bytes) {
-  if (!url.starts_with("http://") && !url.starts_with("https://")) {
-    vx::fail("vision: remote image URL must begin with http:// or https://");
-  }
-  if (url.size() > 8192) {
-    vx::fail("vision: remote image URL exceeds 8192 byte limit");
-  }
-  for (unsigned char c : url) {
-    if (c <= 0x20u || c == 0x7Fu) {
-      vx::fail("vision: remote image URL contains invalid control/whitespace character");
-    }
-  }
-
-#if defined(_WIN32)
-  const int wlen = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
-                                         url.data(), static_cast<int>(url.size()), nullptr, 0);
-  if (wlen <= 0) vx::fail("vision: remote URL is not valid UTF-8");
-  std::wstring wurl(static_cast<size_t>(wlen), L'\0');
-  ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
-                        url.data(), static_cast<int>(url.size()), wurl.data(), wlen);
-
-  URL_COMPONENTSW comps{};
-  comps.dwStructSize = sizeof(comps);
-  comps.dwSchemeLength = static_cast<DWORD>(-1);
-  comps.dwHostNameLength = static_cast<DWORD>(-1);
-  comps.dwUrlPathLength = static_cast<DWORD>(-1);
-  comps.dwExtraInfoLength = static_cast<DWORD>(-1);
-  if (!::WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &comps)) {
-    vx::fail("vision: malformed remote image URL '{}'", url);
-  }
-  if (comps.nScheme != INTERNET_SCHEME_HTTP && comps.nScheme != INTERNET_SCHEME_HTTPS) {
-    vx::fail("vision: unsupported URL scheme in '{}'", url);
-  }
-  const std::wstring whost(comps.lpszHostName, comps.dwHostNameLength);
-  std::wstring wpath;
-  if (comps.dwUrlPathLength > 0) wpath.assign(comps.lpszUrlPath, comps.dwUrlPathLength);
-  else wpath = L"/";
-  if (comps.dwExtraInfoLength > 0) wpath.append(comps.lpszExtraInfo, comps.dwExtraInfoLength);
-
-  struct WinHttpHandle {
-    HINTERNET h = nullptr;
-    ~WinHttpHandle() { if (h) ::WinHttpCloseHandle(h); }
-  };
-
-  WinHttpHandle sess{::WinHttpOpen(L"AmpereXceed-Dense/0.7",
-                                   WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0)};
-  if (!sess.h) vx::fail("vision: WinHttpOpen failed (err={})", static_cast<unsigned long>(::GetLastError()));
-  ::WinHttpSetTimeouts(sess.h, 10000, 10000, 15000, 15000);
-
-  WinHttpHandle conn{::WinHttpConnect(sess.h, whost.c_str(), comps.nPort, 0)};
-  if (!conn.h) vx::fail("vision: WinHttpConnect failed for '{}' (err={})", url, static_cast<unsigned long>(::GetLastError()));
-
-  const DWORD req_flags = (comps.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0u;
-  WinHttpHandle req{::WinHttpOpenRequest(conn.h, L"GET", wpath.c_str(), nullptr,
-                                         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, req_flags)};
-  if (!req.h) vx::fail("vision: WinHttpOpenRequest failed (err={})", static_cast<unsigned long>(::GetLastError()));
-
-  if (!::WinHttpSendRequest(req.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-      !::WinHttpReceiveResponse(req.h, nullptr)) {
-    vx::fail("vision: failed to fetch remote image '{}' (err={})", url, static_cast<unsigned long>(::GetLastError()));
-  }
-
-  DWORD status_code = 0;
-  DWORD status_sz = sizeof(status_code);
-  if (!::WinHttpQueryHeaders(req.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                             WINHTTP_HEADER_NAME_BY_INDEX, &status_code, &status_sz, WINHTTP_NO_HEADER_INDEX) ||
-      status_code < 200 || status_code >= 300) {
-    vx::fail("vision: remote image '{}' returned HTTP status {}", url, static_cast<unsigned long>(status_code));
-  }
-
-  std::vector<uint8_t> out;
-  std::array<uint8_t, 32768> buf{};
-  while (true) {
-    DWORD avail = 0;
-    if (!::WinHttpQueryDataAvailable(req.h, &avail)) {
-      vx::fail("vision: WinHttpQueryDataAvailable failed for '{}'", url);
-    }
-    if (avail == 0) break;
-    DWORD to_read = static_cast<DWORD>(std::min<size_t>(avail, buf.size()));
-    DWORD got = 0;
-    if (!::WinHttpReadData(req.h, buf.data(), to_read, &got)) {
-      vx::fail("vision: WinHttpReadData failed for '{}'", url);
-    }
-    if (got == 0) break;
-    if (out.size() + static_cast<size_t>(got) > max_bytes) {
-      vx::fail("vision: remote image '{}' exceeds {} MiB limit", url, max_bytes / (1024 * 1024));
-    }
-    out.insert(out.end(), buf.data(), buf.data() + got);
-  }
-  if (out.empty()) vx::fail("vision: remote image '{}' returned empty response", url);
-  return out;
-#else
-  int pipefd[2] = {-1, -1};
-  if (::pipe(pipefd) != 0) {
-    vx::fail("vision: pipe() failed for remote image fetch");
-  }
-  const std::string url_str(url);
-  const std::string max_sz_str = std::to_string(max_bytes);
-  const pid_t pid = ::fork();
-  if (pid < 0) {
-    ::close(pipefd[0]);
-    ::close(pipefd[1]);
-    vx::fail("vision: fork() failed for remote image fetch");
-  }
-  if (pid == 0) {
-    ::close(pipefd[0]);
-    (void)::dup2(pipefd[1], STDOUT_FILENO);
-    ::close(pipefd[1]);
-    // Invoke curl directly via execvp (zero shell interpretation, strict http/https protocol whitelist).
-    char* const argv[] = {
-        const_cast<char*>("curl"),
-        const_cast<char*>("-fsSL"),
-        const_cast<char*>("--proto"),
-        const_cast<char*>("=http,https"),
-        const_cast<char*>("--max-filesize"),
-        const_cast<char*>(max_sz_str.c_str()),
-        const_cast<char*>("--connect-timeout"),
-        const_cast<char*>("10"),
-        const_cast<char*>("--max-time"),
-        const_cast<char*>("15"),
-        const_cast<char*>("--"),
-        const_cast<char*>(url_str.c_str()),
-        nullptr,
-    };
-    ::execvp("curl", argv);
-    ::_exit(127);
-  }
-  ::close(pipefd[1]);
-
-  std::vector<uint8_t> out;
-  std::array<uint8_t, 32768> buf{};
-  bool too_large = false;
-  while (true) {
-    const ssize_t n = ::read(pipefd[0], buf.data(), buf.size());
-    if (n <= 0) break;
-    if (out.size() + static_cast<size_t>(n) > max_bytes) {
-      too_large = true;
-      break;
-    }
-    out.insert(out.end(), buf.data(), buf.data() + n);
-  }
-  ::close(pipefd[0]);
-
-  int wstatus = 0;
-  (void)::waitpid(pid, &wstatus, 0);
-  if (too_large) {
-    vx::fail("vision: remote image '{}' exceeds {} MiB limit", url, max_bytes / (1024 * 1024));
-  }
-  if (!WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != 0) {
-    vx::fail("vision: failed to fetch remote image '{}' (curl exit={})",
-             url, WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : -1);
-  }
-  if (out.empty()) vx::fail("vision: remote image '{}' returned empty response", url);
-  return out;
-#endif
+  return fetch_remote_image_ssrf_safe(url, max_bytes);
 }
 
 RgbImage load_image_from_source(std::string_view src,
                                 bool allow_local_files,
                                 bool allow_remote_urls) {
-  while (!src.empty() && (src.front() == ' ' || src.front() == '\t' || src.front() == '\r' || src.front() == '\n')) {
-    src.remove_prefix(1);
-  }
-  while (!src.empty() && (src.back() == ' ' || src.back() == '\t' || src.back() == '\r' || src.back() == '\n')) {
-    src.remove_suffix(1);
-  }
+  src = vis_trim(src);
   if (src.empty()) vx::fail("vision: empty image source");
 
   constexpr size_t kMaxImageFileBytes = 64ull * 1024 * 1024;
-  if (src.starts_with("data:")) {
+  if (vis_starts_with_ci(src, "data:")) {
     const size_t comma = src.find(',');
     if (comma == std::string_view::npos) vx::fail("vision: malformed data URI (missing comma)");
     const std::string_view meta = src.substr(0, comma);
-    if (meta.find(";base64") == std::string_view::npos) {
+    if (vis_ascii_lower(meta).find(";base64") == std::string::npos) {
       vx::fail("vision: data URI must be base64-encoded (got '{}')", meta);
     }
     const std::string_view payload = src.substr(comma + 1);
@@ -416,11 +1199,11 @@ RgbImage load_image_from_source(std::string_view src,
     const auto raw = base64_decode(payload);
     return decode_image_bytes(raw);
   }
-  if (src.starts_with("http://") || src.starts_with("https://")) {
+  if (vis_starts_with_ci(src, "http://") || vis_starts_with_ci(src, "https://")) {
     if (!allow_remote_urls) {
       vx::fail("vision: remote HTTP(S) image URLs are disabled by server policy; pass a data:image/...;base64 URI (or start server with --allow-remote-images)");
     }
-    const auto raw = fetch_remote_image_bytes(src, kMaxImageFileBytes);
+    const auto raw = fetch_remote_image_ssrf_safe(src, kMaxImageFileBytes);
     return decode_image_bytes(raw);
   }
   if (!allow_local_files) {
@@ -428,7 +1211,7 @@ RgbImage load_image_from_source(std::string_view src,
   }
 
   std::string path_str(src);
-  if (src.starts_with("file://")) {
+  if (vis_starts_with_ci(src, "file://")) {
     path_str = std::string(src.substr(7));
 #if defined(_WIN32)
     if (path_str.size() >= 3 && path_str[0] == '/' && path_str[2] == ':') path_str.erase(0, 1);

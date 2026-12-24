@@ -162,6 +162,7 @@ uint8_t* upload_fitq_sp_matrix(uint32_t type, const uint8_t* src, int nrows, siz
 struct alignas(16) DecodeStepMeta {
   int32_t prefix_before;
   int32_t pad[3];
+  int32_t tokens[kMaxSpecWindow];
   int32_t positions[kMaxSpecWindow];
   int32_t slots_swa[kMaxSpecWindow];
   int32_t slots_glob[kMaxSpecWindow];
@@ -263,6 +264,14 @@ static __global__ void __launch_bounds__(256) k_commit_kv_all_layers(
         if (vc != kc) vc[static_cast<size_t>(dst_slot) * d.kv_dim + idx] = vc[static_cast<size_t>(src_slot) * d.kv_dim + idx];
       }
     }
+  }
+}
+
+static __global__ void __launch_bounds__(256) k_scale_f32_inplace(
+    float* __restrict__ d_x, int total, float scale) {
+  const int idx = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+  if (idx < total) {
+    d_x[idx] *= scale;
   }
 }
 
@@ -578,11 +587,15 @@ struct GgufEngineImpl {
   std::vector<int> slot_seq_len;
   std::vector<int> slot_max_seq;
 
-  // Host embedding lookup copy (`[n_vocab, n_embd]`)
+  // Host embedding lookup copy (`[n_vocab, n_embd]`) + optional GPU NVFP4 zero-copy/VRAM table view
   uint32_t embd_type = 0;
   size_t embd_rb = 0;
   float embd_scale2 = 1.0f;
   std::vector<uint8_t> h_token_embd;
+  uint8_t* d_token_embd_table = nullptr;
+  bool token_embd_host_registered = false;
+  bool token_embd_device_alloc = false;
+  int32_t* d_prefill_tokens = nullptr;
 
   float* d_output_norm = nullptr;
   float* d_output_norm_bias = nullptr;
@@ -935,13 +948,45 @@ struct GgufEngineImpl {
     }
     stats.max_batch = max_batch;
 
-    // Host token embedding table copy + GPU output norm & head + optional Gemma 4 PLE
+    // Host token embedding table copy (+ optional GPU NVFP4 zero-copy/VRAM view) + GPU output norm & head + optional Gemma 4 PLE
     embd_type = rw.token_embd.type;
     embd_rb = rw.token_embd.row_bytes();
     embd_scale2 = rw.token_embd.scale2;
     const size_t embd_total = static_cast<size_t>(spec.n_vocab) * embd_rb;
-    h_token_embd.resize(embd_total);
+    h_token_embd.resize(embd_total + 64);
     std::memcpy(h_token_embd.data(), rw.token_embd.ptr(), embd_total);
+    std::memset(h_token_embd.data() + embd_total, 0, 64);
+    if (vx::quant::nvfp4::is_nvfp4(static_cast<int>(embd_type)) && (spec.n_embd % 64 == 0) && embd_total > 0) {
+      if (plan.hw.is_unified) {
+        if (cudaHostRegister(h_token_embd.data(), h_token_embd.size(), cudaHostRegisterMapped) == cudaSuccess) {
+          token_embd_host_registered = true;
+          if (cudaHostGetDevicePointer(&d_token_embd_table, h_token_embd.data(), 0) != cudaSuccess) {
+            (void)cudaGetLastError();
+            d_token_embd_table = nullptr;
+          }
+        } else {
+          (void)cudaGetLastError();
+        }
+      } else if (!plan.hw.is_wddm) {
+        const uint64_t plan_reserved = plan.drafter_vram_bytes + plan.opts.vision_vram_bytes;
+        const uint64_t extra_reserved = (cfg.reserved_vram_after_engine > plan_reserved)
+                                            ? (cfg.reserved_vram_after_engine - plan_reserved)
+                                            : 0ull;
+        const uint64_t raw_spare = (plan.usable_vram_budget > plan.total_vram_used_bytes)
+                                       ? (plan.usable_vram_budget - plan.total_vram_used_bytes)
+                                       : 0ull;
+        const uint64_t embd_spare = (raw_spare > extra_reserved) ? (raw_spare - extra_reserved) : 0ull;
+        if (embd_spare > static_cast<uint64_t>(embd_total) + (4ull << 30)) {
+          if (cudaMalloc(&d_token_embd_table, h_token_embd.size()) == cudaSuccess) {
+            token_embd_device_alloc = true;
+            AXD_CU_CK(cudaMemcpy(d_token_embd_table, h_token_embd.data(), h_token_embd.size(), cudaMemcpyHostToDevice));
+          } else {
+            (void)cudaGetLastError();
+            d_token_embd_table = nullptr;
+          }
+        }
+      }
+    }
 
     const bool ple_present = (spec.ple_dim > 0 && rw.ple_table.ptr() != nullptr && rw.ple_model_proj.ptr() != nullptr);
     bool allow_adapair_upload = (!cfg.force_wmma_fp16) &&
@@ -2054,11 +2099,16 @@ struct GgufEngineImpl {
     AXD_CU_CK(cudaMallocHost(&h_slots_swa_pin, static_cast<size_t>(h_positions_pin_cap) * sizeof(int32_t)));
     AXD_CU_CK(cudaMallocHost(&h_slots_glob_pin, static_cast<size_t>(h_positions_pin_cap) * sizeof(int32_t)));
     AXD_CU_CK(cudaMallocHost(&h_tree_mask_pin, static_cast<size_t>(max_decode_m) * sizeof(uint32_t)));
-    if ((is_vtq_type(embd_type) || vx::quant::fitq::is_fitq(static_cast<int>(embd_type))) &&
-        (spec.n_embd % 128 == 0) && embd_rb > 0) {
+    if ((((is_vtq_type(embd_type) || vx::quant::fitq::is_fitq(static_cast<int>(embd_type))) &&
+          (spec.n_embd % 128 == 0)) ||
+         (vx::quant::nvfp4::is_nvfp4(static_cast<int>(embd_type)) && (spec.n_embd % 64 == 0))) &&
+        embd_rb > 0) {
       const size_t raw_stage_b = mb * embd_rb;
       AXD_CU_CK(cudaMallocHost(&h_embd_raw_pin, raw_stage_b));
       AXD_CU_CK(cudaMalloc(&d_embd_raw_stage, raw_stage_b + 64));
+    }
+    if (d_token_embd_table != nullptr) {
+      AXD_CU_CK(cudaMalloc(&d_prefill_tokens, mb * sizeof(int32_t)));
     }
     if (const char* dg = std::getenv("AXD_DISABLE_CUDA_GRAPH"); dg && dg[0] == '1') {
       cuda_graph_disabled = true;
@@ -2177,6 +2227,17 @@ struct GgufEngineImpl {
     cf(d_x_done_cnt);
     cf(d_tap_bf16); d_tap_alloc_bytes = 0;
     cf(d_embd_raw_stage);
+    cf(d_prefill_tokens);
+    if (token_embd_device_alloc) {
+      cf(d_token_embd_table);
+      token_embd_device_alloc = false;
+    } else {
+      if (token_embd_host_registered && !h_token_embd.empty()) {
+        (void)cudaHostUnregister(h_token_embd.data());
+        token_embd_host_registered = false;
+      }
+      d_token_embd_table = nullptr;
+    }
     cf(d_step_meta);
     chf(h_embd_raw_pin);
     chf(h_embd_stage_pin);
@@ -2224,16 +2285,37 @@ struct GgufEngineImpl {
     cleanup();
   }
 
+  bool can_gpu_gather_nvfp4_embd() const {
+    return d_token_embd_table != nullptr &&
+           vx::quant::nvfp4::is_nvfp4(static_cast<int>(embd_type)) &&
+           (spec.n_embd % 64 == 0);
+  }
+
   bool can_gpu_dequant_vtq_embd() const {
-    return (is_vtq_type(embd_type) || vx::quant::fitq::is_fitq(static_cast<int>(embd_type))) &&
-           (spec.n_embd % 128 == 0) &&
+    return (((is_vtq_type(embd_type) || vx::quant::fitq::is_fitq(static_cast<int>(embd_type))) &&
+             (spec.n_embd % 128 == 0)) ||
+            (vx::quant::nvfp4::is_nvfp4(static_cast<int>(embd_type)) && (spec.n_embd % 64 == 0))) &&
            h_embd_raw_pin != nullptr && d_embd_raw_stage != nullptr;
   }
 
-  void stage_embeddings_h2d_only(const int32_t* tokens, int M, bool& out_gpu_vtq_deq, float* d_x_override = nullptr) {
+  void stage_embeddings_h2d_only(const int32_t* tokens, int M, bool& out_gpu_vtq_deq,
+                                 float* d_x_override = nullptr, bool use_step_meta_tokens = false) {
     if (embd_raw_pending && ev_embd_raw_copied) {
       host_spin_wait_event(ev_embd_raw_copied);
       embd_raw_pending = false;
+    }
+    if (can_gpu_gather_nvfp4_embd() &&
+        (use_step_meta_tokens || (d_prefill_tokens != nullptr && M <= max_batch))) {
+      for (int m = 0; m < M; ++m) {
+        const int32_t tid = tokens[m];
+        if (tid < 0 || tid >= spec.n_vocab) vx::fail("HybridDenseEngine: token_id {} out of range [0, {})", tid, spec.n_vocab);
+      }
+      if (!use_step_meta_tokens) {
+        AXD_CU_CK(cudaMemcpyAsync(d_prefill_tokens, tokens, static_cast<size_t>(M) * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, compute_stream));
+      }
+      out_gpu_vtq_deq = true;
+      return;
     }
     out_gpu_vtq_deq = can_gpu_dequant_vtq_embd();
     if (out_gpu_vtq_deq) {
@@ -2259,7 +2341,7 @@ struct GgufEngineImpl {
       float* dst = dst_base + static_cast<size_t>(m) * spec.n_embd;
       vx::quant::dequant_row_scaled(embd_type, h_token_embd.data() + static_cast<size_t>(tid) * embd_rb,
                                     spec.n_embd, embd_scale2, dst);
-      if (spec.embd_scale != 1.0f) {
+      if (!spec.has_embed_norm && spec.embd_scale != 1.0f) {
         for (int i = 0; i < spec.n_embd; ++i) dst[i] *= spec.embd_scale;
       }
     }
@@ -2272,22 +2354,37 @@ struct GgufEngineImpl {
     }
   }
 
-  void run_embedding_gpu_ops(int M, bool gpu_vtq_deq, float* d_x_override = nullptr) {
+  void run_embedding_gpu_ops(int M, bool gpu_vtq_deq, float* d_x_override = nullptr,
+                             const int32_t* d_gather_toks = nullptr) {
     float* x_dst = d_x_override ? d_x_override : d_x;
+    if (gpu_vtq_deq && d_gather_toks != nullptr && can_gpu_gather_nvfp4_embd()) {
+      (void)kern::nvfp4_gpu::launch_gather_dequant_nvfp4_embd_f32(
+          compute_stream, d_token_embd_table, spec.n_vocab, d_gather_toks, M, spec.n_embd,
+          embd_scale2, spec.embd_scale, spec.has_embed_norm, spec.rms_eps, x_dst);
+      return;
+    }
     if (gpu_vtq_deq) {
-      if (is_vtq_type(embd_type)) {
+      const float pre_sc = spec.has_embed_norm ? 1.0f : spec.embd_scale;
+      if (vx::quant::nvfp4::is_nvfp4(static_cast<int>(embd_type))) {
+        (void)kern::nvfp4_gpu::launch_dequant_nvfp4_rows_f32(
+            compute_stream, d_embd_raw_stage, M, spec.n_embd, embd_scale2, pre_sc, x_dst);
+      } else if (is_vtq_type(embd_type)) {
         (void)kern::vtq_gpu::launch_dequant_vtq_rows_f32(
-            compute_stream, embd_type, d_embd_raw_stage, M, spec.n_embd, spec.embd_scale, x_dst);
+            compute_stream, embd_type, d_embd_raw_stage, M, spec.n_embd, pre_sc, x_dst);
       } else {
         (void)kern::gpu::launch_dequant_fitq_rows_f32(
-            compute_stream, embd_type, d_embd_raw_stage, embd_rb, M, spec.n_embd, spec.embd_scale, x_dst);
+            compute_stream, embd_type, d_embd_raw_stage, embd_rb, M, spec.n_embd, pre_sc, x_dst);
       }
     }
     if (spec.has_embed_norm) {
-      // MuseGlimmerTextNormedEmbedding: weightless RMSNorm on input embeddings (`eps = rms_eps`).
+      // MuseGlimmerTextNormedEmbedding: weightless RMSNorm on input embeddings (`eps = rms_eps`), then optional `embd_scale`.
       kern::gpu::k_rmsnorm_rows<<<M, 256, 0, compute_stream>>>(
           x_dst, spec.n_embd, nullptr, spec.n_embd, spec.rms_eps, /*add_unit_offset=*/false,
           x_dst, spec.n_embd);
+      if (spec.embd_scale != 1.0f) {
+        const int tot = M * spec.n_embd;
+        k_scale_f32_inplace<<<(tot + 255) / 256, 256, 0, compute_stream>>>(x_dst, tot, spec.embd_scale);
+      }
     }
   }
 
@@ -2397,13 +2494,21 @@ struct GgufEngineImpl {
     const bool allow_imma4 =
         cur_prefill_imma4 && (M >= 65) && (imma4_mode > 0) &&
         (in_ffn_phase || (imma4_mode >= 3) || (imma4_mode >= 2 && N < 65536));
+    static const int decode_1t_ffn_cfg = []() {
+      if (const char* s = std::getenv("BXD_W4A4_DECODE_2T_FFN"); s && std::atoi(s) != 0) return 0;
+      if (const char* s = std::getenv("BXD_W4A4_DECODE_1T_FFN"); s && *s) return (std::atoi(s) != 0) ? 2 : 0;
+      if (const char* s = std::getenv("VXD_W4A4_DECODE_1T_FFN"); s && *s) return (std::atoi(s) != 0) ? 2 : 0;
+      return 1;
+    }();
+    const bool use_1t_ffn = (decode_1t_ffn_cfg == 2) || (decode_1t_ffn_cfg == 1 && M > 64);
+    const bool prefer_two_term = (!in_ffn_phase) || (!cur_prefill_imma4 && !use_1t_ffn);
     kern::gpu::launch_dense_linear_segs_cuda(
         compute_stream, type, d_w, rb, N, K,
         d_in, ld, d_xq_override ? d_xq_override : d_xq, d_x_rot, d_x_sum, M, out_segs,
         accumulate, cfg.exact_fp32_fitq, cfg.allow_imma,
         act_f16,
         cfg.force_wmma_fp16, scratch_ptr, scratch_b, fitq_sp,
-        false, false, allow_adapair_mode, allow_imma4);
+        prefer_two_term, false, allow_adapair_mode, allow_imma4);
   }
 
   void linear_gpu(uint32_t type, const uint8_t* d_w, size_t rb, int N, int K,
@@ -2418,10 +2523,15 @@ struct GgufEngineImpl {
 
   void maybe_prefetch_vtq_strip0(uint32_t type, const uint8_t* d_w, int N_total, int K,
                                  int first_seg_rows, bool is_qp, bool is_prefill_chunk, int M) {
-    if (!is_prefill_chunk || M < 32 || !is_vtq_type(type) || !use_wmma_fp16 || cfg.exact_fp32_fitq || !cfg.allow_imma) return;
+    if (!is_prefill_chunk || M < 32 || !use_wmma_fp16 || cfg.exact_fp32_fitq || !cfg.allow_imma) return;
     if (d_w_full_f16 == nullptr || w_full_f16_bytes == 0) return;
-    kern::gpu::prefetch_vtq_strip0_cuda(compute_stream, type, d_w, N_total, K, first_seg_rows,
-                                        d_w_full_f16, w_full_f16_bytes, is_qp);
+    if (is_vtq_type(type)) {
+      kern::gpu::prefetch_vtq_strip0_cuda(compute_stream, type, d_w, N_total, K, first_seg_rows,
+                                          d_w_full_f16, w_full_f16_bytes, is_qp);
+    } else if (vx::quant::nvfp4::is_nvfp4(static_cast<int>(type))) {
+      kern::gpu::prefetch_nvfp4_strip0_cuda(compute_stream, d_w, N_total, K, first_seg_rows,
+                                            d_w_full_f16, w_full_f16_bytes, is_qp);
+    }
   }
 
   void apply_norm_rows(const float* d_in, const float* d_w, const float* d_b, int M,
@@ -2870,6 +2980,32 @@ struct GgufEngineImpl {
       ScopedFlag(bool& r, bool v) : ref(r), prev(r) { ref = v; }
       ~ScopedFlag() { ref = prev; }
     } imma4_scope(cur_prefill_imma4, is_prefill_chunk);
+    const bool single_graph_ok =
+        (batch_args == nullptr) && (active_prefill_slot == 0) &&
+        (!use_paged_kv || single_bt_glob != nullptr) &&
+        can_use_full_vram_decode_graph(is_prefill_chunk, skip_lm_head, any_non_sp_gpu_slice,
+                                       !chunk_mm_spans.empty(), M,
+                                       (h_step_meta_pin != nullptr && d_step_meta != nullptr));
+    const bool batch_graph_ok =
+        (batch_args != nullptr) && (!is_prefill_chunk) && (!skip_lm_head) &&
+        (!any_non_sp_gpu_slice) && chunk_mm_spans.empty() &&
+        (M >= 1 && M <= max_decode_m) &&
+        (batch_args->max_seq_toks >= 1 && batch_args->max_seq_toks <= kMaxSpecWindow) &&
+        (h_positions_pin != nullptr && M <= h_positions_pin_cap);
+    const bool full_vram_decode =
+        (single_graph_ok || batch_graph_ok) && (!any_offload_slice) && (!pf_prof_enabled) && (!dec_prof_enabled) && (!has_ple) && (max_lora_rank == 0) &&
+        (stage.l_begin == 0 && stage.l_end == spec.n_layer) &&
+        (h_in_hidden_override == nullptr && h_out_hidden_override == nullptr);
+    const bool use_step_meta_tokens =
+        single_graph_ok && full_vram_decode && (M <= kMaxSpecWindow) &&
+        (h_in_hidden_override == nullptr) && (tokens != nullptr) && can_gpu_gather_nvfp4_embd();
+    const int32_t* eff_d_gather_toks =
+        use_step_meta_tokens
+            ? d_step_meta->tokens
+            : ((can_gpu_gather_nvfp4_embd() && d_prefill_tokens != nullptr && M <= max_batch)
+                   ? d_prefill_tokens
+                   : nullptr);
+
     bool gpu_vtq_deq = false;
     if (!skip_lm_head) last_logits_scaled = need_host_logits;
     const bool need_embd_for_ple = (has_ple && h_in_hidden_override != nullptr && tokens != nullptr);
@@ -2882,7 +3018,7 @@ struct GgufEngineImpl {
                                 static_cast<size_t>(M) * spec.n_embd * sizeof(float),
                                 cudaMemcpyHostToDevice, compute_stream));
     } else {
-      stage_embeddings_h2d_only(tokens, M, gpu_vtq_deq);
+      stage_embeddings_h2d_only(tokens, M, gpu_vtq_deq, nullptr, use_step_meta_tokens);
     }
     if (has_ple && tokens != nullptr && M > 0) {
       const int tot_ple = spec.n_layer * spec.ple_dim;
@@ -2923,23 +3059,6 @@ struct GgufEngineImpl {
                                 cudaMemcpyHostToDevice, compute_stream));
     }
 
-    const bool single_graph_ok =
-        (batch_args == nullptr) && (active_prefill_slot == 0) &&
-        (!use_paged_kv || single_bt_glob != nullptr) &&
-        can_use_full_vram_decode_graph(is_prefill_chunk, skip_lm_head, any_non_sp_gpu_slice,
-                                       !chunk_mm_spans.empty(), M,
-                                       (h_step_meta_pin != nullptr && d_step_meta != nullptr));
-    const bool batch_graph_ok =
-        (batch_args != nullptr) && (!is_prefill_chunk) && (!skip_lm_head) &&
-        (!any_non_sp_gpu_slice) && chunk_mm_spans.empty() &&
-        (M >= 1 && M <= max_decode_m) &&
-        (batch_args->max_seq_toks >= 1 && batch_args->max_seq_toks <= kMaxSpecWindow) &&
-        (h_positions_pin != nullptr && M <= h_positions_pin_cap);
-    const bool full_vram_decode =
-        (single_graph_ok || batch_graph_ok) && (!any_offload_slice) && (!pf_prof_enabled) && (!dec_prof_enabled) && (!has_ple) && (max_lora_rank == 0) &&
-        (stage.l_begin == 0 && stage.l_end == spec.n_layer) &&
-        (h_in_hidden_override == nullptr && h_out_hidden_override == nullptr);
-
     const int32_t* eff_d_positions = d_positions;
     const int32_t* eff_d_slots_swa = h_slots_swa ? d_slots_swa : nullptr;
     const int32_t* eff_d_slots_glob = h_slots_glob ? d_slots_glob : nullptr;
@@ -2948,6 +3067,9 @@ struct GgufEngineImpl {
 
     if (single_graph_ok && full_vram_decode) {
       h_step_meta_pin->prefix_before = prefix_before;
+      if (use_step_meta_tokens) {
+        std::memcpy(h_step_meta_pin->tokens, tokens, static_cast<size_t>(M) * sizeof(int32_t));
+      }
       std::memcpy(h_step_meta_pin->positions, h_positions, static_cast<size_t>(M) * sizeof(int32_t));
       if (h_slots_swa) std::memcpy(h_step_meta_pin->slots_swa, h_slots_swa, static_cast<size_t>(M) * sizeof(int32_t));
       if (h_slots_glob) std::memcpy(h_step_meta_pin->slots_glob, h_slots_glob, static_cast<size_t>(M) * sizeof(int32_t));
@@ -3045,7 +3167,7 @@ struct GgufEngineImpl {
 
       pt0();
       if (h_in_hidden_override == nullptr || need_embd_for_ple) {
-        run_embedding_gpu_ops(M, gpu_vtq_deq);
+        run_embedding_gpu_ops(M, gpu_vtq_deq, nullptr, eff_d_gather_toks);
         for (const auto& sp : chunk_mm_spans) {
           if (sp.num_tokens > 0 && sp.embeds_f32 != nullptr &&
               sp.token_offset >= 0 && sp.token_offset + sp.num_tokens <= M) {
@@ -3750,6 +3872,9 @@ struct GgufEngineImpl {
           csl.rb_gate = rt.rb_gate;
           csl.rb_up = rt.rb_up;
           csl.rb_down = rt.rb_down_cpu;
+          csl.gate_scale2 = rt.gate_scale2;
+          csl.up_scale2 = rt.up_scale2;
+          csl.down_scale2 = rt.down_scale2;
           if (!rt.h_b_ffn_gate.empty()) csl.b_gate = rt.h_b_ffn_gate.data() + rt.n_vram + rt.n_dma;
           if (!rt.h_b_ffn_up.empty()) csl.b_up = rt.h_b_ffn_up.data() + rt.n_vram + rt.n_dma;
           csl.stripes = rt.cpu_stripes.data();
@@ -4241,10 +4366,14 @@ struct GgufEngineImpl {
         const int m_t = std::min(micro_tile, S_len - t_off);
         float* d_xt = sc.d_sc_x + static_cast<size_t>(t_off) * spec.n_embd;
         bool gpu_vtq_deq = false;
+        const int32_t* sc_gather_toks =
+            (can_gpu_gather_nvfp4_embd() && d_prefill_tokens != nullptr && m_t <= max_batch)
+                ? d_prefill_tokens
+                : nullptr;
         stage_embeddings_h2d_only(prompt_tokens.data() + sc_off + static_cast<size_t>(t_off), m_t, gpu_vtq_deq, d_xt);
-        run_embedding_gpu_ops(m_t, gpu_vtq_deq, d_xt);
+        run_embedding_gpu_ops(m_t, gpu_vtq_deq, d_xt, sc_gather_toks);
         // Ensure pinned host staging buffers (`h_embd_raw_pin` / `h_embd_stage_pin`) are fully consumed before next tile!
-        if (gpu_vtq_deq || (m_t <= kMaxSpecWindow && h_embd_stage_pin != nullptr)) {
+        if (sc_gather_toks == nullptr && (gpu_vtq_deq || (m_t <= kMaxSpecWindow && h_embd_stage_pin != nullptr))) {
           AXD_CU_CK(cudaStreamSynchronize(compute_stream));
         }
       }

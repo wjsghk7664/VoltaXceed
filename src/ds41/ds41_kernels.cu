@@ -6923,7 +6923,7 @@ bool launch_moe_expert_sm70(const __half* x_all, const int32_t* tok_ids, const f
 #if defined(CX_ARCH_PACK_BLACKWELL)
   if (vx::arch::blackwell::bw_ds41_try_moe_mxfp4_single(
           x_all, tok_ids, tok_weights, n_tok, packed_slab, expert_dtype,
-          y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream)) {
+          y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream, strict_lossless)) {
     return true;
   }
 #endif
@@ -7011,12 +7011,16 @@ bool launch_moe_expert_sm70(const __half* x_all, const int32_t* tok_ids, const f
 }
 
 bool launch_moe_prequant_x_sm70(const __half* x_all, int M, int dim, DType expert_dtype, cudaStream_t stream,
-                                int vtq_prefill_f16_override, bool strict_lossless, bool need_f16_scratch) {
+                                int vtq_prefill_f16_override, bool strict_lossless, bool need_f16_scratch,
+                                bool skip_blackwell) {
   if (M <= 0) return true;
 #if defined(CX_ARCH_PACK_BLACKWELL)
-  if (vx::arch::blackwell::bw_ds41_cache_prequant_x(x_all, M, dim, expert_dtype)) {
+  if (vx::arch::blackwell::bw_ds41_cache_prequant_x(x_all, M, dim, expert_dtype,
+                                                    skip_blackwell || strict_lossless)) {
     return true;
   }
+#else
+  (void)skip_blackwell;
 #endif
   if (is_vtq_dtype(expert_dtype)) {
     return launch_moe_prequant_x_vtq_sm70(x_all, M, dim, stream, vtq_prefill_f16_override, strict_lossless, need_f16_scratch);
@@ -7044,10 +7048,10 @@ bool launch_moe_expert_prequant_sm70(const int32_t* tok_ids, const float* tok_we
                                      const int32_t* down_tok_ids) {
   if (n_tok <= 0) return true;
 #if defined(CX_ARCH_PACK_BLACKWELL)
-  if (down_tok_ids == nullptr &&
-      vx::arch::blackwell::bw_ds41_try_moe_mxfp4_prequant(
+  if (vx::arch::blackwell::bw_ds41_try_moe_mxfp4_prequant(
           tok_ids, tok_weights, n_tok, packed_slab, expert_dtype,
-          y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream)) {
+          y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream,
+          strict_lossless || (down_tok_ids != nullptr))) {
     return true;
   }
 #endif
@@ -7142,10 +7146,10 @@ bool launch_moe_experts_batched_sm70(const __half* x_all, const int32_t* tok_ids
                                      const int32_t* down_tok_ids) {
   if (n_tasks <= 0) return true;
 #if defined(CX_ARCH_PACK_BLACKWELL)
-  if (down_tok_ids == nullptr &&
-      vx::arch::blackwell::bw_ds41_try_moe_mxfp4_batched(
+  if (vx::arch::blackwell::bw_ds41_try_moe_mxfp4_batched(
           x_all, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok, expert_dtype,
-          y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream)) {
+          y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream,
+          strict_lossless || (down_tok_ids != nullptr))) {
     return true;
   }
 #endif

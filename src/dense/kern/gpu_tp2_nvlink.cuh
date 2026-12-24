@@ -184,18 +184,8 @@ __device__ __forceinline__ uint64_t tp2_ld_u64_rlx_sys(const uint64_t* p) {
   return v;
 }
 
-// Zero-Fence 128-bit aligned NVLink LL16 packet store/load (single 16B flit on Volta sm_70 NVLink, ZERO MEMBAR.SYS!).
-__device__ __forceinline__ void tp2_st_u4_vol(uint4* p, uint4 v) {
-  asm volatile("st.volatile.global.v4.u32 [%0], {%1,%2,%3,%4};"
-               ::"l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
-}
-
-__device__ __forceinline__ uint4 tp2_ld_u4_vol(const uint4* p) {
-  uint4 v;
-  asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3}, [%4];"
-               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p) : "memory");
-  return v;
-}
+// Acquire/release 128-bit NVLink LL16 packet helpers are defined below (`tp2_st_u4_rel` / `tp2_ld_u4_acq_ready`)
+// so the sequence word is always published with `.release.sys` and observed with `.acquire.sys` (preventing packet tearing).
 
 __device__ __forceinline__ void tp2_st_u32_rel_gpu(uint32_t* p, uint32_t v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
@@ -432,7 +422,7 @@ static __global__ void __launch_bounds__(128) k_tpn_ll16_multi_cta_fused_norm_ro
       const uint4 pkt = make_uint4(q01, q23, q45, seq);
 #pragma unroll
       for (int peer = 0; peer < N_PEERS; ++peer) {
-        tp2_st_u4_vol(reinterpret_cast<uint4*>(peers.peer_data[peer]) + pkt_base + p, pkt);
+        tp2_st_u4_rel(reinterpret_cast<uint4*>(peers.peer_data[peer]) + pkt_base + p, pkt);
       }
     }
     // Phase 1B: Poll peer 128-bit packets & reduce in canonical global rank order `0..N_PEERS`.
@@ -455,7 +445,7 @@ static __global__ void __launch_bounds__(128) k_tpn_ll16_multi_cta_fused_norm_ro
         const uint4* mp = reinterpret_cast<const uint4*>(peers.my_data[peer]) + pkt_base + p;
         uint4 rv;
         uint32_t spins = 0;
-        while ((rv = tp2_ld_u4_vol(mp)).w != seq) {
+        while (!tp2_ld_u4_acq_ready(mp, seq, rv)) {
           if ((++spins & 16383u) == 0u) {
             if (d_timeout_flag && tp2_ld_u32_rlx_sys(d_timeout_flag) != 0u) {
               timed_out = 1;
@@ -508,7 +498,7 @@ static __global__ void __launch_bounds__(128) k_tpn_ll16_multi_cta_fused_norm_ro
       const uint4 pkt = make_uint4(__float_as_uint(v0), __float_as_uint(v1), __float_as_uint(v2), seq);
 #pragma unroll
       for (int peer = 0; peer < N_PEERS; ++peer) {
-        tp2_st_u4_vol(reinterpret_cast<uint4*>(peers.peer_data[peer]) + pkt_base + p, pkt);
+        tp2_st_u4_rel(reinterpret_cast<uint4*>(peers.peer_data[peer]) + pkt_base + p, pkt);
       }
     }
     for (int p = tid; p < n_pkts; p += kThreads) {
@@ -524,7 +514,7 @@ static __global__ void __launch_bounds__(128) k_tpn_ll16_multi_cta_fused_norm_ro
         const uint4* mp = reinterpret_cast<const uint4*>(peers.my_data[peer]) + pkt_base + p;
         uint4 rv;
         uint32_t spins = 0;
-        while ((rv = tp2_ld_u4_vol(mp)).w != seq) {
+        while (!tp2_ld_u4_acq_ready(mp, seq, rv)) {
           if ((++spins & 16383u) == 0u) {
             if (d_timeout_flag && tp2_ld_u32_rlx_sys(d_timeout_flag) != 0u) {
               timed_out = 1;
@@ -802,13 +792,13 @@ static __global__ void __launch_bounds__(128) k_tp4_rsag_ll16_fused_norm_rot128(
         const float v5 = (loc + 5 < elems_cta) ? sub_cta[loc + 5] : 0.0f;
         const uint4 pkt = make_uint4(
             tp2_pack_f16x2_sat(v0, v1), tp2_pack_f16x2_sat(v2, v3), tp2_pack_f16x2_sat(v4, v5), seq);
-        tp2_st_u4_vol(reinterpret_cast<uint4*>(peers.peer_data[owner_p]) + pkt_base + p, pkt);
+        tp2_st_u4_rel(reinterpret_cast<uint4*>(peers.peer_data[owner_p]) + pkt_base + p, pkt);
       }
       for (int p = tid; p < n_pkts; p += kThreads) {
         const uint4* mp = reinterpret_cast<const uint4*>(peers.my_data[owner_p]) + pkt_base + p;
         uint4 rv;
         uint32_t spins = 0;
-        while ((rv = tp2_ld_u4_vol(mp)).w != seq) {
+        while (!tp2_ld_u4_acq_ready(mp, seq, rv)) {
           if ((++spins & 16383u) == 0u) {
             if (d_timeout_flag && tp2_ld_u32_rlx_sys(d_timeout_flag) != 0u) { timed_out = 1; break; }
             if (t_end == 0ull) t_end = tp2_gtime() + kTp2WaitNs;
@@ -838,14 +828,14 @@ static __global__ void __launch_bounds__(128) k_tp4_rsag_ll16_fused_norm_rot128(
         const float v0 = sub_cta[loc];
         const float v1 = (loc + 1 < elems_cta) ? sub_cta[loc + 1] : 0.0f;
         const float v2 = (loc + 2 < elems_cta) ? sub_cta[loc + 2] : 0.0f;
-        tp2_st_u4_vol(reinterpret_cast<uint4*>(peers.peer_data[owner_p]) + pkt_base + p,
+        tp2_st_u4_rel(reinterpret_cast<uint4*>(peers.peer_data[owner_p]) + pkt_base + p,
                       make_uint4(__float_as_uint(v0), __float_as_uint(v1), __float_as_uint(v2), seq));
       }
       for (int p = tid; p < n_pkts; p += kThreads) {
         const uint4* mp = reinterpret_cast<const uint4*>(peers.my_data[owner_p]) + pkt_base + p;
         uint4 rv;
         uint32_t spins = 0;
-        while ((rv = tp2_ld_u4_vol(mp)).w != seq) {
+        while (!tp2_ld_u4_acq_ready(mp, seq, rv)) {
           if ((++spins & 16383u) == 0u) {
             if (d_timeout_flag && tp2_ld_u32_rlx_sys(d_timeout_flag) != 0u) { timed_out = 1; break; }
             if (t_end == 0ull) t_end = tp2_gtime() + kTp2WaitNs;
@@ -886,7 +876,7 @@ static __global__ void __launch_bounds__(128) k_tp4_rsag_ll16_fused_norm_rot128(
           const uint4* mp = reinterpret_cast<const uint4*>(peers.my_data[peer]) + pkt_base + p;
           uint4 rv;
           uint32_t spins = 0;
-          while ((rv = tp2_ld_u4_vol(mp)).w != seq) {
+          while (!tp2_ld_u4_acq_ready(mp, seq, rv)) {
             if ((++spins & 16383u) == 0u) {
               if (d_timeout_flag && tp2_ld_u32_rlx_sys(d_timeout_flag) != 0u) { timed_out = 1; break; }
               if (t_end == 0ull) t_end = tp2_gtime() + kTp2WaitNs;
@@ -920,7 +910,7 @@ static __global__ void __launch_bounds__(128) k_tp4_rsag_ll16_fused_norm_rot128(
         const uint4 bpkt = make_uint4(s01, s23, s45, seq);
 #pragma unroll
         for (int peer = 0; peer < kPeers; ++peer) {
-          tp2_st_u4_vol(reinterpret_cast<uint4*>(peers.peer_data[peer]) + pkt_base + p, bpkt);
+          tp2_st_u4_rel(reinterpret_cast<uint4*>(peers.peer_data[peer]) + pkt_base + p, bpkt);
         }
         const float2 u01 = tp2_unpack_f16x2(s01);
         const float2 u23 = tp2_unpack_f16x2(s23);
@@ -946,7 +936,7 @@ static __global__ void __launch_bounds__(128) k_tp4_rsag_ll16_fused_norm_rot128(
           const uint4* mp = reinterpret_cast<const uint4*>(peers.my_data[peer]) + pkt_base + p;
           uint4 rv;
           uint32_t spins = 0;
-          while ((rv = tp2_ld_u4_vol(mp)).w != seq) {
+          while (!tp2_ld_u4_acq_ready(mp, seq, rv)) {
             if ((++spins & 16383u) == 0u) {
               if (d_timeout_flag && tp2_ld_u32_rlx_sys(d_timeout_flag) != 0u) { timed_out = 1; break; }
               if (t_end == 0ull) t_end = tp2_gtime() + kTp2WaitNs;
@@ -971,7 +961,7 @@ static __global__ void __launch_bounds__(128) k_tp4_rsag_ll16_fused_norm_rot128(
         const uint4 bpkt = make_uint4(__float_as_uint(a0), __float_as_uint(a1), __float_as_uint(a2), seq);
 #pragma unroll
         for (int peer = 0; peer < kPeers; ++peer) {
-          tp2_st_u4_vol(reinterpret_cast<uint4*>(peers.peer_data[peer]) + pkt_base + p, bpkt);
+          tp2_st_u4_rel(reinterpret_cast<uint4*>(peers.peer_data[peer]) + pkt_base + p, bpkt);
         }
         s_buf[loc] = a0;
         if (post_w) sq_p += a0 * a0;
@@ -1167,7 +1157,7 @@ static __global__ void __launch_bounds__(256) k_tpn_ll16_allreduce(
           tp2_pack_f16x2_sat(v0, v1), tp2_pack_f16x2_sat(v2, v3), tp2_pack_f16x2_sat(v4, v5), seq);
 #pragma unroll
       for (int peer = 0; peer < N_PEERS; ++peer) {
-        tp2_st_u4_vol(reinterpret_cast<uint4*>(peers.peer_data[peer]) + pkt_idx, pkt);
+        tp2_st_u4_rel(reinterpret_cast<uint4*>(peers.peer_data[peer]) + pkt_idx, pkt);
       }
     }
     unsigned long long t_end = 0ull;
@@ -1190,7 +1180,7 @@ static __global__ void __launch_bounds__(256) k_tpn_ll16_allreduce(
         const uint4* mp = reinterpret_cast<const uint4*>(peers.my_data[peer]) + pkt_idx;
         uint4 rv;
         uint32_t spins = 0;
-        while ((rv = tp2_ld_u4_vol(mp)).w != seq) {
+        while (!tp2_ld_u4_acq_ready(mp, seq, rv)) {
           if ((++spins & 16383u) == 0u) {
             if (d_timeout_flag && tp2_ld_u32_rlx_sys(d_timeout_flag) != 0u) return;
             if (t_end == 0ull) t_end = tp2_gtime() + kTp2WaitNs;
@@ -1242,7 +1232,7 @@ static __global__ void __launch_bounds__(256) k_tpn_ll16_allreduce(
       const uint4 pkt = make_uint4(__float_as_uint(v0), __float_as_uint(v1), __float_as_uint(v2), seq);
 #pragma unroll
       for (int peer = 0; peer < N_PEERS; ++peer) {
-        tp2_st_u4_vol(reinterpret_cast<uint4*>(peers.peer_data[peer]) + pkt_idx, pkt);
+        tp2_st_u4_rel(reinterpret_cast<uint4*>(peers.peer_data[peer]) + pkt_idx, pkt);
       }
     }
     unsigned long long t_end = 0ull;
@@ -1259,7 +1249,7 @@ static __global__ void __launch_bounds__(256) k_tpn_ll16_allreduce(
         const uint4* mp = reinterpret_cast<const uint4*>(peers.my_data[peer]) + pkt_idx;
         uint4 rv;
         uint32_t spins = 0;
-        while ((rv = tp2_ld_u4_vol(mp)).w != seq) {
+        while (!tp2_ld_u4_acq_ready(mp, seq, rv)) {
           if ((++spins & 16383u) == 0u) {
             if (d_timeout_flag && tp2_ld_u32_rlx_sys(d_timeout_flag) != 0u) return;
             if (t_end == 0ull) t_end = tp2_gtime() + kTp2WaitNs;

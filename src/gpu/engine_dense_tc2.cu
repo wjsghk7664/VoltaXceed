@@ -1,5 +1,7 @@
 // Separate No-RDC CUDA translation unit for Tensor Core GEMV dispatch (tc2 / tc2v3 / tc2_16816 / tc2x).
 #define VX_IN_DENSE_TC2_TU 1
+#include <atomic>
+#include <cstdint>
 #include "gpu/engine_tu_tables.cuh"
 #include "kern/dense_tc2_dispatch.cuh"
 #include "kern/dense_tc2_dispatch_impl.cuh"
@@ -71,6 +73,37 @@ bool try_launch_head_argmax(int type, const GemvArgs& a, int R, float* am_v, int
 }
 
 }  // namespace tc2_16816
+
+namespace tc2v3 {
+
+void ws_ptrs(int slot, float*& ws, unsigned*& cnt) {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 || slot < 0 || slot >= kTc2Slots) {
+    ws = nullptr;
+    cnt = nullptr;
+    return;
+  }
+  static std::atomic<uintptr_t> s_ws[64] = {};
+  static std::atomic<uintptr_t> s_cnt[64] = {};
+  uintptr_t b_ws = s_ws[dev].load(std::memory_order_relaxed);
+  if (!b_ws) {
+    void* p = nullptr;
+    VX_CK(cudaGetSymbolAddress(&p, g_tc2_ws));
+    b_ws = reinterpret_cast<uintptr_t>(p);
+    s_ws[dev].store(b_ws, std::memory_order_relaxed);
+  }
+  uintptr_t b_cnt = s_cnt[dev].load(std::memory_order_relaxed);
+  if (!b_cnt) {
+    void* p = nullptr;
+    VX_CK(cudaGetSymbolAddress(&p, g_tc2_cnt));
+    b_cnt = reinterpret_cast<uintptr_t>(p);
+    s_cnt[dev].store(b_cnt, std::memory_order_relaxed);
+  }
+  ws = reinterpret_cast<float*>(b_ws) + static_cast<size_t>(slot) * kTc2WsFloats;
+  cnt = reinterpret_cast<unsigned*>(b_cnt) + static_cast<size_t>(slot) * kTc2MaxTiles;
+}
+
+}  // namespace tc2v3
 
 namespace tc2x {
 

@@ -78,6 +78,7 @@ class MockBackend final : public Backend {
     info_.page_tokens = std::max(1, c_.page_tokens);
     info_.radix_cache = (c_.kv_pool_pages >= 0);
     info_.exact_prompt_reuse_only = c_.exact_prompt_reuse_only;
+    info_.logprobs = c_.logprobs;
     slots_.resize(static_cast<size_t>(c_.max_slots));
     if (c_.kv_pool_pages >= 0) {
       page_ref_.assign(static_cast<size_t>(c_.kv_pool_pages), 0);

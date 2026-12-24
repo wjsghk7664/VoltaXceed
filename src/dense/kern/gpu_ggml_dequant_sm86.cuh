@@ -932,7 +932,8 @@ __global__ void __launch_bounds__(256) k_ggml_gemv_sm86(
     }
 
     if (lane == 0) {
-      const float vals[4] = {acc0, acc1, acc2, acc3};
+      const float sc = out_segs.scale_at(row);
+      const float vals[4] = {acc0 * sc, acc1 * sc, acc2 * sc, acc3 * sc};
 #pragma unroll
       for (int k = 0; k < 4; ++k) {
         if (k < mn) {
@@ -1031,12 +1032,12 @@ inline void dispatch_ggml_typed_sm86(cudaStream_t stream,
               const int up_grid = std::min(2048, (n_strip * ng + 255) / 256);
               const uint8_t* w_sub = d_w + static_cast<size_t>(seg_start + r0) * rb;
               k_unpack_ggml_strip_f16<T><<<up_grid, 256, 0, stream>>>(w_sub, rb, n_strip, K, d_w_f16, luts);
-              if (!dynamic_cublas().gemm_f16_tn_f32(stream, n_strip, M, K, 1.0f,
+              if (!dynamic_cublas().gemm_f16_tn_f32(stream, n_strip, M, K, out_segs.scale[s],
                                                     d_w_f16, K, d_x_f16, K, beta, seg_y + r0, seg_ldy)) {
                 const int g_fb = (n_strip + 7) / 8;
                 k_ggml_gemv_sm86<T, OutSegT><<<g_fb, 256, 0, stream>>>(
                     w_sub, rb, n_strip, K, d_x, ldx, M,
-                    OutSegT::single(seg_y + r0, n_strip, seg_ldy), accumulate, luts);
+                    OutSegT::single(seg_y + r0, n_strip, seg_ldy, out_segs.scale[s]), accumulate, luts);
               }
             }
             const int tail = seg_rows - n_aligned;
@@ -1044,7 +1045,7 @@ inline void dispatch_ggml_typed_sm86(cudaStream_t stream,
               const int g_t = (tail + 7) / 8;
               k_ggml_gemv_sm86<T, OutSegT><<<g_t, 256, 0, stream>>>(
                   d_w + static_cast<size_t>(seg_start + n_aligned) * rb, rb, tail, K, d_x, ldx, M,
-                  OutSegT::single(seg_y + n_aligned, tail, seg_ldy), accumulate, luts);
+                  OutSegT::single(seg_y + n_aligned, tail, seg_ldy, out_segs.scale[s]), accumulate, luts);
             }
           }
           return;
@@ -1095,13 +1096,13 @@ inline void dispatch_ggml_typed_sm86(cudaStream_t stream,
                     const uint8_t* w_sub = d_w + static_cast<size_t>(seg_start + r0) * rb;
                     k_unpack_ggml_strip_f16<T><<<up_grid, 256, 0, stream>>>(
                         w_sub, rb, n_strip, K, d_w_f16, luts);
-                    if (!dynamic_cublas().gemm_f16_tn_f32(stream, n_strip, mn, K, 1.0f,
+                    if (!dynamic_cublas().gemm_f16_tn_f32(stream, n_strip, mn, K, out_segs.scale[s],
                                                           d_w_f16, K, d_x16, K, beta,
                                                           seg_y_m + r0, seg_ldy)) {
                       const int g_fb = (n_strip + 7) / 8;
                       k_ggml_gemv_sm86<T, OutSegT><<<g_fb, 256, 0, stream>>>(
                           w_sub, rb, n_strip, K, x_sub, ldx, mn,
-                          OutSegT::single(seg_y_m + r0, n_strip, seg_ldy), accumulate, luts);
+                          OutSegT::single(seg_y_m + r0, n_strip, seg_ldy, out_segs.scale[s]), accumulate, luts);
                     }
                   }
                   const int tail = seg_rows - n_aligned;
@@ -1110,7 +1111,7 @@ inline void dispatch_ggml_typed_sm86(cudaStream_t stream,
                     k_ggml_gemv_sm86<T, OutSegT><<<g_t, 256, 0, stream>>>(
                         d_w + static_cast<size_t>(seg_start + n_aligned) * rb, rb, tail, K,
                         x_sub, ldx, mn,
-                        OutSegT::single(seg_y_m + n_aligned, tail, seg_ldy), accumulate, luts);
+                        OutSegT::single(seg_y_m + n_aligned, tail, seg_ldy, out_segs.scale[s]), accumulate, luts);
                   }
                 }
               }

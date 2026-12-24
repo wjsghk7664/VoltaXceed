@@ -123,6 +123,11 @@ inline RankRoute resolve_rank_route(ModelFamily family,
   const SupportStatus st = query_model_support(family, cc_major, cc_minor);
   r.tier = st.tier;
   r.tier_slug = st.tier_slug;
+  if (st.tier == ExecutionTier::Unsupported) {
+    r.active_pack = "none";
+    r.mma_route = "unsupported (disabled in build)";
+    return r;
+  }
 
   const bool is_volta = (cc == 70);
   const bool is_ampere = (cc == 80 || cc == 86 || cc == 87);
@@ -141,7 +146,7 @@ inline RankRoute resolve_rank_route(ModelFamily family,
     r.mma_route = (cc == 80 || cc == 87)
                       ? "IMMA 16x8x32 / HMMA 16x8x16 + 3-stage cp.async"
                       : "IMMA 16x8x32 + 2-stage cp.async";
-  } else if (is_volta && (is_pack_compiled("volta") || family == ModelFamily::DeepSeekV41) &&
+  } else if (is_volta && is_pack_compiled("volta") &&
              st.tier == ExecutionTier::NativeSpecialized) {
     r.active_pack = "volta";
     r.supports_vtq_hmma = true;

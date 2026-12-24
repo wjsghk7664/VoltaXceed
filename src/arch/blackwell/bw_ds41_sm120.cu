@@ -1137,8 +1137,9 @@ bool bw_ds41_try_fused_gate_up_swiglu_fp8(const __half* A,
   return true;
 }
 
-bool bw_ds41_cache_prequant_x(const __half* x_all, int M, int dim, vx::ds41::DType expert_dtype) {
-  if (M <= 0 || !x_all || (dim & 63) != 0) return false;
+bool bw_ds41_cache_prequant_x(const __half* x_all, int M, int dim, vx::ds41::DType expert_dtype,
+                              bool skip_blackwell) {
+  if (skip_blackwell || M <= 0 || !x_all || (dim & 63) != 0) return false;
   const bool is_mx = (expert_dtype == vx::ds41::DType::MXFP4_BLK32);
   const bool is_vtq = vx::ds41::is_vtq_dtype(expert_dtype);
   if (!is_mx && !is_vtq) return false;
@@ -1156,8 +1157,9 @@ bool bw_ds41_cache_prequant_x(const __half* x_all, int M, int dim, vx::ds41::DTy
 bool bw_ds41_try_moe_mxfp4_single(const __half* x_all, const int32_t* tok_ids, const float* tok_weights,
                                   int n_tok, const uint8_t* packed_slab, vx::ds41::DType expert_dtype,
                                   float* y_accum, float* scratch_inter,
-                                  int dim, int inter_dim, float swiglu_limit, cudaStream_t stream) {
-  if (n_tok <= 0 || !x_all) return false;
+                                  int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
+                                  bool skip_blackwell) {
+  if (skip_blackwell || n_tok <= 0 || !x_all) return false;
   const bool is_mx = (expert_dtype == vx::ds41::DType::MXFP4_BLK32);
   const bool is_vtq = vx::ds41::is_vtq_dtype(expert_dtype);
   if (!is_mx && !is_vtq) return false;
@@ -1196,22 +1198,25 @@ bool bw_ds41_try_moe_mxfp4_single(const __half* x_all, const int32_t* tok_ids, c
 bool bw_ds41_try_moe_mxfp4_prequant(const int32_t* tok_ids, const float* tok_weights,
                                     int n_tok, const uint8_t* packed_slab, vx::ds41::DType expert_dtype,
                                     float* y_accum, float* scratch_inter,
-                                    int dim, int inter_dim, float swiglu_limit, cudaStream_t stream) {
-  if (n_tok <= 0) return false;
+                                    int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
+                                    bool skip_blackwell) {
+  if (skip_blackwell || n_tok <= 0) return false;
   if (expert_dtype != vx::ds41::DType::MXFP4_BLK32 && !vx::ds41::is_vtq_dtype(expert_dtype)) return false;
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
   const __half* x_all = g_ds41_prequant_x[dev].load(std::memory_order_acquire);
   if (!x_all) return false;
   return bw_ds41_try_moe_mxfp4_single(x_all, tok_ids, tok_weights, n_tok, packed_slab, expert_dtype,
-                                      y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream);
+                                      y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream,
+                                      skip_blackwell);
 }
 
 bool bw_ds41_try_moe_mxfp4_batched(const __half* x_all, const int32_t* tok_ids, const float* tok_weights,
                                    const vx::ds41::kern::HotExpertTask* tasks_dev, int n_tasks, int max_n_tok,
                                    vx::ds41::DType expert_dtype, float* y_accum, float* scratch_inter,
-                                   int dim, int inter_dim, float swiglu_limit, cudaStream_t stream) {
-  if (n_tasks <= 0) return false;
+                                   int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
+                                   bool skip_blackwell) {
+  if (skip_blackwell || n_tasks <= 0) return false;
   const bool is_mx = (expert_dtype == vx::ds41::DType::MXFP4_BLK32);
   const bool is_vtq = vx::ds41::is_vtq_dtype(expert_dtype);
   if (!is_mx && !is_vtq) return false;
