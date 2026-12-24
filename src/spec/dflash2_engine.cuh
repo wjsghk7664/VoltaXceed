@@ -39,6 +39,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/error.h"
 #include "core/ggml_types.h"
 #include "platform/platform.h"
 #include "quant/dequant.h"
@@ -550,13 +551,31 @@ inline bool parse_d2_config_json(const std::string& model_dir, D2Config& out) {
   return true;
 }
 
-#define D2_CK(call)                                                                                     \
-  do {                                                                                                  \
-    cudaError_t _e = (call);                                                                            \
-    if (_e != cudaSuccess) {                                                                            \
-      std::fprintf(stderr, "dflash2 CUDA error %s:%d: %s\n", __FILE__, __LINE__, cudaGetErrorString(_e)); \
-      throw std::runtime_error(std::string("dflash2 CUDA error: ") + cudaGetErrorString(_e));           \
-    }                                                                                                   \
+inline constexpr const char* d2_file_basename(const char* path) noexcept {
+  if (!path) return "";
+  const char* base = path;
+  for (const char* p = path; *p != '\0'; ++p) {
+    if (*p == '/' || *p == '\\') base = p + 1;
+  }
+  return base;
+}
+
+#define D2_CK(call)                                                                                                  \
+  do {                                                                                                               \
+    const cudaError_t d2_e_ = (call);                                                                                \
+    if (d2_e_ != cudaSuccess) {                                                                                      \
+      const char* d2_file_ = ::vx::spec::dflash2::d2_file_basename(__FILE__);                                        \
+      std::fprintf(stderr, "dflash2 CUDA error %s:%d: %s\n", d2_file_, __LINE__, cudaGetErrorString(d2_e_));         \
+      if (d2_e_ == cudaErrorMemoryAllocation) {                                                                      \
+        (void)cudaGetLastError();                                                                                    \
+        ::vx::fail_resource(-1, "dflash2 CUDA {} at {}:{}: {}", #call, d2_file_, __LINE__,                           \
+                            cudaGetErrorString(d2_e_));                                                              \
+      }                                                                                                              \
+      int d2_dev_ = -1;                                                                                              \
+      if (cudaGetDevice(&d2_dev_) != cudaSuccess) d2_dev_ = -1;                                                      \
+      ::vx::fail_device(d2_dev_, "dflash2 CUDA {} at {}:{}: {}", #call, d2_file_, __LINE__,                          \
+                        cudaGetErrorString(d2_e_));                                                                  \
+    }                                                                                                                \
   } while (0)
 
 // ---- Dynamic cuBLAS loader (no static link dependency) ---------------------------------------------------------------
@@ -3169,16 +3188,10 @@ d2_q8_mma64_m32_kernel(const uint8_t* __restrict__ w_qs,
       const __half2* sp = w_sc2 + tile * 8 + rr;
       const __half* xl0 = xsm + rr * KCP + (qp << 3);
 
-      uint4 qv_cur = __ldg(wp);
-      __half2 sc_cur = __ldg(sp);
 #pragma unroll 1
       for (int j = 0; j < nc; ++j) {
-        uint4 qv_nxt;
-        __half2 sc_nxt;
-        if (j + 1 < nc) {
-          qv_nxt = __ldg(wp + (j + 1) * 32);
-          sc_nxt = __ldg(sp + (j + 1) * 8);
-        }
+        const uint4 qv_cur = __ldg(wp + j * 32);
+        const __half2 sc_cur = __ldg(sp + j * 8);
         {
           const __half2 s2 = __low2half2(sc_cur);
           const uint32_t a0 = d2_code2_i8_sc(qv_cur.x, 0x4140u, s2);
@@ -3186,18 +3199,26 @@ d2_q8_mma64_m32_kernel(const uint8_t* __restrict__ w_qs,
           const uint32_t a2 = d2_code2_i8_sc(qv_cur.y, 0x4140u, s2);
           const uint32_t a3 = d2_code2_i8_sc(qv_cur.y, 0x4342u, s2);
           const __half* xp = xl0 + (j << 6);
-          uint4 bb = *reinterpret_cast<const uint4*>(xp);
-          uint4 bb_n = *reinterpret_cast<const uint4*>(xp + 8 * KCP);
-          d2_mma_m8n8k4(acc0, a0, a1, bb.x, bb.y, acc0);
-          d2_mma_m8n8k4(acc0, a2, a3, bb.z, bb.w, acc0);
-          bb = *reinterpret_cast<const uint4*>(xp + 16 * KCP);
-          d2_mma_m8n8k4(acc1, a0, a1, bb_n.x, bb_n.y, acc1);
-          d2_mma_m8n8k4(acc1, a2, a3, bb_n.z, bb_n.w, acc1);
-          bb_n = *reinterpret_cast<const uint4*>(xp + 24 * KCP);
-          d2_mma_m8n8k4(acc2, a0, a1, bb.x, bb.y, acc2);
-          d2_mma_m8n8k4(acc2, a2, a3, bb.z, bb.w, acc2);
-          d2_mma_m8n8k4(acc3, a0, a1, bb_n.x, bb_n.y, acc3);
-          d2_mma_m8n8k4(acc3, a2, a3, bb_n.z, bb_n.w, acc3);
+          {
+            const uint4 bb = *reinterpret_cast<const uint4*>(xp);
+            d2_mma_m8n8k4(acc0, a0, a1, bb.x, bb.y, acc0);
+            d2_mma_m8n8k4(acc0, a2, a3, bb.z, bb.w, acc0);
+          }
+          {
+            const uint4 bb = *reinterpret_cast<const uint4*>(xp + 8 * KCP);
+            d2_mma_m8n8k4(acc1, a0, a1, bb.x, bb.y, acc1);
+            d2_mma_m8n8k4(acc1, a2, a3, bb.z, bb.w, acc1);
+          }
+          {
+            const uint4 bb = *reinterpret_cast<const uint4*>(xp + 16 * KCP);
+            d2_mma_m8n8k4(acc2, a0, a1, bb.x, bb.y, acc2);
+            d2_mma_m8n8k4(acc2, a2, a3, bb.z, bb.w, acc2);
+          }
+          {
+            const uint4 bb = *reinterpret_cast<const uint4*>(xp + 24 * KCP);
+            d2_mma_m8n8k4(acc3, a0, a1, bb.x, bb.y, acc3);
+            d2_mma_m8n8k4(acc3, a2, a3, bb.z, bb.w, acc3);
+          }
         }
         {
           const __half2 s2 = __high2half2(sc_cur);
@@ -3206,21 +3227,27 @@ d2_q8_mma64_m32_kernel(const uint8_t* __restrict__ w_qs,
           const uint32_t a2 = d2_code2_i8_sc(qv_cur.w, 0x4140u, s2);
           const uint32_t a3 = d2_code2_i8_sc(qv_cur.w, 0x4342u, s2);
           const __half* xp = xl0 + (j << 6) + 32;
-          uint4 bb = *reinterpret_cast<const uint4*>(xp);
-          uint4 bb_n = *reinterpret_cast<const uint4*>(xp + 8 * KCP);
-          d2_mma_m8n8k4(acc0, a0, a1, bb.x, bb.y, acc0);
-          d2_mma_m8n8k4(acc0, a2, a3, bb.z, bb.w, acc0);
-          bb = *reinterpret_cast<const uint4*>(xp + 16 * KCP);
-          d2_mma_m8n8k4(acc1, a0, a1, bb_n.x, bb_n.y, acc1);
-          d2_mma_m8n8k4(acc1, a2, a3, bb_n.z, bb_n.w, acc1);
-          bb_n = *reinterpret_cast<const uint4*>(xp + 24 * KCP);
-          d2_mma_m8n8k4(acc2, a0, a1, bb.x, bb.y, acc2);
-          d2_mma_m8n8k4(acc2, a2, a3, bb.z, bb.w, acc2);
-          d2_mma_m8n8k4(acc3, a0, a1, bb_n.x, bb_n.y, acc3);
-          d2_mma_m8n8k4(acc3, a2, a3, bb_n.z, bb_n.w, acc3);
+          {
+            const uint4 bb = *reinterpret_cast<const uint4*>(xp);
+            d2_mma_m8n8k4(acc0, a0, a1, bb.x, bb.y, acc0);
+            d2_mma_m8n8k4(acc0, a2, a3, bb.z, bb.w, acc0);
+          }
+          {
+            const uint4 bb = *reinterpret_cast<const uint4*>(xp + 8 * KCP);
+            d2_mma_m8n8k4(acc1, a0, a1, bb.x, bb.y, acc1);
+            d2_mma_m8n8k4(acc1, a2, a3, bb.z, bb.w, acc1);
+          }
+          {
+            const uint4 bb = *reinterpret_cast<const uint4*>(xp + 16 * KCP);
+            d2_mma_m8n8k4(acc2, a0, a1, bb.x, bb.y, acc2);
+            d2_mma_m8n8k4(acc2, a2, a3, bb.z, bb.w, acc2);
+          }
+          {
+            const uint4 bb = *reinterpret_cast<const uint4*>(xp + 24 * KCP);
+            d2_mma_m8n8k4(acc3, a0, a1, bb.x, bb.y, acc3);
+            d2_mma_m8n8k4(acc3, a2, a3, bb.z, bb.w, acc3);
+          }
         }
-        qv_cur = qv_nxt;
-        sc_cur = sc_nxt;
       }
     }
     if (c1 < k64_end) __syncthreads();
@@ -3335,16 +3362,10 @@ d2_q8_mma64_swiglu_m32_kernel(const uint8_t* __restrict__ w_qs,
       const __half2* sp = w_sc2 + tile * 8 + rr;
       const __half* xl0 = xsm + rr * KCP + (qp << 3);
 
-      uint4 qv_cur = __ldg(wp);
-      __half2 sc_cur = __ldg(sp);
 #pragma unroll 1
       for (int j = 0; j < nc; ++j) {
-        uint4 qv_nxt;
-        __half2 sc_nxt;
-        if (j + 1 < nc) {
-          qv_nxt = __ldg(wp + (j + 1) * 32);
-          sc_nxt = __ldg(sp + (j + 1) * 8);
-        }
+        const uint4 qv_cur = __ldg(wp + j * 32);
+        const __half2 sc_cur = __ldg(sp + j * 8);
         {
           const __half2 s2 = __low2half2(sc_cur);
           const uint32_t a0 = d2_code2_i8_sc(qv_cur.x, 0x4140u, s2);
@@ -3352,18 +3373,26 @@ d2_q8_mma64_swiglu_m32_kernel(const uint8_t* __restrict__ w_qs,
           const uint32_t a2 = d2_code2_i8_sc(qv_cur.y, 0x4140u, s2);
           const uint32_t a3 = d2_code2_i8_sc(qv_cur.y, 0x4342u, s2);
           const __half* xp = xl0 + (j << 6);
-          uint4 bb = *reinterpret_cast<const uint4*>(xp);
-          uint4 bb_n = *reinterpret_cast<const uint4*>(xp + 8 * KCP);
-          d2_mma_m8n8k4(acc0, a0, a1, bb.x, bb.y, acc0);
-          d2_mma_m8n8k4(acc0, a2, a3, bb.z, bb.w, acc0);
-          bb = *reinterpret_cast<const uint4*>(xp + 16 * KCP);
-          d2_mma_m8n8k4(acc1, a0, a1, bb_n.x, bb_n.y, acc1);
-          d2_mma_m8n8k4(acc1, a2, a3, bb_n.z, bb_n.w, acc1);
-          bb_n = *reinterpret_cast<const uint4*>(xp + 24 * KCP);
-          d2_mma_m8n8k4(acc2, a0, a1, bb.x, bb.y, acc2);
-          d2_mma_m8n8k4(acc2, a2, a3, bb.z, bb.w, acc2);
-          d2_mma_m8n8k4(acc3, a0, a1, bb_n.x, bb_n.y, acc3);
-          d2_mma_m8n8k4(acc3, a2, a3, bb_n.z, bb_n.w, acc3);
+          {
+            const uint4 bb = *reinterpret_cast<const uint4*>(xp);
+            d2_mma_m8n8k4(acc0, a0, a1, bb.x, bb.y, acc0);
+            d2_mma_m8n8k4(acc0, a2, a3, bb.z, bb.w, acc0);
+          }
+          {
+            const uint4 bb = *reinterpret_cast<const uint4*>(xp + 8 * KCP);
+            d2_mma_m8n8k4(acc1, a0, a1, bb.x, bb.y, acc1);
+            d2_mma_m8n8k4(acc1, a2, a3, bb.z, bb.w, acc1);
+          }
+          {
+            const uint4 bb = *reinterpret_cast<const uint4*>(xp + 16 * KCP);
+            d2_mma_m8n8k4(acc2, a0, a1, bb.x, bb.y, acc2);
+            d2_mma_m8n8k4(acc2, a2, a3, bb.z, bb.w, acc2);
+          }
+          {
+            const uint4 bb = *reinterpret_cast<const uint4*>(xp + 24 * KCP);
+            d2_mma_m8n8k4(acc3, a0, a1, bb.x, bb.y, acc3);
+            d2_mma_m8n8k4(acc3, a2, a3, bb.z, bb.w, acc3);
+          }
         }
         {
           const __half2 s2 = __high2half2(sc_cur);
@@ -3372,21 +3401,27 @@ d2_q8_mma64_swiglu_m32_kernel(const uint8_t* __restrict__ w_qs,
           const uint32_t a2 = d2_code2_i8_sc(qv_cur.w, 0x4140u, s2);
           const uint32_t a3 = d2_code2_i8_sc(qv_cur.w, 0x4342u, s2);
           const __half* xp = xl0 + (j << 6) + 32;
-          uint4 bb = *reinterpret_cast<const uint4*>(xp);
-          uint4 bb_n = *reinterpret_cast<const uint4*>(xp + 8 * KCP);
-          d2_mma_m8n8k4(acc0, a0, a1, bb.x, bb.y, acc0);
-          d2_mma_m8n8k4(acc0, a2, a3, bb.z, bb.w, acc0);
-          bb = *reinterpret_cast<const uint4*>(xp + 16 * KCP);
-          d2_mma_m8n8k4(acc1, a0, a1, bb_n.x, bb_n.y, acc1);
-          d2_mma_m8n8k4(acc1, a2, a3, bb_n.z, bb_n.w, acc1);
-          bb_n = *reinterpret_cast<const uint4*>(xp + 24 * KCP);
-          d2_mma_m8n8k4(acc2, a0, a1, bb.x, bb.y, acc2);
-          d2_mma_m8n8k4(acc2, a2, a3, bb.z, bb.w, acc2);
-          d2_mma_m8n8k4(acc3, a0, a1, bb_n.x, bb_n.y, acc3);
-          d2_mma_m8n8k4(acc3, a2, a3, bb_n.z, bb_n.w, acc3);
+          {
+            const uint4 bb = *reinterpret_cast<const uint4*>(xp);
+            d2_mma_m8n8k4(acc0, a0, a1, bb.x, bb.y, acc0);
+            d2_mma_m8n8k4(acc0, a2, a3, bb.z, bb.w, acc0);
+          }
+          {
+            const uint4 bb = *reinterpret_cast<const uint4*>(xp + 8 * KCP);
+            d2_mma_m8n8k4(acc1, a0, a1, bb.x, bb.y, acc1);
+            d2_mma_m8n8k4(acc1, a2, a3, bb.z, bb.w, acc1);
+          }
+          {
+            const uint4 bb = *reinterpret_cast<const uint4*>(xp + 16 * KCP);
+            d2_mma_m8n8k4(acc2, a0, a1, bb.x, bb.y, acc2);
+            d2_mma_m8n8k4(acc2, a2, a3, bb.z, bb.w, acc2);
+          }
+          {
+            const uint4 bb = *reinterpret_cast<const uint4*>(xp + 24 * KCP);
+            d2_mma_m8n8k4(acc3, a0, a1, bb.x, bb.y, acc3);
+            d2_mma_m8n8k4(acc3, a2, a3, bb.z, bb.w, acc3);
+          }
         }
-        qv_cur = qv_nxt;
-        sc_cur = sc_nxt;
       }
     }
     __syncthreads();
@@ -4316,21 +4351,12 @@ d2_q4_mma64_kernel(const uint8_t* __restrict__ w_q4,
       const uint2* wp = reinterpret_cast<const uint2*>(w_q4 + tile * 256) + lane;
       const __half2* sp = w_sm + tile * 16 + rr;
       const __half* xl0 = xsm + rr * KCP + (qp << 3);
-      const __half* xl1 = HALF_M ? nullptr : (xsm + (rr + 8) * KCP + (qp << 3));
 
-      uint2 qv_cur = __ldg(wp);
-      __half2 sm0_cur = __ldg(sp);
-      __half2 sm1_cur = __ldg(sp + 8);
 #pragma unroll 1
       for (int j = 0; j < nc; ++j) {
-        uint2 qv_nxt{};
-        __half2 sm0_nxt{}, sm1_nxt{};
-        if (j + 1 < nc) {
-          qv_nxt = __ldg(wp + (j + 1) * 32);
-          sm0_nxt = __ldg(sp + (j + 1) * 16);
-          sm1_nxt = __ldg(sp + (j + 1) * 16 + 8);
-        }
+        const uint2 qv_cur = __ldg(wp + j * 32);
         {
+          const __half2 sm0_cur = __ldg(sp + j * 16);
           const __half2 sc2 = __low2half2(sm0_cur);
           const __half2 mn2 = __high2half2(sm0_cur);
           __half2 h0, h1, h2, h3;
@@ -4339,16 +4365,18 @@ d2_q4_mma64_kernel(const uint8_t* __restrict__ w_q4,
           const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&h1);
           const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&h2);
           const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&h3);
-          const uint4 bb0 = *reinterpret_cast<const uint4*>(xl0 + (j << 6));
+          const __half* xp = xl0 + (j << 6);
+          const uint4 bb0 = *reinterpret_cast<const uint4*>(xp);
           d2_mma_m8n8k4(acc0, a0, a1, bb0.x, bb0.y, acc0);
           d2_mma_m8n8k4(acc0, a2, a3, bb0.z, bb0.w, acc0);
           if constexpr (!HALF_M) {
-            const uint4 bb1 = *reinterpret_cast<const uint4*>(xl1 + (j << 6));
+            const uint4 bb1 = *reinterpret_cast<const uint4*>(xp + 8 * KCP);
             d2_mma_m8n8k4(acc1, a0, a1, bb1.x, bb1.y, acc1);
             d2_mma_m8n8k4(acc1, a2, a3, bb1.z, bb1.w, acc1);
           }
         }
         {
+          const __half2 sm1_cur = __ldg(sp + j * 16 + 8);
           const __half2 sc2 = __low2half2(sm1_cur);
           const __half2 mn2 = __high2half2(sm1_cur);
           __half2 h0, h1, h2, h3;
@@ -4357,18 +4385,16 @@ d2_q4_mma64_kernel(const uint8_t* __restrict__ w_q4,
           const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&h1);
           const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&h2);
           const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&h3);
-          const uint4 bb0 = *reinterpret_cast<const uint4*>(xl0 + (j << 6) + 32);
+          const __half* xp = xl0 + (j << 6) + 32;
+          const uint4 bb0 = *reinterpret_cast<const uint4*>(xp);
           d2_mma_m8n8k4(acc0, a0, a1, bb0.x, bb0.y, acc0);
           d2_mma_m8n8k4(acc0, a2, a3, bb0.z, bb0.w, acc0);
           if constexpr (!HALF_M) {
-            const uint4 bb1 = *reinterpret_cast<const uint4*>(xl1 + (j << 6) + 32);
+            const uint4 bb1 = *reinterpret_cast<const uint4*>(xp + 8 * KCP);
             d2_mma_m8n8k4(acc1, a0, a1, bb1.x, bb1.y, acc1);
             d2_mma_m8n8k4(acc1, a2, a3, bb1.z, bb1.w, acc1);
           }
         }
-        qv_cur = qv_nxt;
-        sm0_cur = sm0_nxt;
-        sm1_cur = sm1_nxt;
       }
     }
     if (c1 < k64_end) __syncthreads();
@@ -4466,21 +4492,12 @@ d2_q4_mma64_swiglu_kernel(const uint8_t* __restrict__ w_q4,
       const uint2* wp = reinterpret_cast<const uint2*>(w_q4 + tile * 256) + lane;
       const __half2* sp = w_sm + tile * 16 + rr;
       const __half* xl0 = xsm + rr * KCP + (qp << 3);
-      const __half* xl1 = HALF_M ? nullptr : (xsm + (rr + 8) * KCP + (qp << 3));
 
-      uint2 qv_cur = __ldg(wp);
-      __half2 sm0_cur = __ldg(sp);
-      __half2 sm1_cur = __ldg(sp + 8);
 #pragma unroll 1
       for (int j = 0; j < nc; ++j) {
-        uint2 qv_nxt{};
-        __half2 sm0_nxt{}, sm1_nxt{};
-        if (j + 1 < nc) {
-          qv_nxt = __ldg(wp + (j + 1) * 32);
-          sm0_nxt = __ldg(sp + (j + 1) * 16);
-          sm1_nxt = __ldg(sp + (j + 1) * 16 + 8);
-        }
+        const uint2 qv_cur = __ldg(wp + j * 32);
         {
+          const __half2 sm0_cur = __ldg(sp + j * 16);
           const __half2 sc2 = __low2half2(sm0_cur);
           const __half2 mn2 = __high2half2(sm0_cur);
           __half2 h0, h1, h2, h3;
@@ -4489,16 +4506,18 @@ d2_q4_mma64_swiglu_kernel(const uint8_t* __restrict__ w_q4,
           const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&h1);
           const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&h2);
           const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&h3);
-          const uint4 bb0 = *reinterpret_cast<const uint4*>(xl0 + (j << 6));
+          const __half* xp = xl0 + (j << 6);
+          const uint4 bb0 = *reinterpret_cast<const uint4*>(xp);
           d2_mma_m8n8k4(acc0, a0, a1, bb0.x, bb0.y, acc0);
           d2_mma_m8n8k4(acc0, a2, a3, bb0.z, bb0.w, acc0);
           if constexpr (!HALF_M) {
-            const uint4 bb1 = *reinterpret_cast<const uint4*>(xl1 + (j << 6));
+            const uint4 bb1 = *reinterpret_cast<const uint4*>(xp + 8 * KCP);
             d2_mma_m8n8k4(acc1, a0, a1, bb1.x, bb1.y, acc1);
             d2_mma_m8n8k4(acc1, a2, a3, bb1.z, bb1.w, acc1);
           }
         }
         {
+          const __half2 sm1_cur = __ldg(sp + j * 16 + 8);
           const __half2 sc2 = __low2half2(sm1_cur);
           const __half2 mn2 = __high2half2(sm1_cur);
           __half2 h0, h1, h2, h3;
@@ -4507,18 +4526,16 @@ d2_q4_mma64_swiglu_kernel(const uint8_t* __restrict__ w_q4,
           const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&h1);
           const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&h2);
           const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&h3);
-          const uint4 bb0 = *reinterpret_cast<const uint4*>(xl0 + (j << 6) + 32);
+          const __half* xp = xl0 + (j << 6) + 32;
+          const uint4 bb0 = *reinterpret_cast<const uint4*>(xp);
           d2_mma_m8n8k4(acc0, a0, a1, bb0.x, bb0.y, acc0);
           d2_mma_m8n8k4(acc0, a2, a3, bb0.z, bb0.w, acc0);
           if constexpr (!HALF_M) {
-            const uint4 bb1 = *reinterpret_cast<const uint4*>(xl1 + (j << 6) + 32);
+            const uint4 bb1 = *reinterpret_cast<const uint4*>(xp + 8 * KCP);
             d2_mma_m8n8k4(acc1, a0, a1, bb1.x, bb1.y, acc1);
             d2_mma_m8n8k4(acc1, a2, a3, bb1.z, bb1.w, acc1);
           }
         }
-        qv_cur = qv_nxt;
-        sm0_cur = sm0_nxt;
-        sm1_cur = sm1_nxt;
       }
     }
     __syncthreads();
@@ -6139,6 +6156,7 @@ class DFlash2Engine {
   int kEmbdRows = 248320;
   int kActiveVocab = 248320;
   int kWindow = 2048;
+  int kEffWindow = 2048;  // safe effective sliding window inside wrapping ring (e.g. 2032 for ring=2048)
   float kEps = 1e-6f;
   float kRopeTheta = 10000.0f;
   float rope_log2_step = 0.10381025296523007f; // log2(rope_theta) / head_dim
@@ -6207,9 +6225,8 @@ class DFlash2Engine {
 
   bool kv_ring_covers(int slot, int start_pos) const {
     if (kv_ring_mask <= 0 || slot < 0 || slot >= kMaxBatchReqs) return true;
-    const int k_lo = std::max(0, start_pos - (kWindow - 1));
-    const int min_valid = std::max(0, slot_kv_written_max[slot] - kv_ring_cap + 1);
-    return k_lo >= min_valid;
+    return vx::spec::dflash2::kv_ring_covers_bounds(start_pos, slot_kv_written_max[slot],
+                                                    kEffWindow, kv_ring_cap, kv_ring_mask);
   }
 
   int max_ctx_batch = 512;
@@ -6236,6 +6253,9 @@ class DFlash2Engine {
   cudaGraphExec_t peer_graph_exec[17] = {};
   cudaGraphExec_t ingest_graph_exec[kMaxBatchReqs][17] = {};
   std::map<int, cudaGraphExec_t> batch_graph_exec;
+  bool graph_disabled[17] = {};
+  bool ingest_graph_disabled[kMaxBatchReqs][17] = {};
+  std::map<int, bool> batch_graph_disabled;
   bool use_zfull = false;
   bool zfull_explicit = false;
   float sel_prob_cap_mult = 0.0f;
@@ -6358,16 +6378,19 @@ class DFlash2Engine {
     cudaSetDevice(dev);
     for (int b = 0; b <= 16; ++b) {
       if (graph_exec[b]) { cudaGraphExecDestroy(graph_exec[b]); graph_exec[b] = nullptr; }
+      graph_disabled[b] = false;
     }
     for (int sl = 0; sl < kMaxBatchReqs; ++sl) {
       for (int b = 0; b <= 16; ++b) {
         if (ingest_graph_exec[sl][b]) { cudaGraphExecDestroy(ingest_graph_exec[sl][b]); ingest_graph_exec[sl][b] = nullptr; }
+        ingest_graph_disabled[sl][b] = false;
       }
     }
     for (auto& [k, g] : batch_graph_exec) {
       if (g) cudaGraphExecDestroy(g);
     }
     batch_graph_exec.clear();
+    batch_graph_disabled.clear();
     if (st) { (void)cudaStreamSynchronize(st); }
     if (handle && cublas.destroy_fn) { cublas.destroy_fn(handle); handle = nullptr; }
     if (cublas_ws) { cudaFree(cublas_ws); cublas_ws = nullptr; cublas_ws_bytes = 0; }
@@ -6635,11 +6658,13 @@ class DFlash2Engine {
     for (int b = 0; b <= 16; ++b) {
       if (graph_exec[b]) { cudaGraphExecDestroy(graph_exec[b]); graph_exec[b] = nullptr; }
       if (peer_graph_exec[b]) { cudaGraphExecDestroy(peer_graph_exec[b]); peer_graph_exec[b] = nullptr; }
+      graph_disabled[b] = false;
     }
     for (auto& [k, g] : batch_graph_exec) {
       if (g) cudaGraphExecDestroy(g);
     }
     batch_graph_exec.clear();
+    batch_graph_disabled.clear();
     const size_t need = static_cast<size_t>((kVocab + 31) / 32);
     std::vector<uint32_t> padded;
     if (bits && n_words > 0) {
@@ -7277,6 +7302,7 @@ class DFlash2Engine {
 
     kv_ring_cap = vx::spec::dflash2::kv_ring_capacity(max_ctx, kWindow);
     kv_ring_mask = (kv_ring_cap < max_ctx && (kv_ring_cap & (kv_ring_cap - 1)) == 0) ? (kv_ring_cap - 1) : 0;
+    kEffWindow = vx::spec::dflash2::kv_effective_sliding_window(kWindow, kv_ring_cap, max_ctx);
     kv_slots = 1;
     if (max_kv_slots > 1) {
       size_t free_b = 0, tot_b = 0;
@@ -7483,13 +7509,27 @@ class DFlash2Engine {
         const int gkey = (1 << 20) | (nb << 10) | (B << 5) | M_per;
         cudaGraph_t g = nullptr;
         cudaGraphExec_t ge = nullptr;
-        D2_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
         try {
+          D2_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
           enqueue_batch_standalone_body(nb, B, R_tot, M_per, M_tot);
           D2_CK(cudaStreamEndCapture(st, &g));
           D2_CK(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
           cudaGraphDestroy(g);
           g = nullptr;
+        } catch (const vx::ResourceExhaustedError& ex) {
+          cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+          if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
+            cudaGraph_t abandon = nullptr;
+            (void)cudaStreamEndCapture(st, &abandon);
+            if (abandon) cudaGraphDestroy(abandon);
+          }
+          (void)cudaGetLastError();
+          if (g) cudaGraphDestroy(g);
+          if (ge) cudaGraphExecDestroy(ge);
+          batch_graph_disabled[gkey] = true;
+          std::fprintf(stderr, "dflash2: [WARN] skipping batch graph pre-capture at nb=%d (%s); will run eager on demand\n",
+                       nb, ex.what());
+          break;
         } catch (...) {
           cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
           if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
@@ -7497,6 +7537,7 @@ class DFlash2Engine {
             (void)cudaStreamEndCapture(st, &abandon);
             if (abandon) cudaGraphDestroy(abandon);
           }
+          (void)cudaGetLastError();
           if (g) cudaGraphDestroy(g);
           if (ge) cudaGraphExecDestroy(ge);
           throw;
@@ -7523,9 +7564,9 @@ class DFlash2Engine {
       if (v_ptp == 0) return false;
       if (v_ptp > 0) peer_tp_forced = true;
     }
-    // Auto policy: for <=64K Q8_0 compact vocabs, single-GPU direct-register mma.m8n8k4 (KC=512, ~176 us on V100)
-    // avoids cross-GPU event fork/join + P2P pull jitter; auto-enable Peer-TP for >64K (e.g. 128K vocab) heads.
-    if (!peer_tp_forced && head_f16.use_q8 && head_f16.N <= 65536) return false;
+    // Auto policy: live 4x V100 NVLink profiling proved Peer-TP-4 wins +11.5 to +12.6 tok/s on 64K
+    // (N == 65536) and 128K Q8_0 heads; skip auto Peer-TP only for smaller (< 64K) heads.
+    if (!peer_tp_forced && head_f16.use_q8 && head_f16.N < 65536) return false;
 
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev < 2) {
@@ -8045,19 +8086,32 @@ class DFlash2Engine {
   }
 
   void launch_ingest_chunk_graphed(int chunk, int slot) {
-    if (slot >= 0 && slot < kMaxBatchReqs && chunk >= 1 && chunk <= 16) {
+    if (slot >= 0 && slot < kMaxBatchReqs && chunk >= 1 && chunk <= 16 && !ingest_graph_disabled[slot][chunk]) {
       cudaGraphExec_t& ge = ingest_graph_exec[slot][chunk];
       if (!ge) {
         enqueue_ingest_body(chunk, slot);
         D2_CK(cudaStreamSynchronize(st));
         cudaGraph_t g = nullptr;
-        D2_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
         try {
+          D2_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
           enqueue_ingest_body(chunk, slot);
           D2_CK(cudaStreamEndCapture(st, &g));
           D2_CK(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
           cudaGraphDestroy(g);
           g = nullptr;
+        } catch (const vx::ResourceExhaustedError& ex) {
+          cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+          if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
+            cudaGraph_t abandoned = nullptr;
+            (void)cudaStreamEndCapture(st, &abandoned);
+            if (abandoned) cudaGraphDestroy(abandoned);
+          }
+          (void)cudaGetLastError();
+          if (g) cudaGraphDestroy(g);
+          if (ge) { cudaGraphExecDestroy(ge); ge = nullptr; }
+          ingest_graph_disabled[slot][chunk] = true;
+          std::fprintf(stderr, "dflash2: [WARN] ingest graph capture OOM (slot=%d chunk=%d: %s); falling back to eager\n",
+                       slot, chunk, ex.what());
         } catch (...) {
           cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
           if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
@@ -8067,6 +8121,7 @@ class DFlash2Engine {
           }
           (void)cudaGetLastError();
           if (g) cudaGraphDestroy(g);
+          if (ge) { cudaGraphExecDestroy(ge); ge = nullptr; }
           throw;
         }
       } else {
@@ -8421,18 +8476,18 @@ class DFlash2Engine {
       constexpr size_t kFlashGqaPartElems = 665600ULL;  // SPLIT_KV*Q_HEADS*16*(128+2) for <10,32,8> and <20,16,2>
       if (B <= 16 && cc_major >= 7 && splitk_buf_cap >= kFlashGqaPartElems && kQHeads == 32 && kKVHeads == 8) {
         d2_gqa_flash_wmma_kernel<10, 32, 8><<<dim3(8, 10), 128, 0, st>>>(
-            d_q_f16, d_k_cache[l], d_v_cache[l], d_k_f16, d_v_f16, B, d_ctrl, 0, 0, kWindow, d_splitk_buf, kv_ring_mask);
+            d_q_f16, d_k_cache[l], d_v_cache[l], d_k_f16, d_v_f16, B, d_ctrl, 0, 0, kEffWindow, d_splitk_buf, kv_ring_mask);
         d2_gqa_flash_reduce_kernel<10, 32><<<dim3(32, B), 128, 0, st>>>(d_splitk_buf, B, d_attn_f16);
       } else if (B <= 16 && cc_major >= 7 && splitk_buf_cap >= kFlashGqaPartElems && kQHeads == 16 && kKVHeads == 2) {
         d2_gqa_flash_wmma_kernel<20, 16, 2><<<dim3(4, 20), 128, 0, st>>>(
-            d_q_f16, d_k_cache[l], d_v_cache[l], d_k_f16, d_v_f16, B, d_ctrl, 0, 0, kWindow, d_splitk_buf, kv_ring_mask);
+            d_q_f16, d_k_cache[l], d_v_cache[l], d_k_f16, d_v_f16, B, d_ctrl, 0, 0, kEffWindow, d_splitk_buf, kv_ring_mask);
         d2_gqa_flash_reduce_kernel<20, 16><<<dim3(16, B), 128, 0, st>>>(d_splitk_buf, B, d_attn_f16);
       } else if (((kQHeads / kKVHeads) % 4) == 0) {
         d2_gqa_attn_kernel<4><<<dim3(kQHeads / 4, B), 256, 0, st>>>(
-            d_q_f16, d_k_cache[l], d_v_cache[l], d_k_f16, d_v_f16, B, kQHeads, kKVHeads, d_ctrl, 0, 0, kWindow, d_attn_f16, kv_ring_mask);
+            d_q_f16, d_k_cache[l], d_v_cache[l], d_k_f16, d_v_f16, B, kQHeads, kKVHeads, d_ctrl, 0, 0, kEffWindow, d_attn_f16, kv_ring_mask);
       } else {
         d2_gqa_attn_kernel<3><<<dim3(kQHeads / 3, B), 256, 0, st>>>(
-            d_q_f16, d_k_cache[l], d_v_cache[l], d_k_f16, d_v_f16, B, kQHeads, kKVHeads, d_ctrl, 0, 0, kWindow, d_attn_f16, kv_ring_mask);
+            d_q_f16, d_k_cache[l], d_v_cache[l], d_k_f16, d_v_f16, B, kQHeads, kKVHeads, d_ctrl, 0, 0, kEffWindow, d_attn_f16, kv_ring_mask);
       }
       if (B <= 16 && kH <= 4096 && can_mma64(L.o_proj) && (L.o_proj.K % 256 == 0) &&
           splitk_fits(B, L.o_proj.N, 4)) {
@@ -8682,17 +8737,36 @@ class DFlash2Engine {
       }
     }
 
+    if (graph_disabled[B]) {
+      enqueue_draft_body(B, true);
+      if (sync_after) D2_CK(cudaStreamSynchronize(st));
+      return;
+    }
+
     if (!graph_exec[B]) {
       enqueue_draft_body(B, true);
       D2_CK(cudaStreamSynchronize(st));
       cudaGraph_t g = nullptr;
-      D2_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
       try {
+        D2_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
         enqueue_draft_body(B, true);
         D2_CK(cudaStreamEndCapture(st, &g));
         D2_CK(cudaGraphInstantiate(&graph_exec[B], g, nullptr, nullptr, 0));
         cudaGraphDestroy(g);
         g = nullptr;
+      } catch (const vx::ResourceExhaustedError& ex) {
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
+          cudaGraph_t abandoned = nullptr;
+          (void)cudaStreamEndCapture(st, &abandoned);
+          if (abandoned) cudaGraphDestroy(abandoned);
+        }
+        (void)cudaGetLastError();
+        if (g) cudaGraphDestroy(g);
+        if (graph_exec[B]) { cudaGraphExecDestroy(graph_exec[B]); graph_exec[B] = nullptr; }
+        graph_disabled[B] = true;
+        std::fprintf(stderr, "dflash2: [WARN] draft graph capture OOM (B=%d: %s); falling back to eager\n",
+                     B, ex.what());
       } catch (...) {
         cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
@@ -8702,12 +8776,35 @@ class DFlash2Engine {
         }
         (void)cudaGetLastError();
         if (g) cudaGraphDestroy(g);
+        if (graph_exec[B]) { cudaGraphExecDestroy(graph_exec[B]); graph_exec[B] = nullptr; }
         throw;
       }
     } else {
       D2_CK(cudaGraphLaunch(graph_exec[B], st));
       if (sync_after) D2_CK(cudaStreamSynchronize(st));
     }
+  }
+
+  // Eagerly pre-capture per-K draft graphs (graph_exec / peer_graph_exec) for B in {4, (5), 8, 16}
+  // clamped to min(max_b, max_block) so mid-stream adaptive K switching incurs ZERO capture stalls.
+  void precapture_draft_graphs(int max_b, bool include_b5 = false, bool include_b2 = false) {
+    if (is_dmtp || max_ctx < 18 || kActiveVocab <= 0) return;
+    const int hi = std::clamp(std::min(max_b, max_block), 2, 16);
+    std::vector<int> bs;
+    if (include_b2 && 2 <= hi) bs.push_back(2);
+    for (int b : {4, 5, 8, 16}) {
+      if (b == 5 && !include_b5) continue;
+      if (b <= hi) bs.push_back(b);
+    }
+    if (std::find(bs.begin(), bs.end(), hi) == bs.end()) bs.push_back(hi);
+    D2_CK(cudaSetDevice(dev));
+    ctx_len = 1;
+    slot_ctx_len[0] = 1;
+    for (int b : bs) {
+      launch_draft_block_async(0, 1, b, 0);
+      D2_CK(cudaStreamSynchronize(st));
+    }
+    reset();
   }
 
   // Non-blocking async launch of CUDA-Graph draft_block (use_selector=true, 2<=B<=16) on `st`.
@@ -8867,18 +8964,31 @@ class DFlash2Engine {
       }
     };
 
-    if (B >= 3 && B <= 16) {
+    if (B >= 3 && B <= 16 && !graph_disabled[B]) {
       if (!graph_exec[B]) {
         enqueue_draft_body(B, true);
         D2_CK(cudaStreamSynchronize(st));
         cudaGraph_t g = nullptr;
-        D2_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
         try {
+          D2_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
           enqueue_draft_body(B, true);
           D2_CK(cudaStreamEndCapture(st, &g));
           D2_CK(cudaGraphInstantiate(&graph_exec[B], g, nullptr, nullptr, 0));
           cudaGraphDestroy(g);
           g = nullptr;
+        } catch (const vx::ResourceExhaustedError& ex) {
+          cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+          if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
+            cudaGraph_t abandoned = nullptr;
+            (void)cudaStreamEndCapture(st, &abandoned);
+            if (abandoned) cudaGraphDestroy(abandoned);
+          }
+          (void)cudaGetLastError();
+          if (g) cudaGraphDestroy(g);
+          if (graph_exec[B]) { cudaGraphExecDestroy(graph_exec[B]); graph_exec[B] = nullptr; }
+          graph_disabled[B] = true;
+          std::fprintf(stderr, "dflash2: [WARN] DMTP draft graph capture OOM (B=%d: %s); falling back to eager\n",
+                       B, ex.what());
         } catch (...) {
           cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
           if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
@@ -8888,6 +8998,7 @@ class DFlash2Engine {
           }
           (void)cudaGetLastError();
           if (g) cudaGraphDestroy(g);
+          if (graph_exec[B]) { cudaGraphExecDestroy(graph_exec[B]); graph_exec[B] = nullptr; }
           throw;
         }
         if (out_topi) {
@@ -9000,23 +9111,23 @@ class DFlash2Engine {
       if (B <= 16 && cc_major >= 7 && splitk_buf_cap >= static_cast<size_t>(n_batch) * 332800ULL && kQHeads == 16 && kKVHeads == 2) {
         d2_gqa_flash_wmma_batch_kernel<10, 16, 2><<<dim3(4, 10, n_batch), 128, 0, st>>>(
             d_q_f16, d_k_cache[l], d_v_cache[l], static_cast<int64_t>(kv_slot_stride),
-            d_k_f16, d_v_f16, B, d_bctrl, kWindow, d_splitk_buf, kv_ring_mask);
+            d_k_f16, d_v_f16, B, d_bctrl, kEffWindow, d_splitk_buf, kv_ring_mask);
         d2_gqa_flash_reduce_batch_kernel<10, 16><<<dim3(16, B, n_batch), 128, 0, st>>>(
             d_splitk_buf, B, n_batch, d_attn_f16);
       } else if (B <= 16 && cc_major >= 7 && splitk_buf_cap >= static_cast<size_t>(n_batch) * 332800ULL && kQHeads == 32 && kKVHeads == 8) {
         d2_gqa_flash_wmma_batch_kernel<5, 32, 8><<<dim3(8, 5, n_batch), 128, 0, st>>>(
             d_q_f16, d_k_cache[l], d_v_cache[l], static_cast<int64_t>(kv_slot_stride),
-            d_k_f16, d_v_f16, B, d_bctrl, kWindow, d_splitk_buf, kv_ring_mask);
+            d_k_f16, d_v_f16, B, d_bctrl, kEffWindow, d_splitk_buf, kv_ring_mask);
         d2_gqa_flash_reduce_batch_kernel<5, 32><<<dim3(32, B, n_batch), 128, 0, st>>>(
             d_splitk_buf, B, n_batch, d_attn_f16);
       } else if (((kQHeads / kKVHeads) % 4) == 0) {
         d2_gqa_attn_batch_kernel<4><<<dim3(B, kQHeads / 4, n_batch), 256, 0, st>>>(
             d_q_f16, d_k_cache[l], d_v_cache[l], static_cast<int64_t>(kv_slot_stride),
-            d_k_f16, d_v_f16, d_bctrl, B, kQHeads, kKVHeads, kWindow, d_attn_f16, kv_ring_mask);
+            d_k_f16, d_v_f16, d_bctrl, B, kQHeads, kKVHeads, kEffWindow, d_attn_f16, kv_ring_mask);
       } else {
         d2_gqa_attn_batch_kernel<3><<<dim3(B, kQHeads / 3, n_batch), 256, 0, st>>>(
             d_q_f16, d_k_cache[l], d_v_cache[l], static_cast<int64_t>(kv_slot_stride),
-            d_k_f16, d_v_f16, d_bctrl, B, kQHeads, kKVHeads, kWindow, d_attn_f16, kv_ring_mask);
+            d_k_f16, d_v_f16, d_bctrl, B, kQHeads, kKVHeads, kEffWindow, d_attn_f16, kv_ring_mask);
       }
       if (R_tot <= 64 && can_mma64(L.o_proj) && L.o_proj.N >= 2048 && L.o_proj.N < 4096 &&
           !(L.o_proj.K % 384 == 0 && splitk_fits(R_tot, L.o_proj.N, 6)) &&
@@ -9167,35 +9278,53 @@ class DFlash2Engine {
     D2_CK(cudaMemcpyAsync(d_bctrl, h_bctrl, sizeof(D2BatchCtrl), cudaMemcpyHostToDevice, st));
 
     const int gkey = (n_batch << 10) | (B << 5) | M_score;
-    auto it = batch_graph_exec.find(gkey);
-    if (it == batch_graph_exec.end() || !it->second) {
+    if (batch_graph_disabled[gkey]) {
       enqueue_draft_batch_body(n_batch, B, M_score);
       D2_CK(cudaStreamSynchronize(st));
-      cudaGraph_t g = nullptr;
-      cudaGraphExec_t ge = nullptr;
-      D2_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
-      try {
-        enqueue_draft_batch_body(n_batch, B, M_score);
-        D2_CK(cudaStreamEndCapture(st, &g));
-        D2_CK(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
-        cudaGraphDestroy(g);
-        g = nullptr;
-        batch_graph_exec[gkey] = ge;
-      } catch (...) {
-        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
-          cudaGraph_t abandoned = nullptr;
-          (void)cudaStreamEndCapture(st, &abandoned);
-          if (abandoned) cudaGraphDestroy(abandoned);
-        }
-        (void)cudaGetLastError();
-        if (g) cudaGraphDestroy(g);
-        if (ge) cudaGraphExecDestroy(ge);
-        throw;
-      }
     } else {
-      D2_CK(cudaGraphLaunch(it->second, st));
-      D2_CK(cudaStreamSynchronize(st));
+      auto it = batch_graph_exec.find(gkey);
+      if (it == batch_graph_exec.end() || !it->second) {
+        enqueue_draft_batch_body(n_batch, B, M_score);
+        D2_CK(cudaStreamSynchronize(st));
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t ge = nullptr;
+        try {
+          D2_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
+          enqueue_draft_batch_body(n_batch, B, M_score);
+          D2_CK(cudaStreamEndCapture(st, &g));
+          D2_CK(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
+          cudaGraphDestroy(g);
+          g = nullptr;
+          batch_graph_exec[gkey] = ge;
+        } catch (const vx::ResourceExhaustedError& ex) {
+          cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+          if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
+            cudaGraph_t abandoned = nullptr;
+            (void)cudaStreamEndCapture(st, &abandoned);
+            if (abandoned) cudaGraphDestroy(abandoned);
+          }
+          (void)cudaGetLastError();
+          if (g) cudaGraphDestroy(g);
+          if (ge) cudaGraphExecDestroy(ge);
+          batch_graph_disabled[gkey] = true;
+          std::fprintf(stderr, "dflash2: [WARN] batch DMTP graph capture OOM (nb=%d B=%d: %s); falling back to eager\n",
+                       n_batch, B, ex.what());
+        } catch (...) {
+          cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+          if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
+            cudaGraph_t abandoned = nullptr;
+            (void)cudaStreamEndCapture(st, &abandoned);
+            if (abandoned) cudaGraphDestroy(abandoned);
+          }
+          (void)cudaGetLastError();
+          if (g) cudaGraphDestroy(g);
+          if (ge) cudaGraphExecDestroy(ge);
+          throw;
+        }
+      } else {
+        D2_CK(cudaGraphLaunch(it->second, st));
+        D2_CK(cudaStreamSynchronize(st));
+      }
     }
 
     for (int b = 0; b < n_batch; ++b) {
@@ -9255,23 +9384,23 @@ class DFlash2Engine {
       if (B <= 16 && cc_major >= 7 && splitk_buf_cap >= static_cast<size_t>(n_batch) * 332800ULL && kQHeads == 16 && kKVHeads == 2) {
         d2_gqa_flash_wmma_batch_kernel<10, 16, 2><<<dim3(4, 10, n_batch), 128, 0, st>>>(
             d_q_f16, d_k_cache[l], d_v_cache[l], static_cast<int64_t>(kv_slot_stride),
-            d_k_f16, d_v_f16, B, d_bctrl, kWindow, d_splitk_buf, kv_ring_mask);
+            d_k_f16, d_v_f16, B, d_bctrl, kEffWindow, d_splitk_buf, kv_ring_mask);
         d2_gqa_flash_reduce_batch_kernel<10, 16><<<dim3(16, B, n_batch), 128, 0, st>>>(
             d_splitk_buf, B, n_batch, d_attn_f16);
       } else if (B <= 16 && cc_major >= 7 && splitk_buf_cap >= static_cast<size_t>(n_batch) * 332800ULL && kQHeads == 32 && kKVHeads == 8) {
         d2_gqa_flash_wmma_batch_kernel<5, 32, 8><<<dim3(8, 5, n_batch), 128, 0, st>>>(
             d_q_f16, d_k_cache[l], d_v_cache[l], static_cast<int64_t>(kv_slot_stride),
-            d_k_f16, d_v_f16, B, d_bctrl, kWindow, d_splitk_buf, kv_ring_mask);
+            d_k_f16, d_v_f16, B, d_bctrl, kEffWindow, d_splitk_buf, kv_ring_mask);
         d2_gqa_flash_reduce_batch_kernel<5, 32><<<dim3(32, B, n_batch), 128, 0, st>>>(
             d_splitk_buf, B, n_batch, d_attn_f16);
       } else if (((kQHeads / kKVHeads) % 4) == 0) {
         d2_gqa_attn_batch_kernel<4><<<dim3(B, kQHeads / 4, n_batch), 256, 0, st>>>(
             d_q_f16, d_k_cache[l], d_v_cache[l], static_cast<int64_t>(kv_slot_stride),
-            d_k_f16, d_v_f16, d_bctrl, B, kQHeads, kKVHeads, kWindow, d_attn_f16, kv_ring_mask);
+            d_k_f16, d_v_f16, d_bctrl, B, kQHeads, kKVHeads, kEffWindow, d_attn_f16, kv_ring_mask);
       } else {
         d2_gqa_attn_batch_kernel<3><<<dim3(B, kQHeads / 3, n_batch), 256, 0, st>>>(
             d_q_f16, d_k_cache[l], d_v_cache[l], static_cast<int64_t>(kv_slot_stride),
-            d_k_f16, d_v_f16, d_bctrl, B, kQHeads, kKVHeads, kWindow, d_attn_f16, kv_ring_mask);
+            d_k_f16, d_v_f16, d_bctrl, B, kQHeads, kKVHeads, kEffWindow, d_attn_f16, kv_ring_mask);
       }
       if (R_tot <= 64 && can_mma64(L.o_proj) && L.o_proj.N >= 2048 && L.o_proj.N < 4096 &&
           !(L.o_proj.K % 384 == 0 && splitk_fits(R_tot, L.o_proj.N, 6)) &&
@@ -9425,35 +9554,53 @@ class DFlash2Engine {
 
     if (B >= 2 && B <= 16) {
       const int gkey = (1 << 20) | (n_batch << 10) | (B << 5) | M_per;
-      auto it = batch_graph_exec.find(gkey);
-      if (it == batch_graph_exec.end() || !it->second) {
+      if (batch_graph_disabled[gkey]) {
         enqueue_batch_standalone_body(n_batch, B, R_tot, M_per, M_tot);
         D2_CK(cudaStreamSynchronize(st));
-        cudaGraph_t g = nullptr;
-        cudaGraphExec_t ge = nullptr;
-        D2_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
-        try {
-          enqueue_batch_standalone_body(n_batch, B, R_tot, M_per, M_tot);
-          D2_CK(cudaStreamEndCapture(st, &g));
-          D2_CK(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
-          cudaGraphDestroy(g);
-          g = nullptr;
-          batch_graph_exec[gkey] = ge;
-        } catch (...) {
-          cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-          if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
-            cudaGraph_t abandoned = nullptr;
-            (void)cudaStreamEndCapture(st, &abandoned);
-            if (abandoned) cudaGraphDestroy(abandoned);
-          }
-          (void)cudaGetLastError();
-          if (g) cudaGraphDestroy(g);
-          if (ge) cudaGraphExecDestroy(ge);
-          throw;
-        }
       } else {
-        D2_CK(cudaGraphLaunch(it->second, st));
-        D2_CK(cudaStreamSynchronize(st));
+        auto it = batch_graph_exec.find(gkey);
+        if (it == batch_graph_exec.end() || !it->second) {
+          enqueue_batch_standalone_body(n_batch, B, R_tot, M_per, M_tot);
+          D2_CK(cudaStreamSynchronize(st));
+          cudaGraph_t g = nullptr;
+          cudaGraphExec_t ge = nullptr;
+          try {
+            D2_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
+            enqueue_batch_standalone_body(n_batch, B, R_tot, M_per, M_tot);
+            D2_CK(cudaStreamEndCapture(st, &g));
+            D2_CK(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
+            cudaGraphDestroy(g);
+            g = nullptr;
+            batch_graph_exec[gkey] = ge;
+          } catch (const vx::ResourceExhaustedError& ex) {
+            cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
+              cudaGraph_t abandoned = nullptr;
+              (void)cudaStreamEndCapture(st, &abandoned);
+              if (abandoned) cudaGraphDestroy(abandoned);
+            }
+            (void)cudaGetLastError();
+            if (g) cudaGraphDestroy(g);
+            if (ge) cudaGraphExecDestroy(ge);
+            batch_graph_disabled[gkey] = true;
+            std::fprintf(stderr, "dflash2: [WARN] batch standalone graph capture OOM (nb=%d B=%d: %s); falling back to eager\n",
+                         n_batch, B, ex.what());
+          } catch (...) {
+            cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
+              cudaGraph_t abandoned = nullptr;
+              (void)cudaStreamEndCapture(st, &abandoned);
+              if (abandoned) cudaGraphDestroy(abandoned);
+            }
+            (void)cudaGetLastError();
+            if (g) cudaGraphDestroy(g);
+            if (ge) cudaGraphExecDestroy(ge);
+            throw;
+          }
+        } else {
+          D2_CK(cudaGraphLaunch(it->second, st));
+          D2_CK(cudaStreamSynchronize(st));
+        }
       }
     } else {
       enqueue_batch_standalone_body(n_batch, B, R_tot, M_per, M_tot);
@@ -9518,33 +9665,56 @@ class DFlash2Engine {
 
     if (B >= 2 && B <= 16) {
       const int gkey = (1 << 20) | (n_batch << 10) | (B << 5) | M_per;
-      auto it = batch_graph_exec.find(gkey);
-      if (it == batch_graph_exec.end() || !it->second) {
-        cudaGraph_t g = nullptr;
-        cudaGraphExec_t ge = nullptr;
-        D2_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
-        try {
-          enqueue_batch_standalone_body(n_batch, B, R_tot, M_per, M_tot);
-          D2_CK(cudaStreamEndCapture(st, &g));
-          D2_CK(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
-          cudaGraphDestroy(g);
-          g = nullptr;
-          batch_graph_exec[gkey] = ge;
-        } catch (...) {
-          cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-          if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
-            cudaGraph_t abandoned = nullptr;
-            (void)cudaStreamEndCapture(st, &abandoned);
-            if (abandoned) cudaGraphDestroy(abandoned);
-          }
-          (void)cudaGetLastError();
-          if (g) cudaGraphDestroy(g);
-          if (ge) cudaGraphExecDestroy(ge);
-          throw;
-        }
-        D2_CK(cudaGraphLaunch(ge, st));
+      if (batch_graph_disabled[gkey]) {
+        enqueue_batch_standalone_body(n_batch, B, R_tot, M_per, M_tot);
       } else {
-        D2_CK(cudaGraphLaunch(it->second, st));
+        auto it = batch_graph_exec.find(gkey);
+        if (it == batch_graph_exec.end() || !it->second) {
+          cudaGraph_t g = nullptr;
+          cudaGraphExec_t ge = nullptr;
+          bool fell_back_eager = false;
+          try {
+            D2_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
+            enqueue_batch_standalone_body(n_batch, B, R_tot, M_per, M_tot);
+            D2_CK(cudaStreamEndCapture(st, &g));
+            D2_CK(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
+            cudaGraphDestroy(g);
+            g = nullptr;
+            batch_graph_exec[gkey] = ge;
+          } catch (const vx::ResourceExhaustedError& ex) {
+            cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
+              cudaGraph_t abandoned = nullptr;
+              (void)cudaStreamEndCapture(st, &abandoned);
+              if (abandoned) cudaGraphDestroy(abandoned);
+            }
+            (void)cudaGetLastError();
+            if (g) cudaGraphDestroy(g);
+            if (ge) cudaGraphExecDestroy(ge);
+            batch_graph_disabled[gkey] = true;
+            fell_back_eager = true;
+            std::fprintf(stderr, "dflash2: [WARN] batch lookahead graph capture OOM (nb=%d B=%d: %s); falling back to eager\n",
+                         n_batch, B, ex.what());
+          } catch (...) {
+            cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
+              cudaGraph_t abandoned = nullptr;
+              (void)cudaStreamEndCapture(st, &abandoned);
+              if (abandoned) cudaGraphDestroy(abandoned);
+            }
+            (void)cudaGetLastError();
+            if (g) cudaGraphDestroy(g);
+            if (ge) cudaGraphExecDestroy(ge);
+            throw;
+          }
+          if (fell_back_eager) {
+            enqueue_batch_standalone_body(n_batch, B, R_tot, M_per, M_tot);
+          } else {
+            D2_CK(cudaGraphLaunch(ge, st));
+          }
+        } else {
+          D2_CK(cudaGraphLaunch(it->second, st));
+        }
       }
     } else {
       enqueue_batch_standalone_body(n_batch, B, R_tot, M_per, M_tot);

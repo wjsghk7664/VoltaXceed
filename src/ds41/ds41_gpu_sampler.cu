@@ -154,6 +154,7 @@ struct VerifyWalkOut {
   int8_t acc_nodes[kMaxRows];
   int32_t n_acc;
   int32_t relaxed_cnt;
+  int32_t fallback_node;
   uint8_t need_fallback;
   uint8_t pad[3];
 };
@@ -1115,8 +1116,11 @@ __global__ void k_verify_walk_sm70(const MergedRowDist* __restrict__ dists, int 
   while (v >= 0 && v < n_eval && n_acc < kMaxRows) {
     const MergedRowDist& row = dists[v];
     if (row.fallback != 0u || row.count <= 0) {
-      out->n_acc = 0;
-      out->relaxed_cnt = 0;
+      // Pillar 3: Preserve already-verified prefix [0..n_acc-1] and report exact visited fallback_node v
+      // so caller D2Hs ONLY row v (517 KB) instead of the entire speculative tree (8.27 MB)!
+      out->n_acc = n_acc;
+      out->relaxed_cnt = relaxed_cnt;
+      out->fallback_node = v;
       out->need_fallback = 1u;
       return;
     }
@@ -1211,8 +1215,9 @@ __global__ void k_verify_walk_sm70(const MergedRowDist* __restrict__ dists, int 
           if (!is_ex) s_rem += row.probs[i];
         }
         if (!(s_rem > 0.0)) {
-          out->n_acc = 0;
-          out->relaxed_cnt = 0;
+          out->n_acc = n_acc;
+          out->relaxed_cnt = relaxed_cnt;
+          out->fallback_node = v;
           out->need_fallback = 1u;
           return;
         }
@@ -1255,6 +1260,7 @@ __global__ void k_verify_walk_sm70(const MergedRowDist* __restrict__ dists, int 
 
   out->n_acc = n_acc;
   out->relaxed_cnt = relaxed_cnt;
+  out->fallback_node = -1;
   out->need_fallback = 0u;
 }
 
@@ -1494,8 +1500,9 @@ __global__ void k_pure_temp_walk_sm70(
     double shard_sum_rem[4] = {0.0, 0.0, 0.0, 0.0};
     double Z_rem = 0.0;
     if (!compute_pure_shard_sums_dev(ptrs, n_shards, v, gmx, shard_sum_rem, Z_rem)) {
-      out_walk->n_acc = 0;
+      out_walk->n_acc = n_acc;
       out_walk->relaxed_cnt = 0;
+      out_walk->fallback_node = v;
       out_walk->need_fallback = 1u;
       out_plan->need_fallback = 1u;
       return;
@@ -1552,8 +1559,9 @@ __global__ void k_pure_temp_walk_sm70(
         Z_rem = new_Z;
       }
       if (!(Z_rem > 0.0)) {
-        out_walk->n_acc = 0;
+        out_walk->n_acc = n_acc;
         out_walk->relaxed_cnt = 0;
+        out_walk->fallback_node = v;
         out_walk->need_fallback = 1u;
         out_plan->need_fallback = 1u;
         return;
@@ -1574,8 +1582,9 @@ __global__ void k_pure_temp_walk_sm70(
     double rem_target = 0.0;
     uint8_t is_last_pos = 0u;
     if (!select_bracketing_shard_dev(shard_sum_rem, n_shards, target, win_shard, rem_target, is_last_pos)) {
-      out_walk->n_acc = 0;
+      out_walk->n_acc = n_acc;
       out_walk->relaxed_cnt = 0;
+      out_walk->fallback_node = v;
       out_walk->need_fallback = 1u;
       out_plan->need_fallback = 1u;
       return;
@@ -1584,6 +1593,7 @@ __global__ void k_pure_temp_walk_sm70(
     out_walk->accepted[n_acc] = 0;  // filled by Stage 3 (k_full_vocab_cdf_draw_*)
     out_walk->n_acc = n_acc + 1;
     out_walk->relaxed_cnt = 0;
+    out_walk->fallback_node = -1;
     out_walk->need_fallback = 0u;
 
     out_plan->rem_target = rem_target;
@@ -1600,6 +1610,7 @@ __global__ void k_pure_temp_walk_sm70(
 
   out_walk->n_acc = 0;
   out_walk->relaxed_cnt = 0;
+  out_walk->fallback_node = -1;
   out_walk->need_fallback = 1u;
   out_plan->need_fallback = 1u;
 }
@@ -1792,7 +1803,13 @@ __global__ void __launch_bounds__(kBlockThreads) k_full_vocab_cdf_draw_verify_p2
   const int ws = plan.win_shard;
   if (ws < 0 || ws >= 4 || plan.bonus_slot < 0 || plan.bonus_slot >= kMaxRows) {
     if (threadIdx.x == 0) {
-      out_walk->n_acc = 0;
+      if (plan.row >= 0 && plan.row < kMaxRows && plan.bonus_slot >= 0 && plan.bonus_slot < kMaxRows) {
+        out_walk->n_acc = plan.bonus_slot;
+        out_walk->fallback_node = plan.row;
+      } else {
+        out_walk->n_acc = 0;
+        out_walk->fallback_node = -1;
+      }
       out_walk->relaxed_cnt = 0;
       out_walk->need_fallback = 1u;
     }
@@ -1808,11 +1825,13 @@ __global__ void __launch_bounds__(kBlockThreads) k_full_vocab_cdf_draw_verify_p2
   cdf_scan_shard_row_dev(ptrs.logits[ws], v_loc, ws * v_loc, vocab, inv_t, margs, pen_args, plan, tok, fb);
   if (threadIdx.x == 0) {
     if (fb != 0u) {
-      out_walk->n_acc = 0;
+      out_walk->n_acc = plan.bonus_slot;
       out_walk->relaxed_cnt = 0;
+      out_walk->fallback_node = (plan.row >= 0 && plan.row < kMaxRows) ? plan.row : -1;
       out_walk->need_fallback = 1u;
     } else {
       out_walk->accepted[plan.bonus_slot] = tok;
+      out_walk->fallback_node = -1;
     }
   }
 }
@@ -1931,6 +1950,8 @@ struct GpuSamplerWorkspace::Impl {
     VerifyWalkOut* h_walk_out = nullptr;
     PureTempCdfPlan* h_cdf_plans = nullptr;
     SingleCdfOut* h_single_out = nullptr;
+    ShardRowTopK* h_stage_shard[4] = {};
+    ShardPureTempRow* h_stage_pure[4] = {};
   };
 
   struct UploadedStage1Meta {
@@ -1989,6 +2010,10 @@ struct GpuSamplerWorkspace::Impl {
     if (pin.h_walk_out) cudaFreeHost(pin.h_walk_out);
     if (pin.h_cdf_plans) cudaFreeHost(pin.h_cdf_plans);
     if (pin.h_single_out) cudaFreeHost(pin.h_single_out);
+    for (int r = 0; r < 4; ++r) {
+      if (pin.h_stage_shard[r]) cudaFreeHost(pin.h_stage_shard[r]);
+      if (pin.h_stage_pure[r]) cudaFreeHost(pin.h_stage_pure[r]);
+    }
     pin = HostPin{};
   }
 
@@ -2069,16 +2094,27 @@ struct GpuSamplerWorkspace::Impl {
       return false;
     }
     merge.p2p_ok[0] = true;
+    const Ds41P2pPolicy p2p_policy = ds41_runtime_p2p_policy(/*is_handoff=*/false);
+    const bool strict_iommu = ds41_host_iommu_strict_pcie();
     for (int r = 1; r < n_shards; ++r) {
       int can = 0;
       if (devs[r] == devs[0]) {
         can = 1;
       } else if (cudaDeviceCanAccessPeer(&can, devs[0], devs[r]) == cudaSuccess && can == 1) {
-        cudaError_t pe = cudaDeviceEnablePeerAccess(devs[r], 0);
-        if (pe == cudaErrorPeerAccessAlreadyEnabled) {
+        int nat = 0;
+        if (cudaDeviceGetP2PAttribute(&nat, cudaDevP2PAttrNativeAtomicSupported, devs[0], devs[r]) != cudaSuccess) {
           (void)cudaGetLastError();
-        } else if (pe != cudaSuccess) {
-          (void)cudaGetLastError();
+          nat = 0;
+        }
+        if (ds41_p2p_pair_allowed(p2p_policy, strict_iommu, false, true, nat != 0)) {
+          cudaError_t pe = cudaDeviceEnablePeerAccess(devs[r], 0);
+          if (pe == cudaErrorPeerAccessAlreadyEnabled) {
+            (void)cudaGetLastError();
+          } else if (pe != cudaSuccess) {
+            (void)cudaGetLastError();
+            can = 0;
+          }
+        } else {
           can = 0;
         }
       } else {
@@ -2088,7 +2124,9 @@ struct GpuSamplerWorkspace::Impl {
       merge.p2p_ok[r] = (can == 1);
       if (!merge.p2p_ok[r]) {
         if (cudaMalloc(&merge.d_stage_shard[r], static_cast<size_t>(kMaxRows) * sizeof(ShardRowTopK)) != cudaSuccess ||
-            cudaMalloc(&merge.d_stage_pure[r], static_cast<size_t>(kMaxRows) * sizeof(ShardPureTempRow)) != cudaSuccess) {
+            cudaMalloc(&merge.d_stage_pure[r], static_cast<size_t>(kMaxRows) * sizeof(ShardPureTempRow)) != cudaSuccess ||
+            cudaHostAlloc(&pin.h_stage_shard[r], static_cast<size_t>(kMaxRows) * sizeof(ShardRowTopK), cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc(&pin.h_stage_pure[r], static_cast<size_t>(kMaxRows) * sizeof(ShardPureTempRow), cudaHostAllocDefault) != cudaSuccess) {
           (void)cudaGetLastError();
           destroy_all();
           return false;
@@ -2165,18 +2203,7 @@ struct GpuSamplerWorkspace::Impl {
     }
 
     auto copy_mask_slice = [&](uint32_t* dst, const uint32_t* src, int r) {
-      if (slice_masks) {
-        const int src_off = r * rank_mask_words;
-        const int avail = std::max(0, std::min(rank_mask_words, total_mask_words - src_off));
-        if (avail > 0) {
-          std::memcpy(dst, src + src_off, static_cast<size_t>(avail) * sizeof(uint32_t));
-        }
-        if (avail < rank_mask_words) {
-          std::memset(dst + avail, 0, static_cast<size_t>(rank_mask_words - avail) * sizeof(uint32_t));
-        }
-      } else {
-        std::memcpy(dst, src, static_cast<size_t>(rank_mask_words) * sizeof(uint32_t));
-      }
+      (void)vx::ds41::ds41_slice_vocab_bitmask_words(src, vocab, n_shards, v_loc, r, dst);
     };
 
     out_meta = UploadedStage1Meta{};
@@ -2309,12 +2336,17 @@ struct GpuSamplerWorkspace::Impl {
     cudaStream_t sm0 = streams[0];
     const ShardRowTopK* shard_ptrs[4] = {ranks[0].d_shard, nullptr, nullptr, nullptr};
     for (int r = 1; r < n_shards; ++r) {
-      if (cudaStreamWaitEvent(sm0, ranks[r].shard_ev, 0) != cudaSuccess) return false;
       if (merge.p2p_ok[r]) {
+        if (cudaStreamWaitEvent(sm0, ranks[r].shard_ev, 0) != cudaSuccess) return false;
         shard_ptrs[r] = ranks[r].d_shard;
       } else {
-        if (cudaMemcpyPeerAsync(merge.d_stage_shard[r], devs[0], ranks[r].d_shard, devs[r],
-                                static_cast<size_t>(n_eval) * sizeof(ShardRowTopK), sm0) != cudaSuccess) {
+        const size_t bytes = static_cast<size_t>(n_eval) * sizeof(ShardRowTopK);
+        if (cudaSetDevice(devs[r]) != cudaSuccess ||
+            cudaMemcpyAsync(pin.h_stage_shard[r], ranks[r].d_shard, bytes, cudaMemcpyDeviceToHost, streams[r]) != cudaSuccess ||
+            cudaStreamSynchronize(streams[r]) != cudaSuccess ||
+            cudaSetDevice(devs[0]) != cudaSuccess ||
+            cudaMemcpyAsync(merge.d_stage_shard[r], pin.h_stage_shard[r], bytes, cudaMemcpyHostToDevice, sm0) != cudaSuccess) {
+          (void)cudaGetLastError();
           return false;
         }
         shard_ptrs[r] = merge.d_stage_shard[r];
@@ -2345,7 +2377,8 @@ struct GpuSamplerWorkspace::Impl {
   bool run_pure_temp_sample(int n_shards, const int* devs, const cudaStream_t* streams,
                             const float* const* d_logits, int n_eval, int v_loc, int vocab,
                             const GpuSampleParams& p, uint32_t valid_mask,
-                            int32_t* out_toks, bool* out_fallback) {
+                            int32_t* out_toks, bool* out_fallback,
+                            uint32_t* out_row_fb_mask = nullptr) {
     UploadedStage1Meta meta {};
     if (!upload_masks_and_penalties(n_shards, devs, streams, d_logits, n_eval, v_loc, vocab, p,
                                     /*h_lang_soft_mask=*/nullptr, /*lang_soft_bias=*/0.0f,
@@ -2383,15 +2416,19 @@ struct GpuSamplerWorkspace::Impl {
     cudaStream_t sm0 = streams[0];
     const ShardPureTempRow* pure_ptrs[4] = {ranks[0].d_pure, nullptr, nullptr, nullptr};
     for (int r = 1; r < n_shards; ++r) {
-      if (cudaStreamWaitEvent(sm0, ranks[r].shard_ev, 0) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return false;
-      }
       if (merge.p2p_ok[r]) {
+        if (cudaStreamWaitEvent(sm0, ranks[r].shard_ev, 0) != cudaSuccess) {
+          (void)cudaGetLastError();
+          return false;
+        }
         pure_ptrs[r] = ranks[r].d_pure;
       } else {
-        if (cudaMemcpyPeerAsync(merge.d_stage_pure[r], devs[0], ranks[r].d_pure, devs[r],
-                                static_cast<size_t>(n_eval) * sizeof(ShardPureTempRow), sm0) != cudaSuccess) {
+        const size_t bytes = static_cast<size_t>(n_eval) * sizeof(ShardPureTempRow);
+        if (cudaSetDevice(devs[r]) != cudaSuccess ||
+            cudaMemcpyAsync(pin.h_stage_pure[r], ranks[r].d_pure, bytes, cudaMemcpyDeviceToHost, streams[r]) != cudaSuccess ||
+            cudaStreamSynchronize(streams[r]) != cudaSuccess ||
+            cudaSetDevice(devs[0]) != cudaSuccess ||
+            cudaMemcpyAsync(merge.d_stage_pure[r], pin.h_stage_pure[r], bytes, cudaMemcpyHostToDevice, sm0) != cudaSuccess) {
           (void)cudaGetLastError();
           return false;
         }
@@ -2421,12 +2458,13 @@ struct GpuSamplerWorkspace::Impl {
         (void)cudaGetLastError();
         return false;
       }
-      bool any_fb = false;
+      uint32_t fb_mask = 0u;
       for (int r = 0; r < n_eval; ++r) {
         out_toks[r] = pin.h_sample_out->toks[r];
-        if (pin.h_sample_out->row_fb[r] != 0u) any_fb = true;
+        if (pin.h_sample_out->row_fb[r] != 0u) fb_mask |= (1u << r);
       }
-      if (out_fallback) *out_fallback = any_fb;
+      if (out_row_fb_mask) *out_row_fb_mask = fb_mask;
+      if (out_fallback) *out_fallback = (fb_mask != 0u);
       return true;
     }
 
@@ -2438,11 +2476,12 @@ struct GpuSamplerWorkspace::Impl {
       (void)cudaGetLastError();
       return false;
     }
+    uint32_t fb_mask = 0u;
     for (int row = 0; row < n_eval; ++row) {
       const PureTempCdfPlan& pl = pin.h_cdf_plans[row];
       if (pl.need_fallback != 0u || pl.win_shard < 0 || pl.win_shard >= n_shards) {
-        if (out_fallback) *out_fallback = true;
-        return true;
+        fb_mask |= (1u << row);
+        continue;
       }
       const int ws = pl.win_shard;
       if (cudaSetDevice(devs[ws]) != cudaSuccess ||
@@ -2462,12 +2501,13 @@ struct GpuSamplerWorkspace::Impl {
         return false;
       }
       if (pin.h_single_out->fb != 0u) {
-        if (out_fallback) *out_fallback = true;
-        return true;
+        fb_mask |= (1u << row);
+        continue;
       }
       out_toks[row] = pin.h_single_out->tok;
     }
-    if (out_fallback) *out_fallback = false;
+    if (out_row_fb_mask) *out_row_fb_mask = fb_mask;
+    if (out_fallback) *out_fallback = (fb_mask != 0u);
     return true;
   }
 
@@ -2477,7 +2517,8 @@ struct GpuSamplerWorkspace::Impl {
                            const GpuVerifyParams& vp, uint32_t valid_mask,
                            int32_t out_accepted[Config::kMaxSpecWindow],
                            int8_t out_accepted_nodes[Config::kMaxSpecWindow],
-                           int* out_relaxed, bool* out_fallback) {
+                           int* out_relaxed, bool* out_fallback,
+                           int* out_fallback_node = nullptr) {
     UploadedStage1Meta meta {};
     if (!upload_masks_and_penalties(n_shards, devs, streams, d_logits, n_eval, v_loc, vocab, vp.base,
                                     vp.h_lang_soft_mask, vp.lang_soft_bias,
@@ -2537,15 +2578,19 @@ struct GpuSamplerWorkspace::Impl {
     cudaStream_t sm0 = streams[0];
     const ShardPureTempRow* pure_ptrs[4] = {ranks[0].d_pure, nullptr, nullptr, nullptr};
     for (int r = 1; r < n_shards; ++r) {
-      if (cudaStreamWaitEvent(sm0, ranks[r].shard_ev, 0) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return 0;
-      }
       if (merge.p2p_ok[r]) {
+        if (cudaStreamWaitEvent(sm0, ranks[r].shard_ev, 0) != cudaSuccess) {
+          (void)cudaGetLastError();
+          return 0;
+        }
         pure_ptrs[r] = ranks[r].d_pure;
       } else {
-        if (cudaMemcpyPeerAsync(merge.d_stage_pure[r], devs[0], ranks[r].d_pure, devs[r],
-                                static_cast<size_t>(n_eval) * sizeof(ShardPureTempRow), sm0) != cudaSuccess) {
+        const size_t bytes = static_cast<size_t>(n_eval) * sizeof(ShardPureTempRow);
+        if (cudaSetDevice(devs[r]) != cudaSuccess ||
+            cudaMemcpyAsync(pin.h_stage_pure[r], ranks[r].d_pure, bytes, cudaMemcpyDeviceToHost, streams[r]) != cudaSuccess ||
+            cudaStreamSynchronize(streams[r]) != cudaSuccess ||
+            cudaSetDevice(devs[0]) != cudaSuccess ||
+            cudaMemcpyAsync(merge.d_stage_pure[r], pin.h_stage_pure[r], bytes, cudaMemcpyHostToDevice, sm0) != cudaSuccess) {
           (void)cudaGetLastError();
           return 0;
         }
@@ -2571,7 +2616,21 @@ struct GpuSamplerWorkspace::Impl {
         return 0;
       }
       const VerifyWalkOut& wo = *pin.h_walk_out;
-      if (wo.need_fallback != 0u || wo.n_acc <= 0 || wo.n_acc > kMaxRows) {
+      if (wo.need_fallback != 0u) {
+        if (out_fallback_node != nullptr && wo.fallback_node >= 0 && wo.fallback_node < n_eval &&
+            wo.n_acc >= 0 && wo.n_acc < n_eval) {
+          for (int i = 0; i < wo.n_acc; ++i) {
+            out_accepted[i] = wo.accepted[i];
+            out_accepted_nodes[i] = wo.acc_nodes[i];
+          }
+          if (out_relaxed) *out_relaxed = wo.relaxed_cnt;
+          *out_fallback_node = wo.fallback_node;
+          if (out_fallback) *out_fallback = true;
+          return wo.n_acc;
+        }
+        return 0;
+      }
+      if (wo.n_acc <= 0 || wo.n_acc > kMaxRows) {
         return 0;
       }
       for (int i = 0; i < wo.n_acc; ++i) {
@@ -2579,6 +2638,7 @@ struct GpuSamplerWorkspace::Impl {
         out_accepted_nodes[i] = wo.acc_nodes[i];
       }
       if (out_relaxed) *out_relaxed = 0;
+      if (out_fallback_node) *out_fallback_node = -1;
       if (out_fallback) *out_fallback = false;
       return wo.n_acc;
     }
@@ -2597,6 +2657,17 @@ struct GpuSamplerWorkspace::Impl {
     if (wo.need_fallback != 0u || pl.need_fallback != 0u || wo.n_acc <= 0 || wo.n_acc > kMaxRows ||
         pl.win_shard < 0 || pl.win_shard >= n_shards ||
         pl.bonus_slot < 0 || pl.bonus_slot >= wo.n_acc) {
+      if (out_fallback_node != nullptr && wo.fallback_node >= 0 && wo.fallback_node < n_eval &&
+          wo.n_acc >= 0 && wo.n_acc < n_eval) {
+        for (int i = 0; i < wo.n_acc; ++i) {
+          out_accepted[i] = wo.accepted[i];
+          out_accepted_nodes[i] = wo.acc_nodes[i];
+        }
+        if (out_relaxed) *out_relaxed = wo.relaxed_cnt;
+        *out_fallback_node = wo.fallback_node;
+        if (out_fallback) *out_fallback = true;
+        return wo.n_acc;
+      }
       return 0;
     }
 
@@ -2617,13 +2688,27 @@ struct GpuSamplerWorkspace::Impl {
       (void)cudaGetLastError();
       return 0;
     }
-    if (pin.h_single_out->fb != 0u) return 0;
+    if (pin.h_single_out->fb != 0u) {
+      if (out_fallback_node != nullptr && pl.row >= 0 && pl.row < n_eval &&
+          pl.bonus_slot >= 0 && pl.bonus_slot < n_eval) {
+        for (int i = 0; i < pl.bonus_slot; ++i) {
+          out_accepted[i] = wo.accepted[i];
+          out_accepted_nodes[i] = wo.acc_nodes[i];
+        }
+        if (out_relaxed) *out_relaxed = 0;
+        *out_fallback_node = pl.row;
+        if (out_fallback) *out_fallback = true;
+        return pl.bonus_slot;
+      }
+      return 0;
+    }
 
     for (int i = 0; i < wo.n_acc; ++i) {
       out_accepted[i] = (i == pl.bonus_slot) ? pin.h_single_out->tok : wo.accepted[i];
       out_accepted_nodes[i] = wo.acc_nodes[i];
     }
     if (out_relaxed) *out_relaxed = 0;
+    if (out_fallback_node) *out_fallback_node = -1;
     if (out_fallback) *out_fallback = false;
     return wo.n_acc;
   }
@@ -2643,8 +2728,13 @@ void GpuSamplerWorkspace::destroy() {
 
 bool GpuSamplerWorkspace::sample_single(int dev, cudaStream_t stream, const float* d_logits,
                                         int n_eval, int vocab, const GpuSampleParams& p,
-                                        int32_t* out_toks, bool* out_fallback) {
+                                        int32_t* out_toks, bool* out_fallback,
+                                        uint32_t* out_row_fb_mask) {
+  const uint32_t valid_mask = (n_eval > 0 && n_eval <= kMaxRows)
+                                  ? ((n_eval >= 32) ? 0xffffffffu : ((1u << n_eval) - 1u))
+                                  : 0xffffffffu;
   if (out_fallback) *out_fallback = true;
+  if (out_row_fb_mask) *out_row_fb_mask = valid_mask;
   if (!d_logits || !out_toks || n_eval <= 0 || n_eval > kMaxRows || vocab <= 0) return false;
   if (!params_valid_for_gpu(p)) return true;
 
@@ -2653,11 +2743,10 @@ bool GpuSamplerWorkspace::sample_single(int dev, cudaStream_t stream, const floa
   const int devs[1] = {dev};
   const cudaStream_t streams[1] = {stream};
   const float* logits_arr[1] = {d_logits};
-  const uint32_t valid_mask = (n_eval >= 32) ? 0xffffffffu : ((1u << n_eval) - 1u);
 
   if (is_pure_temperature(p)) {
     return impl_->run_pure_temp_sample(1, devs, streams, logits_arr, n_eval, vocab, vocab, p,
-                                       valid_mask, out_toks, out_fallback);
+                                       valid_mask, out_toks, out_fallback, out_row_fb_mask);
   }
 
   if (!impl_->run_stages_1_and_2(1, devs, streams, logits_arr, n_eval, vocab, vocab, p,
@@ -2677,20 +2766,26 @@ bool GpuSamplerWorkspace::sample_single(int dev, cudaStream_t stream, const floa
     return false;
   }
 
-  bool any_fb = false;
+  uint32_t fb_mask = 0u;
   for (int r = 0; r < n_eval; ++r) {
     out_toks[r] = impl_->pin.h_sample_out->toks[r];
-    if (impl_->pin.h_sample_out->row_fb[r] != 0u) any_fb = true;
+    if (impl_->pin.h_sample_out->row_fb[r] != 0u) fb_mask |= (1u << r);
   }
-  if (out_fallback) *out_fallback = any_fb;
+  if (out_row_fb_mask) *out_row_fb_mask = fb_mask;
+  if (out_fallback) *out_fallback = (fb_mask != 0u);
   return true;
 }
 
 bool GpuSamplerWorkspace::sample_tp4(const int devs[4], const cudaStream_t streams[4],
                                      const float* const d_logits[4], int n_eval, int v_loc,
                                      int vocab, const GpuSampleParams& p,
-                                     int32_t* out_toks, bool* out_fallback) {
+                                     int32_t* out_toks, bool* out_fallback,
+                                     uint32_t* out_row_fb_mask) {
+  const uint32_t valid_mask = (n_eval > 0 && n_eval <= kMaxRows)
+                                  ? ((n_eval >= 32) ? 0xffffffffu : ((1u << n_eval) - 1u))
+                                  : 0xffffffffu;
   if (out_fallback) *out_fallback = true;
+  if (out_row_fb_mask) *out_row_fb_mask = valid_mask;
   if (!devs || !streams || !d_logits || !out_toks || n_eval <= 0 || n_eval > kMaxRows ||
       v_loc <= 0 || vocab <= 0) {
     return false;
@@ -2702,11 +2797,10 @@ bool GpuSamplerWorkspace::sample_tp4(const int devs[4], const cudaStream_t strea
 
   CudaDevGuard guard;
   if (impl_ == nullptr) impl_ = new Impl();
-  const uint32_t valid_mask = (n_eval >= 32) ? 0xffffffffu : ((1u << n_eval) - 1u);
 
   if (is_pure_temperature(p)) {
     return impl_->run_pure_temp_sample(4, devs, streams, d_logits, n_eval, v_loc, vocab, p,
-                                       valid_mask, out_toks, out_fallback);
+                                       valid_mask, out_toks, out_fallback, out_row_fb_mask);
   }
 
   if (!impl_->run_stages_1_and_2(4, devs, streams, d_logits, n_eval, v_loc, vocab, p,
@@ -2726,12 +2820,13 @@ bool GpuSamplerWorkspace::sample_tp4(const int devs[4], const cudaStream_t strea
     return false;
   }
 
-  bool any_fb = false;
+  uint32_t fb_mask = 0u;
   for (int r = 0; r < n_eval; ++r) {
     out_toks[r] = impl_->pin.h_sample_out->toks[r];
-    if (impl_->pin.h_sample_out->row_fb[r] != 0u) any_fb = true;
+    if (impl_->pin.h_sample_out->row_fb[r] != 0u) fb_mask |= (1u << r);
   }
-  if (out_fallback) *out_fallback = any_fb;
+  if (out_row_fb_mask) *out_row_fb_mask = fb_mask;
+  if (out_fallback) *out_fallback = (fb_mask != 0u);
   return true;
 }
 
@@ -2739,8 +2834,10 @@ int GpuSamplerWorkspace::verify_single(int dev, cudaStream_t stream, const float
                                        int n_eval, int vocab, const GpuVerifyParams& vp,
                                        int32_t out_accepted[Config::kMaxSpecWindow],
                                        int8_t out_accepted_nodes[Config::kMaxSpecWindow],
-                                       int* out_relaxed, bool* out_fallback) {
+                                       int* out_relaxed, bool* out_fallback,
+                                       int* out_fallback_node) {
   if (out_fallback) *out_fallback = true;
+  if (out_fallback_node) *out_fallback_node = -1;
   if (out_relaxed) *out_relaxed = 0;
   if (!d_logits || !out_accepted || !out_accepted_nodes || n_eval <= 0 || n_eval > kMaxRows || vocab <= 0) {
     return 0;
@@ -2760,7 +2857,8 @@ int GpuSamplerWorkspace::verify_single(int dev, cudaStream_t stream, const float
 
   if (is_pure_temperature(vp.base)) {
     return impl_->run_pure_temp_verify(1, devs, streams, logits_arr, n_eval, vocab, vocab, vp,
-                                       valid_mask, out_accepted, out_accepted_nodes, out_relaxed, out_fallback);
+                                       valid_mask, out_accepted, out_accepted_nodes, out_relaxed,
+                                       out_fallback, out_fallback_node);
   }
 
   if (!impl_->run_stages_1_and_2(1, devs, streams, logits_arr, n_eval, vocab, vocab, vp.base,
@@ -2804,7 +2902,21 @@ int GpuSamplerWorkspace::verify_single(int dev, cudaStream_t stream, const float
   }
 
   const VerifyWalkOut& wo = *impl_->pin.h_walk_out;
-  if (wo.need_fallback != 0u || wo.n_acc <= 0 || wo.n_acc > kMaxRows) {
+  if (wo.need_fallback != 0u) {
+    if (out_fallback_node != nullptr && wo.fallback_node >= 0 && wo.fallback_node < n_eval &&
+        wo.n_acc >= 0 && wo.n_acc < n_eval) {
+      for (int i = 0; i < wo.n_acc; ++i) {
+        out_accepted[i] = wo.accepted[i];
+        out_accepted_nodes[i] = wo.acc_nodes[i];
+      }
+      if (out_relaxed) *out_relaxed = wo.relaxed_cnt;
+      *out_fallback_node = wo.fallback_node;
+      if (out_fallback) *out_fallback = true;
+      return wo.n_acc;
+    }
+    return 0;
+  }
+  if (wo.n_acc <= 0 || wo.n_acc > kMaxRows) {
     return 0;
   }
   for (int i = 0; i < wo.n_acc; ++i) {
@@ -2812,6 +2924,7 @@ int GpuSamplerWorkspace::verify_single(int dev, cudaStream_t stream, const float
     out_accepted_nodes[i] = wo.acc_nodes[i];
   }
   if (out_relaxed) *out_relaxed = wo.relaxed_cnt;
+  if (out_fallback_node) *out_fallback_node = -1;
   if (out_fallback) *out_fallback = false;
   return wo.n_acc;
 }
@@ -2821,8 +2934,10 @@ int GpuSamplerWorkspace::verify_tp4(const int devs[4], const cudaStream_t stream
                                     int vocab, const GpuVerifyParams& vp,
                                     int32_t out_accepted[Config::kMaxSpecWindow],
                                     int8_t out_accepted_nodes[Config::kMaxSpecWindow],
-                                    int* out_relaxed, bool* out_fallback) {
+                                    int* out_relaxed, bool* out_fallback,
+                                    int* out_fallback_node) {
   if (out_fallback) *out_fallback = true;
+  if (out_fallback_node) *out_fallback_node = -1;
   if (out_relaxed) *out_relaxed = 0;
   if (!devs || !streams || !d_logits || !out_accepted || !out_accepted_nodes ||
       n_eval <= 0 || n_eval > kMaxRows || v_loc <= 0 || vocab <= 0) {
@@ -2843,7 +2958,8 @@ int GpuSamplerWorkspace::verify_tp4(const int devs[4], const cudaStream_t stream
 
   if (is_pure_temperature(vp.base)) {
     return impl_->run_pure_temp_verify(4, devs, streams, d_logits, n_eval, v_loc, vocab, vp,
-                                       valid_mask, out_accepted, out_accepted_nodes, out_relaxed, out_fallback);
+                                       valid_mask, out_accepted, out_accepted_nodes, out_relaxed,
+                                       out_fallback, out_fallback_node);
   }
 
   if (!impl_->run_stages_1_and_2(4, devs, streams, d_logits, n_eval, v_loc, vocab, vp.base,
@@ -2887,7 +3003,21 @@ int GpuSamplerWorkspace::verify_tp4(const int devs[4], const cudaStream_t stream
   }
 
   const VerifyWalkOut& wo = *impl_->pin.h_walk_out;
-  if (wo.need_fallback != 0u || wo.n_acc <= 0 || wo.n_acc > kMaxRows) {
+  if (wo.need_fallback != 0u) {
+    if (out_fallback_node != nullptr && wo.fallback_node >= 0 && wo.fallback_node < n_eval &&
+        wo.n_acc >= 0 && wo.n_acc < n_eval) {
+      for (int i = 0; i < wo.n_acc; ++i) {
+        out_accepted[i] = wo.accepted[i];
+        out_accepted_nodes[i] = wo.acc_nodes[i];
+      }
+      if (out_relaxed) *out_relaxed = wo.relaxed_cnt;
+      *out_fallback_node = wo.fallback_node;
+      if (out_fallback) *out_fallback = true;
+      return wo.n_acc;
+    }
+    return 0;
+  }
+  if (wo.n_acc <= 0 || wo.n_acc > kMaxRows) {
     return 0;
   }
   for (int i = 0; i < wo.n_acc; ++i) {
@@ -2895,6 +3025,7 @@ int GpuSamplerWorkspace::verify_tp4(const int devs[4], const cudaStream_t stream
     out_accepted_nodes[i] = wo.acc_nodes[i];
   }
   if (out_relaxed) *out_relaxed = wo.relaxed_cnt;
+  if (out_fallback_node) *out_fallback_node = -1;
   if (out_fallback) *out_fallback = false;
   return wo.n_acc;
 }

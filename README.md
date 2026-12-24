@@ -12,7 +12,7 @@
 
 **VoltaXceed** is a standalone C++20/CUDA inference engine engineered specifically for **NVIDIA Volta (`sm_70`: Tesla V100 16/32 GB, Titan V)** GPUs.
 
-- **Models**: Runs **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next (120B)**, and **Mistral 5 (95B)** at maximum throughput.
+- **Models**: Runs **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next (120B)**, **Mistral 5 (`95B` & `Flash-422B`)**, and **DeepSeek-V4.1-Flash** at maximum throughput.
 - **Kernels & Offload**: Native **[VTQ 1.0](https://github.com/wjsghk7664/VTQ)** Direct-`HMMA.884` Tensor Core kernels and automatic 3-tier `VRAM ↔ Pinned RAM ↔ SSD` offloading.
 - **Speculation & Serving**: Speculative decoding (`DFlash2-B16` / `DMTP` / Native `MTP`), prompt-aware `--lang-guard`, and an OpenAI/Anthropic/Ollama-compatible HTTP server.
 
@@ -117,8 +117,8 @@ VoltaXceed is intentionally specialized for Volta (`sm_70`) rather than a genera
 - **Platform**: Linux `x86_64` (`AVX2`), **CUDA 12.8 / 12.9** *(CUDA 13.x dropped `sm_70`)*, and NVIDIA proprietary driver **`< R590`** *(`nvidia-open` does not support Volta)*.
 - **Supported Architectures**:
   - **`qwen4exp`**: `Qwen4-35B-A3B` (`40L / 256E`) and `Qwen3.8-Flash-Next` (`48L / 512E`) across **44 weight formats** (`1.5–16 bpw`: `VTQ_T2..T5`, `FITQ-128`, `NL3`/`NL4`, standard GGUF `IQ3_*..Q8_0/BF16`).
-  - **`mistral5`**: `NemoChonk-Nano-95B-A7B-Preview` (`40L`: `32× GDP + 8× Sparse MQA/DSA`, `512E [top-10]` Latent MoE, Tekken v15).
-    - Uses `VTQ 1.0` routed experts + `Q8_0`/`F16`/`BF16`/`F32` dense layers + `mistral5_mtp`.
+  - **`mistral5`**: `NemoChonk-Nano-95B-A7B-Preview` (`40L`) and `NemoChonk-Flash-422B-A24B-Preview` (`52L`: `40× GDP + 12× Sparse MQA/DSA`, `512E` ragged `pad128` `VTQ` / Neuron-Major `VTQ_NM`, Tekken v15, `mistral5_mtp`, 2-server RoCEv2 RDMA `vx m5-aux-worker`).
+  - **`deepseek_v41`**: `DeepSeek-V4.1-Flash` (`40L / 384E`, CSA2, `Engram` RAM sidecar, Multi-Tier `VTQ` `Opt265`, `DSpark-3L` + `TreeSpark`, 2-server RoCEv2 RDMA `vx ds41-aux-worker` & `vx ds41-pp-worker`).
 - **CI & Reproducibility**:
   - GitHub Actions verifies host builds (`-DVX_CUDA=OFF`, `CTest 12/12`), ASan+UBSan, and `sm_70` CUDA 12.9 compile checks (`-DVX_WERROR=ON`).
   - Physical benchmarks use committed prompts in [`benchmarks/prompts/`](benchmarks/prompts/README.md) (`SHA256SUMS.txt`); see [docs/BENCHMARKS.md](docs/BENCHMARKS.md#6-reproducing-benchmarks--verification-gates).
@@ -261,6 +261,16 @@ Directly measured on stock `V100-SXM2-16GB` (`300 W` TDP, `877.5 MHz` HBM2, `ECC
 | **`6× Hybrid`** (`5.1bpw`, `2+4`) | `TP4-NVL + EP6-Asym` (`100%` VRAM, `192E` aux) | `144.36` | **`267.79`** (`247.55`, `3.04`) | **`216.04`** (`188.34`) | **`302.80`** (`281.01`) | **`5,200.1` / `4,794.9` / `4,567.1`** |
 | **`6× Hybrid`** (`4.2bpw`, `2+4`) | `TP4-NVL + EP6-Asym` (`100%` VRAM, `192E` aux) | — | **`259.96`** (`259.96`, `2.99`) | — | **`301.44`** (`278.97`) | **`5,242.3` / `4,827.3` / `4,602.9`** |
 
+### 3. Frontier 2-Server `9× Tesla V100` Pure-Stock Summary (`Mistral 5 Flash 422B` & `DeepSeek-V4.1-Flash`)
+
+Directly measured at 100% pure factory stock (`6× V100-SXM2-16GB` primary + `2× 16 GB + 1× 32 GB` remote over `40GbE/RoCEv2 RDMA`, `ECC DBE = 0`, Best-of-3 excluding warmup, strict lossless `--no-relax --no-think --no-reuse`; full 10-domain tables in **[docs/BENCHMARKS.md](docs/BENCHMARKS.md#26-deepseek-v41-flash-1214-multi-tier-vtq-opt265-active-3156-bpw-verified-pure-stock-volta-sm_70-benchmarks)**):
+
+| Frontier Model | Topology & Residency | **Lossless `T=0.0`** (`10-Dom Avg` · `Peak`) | **Lossless `T=0.7`** (`Avg` · `Peak`) | **Pure Prefill `4K / 16K / 32K`** (`tok/s`) |
+| :--- | :--- | ---: | ---: | ---: |
+| **`NemoChonk-Flash-422B`** (`VTQ_NM` + `NM_QP`) | `9× V100` (`4+2+3R` RoCEv2 RDMA, **`100%` All-VRAM**) | **`146.59`** (`216.14` EN Struct · `192.94` KO Guided) | **`139.60`** (`7`-dom · `214.91`) | **`2,200.1` / `2,109.5` / `2,002.4`** |
+| **`DeepSeek-V4.1-Flash`** (`VTQ-Opt265`) | `9× V100` (`4+2+3R` RoCEv2 RemoteAux, `72.4%` VRAM) | **`143.83`** (`173.41` EN Code · `170.35` EN Struct) | **`140.41`** (`10`-dom · `168.95`) | **`1,021.9` / `1,360.0` / `1,415.7`** |
+| **`DeepSeek-V4.1-Flash`** (`VTQ-Opt265`) | `9× V100` (`2-Node RoCEv2 PP`, **`100%` All-VRAM**) | **`123.83`** (`143.61` KO JSON · `138.73` EN Code) | **`105.41`** (`7`-dom · `122.99`) | **`2,204.8` / `3,465.7` / `3,894.7`** |
+
 <details>
 <summary><b>Supported Special &amp; Heterogeneous Volta Topologies (<code>32GB</code>, Mixed VRAM, <code>3×</code>, <code>5×/6×</code>, <code>VRS</code> SSD)</b></summary>
 
@@ -303,7 +313,7 @@ Matching codec (`VTQ` vs `FITQ`), parallelism, and drafter to your V100 rig yiel
 | **[benchmarks/prompts/README.md](benchmarks/prompts/README.md)** | Committed `.tok` / `.json` benchmark prompt suites, `SHA256SUMS.txt`, and `gen_long_ctx.py` |
 | **[docs/MODELS.md](docs/MODELS.md)** | Complete Qwen4, Flash-Next, and Mistral 5 model/drafter catalog, 3-tier regimes, and `vx fetch-mtp` |
 | **[docs/PRECISION_MODES.md](docs/PRECISION_MODES.md)** | `--mode default\|reproducible\|exact\|lossless\|fast`, strict vs relax rules, and `sm_70` KL disclosures |
-| **[docs/CLI_AND_ENV.md](docs/CLI_AND_ENV.md)** | Detailed build guide, CLI reference, HTTP loopback security, and all 119 public `VX_*` env vars |
+| **[docs/CLI_AND_ENV.md](docs/CLI_AND_ENV.md)** | Detailed build guide, CLI reference, HTTP loopback security, and all 141 public `VX_*` env vars |
 | **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Internal engine design, 3-tier moving market, Volta `sm_70` kernels, and codebase roadmap |
 | **[CHANGELOG.md](CHANGELOG.md)** · **[SECURITY.md](SECURITY.md)** · **[CONTRIBUTING.md](CONTRIBUTING.md)** | Release history (`v0.4.4`), security policy, and contributor guidelines |
 

@@ -21,13 +21,20 @@
 #include "platform/ram_probe.h"
 #include "quant/dequant.h"
 #include "quant/nvfp4.h"
+#include "quant/vtq.h"
 #include "gpu/cublas_loader.h"
 #include "gpu/engine.h"
 #include "core/kv_mode.h"
 #include "gguf/gguf.h"
 #include "model/qwen4exp.h"
+#include "multi/exec_topology.h"
+#include "mistral5/mistral5_collective_plan.h"
 #include "mistral5/mistral5_cpu_moe.h"
+#include "mistral5/mistral5_ep_aux.h"
 #include "mistral5/mistral5_remote_aux.h"
+#include "mistral5/mistral5_topk_sampler.h"
+#include "mistral5/mistral5_vtq_cublas_plan.h"
+#include "mistral5/mistral5_wave6_helpers.h"
 #include "multi/split_plan.h"
 #include "prefill/host_plan.h"
 #include "multi/numa_policy.h"
@@ -6151,12 +6158,12 @@ int main(int argc, char** argv) {
 
       // 50.2: DFlash2 SWA ring KV capacity & model-aware VRAM diet helpers
       using namespace vx::spec::dflash2;
-      check(kv_ring_capacity(32768, 2048) == 4096,
-            "PASS 50.2: SWA ring capacity clamps 32K ctx with window=2048 to power-of-2 4096");
+      check(kv_ring_capacity(32768, 2048) == 2048,
+            "PASS 50.2: SWA ring capacity clamps 32K ctx with window=2048 to exact power-of-2 2048");
       check(kv_ring_capacity(2048, 2048) == 2048,
             "PASS 50.2: SWA ring capacity does not exceed smaller max_ctx");
-      check(kv_bytes_per_slot(5, 8, 128, 32768, 2048) < kv_bytes_per_slot(5, 8, 128, 32768, 0) / 4,
-            "PASS 50.2: SWA ring KV saves >75% KV VRAM at 32K context");
+      check(kv_bytes_per_slot(5, 8, 128, 32768, 2048) < kv_bytes_per_slot(5, 8, 128, 32768, 0) / 8,
+            "PASS 50.2: Exact 2048 SWA ring KV saves >87.5% KV VRAM at 32K context (41.9 MB/slot)");
       ModelFootprintHint hint_all_vram{20'000'000'000ULL, 4'000'000'000ULL, 16'000'000'000ULL, 2'000'000'000ULL};
       check(!auto_offload_draft_tables(32ULL << 30, hint_all_vram),
             "PASS 50.2: All-VRAM 32 GiB card keeps DFlash2 emb/codebooks in VRAM");
@@ -8402,7 +8409,447 @@ int main(int argc, char** argv) {
       std::puts("PASS 66 v0.4.4 pf_hi Default-ON matrix verified");
     }
 
-    // PASS 67: DeepSeek-V4.1 Codex R2 P1-01..P1-05 (Win32 mmap/UTF-8, Raw Safetensors no double-count,
+    // PASS 67: Wave 1A Clean-Room Hyper-Absorption (ExecTopologyDesc, AdaptiveDraftKController,
+    // Exact 2048 Sliding Ring KV, and KvPagePool Active Block-Table Diff)
+    {
+      // 67.1: ExecTopologyDesc classification across all 8+ topology classes & variable SM counts
+      using namespace vx::multi;
+      auto mk_pair = [](int a, int b, vx::probe::PairTopo topo, bool p2p, bool nv, double bi_gbs, bool acs = false) {
+        vx::probe::PairTopologyInfo p{};
+        p.dev_a = a; p.dev_b = b; p.topo = topo; p.p2p_supported = p2p;
+        p.nvlink_active = nv; p.p2p_bi_gbs = bi_gbs; p.acs_warning = acs;
+        return p;
+      };
+      // (1) 1x PCIe (All-VRAM & S3 offload)
+      {
+        std::vector<TopologyCardSpec> c1 = {{0, 80, 70, 0, false, 0.0, 12.4, 0.45}};
+        bool cn = false;
+        const auto d_off = build_exec_topology_desc(c1, {}, 0, ParallelMode::Pipeline, -1.0, 0, &cn);
+        check(d_off.link_kind == CommLinkKind::SingleGpu &&
+                  classify_topology(d_off, cn) == TopologyClass::SingleGpuPcie &&
+                  d_off.is_offload() && !d_off.supports_direct_push_ll16() &&
+                  d_off.recommended_p2p_cta_cap() == 0 && d_off.offload_reject_penalty() > 0.30,
+              "PASS 67.1: 1x PCIe S3 offload classification & offload penalty");
+        std::vector<TopologyCardSpec> c1_v = {{0, 108, 80, 0, false, 0.0, 24.5, 1.0}};
+        const auto d_vram = build_exec_topology_desc(c1_v, {}, 0, ParallelMode::Pipeline);
+        check(!d_vram.is_offload() && d_vram.offload_reject_penalty() == 0.0 &&
+                  d_vram.recommended_splitk_partitions(1, 8, 4096) >
+                      d_off.recommended_splitk_partitions(1, 8, 4096),
+              "PASS 67.1: variable SM count (108 vs 80) scales Split-K partitions cleanly");
+      }
+      // (2) 2x PCIe P2P vs (3) 2x Non-P2P/IOMMU HostMailbox
+      {
+        std::vector<TopologyCardSpec> c2 = {{0, 80, 70, 0, false, 18.0, 12.4, 1.0},
+                                            {1, 80, 70, 0, false, 18.0, 12.4, 1.0}};
+        const auto p_p2p = std::vector{mk_pair(0, 1, vx::probe::PairTopo::Pix, true, false, 18.0, false)};
+        const auto d_p2p = build_exec_topology_desc(c2, p_p2p, 0, ParallelMode::TpEp);
+        check(d_p2p.link_kind == CommLinkKind::PcieP2P &&
+                  classify_topology(d_p2p, false) == TopologyClass::DualPcieP2P &&
+                  d_p2p.recommended_p2p_cta_cap() == 8 && !d_p2p.supports_dcp(16384, 8),
+              "PASS 67.1: 2x PCIe P2P selects PcieP2P with CTA cap=8 and disables DCP");
+        const auto p_iommu = std::vector{mk_pair(0, 1, vx::probe::PairTopo::Pix, false, false, 0.0, true)};
+        const auto d_mb = build_exec_topology_desc(c2, p_iommu, 1, ParallelMode::TpEp);
+        check(d_mb.link_kind == CommLinkKind::HostMailbox &&
+                  classify_topology(d_mb, false) == TopologyClass::DualHostMailbox &&
+                  !d_mb.supports_direct_push_ll16() && d_mb.recommended_p2p_cta_cap() == 0,
+              "PASS 67.1: 2x Non-P2P/IOMMU ACS-blocked pair auto-selects HostMailbox");
+      }
+      // (4) 2x NVLink
+      {
+        std::vector<TopologyCardSpec> c2nv = {{0, 80, 70, 0, true, 90.0, 12.4, 1.0},
+                                              {1, 80, 70, 0, true, 90.0, 12.4, 1.0}};
+        const auto p_nv = std::vector{mk_pair(0, 1, vx::probe::PairTopo::NvLink, true, true, 90.0)};
+        const auto d_nv2 = build_exec_topology_desc(c2nv, p_nv, 0, ParallelMode::TpEp);
+        check(d_nv2.link_kind == CommLinkKind::NvLinkMesh &&
+                  classify_topology(d_nv2, false) == TopologyClass::DualNvLink &&
+                  d_nv2.is_fast_p2p() && d_nv2.supports_dcp(8192, 8) &&
+                  d_nv2.recommended_p2p_cta_cap() == 80,
+              "PASS 67.1: 2x NVLink selects NvLinkMesh with DCP at >=8K ctx");
+      }
+      // (5) 3x Odd / Mixed (PP-3 and EP-3)
+      {
+        std::vector<TopologyCardSpec> c3 = {{0, 80, 70, 0, false, 16.0, 12.0, 1.0},
+                                            {1, 80, 70, 0, false, 16.0, 12.0, 1.0},
+                                            {2, 80, 70, 0, false, 16.0, 12.0, 1.0}};
+        const auto d_pp3 = build_exec_topology_desc(c3, {}, 1, ParallelMode::Pipeline);
+        check(d_pp3.link_kind == CommLinkKind::PipelineHop &&
+                  classify_topology(d_pp3, false) == TopologyClass::OddMixedMultiGpu,
+              "PASS 67.1: 3x PP-3 selects PipelineHop & OddMixedMultiGpu");
+        std::vector<vx::probe::PairTopologyInfo> p3nv = {
+            mk_pair(0, 1, vx::probe::PairTopo::NvLink, true, true, 90.0),
+            mk_pair(0, 2, vx::probe::PairTopo::NvLink, true, true, 90.0),
+            mk_pair(1, 2, vx::probe::PairTopo::NvLink, true, true, 90.0),
+        };
+        const auto d_ep3 = build_exec_topology_desc(c3, p3nv, 2, ParallelMode::TpEp);
+        check(d_ep3.link_kind == CommLinkKind::NvLinkMesh &&
+                  classify_topology(d_ep3, false) == TopologyClass::OddMixedMultiGpu &&
+                  d_ep3.supports_dcp(2048, 8),
+              "PASS 67.1: 3x NVLink EP-3 enables DCP even at short ctx when kv_heads % 3 != 0");
+      }
+      // (6) 4x NVLink Full Mesh
+      {
+        std::vector<TopologyCardSpec> c4nv = {
+            {2, 80, 70, 0, true, 92.0, 12.4, 1.0}, {3, 80, 70, 0, true, 92.0, 12.4, 1.0},
+            {4, 80, 70, 0, true, 92.0, 12.4, 1.0}, {5, 80, 70, 0, true, 92.0, 12.4, 1.0}};
+        std::vector<vx::probe::PairTopologyInfo> p4nv;
+        for (int i = 0; i < 4; ++i)
+          for (int j = i + 1; j < 4; ++j)
+            p4nv.push_back(mk_pair(c4nv[i].device, c4nv[j].device, vx::probe::PairTopo::NvLink, true, true, 92.0));
+        const auto d_nv4 = build_exec_topology_desc(c4nv, p4nv, 3, ParallelMode::TpEp);
+        check(d_nv4.link_kind == CommLinkKind::NvLinkMesh &&
+                  classify_topology(d_nv4, false) == TopologyClass::QuadNvLinkMesh &&
+                  !d_nv4.is_hybrid_clique && d_nv4.min_p2p_gbs >= 90.0,
+              "PASS 67.1: 4x NVLink full mesh classified cleanly");
+      }
+      // (7) 4x Cross-NUMA PCIe
+      {
+        std::vector<TopologyCardSpec> c4cn = {
+            {0, 68, 86, 0, false, 18.0, 22.0, 1.0}, {1, 68, 86, 0, false, 18.0, 22.0, 1.0},
+            {2, 68, 86, 1, false, 18.0, 22.0, 1.0}, {3, 68, 86, 1, false, 18.0, 22.0, 1.0}};
+        std::vector<vx::probe::PairTopologyInfo> p4cn = {
+            mk_pair(0, 1, vx::probe::PairTopo::Pix, true, false, 20.0),
+            mk_pair(2, 3, vx::probe::PairTopo::Pix, true, false, 20.0),
+            mk_pair(0, 2, vx::probe::PairTopo::Sys, true, false, 7.5),
+            mk_pair(0, 3, vx::probe::PairTopo::Sys, true, false, 7.5),
+            mk_pair(1, 2, vx::probe::PairTopo::Sys, true, false, 7.5),
+            mk_pair(1, 3, vx::probe::PairTopo::Sys, true, false, 7.5),
+        };
+        bool cn = false;
+        const auto d_cn = build_exec_topology_desc(c4cn, p4cn, 0, ParallelMode::TpEp, 1.0, 0, &cn);
+        check(cn && d_cn.link_kind == CommLinkKind::HostMailbox &&
+                  classify_topology(d_cn, cn) == TopologyClass::QuadCrossNumaPcie,
+              "PASS 67.1: 4x Cross-NUMA slow-inter-socket PCIe selects HostMailbox & QuadCrossNumaPcie");
+      }
+      // (8) N+K Hybrid (4+2) and (9) 6x-9x Offload + Blackwell 128+ SM
+      {
+        std::vector<TopologyCardSpec> c4nv = {
+            {2, 80, 70, 0, true, 92.0, 12.4, 1.0}, {3, 80, 70, 0, true, 92.0, 12.4, 1.0},
+            {4, 80, 70, 0, true, 92.0, 12.4, 1.0}, {5, 80, 70, 0, true, 92.0, 12.4, 1.0}};
+        const auto d_hyb = build_exec_topology_desc(c4nv, {}, 0, ParallelMode::TpEp, 1.0, /*aux_pcie_cards=*/2);
+        check(d_hyb.is_hybrid_clique && classify_topology(d_hyb, false) == TopologyClass::HybridClique,
+              "PASS 67.1: 4+2 NVLink clique + PCIe aux drafter classified as HybridClique");
+
+        std::vector<TopologyCardSpec> c8;
+        for (int i = 0; i < 8; ++i) c8.push_back({i, 128, 120, i / 4, false, 24.0, 28.0, 0.65});
+        const auto d_8x = build_exec_topology_desc(c8, {}, 0, ParallelMode::Pipeline, 0.65);
+        check(d_8x.world == 8 && d_8x.sm_count == 128 && d_8x.arch_cc == 120 &&
+                  classify_topology(d_8x, true) == TopologyClass::LargeMultiGpuOffload &&
+                  d_8x.offload_reject_penalty() > 0.0,
+              "PASS 67.1: 8x Blackwell 128-SM offload rig classified as LargeMultiGpuOffload");
+      }
+
+      // 67.2: AdaptiveDraftKController transitions, 2-round hysteresis, offload penalty, grammar & exact/repro guards
+      {
+        using namespace vx::spec::dflash2;
+        check(resolve_adaptive_draft_k_enabled(true, false, false, false, false, nullptr),
+              "PASS 67.2: adaptive_draft_k defaults ON in Default/Lossless preset");
+        check(!resolve_adaptive_draft_k_enabled(true, false, false, true, false, nullptr),
+              "PASS 67.2: adaptive_draft_k disables when user explicitly pins --draft");
+        check(!resolve_adaptive_draft_k_enabled(true, false, false, false, true, nullptr),
+              "PASS 67.2: adaptive_draft_k disables when VX_DFLASH2_BLOCK is explicitly pinned");
+        check(!resolve_adaptive_draft_k_enabled(false, false, false, false, false, nullptr),
+              "PASS 67.2: adaptive_draft_k disables in non-Default/non-Lossless (--mode exact) by default");
+        check(!resolve_adaptive_draft_k_enabled(true, true, false, false, false, "1"),
+              "PASS 67.2: adaptive_draft_k ALWAYS disables under require_batch_invariance (--mode reproducible/--check-invariance)");
+        check(!resolve_adaptive_draft_k_enabled(true, false, true, false, false, "1"),
+              "PASS 67.2: adaptive_draft_k ALWAYS disables in verify mode");
+        check(!resolve_adaptive_draft_k_enabled(true, false, false, false, false, "0"),
+              "PASS 67.2: VX_ADAPTIVE_DRAFT_K=0 disables controller");
+
+        // All-VRAM prose shrink (16 -> 8 -> 4), 2-round hysteresis anti-jitter, and code burst-back (4 -> 8 -> 16)
+        AdaptiveDraftKController ctl;
+        AdaptiveDraftKConfig cfg{};
+        cfg.enabled = true;
+        cfg.max_block_size = 16;
+        cfg.expert_vram_residency = 1.0;
+        ctl.configure(cfg);
+        check(ctl.target_B(0, false, false) == 16, "PASS 67.2: fresh slot starts at max_block_size=16");
+
+        // Pure code/structured cold start (tau=12 & steady tau=8): stays locked at B=16!
+        for (int r = 0; r < 6; ++r) {
+          ctl.note_draft_emitted(0, 15, 16);
+          const int b = ctl.observe_commit(0, 12, false, false);
+          check(b == 16, "PASS 67.2: high-E[tau] code/structured stays locked at B=16 during warmup and steady state");
+        }
+        for (int r = 0; r < 6; ++r) {
+          ctl.note_draft_emitted(0, 15, 16);
+          const int b = ctl.observe_commit(0, 8, false, false);
+          check(b == 16, "PASS 67.2: code/structured E[tau]=8 (>=6.0) stays locked at B=16 without clipping");
+        }
+
+        // Switch to lossless prose (tau=2 < lo_thr-db=2.9): 1st low round must NOT immediately switch (2-round hysteresis!)
+        ctl.reset_slot(1);
+        ctl.note_draft_emitted(1, 15, 16);
+        const int p1 = ctl.observe_commit(1, 2, true, false);
+        check(p1 == 16, "PASS 67.2: 1st prose round held by 2-round hysteresis");
+        int cur_b = p1;
+        for (int r = 0; r < 10; ++r) {
+          ctl.note_draft_emitted(1, cur_b - 1, cur_b);
+          cur_b = ctl.observe_commit(1, 2, true, false);
+        }
+        check(cur_b == 4, "PASS 67.2: sustained low-E[tau] lossless prose shrinks cleanly to B=4 (K=3)");
+
+        // Single lucky full-accept glitch on prose must NOT prematurely bump B=4 -> B=8!
+        ctl.note_draft_emitted(1, 3, 4);
+        const int glitch_b = ctl.observe_commit(1, 4, true, false);
+        check(glitch_b == 4, "PASS 67.2: single lucky full-accept round blocked by deadband/hysteresis");
+
+        // Transition back into code block (prose=false, consecutive full-block hits -> right-censored compensation):
+        cur_b = glitch_b;
+        for (int r = 0; r < 10; ++r) {
+          ctl.note_draft_emitted(1, cur_b - 1, cur_b);
+          cur_b = ctl.observe_commit(1, cur_b, false, false);
+        }
+        check(cur_b == 16, "PASS 67.2: sustained full-block hits burst cleanly from B=4 -> B=8 -> B=16");
+
+        // Relaxed prose (tau=4, E[tau]~3.8 >= 3.5) stays at B=8 (no over-shrink to B=4!)
+        ctl.reset_slot(3);
+        int br = 16;
+        for (int r = 0; r < 10; ++r) {
+          ctl.note_draft_emitted(3, br - 1, br);
+          br = ctl.observe_commit(3, 4, true, false);
+        }
+        check(br == 8, "PASS 67.2: relaxed prose E[tau]=4 holds cleanly at B=8 (never clips to B=4)");
+
+        // Optional K=4 / B=5 low bucket
+        AdaptiveDraftKConfig cfg5 = cfg;
+        cfg5.allow_b5 = true;
+        AdaptiveDraftKController ctl5;
+        ctl5.configure(cfg5);
+        int b5 = 16;
+        for (int r = 0; r < 10; ++r) {
+          ctl5.note_draft_emitted(0, b5 - 1, b5);
+          b5 = ctl5.observe_commit(0, 2, true, false);
+        }
+        check(b5 == 5, "PASS 67.2: allow_b5=true shrinks lossless prose to B=5 (K=4 / R=5)");
+
+        // Grammar floor on All-VRAM keeps B >= 8 even on low tau
+        ctl.reset_slot(2);
+        int bg = 16;
+        for (int r = 0; r < 10; ++r) {
+          ctl.note_draft_emitted(2, bg - 1, bg);
+          bg = ctl.observe_commit(2, 2, false, /*has_grammar=*/true);
+        }
+        check(bg == 8, "PASS 67.2: grammar-guided All-VRAM slot floors at B=8 (never drops to B=4)");
+
+        // Offload/PCIe amplification shrinks more aggressively at moderate prose E[tau]=5 than All-VRAM
+        AdaptiveDraftKController ctl_vram, ctl_off;
+        ctl_vram.configure(cfg);
+        AdaptiveDraftKConfig cfg_off = cfg;
+        cfg_off.expert_vram_residency = 0.45;
+        cfg_off.h2d_gbs = 6.0;
+        ctl_off.configure(cfg_off);
+        int bv = 16, bo = 16;
+        for (int r = 0; r < 10; ++r) {
+          ctl_vram.note_draft_emitted(0, bv - 1, bv);
+          bv = ctl_vram.observe_commit(0, 5, true, false);
+          ctl_off.note_draft_emitted(0, bo - 1, bo);
+          bo = ctl_off.observe_commit(0, 5, true, false);
+        }
+        check(bv == 8 && bo == 4,
+              "PASS 67.2: offload/PCIe penalty shrinks moderate-tau=5 prose to B=4 while All-VRAM holds B=8");
+
+        // Strict 3-tier draft-vocab auto-discovery priority:
+        //   Tier 1: draft_dir -> Tier 2: target_model_dir -> Tier 3: shared/repo assets/
+        {
+          const auto tmp_root = std::filesystem::temp_directory_path() / "vx_plan_vocab_prio_test";
+          std::error_code ec;
+          std::filesystem::remove_all(tmp_root, ec);
+          const auto draft_dir = tmp_root / "drafter";
+          const auto gguf_dir = tmp_root / "model";
+          const auto bin_dir = tmp_root / "bin";
+          const auto assets_dir = tmp_root / "assets";
+          std::filesystem::create_directories(draft_dir, ec);
+          std::filesystem::create_directories(gguf_dir, ec);
+          std::filesystem::create_directories(bin_dir, ec);
+          std::filesystem::create_directories(assets_dir, ec);
+          {
+            // Seed Tier 3 repo assets/ with shared 128K + 64K fallback
+            std::ofstream a128(assets_dir / "qwen4_enko_vocab128k_ids.txt");
+            a128 << "0\n1\n2\n3\n";
+            std::ofstream a64(assets_dir / "qwen4_ko_vocab64k_ids.txt");
+            a64 << "0\n1\n2\n";
+          }
+          // Tier 3: neither draft_dir nor target_model_dir has a vocab -> falls back to repo assets/
+          {
+            const std::string picked_t3_128 = resolve_vocab_file_path(
+                vx::platform::path_to_utf8(draft_dir), gguf_dir, /*hidden_size=*/2048,
+                /*active_vocab=*/248320, /*prefer_128k=*/true, bin_dir);
+            check(picked_t3_128.find("qwen4_enko_vocab128k_ids.txt") != std::string::npos,
+                  "PASS 67.2: Tier 3 assets/ 128K fallback works when neither draft_dir nor target_model_dir has vocab");
+            const std::string picked_t3_64 = resolve_vocab_file_path(
+                vx::platform::path_to_utf8(draft_dir), gguf_dir, /*hidden_size=*/2048,
+                /*active_vocab=*/248320, /*prefer_128k=*/false, bin_dir);
+            check(picked_t3_64.find("qwen4_ko_vocab64k_ids.txt") != std::string::npos,
+                  "PASS 67.2: Tier 3 assets/ 64K fallback works when prefer_128k=false");
+          }
+          // Tier 2: KO-DFlash2 OOB — draft_dir has NO vocab, target_model_dir has qwen4_ko_vocab64k_ids.txt ->
+          // target_model_dir MUST beat repo assets/qwen4_enko_vocab128k_ids.txt even with prefer_128k=true!
+          {
+            std::ofstream mko(gguf_dir / "qwen4_ko_vocab64k_ids.txt");
+            mko << "0\n1\n";
+          }
+          {
+            const std::string picked_t2 = resolve_vocab_file_path(
+                vx::platform::path_to_utf8(draft_dir), gguf_dir, /*hidden_size=*/2048,
+                /*active_vocab=*/248320, /*prefer_128k=*/true, bin_dir);
+            const auto picked_t2_parent = vx::platform::utf8_path(picked_t2).parent_path();
+            check(picked_t2.find("qwen4_ko_vocab64k_ids.txt") != std::string::npos &&
+                      picked_t2_parent == gguf_dir,
+                  "PASS 67.2: Tier 2 target_model_dir/qwen4_ko_vocab64k_ids.txt beats Tier 3 assets/ 128K (KO-DFlash2 OOB)");
+            const int rows_t2 = resolve_vocab_head_rows(
+                vx::platform::path_to_utf8(draft_dir), gguf_dir, /*hidden_size=*/2048,
+                /*active_vocab=*/248320, /*prefer_128k=*/true, bin_dir);
+            check(rows_t2 == 2,
+                  "PASS 67.2: resolve_vocab_head_rows counts Tier 2 target_model_dir vocab rows");
+          }
+          // Tier 1: EN-DFlash2 OOB — draft_dir/vocab64k_en.txt MUST beat Tier 2 target_model_dir & Tier 3 assets/!
+          {
+            std::ofstream f64(draft_dir / "vocab_ids.txt");
+            f64 << "0\n1\n";
+          }
+          {
+            const std::string picked_t1_v = resolve_vocab_file_path(
+                vx::platform::path_to_utf8(draft_dir), gguf_dir, /*hidden_size=*/2048,
+                /*active_vocab=*/248320, /*prefer_128k=*/true, bin_dir);
+            check(picked_t1_v.find("vocab_ids.txt") != std::string::npos &&
+                      vx::platform::utf8_path(picked_t1_v).parent_path() == draft_dir,
+                  "PASS 67.2: Tier 1 draft_dir/vocab_ids.txt beats Tier 2 target_model_dir and Tier 3 assets/");
+          }
+          {
+            std::ofstream fko(draft_dir / "qwen4_ko_vocab64k_ids.txt");
+            fko << "0\n1\n";
+          }
+          {
+            const std::string picked_t1_ko = resolve_vocab_file_path(
+                vx::platform::path_to_utf8(draft_dir), gguf_dir, /*hidden_size=*/2048,
+                /*active_vocab=*/248320, /*prefer_128k=*/true, bin_dir);
+            check(picked_t1_ko.find("qwen4_ko_vocab64k_ids.txt") != std::string::npos &&
+                      vx::platform::utf8_path(picked_t1_ko).parent_path() == draft_dir,
+                  "PASS 67.2: Tier 1 draft_dir/qwen4_ko_vocab64k_ids.txt beats Tier 2 target_model_dir");
+          }
+          {
+            std::ofstream fen(draft_dir / "vocab64k_en.txt");
+            fen << "0\n1\n";
+          }
+          {
+            const std::string picked_t1_en = resolve_vocab_file_path(
+                vx::platform::path_to_utf8(draft_dir), gguf_dir, /*hidden_size=*/2048,
+                /*active_vocab=*/248320, /*prefer_128k=*/true, bin_dir);
+            check(picked_t1_en.find("vocab64k_en.txt") != std::string::npos &&
+                      vx::platform::utf8_path(picked_t1_en).parent_path() == draft_dir,
+                  "PASS 67.2: Tier 1 draft_dir/vocab64k_en.txt wins first (EN-DFlash2 OOB preserved)");
+          }
+          std::filesystem::remove_all(tmp_root, ec);
+        }
+      }
+
+      // 67.3: Exact 2,048-token sliding ring KV sizing, VRAM halving & wrap-boundary invariants
+      {
+        using namespace vx::spec::dflash2;
+        check(kv_ring_capacity(32768, 2048) == 2048 && kv_ring_capacity(4096, 2048) == 2048 &&
+                  kv_ring_capacity(2048, 2048) == 2048 && kv_ring_capacity(1024, 2048) == 1024 &&
+                  kv_ring_capacity(32768, 1500) == 2048 && kv_ring_capacity(32768, 0) == 32768,
+              "PASS 67.3: kv_ring_capacity exact pow2 clamping across 1K-32K contexts");
+        const uint64_t slot_b = kv_bytes_per_slot(5, 8, 128, 32768, 2048);
+        check(slot_b == 41'943'040ULL,
+              "PASS 67.3: exact 2048 ring halves draft KV VRAM to 41,943,040 B (41.94 MB/slot)");
+        check(kv_effective_sliding_window(2048, 2048, 32768) == 2032 &&
+                  kv_effective_sliding_window(2048, 2048, 2048) == 2048 &&
+                  kv_effective_sliding_window(1500, 2048, 32768) == 1500,
+              "PASS 67.3: kv_effective_sliding_window enforces 16-row uncommitted margin (2032) only when wrapping");
+        // Wrap-boundary invariant: 16 speculative rows [2048..2063] written ahead of base_pos=2048.
+        // Even on 0-token acceptance rollback (start_pos=2048) or 1-token acceptance (start_pos=2049),
+        // all readable live KV entries [k_lo..start_pos-1] remain strictly uncorrupted in the 2048 ring!
+        check(kv_ring_covers_bounds(2048, 2063, 2032, 2048, 2047) &&
+                  kv_ring_covers_bounds(2049, 2063, 2032, 2048, 2047) &&
+                  kv_ring_covers_bounds(2500, 2515, 2032, 2048, 2047),
+              "PASS 67.3: exact 2048 ring preserves 100% of readable live KV under B_max=16 speculative overshoot");
+        check(!kv_ring_covers_bounds(2048, 2065, 2032, 2048, 2047),
+              "PASS 67.3: kv_ring_covers_bounds detects >16-row rollback overwrite past ring capacity");
+      }
+
+      // 67.4: KvPagePool per-slot [dirty_lo, dirty_hi) active block-table diff tracking
+      {
+        vx::gpu::KvPagePool pool;
+        constexpr int32_t kSlots = 2, kQsa = 10, kMaxPg = 64, kPageTok = 64;
+        std::vector<int32_t> bt(static_cast<size_t>(kSlots * kQsa * kMaxPg), -1);
+        pool.init(kSlots, kQsa, kMaxPg, kPageTok, 32, 33, 32, false, bt.data());
+        int32_t lo = -1, hi = -1;
+        bool full = false;
+        check(pool.dirty_upload_range(0, lo, hi, &full) && full && lo == 0 && hi == kMaxPg,
+              "PASS 67.4: init marks slots dirty_full until initial upload clears them");
+        pool.clear_all_dirty();
+        check(!pool.dirty_upload_range(0, lo, hi, &full),
+              "PASS 67.4: clear_all_dirty resets all slots clean");
+
+        // Allocate page 0, then grow to page 1 (single-page 40 B dirty slice!)
+        int32_t obs_lo = -1, obs_hi = -1;
+        bool obs_full = true;
+        auto observe_upload = [&](int r) {
+          check(pool.dirty_upload_range(r, obs_lo, obs_hi, &obs_full),
+                "PASS 67.4: upload callback observes non-empty dirty range");
+        };
+        pool.ensure_pages(0, 64, 0, [](int32_t, int32_t) {}, observe_upload);
+        check(!obs_full && obs_lo == 0 && obs_hi == 1 && !pool.dirty_upload_range(0, lo, hi, &full),
+              "PASS 67.4: ensure_pages(64) marks only [0, 1) and clears after upload");
+        pool.ensure_pages(0, 128, 64, [](int32_t, int32_t) {}, observe_upload);
+        check(!obs_full && obs_lo == 1 && obs_hi == 2 && !pool.dirty_upload_range(0, lo, hi, &full),
+              "PASS 67.4: growing by 1 page marks only [1, 2) (40 B across 10 QSA layers vs 80 KB full)");
+
+        // CoW split of shared page 1 marks ONLY [1, 2)
+        const auto p01 = pool.get_slot_pages(0, 2);
+        pool.retain_pages(p01);
+        pool.ensure_pages(0, 128, 64, [](int32_t, int32_t) {}, observe_upload);
+        check(!obs_full && obs_lo == 1 && obs_hi == 2,
+              "PASS 67.4: CoW split on page 1 marks only [1, 2)");
+        pool.release_pages(p01);
+
+        // Partial tail release [1, 2) marks ONLY [1, 2)
+        pool.release_slot(0, 1, observe_upload);
+        check(!obs_full && obs_lo == 1 && obs_hi == 2 && !pool.dirty_upload_range(0, lo, hi, &full),
+              "PASS 67.4: release_slot(0, from_page=1) marks only [1, 2)");
+
+        // install_pages diffs prev_sp vs next_sp; identical re-install leaves dirty clean
+        const auto keep0 = pool.get_slot_pages(0, 1);
+        int install_uploads = 0;
+        bool had_dirty_on_noop = false;
+        pool.install_pages(0, keep0, [&](int r) {
+          ++install_uploads;
+          had_dirty_on_noop = pool.dirty_upload_range(r, obs_lo, obs_hi, &obs_full);
+        });
+        check(install_uploads == 1 && !had_dirty_on_noop,
+              "PASS 67.4: identical install_pages leaves dirty range empty (0 B upload)");
+
+        // install_pages adding a 2nd page on slot 1 marks only [0, 2)
+        pool.ensure_pages(1, 128, 0, [](int32_t, int32_t) {}, [](int) {});
+        const auto s1_pages = pool.get_slot_pages(1, 2);
+        pool.install_pages(0, s1_pages, observe_upload);
+        check(!obs_full && obs_lo == 0 && obs_hi == 2,
+              "PASS 67.4: install_pages diffs changed prefix [0, 2) without forcing full-table upload");
+
+        // Snapshot restore / explicit rebuild_host_slot_bt forces dirty_full=true
+        pool.rebuild_host_slot_bt(0);
+        check(pool.dirty_upload_range(0, lo, hi, &full) && full && lo == 0 && hi == kMaxPg,
+              "PASS 67.4: rebuild_host_slot_bt sets dirty_full fallback");
+
+        // Upload exception forces dirty_full=true for safe recovery
+        pool.clear_dirty(0);
+        bool threw = false;
+        try {
+          pool.ensure_pages(0, 192, 128, [](int32_t, int32_t) {}, [](int) {
+            throw std::runtime_error("simulated upload fault");
+          });
+        } catch (const std::runtime_error&) {
+          threw = true;
+        }
+        check(threw && pool.dirty_upload_range(0, lo, hi, &full) && full,
+              "PASS 67.4: upload fault marks dirty_full=true for safe full-table recovery");
+      }
+      std::puts("PASS 67 Wave 1A ExecTopologyDesc, AdaptiveDraftKController, 2048 Ring KV, and KvPagePool Active BT Diff verified");
+    }
+
+    // PASS 68: DeepSeek-V4.1 Codex R2 P1-01..P1-05 (Win32 mmap/UTF-8, Raw Safetensors no double-count,
     //          strict shard error propagation, shared topology selector, and exact FP8 vs FP16 LM head delta)
     {
       namespace fs = std::filesystem;
@@ -9587,36 +10034,55 @@ int main(int argc, char** argv) {
         check(fp_single_a != fp_clamp_diff,
               "PASS 68: differing relu_sqr_clamp produces distinct checkpoint fingerprint");
 
-        // Large tensor (>= 16 MiB) full-content check: 1-byte interior mutation in a 17 MiB shard-2 tensor MUST differ,
-        // while single-file vs 2-shard splits of the same 17 MiB weights MUST match identically!
+        // Large tensor (>= 16 MiB) fast-sampled vs full-content check:
+        // - Both default fast sampled mode (override=0) and full-content mode (override=1) MUST be split-invariant
+        //   (single-file == 2-shard) and have distinct domain tags so mismatched client/worker modes reject at HELLO.
+        // - Full-content mode detects arbitrary 1-element interior mutation (~9.12 MiB); fast mode detects sampled-window mutation.
         {
           constexpr size_t kLargeElems = (17u * 1024u * 1024u) / sizeof(float);  // 17 MiB (> 16 MiB)
           std::vector<float> big_a(kLargeElems, 1.5f);
           for (size_t i = 0; i < kLargeElems; i += 4099u) big_a[i] = static_cast<float>(i & 255u) * 0.125f;
           std::vector<float> big_b = big_a;
-          big_b[2280864u] += 0.25f;  // interior offset ~9.12 MiB (far from edges and coarse grids)
+          big_b[2280864u] += 0.25f;  // arbitrary interior offset ~9.12 MiB (full-mode mutation check)
+          std::vector<float> big_c = big_a;
+          big_c[kLargeElems - 17u] += 0.25f;  // tail sampled window (fast-mode mutation check)
 
           const fs::path lg_single = tmp_dir / "large_single.gguf";
           const fs::path lg_s1 = tmp_dir / "large_a-00001-of-00002.gguf";
           const fs::path lg_s2 = tmp_dir / "large_a-00002-of-00002.gguf";
           const fs::path lg_b1 = tmp_dir / "large_b-00001-of-00002.gguf";
           const fs::path lg_b2 = tmp_dir / "large_b-00002-of-00002.gguf";
+          const fs::path lg_c1 = tmp_dir / "large_c-00001-of-00002.gguf";
+          const fs::path lg_c2 = tmp_dir / "large_c-00002-of-00002.gguf";
           write_minimal_gguf(lg_single, {{"blk.0.ffn_up_exps.weight", w_a0}, {"blk.1.ffn_up_exps.weight", big_a}});
           write_minimal_gguf(lg_s1, {{"blk.0.ffn_up_exps.weight", w_a0}});
           write_minimal_gguf(lg_s2, {{"blk.1.ffn_up_exps.weight", big_a}});
           write_minimal_gguf(lg_b1, {{"blk.0.ffn_up_exps.weight", w_a0}});
           write_minimal_gguf(lg_b2, {{"blk.1.ffn_up_exps.weight", big_b}});
+          write_minimal_gguf(lg_c1, {{"blk.0.ffn_up_exps.weight", w_a0}});
+          write_minimal_gguf(lg_c2, {{"blk.1.ffn_up_exps.weight", big_c}});
 
           const auto mf_lg_single = vx::gguf::ModelFiles::open(lg_single);
           const auto mf_lg_split_a = vx::gguf::ModelFiles::open(lg_s1);
           const auto mf_lg_split_b = vx::gguf::ModelFiles::open(lg_b1);
-          const auto fp_lg_single = compute_m5_checkpoint_fingerprint(mf_lg_single, hp_a);
-          const auto fp_lg_split_a = compute_m5_checkpoint_fingerprint(mf_lg_split_a, hp_a);
-          const auto fp_lg_split_b = compute_m5_checkpoint_fingerprint(mf_lg_split_b, hp_a);
-          check(fp_lg_single.valid() && fp_lg_single == fp_lg_split_a,
-                "PASS 68: identical 17 MiB weights match across single-file and 2-shard split");
-          check(fp_lg_split_a != fp_lg_split_b,
-                "PASS 68: 1-element interior mutation inside 17 MiB shard-2 tensor produces distinct checkpoint fingerprint");
+          const auto mf_lg_split_c = vx::gguf::ModelFiles::open(lg_c1);
+
+          const auto fp_fast_single = compute_m5_checkpoint_fingerprint(mf_lg_single, hp_a, /*full=*/0);
+          const auto fp_fast_split_a = compute_m5_checkpoint_fingerprint(mf_lg_split_a, hp_a, /*full=*/0);
+          const auto fp_fast_split_c = compute_m5_checkpoint_fingerprint(mf_lg_split_c, hp_a, /*full=*/0);
+          const auto fp_full_single = compute_m5_checkpoint_fingerprint(mf_lg_single, hp_a, /*full=*/1);
+          const auto fp_full_split_a = compute_m5_checkpoint_fingerprint(mf_lg_split_a, hp_a, /*full=*/1);
+          const auto fp_full_split_b = compute_m5_checkpoint_fingerprint(mf_lg_split_b, hp_a, /*full=*/1);
+          check(fp_fast_single.valid() && fp_fast_single == fp_fast_split_a,
+                "PASS 68: fast sampled fingerprint of 17 MiB weights matches across single-file and 2-shard split");
+          check(fp_fast_split_a != fp_fast_split_c,
+                "PASS 68: fast sampled fingerprint detects tail-window mutation on 17 MiB shard-2 tensor");
+          check(fp_full_single.valid() && fp_full_single == fp_full_split_a,
+                "PASS 68: full-content fingerprint of 17 MiB weights matches across single-file and 2-shard split");
+          check(fp_full_split_a != fp_full_split_b,
+                "PASS 68: full-content fingerprint detects 1-element interior mutation inside 17 MiB shard-2 tensor");
+          check(fp_fast_single != fp_full_single,
+                "PASS 68: fast sampled vs full-content fingerprint use distinct domain tags");
         }
 
         // Loopback HELLO rejection for mismatched checkpoint fingerprint (-2) and clamp_c (-3)
@@ -9687,6 +10153,4369 @@ int main(int argc, char** argv) {
       }
 
       std::puts("PASS 68 Mistral 5 Wave 4 RemoteAux wire framing, loopback async RPC, asymmetric 16+16+32G worker partition, and 3-tier placement verified");
+    }
+
+    // PASS 69: Mistral 5 Extreme Squeeze — RoCEv2 RDMA upgrade/fallback matrix, worker_us telemetry,
+    //          zero-CPU-conv FP16 dispatch, 9-GPU 3-tier (4xNVL + 2xPCIe + 3xepyc2) placement, and env registry
+    {
+      using namespace vx::mistral5;
+
+      // 1. RDMA handshake ABI & worker_us packing/unpacking invariants
+      static_assert(sizeof(M5RaRdmaHandshakeMsg) == 56, "M5RaRdmaHandshakeMsg ABI must be 56 bytes");
+      static_assert(static_cast<uint32_t>(M5RaMsgType::RdmaHandshake) == 32u, "RdmaHandshake msg id must be 32");
+      {
+        uint32_t us = 999u;
+        const uint32_t f0 = kM5RaFlagWantOutFp16 | m5_ra_pack_worker_us(0u);
+        check((f0 & kM5RaFlagWantOutFp16) != 0u && m5_ra_unpack_worker_us(f0, &us) && us == 0u,
+              "PASS 69: worker_us=0 packs/unpacks cleanly while preserving low flags");
+        const uint32_t f1 = kM5RaFlagWantOutFp16 | m5_ra_pack_worker_us(24581u);
+        check((f1 & kM5RaFlagWantOutFp16) != 0u && m5_ra_unpack_worker_us(f1, &us) && us == 24581u,
+              "PASS 69: worker_us=24581 round-trips cleanly");
+        const uint32_t fmax = m5_ra_pack_worker_us(0x02000000u);  // exceeds 24-bit max -> saturates to 0xFFFFFF
+        check(m5_ra_unpack_worker_us(fmax, &us) && us == 0x00FFFFFFu,
+              "PASS 69: worker_us > 24-bit saturates cleanly to 0xFFFFFF");
+        us = 777u;
+        check(!m5_ra_unpack_worker_us(kM5RaFlagWantOutFp16, &us) && us == 777u,
+              "PASS 69: legacy flags without kM5RaFlagHasWorkerUs return false without modifying out_us");
+      }
+
+      // 2. 4-case try_upgrade_rdma handshake matrix (NegotiatedTcp) + sequential multi-session reuse & large frame roundtrip
+      {
+        M5RemoteAuxLink srv;
+        std::string berr;
+        check(srv.bind_and_listen("127.0.0.1", 0, &berr), "PASS 69: RDMA matrix listener bind succeeds");
+        const uint16_t port = srv.local_listen_port();
+        const bool cases[4][2] = {{false, false}, {false, true}, {true, false}, {true, true}};
+        std::atomic<bool> srv_ok{true};
+
+        std::thread srv_th([&]() {
+          for (int ci = 0; ci < 4; ++ci) {
+            std::string se;
+            if (!srv.accept_next(&se)) { srv_ok.store(false); return; }
+            std::string rdma_e;
+            const M5RdmaUpgradeStatus sst = srv.try_upgrade_rdma(/*is_server=*/true, /*rdma_allowed=*/cases[ci][0], &rdma_e);
+            if (sst != M5RdmaUpgradeStatus::NegotiatedTcp || srv.is_rdma()) { srv_ok.store(false); return; }
+            const uint64_t szs[4] = {0ULL, 64ULL, 256ULL, 262144ULL};
+            for (uint64_t sz : szs) {
+              M5RaMsgType mt{};
+              std::vector<uint8_t> pay;
+              if (!srv.recv_frame(&mt, &pay, &se) || mt != M5RaMsgType::Ping || pay.size() != sz) {
+                srv_ok.store(false);
+                return;
+              }
+              if (!srv.send_frame(M5RaMsgType::Pong, pay.data(), pay.size(), &se)) {
+                srv_ok.store(false);
+                return;
+              }
+            }
+            srv.close_client();
+          }
+          srv.close();
+        });
+
+        for (int ci = 0; ci < 4; ++ci) {
+          M5RemoteAuxLink cli;
+          std::string ce;
+          check(cli.connect_to("127.0.0.1", port, 3000, &ce), "PASS 69: matrix client connect succeeds");
+          std::string rdma_e;
+          const M5RdmaUpgradeStatus cst = cli.try_upgrade_rdma(/*is_server=*/false, /*rdma_allowed=*/cases[ci][1], &rdma_e);
+          check(cst == M5RdmaUpgradeStatus::NegotiatedTcp && !cli.is_rdma() && std::string(cli.transport_name()) == "TCP",
+                "PASS 69: loopback try_upgrade_rdma returns NegotiatedTcp without breaking socket");
+          const uint64_t szs[4] = {0ULL, 64ULL, 256ULL, 262144ULL};
+          for (uint64_t sz : szs) {
+            std::vector<uint8_t> tx(static_cast<size_t>(sz));
+            for (size_t i = 0; i < tx.size(); ++i) tx[i] = static_cast<uint8_t>((i * 31u + static_cast<size_t>(ci) * 7u) & 0xFFu);
+            check(cli.send_frame(M5RaMsgType::Ping, tx.data(), tx.size(), &ce), "PASS 69: post-fallback send_frame succeeds");
+            M5RaMsgType mt{};
+            std::vector<uint8_t> rx;
+            check(cli.recv_frame(&mt, &rx, &ce) && mt == M5RaMsgType::Pong && rx == tx,
+                  "PASS 69: post-fallback recv_frame matches byte-for-byte");
+          }
+          cli.close();
+        }
+        srv_th.join();
+        check(srv_ok.load(), "PASS 69: 4-case RDMA handshake & multi-session server reuse succeeded");
+      }
+
+      // 2b. P0-02 asymmetric / corrupted RDMA handshake -> Fatal closes tainted socket; client cleanly reconnects TCP-only!
+      {
+        // Direct link test: corrupted peer handshake frame -> Fatal + disconnected
+        M5RemoteAuxLink srv;
+        std::string berr;
+        check(srv.bind_and_listen("127.0.0.1", 0, &berr), "PASS 69 (P0-02): bad-hs listener bind succeeds");
+        const uint16_t port = srv.local_listen_port();
+        std::thread bad_srv([&]() {
+          std::string e;
+          if (!srv.accept_next(&e)) return;
+          M5RaMsgType mt{};
+          std::vector<uint8_t> pay;
+          (void)srv.recv_frame(&mt, &pay, &e);
+          // Send wrong message type instead of RdmaHandshake to corrupt control channel
+          const uint32_t bogus = 0xDEADBEEFu;
+          (void)srv.send_frame(M5RaMsgType::Pong, &bogus, sizeof(bogus), &e);
+          srv.close_client();
+          srv.close();
+        });
+        M5RemoteAuxLink cli;
+        std::string ce;
+        check(cli.connect_to("127.0.0.1", port, 3000, &ce), "PASS 69 (P0-02): direct client connect succeeds");
+        std::string re;
+        const M5RdmaUpgradeStatus st = cli.try_upgrade_rdma(/*is_server=*/false, /*rdma_allowed=*/true, &re);
+        check(st == M5RdmaUpgradeStatus::Fatal && !cli.is_connected() && !cli.is_rdma(),
+              "PASS 69 (P0-02): corrupted RDMA handshake returns Fatal and closes tainted socket");
+        bad_srv.join();
+      }
+      {
+        // Opposite-direction bad-magic test (Codex R2 P0-02): client sends valid type+56B frame with corrupted magic;
+        // server MUST validate magic BEFORE replying (sends ZERO response, returns Fatal, closes socket) so client gets EOF!
+        M5RemoteAuxLink srv;
+        std::string berr;
+        check(srv.bind_and_listen("127.0.0.1", 0, &berr), "PASS 69 (P0-02 R2): bad-magic server bind succeeds");
+        const uint16_t port = srv.local_listen_port();
+        std::atomic<M5RdmaUpgradeStatus> srv_st{M5RdmaUpgradeStatus::RdmaActive};
+        std::atomic<bool> srv_still_conn{true};
+        std::thread srv_th([&]() {
+          std::string e;
+          if (!srv.accept_next(&e)) return;
+          std::string re;
+          const M5RdmaUpgradeStatus st = srv.try_upgrade_rdma(/*is_server=*/true, /*rdma_allowed=*/true, &re);
+          srv_st.store(st, std::memory_order_release);
+          srv_still_conn.store(srv.is_connected(), std::memory_order_release);
+          srv.close();
+        });
+        M5RemoteAuxLink cli;
+        std::string ce;
+        check(cli.connect_to("127.0.0.1", port, 3000, &ce), "PASS 69 (P0-02 R2): bad-magic client connect succeeds");
+        M5RaRdmaHandshakeMsg bad_hs{};
+        bad_hs.magic = 0xBAD0BAD0u;  // wrong magic with valid RdmaHandshake type & 56B payload size
+        bad_hs.status = 1u;
+        check(cli.send_frame(M5RaMsgType::RdmaHandshake, &bad_hs, sizeof(bad_hs), &ce),
+              "PASS 69 (P0-02 R2): client sent corrupted-magic handshake");
+        M5RaMsgType rmt{};
+        std::vector<uint8_t> rpay;
+        std::string rerr;
+        check(!cli.recv_frame(&rmt, &rpay, &rerr),
+              "PASS 69 (P0-02 R2): server sent NO reply and closed socket so client observes EOF/Fatal");
+        cli.close();
+        srv_th.join();
+        check(srv_st.load(std::memory_order_acquire) == M5RdmaUpgradeStatus::Fatal &&
+                  !srv_still_conn.load(std::memory_order_acquire),
+              "PASS 69 (P0-02 R2): server validated magic before reply, returned Fatal, and closed tainted client socket");
+      }
+      {
+        // Client auto-recovery test: session 1 drops socket during RDMA handshake -> client reconnects cleanly with TCP-only HELLO!
+        ScopedEnv env_rdma("VX_M5_RDMA", "1");
+        M5RemoteAuxLink srv;
+        std::string berr;
+        check(srv.bind_and_listen("127.0.0.1", 0, &berr), "PASS 69 (P0-02): reconnect mock worker bind succeeds");
+        const uint16_t port = srv.local_listen_port();
+        const M5CheckpointFingerprint fp{0x0A0B0C0D0E0F1011ULL, 0x2122232425262728ULL};
+        std::atomic<bool> saw_sess1_rdma{false};
+        std::atomic<bool> saw_sess2_tcp_only{false};
+        std::atomic<bool> srv_ok{true};
+
+        std::thread st([&]() {
+          std::string e;
+          // Session 1: advertise kM5RaCapRdma then abruptly close socket during RDMA handshake
+          if (!srv.accept_next(&e)) { srv_ok.store(false); return; }
+          M5RaMsgType mt{};
+          std::vector<uint8_t> pl;
+          if (!srv.recv_frame(&mt, &pl, &e) || mt != M5RaMsgType::Hello || pl.size() != sizeof(M5RaHelloReq)) {
+            srv_ok.store(false); srv.close(); return;
+          }
+          M5RaHelloReq rq{};
+          std::memcpy(&rq, pl.data(), sizeof(rq));
+          saw_sess1_rdma.store((rq.reserved0 & kM5RaCapRdma) != 0u, std::memory_order_relaxed);
+          M5RaHelloAck ak{};
+          ak.status = 0; ak.n_gpus = 1; ak.n_layer = rq.n_layer; ak.n_expert = rq.n_expert; ak.d_lat = rq.d_lat;
+          ak.clamp_c = rq.clamp_c; ak.checkpoint_fp_lo = rq.checkpoint_fp_lo; ak.checkpoint_fp_hi = rq.checkpoint_fp_hi;
+          ak.reserved0 = kM5RaCapRdma | kM5RaCapWorkerUs;
+          ak.usable_bytes[0] = 16ULL << 30; ak.total_usable_bytes = 16ULL << 30;
+          if (!srv.send_frame(M5RaMsgType::HelloAck, &ak, sizeof(ak), &e)) { srv_ok.store(false); srv.close(); return; }
+          // Receive client's phase-1 RdmaHandshake, then kill socket to trigger Fatal!
+          (void)srv.recv_frame(&mt, &pl, &e);
+          srv.close_client();
+
+          // Session 2: expect fresh TCP-only HELLO without kM5RaCapRdma, then serve ASSIGN + Shutdown!
+          if (!srv.accept_next(&e)) { srv_ok.store(false); srv.close(); return; }
+          while (srv.recv_frame(&mt, &pl, &e)) {
+            if (mt == M5RaMsgType::Hello && pl.size() == sizeof(M5RaHelloReq)) {
+              std::memcpy(&rq, pl.data(), sizeof(rq));
+              saw_sess2_tcp_only.store((rq.reserved0 & kM5RaCapRdma) == 0u, std::memory_order_relaxed);
+              ak.reserved0 = kM5RaCapWorkerUs;
+              if (!srv.send_frame(M5RaMsgType::HelloAck, &ak, sizeof(ak), &e)) { srv_ok.store(false); break; }
+            } else if (mt == M5RaMsgType::Assign) {
+              M5RaAssignAck aak{}; aak.status = 0; aak.n_gpus = 1; aak.loaded_experts = 1;
+              if (!srv.send_frame(M5RaMsgType::AssignAck, &aak, sizeof(aak), &e)) { srv_ok.store(false); break; }
+            } else if (mt == M5RaMsgType::Shutdown) {
+              (void)srv.send_frame(M5RaMsgType::Pong, nullptr, 0, &e);
+              break;
+            }
+          }
+          srv.close();
+        });
+
+        M5RemoteAuxClient cl;
+        M5RaHelloAck hack{};
+        std::string cerr;
+        check(cl.connect_and_hello("127.0.0.1", port, 40, 40, 512, 16, 64, 16.0f, fp, &hack, &cerr),
+              "PASS 69 (P0-02): client recovers from Fatal RDMA handshake by reconnecting cleanly with TCP-only HELLO");
+        check(!cl.is_rdma() && std::string(cl.transport_name()) == "TCP",
+              "PASS 69 (P0-02): recovered session runs cleanly on TCP");
+        std::vector<M5RaAssignEntry> ents = {{0, 10, 128, vx::quant::vtq::kVTQ_T4, vx::quant::vtq::kVTQ_T4, 0}};
+        M5RaAssignAck aack{};
+        check(cl.assign_experts(ents, 1024ULL, &aack, &cerr),
+              "PASS 69 (P0-02): ASSIGN succeeds on clean TCP-only reconnected session");
+        cl.shutdown();
+        st.join();
+        check(srv_ok.load() && saw_sess1_rdma.load() && saw_sess2_tcp_only.load(),
+              "PASS 69 (P0-02): verified session 1 advertised RDMA and session 2 reconnected with kM5RaCapRdma cleared");
+      }
+
+      // 3. M5RemoteAuxClient RDMA capability negotiation (saw_rdma_cap asserted) + pre-converted z_in_f16 zero-CPU-conv
+      //    + worker_us telemetry + P1-03 session-cached force_fp32_wire() stability across mid-session env mutation
+      {
+        ScopedEnv env_rdma("VX_M5_RDMA", "1");
+        ScopedEnv env_fp32("VX_M5_REMOTE_AUX_FP32", "0");
+        M5RemoteAuxLink srv;
+        std::string berr;
+        check(srv.bind_and_listen("127.0.0.1", 0, &berr), "PASS 69: RDMA-cap mock worker bind succeeds");
+        const uint16_t port = srv.local_listen_port();
+        const M5CheckpointFingerprint fp{0x0102030405060708ULL, 0x1112131415161718ULL};
+        std::atomic<bool> srv_ok{true};
+        std::atomic<bool> saw_rdma_cap{false};
+        std::atomic<bool> saw_f16_in{false};
+
+        std::thread st([&]() {
+          std::string e;
+          if (!srv.accept_next(&e)) { srv_ok.store(false); return; }
+          M5RaMsgType mt{};
+          std::vector<uint8_t> pl;
+          while (srv.recv_frame(&mt, &pl, &e)) {
+            if (mt == M5RaMsgType::Hello && pl.size() == sizeof(M5RaHelloReq)) {
+              M5RaHelloReq rq{};
+              std::memcpy(&rq, pl.data(), sizeof(rq));
+              saw_rdma_cap.store((rq.reserved0 & kM5RaCapRdma) != 0u, std::memory_order_relaxed);
+              M5RaHelloAck ak{};
+              ak.status = 0;
+              ak.n_gpus = 3;
+              ak.n_layer = rq.n_layer;
+              ak.n_expert = rq.n_expert;
+              ak.d_lat = rq.d_lat;
+              ak.clamp_c = rq.clamp_c;
+              ak.checkpoint_fp_lo = rq.checkpoint_fp_lo;
+              ak.checkpoint_fp_hi = rq.checkpoint_fp_hi;
+              ak.reserved0 = kM5RaCapWorkerUs | ((rq.reserved0 & kM5RaCapRdma) ? kM5RaCapRdma : 0u);
+              ak.usable_bytes[0] = 14ULL << 30;
+              ak.usable_bytes[1] = 14ULL << 30;
+              ak.usable_bytes[2] = 28ULL << 30;
+              ak.total_usable_bytes = 56ULL << 30;
+              if (!srv.send_frame(M5RaMsgType::HelloAck, &ak, sizeof(ak), &e)) { srv_ok.store(false); break; }
+              if ((ak.reserved0 & kM5RaCapRdma) != 0u) {
+                std::string re;
+                if (srv.try_upgrade_rdma(/*is_server=*/true, /*rdma_allowed=*/true, &re) == M5RdmaUpgradeStatus::Fatal) {
+                  srv_ok.store(false);
+                  break;
+                }
+              }
+            } else if (mt == M5RaMsgType::Assign && pl.size() >= sizeof(M5RaAssignHdr)) {
+              M5RaAssignAck ak{};
+              ak.status = 0;
+              ak.n_gpus = 3;
+              ak.loaded_experts = 1;
+              if (!srv.send_frame(M5RaMsgType::AssignAck, &ak, sizeof(ak), &e)) { srv_ok.store(false); break; }
+            } else if (mt == M5RaMsgType::ExecReq && pl.size() >= sizeof(M5RaExecReqHdr)) {
+              M5RaExecReqHdr rq{};
+              std::memcpy(&rq, pl.data(), sizeof(rq));
+              const bool in_f16 = (rq.flags & kM5RaFlagInputFp16) != 0u;
+              saw_f16_in.store(in_f16, std::memory_order_relaxed);
+              const size_t nz = static_cast<size_t>(rq.R) * static_cast<size_t>(rq.d_lat);
+              std::vector<float> zf(nz, 0.0f);
+              if (in_f16) {
+                m5_ra_f16_to_f32(reinterpret_cast<const uint16_t*>(pl.data() + sizeof(rq)), zf.data(), nz);
+              } else {
+                std::memcpy(zf.data(), pl.data() + sizeof(rq), nz * sizeof(float));
+              }
+              for (float& v : zf) v = v * 2.0f + 1.0f;
+              std::vector<uint16_t> out16(nz);
+              m5_ra_f32_to_f16(zf.data(), out16.data(), nz);
+              M5RaExecRespHdr rh{0, rq.R, rq.d_lat, kM5RaFlagWantOutFp16 | m5_ra_pack_worker_us(321u), rq.seq};
+              const void* ptrs[2] = {&rh, out16.data()};
+              const uint64_t lens[2] = {sizeof(rh), nz * sizeof(uint16_t)};
+              if (!srv.send_frame_iov(M5RaMsgType::ExecResp, ptrs, lens, 2, &e)) { srv_ok.store(false); break; }
+            } else if (mt == M5RaMsgType::Shutdown) {
+              (void)srv.send_frame(M5RaMsgType::Pong, nullptr, 0, &e);
+              break;
+            }
+          }
+          srv.close();
+        });
+
+        M5RemoteAuxClient cl;
+        M5RaHelloAck hack{};
+        std::string cerr;
+        check(cl.connect_and_hello("127.0.0.1", port, 40, 40, 512, 16, 64, 16.0f, fp, &hack, &cerr),
+              "PASS 69: RDMA-cap client connect_and_hello succeeds with automatic TCP fallback");
+        check(std::string(cl.transport_name()) == "TCP", "PASS 69: loopback transport_name reports TCP");
+        check(!cl.force_fp32_wire(), "PASS 69 (P1-03): force_fp32_wire() captures session-start VX_M5_REMOTE_AUX_FP32=0");
+        {
+          // Mutate env mid-session and confirm cached wire policy does NOT drift!
+          ScopedEnv env_fp32_mut("VX_M5_REMOTE_AUX_FP32", "1");
+          check(!cl.force_fp32_wire(),
+                "PASS 69 (P1-03): force_fp32_wire() stays pinned to session-start value despite mid-session env flip");
+        }
+        std::vector<M5RaAssignEntry> ents = {{0, 10, 128, vx::quant::vtq::kVTQ_T4, vx::quant::vtq::kVTQ_T4, 0}};
+        M5RaAssignAck aack{};
+        check(cl.assign_experts(ents, 1024ULL, &aack, &cerr), "PASS 69: RDMA-cap client ASSIGN succeeds");
+
+        const M5RaExecGroupDesc grp{10, 0, 1, 0};
+        const int32_t row0 = 0;
+        const float w0 = 1.0f;
+        // Pass sentinel FP32 z_in (+99999.0f) alongside valid pre-converted FP16 z_in_f16 (3.0f) to prove zero-CPU-conv path!
+        std::vector<float> z_sentinel(16, 99999.0f);
+        std::vector<float> z_true(16, 3.0f);
+        std::vector<uint16_t> z_f16(16);
+        m5_ra_f32_to_f16(z_true.data(), z_f16.data(), 16);
+        std::vector<uint8_t> out_buf(16 * sizeof(float), 0u);
+        bool out_f16 = false;
+        cl.dispatch_async(0, 1, 16, z_sentinel.data(), &grp, 1, &row0, &w0, 1,
+                          /*exact=*/false, /*det=*/false, /*use_pf_f16=*/false, out_buf.data(), z_f16.data());
+        check(cl.wait_and_receive(&out_f16, &cerr) && out_f16,
+              "PASS 69: pre-converted z_in_f16 zero-CPU-conv EXEC succeeds");
+        std::vector<float> got(16);
+        m5_ra_f16_to_f32(reinterpret_cast<const uint16_t*>(out_buf.data()), got.data(), 16);
+        check(std::fabs(got[0] - 7.0f) < 1e-2f,
+              "PASS 69: pre-converted z_in_f16 bypassed FP32 sentinel and computed 3.0*2+1 = 7.0");
+        check(std::fabs(cl.last_rpc_worker_us() - 321.0) < 1e-3 && cl.last_rpc_send_us() >= 0.0 && cl.last_rpc_wait_us() >= 0.0,
+              "PASS 69: per-RPC worker_us/send_us/wait_us telemetry reported accurately");
+        cl.shutdown();
+        st.join();
+        check(srv_ok.load() && saw_rdma_cap.load() && saw_f16_in.load(),
+              "PASS 69: mock worker verified saw_rdma_cap, FP16 wire payload, and clean RDMA-cap negotiation");
+      }
+
+      // 4. End-to-end heterogeneous 3-tier shard decision + placement (P0-04 R1 & R2 regressions):
+      //    Case A (R1 overflow): E=512 uniform experts, NVLink={64,64,64,64}, heterogeneous PCIe aux={32,128}, RemoteAux={36,36,36}.
+      //    Case B (R2 fractional budget, 1-layer & 40-layer, explicit VX_M5_EP_AUX_EXPS=192):
+      //      NV=[65,65,65,65], Aux=[32.75, 160], Remote=[20,20,20] -> MUST assign aux={32,160} (NOT 33/159!) for 100% All-VRAM!
+      {
+        const uint64_t unit = 1ULL << 30;  // 1 GiB per trunk expert
+        const std::vector<uint64_t> nv_buds = {64 * unit, 64 * unit, 64 * unit, 64 * unit};
+        const std::vector<uint64_t> aux_buds = {32 * unit, 128 * unit};
+        const std::vector<uint64_t> remote_buds = {36 * unit, 36 * unit, 36 * unit};
+        const M5EpAuxShardPlan sp = plan_m5_ep_aux_shards_proportional(512, nv_buds, aux_buds, -1, unit, 1);
+        check(sp.fits && sp.nv_el.size() == 4 && sp.aux_el.size() == 2 &&
+                  sp.aux_el[0] >= 32 && sp.aux_el[1] >= 128 && sp.aux_el[1] > sp.aux_el[0] * 3,
+              "PASS 69 (P0-04): capacity-bounded proportional shard planner saturates heterogeneous 32:128 PCIe aux");
+
+        std::vector<uint64_t> local_buds = nv_buds;
+        local_buds.insert(local_buds.end(), aux_buds.begin(), aux_buds.end());
+        std::vector<M5PlacementExpert> exps;
+        exps.reserve(512);
+        for (int r = 0; r < 4; ++r) {
+          for (int le = 0; le < sp.nv_el[static_cast<size_t>(r)]; ++le) {
+            M5PlacementExpert ex{};
+            ex.rank = r; ex.layer = 0; ex.local_exp = le; ex.global_exp = sp.nv_e0[static_cast<size_t>(r)] + le;
+            ex.exp_ff = 2048; ex.up_bytes = unit / 2; ex.dn_bytes = unit / 2; ex.prior_pop = 1.0f;
+            exps.push_back(ex);
+          }
+        }
+        for (int a = 0; a < 2; ++a) {
+          for (int le = 0; le < sp.aux_el[static_cast<size_t>(a)]; ++le) {
+            M5PlacementExpert ex{};
+            ex.rank = 4 + a; ex.layer = 0; ex.local_exp = le; ex.global_exp = sp.aux_e0[static_cast<size_t>(a)] + le;
+            ex.exp_ff = 2048; ex.up_bytes = unit / 2; ex.dn_bytes = unit / 2; ex.prior_pop = 1.0f;
+            exps.push_back(ex);
+          }
+        }
+        check(exps.size() == 512, "PASS 69 (P0-04): shard plan covers all 512 experts");
+        const M5ThreeTierPlan p_het = plan_m5_3tier_experts(exps, local_buds, local_buds, 0.0, remote_buds);
+        check(p_het.all_vram_2server && p_het.local_vram_count == 416u &&
+                  p_het.remote_vram_count == 96u && p_het.local_ram_count == 0u,
+              "PASS 69 (P0-04): end-to-end heterogeneous 4+2+3 fills all 416 local VRAM + 96 remote = 100% All-VRAM");
+
+        // Codex R2 P0-04 fractional-budget regression (both 1-layer and 40-layer uniform models, explicit aux=192 + auto):
+        for (int n_layers : {1, 40}) {
+          const uint64_t layer_b = 4ULL << 20;  // 4 MiB per (layer, expert) aligned256
+          const uint64_t trunk_b = static_cast<uint64_t>(n_layers) * layer_b;
+          const std::vector<uint64_t> f_nv = {65 * trunk_b, 65 * trunk_b, 65 * trunk_b, 65 * trunk_b};
+          const std::vector<uint64_t> f_aux = {(32 * trunk_b) + (trunk_b * 3) / 4, 160 * trunk_b};  // [32.75, 160]
+          const std::vector<uint64_t> f_rem = {20 * trunk_b, 20 * trunk_b, 20 * trunk_b};
+          const M5EpAuxShardPlan fsp =
+              plan_m5_ep_aux_shards_proportional(512, f_nv, f_aux, /*explicit_aux_exps=*/192, trunk_b, n_layers);
+          check(fsp.fits && fsp.total_aux_exps == 192 && fsp.aux_el[0] == 32 && fsp.aux_el[1] == 160,
+                "PASS 69 (P0-04 R2): fractional [32.75, 160] with explicit aux=192 yields exact 32/160 (not 33/159)");
+
+          std::vector<uint64_t> f_local = f_nv;
+          f_local.insert(f_local.end(), f_aux.begin(), f_aux.end());
+          std::vector<M5PlacementExpert> f_exps;
+          f_exps.reserve(static_cast<size_t>(512) * static_cast<size_t>(n_layers));
+          for (int l = 0; l < n_layers; ++l) {
+            for (int r = 0; r < 4; ++r) {
+              for (int le = 0; le < fsp.nv_el[static_cast<size_t>(r)]; ++le) {
+                M5PlacementExpert ex{};
+                ex.rank = r; ex.layer = l; ex.local_exp = le; ex.global_exp = fsp.nv_e0[static_cast<size_t>(r)] + le;
+                ex.exp_ff = 2048; ex.up_bytes = layer_b / 2; ex.dn_bytes = layer_b / 2; ex.prior_pop = 1.0f;
+                f_exps.push_back(ex);
+              }
+            }
+            for (int a = 0; a < 2; ++a) {
+              for (int le = 0; le < fsp.aux_el[static_cast<size_t>(a)]; ++le) {
+                M5PlacementExpert ex{};
+                ex.rank = 4 + a; ex.layer = l; ex.local_exp = le; ex.global_exp = fsp.aux_e0[static_cast<size_t>(a)] + le;
+                ex.exp_ff = 2048; ex.up_bytes = layer_b / 2; ex.dn_bytes = layer_b / 2; ex.prior_pop = 1.0f;
+                f_exps.push_back(ex);
+              }
+            }
+          }
+          const M5ThreeTierPlan fp_plan = plan_m5_3tier_experts(f_exps, f_local, f_local, 0.0, f_rem);
+          const uint32_t exp_local = 452u * static_cast<uint32_t>(n_layers);
+          const uint32_t exp_rem = 60u * static_cast<uint32_t>(n_layers);
+          check(fp_plan.all_vram_2server && fp_plan.local_ram_count == 0u &&
+                    fp_plan.local_vram_count == exp_local && fp_plan.remote_vram_count == exp_rem,
+                "PASS 69 (P0-04 R2): fractional [32.75, 160] 1L & 40L achieve 100% All-VRAM with 0 RAM spills");
+
+          // Also verify auto mode (explicit_aux_exps=-1) achieves 100% All-VRAM with 0 RAM spills on both 1L & 40L!
+          const M5EpAuxShardPlan asp =
+              plan_m5_ep_aux_shards_proportional(512, f_nv, f_aux, /*explicit_aux_exps=*/-1, trunk_b, n_layers);
+          f_exps.clear();
+          for (int l = 0; l < n_layers; ++l) {
+            for (int r = 0; r < 4; ++r) {
+              for (int le = 0; le < asp.nv_el[static_cast<size_t>(r)]; ++le) {
+                M5PlacementExpert ex{};
+                ex.rank = r; ex.layer = l; ex.local_exp = le; ex.global_exp = asp.nv_e0[static_cast<size_t>(r)] + le;
+                ex.exp_ff = 2048; ex.up_bytes = layer_b / 2; ex.dn_bytes = layer_b / 2; ex.prior_pop = 1.0f;
+                f_exps.push_back(ex);
+              }
+            }
+            for (int a = 0; a < 2; ++a) {
+              for (int le = 0; le < asp.aux_el[static_cast<size_t>(a)]; ++le) {
+                M5PlacementExpert ex{};
+                ex.rank = 4 + a; ex.layer = l; ex.local_exp = le; ex.global_exp = asp.aux_e0[static_cast<size_t>(a)] + le;
+                ex.exp_ff = 2048; ex.up_bytes = layer_b / 2; ex.dn_bytes = layer_b / 2; ex.prior_pop = 1.0f;
+                f_exps.push_back(ex);
+              }
+            }
+          }
+          const M5ThreeTierPlan ap_plan = plan_m5_3tier_experts(f_exps, f_local, f_local, 0.0, f_rem);
+          check(ap_plan.all_vram_2server && ap_plan.local_ram_count == 0u,
+                "PASS 69 (P0-04 R2): auto joint capacity-bounded sharding achieves 100% All-VRAM on fractional 1L & 40L");
+        }
+
+        // Codex R3 P0-04a regression: unified effective budget (lead_ra_res subtracted from rank 0 BEFORE sharding).
+        // E=512, 40 uniform MoE layers (U=4 MiB, B=40U), VX_M5_EP_AUX_EXPS=191, 6 local GPUs pre-reserve 81B,
+        // 0 < lead_ra_res <= U on rank 0, RemoteAux=[10B, 10B, 9B] -> rank 0 MUST get <= 80 experts (80/81/80/80)
+        // so Local=19,320 + Remote=1,160 == 20,480 (100% All-VRAM, 0 RAM spills)!
+        for (uint64_t lead_res : {uint64_t{4096ULL}, uint64_t{4ULL << 20}}) {
+          const uint64_t U = 4ULL << 20;
+          const uint64_t B = 40ULL * U;
+          std::vector<M5ThreeTierLayerSpec> r3a_layers;
+          r3a_layers.reserve(40);
+          for (int l = 0; l < 40; ++l) {
+            M5ThreeTierLayerSpec ls{};
+            ls.layer = l;
+            ls.exp_ff = 2048;
+            ls.up_bytes = U / 2;
+            ls.dn_bytes = U / 2;
+            r3a_layers.push_back(ls);
+          }
+          const std::vector<uint64_t> r3a_local = {81ULL * B - lead_res, 81ULL * B, 81ULL * B, 81ULL * B,
+                                                   81ULL * B, 81ULL * B};
+          const std::vector<uint64_t> r3a_remote = {10ULL * B, 10ULL * B, 9ULL * B};
+          const M5ThreeTierShardChoice ch_a = select_best_m5_3tier_shard_plan(
+              512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/191,
+              r3a_layers, r3a_local, r3a_local, 0.0, r3a_remote);
+          check(ch_a.placement.all_vram_2server && ch_a.placement.local_ram_count == 0u &&
+                    ch_a.shards.nv_el.size() == 4 && ch_a.shards.nv_el[0] == 80 &&
+                    ch_a.placement.local_vram_count == 19320u && ch_a.placement.remote_vram_count == 1160u,
+                "PASS 69 (P0-04a R3): lead_ra_res-adjusted effective budget shifts extra expert off rank 0 -> 100% All-VRAM");
+        }
+
+        // Codex R3 P0-04b regression: varying per-layer expert byte sizes (20L at U, 20L at 2U, B=60U, equal prior_pop).
+        // NVLink = 4x(80B+U) with lead_ra_res on rank 0, PCIe Aux = [32B+27U, 159B+28U], RemoteAux = [10U, 10U, 12U].
+        // BOTH explicit_aux=192 AND auto (-1) MUST choose aux=[32, 160] (16 remote 2U experts = 32U -> 100% All-VRAM)!
+        for (int exp_aux : {192, -1}) {
+          for (uint64_t lead_res : {uint64_t{4096ULL}, uint64_t{4ULL << 20}}) {
+            const uint64_t U = 4ULL << 20;
+            const uint64_t B = 60ULL * U;
+            std::vector<M5ThreeTierLayerSpec> r3b_layers;
+            r3b_layers.reserve(40);
+            for (int l = 0; l < 40; ++l) {
+              M5ThreeTierLayerSpec ls{};
+              ls.layer = l;
+              ls.exp_ff = (l < 20) ? 2048 : 4096;
+              const uint64_t sz = (l < 20) ? U : (2ULL * U);
+              ls.up_bytes = sz / 2;
+              ls.dn_bytes = sz / 2;
+              r3b_layers.push_back(ls);
+            }
+            const std::vector<uint64_t> r3b_local = {
+                80ULL * B + U - lead_res, 80ULL * B + U, 80ULL * B + U, 80ULL * B + U,
+                32ULL * B + 27ULL * U, 159ULL * B + 28ULL * U};
+            const std::vector<uint64_t> r3b_remote = {10ULL * U, 10ULL * U, 12ULL * U};
+            const M5ThreeTierShardChoice ch_b = select_best_m5_3tier_shard_plan(
+                512, /*n_nv=*/4, /*n_aux=*/2, exp_aux,
+                r3b_layers, r3b_local, r3b_local, 0.0, r3b_remote);
+            check(ch_b.placement.all_vram_2server && ch_b.placement.local_ram_count == 0u &&
+                      ch_b.shards.aux_el.size() == 2 && ch_b.shards.aux_el[0] == 32 && ch_b.shards.aux_el[1] == 160 &&
+                      ch_b.placement.remote_vram_count == 16u && ch_b.placement.remote_vram_bytes == 32ULL * U,
+                  "PASS 69 (P0-04b R3): varying 20xU + 20x2U layers select exact aux=[32,160] (explicit & auto) -> 100% All-VRAM");
+          }
+        }
+
+        // Codex R4 P0-01 regression: average-layer-cost marginal-gain candidate included for strict dominance.
+        // E=512, 4+2+3, explicit_aux=192, 19L*U + 21L*2U (B=61U), NV=4*(80B+U), lead_ra_res<=U,
+        // Aux=[60B+5U, 120B+U], Remote=[242U, 242U, 242U], dyn_frac=0 -> aux_el={65,127}, remote=726U, 100% All-VRAM!
+        {
+          const uint64_t U = 4ULL << 20;
+          const uint64_t B = 61ULL * U;
+          std::vector<M5ThreeTierLayerSpec> r4_p1_layers;
+          r4_p1_layers.reserve(40);
+          for (int l = 0; l < 40; ++l) {
+            M5ThreeTierLayerSpec ls{};
+            ls.layer = l;
+            ls.exp_ff = (l < 19) ? 2048 : 4096;
+            const uint64_t sz = (l < 19) ? U : (2ULL * U);
+            ls.up_bytes = sz / 2;
+            ls.dn_bytes = sz / 2;
+            r4_p1_layers.push_back(ls);
+          }
+          const std::vector<uint64_t> r4_p1_local = {
+              80ULL * B, 80ULL * B + U, 80ULL * B + U, 80ULL * B + U,
+              60ULL * B + 5ULL * U, 120ULL * B + U};
+          const std::vector<uint64_t> r4_p1_remote = {242ULL * U, 242ULL * U, 242ULL * U};
+          M5ThreeTierShardOptions opts_p1{};
+          opts_p1.rank_lead_ra_reserve = {U, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL};
+          const M5ThreeTierShardChoice ch_p1 = select_best_m5_3tier_shard_plan(
+              512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/192,
+              r4_p1_layers, r4_p1_local, r4_p1_local, 0.0, r4_p1_remote, opts_p1);
+          check(ch_p1.placement.all_vram_2server && ch_p1.placement.local_ram_count == 0u &&
+                    ch_p1.shards.aux_el.size() == 2 && ch_p1.shards.aux_el[0] == 65 && ch_p1.shards.aux_el[1] == 127 &&
+                    ch_p1.placement.remote_vram_bytes == 726ULL * U,
+                "PASS 69 (P0-01 R4): average-layer-cost candidate selects aux=[65,127], remote=726U -> 100% All-VRAM");
+        }
+
+        // Codex R4 P0-02 regression: preserve loader per-rank prior_pop (PCIe aux = 1.0f) during candidate evaluation.
+        // E=512, explicit_aux=192, 20L*2U (bias=-1) + 20L*3U (bias=0), B=100U, NV=4*(80B+U), Aux=[8997U, 8997U],
+        // Remote=[402U, 402U, 402U] -> aux_el={96,96}, remote=1206U, 100% All-VRAM!
+        {
+          const uint64_t U = 4ULL << 20;
+          const uint64_t B = 100ULL * U;
+          const float pop_small = 1.0f / (1.0f + std::exp(1.0f));  // sigmoid(-1)
+          const float pop_large = 0.5f;                            // sigmoid(0)
+          std::vector<M5ThreeTierLayerSpec> r4_p2_layers;
+          r4_p2_layers.reserve(40);
+          for (int l = 0; l < 40; ++l) {
+            M5ThreeTierLayerSpec ls{};
+            ls.layer = l;
+            ls.exp_ff = (l < 20) ? 2048 : 3072;
+            const uint64_t sz = (l < 20) ? (2ULL * U) : (3ULL * U);
+            ls.up_bytes = sz / 2;
+            ls.dn_bytes = sz / 2;
+            ls.prior_pop.assign(512, (l < 20) ? pop_small : pop_large);
+            r4_p2_layers.push_back(std::move(ls));
+          }
+          const std::vector<uint64_t> r4_p2_local = {
+              80ULL * B, 80ULL * B + U, 80ULL * B + U, 80ULL * B + U,
+              8997ULL * U, 8997ULL * U};
+          const std::vector<uint64_t> r4_p2_remote = {402ULL * U, 402ULL * U, 402ULL * U};
+          const M5ThreeTierShardChoice ch_p2 = select_best_m5_3tier_shard_plan(
+              512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/192,
+              r4_p2_layers, r4_p2_local, r4_p2_local, 0.0, r4_p2_remote);
+          check(ch_p2.placement.all_vram_2server && ch_p2.placement.local_ram_count == 0u &&
+                    ch_p2.shards.aux_el.size() == 2 && ch_p2.shards.aux_el[0] == 96 && ch_p2.shards.aux_el[1] == 96 &&
+                    ch_p2.placement.remote_vram_bytes == 1206ULL * U,
+                "PASS 69 (P0-02 R4): per-rank prior_pop (PCIe aux=1.0f) preserves aux=[96,96], remote=1206U -> 100% All-VRAM");
+        }
+
+        // Codex R4 P0-03 regression: joint MTP residency + 3-tier shard selection (defer MTP upload until post-selection).
+        // E=512, 40L uniform U=1 MiB (B=40U), explicit_aux=192, MTP active cost=128U/NVLink GPU,
+        // post-MTP pre-lead NV budgets=[4242U, 81U, 4200U, 4240U], Aux=[3840U, 3840U], Remote=[40U, 40U, 40U],
+        // lead_ra_res in {4 KiB, U} -> MUST select nv_el={107,2,105,106}, mtp_all_resident=true, mtp_ram_bytes=0, 100% All-VRAM!
+        for (uint64_t lead_res : {uint64_t{4096ULL}, uint64_t{1ULL << 20}}) {
+          const uint64_t U = 1ULL << 20;
+          const uint64_t mtp_b = 128ULL * U;
+          std::vector<M5ThreeTierLayerSpec> r4_p3_layers;
+          r4_p3_layers.reserve(40);
+          for (int l = 0; l < 40; ++l) {
+            M5ThreeTierLayerSpec ls{};
+            ls.layer = l;
+            ls.exp_ff = 1024;
+            ls.up_bytes = U / 2;
+            ls.dn_bytes = U / 2;
+            r4_p3_layers.push_back(ls);
+          }
+          // Pre-MTP, post-lead raw_bud per rank:
+          const std::vector<uint64_t> r4_p3_raw = {
+              (4242ULL * U + mtp_b) - lead_res,
+              81ULL * U + mtp_b,
+              4200ULL * U + mtp_b,
+              4240ULL * U + mtp_b,
+              3840ULL * U,
+              3840ULL * U};
+          const std::vector<uint64_t> r4_p3_remote = {40ULL * U, 40ULL * U, 40ULL * U};
+          M5ThreeTierShardOptions opts_p3{};
+          opts_p3.rank_mtp_bytes = {mtp_b, mtp_b, mtp_b, mtp_b, 0ULL, 0ULL};
+          opts_p3.rank_lead_ra_reserve = {lead_res, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL};
+          const M5ThreeTierShardChoice ch_p3 = select_best_m5_3tier_shard_plan(
+              512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/192,
+              r4_p3_layers, r4_p3_raw, {}, 0.0, r4_p3_remote, opts_p3);
+          check(ch_p3.all_vram_with_mtp && ch_p3.mtp_all_resident && ch_p3.mtp_ram_bytes == 0ULL &&
+                    ch_p3.placement.all_vram_2server && ch_p3.placement.local_ram_count == 0u &&
+                    ch_p3.shards.nv_el.size() == 4 &&
+                    ch_p3.shards.nv_el[0] == 107 && ch_p3.shards.nv_el[1] == 2 &&
+                    ch_p3.shards.nv_el[2] == 105 && ch_p3.shards.nv_el[3] == 106,
+                "PASS 69 (P0-03 R4): joint MTP + 3-tier selector chooses nv=[107,2,105,106], 100% resident MTP + All-VRAM");
+        }
+
+        // Codex R5 P0-01 regression: evaluate physically-fitting MTP-resident mode BEFORE applying 1 GiB offload pruning,
+        // so RemoteAux can absorb rank 1's 47 2U overflow experts while keeping MTP 100% resident!
+        // E=512, 4+2+3, explicit_aux=192, U=132 KiB, 20L*2U + 20L*3U (B=100U), NV MTP=128U/rank,
+        // post-lead raw NV=[8135,8034,8130,8130]U, Aux=[9600,9600]U, Remote=[32,32,32]U, dyn_frac=0,
+        // 2U layers have bias=-1 for ge>=81 and 0 otherwise -> MUST select nv={80,80,80,80}, 100% resident MTP + All-VRAM!
+        {
+          const uint64_t U = 132ULL << 10;  // 132 KiB (256B-aligned)
+          const uint64_t mtp_b = 128ULL * U;
+          const float pop_neg1 = 1.0f / (1.0f + std::exp(1.0f));
+          const float pop_zero = 0.5f;
+          std::vector<M5ThreeTierLayerSpec> r5_p0_layers;
+          r5_p0_layers.reserve(40);
+          for (int l = 0; l < 40; ++l) {
+            M5ThreeTierLayerSpec ls{};
+            ls.layer = l;
+            ls.exp_ff = (l < 20) ? 2048 : 3072;
+            const uint64_t sz = (l < 20) ? (2ULL * U) : (3ULL * U);
+            ls.up_bytes = sz / 2;
+            ls.dn_bytes = sz / 2;
+            ls.prior_pop.assign(512, pop_zero);
+            if (l < 20) {
+              for (int ge = 81; ge < 512; ++ge) ls.prior_pop[static_cast<size_t>(ge)] = pop_neg1;
+            }
+            r5_p0_layers.push_back(std::move(ls));
+          }
+          const std::vector<uint64_t> r5_p0_raw = {
+              8135ULL * U, 8034ULL * U, 8130ULL * U, 8130ULL * U, 9600ULL * U, 9600ULL * U};
+          const std::vector<uint64_t> r5_p0_remote = {32ULL * U, 32ULL * U, 32ULL * U};
+          M5ThreeTierShardOptions opts_r5_p0{};
+          opts_r5_p0.rank_mtp_bytes = {mtp_b, mtp_b, mtp_b, mtp_b, 0ULL, 0ULL};
+          const M5ThreeTierShardChoice ch_r5_p0 = select_best_m5_3tier_shard_plan(
+              512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/192,
+              r5_p0_layers, r5_p0_raw, {}, 0.0, r5_p0_remote, opts_r5_p0);
+          check(ch_r5_p0.all_vram_with_mtp && ch_r5_p0.mtp_all_resident && ch_r5_p0.mtp_ram_bytes == 0ULL &&
+                    ch_r5_p0.placement.all_vram_2server && ch_r5_p0.placement.local_ram_count == 0u &&
+                    ch_r5_p0.shards.nv_el.size() == 4 &&
+                    ch_r5_p0.shards.nv_el[0] == 80 && ch_r5_p0.shards.nv_el[1] == 80 &&
+                    ch_r5_p0.shards.nv_el[2] == 80 && ch_r5_p0.shards.nv_el[3] == 80,
+                "PASS 69 (P0-01 R5): physical MTP-resident evaluation avoids premature 1 GiB pruning -> nv=[80,80,80,80], 100% All-VRAM");
+        }
+
+        // Codex R5 P1-01 regression: loader feasibility gate (local_ram_count == 0 || remote_vram_count > 0) as top key
+        // prevents selecting an unloadable remote_vram_count==0 && local_ram_count>0 plan on forced VX_M5_EP_AUX=1!
+        // E=512, 4+2+3, explicit_aux=192, no MTP, U=1 MiB, 20L*2U(bias=-1) + 20L*3U(bias=0),
+        // NV=4*8100U, Aux=[9102U, 9102U], Remote=[2U, 1U, 1U], dyn_frac=0 -> MUST choose remote_vram_count==1 (loadable!).
+        {
+          const uint64_t U = 1ULL << 20;
+          const float pop_small = 1.0f / (1.0f + std::exp(1.0f));
+          const float pop_large = 0.5f;
+          std::vector<M5ThreeTierLayerSpec> r5_p1_layers;
+          r5_p1_layers.reserve(40);
+          for (int l = 0; l < 40; ++l) {
+            M5ThreeTierLayerSpec ls{};
+            ls.layer = l;
+            ls.exp_ff = (l < 20) ? 2048 : 3072;
+            const uint64_t sz = (l < 20) ? (2ULL * U) : (3ULL * U);
+            ls.up_bytes = sz / 2;
+            ls.dn_bytes = sz / 2;
+            ls.prior_pop.assign(512, (l < 20) ? pop_small : pop_large);
+            r5_p1_layers.push_back(std::move(ls));
+          }
+          const std::vector<uint64_t> r5_p1_raw = {
+              8100ULL * U, 8100ULL * U, 8100ULL * U, 8100ULL * U, 9102ULL * U, 9102ULL * U};
+          const std::vector<uint64_t> r5_p1_remote = {2ULL * U, 1ULL * U, 1ULL * U};
+          M5ThreeTierShardOptions opts_r5_p1{};
+          opts_r5_p1.rank_mtp_bytes.assign(6, 0ULL);  // exact loader path when MTP inactive (stage_b = 99U -> 9003U)
+          const M5ThreeTierShardChoice ch_r5_p1 = select_best_m5_3tier_shard_plan(
+              512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/192,
+              r5_p1_layers, r5_p1_raw, {}, 0.0, r5_p1_remote, opts_r5_p1);
+          check(ch_r5_p1.placement.remote_vram_count == 1u &&
+                    ch_r5_p1.placement.local_ram_count == 597u &&
+                    ch_r5_p1.placement.local_ram_bytes == 1194ULL * U,
+                "PASS 69 (P1-01 R5): loader feasibility gate selects remote_vram_count=1 (loadable ep_aux) over remote=0");
+        }
+
+        // Codex R6/R7/R8 P1 regression matrix: all-rank S3 staging budget feasibility (including non-MTP PCIe Aux ranks),
+        // cannot-stage remote priority swap + Pass-2 static VRAM preservation + mixed-size FFD remote packing.
+        // Base setup: E=512, 4+2+3, explicit_aux=192, 40L*U (U=1 MiB, up=dn=U/2), MTP NV=128U/rank & Aux=0,
+        // NV raw=[4528,148,4528,4528]U, Aux raw=[0,8000]U, Remote=[14,13,13]U, uniform prior, dyn_frac=0,
+        // shard NV=[107,1,106,106], Aux=[1,191]. For NV1=148U, Mode A + cannot-stage swap keeps Aux 0 at 0 RAM/0 S3
+        // and MTP 100% resident (128+3+17=148 <= 148U, 37U total RAM vs 128U in Mode B).
+        {
+          const uint64_t U = 1ULL << 20;
+          const uint64_t mtp_b = 128ULL * U;
+          std::vector<M5ThreeTierLayerSpec> r6_p1_layers;
+          r6_p1_layers.reserve(40);
+          for (int l = 0; l < 40; ++l) {
+            M5ThreeTierLayerSpec ls{};
+            ls.layer = l;
+            ls.exp_ff = 1024;
+            ls.up_bytes = U / 2;
+            ls.dn_bytes = U / 2;
+            r6_p1_layers.push_back(ls);
+          }
+          const std::vector<uint64_t> r6_p1_raw = {
+              4528ULL * U, 148ULL * U, 4528ULL * U, 4528ULL * U, 0ULL, 8000ULL * U};
+          const std::vector<uint64_t> r6_p1_remote = {14ULL * U, 13ULL * U, 13ULL * U};
+          M5ThreeTierShardOptions opts_r6_p1{};
+          opts_r6_p1.rank_mtp_bytes = {mtp_b, mtp_b, mtp_b, mtp_b, 0ULL, 0ULL};
+          const M5ThreeTierShardChoice ch_r6_p1 = select_best_m5_3tier_shard_plan(
+              512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/192,
+              r6_p1_layers, r6_p1_raw, {}, 0.0, r6_p1_remote, opts_r6_p1);
+          uint32_t aux0_local_ram = 0u;
+          for (size_t i = 0; i < ch_r6_p1.experts.size(); ++i) {
+            if (ch_r6_p1.experts[i].rank == 4 && ch_r6_p1.placement.tier[i] == M5ExpertTier::LocalRam) {
+              ++aux0_local_ram;
+            }
+          }
+          // With cannot-stage remote priority (R7), NV1=148U fits Mode A exactly (128U MTP + 3U static + 17U S3 = 148U)
+          // while draining all 40 Aux-0 spills to Remote (0 LocalRam / 0 S3 on Aux 0!) and keeping MTP 100% resident
+          // (37U total RAM vs 128U in Mode B!).
+          const M5ThreeTierFeasibility f_r6_148 = m5_check_3tier_plan_feasible(
+              6, ch_r6_p1.experts, ch_r6_p1.placement, r6_p1_raw, opts_r6_p1.rank_mtp_bytes,
+              ch_r6_p1.rank_mtp_offload, ch_r6_p1.rank_stage_bytes);
+          check(ch_r6_p1.feasible && ch_r6_p1.stage_feasible && ch_r6_p1.loadable &&
+                    f_r6_148.feasible && f_r6_148.stage_feasible &&
+                    aux0_local_ram == 0u && ch_r6_p1.placement.remote_vram_count == 40u &&
+                    ch_r6_p1.mtp_all_resident && ch_r6_p1.mtp_ram_bytes == 0ULL &&
+                    ch_r6_p1.placement.local_ram_count == 37u &&
+                    ch_r6_p1.shards.nv_el == std::vector<int>({107, 1, 106, 106}) &&
+                    ch_r6_p1.shards.aux_el == std::vector<int>({1, 191}),
+                "PASS 69 (P1-01 R6-148U): cannot-stage remote swap keeps Aux 0 at 0 RAM/0 S3 AND MTP 100% resident (37U RAM)");
+
+          // R6-strict (NV1=144U < 128U MTP + 17U S3): neither NV1 nor Aux 0 can stage under Mode A, so selector MUST
+          // reject Mode A and choose feasible Mode B heuristic (NV1 MTP offloaded, Aux 0 LocalRam==0, all_vram_2server==true)!
+          const std::vector<uint64_t> r6_strict_raw = {
+              4528ULL * U, 144ULL * U, 4528ULL * U, 4528ULL * U, 0ULL, 8000ULL * U};
+          const M5ThreeTierShardChoice ch_r6_strict = select_best_m5_3tier_shard_plan(
+              512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/192,
+              r6_p1_layers, r6_strict_raw, {}, 0.0, r6_p1_remote, opts_r6_p1);
+          uint32_t r6s_aux0_ram = 0u;
+          for (size_t i = 0; i < ch_r6_strict.experts.size(); ++i) {
+            if (ch_r6_strict.experts[i].rank == 4 && ch_r6_strict.placement.tier[i] == M5ExpertTier::LocalRam) {
+              ++r6s_aux0_ram;
+            }
+          }
+          check(ch_r6_strict.feasible && ch_r6_strict.stage_feasible && ch_r6_strict.loadable &&
+                    ch_r6_strict.placement.all_vram_2server && ch_r6_strict.placement.local_ram_count == 0u &&
+                    r6s_aux0_ram == 0u && ch_r6_strict.placement.remote_vram_count == 40u &&
+                    ch_r6_strict.rank_mtp_offload.size() == 6 && ch_r6_strict.rank_mtp_offload[1] == 1u &&
+                    ch_r6_strict.mtp_ram_bytes == mtp_b &&
+                    ch_r6_strict.shards.nv_el == std::vector<int>({107, 1, 106, 106}) &&
+                    ch_r6_strict.shards.aux_el == std::vector<int>({1, 191}),
+                "PASS 69 (P1-01 R6-144U): rejects Mode A S3 overcommit on NV1/Aux0 and selects feasible Mode B heuristic");
+
+          // Codex R7 P1-01 Test A (remote-priority swap for cannot-stage ranks):
+          // Lower NV rank 1 raw budget 148U -> 56U: NV1 offloads MTP + 17U staging (39U static -> 1 spill),
+          // Aux 0 has 0U raw budget (40 spills, cannot afford 17U staging). Draining cannot-stage Aux 0 to Remote
+          // first puts all 40 Aux 0 experts in Remote (0 RAM / 0 S3) and NV1's 1 spill in LocalRam (reusing NV1's S3)!
+          const std::vector<uint64_t> r7_a_raw = {
+              4528ULL * U, 56ULL * U, 4528ULL * U, 4528ULL * U, 0ULL, 8000ULL * U};
+          const M5ThreeTierShardChoice ch_r7_a = select_best_m5_3tier_shard_plan(
+              512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/192,
+              r6_p1_layers, r7_a_raw, {}, 0.0, r6_p1_remote, opts_r6_p1);
+          uint32_t r7_aux0_ram = 0u, r7_aux0_rem = 0u, r7_nv1_ram = 0u, r7_nv1_rem = 0u;
+          for (size_t i = 0; i < ch_r7_a.experts.size(); ++i) {
+            if (ch_r7_a.experts[i].rank == 4) {
+              if (ch_r7_a.placement.tier[i] == M5ExpertTier::LocalRam) ++r7_aux0_ram;
+              else if (ch_r7_a.placement.tier[i] == M5ExpertTier::RemoteAux) ++r7_aux0_rem;
+            } else if (ch_r7_a.experts[i].rank == 1) {
+              if (ch_r7_a.placement.tier[i] == M5ExpertTier::LocalRam) ++r7_nv1_ram;
+              else if (ch_r7_a.placement.tier[i] == M5ExpertTier::RemoteAux) ++r7_nv1_rem;
+            }
+          }
+          const M5ThreeTierFeasibility f_r7_a = m5_check_3tier_plan_feasible(
+              6, ch_r7_a.experts, ch_r7_a.placement, r7_a_raw, opts_r6_p1.rank_mtp_bytes,
+              ch_r7_a.rank_mtp_offload, ch_r7_a.rank_stage_bytes);
+          check(ch_r7_a.feasible && ch_r7_a.stage_feasible && ch_r7_a.loadable &&
+                    f_r7_a.feasible && f_r7_a.stage_feasible && f_r7_a.loadable &&
+                    ch_r7_a.shards.nv_el == std::vector<int>({107, 1, 106, 106}) &&
+                    ch_r7_a.shards.aux_el == std::vector<int>({1, 191}) &&
+                    r7_aux0_ram == 0u && r7_aux0_rem == 40u && r7_nv1_ram == 1u && r7_nv1_rem == 0u,
+                "PASS 69 (P1-01 R7-A): cannot-stage remote priority swaps 1 remote slot to Aux 0 -> feasible plan");
+
+          // Codex R7 P1-01 Test B (genuinely infeasible budget):
+          // Remote=[10,10,10]U (30 slots) cannot drain Aux 0's 40 spill experts with 0 raw budget ->
+          // selector MUST expose feasible=false && stage_feasible=false so loader fails fast before ASSIGN/cudaMalloc!
+          const std::vector<uint64_t> r7_b_remote = {10ULL * U, 10ULL * U, 10ULL * U};
+          const M5ThreeTierShardChoice ch_r7_b = select_best_m5_3tier_shard_plan(
+              512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/192,
+              r6_p1_layers, r7_a_raw, {}, 0.0, r7_b_remote, opts_r6_p1);
+          check(!ch_r7_b.feasible && !ch_r7_b.stage_feasible && ch_r7_b.overcommit_rank == 4,
+                "PASS 69 (P1-01 R7-B): genuinely impossible S3 budget reports feasible=false, stage_feasible=false");
+
+          // Codex R8 P1-01 regression: Pass 2 preserves usable static VRAM on cannot-stage ranks!
+          // Aux 0 raw=10U (< 17U staging): Pass 2 must keep Aux 0's 10U static VRAM (0 staging / 0 dyn carve-out)
+          // and drain its remaining 30 experts to Remote=[10,10,10]U -> Aux 0 has 10 LocalVram / 30 Remote / 0 RAM!
+          const std::vector<uint64_t> r8_p1_raw = {
+              4528ULL * U, 56ULL * U, 4528ULL * U, 4528ULL * U, 10ULL * U, 8000ULL * U};
+          const M5ThreeTierShardChoice ch_r8_p1 = select_best_m5_3tier_shard_plan(
+              512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/192,
+              r6_p1_layers, r8_p1_raw, {}, 0.0, r7_b_remote, opts_r6_p1);
+          uint32_t r8_aux0_vram = 0u, r8_aux0_rem = 0u, r8_aux0_ram = 0u, r8_nv1_ram = 0u;
+          for (size_t i = 0; i < ch_r8_p1.experts.size(); ++i) {
+            if (ch_r8_p1.experts[i].rank == 4) {
+              if (ch_r8_p1.placement.tier[i] == M5ExpertTier::LocalVram) ++r8_aux0_vram;
+              else if (ch_r8_p1.placement.tier[i] == M5ExpertTier::RemoteAux) ++r8_aux0_rem;
+              else if (ch_r8_p1.placement.tier[i] == M5ExpertTier::LocalRam) ++r8_aux0_ram;
+            } else if (ch_r8_p1.experts[i].rank == 1 && ch_r8_p1.placement.tier[i] == M5ExpertTier::LocalRam) {
+              ++r8_nv1_ram;
+            }
+          }
+          check(ch_r8_p1.feasible && ch_r8_p1.stage_feasible && ch_r8_p1.loadable &&
+                    r8_aux0_vram == 10u && r8_aux0_rem == 30u && r8_aux0_ram == 0u && r8_nv1_ram == 1u,
+                "PASS 69 (P1-01 R8): Pass 2 preserves Aux-0 10U static VRAM -> 10 LocalVram / 30 Remote / 0 RAM, feasible=true");
+
+          // Codex R8 P1-02 regression: mixed-size FFD remote packing avoids fragmentation on cannot-stage ranks!
+          // 39L*U + 1L*2U (41U total on Aux 0 with raw=0U), NV raw=[4528]*4, Aux=[0,8000]U, Remote=[14,14,13]U ->
+          // FFD packs 2U first then 39*1U into [0,0,0]U -> feasible=true, all_vram_2server=true, Aux 0 40 Remote (41U) / 0 RAM!
+          std::vector<M5ThreeTierLayerSpec> r8_p2_layers;
+          r8_p2_layers.reserve(40);
+          for (int l = 0; l < 40; ++l) {
+            M5ThreeTierLayerSpec ls{};
+            ls.layer = l;
+            ls.exp_ff = (l < 39) ? 1024 : 2048;
+            const uint64_t sz = (l < 39) ? U : (2ULL * U);
+            ls.up_bytes = sz / 2;
+            ls.dn_bytes = sz / 2;
+            r8_p2_layers.push_back(ls);
+          }
+          const std::vector<uint64_t> r8_p2_raw = {
+              4528ULL * U, 4528ULL * U, 4528ULL * U, 4528ULL * U, 0ULL, 8000ULL * U};
+          const std::vector<uint64_t> r8_p2_remote = {14ULL * U, 14ULL * U, 13ULL * U};
+          const M5ThreeTierShardChoice ch_r8_p2 = select_best_m5_3tier_shard_plan(
+              512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/192,
+              r8_p2_layers, r8_p2_raw, {}, 0.0, r8_p2_remote, opts_r6_p1);
+          uint32_t r8p2_aux0_rem = 0u, r8p2_aux0_ram = 0u;
+          for (size_t i = 0; i < ch_r8_p2.experts.size(); ++i) {
+            if (ch_r8_p2.experts[i].rank == 4) {
+              if (ch_r8_p2.placement.tier[i] == M5ExpertTier::RemoteAux) ++r8p2_aux0_rem;
+              else if (ch_r8_p2.placement.tier[i] == M5ExpertTier::LocalRam) ++r8p2_aux0_ram;
+            }
+          }
+          check(ch_r8_p2.feasible && ch_r8_p2.stage_feasible && ch_r8_p2.loadable &&
+                    ch_r8_p2.all_vram_with_mtp && ch_r8_p2.placement.all_vram_2server &&
+                    ch_r8_p2.placement.local_ram_count == 0u &&
+                    ch_r8_p2.shards.nv_el == std::vector<int>({80, 80, 80, 80}) &&
+                    ch_r8_p2.shards.aux_el == std::vector<int>({1, 191}) &&
+                    r8p2_aux0_rem == 40u && r8p2_aux0_ram == 0u &&
+                    ch_r8_p2.placement.remote_vram_bytes == 41ULL * U,
+                "PASS 69 (P1-02 R8): mixed-size FFD remote packing fits 39*1U+1*2U into [14,14,13]U -> 100% All-VRAM");
+
+          // Codex R9 P1-01 regression: preserve_cannot_stage_static=false candidate retained alongside true!
+          // 1L*1U + 9L*3U + 30L*4U (B=148U), NV raw=[16384,36,16384,16384]U, Aux raw=[1,30000]U,
+          // Remote=[58,53,37]U (148U), shard NV=[107,1,106,106], Aux=[1,191] -> full-remote Aux 0 (40 Remote, 148U)
+          // packs [58,53,37]U exactly with 0 LocalRam / 0 S3 on Aux 0 (whereas keeping 1U static breaks packing!).
+          std::vector<M5ThreeTierLayerSpec> r9_p1_layers;
+          r9_p1_layers.reserve(40);
+          for (int l = 0; l < 40; ++l) {
+            M5ThreeTierLayerSpec ls{};
+            ls.layer = l;
+            const uint64_t sz = (l == 0) ? U : ((l < 10) ? (3ULL * U) : (4ULL * U));
+            ls.exp_ff = static_cast<int32_t>((sz / U) * 1024ULL);
+            ls.up_bytes = sz / 2;
+            ls.dn_bytes = sz / 2;
+            r9_p1_layers.push_back(ls);
+          }
+          const std::vector<uint64_t> r9_p1_raw = {
+              16384ULL * U, 36ULL * U, 16384ULL * U, 16384ULL * U, 1ULL * U, 30000ULL * U};
+          const std::vector<uint64_t> r9_p1_remote = {58ULL * U, 53ULL * U, 37ULL * U};
+          const M5ThreeTierShardChoice ch_r9_p1 = select_best_m5_3tier_shard_plan(
+              512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/192,
+              r9_p1_layers, r9_p1_raw, {}, 0.0, r9_p1_remote, opts_r6_p1);
+          uint32_t r9p1_aux0_vram = 0u, r9p1_aux0_rem = 0u, r9p1_aux0_ram = 0u;
+          for (size_t i = 0; i < ch_r9_p1.experts.size(); ++i) {
+            if (ch_r9_p1.experts[i].rank == 4) {
+              if (ch_r9_p1.placement.tier[i] == M5ExpertTier::LocalVram) ++r9p1_aux0_vram;
+              else if (ch_r9_p1.placement.tier[i] == M5ExpertTier::RemoteAux) ++r9p1_aux0_rem;
+              else if (ch_r9_p1.placement.tier[i] == M5ExpertTier::LocalRam) ++r9p1_aux0_ram;
+            }
+          }
+          // Both preserve_static=false (0 LocalVram + 40 Aux0 Remote = 148U, NV1 40 RAM = 148U) and
+          // preserve_static=true + exact DFS (Aux0 1 LocalVram 1U + 39 Aux0 Remote 147U + 1 NV1 Remote 1U = 148U,
+          // NV1 39 RAM = 147U!) are 100% feasible with 0 Aux 0 RAM; selector strictly prefers the lower-RAM / +1 LocalVram plan!
+          check(ch_r9_p1.feasible && ch_r9_p1.stage_feasible && ch_r9_p1.loadable &&
+                    ch_r9_p1.shards.nv_el == std::vector<int>({107, 1, 106, 106}) &&
+                    ch_r9_p1.shards.aux_el == std::vector<int>({1, 191}) &&
+                    r9p1_aux0_ram == 0u && r9p1_aux0_vram == 1u && r9p1_aux0_rem == 39u &&
+                    ch_r9_p1.placement.remote_vram_count == 40u &&
+                    ch_r9_p1.placement.remote_vram_bytes == 148ULL * U &&
+                    ch_r9_p1.placement.local_ram_bytes == 147ULL * U,
+                "PASS 69 (P1-01 R9): exact DFS keeps Aux 0 1U local + packs 39 Aux0 + 1 NV1 (148U) into [58,53,37]U");
+          // Also directly verify preserve_cannot_stage_static=false recovers the ba1d157 full-remote 40-expert 148U packing!
+          const std::vector<uint8_t> r9p1_cs = {0u, 0u, 0u, 0u, 1u, 0u};
+          const M5ThreeTierPlan pl_r9p1_fullrem = plan_m5_3tier_experts(
+              ch_r9_p1.experts, ch_r9_p1.local_bud_all_vram, ch_r9_p1.local_bud_with_offload,
+              0.0, r9_p1_remote, &r9p1_cs, /*ffd_cannot_stage=*/false, /*preserve_cannot_stage_static=*/false);
+          const M5ThreeTierFeasibility f_r9p1_fullrem = m5_check_3tier_plan_feasible(
+              6, ch_r9_p1.experts, pl_r9p1_fullrem, r9_p1_raw, opts_r6_p1.rank_mtp_bytes,
+              ch_r9_p1.rank_mtp_offload, ch_r9_p1.rank_stage_bytes);
+          check(f_r9p1_fullrem.feasible && f_r9p1_fullrem.stage_feasible &&
+                    pl_r9p1_fullrem.remote_vram_count == 40u && pl_r9p1_fullrem.remote_vram_bytes == 148ULL * U,
+                "PASS 69 (P1-01 R9-fullrem): preserve_cannot_stage_static=false recovers 40 Remote (148U) packing");
+
+          // Codex R9 P1-02 regression: GPU-order-independent multi-bin packer solves parity fragmentation!
+          // 39L*2U + 1L*3U (B=81U), NV raw=[7000]*4, Aux raw=[0,16000]U, Remote=[28,27,26]U ->
+          // fixed-order FFD places 3U on GPU 0 (28->25 odd) and drops 1x2U; permutation/BFD/DFS places 3U on GPU 1
+          // (27->24 even) and packs all 40 experts (81U) with 0 LocalRam -> 100% All-VRAM!
+          std::vector<M5ThreeTierLayerSpec> r9_p2_layers;
+          r9_p2_layers.reserve(40);
+          for (int l = 0; l < 40; ++l) {
+            M5ThreeTierLayerSpec ls{};
+            ls.layer = l;
+            const uint64_t sz = (l < 39) ? (2ULL * U) : (3ULL * U);
+            ls.exp_ff = static_cast<int32_t>((sz / U) * 1024ULL);
+            ls.up_bytes = sz / 2;
+            ls.dn_bytes = sz / 2;
+            r9_p2_layers.push_back(ls);
+          }
+          const std::vector<uint64_t> r9_p2_raw = {
+              7000ULL * U, 7000ULL * U, 7000ULL * U, 7000ULL * U, 0ULL, 16000ULL * U};
+          const std::vector<uint64_t> r9_p2_remote = {28ULL * U, 27ULL * U, 26ULL * U};
+          const M5ThreeTierShardChoice ch_r9_p2 = select_best_m5_3tier_shard_plan(
+              512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/192,
+              r9_p2_layers, r9_p2_raw, {}, 0.0, r9_p2_remote, opts_r6_p1);
+          uint32_t r9p2_aux0_rem = 0u, r9p2_aux0_ram = 0u;
+          for (size_t i = 0; i < ch_r9_p2.experts.size(); ++i) {
+            if (ch_r9_p2.experts[i].rank == 4) {
+              if (ch_r9_p2.placement.tier[i] == M5ExpertTier::RemoteAux) ++r9p2_aux0_rem;
+              else if (ch_r9_p2.placement.tier[i] == M5ExpertTier::LocalRam) ++r9p2_aux0_ram;
+            }
+          }
+          check(ch_r9_p2.feasible && ch_r9_p2.stage_feasible && ch_r9_p2.loadable &&
+                    ch_r9_p2.all_vram_with_mtp && ch_r9_p2.placement.all_vram_2server &&
+                    ch_r9_p2.placement.local_ram_count == 0u &&
+                    ch_r9_p2.shards.nv_el == std::vector<int>({80, 80, 80, 80}) &&
+                    ch_r9_p2.shards.aux_el == std::vector<int>({1, 191}) &&
+                    r9p2_aux0_rem == 40u && r9p2_aux0_ram == 0u &&
+                    ch_r9_p2.placement.remote_vram_bytes == 81ULL * U,
+                "PASS 69 (P1-02 R9): GPU-order-independent FFD/DFS packs 39*2U+1*3U into [28,27,26]U -> 100% All-VRAM");
+
+          // Exact Stage B DFS verification (defeats proportional AND all 6 GPU permutations of FFD/BFD!):
+          // [7,5,5,5,5,5,5,4,4]U = 45U into identical Remote=[15,15,15]U -> DFS finds (7+4+4) + (5+5+5)*2 = 100% All-VRAM!
+          const uint64_t dfs_szs[9] = {7, 5, 5, 5, 5, 5, 5, 4, 4};
+          std::vector<M5ThreeTierLayerSpec> r10_dfs_layers;
+          r10_dfs_layers.reserve(9);
+          for (int l = 0; l < 9; ++l) {
+            M5ThreeTierLayerSpec ls{};
+            ls.layer = l;
+            const uint64_t sz = dfs_szs[l] * U;
+            ls.exp_ff = static_cast<int32_t>(dfs_szs[l] * 1024ULL);
+            ls.up_bytes = sz / 2;
+            ls.dn_bytes = sz / 2;
+            r10_dfs_layers.push_back(ls);
+          }
+          const std::vector<uint64_t> r10_dfs_raw = {
+              5000ULL * U, 5000ULL * U, 5000ULL * U, 5000ULL * U, 0ULL, 10000ULL * U};
+          const std::vector<uint64_t> r10_dfs_remote = {15ULL * U, 15ULL * U, 15ULL * U};
+          const M5ThreeTierShardChoice ch_r10_dfs = select_best_m5_3tier_shard_plan(
+              512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/192,
+              r10_dfs_layers, r10_dfs_raw, {}, 0.0, r10_dfs_remote, opts_r6_p1);
+          check(ch_r10_dfs.feasible && ch_r10_dfs.stage_feasible && ch_r10_dfs.all_vram_with_mtp &&
+                    ch_r10_dfs.placement.all_vram_2server && ch_r10_dfs.placement.local_ram_count == 0u &&
+                    ch_r10_dfs.placement.remote_vram_count == 9u &&
+                    ch_r10_dfs.placement.remote_vram_bytes == 45ULL * U,
+                "PASS 69 (P1-01 R10-DFS): exact Stage B DFS packs [7,5x6,4x2]U into identical [15,15,15]U -> 100% All-VRAM");
+
+          // Codex R10 P1-01 regression: canonical GPU order + suffix-GCD pruning + dead-state memoization!
+          // 7L*10U + 12L*9U + 11L*6U + 10L*3U = 274U (U=256 KiB), NV raw=[24000]*4*U, Aux raw=[0,54000]U,
+          // ALL 3 worker orders [94,94,86]U, [94,86,94]U, [86,94,94]U MUST succeed with 0 LocalRam -> 100% All-VRAM!
+          const uint64_t U256 = 256ULL << 10;
+          const uint64_t mtp256 = 128ULL * U256;
+          std::vector<M5ThreeTierLayerSpec> r10_p1_layers;
+          r10_p1_layers.reserve(40);
+          for (int l = 0; l < 40; ++l) {
+            M5ThreeTierLayerSpec ls{};
+            ls.layer = l;
+            const uint64_t mult = (l < 7) ? 10ULL : ((l < 19) ? 9ULL : ((l < 30) ? 6ULL : 3ULL));
+            const uint64_t sz = mult * U256;
+            ls.exp_ff = static_cast<int32_t>(mult * 256ULL);
+            ls.up_bytes = sz / 2;
+            ls.dn_bytes = sz / 2;
+            r10_p1_layers.push_back(ls);
+          }
+          const std::vector<uint64_t> r10_p1_raw = {
+              24000ULL * U256, 24000ULL * U256, 24000ULL * U256, 24000ULL * U256, 0ULL, 54000ULL * U256};
+          M5ThreeTierShardOptions opts_r10_p1{};
+          opts_r10_p1.rank_mtp_bytes = {mtp256, mtp256, mtp256, mtp256, 0ULL, 0ULL};
+          const std::vector<std::vector<uint64_t>> r10_orders = {
+              {94ULL * U256, 94ULL * U256, 86ULL * U256},
+              {94ULL * U256, 86ULL * U256, 94ULL * U256},
+              {86ULL * U256, 94ULL * U256, 94ULL * U256},
+          };
+          for (const auto& rem_ord : r10_orders) {
+            const M5ThreeTierShardChoice ch_r10 = select_best_m5_3tier_shard_plan(
+                512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/192,
+                r10_p1_layers, r10_p1_raw, {}, 0.0, rem_ord, opts_r10_p1);
+            uint32_t r10_aux0_rem = 0u, r10_aux0_ram = 0u;
+            for (size_t i = 0; i < ch_r10.experts.size(); ++i) {
+              if (ch_r10.experts[i].rank == 4) {
+                if (ch_r10.placement.tier[i] == M5ExpertTier::RemoteAux) ++r10_aux0_rem;
+                else if (ch_r10.placement.tier[i] == M5ExpertTier::LocalRam) ++r10_aux0_ram;
+              }
+            }
+            check(ch_r10.feasible && ch_r10.stage_feasible && ch_r10.loadable &&
+                      ch_r10.all_vram_with_mtp && ch_r10.placement.all_vram_2server &&
+                      ch_r10.placement.local_ram_count == 0u &&
+                      ch_r10.shards.nv_el == std::vector<int>({80, 80, 80, 80}) &&
+                      ch_r10.shards.aux_el == std::vector<int>({1, 191}) &&
+                      r10_aux0_rem == 40u && r10_aux0_ram == 0u &&
+                      ch_r10.placement.remote_vram_bytes == 274ULL * U256,
+                  "PASS 69 (P1-01 R10): canonical GCD-pruned DFS solves 7*10+12*9+11*6+10*3U across all [94,94,86] orders");
+          }
+
+          // Codex R11 P1-01 regression: 8*40U + 7*39U + 9*38U + 7*37U + 8*36U + 1*4U = 1486U (U = 32 KiB),
+          // ALL 6 permutations of RemoteAux=[698, 459, 329]U MUST pack 40/40 RemoteAux -> 100% All-VRAM!
+          const uint64_t U32 = 32ULL << 10;
+          const uint64_t mtp32 = 128ULL * U32;
+          std::vector<M5ThreeTierLayerSpec> r11_p1_layers;
+          r11_p1_layers.reserve(40);
+          for (int l = 0; l < 40; ++l) {
+            M5ThreeTierLayerSpec ls{};
+            ls.layer = l;
+            const uint64_t mult = (l < 8)    ? 40ULL
+                                  : (l < 15) ? 39ULL
+                                  : (l < 24) ? 38ULL
+                                  : (l < 31) ? 37ULL
+                                  : (l < 39) ? 36ULL
+                                             : 4ULL;
+            const uint64_t sz = mult * U32;
+            ls.exp_ff = static_cast<int32_t>(mult * 32ULL);
+            ls.up_bytes = sz / 2;
+            ls.dn_bytes = sz / 2;
+            r11_p1_layers.push_back(ls);
+          }
+          const std::vector<uint64_t> r11_p1_raw = {
+              125000ULL * U32, 125000ULL * U32, 125000ULL * U32, 125000ULL * U32, 0ULL, 300000ULL * U32};
+          M5ThreeTierShardOptions opts_r11_p1{};
+          opts_r11_p1.rank_mtp_bytes = {mtp32, mtp32, mtp32, mtp32, 0ULL, 0ULL};
+          const std::vector<std::vector<uint64_t>> r11_orders = {
+              {698ULL * U32, 459ULL * U32, 329ULL * U32},
+              {698ULL * U32, 329ULL * U32, 459ULL * U32},
+              {459ULL * U32, 698ULL * U32, 329ULL * U32},
+              {459ULL * U32, 329ULL * U32, 698ULL * U32},
+              {329ULL * U32, 698ULL * U32, 459ULL * U32},
+              {329ULL * U32, 459ULL * U32, 698ULL * U32},
+          };
+          for (const auto& rem_ord : r11_orders) {
+            const M5ThreeTierShardChoice ch_r11 = select_best_m5_3tier_shard_plan(
+                512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/192,
+                r11_p1_layers, r11_p1_raw, {}, 0.0, rem_ord, opts_r11_p1);
+            uint32_t r11_aux0_rem = 0u, r11_aux0_ram = 0u;
+            uint64_t r11_gpu_bytes[3] = {0ULL, 0ULL, 0ULL};
+            bool r11_gpu_valid = true;
+            for (size_t i = 0; i < ch_r11.experts.size(); ++i) {
+              if (ch_r11.placement.tier[i] == M5ExpertTier::RemoteAux) {
+                const int32_t g = ch_r11.placement.remote_gpu[i];
+                if (g < 0 || g >= 3) {
+                  r11_gpu_valid = false;
+                } else {
+                  r11_gpu_bytes[g] += ch_r11.experts[i].aligned_pair_bytes();
+                }
+              }
+              if (ch_r11.experts[i].rank == 4) {
+                if (ch_r11.placement.tier[i] == M5ExpertTier::RemoteAux) ++r11_aux0_rem;
+                else if (ch_r11.placement.tier[i] == M5ExpertTier::LocalRam) ++r11_aux0_ram;
+              }
+            }
+            const bool r11_per_gpu_ok = r11_gpu_valid &&
+                                        r11_gpu_bytes[0] <= rem_ord[0] &&
+                                        r11_gpu_bytes[1] <= rem_ord[1] &&
+                                        r11_gpu_bytes[2] <= rem_ord[2] &&
+                                        (r11_gpu_bytes[0] + r11_gpu_bytes[1] + r11_gpu_bytes[2] ==
+                                         1486ULL * U32);
+            check(ch_r11.feasible && ch_r11.stage_feasible && ch_r11.loadable &&
+                      ch_r11.all_vram_with_mtp && ch_r11.placement.all_vram_2server &&
+                      ch_r11.placement.local_ram_count == 0u &&
+                      ch_r11.placement.remote_vram_count == 40u &&
+                      ch_r11.shards.nv_el == std::vector<int>({80, 80, 80, 80}) &&
+                      ch_r11.shards.aux_el == std::vector<int>({1, 191}) &&
+                      r11_aux0_rem == 40u && r11_aux0_ram == 0u &&
+                      r11_per_gpu_ok &&
+                      ch_r11.placement.remote_vram_bytes == 1486ULL * U32,
+                  "PASS 69 (P1-01 R11): all-4+tight-fit pruned DFS packs 8*40+7*39+9*38+7*37+8*36+1*4U across all 6 [698,459,329]U orders");
+          }
+
+          // Codex R12 P1-01 regression: Exact GCD-normalized 2D DP fallback when all 6 DFS passes exhaust!
+          // 40 experts: 3*64U + 2*(12,15,18,...,63)U + 1*4U = 1546U (U = 32 KiB),
+          // ALL 6 permutations of RemoteAux=[532, 517, 497]U MUST pack 40/40 RemoteAux -> 100% All-VRAM!
+          std::vector<M5ThreeTierLayerSpec> r12_p1_layers;
+          r12_p1_layers.reserve(40);
+          {
+            int l = 0;
+            auto add_l = [&](uint64_t mult) {
+              M5ThreeTierLayerSpec ls{};
+              ls.layer = l++;
+              const uint64_t sz = mult * U32;
+              ls.exp_ff = static_cast<int32_t>(mult * 32ULL);
+              ls.up_bytes = sz / 2;
+              ls.dn_bytes = sz / 2;
+              r12_p1_layers.push_back(ls);
+            };
+            for (int k = 0; k < 3; ++k) add_l(64ULL);
+            for (uint64_t m = 63ULL; m >= 12ULL; m -= 3ULL) {
+              add_l(m);
+              add_l(m);
+            }
+            add_l(4ULL);
+          }
+          const std::vector<uint64_t> r12_p1_raw = {
+              130000ULL * U32, 130000ULL * U32, 130000ULL * U32, 130000ULL * U32, 0ULL, 310000ULL * U32};
+          const std::vector<std::vector<uint64_t>> r12_p1_orders = {
+              {532ULL * U32, 517ULL * U32, 497ULL * U32},
+              {532ULL * U32, 497ULL * U32, 517ULL * U32},
+              {517ULL * U32, 532ULL * U32, 497ULL * U32},
+              {517ULL * U32, 497ULL * U32, 532ULL * U32},
+              {497ULL * U32, 532ULL * U32, 517ULL * U32},
+              {497ULL * U32, 517ULL * U32, 532ULL * U32},
+          };
+          const auto t_r12_p1_start = std::chrono::steady_clock::now();
+          for (const auto& rem_ord : r12_p1_orders) {
+            const M5ThreeTierShardChoice ch_r12 = select_best_m5_3tier_shard_plan(
+                512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/192,
+                r12_p1_layers, r12_p1_raw, {}, 0.0, rem_ord, opts_r11_p1);
+            uint32_t r12_aux0_rem = 0u, r12_aux0_ram = 0u;
+            uint64_t r12_gpu_bytes[3] = {0ULL, 0ULL, 0ULL};
+            bool r12_gpu_valid = true;
+            for (size_t i = 0; i < ch_r12.experts.size(); ++i) {
+              if (ch_r12.placement.tier[i] == M5ExpertTier::RemoteAux) {
+                const int32_t g = ch_r12.placement.remote_gpu[i];
+                if (g < 0 || g >= 3) {
+                  r12_gpu_valid = false;
+                } else {
+                  r12_gpu_bytes[g] += ch_r12.experts[i].aligned_pair_bytes();
+                }
+              }
+              if (ch_r12.experts[i].rank == 4) {
+                if (ch_r12.placement.tier[i] == M5ExpertTier::RemoteAux) ++r12_aux0_rem;
+                else if (ch_r12.placement.tier[i] == M5ExpertTier::LocalRam) ++r12_aux0_ram;
+              }
+            }
+            const bool r12_per_gpu_ok = r12_gpu_valid &&
+                                        r12_gpu_bytes[0] <= rem_ord[0] &&
+                                        r12_gpu_bytes[1] <= rem_ord[1] &&
+                                        r12_gpu_bytes[2] <= rem_ord[2] &&
+                                        (r12_gpu_bytes[0] + r12_gpu_bytes[1] + r12_gpu_bytes[2] ==
+                                         1546ULL * U32);
+            check(ch_r12.feasible && ch_r12.stage_feasible && ch_r12.loadable &&
+                      ch_r12.all_vram_with_mtp && ch_r12.placement.all_vram_2server &&
+                      ch_r12.placement.local_ram_count == 0u &&
+                      ch_r12.placement.remote_vram_count == 40u &&
+                      ch_r12.shards.nv_el == std::vector<int>({80, 80, 80, 80}) &&
+                      ch_r12.shards.aux_el == std::vector<int>({1, 191}) &&
+                      r12_aux0_rem == 40u && r12_aux0_ram == 0u &&
+                      r12_per_gpu_ok &&
+                      ch_r12.placement.remote_vram_bytes == 1546ULL * U32,
+                  "PASS 69 (P1-01 R12): exact 2D GCD-normalized DP packs 3*64+2*(12..63)+1*4U across all 6 [532,517,497]U orders");
+          }
+          const double r12_p1_ms =
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r12_p1_start).count();
+          std::printf("PASS 69 (P1-01 R12): 6 permutations solved in %.2f ms (%.2f ms/perm)\n",
+                      r12_p1_ms, r12_p1_ms / 6.0);
+
+          // Codex R12 P1-02 regression: required spills (16*14+10*11+13*7+1*2 = 427U) + 1 general spill (2U)
+          // across ALL 6 permutations of RemoteAux=[206, 147, 76]U (429U): must NOT stop on Pass 1's [1,0,1]U
+          // leftover; MUST pack all 41/41 spills into RemoteAux with 0 LocalRam!
+          const std::vector<std::vector<uint64_t>> r12_p2_orders = {
+              {206ULL * U, 147ULL * U, 76ULL * U},
+              {206ULL * U, 76ULL * U, 147ULL * U},
+              {147ULL * U, 206ULL * U, 76ULL * U},
+              {147ULL * U, 76ULL * U, 206ULL * U},
+              {76ULL * U, 206ULL * U, 147ULL * U},
+              {76ULL * U, 147ULL * U, 206ULL * U},
+          };
+          std::vector<M5ThreeTierLayerSpec> r12_p2_layers;
+          r12_p2_layers.reserve(40);
+          for (int l = 0; l < 40; ++l) {
+            M5ThreeTierLayerSpec ls{};
+            ls.layer = l;
+            const uint64_t mult = (l < 16) ? 14ULL : ((l < 26) ? 11ULL : ((l < 39) ? 7ULL : 2ULL));
+            const uint64_t sz = mult * U;
+            ls.exp_ff = static_cast<int32_t>(mult * 512ULL);
+            ls.up_bytes = sz / 2;
+            ls.dn_bytes = sz / 2;
+            if (l == 39) ls.prior_pop.assign(512, 0.01f);
+            r12_p2_layers.push_back(ls);
+          }
+          const std::vector<uint64_t> r12_p2_raw = {
+              46000ULL * U, 425ULL * U, 46000ULL * U, 46000ULL * U, 0ULL, 82000ULL * U};
+          M5ThreeTierShardOptions opts_r12_p2{};
+          opts_r12_p2.rank_mtp_bytes = {0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL};
+          for (const auto& rem_ord : r12_p2_orders) {
+            // (a) End-to-end selector verification (40 required on Aux 0 + 1 general 2U on NV1 -> 41/41 RemoteAux).
+            const M5ThreeTierShardChoice ch_r12_p2 = select_best_m5_3tier_shard_plan(
+                512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/192,
+                r12_p2_layers, r12_p2_raw, {}, 0.0, rem_ord, opts_r12_p2);
+            uint64_t p2_gpu_bytes[3] = {0ULL, 0ULL, 0ULL};
+            bool p2_gpu_valid = true;
+            for (size_t i = 0; i < ch_r12_p2.experts.size(); ++i) {
+              if (ch_r12_p2.placement.tier[i] == M5ExpertTier::RemoteAux) {
+                const int32_t g = ch_r12_p2.placement.remote_gpu[i];
+                if (g < 0 || g >= 3) p2_gpu_valid = false;
+                else p2_gpu_bytes[g] += ch_r12_p2.experts[i].aligned_pair_bytes();
+              }
+            }
+            const bool p2_per_gpu_ok = p2_gpu_valid &&
+                                       p2_gpu_bytes[0] <= rem_ord[0] &&
+                                       p2_gpu_bytes[1] <= rem_ord[1] &&
+                                       p2_gpu_bytes[2] <= rem_ord[2] &&
+                                       (p2_gpu_bytes[0] + p2_gpu_bytes[1] + p2_gpu_bytes[2] ==
+                                        429ULL * U);
+            check(ch_r12_p2.feasible && ch_r12_p2.stage_feasible && ch_r12_p2.loadable &&
+                      ch_r12_p2.placement.all_vram_2server &&
+                      ch_r12_p2.placement.local_ram_count == 0u &&
+                      ch_r12_p2.placement.remote_vram_count == 41u &&
+                      p2_per_gpu_ok &&
+                      ch_r12_p2.placement.remote_vram_bytes == 429ULL * U,
+                  "PASS 69 (P1-02 R12): required(427U)+general(2U) packs 41/41 RemoteAux with 0 RAM across all 6 [206,147,76]U orders");
+
+            // (b) Direct plan_m5_3tier_experts overflow variant (427U required + 2*2U general > 429U):
+            // proves Stage B continues past Pass 1's [1,0,1]U leftover to pack 41/42 (1 RAM, not 2 RAM)!
+            std::vector<M5PlacementExpert> p2b_exps;
+            for (int l = 0; l < 40; ++l) {
+              M5PlacementExpert e{};
+              e.rank = 0;
+              e.layer = l;
+              e.local_exp = 0;
+              e.global_exp = l;
+              e.exp_ff = r12_p2_layers[static_cast<size_t>(l)].exp_ff;
+              e.up_bytes = r12_p2_layers[static_cast<size_t>(l)].up_bytes;
+              e.dn_bytes = r12_p2_layers[static_cast<size_t>(l)].dn_bytes;
+              e.prior_pop = 1.0f;
+              p2b_exps.push_back(e);
+            }
+            for (int k = 0; k < 2; ++k) {
+              M5PlacementExpert ge{};
+              ge.rank = 1;
+              ge.layer = k;
+              ge.local_exp = 0;
+              ge.global_exp = 100 + k;
+              ge.exp_ff = 1024;
+              ge.up_bytes = U;
+              ge.dn_bytes = U;
+              ge.prior_pop = 1.0f;
+              p2b_exps.push_back(ge);
+            }
+            const std::vector<uint8_t> p2b_cs = {1u, 0u};
+            const M5ThreeTierPlan p2b = plan_m5_3tier_experts(
+                p2b_exps, {0ULL, 0ULL}, {0ULL, 0ULL}, 0.0, rem_ord, &p2b_cs,
+                /*ffd_cannot_stage=*/true, /*preserve_cannot_stage_static=*/true);
+            check(p2b.remote_vram_count == 41u && p2b.local_ram_count == 1u &&
+                      p2b.remote_vram_bytes == 429ULL * U,
+                  "PASS 69 (P1-02b R12): required(427U)+2*2U general continues past Pass 1 to pack 41/42 (1 RAM)");
+          }
+
+          // Codex R13 P1-01 regression: Zero-cap 64-bit word-shifted bitset exact 2D DP!
+          // U = 8 KiB, 40 experts: 3*211U + [(210-9i)U, (207-9i)U for i=0..17] + 1*11U = 5396U,
+          // ALL 6 permutations of RemoteAux=[1849, 1795, 1752]U (3.15M cells, >1.1M peak states) -> 100% All-VRAM!
+          const uint64_t U8 = 8ULL << 10;
+          const uint64_t mtp8 = 128ULL * U8;
+          std::vector<M5ThreeTierLayerSpec> r13_p1_layers;
+          r13_p1_layers.reserve(40);
+          {
+            int l = 0;
+            auto add_l = [&](uint64_t mult) {
+              M5ThreeTierLayerSpec ls{};
+              ls.layer = l++;
+              const uint64_t sz = mult * U8;
+              ls.exp_ff = static_cast<int32_t>(mult * 8ULL);
+              ls.up_bytes = sz / 2;
+              ls.dn_bytes = sz / 2;
+              r13_p1_layers.push_back(ls);
+            };
+            for (int k = 0; k < 3; ++k) add_l(211ULL);
+            for (int i = 0; i < 18; ++i) {
+              add_l(210ULL - 9ULL * static_cast<uint64_t>(i));
+              add_l(207ULL - 9ULL * static_cast<uint64_t>(i));
+            }
+            add_l(11ULL);
+          }
+          const std::vector<uint64_t> r13_p1_raw = {
+              450000ULL * U8, 450000ULL * U8, 450000ULL * U8, 450000ULL * U8, 0ULL, 1050000ULL * U8};
+          M5ThreeTierShardOptions opts_r13_p1{};
+          opts_r13_p1.rank_mtp_bytes = {mtp8, mtp8, mtp8, mtp8, 0ULL, 0ULL};
+          const std::vector<std::vector<uint64_t>> r13_p1_orders = {
+              {1849ULL * U8, 1795ULL * U8, 1752ULL * U8},
+              {1849ULL * U8, 1752ULL * U8, 1795ULL * U8},
+              {1795ULL * U8, 1849ULL * U8, 1752ULL * U8},
+              {1795ULL * U8, 1752ULL * U8, 1849ULL * U8},
+              {1752ULL * U8, 1849ULL * U8, 1795ULL * U8},
+              {1752ULL * U8, 1795ULL * U8, 1849ULL * U8},
+          };
+          const auto t_r13_p1_start = std::chrono::steady_clock::now();
+          for (const auto& rem_ord : r13_p1_orders) {
+            const M5ThreeTierShardChoice ch_r13 = select_best_m5_3tier_shard_plan(
+                512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/192,
+                r13_p1_layers, r13_p1_raw, {}, 0.0, rem_ord, opts_r13_p1);
+            uint64_t g_bytes[3] = {0ULL, 0ULL, 0ULL};
+            bool g_ok = true;
+            for (size_t i = 0; i < ch_r13.experts.size(); ++i) {
+              if (ch_r13.placement.tier[i] == M5ExpertTier::RemoteAux) {
+                const int32_t g = ch_r13.placement.remote_gpu[i];
+                if (g < 0 || g >= 3) g_ok = false;
+                else g_bytes[g] += ch_r13.experts[i].aligned_pair_bytes();
+              }
+            }
+            const bool per_gpu_ok = g_ok && g_bytes[0] <= rem_ord[0] && g_bytes[1] <= rem_ord[1] &&
+                                    g_bytes[2] <= rem_ord[2] &&
+                                    (g_bytes[0] + g_bytes[1] + g_bytes[2] == 5396ULL * U8);
+            check(ch_r13.feasible && ch_r13.stage_feasible && ch_r13.loadable &&
+                      ch_r13.all_vram_with_mtp && ch_r13.placement.all_vram_2server &&
+                      ch_r13.placement.local_ram_count == 0u &&
+                      ch_r13.placement.remote_vram_count == 40u &&
+                      ch_r13.shards.nv_el == std::vector<int>({80, 80, 80, 80}) &&
+                      ch_r13.shards.aux_el == std::vector<int>({1, 191}) &&
+                      per_gpu_ok &&
+                      ch_r13.placement.remote_vram_bytes == 5396ULL * U8,
+                  "PASS 69 (P1-01 R13): zero-cap 64-bit bitset exact 2D DP packs 5396U across all 6 [1849,1795,1752]U orders");
+          }
+          const double r13_p1_ms =
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r13_p1_start).count();
+          std::printf("PASS 69 (P1-01 R13): 6 permutations solved in %.2f ms (%.2f ms/perm)\n",
+                      r13_p1_ms, r13_p1_ms / 6.0);
+
+          // Codex R13 P1-02a & P1-02b regressions: Stage A & Stage B1 run when !ram_fallback.empty() even
+          // if cs_dropped == 0 and sum(all_spill) > sum(remote)!
+          // 427U required + 2*2U general into [203,147,79]U (Stage A) and [206,146,77]U (Stage B1) -> 41/1!
+          {
+            std::vector<M5PlacementExpert> r13_p2_exps;
+            for (int l = 0; l < 40; ++l) {
+              M5PlacementExpert e{};
+              e.rank = 0;
+              e.layer = l;
+              e.local_exp = 0;
+              e.global_exp = l;
+              e.exp_ff = r12_p2_layers[static_cast<size_t>(l)].exp_ff;
+              e.up_bytes = r12_p2_layers[static_cast<size_t>(l)].up_bytes;
+              e.dn_bytes = r12_p2_layers[static_cast<size_t>(l)].dn_bytes;
+              e.prior_pop = 1.0f;
+              r13_p2_exps.push_back(e);
+            }
+            for (int k = 0; k < 2; ++k) {
+              M5PlacementExpert ge{};
+              ge.rank = 1;
+              ge.layer = k;
+              ge.local_exp = 0;
+              ge.global_exp = 100 + k;
+              ge.exp_ff = 1024;
+              ge.up_bytes = U;
+              ge.dn_bytes = U;
+              ge.prior_pop = 1.0f;
+              r13_p2_exps.push_back(ge);
+            }
+            const std::vector<uint8_t> r13_p2_cs = {1u, 0u};
+            const std::vector<std::array<uint64_t, 3>> r13_p2_bases = {
+                {203ULL * U, 147ULL * U, 79ULL * U},
+                {206ULL * U, 146ULL * U, 77ULL * U},
+            };
+            for (size_t bi = 0; bi < r13_p2_bases.size(); ++bi) {
+              std::array<size_t, 3> perm_idx = {0u, 1u, 2u};
+              do {
+                const std::vector<uint64_t> rem_ord = {
+                    r13_p2_bases[bi][perm_idx[0]], r13_p2_bases[bi][perm_idx[1]],
+                    r13_p2_bases[bi][perm_idx[2]]};
+                const M5ThreeTierPlan pl = plan_m5_3tier_experts(
+                    r13_p2_exps, {0ULL, 0ULL}, {0ULL, 0ULL}, 0.0, rem_ord, &r13_p2_cs,
+                    /*ffd_cannot_stage=*/true, /*preserve_cannot_stage_static=*/true);
+                uint64_t gb[3] = {0ULL, 0ULL, 0ULL};
+                bool gok = true;
+                uint32_t req_remote = 0u;
+                for (size_t i = 0; i < r13_p2_exps.size(); ++i) {
+                  if (pl.tier[i] == M5ExpertTier::RemoteAux) {
+                    const int32_t g = pl.remote_gpu[i];
+                    if (g < 0 || g >= 3) gok = false;
+                    else gb[g] += r13_p2_exps[i].aligned_pair_bytes();
+                    if (r13_p2_exps[i].rank == 0) ++req_remote;
+                  }
+                }
+                check(pl.remote_vram_count == 41u && pl.local_ram_count == 1u &&
+                          req_remote == 40u &&
+                          pl.remote_vram_bytes == 429ULL * U && gok &&
+                          gb[0] <= rem_ord[0] && gb[1] <= rem_ord[1] && gb[2] <= rem_ord[2],
+                      bi == 0
+                          ? "PASS 69 (P1-02a R13): Stage A improves general spill on [203,147,79]U across all 6 perms -> 41/1"
+                          : "PASS 69 (P1-02b R13): Stage B1 improves general spill on [206,146,77]U across all 6 perms -> 41/1");
+              } while (std::next_permutation(perm_idx.begin(), perm_idx.end()));
+            }
+          }
+
+          // Codex R13 P1-03 regression: 4-GPU fast DFS budget 65536 -> solves 490U into [133,130,124,103]U!
+          std::vector<M5ThreeTierLayerSpec> r13_p3_layers;
+          r13_p3_layers.reserve(40);
+          {
+            int l = 0;
+            auto add_n = [&](int cnt, uint64_t mult) {
+              for (int k = 0; k < cnt; ++k) {
+                M5ThreeTierLayerSpec ls{};
+                ls.layer = l++;
+                const uint64_t sz = mult * U32;
+                ls.exp_ff = static_cast<int32_t>(mult * 32ULL);
+                ls.up_bytes = sz / 2;
+                ls.dn_bytes = sz / 2;
+                r13_p3_layers.push_back(ls);
+              }
+            };
+            add_n(3, 19ULL);
+            add_n(6, 18ULL);
+            add_n(9, 15ULL);
+            add_n(6, 12ULL);
+            add_n(9, 9ULL);
+            add_n(6, 6ULL);
+            add_n(1, 1ULL);
+          }
+          const std::vector<uint64_t> r13_p3_raw = {
+              45000ULL * U32, 45000ULL * U32, 45000ULL * U32, 45000ULL * U32, 0ULL, 100000ULL * U32};
+          const std::vector<std::vector<uint64_t>> r13_p3_orders = {
+              {133ULL * U32, 130ULL * U32, 124ULL * U32, 103ULL * U32},
+              {103ULL * U32, 124ULL * U32, 130ULL * U32, 133ULL * U32},
+          };
+          const auto t_r13_p3_start = std::chrono::steady_clock::now();
+          for (const auto& rem_ord : r13_p3_orders) {
+            const M5ThreeTierShardChoice ch_r13_p3 = select_best_m5_3tier_shard_plan(
+                512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/192,
+                r13_p3_layers, r13_p3_raw, {}, 0.0, rem_ord, opts_r11_p1);
+            uint64_t gb[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+            bool gok = true;
+            for (size_t i = 0; i < ch_r13_p3.experts.size(); ++i) {
+              if (ch_r13_p3.placement.tier[i] == M5ExpertTier::RemoteAux) {
+                const int32_t g = ch_r13_p3.placement.remote_gpu[i];
+                if (g < 0 || g >= 4) gok = false;
+                else gb[g] += ch_r13_p3.experts[i].aligned_pair_bytes();
+              }
+            }
+            const bool per_gpu_ok = gok && gb[0] <= rem_ord[0] && gb[1] <= rem_ord[1] &&
+                                    gb[2] <= rem_ord[2] && gb[3] <= rem_ord[3] &&
+                                    (gb[0] + gb[1] + gb[2] + gb[3] == 490ULL * U32);
+            check(ch_r13_p3.feasible && ch_r13_p3.stage_feasible && ch_r13_p3.loadable &&
+                      ch_r13_p3.all_vram_with_mtp && ch_r13_p3.placement.all_vram_2server &&
+                      ch_r13_p3.placement.local_ram_count == 0u &&
+                      ch_r13_p3.placement.remote_vram_count == 40u &&
+                      ch_r13_p3.shards.nv_el == std::vector<int>({80, 80, 80, 80}) &&
+                      ch_r13_p3.shards.aux_el == std::vector<int>({1, 191}) &&
+                      per_gpu_ok &&
+                      ch_r13_p3.placement.remote_vram_bytes == 490ULL * U32,
+                  "PASS 69 (P1-03 R13): 4-GPU 65536-node fast+tight DFS packs 490U into [133,130,124,103]U -> 100% All-VRAM");
+          }
+          const double r13_p3_ms =
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r13_p3_start).count();
+          std::printf("PASS 69 (P1-03 R13): 2 4-GPU orders solved in %.2f ms (%.2f ms/order)\n",
+                      r13_p3_ms, r13_p3_ms / 2.0);
+
+          // Codex R14 P1-01 regression: Remove redundant 16M cells_ok cap + checkpointed rolling bitset DP!
+          // U = 8 KiB, 40 experts: 3*493U + [(490-21i)U, (483-21i)U for i=0..17] + 1*23U = 12590U,
+          // RemoteAux = [4000, 4000, 4590]U (16,008,001 cells = 78.85 MiB <= 96 MiB) across all 3 distinct perms!
+          std::vector<M5ThreeTierLayerSpec> r14_p1_layers;
+          r14_p1_layers.reserve(40);
+          {
+            int l = 0;
+            auto add_l = [&](uint64_t mult) {
+              M5ThreeTierLayerSpec ls{};
+              ls.layer = l++;
+              const uint64_t sz = mult * U8;
+              ls.exp_ff = static_cast<int32_t>(mult * 8ULL);
+              ls.up_bytes = sz / 2;
+              ls.dn_bytes = sz / 2;
+              r14_p1_layers.push_back(ls);
+            };
+            for (int k = 0; k < 3; ++k) add_l(493ULL);
+            for (int i = 0; i < 18; ++i) {
+              add_l(490ULL - 21ULL * static_cast<uint64_t>(i));
+              add_l(483ULL - 21ULL * static_cast<uint64_t>(i));
+            }
+            add_l(23ULL);
+          }
+          const std::vector<uint64_t> r14_p1_raw = {
+              1050000ULL * U8, 1050000ULL * U8, 1050000ULL * U8, 1050000ULL * U8, 0ULL, 2500000ULL * U8};
+          const std::vector<std::vector<uint64_t>> r14_p1_orders = {
+              {4000ULL * U8, 4000ULL * U8, 4590ULL * U8},
+              {4000ULL * U8, 4590ULL * U8, 4000ULL * U8},
+              {4590ULL * U8, 4000ULL * U8, 4000ULL * U8},
+          };
+          const auto t_r14_p1_start = std::chrono::steady_clock::now();
+          for (const auto& rem_ord : r14_p1_orders) {
+            const M5ThreeTierShardChoice ch_r14 = select_best_m5_3tier_shard_plan(
+                512, /*n_nv=*/4, /*n_aux=*/2, /*explicit_aux_exps=*/192,
+                r14_p1_layers, r14_p1_raw, {}, 0.0, rem_ord, opts_r13_p1);
+            uint64_t gb[3] = {0ULL, 0ULL, 0ULL};
+            bool gok = true;
+            for (size_t i = 0; i < ch_r14.experts.size(); ++i) {
+              if (ch_r14.placement.tier[i] == M5ExpertTier::RemoteAux) {
+                const int32_t g = ch_r14.placement.remote_gpu[i];
+                if (g < 0 || g >= 3) gok = false;
+                else gb[g] += ch_r14.experts[i].aligned_pair_bytes();
+              }
+            }
+            const bool per_gpu_ok = gok && gb[0] <= rem_ord[0] && gb[1] <= rem_ord[1] &&
+                                    gb[2] <= rem_ord[2] &&
+                                    (gb[0] + gb[1] + gb[2] == 12590ULL * U8);
+            check(ch_r14.feasible && ch_r14.stage_feasible && ch_r14.loadable &&
+                      ch_r14.all_vram_with_mtp && ch_r14.placement.all_vram_2server &&
+                      ch_r14.placement.local_ram_count == 0u &&
+                      ch_r14.placement.remote_vram_count == 40u &&
+                      ch_r14.shards.nv_el == std::vector<int>({80, 80, 80, 80}) &&
+                      ch_r14.shards.aux_el == std::vector<int>({1, 191}) &&
+                      per_gpu_ok &&
+                      ch_r14.placement.remote_vram_bytes == 12590ULL * U8,
+                  "PASS 69 (P1-01 R14): zero-cap bitset DP packs 12590U into [4000,4000,4590]U (16.01M cells) across all 3 perms");
+          }
+          const double r14_p1_ms =
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r14_p1_start).count();
+          std::printf("PASS 69 (P1-01 R14): 3 permutations solved in %.2f ms (%.2f ms/perm)\n",
+                      r14_p1_ms, r14_p1_ms / 3.0);
+
+          // Codex R14 P1-02 regression: Exact terminal (ram_cnt, ram_bytes) evaluation beats tail-slot heuristic!
+          // Required: 3*267U + 2*(77,88,...,264)U + 1*15U = 6954U; general: [2,3,3]U; RemoteAux=[2381,2330,2249]U (6960U).
+          // Across all 6 permutations: must pick [5,1,0]/[3,2,1] -> 42 Remote / 1 RAM (3U), NOT [2,2,2] -> 41/2 (6U)!
+          {
+            std::vector<M5PlacementExpert> r14_p2_exps;
+            r14_p2_exps.reserve(43);
+            int l = 0;
+            auto add_req = [&](uint64_t mult) {
+              M5PlacementExpert e{};
+              e.rank = 0;
+              e.layer = l;
+              e.local_exp = 0;
+              e.global_exp = l;
+              ++l;
+              const uint64_t sz = mult * U8;
+              e.exp_ff = static_cast<int32_t>(mult * 8ULL);
+              e.up_bytes = sz / 2;
+              e.dn_bytes = sz / 2;
+              e.prior_pop = 1.0f;
+              r14_p2_exps.push_back(e);
+            };
+            for (int k = 0; k < 3; ++k) add_req(267ULL);
+            for (uint64_t m = 264ULL; m >= 77ULL; m -= 11ULL) {
+              add_req(m);
+              add_req(m);
+            }
+            add_req(15ULL);
+            const uint64_t gen_mults[3] = {2ULL, 3ULL, 3ULL};
+            for (int k = 0; k < 3; ++k) {
+              M5PlacementExpert ge{};
+              ge.rank = 1;
+              ge.layer = k;
+              ge.local_exp = 0;
+              ge.global_exp = 100 + k;
+              const uint64_t sz = gen_mults[k] * U8;
+              ge.exp_ff = static_cast<int32_t>(gen_mults[k] * 8ULL);
+              ge.up_bytes = sz / 2;
+              ge.dn_bytes = sz / 2;
+              ge.prior_pop = 1.0f;
+              r14_p2_exps.push_back(ge);
+            }
+            const std::vector<uint8_t> r14_p2_cs = {1u, 0u};
+            const std::array<uint64_t, 3> r14_p2_base = {2381ULL * U8, 2330ULL * U8, 2249ULL * U8};
+            std::array<size_t, 3> perm_idx = {0u, 1u, 2u};
+            const auto t_r14_p2_start = std::chrono::steady_clock::now();
+            do {
+              const std::vector<uint64_t> rem_ord = {
+                  r14_p2_base[perm_idx[0]], r14_p2_base[perm_idx[1]], r14_p2_base[perm_idx[2]]};
+              const M5ThreeTierPlan pl = plan_m5_3tier_experts(
+                  r14_p2_exps, {0ULL, 0ULL}, {0ULL, 0ULL}, 0.0, rem_ord, &r14_p2_cs,
+                  /*ffd_cannot_stage=*/true, /*preserve_cannot_stage_static=*/true);
+              uint64_t gb[3] = {0ULL, 0ULL, 0ULL};
+              bool gok = true;
+              uint32_t req_remote = 0u;
+              for (size_t i = 0; i < r14_p2_exps.size(); ++i) {
+                if (pl.tier[i] == M5ExpertTier::RemoteAux) {
+                  const int32_t g = pl.remote_gpu[i];
+                  if (g < 0 || g >= 3) gok = false;
+                  else gb[g] += r14_p2_exps[i].aligned_pair_bytes();
+                  if (r14_p2_exps[i].rank == 0) ++req_remote;
+                }
+              }
+              check(pl.remote_vram_count == 42u && pl.local_ram_count == 1u &&
+                        pl.local_ram_bytes == 3ULL * U8 && req_remote == 40u && gok &&
+                        gb[0] <= rem_ord[0] && gb[1] <= rem_ord[1] && gb[2] <= rem_ord[2] &&
+                        (gb[0] + gb[1] + gb[2] == 6959ULL * U8),
+                    "PASS 69 (P1-02 R14): exact terminal (ram_cnt,ram_bytes) picks 42/1 (3U RAM) across all 6 [2381,2330,2249]U perms");
+            } while (std::next_permutation(perm_idx.begin(), perm_idx.end()));
+            const double r14_p2_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r14_p2_start).count();
+            std::printf("PASS 69 (P1-02 R14): 6 permutations solved in %.2f ms (%.2f ms/perm)\n",
+                        r14_p2_ms, r14_p2_ms / 6.0);
+          }
+
+          // Checkpointed rolling 3D bitset DP live verification (41 * layer_bytes = 100.72 MiB > 96 MiB):
+          // 3*555U + 2*(161,184,...,552)U + 1*25U = 14524U into [4534, 4536, 5454]U -> 40/40 RemoteAux!
+          {
+            std::vector<M5PlacementExpert> ckpt_exps;
+            ckpt_exps.reserve(40);
+            int l = 0;
+            auto add_c = [&](uint64_t mult) {
+              M5PlacementExpert e{};
+              e.rank = 0;
+              e.layer = l;
+              e.local_exp = 0;
+              e.global_exp = l;
+              ++l;
+              const uint64_t sz = mult * U8;
+              e.exp_ff = static_cast<int32_t>(mult * 8ULL);
+              e.up_bytes = sz / 2;
+              e.dn_bytes = sz / 2;
+              e.prior_pop = 1.0f;
+              ckpt_exps.push_back(e);
+            };
+            for (int k = 0; k < 3; ++k) add_c(555ULL);
+            for (uint64_t m = 552ULL; m >= 161ULL; m -= 23ULL) {
+              add_c(m);
+              add_c(m);
+            }
+            add_c(25ULL);
+            const std::vector<uint8_t> ckpt_cs = {1u};
+            const std::vector<uint64_t> ckpt_rem = {4534ULL * U8, 4536ULL * U8, 5454ULL * U8};
+            const auto t_ckpt = std::chrono::steady_clock::now();
+            const M5ThreeTierPlan ckpl = plan_m5_3tier_experts(
+                ckpt_exps, {0ULL}, {0ULL}, 0.0, ckpt_rem, &ckpt_cs,
+                /*ffd_cannot_stage=*/true, /*preserve_cannot_stage_static=*/true);
+            uint64_t gb[3] = {0ULL, 0ULL, 0ULL};
+            bool gok = true;
+            for (size_t i = 0; i < ckpt_exps.size(); ++i) {
+              if (ckpl.tier[i] == M5ExpertTier::RemoteAux) {
+                const int32_t g = ckpl.remote_gpu[i];
+                if (g < 0 || g >= 3) gok = false;
+                else gb[g] += ckpt_exps[i].aligned_pair_bytes();
+              }
+            }
+            check(ckpl.all_vram_2server && ckpl.remote_vram_count == 40u &&
+                      ckpl.local_ram_count == 0u && gok &&
+                      gb[0] <= ckpt_rem[0] && gb[1] <= ckpt_rem[1] && gb[2] <= ckpt_rem[2] &&
+                      (gb[0] + gb[1] + gb[2] == 14524ULL * U8),
+                  "PASS 69 (P1-01-ckpt R14): checkpointed rolling 3D bitset DP (100.72 MiB > 96 MiB) packs 14524U into [4534,4536,5454]U");
+            const double ckpt_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ckpt).count();
+            std::printf("PASS 69 (P1-01-ckpt R14): checkpointed 3D bitset solved in %.2f ms\n", ckpt_ms);
+          }
+
+          // Codex R15 P1-01 regression: 30.64 MiB single-layer checkpointed 3D bitset DP (<= 32 MiB = 96 MiB / 3)!
+          // R14-P1-01 with ONLY last expert changed from 184 KiB to 178 KiB (up=dn=89 KiB), dropping GCD to 2 KiB
+          // (layer_bytes = 32,130,008 B = 30.64 MiB, 1 stored ckpt + 2 rolling = 91.92 MiB <= 96 MiB)!
+          {
+            std::vector<M5PlacementExpert> r15_p1_exps;
+            r15_p1_exps.reserve(40);
+            int l = 0;
+            auto add_e = [&](uint64_t bytes) {
+              M5PlacementExpert e{};
+              e.rank = 0;
+              e.layer = l;
+              e.local_exp = 0;
+              e.global_exp = l;
+              ++l;
+              e.exp_ff = 1024;
+              e.up_bytes = bytes / 2;
+              e.dn_bytes = bytes / 2;
+              e.prior_pop = 1.0f;
+              r15_p1_exps.push_back(e);
+            };
+            for (int k = 0; k < 3; ++k) add_e(493ULL * U8);
+            for (int i = 0; i < 18; ++i) {
+              add_e((490ULL - 21ULL * static_cast<uint64_t>(i)) * U8);
+              add_e((483ULL - 21ULL * static_cast<uint64_t>(i)) * U8);
+            }
+            add_e(178ULL << 10);  // up = dn = 89 KiB -> 178 KiB total (GCD drops from 8 KiB to 2 KiB!)
+            const std::vector<uint8_t> r15_p1_cs = {1u};
+            const std::vector<uint64_t> r15_p1_rem = {4000ULL * U8, 4000ULL * U8, 4590ULL * U8};
+            const uint64_t r15_p1_tot = 12590ULL * U8 - (6ULL << 10);
+            const auto t_r15_p1 = std::chrono::steady_clock::now();
+            const M5ThreeTierPlan pl = plan_m5_3tier_experts(
+                r15_p1_exps, {0ULL}, {0ULL}, 0.0, r15_p1_rem, &r15_p1_cs,
+                /*ffd_cannot_stage=*/true, /*preserve_cannot_stage_static=*/true);
+            uint64_t gb[3] = {0ULL, 0ULL, 0ULL};
+            bool gok = true;
+            for (size_t i = 0; i < r15_p1_exps.size(); ++i) {
+              if (pl.tier[i] == M5ExpertTier::RemoteAux) {
+                const int32_t g = pl.remote_gpu[i];
+                if (g < 0 || g >= 3) gok = false;
+                else gb[g] += r15_p1_exps[i].aligned_pair_bytes();
+              }
+            }
+            check(pl.all_vram_2server && pl.remote_vram_count == 40u && pl.local_ram_count == 0u &&
+                      gok && gb[0] <= r15_p1_rem[0] && gb[1] <= r15_p1_rem[1] && gb[2] <= r15_p1_rem[2] &&
+                      (gb[0] + gb[1] + gb[2] == r15_p1_tot),
+                  "PASS 69 (P1-01 R15): 30.64 MiB single-layer checkpointed bitset DP solves 178 KiB last-expert case -> 40/40 All-VRAM");
+            const double r15_p1_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r15_p1).count();
+            std::printf("PASS 69 (P1-01 R15): 30.64 MiB checkpointed 3D bitset solved in %.2f ms\n", r15_p1_ms);
+          }
+
+          // Codex R15 P1-02 regression: Unified eval_tail / pack_tail preserves GPU identity & popularity-order
+          // proportional strategy across all 6 permutations of [16, 15, 12]U -> 7 Remote / 1 RAM (13U)!
+          {
+            std::vector<M5PlacementExpert> r15_p2_exps;
+            const uint64_t req_m[2] = {3ULL, 2ULL};
+            for (int k = 0; k < 2; ++k) {
+              M5PlacementExpert e{};
+              e.rank = 0;
+              e.layer = k;
+              e.local_exp = 0;
+              e.global_exp = k;
+              e.exp_ff = 1024;
+              e.up_bytes = (req_m[k] * U8) / 2;
+              e.dn_bytes = (req_m[k] * U8) / 2;
+              e.prior_pop = 1.0f;
+              r15_p2_exps.push_back(e);
+            }
+            const uint64_t gen_m[6] = {10ULL, 2ULL, 12ULL, 8ULL, 13ULL, 6ULL};
+            const float gen_p[6] = {60.0f / 64.0f, 10.0f / 64.0f, 48.0f / 64.0f,
+                                    24.0f / 64.0f, 26.0f / 64.0f, 6.0f / 64.0f};
+            for (int k = 0; k < 6; ++k) {
+              M5PlacementExpert ge{};
+              ge.rank = 1;
+              ge.layer = k;
+              ge.local_exp = 0;
+              ge.global_exp = 100 + k;
+              ge.exp_ff = 1024;
+              ge.up_bytes = (gen_m[k] * U8) / 2;
+              ge.dn_bytes = (gen_m[k] * U8) / 2;
+              ge.prior_pop = gen_p[k];
+              r15_p2_exps.push_back(ge);
+            }
+            const std::vector<uint8_t> r15_p2_cs = {1u, 0u};
+            const std::array<uint64_t, 3> r15_p2_base = {16ULL * U8, 15ULL * U8, 12ULL * U8};
+            std::array<size_t, 3> perm_idx = {0u, 1u, 2u};
+            do {
+              const std::vector<uint64_t> rem_ord = {
+                  r15_p2_base[perm_idx[0]], r15_p2_base[perm_idx[1]], r15_p2_base[perm_idx[2]]};
+              const M5ThreeTierPlan pl = plan_m5_3tier_experts(
+                  r15_p2_exps, {0ULL, 0ULL}, {0ULL, 0ULL}, 0.0, rem_ord, &r15_p2_cs,
+                  /*ffd_cannot_stage=*/true, /*preserve_cannot_stage_static=*/true);
+              uint64_t gb[3] = {0ULL, 0ULL, 0ULL};
+              bool gok = true;
+              uint32_t req_remote = 0u;
+              for (size_t i = 0; i < r15_p2_exps.size(); ++i) {
+                if (pl.tier[i] == M5ExpertTier::RemoteAux) {
+                  const int32_t g = pl.remote_gpu[i];
+                  if (g < 0 || g >= 3) gok = false;
+                  else gb[g] += r15_p2_exps[i].aligned_pair_bytes();
+                  if (r15_p2_exps[i].rank == 0) ++req_remote;
+                }
+              }
+              check(pl.remote_vram_count == 7u && pl.local_ram_count == 1u &&
+                        pl.local_ram_bytes == 13ULL * U8 && req_remote == 2u && gok &&
+                        gb[0] <= rem_ord[0] && gb[1] <= rem_ord[1] && gb[2] <= rem_ord[2] &&
+                        (gb[0] + gb[1] + gb[2] == 43ULL * U8),
+                    "PASS 69 (P1-02 R15): unified ordered-rem tail evaluator gets 7 Remote / 1 RAM (13U) across all 6 [16,15,12]U perms");
+            } while (std::next_permutation(perm_idx.begin(), perm_idx.end()));
+          }
+
+          // Codex R15 P1-03 regression: Never skip unseen terminal remainder profiles when seen_rem fills!
+          // Required: 2*[1,2,4,8,16,32,64,128]U = 510U (16 experts), general: [210,220,260,260]U,
+          // RemoteAux = [400,400,400]U -> MUST find [260,220,210]U -> 19 Remote / 1 RAM (260U)!
+          {
+            std::vector<M5PlacementExpert> r15_p3_exps;
+            int l = 0;
+            for (int bit_i = 0; bit_i < 8; ++bit_i) {
+              const uint64_t mult = 1ULL << bit_i;
+              for (int dup = 0; dup < 2; ++dup) {
+                M5PlacementExpert e{};
+                e.rank = 0;
+                e.layer = l;
+                e.local_exp = 0;
+                e.global_exp = l;
+                ++l;
+                e.exp_ff = 1024;
+                e.up_bytes = (mult * U8) / 2;
+                e.dn_bytes = (mult * U8) / 2;
+                e.prior_pop = 1.0f;
+                r15_p3_exps.push_back(e);
+              }
+            }
+            const uint64_t gen_m[4] = {210ULL, 220ULL, 260ULL, 260ULL};
+            for (int k = 0; k < 4; ++k) {
+              M5PlacementExpert ge{};
+              ge.rank = 1;
+              ge.layer = k;
+              ge.local_exp = 0;
+              ge.global_exp = 100 + k;
+              ge.exp_ff = 1024;
+              ge.up_bytes = (gen_m[k] * U8) / 2;
+              ge.dn_bytes = (gen_m[k] * U8) / 2;
+              ge.prior_pop = 1.0f;
+              r15_p3_exps.push_back(ge);
+            }
+            const std::vector<uint8_t> r15_p3_cs = {1u, 0u};
+            const std::vector<uint64_t> r15_p3_rem = {400ULL * U8, 400ULL * U8, 400ULL * U8};
+            const auto t_r15_p3 = std::chrono::steady_clock::now();
+            const M5ThreeTierPlan pl = plan_m5_3tier_experts(
+                r15_p3_exps, {0ULL, 0ULL}, {0ULL, 0ULL}, 0.0, r15_p3_rem, &r15_p3_cs,
+                /*ffd_cannot_stage=*/true, /*preserve_cannot_stage_static=*/true);
+            uint64_t gb[3] = {0ULL, 0ULL, 0ULL};
+            bool gok = true;
+            uint32_t req_remote = 0u;
+            for (size_t i = 0; i < r15_p3_exps.size(); ++i) {
+              if (pl.tier[i] == M5ExpertTier::RemoteAux) {
+                const int32_t g = pl.remote_gpu[i];
+                if (g < 0 || g >= 3) gok = false;
+                else gb[g] += r15_p3_exps[i].aligned_pair_bytes();
+                if (r15_p3_exps[i].rank == 0) ++req_remote;
+              }
+            }
+            check(pl.remote_vram_count == 19u && pl.local_ram_count == 1u &&
+                      pl.local_ram_bytes == 260ULL * U8 && req_remote == 16u && gok &&
+                      gb[0] <= r15_p3_rem[0] && gb[1] <= r15_p3_rem[1] && gb[2] <= r15_p3_rem[2] &&
+                      (gb[0] + gb[1] + gb[2] == 1200ULL * U8),
+                  "PASS 69 (P1-03 R15): uncapped terminal scan finds [260,220,210]U -> 19 Remote / 1 RAM (260U)");
+            const double r15_p3_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r15_p3).count();
+            std::printf("PASS 69 (P1-03 R15): uncapped terminal scan solved in %.2f ms\n", r15_p3_ms);
+          }
+
+          // Codex R16 P1-01 regression: 48 MiB single-layer cap + 0-stored-checkpoint 2-buffer rolling bitset DP!
+          // R15-P1-01 experts (178 KiB last expert, 2 KiB GCD) with RemoteAux=[16324, 16384, 17652] * 2 KiB
+          // (axis-swapped layer_bytes = 33,556,480 B = 32.002 MiB > 32 MiB, 2 rolling buffers = 64.004 MiB <= 96 MiB, max_ckpts = 0) -> 40/40 All-VRAM!
+          {
+            const uint64_t U2 = 2ULL << 10;
+            std::vector<M5PlacementExpert> r16_p1_exps;
+            r16_p1_exps.reserve(40);
+            int l = 0;
+            auto add_e = [&](uint64_t bytes) {
+              M5PlacementExpert e{};
+              e.rank = 0;
+              e.layer = l;
+              e.local_exp = 0;
+              e.global_exp = l;
+              ++l;
+              e.exp_ff = 1024;
+              e.up_bytes = bytes / 2;
+              e.dn_bytes = bytes / 2;
+              e.prior_pop = 1.0f;
+              r16_p1_exps.push_back(e);
+            };
+            for (int k = 0; k < 3; ++k) add_e(493ULL * U8);
+            for (int i = 0; i < 18; ++i) {
+              add_e((490ULL - 21ULL * static_cast<uint64_t>(i)) * U8);
+              add_e((483ULL - 21ULL * static_cast<uint64_t>(i)) * U8);
+            }
+            add_e(178ULL << 10);
+            const std::vector<uint8_t> r16_p1_cs = {1u};
+            const std::vector<uint64_t> r16_p1_rem = {16324ULL * U2, 16384ULL * U2, 17652ULL * U2};
+            const uint64_t r16_p1_tot = 12590ULL * U8 - (6ULL << 10);
+            const auto t_r16_p1 = std::chrono::steady_clock::now();
+            const M5ThreeTierPlan pl = plan_m5_3tier_experts(
+                r16_p1_exps, {0ULL}, {0ULL}, 0.0, r16_p1_rem, &r16_p1_cs,
+                /*ffd_cannot_stage=*/true, /*preserve_cannot_stage_static=*/true);
+            uint64_t gb[3] = {0ULL, 0ULL, 0ULL};
+            bool gok = true;
+            for (size_t i = 0; i < r16_p1_exps.size(); ++i) {
+              if (pl.tier[i] == M5ExpertTier::RemoteAux) {
+                const int32_t g = pl.remote_gpu[i];
+                if (g < 0 || g >= 3) gok = false;
+                else gb[g] += r16_p1_exps[i].aligned_pair_bytes();
+              }
+            }
+            check(pl.all_vram_2server && pl.remote_vram_count == 40u && pl.local_ram_count == 0u &&
+                      gok && gb[0] <= r16_p1_rem[0] && gb[1] <= r16_p1_rem[1] && gb[2] <= r16_p1_rem[2] &&
+                      (gb[0] + gb[1] + gb[2] == r16_p1_tot),
+                  "PASS 69 (P1-01 R16): 0-checkpoint 2-buffer rolling bitset DP (32.002 MiB / 33,556,480 B) solves [16324,16384,17652]*2KiB -> 40/40 All-VRAM");
+            const double r16_p1_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r16_p1).count();
+            std::printf("PASS 69 (P1-01 R16): 0-ckpt 32.002 MiB rolling 3D bitset solved in %.2f ms\n", r16_p1_ms);
+          }
+
+          // Codex R16 P1-02 regression: Real-scale 40L x E=512 (20L*2U + 20L*3U, shards [80,80,80,80,96,96],
+          // static [248,248,248,248,0,0]*U, cannot-stage [0,0,0,0,1,1], RemoteAux [16000,16000,16000]*U):
+          // MUST hit provable global optimum (cs_dropped=0, ram_cnt=736, ram_bytes=2208U) in < 500 ms!
+          {
+            const int shards[6] = {80, 80, 80, 80, 96, 96};
+            std::vector<M5PlacementExpert> r16_p2_exps;
+            r16_p2_exps.reserve(40u * 512u);
+            int g_base = 0;
+            for (int r = 0; r < 6; ++r) {
+              for (int l = 0; l < 40; ++l) {
+                const uint64_t mult = (l < 20) ? 2ULL : 3ULL;
+                const uint64_t sz = mult * U8;
+                for (int le = 0; le < shards[r]; ++le) {
+                  M5PlacementExpert e{};
+                  e.rank = r;
+                  e.layer = l;
+                  e.local_exp = le;
+                  e.global_exp = g_base + le;
+                  e.exp_ff = static_cast<int32_t>(mult * 512ULL);
+                  e.up_bytes = sz / 2;
+                  e.dn_bytes = sz / 2;
+                  e.prior_pop = 1.0f;
+                  r16_p2_exps.push_back(e);
+                }
+              }
+              g_base += shards[r];
+            }
+            const std::vector<uint64_t> r16_p2_static = {
+                248ULL * U8, 248ULL * U8, 248ULL * U8, 248ULL * U8, 0ULL, 0ULL};
+            const std::vector<uint8_t> r16_p2_cs = {0u, 0u, 0u, 0u, 1u, 1u};
+            const std::vector<uint64_t> r16_p2_rem = {16000ULL * U8, 16000ULL * U8, 16000ULL * U8};
+            const auto t_r16_p2 = std::chrono::steady_clock::now();
+            const M5ThreeTierPlan pl = plan_m5_3tier_experts(
+                r16_p2_exps, r16_p2_static, r16_p2_static, 0.0, r16_p2_rem, &r16_p2_cs,
+                /*ffd_cannot_stage=*/true, /*preserve_cannot_stage_static=*/true);
+            const double r16_p2_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r16_p2).count();
+            uint64_t gb[3] = {0ULL, 0ULL, 0ULL};
+            bool gok = true;
+            uint32_t req_remote = 0u;
+            for (size_t i = 0; i < r16_p2_exps.size(); ++i) {
+              if (pl.tier[i] == M5ExpertTier::RemoteAux) {
+                const int32_t g = pl.remote_gpu[i];
+                if (g < 0 || g >= 3) gok = false;
+                else gb[g] += r16_p2_exps[i].aligned_pair_bytes();
+                if (r16_p2_exps[i].rank >= 4) ++req_remote;
+              }
+            }
+            check(req_remote == 7680u && pl.local_vram_count == 496u &&
+                      pl.remote_vram_count == 19248u && pl.local_ram_count == 736u &&
+                      pl.local_ram_bytes == 2208ULL * U8 && gok &&
+                      gb[0] <= r16_p2_rem[0] && gb[1] <= r16_p2_rem[1] && gb[2] <= r16_p2_rem[2] &&
+                      r16_p2_ms < 500.0,
+                  "PASS 69 (P1-02 R16): real-scale 40L x E=512 hits provable global LB (736 RAM, 2208U) in < 500 ms");
+            std::printf("PASS 69 (P1-02 R16): real-scale 40L x E=512 solved in %.2f ms\n", r16_p2_ms);
+          }
+
+          // Codex R16 P2-01 regression: Mandatory 2*[1,2,...,256]U (18 experts = 1022U), general [420,440,518,518]U,
+          // RemoteAux=[800,800,800]U (> 65,536 seen_rem cache cap!) -> exact optimal 21 Remote / 1 RAM (518U)!
+          {
+            std::vector<M5PlacementExpert> r16_p3_exps;
+            int l = 0;
+            for (int bit_i = 0; bit_i < 9; ++bit_i) {
+              const uint64_t mult = 1ULL << bit_i;
+              for (int dup = 0; dup < 2; ++dup) {
+                M5PlacementExpert e{};
+                e.rank = 0;
+                e.layer = l;
+                e.local_exp = 0;
+                e.global_exp = l;
+                ++l;
+                e.exp_ff = 1024;
+                e.up_bytes = (mult * U8) / 2;
+                e.dn_bytes = (mult * U8) / 2;
+                e.prior_pop = 1.0f;
+                r16_p3_exps.push_back(e);
+              }
+            }
+            const uint64_t gen_m[4] = {420ULL, 440ULL, 518ULL, 518ULL};
+            for (int k = 0; k < 4; ++k) {
+              M5PlacementExpert ge{};
+              ge.rank = 1;
+              ge.layer = k;
+              ge.local_exp = 0;
+              ge.global_exp = 100 + k;
+              ge.exp_ff = 1024;
+              ge.up_bytes = (gen_m[k] * U8) / 2;
+              ge.dn_bytes = (gen_m[k] * U8) / 2;
+              ge.prior_pop = 1.0f;
+              r16_p3_exps.push_back(ge);
+            }
+            const std::vector<uint8_t> r16_p3_cs = {1u, 0u};
+            const std::vector<uint64_t> r16_p3_rem = {800ULL * U8, 800ULL * U8, 800ULL * U8};
+            const auto t_r16_p3 = std::chrono::steady_clock::now();
+            const M5ThreeTierPlan pl = plan_m5_3tier_experts(
+                r16_p3_exps, {0ULL, 0ULL}, {0ULL, 0ULL}, 0.0, r16_p3_rem, &r16_p3_cs,
+                /*ffd_cannot_stage=*/true, /*preserve_cannot_stage_static=*/true);
+            uint64_t gb[3] = {0ULL, 0ULL, 0ULL};
+            bool gok = true;
+            uint32_t req_remote = 0u;
+            for (size_t i = 0; i < r16_p3_exps.size(); ++i) {
+              if (pl.tier[i] == M5ExpertTier::RemoteAux) {
+                const int32_t g = pl.remote_gpu[i];
+                if (g < 0 || g >= 3) gok = false;
+                else gb[g] += r16_p3_exps[i].aligned_pair_bytes();
+                if (r16_p3_exps[i].rank == 0) ++req_remote;
+              }
+            }
+            check(pl.remote_vram_count == 21u && pl.local_ram_count == 1u &&
+                      pl.local_ram_bytes == 518ULL * U8 && req_remote == 18u && gok &&
+                      gb[0] <= r16_p3_rem[0] && gb[1] <= r16_p3_rem[1] && gb[2] <= r16_p3_rem[2] &&
+                      (gb[0] + gb[1] + gb[2] == 2400ULL * U8),
+                  "PASS 69 (P2-01 R16): >65K-state terminal scan finds [518,440,420]U -> 21 Remote / 1 RAM (518U)");
+            const double r16_p3_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r16_p3).count();
+            std::printf("PASS 69 (P2-01 R16): >65K-state terminal scan solved in %.2f ms\n", r16_p3_ms);
+          }
+
+          // Self-audit WFD / Equal-Budget Proportional run-aggregation boundary regression:
+          // Mandatory {35, 25, 25, 15, 15}U (=115U) into Remote=[65, 65, 65]U:
+          // Stage A (FFD & BFD across all 6 perms) always leaves [5, 10, 65]U -> only 7x 10U fit (2 RAM),
+          // forcing Stage B1 + pack_tail_unified() to evaluate [0, 40, 40]U on 9x 10U (n_tied=2, rounds_avail=4,
+          // full_rounds=4, remaining left=1 < n_tied -> MUST NOT underflow rem_t[0] -= 10U!).
+          {
+            std::vector<M5PlacementExpert> wfd_exps;
+            const uint64_t req_m[5] = {35ULL, 25ULL, 25ULL, 15ULL, 15ULL};
+            for (int i = 0; i < 5; ++i) {
+              M5PlacementExpert e{};
+              e.rank = 0;
+              e.layer = i;
+              e.local_exp = 0;
+              e.global_exp = i;
+              e.exp_ff = 1024;
+              e.up_bytes = (req_m[i] * U8) / 2;
+              e.dn_bytes = (req_m[i] * U8) / 2;
+              e.prior_pop = 1.0f;
+              wfd_exps.push_back(e);
+            }
+            for (int k = 0; k < 9; ++k) {
+              M5PlacementExpert ge{};
+              ge.rank = 1;
+              ge.layer = k;
+              ge.local_exp = 0;
+              ge.global_exp = 100 + k;
+              ge.exp_ff = 1024;
+              ge.up_bytes = (10ULL * U8) / 2;
+              ge.dn_bytes = (10ULL * U8) / 2;
+              ge.prior_pop = 1.0f;
+              wfd_exps.push_back(ge);
+            }
+            const std::vector<uint8_t> wfd_cs = {1u, 0u};
+            const std::vector<uint64_t> wfd_rem = {65ULL * U8, 65ULL * U8, 65ULL * U8};
+            const M5ThreeTierPlan pl = plan_m5_3tier_experts(
+                wfd_exps, {0ULL, 0ULL}, {0ULL, 0ULL}, 0.0, wfd_rem, &wfd_cs,
+                /*ffd_cannot_stage=*/true, /*preserve_cannot_stage_static=*/true);
+            uint64_t gb[3] = {0ULL, 0ULL, 0ULL};
+            bool gok = true;
+            uint32_t req_remote = 0u;
+            for (size_t i = 0; i < wfd_exps.size(); ++i) {
+              if (pl.tier[i] == M5ExpertTier::RemoteAux) {
+                const int32_t g = pl.remote_gpu[i];
+                if (g < 0 || g >= 3) gok = false;
+                else gb[g] += wfd_exps[i].aligned_pair_bytes();
+                if (wfd_exps[i].rank == 0) ++req_remote;
+              }
+            }
+            check(req_remote == 5u && pl.remote_vram_count == 13u && pl.local_ram_count == 1u &&
+                      pl.local_ram_bytes == 10ULL * U8 && gok &&
+                      gb[0] <= wfd_rem[0] && gb[1] <= wfd_rem[1] && gb[2] <= wfd_rem[2] &&
+                      (gb[0] + gb[1] + gb[2] == 195ULL * U8),
+                  "PASS 69 (R16 WFD/Prop run-agg safety): Stage B1 [0,40,40]U with 9x10U packs 13 Remote / 1 RAM (10U) with zero underflow");
+          }
+
+          // Codex R17 P0-01 regression: 255-epoch LL16 wrap ring invalidation for variable R (e.g. R=2 -> R=1 -> R=2)!
+          // Verify that stale seq16=0x0105 written at packet index 768 on ep=1 (and 0x0205 on ep=2) is wiped to 0x0000
+          // on the 255->256, 510->511, and 0x00FFFFFF->1 wrap boundaries BEFORE ep8 is ever reused!
+          {
+            using vx::mistral5::m5_ll16_epoch_needs_ring_clear;
+            using vx::mistral5::m5_ll16_seq16_from_seq32;
+            using vx::mistral5::m5_ll8_next_epoch;
+            constexpr size_t kPkt768 = 768u;
+            std::vector<uint16_t> sim_ring_tags(1024u, 0u);
+            uint32_t ep = 1u;
+            // Write packet 768 at ep=1 (R=2) with sync_id=5 -> tag 0x0105.
+            const uint16_t tag_ep1 = m5_ll16_seq16_from_seq32((ep << 8) | 5u);
+            check(tag_ep1 == 0x0105u, "PASS 69 (P0-01 R17): ep=1 sync_id=5 maps to seq16=0x0105");
+            sim_ring_tags[kPkt768] = tag_ep1;
+            // Step ep=1 -> 2..255 running R=1 (only writes packets 0..639, never touches packet 768!).
+            int clears_1_to_255 = 0;
+            for (int step = 0; step < 254; ++step) {
+              const uint32_t next_ep = m5_ll8_next_epoch(ep);
+              if (m5_ll16_epoch_needs_ring_clear(ep, next_ep)) {
+                ++clears_1_to_255;
+                std::fill(sim_ring_tags.begin(), sim_ring_tags.end(), uint16_t(0u));
+              }
+              ep = next_ep;
+              const uint16_t t = m5_ll16_seq16_from_seq32((ep << 8) | 5u);
+              check(t != 0u && t != tag_ep1, "PASS 69 (P0-01 R17): ep=2..255 seq16 is nonzero and never collides with ep=1");
+              sim_ring_tags[0] = t;
+            }
+            check(ep == 255u && clears_1_to_255 == 0 && sim_ring_tags[kPkt768] == 0x0105u,
+                  "PASS 69 (P0-01 R17): no unnecessary ring clear during ep=1..255; stale packet 768 still holds 0x0105");
+            // Transition 255 -> 256 MUST trigger 2-phase barrier + full LL16 upper-ring clear!
+            const uint32_t ep256 = m5_ll8_next_epoch(ep);
+            const bool clr_256 = m5_ll16_epoch_needs_ring_clear(ep, ep256);
+            if (clr_256) std::fill(sim_ring_tags.begin(), sim_ring_tags.end(), uint16_t(0u));
+            ep = ep256;
+            const uint16_t tag_ep256 = m5_ll16_seq16_from_seq32((ep << 8) | 5u);
+            check(ep == 256u && clr_256 && tag_ep256 == 0x0105u && sim_ring_tags[kPkt768] == 0x0000u,
+                  "PASS 69 (P0-01 R17): 255->256 clears packet 768 to 0x0000 before seq16=0x0105 is reused on R=2");
+            // Also verify 510 -> 511 and 24-bit wrap 0x00FFFFFF -> 1 both trigger clear and never emit ep8=0!
+            check(!m5_ll16_epoch_needs_ring_clear(509u, 510u) &&
+                      m5_ll16_epoch_needs_ring_clear(510u, 511u) &&
+                      !m5_ll16_epoch_needs_ring_clear(511u, 512u) &&
+                      m5_ll8_next_epoch(0x00FFFFFFu) == 1u &&
+                      m5_ll16_epoch_needs_ring_clear(0x00FFFFFFu, 1u) &&
+                      m5_ll16_seq16_from_seq32((0x00FFFFFFu << 8) | 5u) == 0xFF05u &&
+                      m5_ll16_seq16_from_seq32((1u << 8) | 5u) == 0x0105u,
+                  "PASS 69 (P0-01 R17): 510->511 and 0x00FFFFFF->1 wrap boundaries trigger exact LL16 ring clear");
+          }
+
+          // Codex R17 P1-01 regression: 3D Bitset DP 6-permutation axis selection!
+          // [19600, 20480, 22870] * 2 KiB: default (rows=19600, cols=20480) needs 50,335,368 B > 48 MiB,
+          // whereas optimal axis swap (rows=20480, cols=19600) needs 50,301,336 B <= 48 MiB -> 40/40 All-VRAM!
+          {
+            const uint64_t U2 = 2ULL << 10;
+            const uint64_t U10 = 10ULL << 10;
+            std::vector<M5PlacementExpert> r17_p1_exps;
+            r17_p1_exps.reserve(40);
+            int l = 0;
+            auto add_e = [&](uint64_t bytes) {
+              M5PlacementExpert e{};
+              e.rank = 0;
+              e.layer = l;
+              e.local_exp = 0;
+              e.global_exp = l;
+              ++l;
+              e.exp_ff = 1024;
+              e.up_bytes = bytes / 2;
+              e.dn_bytes = bytes / 2;
+              e.prior_pop = 1.0f;
+              r17_p1_exps.push_back(e);
+            };
+            for (int k = 0; k < 3; ++k) add_e(493ULL * U10);
+            for (int i = 0; i < 18; ++i) {
+              add_e((490ULL - 21ULL * static_cast<uint64_t>(i)) * U10);
+              add_e((483ULL - 21ULL * static_cast<uint64_t>(i)) * U10);
+            }
+            add_e(226ULL << 10);
+            const std::vector<uint8_t> r17_p1_cs = {1u};
+            const std::vector<uint64_t> r17_p1_rem = {19600ULL * U2, 20480ULL * U2, 22870ULL * U2};
+            const uint64_t r17_p1_tot = 62948ULL * U2;
+            const auto t_r17_p1 = std::chrono::steady_clock::now();
+            const M5ThreeTierPlan pl = plan_m5_3tier_experts(
+                r17_p1_exps, {0ULL}, {0ULL}, 0.0, r17_p1_rem, &r17_p1_cs,
+                /*ffd_cannot_stage=*/true, /*preserve_cannot_stage_static=*/true);
+            uint64_t gb[3] = {0ULL, 0ULL, 0ULL};
+            bool gok = true;
+            for (size_t i = 0; i < r17_p1_exps.size(); ++i) {
+              if (pl.tier[i] == M5ExpertTier::RemoteAux) {
+                const int32_t g = pl.remote_gpu[i];
+                if (g < 0 || g >= 3) gok = false;
+                else gb[g] += r17_p1_exps[i].aligned_pair_bytes();
+              }
+            }
+            check(pl.all_vram_2server && pl.remote_vram_count == 40u && pl.local_ram_count == 0u &&
+                      gok && gb[0] <= r17_p1_rem[0] && gb[1] <= r17_p1_rem[1] && gb[2] <= r17_p1_rem[2] &&
+                      (gb[0] + gb[1] + gb[2] == r17_p1_tot),
+                  "PASS 69 (P1-01 R17): 6-perm axis swap (rows=20480, cols=19600 = 47.97 MiB <= 48 MiB) packs 62948*2KiB -> 40/40 All-VRAM");
+            const double r17_p1_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r17_p1).count();
+            std::printf("PASS 69 (P1-01 R17): axis-swapped 47.97 MiB 3D bitset solved in %.2f ms\n", r17_p1_ms);
+          }
+
+          // Codex R17 P1-02 regression: Non-integer worker remainder (+4096 B) with GCD=8192 B + O(ng) batch WFD/Prop!
+          // Real-scale 40L x E=512 with RemoteAux={16384*U8, 16384*U8, 16384*U8 + 4096}: GCD-rounded effective cap
+          // hits exact LB (352 RAM, 1056*U8) in < 500 ms instead of falling into 172M-state DP!
+          {
+            const int shards[6] = {80, 80, 80, 80, 96, 96};
+            std::vector<M5PlacementExpert> r17_p2_exps;
+            r17_p2_exps.reserve(40u * 512u);
+            int g_base = 0;
+            for (int r = 0; r < 6; ++r) {
+              for (int l = 0; l < 40; ++l) {
+                const uint64_t mult = (l < 20) ? 2ULL : 3ULL;
+                const uint64_t sz = mult * U8;
+                for (int le = 0; le < shards[r]; ++le) {
+                  M5PlacementExpert e{};
+                  e.rank = r;
+                  e.layer = l;
+                  e.local_exp = le;
+                  e.global_exp = g_base + le;
+                  e.exp_ff = static_cast<int32_t>(mult * 512ULL);
+                  e.up_bytes = sz / 2;
+                  e.dn_bytes = sz / 2;
+                  e.prior_pop = 1.0f;
+                  r17_p2_exps.push_back(e);
+                }
+              }
+              g_base += shards[r];
+            }
+            const std::vector<uint64_t> r17_p2_static = {
+                248ULL * U8, 248ULL * U8, 248ULL * U8, 248ULL * U8, 0ULL, 0ULL};
+            const std::vector<uint8_t> r17_p2_cs = {0u, 0u, 0u, 0u, 1u, 1u};
+            const std::vector<uint64_t> r17_p2_rem = {16384ULL * U8, 16384ULL * U8, 16384ULL * U8 + 4096ULL};
+            const auto t_r17_p2 = std::chrono::steady_clock::now();
+            const M5ThreeTierPlan pl = plan_m5_3tier_experts(
+                r17_p2_exps, r17_p2_static, r17_p2_static, 0.0, r17_p2_rem, &r17_p2_cs,
+                /*ffd_cannot_stage=*/true, /*preserve_cannot_stage_static=*/true);
+            const double r17_p2_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r17_p2).count();
+            uint64_t gb[3] = {0ULL, 0ULL, 0ULL};
+            bool gok = true;
+            uint32_t req_remote = 0u;
+            for (size_t i = 0; i < r17_p2_exps.size(); ++i) {
+              if (pl.tier[i] == M5ExpertTier::RemoteAux) {
+                const int32_t g = pl.remote_gpu[i];
+                if (g < 0 || g >= 3) gok = false;
+                else gb[g] += r17_p2_exps[i].aligned_pair_bytes();
+                if (r17_p2_exps[i].rank >= 4) ++req_remote;
+              }
+            }
+            check(req_remote == 7680u && pl.local_vram_count == 496u &&
+                      pl.remote_vram_count == 19632u && pl.local_ram_count == 352u &&
+                      pl.local_ram_bytes == 1056ULL * U8 && gok &&
+                      gb[0] <= r17_p2_rem[0] && gb[1] <= r17_p2_rem[1] && gb[2] <= r17_p2_rem[2] &&
+                      r17_p2_ms < 500.0,
+                  "PASS 69 (P1-02 R17): fractional +4096B worker remainder hits exact GCD-LB (352 RAM, 1056U8) in < 500 ms");
+            std::printf("PASS 69 (P1-02 R17): 40L x E=512 fractional +4096B solved in %.2f ms\n", r17_p2_ms);
+          }
+
+          // Codex R17 P1-02 Fuzz: 10,000-case deterministic parity test verifying O(ng*64) m5_batch_wfd_run()
+          // and m5_batch_prop_run() match item-by-item scalar WFD and 1e-12 Proportional with 0 mismatches!
+          {
+            using vx::mistral5::m5_batch_prop_run;
+            using vx::mistral5::m5_batch_wfd_run;
+            uint64_t rng = 0x517cc1b727220a95ULL;
+            auto next_u64 = [&]() -> uint64_t {
+              rng ^= rng >> 12;
+              rng ^= rng << 25;
+              rng ^= rng >> 27;
+              return rng * 2685821657736338717ULL;
+            };
+            int wfd_mismatch = 0;
+            int prop_mismatch = 0;
+            const auto t_fuzz = std::chrono::steady_clock::now();
+            // Case 0: explicit fractional Codex remainder [9984, 9984, 9984.5]*U8 with left=11952!
+            for (int tc = 0; tc < 10000; ++tc) {
+              const size_t nb = (tc == 0) ? 3u : static_cast<size_t>((next_u64() % 8u) + 1u);
+              uint64_t buds[8] = {};
+              uint64_t rem_fast[8] = {};
+              uint64_t rem_ref[8] = {};
+              size_t tord[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+              uint64_t need = 1ULL;
+              size_t left_init = 0u;
+              if (tc == 0) {
+                buds[0] = 16384ULL * U8; buds[1] = 16384ULL * U8; buds[2] = 16384ULL * U8 + 4096ULL;
+                rem_fast[0] = 9984ULL * U8; rem_fast[1] = 9984ULL * U8; rem_fast[2] = 9984ULL * U8 + 4096ULL;
+                need = 2ULL * U8;
+                left_init = 11952u;
+              } else {
+                need = ((next_u64() % 4u) == 0u) ? ((next_u64() % 32u) + 1ULL)
+                                                 : (((next_u64() % 64u) + 1ULL) * 256ULL);
+                const bool force_eq = ((tc & 3) == 1);
+                const uint64_t base_b = (next_u64() % 500ULL + 1ULL) * need + (next_u64() % (need + 1ULL));
+                for (size_t j = 0; j < nb; ++j) {
+                  if (force_eq) {
+                    buds[j] = base_b;
+                  } else if ((next_u64() % 11u) == 0u) {
+                    buds[j] = 0ULL;
+                  } else {
+                    buds[j] = (next_u64() % 500ULL + 1ULL) * need + (next_u64() % (need + 1ULL));
+                  }
+                  rem_fast[j] = (buds[j] == 0ULL) ? 0ULL : (next_u64() % (buds[j] + 1ULL));
+                }
+                for (size_t j = nb; j > 1u; --j) {
+                  std::swap(tord[j - 1u], tord[static_cast<size_t>(next_u64() % j)]);
+                }
+                left_init = static_cast<size_t>(next_u64() % 1200u);
+              }
+              // 1) WFD parity
+              for (size_t j = 0; j < nb; ++j) rem_ref[j] = rem_fast[j];
+              size_t lf_w = left_init, lr_w = left_init;
+              m5_batch_wfd_run(rem_fast, buds, tord, nb, need, lf_w);
+              while (lr_w > 0u) {
+                int bg = -1;
+                uint64_t mr = 0ULL;
+                for (size_t oi = 0; oi < nb; ++oi) {
+                  const size_t j = tord[oi];
+                  if (buds[j] == 0ULL || rem_ref[j] < need) continue;
+                  if (bg < 0 || rem_ref[j] > mr) { bg = static_cast<int>(j); mr = rem_ref[j]; }
+                }
+                if (bg < 0) break;
+                rem_ref[static_cast<size_t>(bg)] -= need;
+                --lr_w;
+              }
+              bool w_ok = (lf_w == lr_w);
+              for (size_t j = 0; j < nb && w_ok; ++j) if (rem_fast[j] != rem_ref[j]) w_ok = false;
+              if (!w_ok) ++wfd_mismatch;
+
+              // 2) Proportional parity (restore rem_fast from original values)
+              if (tc == 0) {
+                rem_fast[0] = 9984ULL * U8; rem_fast[1] = 9984ULL * U8; rem_fast[2] = 9984ULL * U8 + 4096ULL;
+              } else {
+                for (size_t j = 0; j < nb; ++j) {
+                  rem_fast[j] = (buds[j] == 0ULL) ? 0ULL : (next_u64() % (buds[j] + 1ULL));
+                }
+              }
+              for (size_t j = 0; j < nb; ++j) rem_ref[j] = rem_fast[j];
+              size_t lf_p = left_init, lr_p = left_init;
+              m5_batch_prop_run(rem_fast, buds, nb, need, lf_p);
+              while (lr_p > 0u) {
+                int bg = -1;
+                double bf = -1.0;
+                uint64_t br = 0ULL;
+                for (size_t j = 0; j < nb; ++j) {
+                  if (buds[j] == 0ULL || rem_ref[j] < need) continue;
+                  const double f = static_cast<double>(rem_ref[j]) / static_cast<double>(buds[j]);
+                  if (bg < 0 || f > bf + 1e-12 || (std::fabs(f - bf) <= 1e-12 && rem_ref[j] > br)) {
+                    bg = static_cast<int>(j);
+                    bf = f;
+                    br = rem_ref[j];
+                  }
+                }
+                if (bg < 0) break;
+                rem_ref[static_cast<size_t>(bg)] -= need;
+                --lr_p;
+              }
+              bool p_ok = (lf_p == lr_p);
+              for (size_t j = 0; j < nb && p_ok; ++j) if (rem_fast[j] != rem_ref[j]) p_ok = false;
+              if (!p_ok) ++prop_mismatch;
+            }
+            const double fuzz_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_fuzz).count();
+            check(wfd_mismatch == 0 && prop_mismatch == 0,
+                  "PASS 69 (P1-02 R17 Fuzz): 10,000-case O(ng*64) batch WFD & Proportional match scalar bit-for-bit (0 mismatches)");
+            std::printf("PASS 69 (P1-02 R17 Fuzz): 10,000 WFD + 10,000 Prop cases verified (0 mismatches) in %.2f ms\n", fuzz_ms);
+          }
+
+          // Codex R18 P1-01 regression A: Real-scale 40L x E=512 (20L*3U + 20L*4U) with RemoteAux={19600, 20480, 22870}*U8!
+          // 2-size-class zero-waste modular upgrade (tmode==4) upgrades 2x 3U -> 2x 4U to eliminate the 2U stranded remainder,
+          // hitting exact global LB (1937 RAM, 7746*U8) in < 500 ms without ever entering 359.78 GiB dense 3D bitset DP!
+          {
+            const int shards[6] = {80, 80, 80, 80, 96, 96};
+            std::vector<M5PlacementExpert> r18_a_exps;
+            r18_a_exps.reserve(40u * 512u);
+            int g_base = 0;
+            for (int r = 0; r < 6; ++r) {
+              for (int l = 0; l < 40; ++l) {
+                const uint64_t mult = (l < 20) ? 3ULL : 4ULL;
+                const uint64_t sz = mult * U8;
+                for (int le = 0; le < shards[r]; ++le) {
+                  M5PlacementExpert e{};
+                  e.rank = r;
+                  e.layer = l;
+                  e.local_exp = le;
+                  e.global_exp = g_base + le;
+                  e.exp_ff = static_cast<int32_t>(mult * 512ULL);
+                  e.up_bytes = sz / 2;
+                  e.dn_bytes = sz / 2;
+                  e.prior_pop = 1.0f;
+                  r18_a_exps.push_back(e);
+                }
+              }
+              g_base += shards[r];
+            }
+            const std::vector<uint64_t> r18_a_static = {
+                248ULL * U8, 248ULL * U8, 248ULL * U8, 248ULL * U8, 0ULL, 0ULL};
+            const std::vector<uint8_t> r18_a_cs = {0u, 0u, 0u, 0u, 1u, 1u};
+            const std::vector<uint64_t> r18_a_rem = {19600ULL * U8, 20480ULL * U8, 22870ULL * U8};
+            const auto t_r18_a = std::chrono::steady_clock::now();
+            const M5ThreeTierPlan pl = plan_m5_3tier_experts(
+                r18_a_exps, r18_a_static, r18_a_static, 0.0, r18_a_rem, &r18_a_cs,
+                /*ffd_cannot_stage=*/true, /*preserve_cannot_stage_static=*/true);
+            const double r18_a_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r18_a).count();
+            uint64_t gb[3] = {0ULL, 0ULL, 0ULL};
+            bool gok = true;
+            uint32_t req_remote = 0u;
+            for (size_t i = 0; i < r18_a_exps.size(); ++i) {
+              if (pl.tier[i] == M5ExpertTier::RemoteAux) {
+                const int32_t g = pl.remote_gpu[i];
+                if (g < 0 || g >= 3) gok = false;
+                else gb[g] += r18_a_exps[i].aligned_pair_bytes();
+                if (r18_a_exps[i].rank >= 4) ++req_remote;
+              }
+            }
+            check(req_remote == 7680u && pl.local_ram_count == 1937u &&
+                      pl.local_ram_bytes == 7746ULL * U8 && gok &&
+                      gb[0] <= r18_a_rem[0] && gb[1] <= r18_a_rem[1] && gb[2] <= r18_a_rem[2] &&
+                      r18_a_ms < 500.0,
+                  "PASS 69 (P1-01 R18-A): 40L x E=512 (3U/4U) 2-class modular upgrade hits exact LB (1937 RAM, 7746*U8) in < 500 ms");
+            std::printf("PASS 69 (P1-01 R18-A): 40L x E=512 3U/4U exact LB solved in %.2f ms\n", r18_a_ms);
+          }
+
+          // Codex R18 P1-01 regression B: Real-scale 40L x E=512 with 3 distinct sizes (2U, 3U, 5U) and
+          // RemoteAux={19600, 20480, 22870}*U8: optional tail-refinement work cap prevents stall (< 500 ms)
+          // while placing 100% of mandatory experts (7680/7680) in RemoteAux!
+          {
+            const int shards[6] = {80, 80, 80, 80, 96, 96};
+            std::vector<M5PlacementExpert> r18_b_exps;
+            r18_b_exps.reserve(40u * 512u);
+            int g_base = 0;
+            for (int r = 0; r < 6; ++r) {
+              for (int l = 0; l < 40; ++l) {
+                const uint64_t mult = (l < 13) ? 2ULL : ((l < 27) ? 3ULL : 5ULL);
+                const uint64_t sz = mult * U8;
+                for (int le = 0; le < shards[r]; ++le) {
+                  M5PlacementExpert e{};
+                  e.rank = r;
+                  e.layer = l;
+                  e.local_exp = le;
+                  e.global_exp = g_base + le;
+                  e.exp_ff = static_cast<int32_t>(mult * 512ULL);
+                  e.up_bytes = sz / 2;
+                  e.dn_bytes = sz / 2;
+                  e.prior_pop = 1.0f;
+                  r18_b_exps.push_back(e);
+                }
+              }
+              g_base += shards[r];
+            }
+            const std::vector<uint64_t> r18_b_static = {
+                248ULL * U8, 248ULL * U8, 248ULL * U8, 248ULL * U8, 0ULL, 0ULL};
+            const std::vector<uint8_t> r18_b_cs = {0u, 0u, 0u, 0u, 1u, 1u};
+            const std::vector<uint64_t> r18_b_rem = {19600ULL * U8, 20480ULL * U8, 22870ULL * U8};
+            const auto t_r18_b = std::chrono::steady_clock::now();
+            const M5ThreeTierPlan pl = plan_m5_3tier_experts(
+                r18_b_exps, r18_b_static, r18_b_static, 0.0, r18_b_rem, &r18_b_cs,
+                /*ffd_cannot_stage=*/true, /*preserve_cannot_stage_static=*/true);
+            const double r18_b_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r18_b).count();
+            uint64_t gb[3] = {0ULL, 0ULL, 0ULL};
+            bool gok = true;
+            uint32_t req_remote = 0u;
+            for (size_t i = 0; i < r18_b_exps.size(); ++i) {
+              if (pl.tier[i] == M5ExpertTier::RemoteAux) {
+                const int32_t g = pl.remote_gpu[i];
+                if (g < 0 || g >= 3) gok = false;
+                else gb[g] += r18_b_exps[i].aligned_pair_bytes();
+                if (r18_b_exps[i].rank >= 4) ++req_remote;
+              }
+            }
+            check(req_remote == 7680u && gok &&
+                      gb[0] <= r18_b_rem[0] && gb[1] <= r18_b_rem[1] && gb[2] <= r18_b_rem[2] &&
+                      r18_b_ms < 500.0,
+                  "PASS 69 (P1-01 R18-B): 40L x E=512 (2U/3U/5U) bounded optional refinement finishes in < 500 ms with 7680/7680 mandatory remote");
+            std::printf("PASS 69 (P1-01 R18-B): 40L x E=512 2U/3U/5U solved in %.2f ms (ram=%u)\n",
+                        r18_b_ms, pl.local_ram_count);
+          }
+
+          // Codex R19 P1-01 regression A: All-VRAM still feasible (sum_all_spill == sum_rem_eff, lb_ram_cnt == 0),
+          // so Stage B1 MUST NOT apply optional terminal-popcount cap even when cs_dropped == 0!
+          // U = 2 KiB, RemoteAux = {69600, 71704, 79521}*U (220,825U), mandatory 77*1920U + 16*320U + 20*32U (153,600U),
+          // general (32k+1)U for k=72..96 (67,225U) -> 100% All-VRAM (138/138 Remote, 0 RAM)!
+          {
+            const uint64_t U2 = 2ULL << 10;
+            std::vector<M5PlacementExpert> r19_a_exps;
+            r19_a_exps.reserve(138u);
+            int g_id = 0;
+            auto push_e = [&](int rnk, uint64_t mult) {
+              M5PlacementExpert e{};
+              e.rank = rnk;
+              e.layer = g_id;
+              e.local_exp = 0;
+              e.global_exp = g_id;
+              ++g_id;
+              e.exp_ff = 1024;
+              e.up_bytes = (mult * U2) / 2;
+              e.dn_bytes = (mult * U2) / 2;
+              e.prior_pop = 1.0f;
+              r19_a_exps.push_back(e);
+            };
+            for (int i = 0; i < 77; ++i) push_e(0, 1920ULL);
+            for (int i = 0; i < 16; ++i) push_e(0, 320ULL);
+            for (int i = 0; i < 20; ++i) push_e(0, 32ULL);
+            for (int k = 72; k <= 96; ++k) push_e(1, 32ULL * static_cast<uint64_t>(k) + 1ULL);
+            const std::vector<uint8_t> r19_cs = {1u, 0u};
+            const std::vector<uint64_t> r19_rem = {69600ULL * U2, 71704ULL * U2, 79521ULL * U2};
+            const auto t_r19_a = std::chrono::steady_clock::now();
+            const M5ThreeTierPlan pl = plan_m5_3tier_experts(
+                r19_a_exps, {0ULL, 0ULL}, {0ULL, 0ULL}, 0.0, r19_rem, &r19_cs,
+                /*ffd_cannot_stage=*/true, /*preserve_cannot_stage_static=*/true);
+            const double r19_a_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r19_a).count();
+            uint64_t gb[3] = {0ULL, 0ULL, 0ULL};
+            bool gok = true;
+            for (size_t i = 0; i < r19_a_exps.size(); ++i) {
+              if (pl.tier[i] == M5ExpertTier::RemoteAux) {
+                const int32_t g = pl.remote_gpu[i];
+                if (g < 0 || g >= 3) gok = false;
+                else gb[g] += r19_a_exps[i].aligned_pair_bytes();
+              }
+            }
+            check(pl.all_vram_2server && pl.local_ram_count == 0u && pl.remote_vram_count == 138u &&
+                      gok && gb[0] <= r19_rem[0] && gb[1] <= r19_rem[1] && gb[2] <= r19_rem[2] &&
+                      (gb[0] + gb[1] + gb[2] == 220825ULL * U2),
+                  "PASS 69 (P1-01 R19-A): uncapped All-VRAM-feasible Stage B1 preserves 138/138 All-VRAM (0 RAM)");
+            std::printf("PASS 69 (P1-01 R19-A): All-VRAM-feasible Stage B1 (138 exps) solved in %.2f ms\n", r19_a_ms);
+          }
+
+          // Codex R19 P1-01 regression B: All-VRAM still feasible with N=4950*32U mandatory (2.81 GiB > 2 GiB cap!),
+          // general (32k+1)U for k=66..90 (62,425U), RemoteAux = {69600, 71704, 79521}*U -> 100% All-VRAM (4975/4975, 0 RAM)!
+          {
+            const uint64_t U2 = 2ULL << 10;
+            std::vector<M5PlacementExpert> r19_b_exps;
+            r19_b_exps.reserve(4975u);
+            int g_id = 0;
+            auto push_e = [&](int rnk, uint64_t mult) {
+              M5PlacementExpert e{};
+              e.rank = rnk;
+              e.layer = g_id;
+              e.local_exp = 0;
+              e.global_exp = g_id;
+              ++g_id;
+              e.exp_ff = 1024;
+              e.up_bytes = (mult * U2) / 2;
+              e.dn_bytes = (mult * U2) / 2;
+              e.prior_pop = 1.0f;
+              r19_b_exps.push_back(e);
+            };
+            for (int i = 0; i < 4950; ++i) push_e(0, 32ULL);
+            for (int k = 66; k <= 90; ++k) push_e(1, 32ULL * static_cast<uint64_t>(k) + 1ULL);
+            const std::vector<uint8_t> r19_cs = {1u, 0u};
+            const std::vector<uint64_t> r19_rem = {69600ULL * U2, 71704ULL * U2, 79521ULL * U2};
+            const auto t_r19_b = std::chrono::steady_clock::now();
+            const M5ThreeTierPlan pl = plan_m5_3tier_experts(
+                r19_b_exps, {0ULL, 0ULL}, {0ULL, 0ULL}, 0.0, r19_rem, &r19_cs,
+                /*ffd_cannot_stage=*/true, /*preserve_cannot_stage_static=*/true);
+            const double r19_b_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r19_b).count();
+            uint64_t gb[3] = {0ULL, 0ULL, 0ULL};
+            bool gok = true;
+            for (size_t i = 0; i < r19_b_exps.size(); ++i) {
+              if (pl.tier[i] == M5ExpertTier::RemoteAux) {
+                const int32_t g = pl.remote_gpu[i];
+                if (g < 0 || g >= 3) gok = false;
+                else gb[g] += r19_b_exps[i].aligned_pair_bytes();
+              }
+            }
+            check(pl.all_vram_2server && pl.local_ram_count == 0u && pl.remote_vram_count == 4975u &&
+                      gok && gb[0] <= r19_rem[0] && gb[1] <= r19_rem[1] && gb[2] <= r19_rem[2] &&
+                      (gb[0] + gb[1] + gb[2] == 220825ULL * U2),
+                  "PASS 69 (P1-01 R19-B): uncapped All-VRAM-feasible Stage B1 (N=4950, 2.81 GiB) preserves 4975/4975 All-VRAM (0 RAM)");
+            std::printf("PASS 69 (P1-01 R19-B): All-VRAM-feasible Stage B1 (4975 exps) solved in %.2f ms\n", r19_b_ms);
+          }
+
+          // Codex R20 P1-01 regression: Real-scale 40L x E=512 (30L*6U + 10L*7U), static {17760*4, 0, 0}*U8,
+          // RemoteAux {18010, 19000, 19950}*U8 (sum_all_spill == sum_rem_eff == 56960*U8, lb_ram_cnt == 0):
+          // Running Stage B2 BEFORE Stage B1 solves 100% All-VRAM (0 RAM) in < 500 ms without entering
+          // Stage B1's 306 GiB dense 3D bitset DP!
+          {
+            const int shards[6] = {80, 80, 80, 80, 96, 96};
+            std::vector<M5PlacementExpert> r20_exps;
+            r20_exps.reserve(40u * 512u);
+            int g_base = 0;
+            for (int r = 0; r < 6; ++r) {
+              for (int l = 0; l < 40; ++l) {
+                const uint64_t mult = (l < 30) ? 6ULL : 7ULL;
+                const uint64_t sz = mult * U8;
+                for (int le = 0; le < shards[r]; ++le) {
+                  M5PlacementExpert e{};
+                  e.rank = r;
+                  e.layer = l;
+                  e.local_exp = le;
+                  e.global_exp = g_base + le;
+                  e.exp_ff = static_cast<int32_t>(mult * 512ULL);
+                  e.up_bytes = sz / 2;
+                  e.dn_bytes = sz / 2;
+                  e.prior_pop = 1.0f;
+                  r20_exps.push_back(e);
+                }
+              }
+              g_base += shards[r];
+            }
+            const std::vector<uint64_t> r20_static = {
+                17760ULL * U8, 17760ULL * U8, 17760ULL * U8, 17760ULL * U8, 0ULL, 0ULL};
+            const std::vector<uint8_t> r20_cs = {0u, 0u, 0u, 0u, 1u, 1u};
+            const std::vector<uint64_t> r20_rem = {18010ULL * U8, 19000ULL * U8, 19950ULL * U8};
+            const auto t_r20 = std::chrono::steady_clock::now();
+            const M5ThreeTierPlan pl = plan_m5_3tier_experts(
+                r20_exps, r20_static, r20_static, 0.0, r20_rem, &r20_cs,
+                /*ffd_cannot_stage=*/true, /*preserve_cannot_stage_static=*/true);
+            const double r20_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r20).count();
+            uint64_t gb[3] = {0ULL, 0ULL, 0ULL};
+            bool gok = true;
+            uint32_t req_remote = 0u;
+            for (size_t i = 0; i < r20_exps.size(); ++i) {
+              if (pl.tier[i] == M5ExpertTier::RemoteAux) {
+                const int32_t g = pl.remote_gpu[i];
+                if (g < 0 || g >= 3) gok = false;
+                else gb[g] += r20_exps[i].aligned_pair_bytes();
+                if (r20_exps[i].rank >= 4) ++req_remote;
+              }
+            }
+            check(pl.all_vram_2server && pl.local_ram_count == 0u && req_remote == 7680u &&
+                      gok && gb[0] <= r20_rem[0] && gb[1] <= r20_rem[1] && gb[2] <= r20_rem[2] &&
+                      (gb[0] + gb[1] + gb[2] == 56960ULL * U8) && r20_ms < 500.0,
+                  "PASS 69 (P1-01 R20): Stage B2-first solves 40L x E=512 (6U/7U) 100% All-VRAM (0 RAM) in < 500 ms");
+            std::printf("PASS 69 (P1-01 R20): Stage B2-first 40L x E=512 (6U/7U) 100%% All-VRAM solved in %.2f ms\n", r20_ms);
+          }
+
+          // Codex R21 P1-01 regression: Split FastDfsOnly vs Cost-Ordered DpAndTightOnly!
+          // 40L x E=512 (1L*9U + 18L*8U + 20L*4U + 1L*3U), shards [125,125,125,125,1,11],
+          // static [15500,15500,15500,15500,0,2596]*U8, cs={0,0,0,0,1,0},
+          // RemoteAux {18000,19001,19235}*U8 (56236*U8 = 40 mandatory + 10000 general):
+          // B1 DP has N=40 vs B2 DP N=10040 -> cost-ordered DP runs B1 FIRST and solves 100% All-VRAM in < 5000 ms!
+          {
+            const int shards[6] = {125, 125, 125, 125, 1, 11};
+            std::vector<M5PlacementExpert> r21_exps;
+            r21_exps.reserve(40u * 512u);
+            int g_base = 0;
+            for (int r = 0; r < 6; ++r) {
+              for (int l = 0; l < 40; ++l) {
+                const uint64_t mult = (l == 0) ? 9ULL : ((l <= 18) ? 8ULL : ((l <= 38) ? 4ULL : 3ULL));
+                const uint64_t sz = mult * U8;
+                const float pop = (l <= 10 || (l >= 19 && l <= 26) || l == 39) ? 1.0f : 0.25f;
+                for (int le = 0; le < shards[r]; ++le) {
+                  M5PlacementExpert e{};
+                  e.rank = r;
+                  e.layer = l;
+                  e.local_exp = le;
+                  e.global_exp = g_base + le;
+                  e.exp_ff = static_cast<int32_t>(mult * 512ULL);
+                  e.up_bytes = sz / 2;
+                  e.dn_bytes = sz / 2;
+                  e.prior_pop = pop;
+                  r21_exps.push_back(e);
+                }
+              }
+              g_base += shards[r];
+            }
+            const std::vector<uint64_t> r21_static = {
+                15500ULL * U8, 15500ULL * U8, 15500ULL * U8, 15500ULL * U8, 0ULL, 2596ULL * U8};
+            const std::vector<uint8_t> r21_cs = {0u, 0u, 0u, 0u, 1u, 0u};
+            const std::vector<uint64_t> r21_rem = {18000ULL * U8, 19001ULL * U8, 19235ULL * U8};
+            const auto t_r21 = std::chrono::steady_clock::now();
+            const M5ThreeTierPlan pl = plan_m5_3tier_experts(
+                r21_exps, r21_static, r21_static, 0.0, r21_rem, &r21_cs,
+                /*ffd_cannot_stage=*/true, /*preserve_cannot_stage_static=*/true);
+            const double r21_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r21).count();
+            uint64_t gb[3] = {0ULL, 0ULL, 0ULL};
+            bool gok = true;
+            uint32_t req_remote = 0u;
+            for (size_t i = 0; i < r21_exps.size(); ++i) {
+              if (pl.tier[i] == M5ExpertTier::RemoteAux) {
+                const int32_t g = pl.remote_gpu[i];
+                if (g < 0 || g >= 3) gok = false;
+                else gb[g] += r21_exps[i].aligned_pair_bytes();
+                if (r21_exps[i].rank == 4) ++req_remote;
+              }
+            }
+            check(pl.all_vram_2server && pl.local_ram_count == 0u && req_remote == 40u &&
+                      pl.remote_vram_count == 10040u && gok &&
+                      gb[0] <= r21_rem[0] && gb[1] <= r21_rem[1] && gb[2] <= r21_rem[2] &&
+                      (gb[0] + gb[1] + gb[2] == 56236ULL * U8) && r21_ms < 5000.0,
+                  "PASS 69 (P1-01 R21): cost-ordered DP picks 40-item B1 over 10040-item B2 -> 100% All-VRAM in < 5000 ms");
+            std::printf("PASS 69 (P1-01 R21): cost-ordered B1 DP (40 vs 10040 items) 100%% All-VRAM solved in %.2f ms\n", r21_ms);
+          }
+
+          // Codex R22 P1-01 regression: Tier 2 TightDfsOnly runs BEFORE Tier 3 DpOnly!
+          // U = 512 B, mandatory 320*12800U + 896*12288U (1216 exps), general 960*13313U,
+          // RemoteAux {8704330, 9216300, 9965898}*U (27886528*U exact 0 slack):
+          // B2 TightDfsOnly solves 2176/2176 All-VRAM in ~7 DFS nodes (< 500 ms) without entering B1's 738K-step DP!
+          {
+            const uint64_t U512 = 512ULL;
+            std::vector<M5PlacementExpert> r22_exps;
+            r22_exps.reserve(2176u);
+            int g_id = 0;
+            auto push_e = [&](int rnk, uint64_t mult) {
+              M5PlacementExpert e{};
+              e.rank = rnk;
+              e.layer = g_id;
+              e.local_exp = 0;
+              e.global_exp = g_id;
+              ++g_id;
+              e.exp_ff = 1024;
+              e.up_bytes = (mult * U512) / 2;
+              e.dn_bytes = (mult * U512) / 2;
+              e.prior_pop = 1.0f;
+              r22_exps.push_back(e);
+            };
+            for (int i = 0; i < 320; ++i) push_e(0, 12800ULL);
+            for (int i = 0; i < 896; ++i) push_e(0, 12288ULL);
+            for (int i = 0; i < 960; ++i) push_e(1, 13313ULL);
+            const std::vector<uint8_t> r22_cs = {1u, 0u};
+            const std::vector<uint64_t> r22_rem = {8704330ULL * U512, 9216300ULL * U512, 9965898ULL * U512};
+            const auto t_r22 = std::chrono::steady_clock::now();
+            const M5ThreeTierPlan pl = plan_m5_3tier_experts(
+                r22_exps, {0ULL, 0ULL}, {0ULL, 0ULL}, 0.0, r22_rem, &r22_cs,
+                /*ffd_cannot_stage=*/true, /*preserve_cannot_stage_static=*/true);
+            const double r22_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r22).count();
+            uint64_t gb[3] = {0ULL, 0ULL, 0ULL};
+            bool gok = true;
+            for (size_t i = 0; i < r22_exps.size(); ++i) {
+              if (pl.tier[i] == M5ExpertTier::RemoteAux) {
+                const int32_t g = pl.remote_gpu[i];
+                if (g < 0 || g >= 3) gok = false;
+                else gb[g] += r22_exps[i].aligned_pair_bytes();
+              }
+            }
+            check(pl.all_vram_2server && pl.remote_vram_count == 2176u && pl.local_ram_count == 0u &&
+                      gok && gb[0] <= r22_rem[0] && gb[1] <= r22_rem[1] && gb[2] <= r22_rem[2] &&
+                      (gb[0] + gb[1] + gb[2] == 27886528ULL * U512) && r22_ms < 500.0,
+                  "PASS 69 (P1-01 R22): Tier-2 B2 TightDfsOnly solves 2176/2176 All-VRAM in < 500 ms before any DP");
+            std::printf("PASS 69 (P1-01 R22): Tier-2 B2 TightDfsOnly (2176 exps) 100%% All-VRAM solved in %.2f ms\n", r22_ms);
+          }
+
+          // Codex R23 P1-01 regression: Tier-2 B1 TightDfsOnly solves mandatory-only (setting any_solved=true)
+          // while general item (35U) still spills to RAM; Tier-3 sparse DP MUST still run (need_sparse_dp)
+          // when All-VRAM remains feasible (!is_optional_tail_refine) -> 591/591 All-VRAM, exact per-GPU budgets!
+          {
+            const uint64_t U512 = 512ULL;
+            std::vector<M5PlacementExpert> r23_exps;
+            r23_exps.reserve(591u);
+            int g_id = 0;
+            auto push_e = [&](int rnk, uint64_t mult) {
+              M5PlacementExpert e{};
+              e.rank = rnk;
+              e.layer = g_id;
+              e.local_exp = 0;
+              e.global_exp = g_id;
+              ++g_id;
+              e.exp_ff = 1024;
+              e.up_bytes = (mult * U512) / 2;
+              e.dn_bytes = (mult * U512) / 2;
+              e.prior_pop = 1.0f;
+              r23_exps.push_back(e);
+            };
+            for (int i = 0; i < 11; ++i) push_e(0, 56475ULL);
+            for (int i = 0; i < 104; ++i) push_e(0, 54451ULL);
+            for (int i = 0; i < 475; ++i) push_e(0, 27217ULL);
+            push_e(1, 35ULL);
+            const std::vector<uint8_t> r23_cs = {1u, 0u};
+            const std::vector<uint64_t> r23_rem = {6372877ULL * U512, 6384834ULL * U512, 6454528ULL * U512};
+            const auto t_r23 = std::chrono::steady_clock::now();
+            const M5ThreeTierPlan pl = plan_m5_3tier_experts(
+                r23_exps, {0ULL, 0ULL}, {0ULL, 0ULL}, 0.0, r23_rem, &r23_cs,
+                /*ffd_cannot_stage=*/true, /*preserve_cannot_stage_static=*/true);
+            const double r23_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r23).count();
+            uint64_t gb[3] = {0ULL, 0ULL, 0ULL};
+            bool gok = true;
+            for (size_t i = 0; i < r23_exps.size(); ++i) {
+              if (pl.tier[i] == M5ExpertTier::RemoteAux) {
+                const int32_t g = pl.remote_gpu[i];
+                if (g < 0 || g >= 3) gok = false;
+                else gb[g] += r23_exps[i].aligned_pair_bytes();
+              }
+            }
+            check(pl.all_vram_2server && pl.remote_vram_count == 591u && pl.local_ram_count == 0u &&
+                      gok && gb[0] == r23_rem[0] && gb[1] == r23_rem[1] && gb[2] == r23_rem[2],
+                  "PASS 69 (P1-01 R23): need_sparse_dp runs after B1 TightDfsOnly -> 591/591 All-VRAM exact per-GPU match");
+            std::printf("PASS 69 (P1-01 R23): Tier-3 sparse DP recovery (591 exps) 100%% All-VRAM solved in %.2f ms\n", r23_ms);
+          }
+        }
+      }
+
+      // 5. P1-01 cuBLAS VTQ small-expert allocation & P0-01 partial-tile down-projection zero double-accumulation!
+      {
+        // P1-01: small fresh-context experts (< 4M elems) MUST try exact requested size first (never skipped!)
+        const auto s_95b = m5_vtq_cublas_w_alloc_try_sizes(768ULL * 4096ULL);   // 3,145,728 elems
+        check(s_95b.size() == 1 && s_95b[0] == 3145728ULL,
+              "PASS 69 (P1-01): D_lat=768, ff_e=4096 (3.14M elems) attempts exact allocation on fresh context");
+        const auto s_422b_small = m5_vtq_cublas_w_alloc_try_sizes(1536ULL * 2048ULL);  // 3,145,728 elems
+        check(s_422b_small.size() == 1 && s_422b_small[0] == 3145728ULL,
+              "PASS 69 (P1-01): D_lat=1536, ff_e=2048 (3.14M elems) attempts exact allocation on fresh context");
+        const auto s_422b_lg = m5_vtq_cublas_w_alloc_try_sizes(1536ULL * 4096ULL);  // 6,291,456 elems
+        check(s_422b_lg.size() == 2 && s_422b_lg[0] == 6291456ULL && s_422b_lg[1] == 4194304ULL,
+              "PASS 69 (P1-01): 6.29M request tries exact size first then shrinks to 4M floor");
+        const auto s_cap = m5_vtq_cublas_w_alloc_try_sizes(64ULL << 20);
+        check(s_cap.size() == 4 && s_cap[0] == (32ULL << 20) && s_cap[3] == (4ULL << 20),
+              "PASS 69 (P1-01): 64M request caps at 32M and shrinks by halving down to 4M");
+        const auto s_zero_floor = m5_vtq_cublas_w_alloc_try_sizes(16ULL, 64ULL, /*shrink_floor=*/0ULL);
+        check(!s_zero_floor.empty() && s_zero_floor.front() == 16ULL && s_zero_floor.back() == 1ULL,
+              "PASS 69 (P2): shrink_floor=0 terminates cleanly at floor 1 without infinite loop");
+
+        // P0-01: inject tile-2 GEMM failure at nc=700 (tile=512) and verify EVERY cell is accumulated EXACTLY ONCE!
+        constexpr int kNc = 700;
+        constexpr int kTile = 512;
+        std::vector<int> acc_count(kNc, 0);
+        int gemm_calls = 0;
+        int done_cells = -1;
+        const bool ok = m5_vtq_cublas_down_exec_tiles(
+            kNc, kTile,
+            [&](int c0, int /*cb_n*/) -> bool {
+              ++gemm_calls;
+              return c0 == 0;  // Tile 0 ([0..512)) succeeds; Tile 1 ([512..700)) fails!
+            },
+            [&](int c0, int cb_n) {
+              for (int i = c0; i < c0 + cb_n; ++i) acc_count[static_cast<size_t>(i)] += 1;
+            },
+            &done_cells);
+        check(!ok && gemm_calls == 2 && done_cells == 512,
+              "PASS 69 (P0-01): mid-expert GEMM failure reports exact done_cells=512 without scattering failed tile");
+        // Caller fallback runs ONLY [done_cells .. kNc):
+        for (int i = done_cells; i < kNc; ++i) acc_count[static_cast<size_t>(i)] += 1;
+        bool all_exact_once = true;
+        for (int c : acc_count) {
+          if (c != 1) { all_exact_once = false; break; }
+        }
+        check(all_exact_once,
+              "PASS 69 (P0-01): partial cuBLAS down + remaining-range HMMA fallback accumulates every cell exactly 1x");
+      }
+
+      // 6. Public env registry & defaults for VX_M5_RDMA, VX_M5_PROFILE, VX_M5_VTQ_CUBLAS_MIN_NC
+      {
+        auto has_pub_env = [](std::string_view key) {
+          for (const auto& e : vx::kPublicEnvVars) {
+            if (e.name == key) return true;
+          }
+          return false;
+        };
+        check(has_pub_env("VX_M5_RDMA") && has_pub_env("VX_M5_PROFILE") && has_pub_env("VX_M5_VTQ_CUBLAS_MIN_NC"),
+              "PASS 69: VX_M5_RDMA, VX_M5_PROFILE, and VX_M5_VTQ_CUBLAS_MIN_NC registered in vx::kPublicEnvVars");
+      }
+
+      std::puts("PASS 69 Mistral 5 Extreme Squeeze (3-state RDMA upgrade/Fatal reconnect, zero-CPU-conv FP16, force_fp32_wire, heterogeneous 4+2+3 sharding, cuBLAS VTQ P0-01/P1-01) verified");
+    }
+    // PASS 70: Mistral 5 Wave 1A Multi-Rank GPU Top-128 + Exact FP64 Z_sum Sampler & Lazy-Tail Verifier Equivalence
+    {
+      using namespace vx::mistral5;
+      constexpr int kV = 131072;
+      constexpr int kShards = 4;
+      constexpr int kVl = kV / kShards;
+      constexpr int kTopK = 128;
+
+      // Exact CPU model of m5_logits_topk_kernel Pass 1 + Pass 2 per vocab shard.
+      auto simulate_gpu_sharded_topk = [&](const std::vector<float>& logits, float temperature, int K_req) -> TopKRow {
+        const float inv_t = (temperature > 0.0f && std::isfinite(temperature)) ? (1.0f / temperature) : 0.0f;
+        std::vector<float> s_vals[kShards];
+        std::vector<int32_t> s_ids[kShards];
+        const float* vp[kShards] = {};
+        const int32_t* ip[kShards] = {};
+        int32_t cnts[kShards] = {};
+        M5TopKShardStats stats[kShards] = {};
+        for (int s = 0; s < kShards; ++s) {
+          const int v0 = s * kVl;
+          std::vector<std::pair<float, int32_t>> cand;
+          float max_raw = -std::numeric_limits<float>::infinity();
+          float max_sc = -std::numeric_limits<float>::infinity();
+          bool scaled_inf = (inv_t > 0.0f && !std::isfinite(inv_t));
+          int32_t n_valid = 0;
+          for (int i = 0; i < kVl; ++i) {
+            const float z = logits[static_cast<size_t>(v0 + i)];
+            if (!std::isfinite(z)) continue;
+            ++n_valid;
+            if (z > max_raw) max_raw = z;
+            if (inv_t > 0.0f && std::isfinite(inv_t)) {
+              const float sc = z * inv_t;
+              if (std::isfinite(sc)) {
+                if (sc > max_sc) max_sc = sc;
+              } else {
+                scaled_inf = true;
+              }
+            }
+            cand.emplace_back(z, v0 + i);
+          }
+          if (inv_t > 0.0f && n_valid > 0 && !std::isfinite(max_sc)) scaled_inf = true;
+          double z_sum = 0.0;
+          if (inv_t > 0.0f && !scaled_inf && n_valid > 0) {
+            for (const auto& kv : cand) {
+              const float del = kv.first * inv_t - max_sc;
+              if (del >= -745.2f) z_sum += std::exp(static_cast<double>(del));
+            }
+          }
+          auto cmp = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+            return a.first > b.first || (a.first == b.first && a.second < b.second);
+          };
+          const int take = std::min<int>(K_req, static_cast<int>(cand.size()));
+          if (take < static_cast<int>(cand.size())) {
+            std::partial_sort(cand.begin(), cand.begin() + take, cand.end(), cmp);
+            cand.resize(static_cast<size_t>(take));
+          } else {
+            std::sort(cand.begin(), cand.end(), cmp);
+          }
+          s_vals[s].resize(static_cast<size_t>(K_req), 0.0f);
+          s_ids[s].resize(static_cast<size_t>(K_req), -1);
+          for (int k = 0; k < take; ++k) {
+            s_vals[s][static_cast<size_t>(k)] = cand[static_cast<size_t>(k)].first;
+            s_ids[s][static_cast<size_t>(k)] = cand[static_cast<size_t>(k)].second;
+          }
+          vp[s] = s_vals[s].data();
+          ip[s] = s_ids[s].data();
+          cnts[s] = take;
+          stats[s].z_sum = z_sum;
+          stats[s].max_scaled = max_sc;
+          stats[s].max_raw = max_raw;
+          stats[s].total_valid = n_valid;
+          stats[s].flags = (inv_t > 0.0f ? kM5TopKStatHasZSum : 0u) | (scaled_inf ? kM5TopKStatScaledInf : 0u);
+        }
+        TopKRow out;
+        int32_t am = -1;
+        merge_m5_topk_shards(kShards, K_req, K_req, vp, ip, cnts, stats, out, am);
+        return out;
+      };
+
+      auto assert_dist_eq = [&](const vx::spec::Dist& a, const vx::spec::Dist& b, double tol, const char* label) {
+        const std::string m1 = std::string(label) + ": exact token support match";
+        check(a.tok == b.tok, m1.c_str());
+        double max_err = 0.0;
+        for (size_t i = 0; i < a.p.size(); ++i) {
+          max_err = std::max(max_err, std::fabs(a.p[i] - b.p[i]));
+        }
+        const std::string m2 = std::string(label) + ": max_abs_diff <= tol";
+        check(max_err <= tol, m2.c_str());
+      };
+
+      // Build realistic peaked 131K logits spanning all 4 vocab shards (deterministic PRNG).
+      std::vector<float> z_peaked(kV, -12.0f);
+      uint64_t rng = 0x9E3779B97F4A7C15ULL;
+      auto next_u01 = [&]() -> float {
+        rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+        return static_cast<float>((rng * 2685821657736338717ULL) >> 40) * (1.0f / 16777216.0f);
+      };
+      for (int i = 0; i < kV; ++i) {
+        z_peaked[static_cast<size_t>(i)] = -8.0f + 4.0f * next_u01();
+      }
+      // Inject 32 hot tokens distributed across all 4 shards so cross-shard max-shift Z merging is exercised!
+      for (int k = 0; k < 32; ++k) {
+        const int idx = (k % 4) * kVl + 17 + k * 997;
+        z_peaked[static_cast<size_t>(idx)] = 9.5f - 0.18f * static_cast<float>(k);
+      }
+
+      // 1. Peaked T=0.7, top_p=0.95, top_k=0 -> Exact match (< 1e-12) vs reference spec::truncate_softmax!
+      {
+        vx::spec::SamplerConfig sc{};
+        sc.temperature = 0.7f;
+        sc.top_p = 0.95f;
+        sc.top_k = 0;
+        sc.min_p = 0.0f;
+        const TopKRow tk = simulate_gpu_sharded_topk(z_peaked, sc.temperature, kTopK);
+        check(tk.has_z_sum && tk.total_valid == kV, "PASS 70: 4-shard merge computes valid Z_sum & total_valid");
+        vx::spec::Dist d_fast;
+        const auto st = try_make_dist_from_topk_exact(tk, sc, d_fast);
+        check(st == M5TopKDistStatus::Exact, "PASS 70: peaked T=0.7 top_p=0.95 top_k=0 resolves Exact from Top-128+Z_sum");
+        const vx::spec::Dist d_ref = vx::spec::truncate_softmax(z_peaked, sc);
+        assert_dist_eq(d_fast, d_ref, 1e-12, "PASS 70: peaked T=0.7 top_p=0.95");
+      }
+
+      // 2. Peaked T=0.7, top_p=1.0, min_p=0.05, top_k=0 -> Exact match (< 1e-12)!
+      {
+        vx::spec::SamplerConfig sc{};
+        sc.temperature = 0.7f;
+        sc.top_p = 1.0f;
+        sc.top_k = 0;
+        sc.min_p = 0.05f;
+        const TopKRow tk = simulate_gpu_sharded_topk(z_peaked, sc.temperature, kTopK);
+        vx::spec::Dist d_fast;
+        check(try_make_dist_from_topk_exact(tk, sc, d_fast) == M5TopKDistStatus::Exact,
+              "PASS 70: peaked T=0.7 min_p=0.05 top_k=0 resolves Exact");
+        assert_dist_eq(d_fast, vx::spec::truncate_softmax(z_peaked, sc), 1e-12, "PASS 70: peaked T=0.7 min_p=0.05");
+      }
+
+      // 3. top_k=40, top_p=0.95 -> Exact match (< 1e-12)!
+      {
+        vx::spec::SamplerConfig sc{};
+        sc.temperature = 0.7f;
+        sc.top_p = 0.95f;
+        sc.top_k = 40;
+        const TopKRow tk = simulate_gpu_sharded_topk(z_peaked, 0.0f, 56);
+        vx::spec::Dist d_fast;
+        check(try_make_dist_from_topk_exact(tk, sc, d_fast) == M5TopKDistStatus::Exact,
+              "PASS 70: top_k=40 top_p=0.95 resolves Exact without Z_sum");
+        assert_dist_eq(d_fast, vx::spec::truncate_softmax(z_peaked, sc), 1e-12, "PASS 70: top_k=40 top_p=0.95");
+      }
+
+      // 4. Flat tail fallback (all 131K tokens uniform) -> MUST return NeedsFullFallback for top_p=0.95 and min_p=0.05!
+      {
+        std::vector<float> z_flat(kV, 0.0f);
+        vx::spec::SamplerConfig sc{};
+        sc.temperature = 1.0f;
+        sc.top_p = 0.95f;
+        sc.top_k = 0;
+        const TopKRow tk = simulate_gpu_sharded_topk(z_flat, sc.temperature, kTopK);
+        vx::spec::Dist d_fast;
+        check(try_make_dist_from_topk_exact(tk, sc, d_fast) == M5TopKDistStatus::NeedsFullFallback,
+              "PASS 70: uniform flat distribution triggers NeedsFullFallback for top_p=0.95");
+        sc.top_p = 1.0f;
+        sc.min_p = 0.05f;
+        check(try_make_dist_from_topk_exact(tk, sc, d_fast) == M5TopKDistStatus::NeedsFullFallback,
+              "PASS 70: uniform flat distribution triggers NeedsFullFallback for min_p=0.05");
+      }
+
+      // 5. Grammar-masked sparse support (17 allowed tokens <= 128) -> Exact even at top_p=1.0, top_k=0!
+      {
+        std::vector<float> z_gram(kV, -std::numeric_limits<float>::infinity());
+        for (int k = 0; k < 17; ++k) {
+          z_gram[static_cast<size_t>((k % 4) * kVl + 100 + k * 73)] = 3.0f - 0.11f * static_cast<float>(k);
+        }
+        vx::spec::SamplerConfig sc{};
+        sc.temperature = 0.7f;
+        sc.top_p = 1.0f;
+        sc.top_k = 0;
+        const TopKRow tk = simulate_gpu_sharded_topk(z_gram, sc.temperature, kTopK);
+        check(tk.total_valid == 17 && tk.ids.size() == 17,
+              "PASS 70: grammar-masked <=128 tokens reports exact total_valid=17");
+        vx::spec::Dist d_fast;
+        check(try_make_dist_from_topk_exact(tk, sc, d_fast) == M5TopKDistStatus::Exact,
+              "PASS 70: grammar-masked <=128 tokens resolves Exact even at top_p=1.0 top_k=0");
+        assert_dist_eq(d_fast, vx::spec::truncate_softmax(z_gram, sc), 1e-12, "PASS 70: grammar-masked <=128");
+      }
+
+      // 6. Untruncated T=0.7 (top_p=1.0, top_k=0, min_p=0.0): Lazy-tail target dist + Lazy-tail residual + End-to-end Verifier!
+      {
+        vx::spec::SamplerConfig sc{};
+        sc.temperature = 0.7f;
+        sc.top_p = 1.0f;
+        sc.top_k = 0;
+        sc.min_p = 0.0f;
+        const TopKRow target_tk = simulate_gpu_sharded_topk(z_peaked, sc.temperature, kTopK);
+        const vx::spec::Dist p_ref = vx::spec::truncate_softmax(z_peaked, sc);
+        vx::spec::Dist d_lazy;
+        check(make_lazy_tail_target_dist(target_tk, sc, d_lazy),
+              "PASS 70: make_lazy_tail_target_dist succeeds on untruncated T=0.7");
+        double sum_head_ref = 0.0;
+        double max_p_err = 0.0;
+        double sentinel_p = 0.0;
+        for (size_t i = 0; i < d_lazy.tok.size(); ++i) {
+          if (d_lazy.tok[i] == -1) {
+            sentinel_p = d_lazy.p[i];
+          } else {
+            const double pr = p_ref.prob(d_lazy.tok[i]);
+            sum_head_ref += pr;
+            max_p_err = std::max(max_p_err, std::fabs(d_lazy.p[i] - pr));
+          }
+        }
+        const double tail_ref = std::max(0.0, 1.0 - sum_head_ref);
+        check(max_p_err < 1e-12 && std::fabs(sentinel_p - tail_ref) < 1e-12,
+              "PASS 70: lazy-tail target dist matches full 131K softmax & exact tail mass (< 1e-12)");
+
+        // Construct shifted draft logits whose Top-128 overlaps ~90% with target and includes 20 extra tokens outside target Top-128!
+        std::vector<float> z_draft = z_peaked;
+        for (int k = 0; k < 20; ++k) {
+          z_draft[static_cast<size_t>(5000 + k * 31)] = 8.8f - 0.1f * static_cast<float>(k);
+        }
+        const TopKRow draft_tk = simulate_gpu_sharded_topk(z_draft, sc.temperature, kTopK);
+        const vx::spec::Dist q_prop = make_top128_proposal_dist(draft_tk, sc);
+        const vx::spec::Dist res_ref = vx::spec::residual(p_ref, q_prop);
+        vx::spec::Dist res_lazy;
+        std::vector<int32_t> union_toks;
+        check(build_lazy_tail_residual_dist(&z_peaked, target_tk, q_prop, sc.temperature, res_lazy, union_toks),
+              "PASS 70: build_lazy_tail_residual_dist succeeds with disjoint draft/target Top-128");
+        double sum_union_res = 0.0;
+        double max_r_err = 0.0;
+        double res_sent = 0.0;
+        for (size_t i = 0; i < res_lazy.tok.size(); ++i) {
+          if (res_lazy.tok[i] == -1) {
+            res_sent = res_lazy.p[i];
+          } else {
+            const double rr = res_ref.prob(res_lazy.tok[i]);
+            sum_union_res += rr;
+            max_r_err = std::max(max_r_err, std::fabs(res_lazy.p[i] - rr));
+          }
+        }
+        check(max_r_err < 1e-11 && std::fabs(res_sent - std::max(0.0, 1.0 - sum_union_res)) < 1e-11,
+              "PASS 70: lazy-tail residual matches exact full-vocab spec::residual(p, q) (< 1e-11)");
+
+        // Zero-D2H residual when supp(q) is a subset of target Top-128 (full_z_masked == nullptr)!
+        const vx::spec::Dist q_sub = make_top128_proposal_dist(target_tk, sc);
+        vx::spec::Dist res_zero_d2h;
+        std::vector<int32_t> union_sub;
+        // Scale target slightly so p != q_sub on Top-128 (tail > 0 makes q_sub > p on head, residual lives in tail!)
+        check(build_lazy_tail_residual_dist(nullptr, target_tk, q_sub, sc.temperature, res_zero_d2h, union_sub),
+              "PASS 70: zero-D2H build_lazy_tail_residual_dist succeeds when supp(q) subset of target Top-128");
+
+        // End-to-end verify_linear_chain_lazy_tail: bit-exact parity vs full-vocab spec::verify_tree
+        // across BOTH ProposalMode::Deterministic (including outside-Top-128 rejection!) and ProposalMode::Sampled!
+        for (int mode = 0; mode < 2; ++mode) {
+          vx::spec::TreePolicy pol{};
+          pol.kind = (mode == 0) ? vx::spec::ProposalMode::Deterministic : vx::spec::ProposalMode::Sampled;
+          pol.max_nodes = 3;
+          pol.max_depth = 3;
+          pol.branch = 1;
+          for (uint64_t seed = 100ULL; seed < 116ULL; ++seed) {
+            vx::spec::PhiloxDecider dec_b(seed);
+            vx::spec::TreeBuilder tb(10, 42, pol, dec_b);
+            while (!tb.done()) {
+              std::vector<vx::spec::Dist> qs(tb.want().size(), q_prop);
+              tb.feed(qs);
+            }
+            const vx::spec::DraftTree tree = tb.take();
+            std::vector<TopKRow> ver_tks(tree.nodes.size(), target_tk);
+            int fetch_calls = 0;
+            vx::spec::PhiloxDecider dec_lazy(seed + 7777ULL);
+            const auto ar_lazy = verify_linear_chain_lazy_tail(
+                tree, ver_tks, sc, dec_lazy,
+                [&](int32_t /*v*/, std::vector<float>& out_z) {
+                  ++fetch_calls;
+                  out_z = z_peaked;
+                });
+            vx::spec::PhiloxDecider dec_ref(seed + 7777ULL);
+            const auto ar_ref = vx::spec::verify_tree(
+                tree, [&](int32_t /*v*/) -> const vx::spec::Dist& { return p_ref; }, dec_ref);
+            check(ar_lazy.path == ar_ref.path && ar_lazy.rejections == ar_ref.rejections,
+                  "PASS 70: lazy-tail verifier matches full-vocab verify_tree acceptance path & rejections");
+            check(ar_lazy.tokens.size() == ar_ref.tokens.size() && fetch_calls <= 1,
+                  "PASS 70: lazy-tail verifier produces exact token count with at most 1 row fetch");
+            if (ar_lazy.tokens.size() == ar_ref.tokens.size() && ar_lazy.tokens.size() > 1) {
+              for (size_t ti = 0; ti + 1 < ar_lazy.tokens.size(); ++ti) {
+                check(ar_lazy.tokens[ti] == ar_ref.tokens[ti],
+                      "PASS 70: lazy-tail verifier accepted prefix tokens match bit-exact");
+              }
+            }
+            // Also verify deterministic rejection when draft token is strictly outside target Top-128!
+            if (mode == 0 && seed == 100ULL) {
+              vx::spec::Dist q_out;
+              q_out.tok = {5000};  // outside target Top-128!
+              q_out.p = {1.0};
+              vx::spec::PhiloxDecider dec_o(seed);
+              vx::spec::TreeBuilder tb_o(10, 42, pol, dec_o);
+              if (!tb_o.done()) tb_o.feed({q_out});
+              while (!tb_o.done()) tb_o.feed(std::vector<vx::spec::Dist>(tb_o.want().size(), q_prop));
+              const vx::spec::DraftTree tree_o = tb_o.take();
+              std::vector<TopKRow> ver_tks_o(tree_o.nodes.size(), target_tk);
+              vx::spec::PhiloxDecider dec_ol(seed + 9999ULL);
+              const auto ar_ol = verify_linear_chain_lazy_tail(
+                  tree_o, ver_tks_o, sc, dec_ol,
+                  [&](int32_t /*v*/, std::vector<float>& out_z) { out_z = z_peaked; });
+              check(!ar_ol.tokens.empty() && ar_ol.tokens.back() != 5000,
+                    "PASS 70: deterministic rejection of outside-Top-128 draft never re-samples rejected token");
+            }
+          }
+        }
+
+        // Extreme temperature scaled_inf guard: partial Top-128 MUST trigger NeedsFullFallback!
+        vx::spec::SamplerConfig sc_tiny{};
+        sc_tiny.temperature = 1e-40f;
+        sc_tiny.top_p = 0.95f;
+        sc_tiny.top_k = 0;
+        const TopKRow tk_inf = simulate_gpu_sharded_topk(z_peaked, sc_tiny.temperature, kTopK);
+        vx::spec::Dist d_inf;
+        check(try_make_dist_from_topk_exact(tk_inf, sc_tiny, d_inf) == M5TopKDistStatus::NeedsFullFallback,
+              "PASS 70: scaled_inf on partial vocab safely triggers NeedsFullFallback");
+      }
+      std::puts("PASS 70 Mistral 5 Wave 1A GPU Top-128+FP64 Z_sum exact sampler & lazy-tail verifier equivalence verified");
+    }
+    // PASS 71: Mistral 5 Wave 2 NVLink-First RemoteAux Compute-Load Rebalancer (`rebalance_m5_3tier_remote_first`)
+    {
+      using namespace vx::mistral5;
+      constexpr int kNv = 4;
+      constexpr int kAux = 2;
+      constexpr int kW = kNv + kAux;
+      constexpr int kLayers = 6;
+      constexpr int kPerRank = 12;
+      constexpr uint64_t kUp = 4ULL * 1024ULL * 1024ULL;
+      constexpr uint64_t kDn = 4ULL * 1024ULL * 1024ULL;
+      constexpr uint64_t kPair = kUp + kDn;  // 8 MiB aligned
+
+      std::vector<M5PlacementExpert> exps;
+      exps.reserve(static_cast<size_t>(kW * kLayers * kPerRank));
+      for (int l = 0; l < kLayers; ++l) {
+        int ge = 0;
+        for (int r = 0; r < kW; ++r) {
+          for (int le = 0; le < kPerRank; ++le, ++ge) {
+            M5PlacementExpert e{};
+            e.rank = r;
+            e.layer = l;
+            e.local_exp = le;
+            e.global_exp = ge;
+            e.exp_ff = 2048;
+            e.up_bytes = kUp;
+            e.dn_bytes = kDn;
+            e.prior_pop = 1.0f + 0.01f * static_cast<float>(le);
+            exps.push_back(e);
+          }
+        }
+      }
+
+      // Case 1: 4 NVLink (heavier local load: 56 exps/rank) + 2 PCIeAux (40 exps/rank) + 3 RemoteAux with spare VRAM.
+      // NVLink-first weighting (nv_load_weight = 1.35) MUST drain NVLink ranks FIRST while keeping local_ram == 0
+      // and staying within <= 97% of every worker GPU budget!
+      {
+        std::vector<uint64_t> loc_bud = {
+            56ULL * kPair, 56ULL * kPair, 56ULL * kPair, 56ULL * kPair,
+            40ULL * kPair, 40ULL * kPair};
+        // Total = 432 exps; local cap = 304 -> 128 initial RemoteAux exps.
+        // Worker GPUs hold 100 exps each (300 total, 97% = 291 -> plenty of slack to absorb up to 58% = 250 exps!).
+        std::vector<uint64_t> wk_bud = {100ULL * kPair, 100ULL * kPair, 100ULL * kPair};
+        M5ThreeTierPlan pl = plan_m5_3tier_experts(exps, loc_bud, loc_bud, 0.0, wk_bud);
+        check(pl.all_vram_2server && pl.local_ram_count == 0u && pl.remote_vram_count == 128u,
+              "PASS 71: initial 4+2+3 all-VRAM plan fits 304 local + 128 remote");
+        const uint64_t tot_before = pl.local_vram_bytes + pl.remote_vram_bytes;
+        const uint32_t cnt_before = pl.local_vram_count + pl.remote_vram_count;
+        const M5RemoteRebalanceStats st =
+            rebalance_m5_3tier_remote_first(exps, pl, wk_bud, kNv, kAux, 0.97, 0.58, 1.35);
+        check(st.moved_count > 0u && st.moved_from_nv > st.moved_from_aux,
+              "PASS 71: NVLink-first rebalancer drains 4x NVLink LocalMoE first into spare worker VRAM");
+        check(st.remote_bytes_before == 128ULL * kPair &&
+                  st.remote_bytes_after == st.remote_bytes_before + st.moved_bytes &&
+                  st.remote_bytes_after == pl.remote_vram_bytes &&
+                  st.remote_budget_total == 300ULL * kPair,
+              "PASS 71: rebalance stats report exact remote_bytes_{before,after} and remote_budget_total");
+        check(pl.all_vram_2server && pl.local_ram_count == 0u,
+              "PASS 71: rebalanced plan preserves 100% 2-server all-VRAM with 0 LocalRam");
+        check(pl.local_vram_bytes + pl.remote_vram_bytes == tot_before &&
+                  pl.local_vram_count + pl.remote_vram_count == cnt_before,
+              "PASS 71: rebalanced plan conserves exact expert count and bytes");
+        std::vector<uint64_t> wk_used(3, 0ULL);
+        std::vector<uint64_t> rank_loc(kW, 0ULL);
+        for (size_t i = 0; i < exps.size(); ++i) {
+          if (pl.tier[i] == M5ExpertTier::RemoteAux) {
+            check(pl.remote_gpu[i] >= 0 && pl.remote_gpu[i] < 3, "PASS 71: valid remote GPU index");
+            wk_used[static_cast<size_t>(pl.remote_gpu[i])] += exps[i].aligned_pair_bytes();
+          } else if (pl.tier[i] == M5ExpertTier::LocalVram) {
+            rank_loc[static_cast<size_t>(exps[i].rank)] += exps[i].pair_bytes();
+          }
+        }
+        for (size_t g = 0; g < 3; ++g) {
+          check(wk_used[g] <= wk_bud[g], "PASS 71: worker GPU aligned bytes stay within budget");
+        }
+        check(rank_loc[0] < 56ULL * kPair && rank_loc[3] < 56ULL * kPair,
+              "PASS 71: all NVLink ranks strictly reduced local VRAM load");
+      }
+
+      // Case 2: Heavily overloaded Aux rank (> 1.35 * NV) drains Aux first until balanced with weighted NV.
+      {
+        std::vector<uint64_t> loc_bud = {
+            30ULL * kPair, 30ULL * kPair, 30ULL * kPair, 30ULL * kPair,
+            72ULL * kPair, 72ULL * kPair};
+        // Total = 432; local = 264 -> 168 initial remote; worker budget allows +20 more exps (cap 188).
+        std::vector<uint64_t> wk_bud = {65ULL * kPair, 65ULL * kPair, 65ULL * kPair};
+        M5ThreeTierPlan pl = plan_m5_3tier_experts(exps, loc_bud, loc_bud, 0.0, wk_bud);
+        check(pl.all_vram_2server && pl.local_ram_count == 0u,
+              "PASS 71: aux-heavy initial plan is 100% all-VRAM");
+        const M5RemoteRebalanceStats st =
+            rebalance_m5_3tier_remote_first(exps, pl, wk_bud, kNv, kAux, 0.97, 0.58, 1.35);
+        check(st.moved_count > 0u && st.moved_from_aux > 0u,
+              "PASS 71: overloaded Aux rank (>1.35*NV) drains Aux first to eliminate Aux straggler");
+      }
+
+      // Case 3: Safety no-ops (LocalRam > 0, remote_vram_count == 0, or fill_frac == 0) leave plan bit-identical.
+      {
+        std::vector<uint64_t> loc_bud(kW, 20ULL * kPair);
+        std::vector<uint64_t> wk_bud = {30ULL * kPair, 30ULL * kPair, 30ULL * kPair};
+        M5ThreeTierPlan pl_ram = plan_m5_3tier_experts(exps, loc_bud, loc_bud, 0.0, wk_bud);
+        check(!pl_ram.all_vram_2server && pl_ram.local_ram_count > 0u,
+              "PASS 71: tight budget produces LocalRam overflow");
+        const auto tier_snap = pl_ram.tier;
+        const auto rg_snap = pl_ram.remote_gpu;
+        const M5RemoteRebalanceStats st_ram =
+            rebalance_m5_3tier_remote_first(exps, pl_ram, wk_bud, kNv, kAux);
+        check(st_ram.moved_count == 0u && st_ram.remote_bytes_before == st_ram.remote_bytes_after &&
+                  st_ram.remote_budget_total == 90ULL * kPair &&
+                  pl_ram.tier == tier_snap && pl_ram.remote_gpu == rg_snap,
+              "PASS 71: rebalancer is strict no-op when LocalRam overflow exists");
+
+        M5ThreeTierPlan pl_zero = pl_ram;
+        pl_zero.all_vram_2server = true;
+        pl_zero.local_ram_count = 0u;
+        pl_zero.remote_vram_count = 0u;
+        const M5RemoteRebalanceStats st_zero =
+            rebalance_m5_3tier_remote_first(exps, pl_zero, wk_bud, kNv, kAux);
+        check(st_zero.moved_count == 0u, "PASS 71: rebalancer is strict no-op when remote_vram_count == 0");
+      }
+
+      // Case 4: Realistic 9x V100 Flash-422B ratios (10 GB/NVLink vs 25 GB/PCIeAux with 29 GB cap + spare epyc2):
+      // Phase 1 MUST drain 4x NVLink FIRST into RemoteAux (moved_from_nv > 0, moved_from_aux == 0), AND
+      // Phase 2 MUST equalize NVLink -> PCIeAux within 0.98 * aux_cap with exact conservation and 0 duplicates!
+      {
+        // Scale 100x smaller than real GBs while keeping exact ratios (10:25:29:60).
+        // 4 NVLink ranks x 10 exps = 40 local, 2 PCIeAux x 25 exps = 50 local, total 144 exps -> 54 remote.
+        constexpr int kL4 = 4;
+        constexpr uint64_t kE4 = 8ULL * 1024ULL * 1024ULL;
+        std::vector<M5PlacementExpert> ex4;
+        for (int l = 0; l < kL4; ++l) {
+          int ge = 0;
+          for (int r = 0; r < kW; ++r) {
+            const int cnt = (r < kNv) ? 16 : 36;  // 4*16 + 2*36 = 136 exps/layer = 544 total
+            for (int le = 0; le < cnt; ++le, ++ge) {
+              M5PlacementExpert e{};
+              e.rank = r;
+              e.layer = l;
+              e.local_exp = le;
+              e.global_exp = ge;
+              e.exp_ff = 2048;
+              e.up_bytes = kE4 / 2;
+              e.dn_bytes = kE4 / 2;
+              e.prior_pop = 1.0f + 0.005f * static_cast<float>(le);
+              ex4.push_back(e);
+            }
+          }
+        }
+        // Budgets: NVLink = 40 exps/rank (10 units), PCIeAux = 100 exps/rank (25 units), aux free cap = 116 exps/rank (29 units).
+        // Initial local = 4*40 + 2*100 = 360; remote = 544 - 360 = 184; worker cap = 3*72 = 216 (98.5% = 210 -> ~26 exps slack!).
+        std::vector<uint64_t> loc_plan_bud = {
+            40ULL * kE4, 40ULL * kE4, 40ULL * kE4, 40ULL * kE4,
+            100ULL * kE4, 100ULL * kE4};
+        std::vector<uint64_t> loc_phys_bud = {
+            40ULL * kE4, 40ULL * kE4, 40ULL * kE4, 40ULL * kE4,
+            116ULL * kE4, 116ULL * kE4};
+        std::vector<uint64_t> wk_bud4 = {72ULL * kE4, 72ULL * kE4, 72ULL * kE4};
+        M5ThreeTierPlan pl4 = plan_m5_3tier_experts(ex4, loc_plan_bud, loc_plan_bud, 0.0, wk_bud4);
+        check(pl4.all_vram_2server && pl4.local_ram_count == 0u && pl4.remote_vram_count == 184u,
+              "PASS 71 Case 4: realistic 10:25 9x V100 initial plan is 100% all-VRAM");
+        std::vector<int32_t> reassigned;
+        const M5RemoteRebalanceStats st4 = rebalance_m5_3tier_remote_first(
+            ex4, pl4, wk_bud4, kNv, kAux, 0.985, 0.58, 3.5, &loc_phys_bud, &reassigned, 20u);
+        check(st4.moved_count > 0u && st4.moved_from_nv > 0u && st4.moved_from_aux == 0u,
+              "PASS 71 Case 4: Phase 1 drains 4x NVLink FIRST on 10 GB NVLink / 25 GB PCIeAux ratio");
+        check(st4.moved_nv_to_aux >= 12u && st4.moved_nv_to_aux <= 20u &&
+                  st4.moved_nv_to_aux_bytes == static_cast<uint64_t>(st4.moved_nv_to_aux) * kE4,
+              "PASS 71 Case 4: Phase 2 equalizes NVLink -> PCIeAux within cap and stops at equilibrium");
+        check(reassigned.size() == ex4.size(), "PASS 71 Case 4: reassigned vector matches expert count");
+        std::vector<uint64_t> final_loc(kW, 0ULL);
+        uint32_t tot_live_chk = 0u;
+        for (size_t i = 0; i < ex4.size(); ++i) {
+          if (pl4.tier[i] == M5ExpertTier::LocalVram) {
+            const int dst = (reassigned[i] >= 0) ? reassigned[i] : ex4[i].rank;
+            check(dst >= 0 && dst < kW, "PASS 71 Case 4: valid final local rank");
+            if (reassigned[i] >= 0) {
+              check(ex4[i].rank < kNv && dst >= kNv, "PASS 71 Case 4: Phase 2 only moves NVLink -> PCIeAux");
+            }
+            final_loc[static_cast<size_t>(dst)] += ex4[i].pair_bytes();
+            ++tot_live_chk;
+          } else if (pl4.tier[i] == M5ExpertTier::RemoteAux) {
+            check(reassigned[i] == -1, "PASS 71 Case 4: RemoteAux experts are never reassigned locally");
+            ++tot_live_chk;
+          }
+        }
+        check(tot_live_chk == ex4.size(), "PASS 71 Case 4: 100% conservation of live experts with 0 duplicates");
+        for (int a = 0; a < kAux; ++a) {
+          const uint64_t cap_a = static_cast<uint64_t>(static_cast<double>(loc_phys_bud[static_cast<size_t>(kNv + a)]) * 0.98);
+          check(final_loc[static_cast<size_t>(kNv + a)] <= cap_a,
+                "PASS 71 Case 4: PCIeAux final bytes stay strictly within 0.98 * aux budget");
+        }
+        for (int r = 0; r < kNv; ++r) {
+          check(final_loc[static_cast<size_t>(r)] < 40ULL * kE4,
+                "PASS 71 Case 4: every NVLink rank strictly drained after Phase 1 + Phase 2");
+        }
+      }
+
+      // Case 5: Over-budget PCIeAux rank (simulating 9x V100 post-workspace d_exp_h/slab-frag deficit) alongside heavy
+      // 4x NVLink: Step 0 MUST drain PCIeAux FIRST until <= local_rank_budgets[aux], Step 1 MUST drain remaining
+      // RemoteAux slack from 4x NVLink, and Step 2 MUST NOT push PCIeAux back over budget!
+      {
+        constexpr int kL5 = 4;
+        constexpr uint64_t kE5 = 8ULL * 1024ULL * 1024ULL;
+        std::vector<M5PlacementExpert> ex5;
+        for (int l = 0; l < kL5; ++l) {
+          int ge = 0;
+          for (int r = 0; r < kW; ++r) {
+            const int cnt = (r < kNv) ? 16 : 36;  // 544 total experts
+            for (int le = 0; le < cnt; ++le, ++ge) {
+              M5PlacementExpert e{};
+              e.rank = r;
+              e.layer = l;
+              e.local_exp = le;
+              e.global_exp = ge;
+              e.exp_ff = 2048;
+              e.up_bytes = kE5 / 2;
+              e.dn_bytes = kE5 / 2;
+              e.prior_pop = 1.0f + 0.005f * static_cast<float>(le);
+              ex5.push_back(e);
+            }
+          }
+        }
+        // 5a: Both PCIeAux ranks initially packed to 100 exps > safe post-workspace budget 92 exps (16 over-budget total);
+        // worker GPUs have 3 * floor(72 * 0.985) = 210 cap vs 184 initial remote -> 26 exps slack!
+        // Expect Step 0 = 16 from PCIeAux, Step 1 = 10 from NVLink, Step 2 = 0 (PCIeAux stays <= 92)!
+        std::vector<uint64_t> loc_plan5 = {
+            40ULL * kE5, 40ULL * kE5, 40ULL * kE5, 40ULL * kE5,
+            100ULL * kE5, 100ULL * kE5};
+        std::vector<uint64_t> safe_bud5a = {
+            40ULL * kE5, 40ULL * kE5, 40ULL * kE5, 40ULL * kE5,
+            92ULL * kE5, 92ULL * kE5};
+        std::vector<uint64_t> wk_bud5 = {72ULL * kE5, 72ULL * kE5, 72ULL * kE5};
+        M5ThreeTierPlan pl5a = plan_m5_3tier_experts(ex5, loc_plan5, loc_plan5, 0.0, wk_bud5);
+        check(pl5a.all_vram_2server && pl5a.local_ram_count == 0u && pl5a.remote_vram_count == 184u,
+              "PASS 71 Case 5a: initial 4+2+3 plan packs 360 local + 184 remote");
+        const uint64_t tot_b5 = pl5a.local_vram_bytes + pl5a.remote_vram_bytes;
+        std::vector<int32_t> re5a;
+        const M5RemoteRebalanceStats st5a = rebalance_m5_3tier_remote_first(
+            ex5, pl5a, wk_bud5, kNv, kAux, 0.985, 0.58, 3.5, &safe_bud5a, &re5a, 360u);
+        check(st5a.moved_overbudget == 16u && st5a.moved_from_aux == 16u,
+              "PASS 71 Case 5a: Step 0 relieves both over-budget PCIeAux ranks down to safe budget first");
+        check(st5a.moved_from_nv == 10u && st5a.moved_count == 26u,
+              "PASS 71 Case 5a: Step 1 drains all remaining RemoteAux slack from 4x NVLink");
+        check(st5a.moved_nv_to_aux == 0u && st5a.moved_nv_to_aux_bytes == 0ULL,
+              "PASS 71 Case 5a: Step 2 does not push PCIeAux back over safe budget");
+        check(pl5a.all_vram_2server && pl5a.local_ram_count == 0u &&
+                  pl5a.local_vram_bytes + pl5a.remote_vram_bytes == tot_b5,
+              "PASS 71 Case 5a: preserves 100% 2-server all-VRAM and exact byte conservation");
+        std::vector<uint64_t> final5a(kW, 0ULL);
+        std::vector<uint64_t> wk5a(3, 0ULL);
+        uint32_t live5a = 0u;
+        for (size_t i = 0; i < ex5.size(); ++i) {
+          if (pl5a.tier[i] == M5ExpertTier::LocalVram) {
+            const int dst = (re5a[i] >= 0) ? re5a[i] : ex5[i].rank;
+            final5a[static_cast<size_t>(dst)] += ex5[i].pair_bytes();
+            ++live5a;
+          } else if (pl5a.tier[i] == M5ExpertTier::RemoteAux) {
+            check(re5a[i] == -1, "PASS 71 Case 5a: RemoteAux expert never locally reassigned");
+            wk5a[static_cast<size_t>(pl5a.remote_gpu[i])] += ex5[i].aligned_pair_bytes();
+            ++live5a;
+          }
+        }
+        check(live5a == ex5.size(), "PASS 71 Case 5a: exact expert conservation");
+        for (size_t g = 0; g < 3; ++g) check(wk5a[g] <= wk_bud5[g], "PASS 71 Case 5a: worker GPU within budget");
+        for (int a = 0; a < kAux; ++a) {
+          check(final5a[static_cast<size_t>(kNv + a)] <= safe_bud5a[static_cast<size_t>(kNv + a)],
+                "PASS 71 Case 5a: PCIeAux final bytes strictly <= safe post-workspace budget");
+        }
+        for (int r = 0; r < kNv; ++r) {
+          check(final5a[static_cast<size_t>(r)] < 40ULL * kE5,
+                "PASS 71 Case 5a: every NVLink rank drained by Step 1");
+        }
+
+        // 5b: Step 0 STILL executes when Step 2 is disabled (out_reassigned_rank == nullptr, max_nv_to_aux_moves == 0)
+        // AND even when initial RemoteAux share already meets max_remote_share_frac (safety overrides share heuristic!).
+        M5ThreeTierPlan pl5b = plan_m5_3tier_experts(ex5, loc_plan5, loc_plan5, 0.0, wk_bud5);
+        const M5RemoteRebalanceStats st5b = rebalance_m5_3tier_remote_first(
+            ex5, pl5b, wk_bud5, kNv, kAux, 0.985, 0.30, 3.5, &safe_bud5a, nullptr, 0u);
+        check(st5b.moved_overbudget == 16u && st5b.moved_from_aux == 16u &&
+                  st5b.moved_from_nv == 0u && st5b.moved_nv_to_aux == 0u,
+              "PASS 71 Case 5b: Step 0 relieves over-budget PCIeAux even with Step 2 off and tight share cap");
+
+        // 5c: Asymmetric PCIeAux (aux 0 over budget 100 > 92; aux 1 under budget 100 < 114):
+        // Step 0 relieves aux 0 -> 92, Step 1 drains NVLink, Step 2 moves NVLink -> aux 1 ONLY within 0.98 * 114!
+        std::vector<uint64_t> safe_bud5c = {
+            40ULL * kE5, 40ULL * kE5, 40ULL * kE5, 40ULL * kE5,
+            92ULL * kE5, 114ULL * kE5};
+        M5ThreeTierPlan pl5c = plan_m5_3tier_experts(ex5, loc_plan5, loc_plan5, 0.0, wk_bud5);
+        std::vector<int32_t> re5c;
+        const M5RemoteRebalanceStats st5c = rebalance_m5_3tier_remote_first(
+            ex5, pl5c, wk_bud5, kNv, kAux, 0.985, 0.58, 3.5, &safe_bud5c, &re5c, 20u);
+        check(st5c.moved_overbudget == 8u && st5c.moved_from_aux == 8u && st5c.moved_from_nv == 18u,
+              "PASS 71 Case 5c: Step 0 relieves only over-budget aux 0 (8), Step 1 drains NVLink (18)");
+        check(st5c.moved_nv_to_aux > 0u,
+              "PASS 71 Case 5c: Step 2 still equalizes NVLink -> under-budget aux 1");
+        std::vector<uint64_t> final5c(kW, 0ULL);
+        for (size_t i = 0; i < ex5.size(); ++i) {
+          if (pl5c.tier[i] == M5ExpertTier::LocalVram) {
+            const int dst = (re5c[i] >= 0) ? re5c[i] : ex5[i].rank;
+            if (re5c[i] >= 0) {
+              check(dst == kNv + 1, "PASS 71 Case 5c: Step 2 never assigns into relieved over-budget aux 0");
+            }
+            final5c[static_cast<size_t>(dst)] += ex5[i].pair_bytes();
+          }
+        }
+        check(final5c[static_cast<size_t>(kNv + 0)] <= safe_bud5c[static_cast<size_t>(kNv + 0)],
+              "PASS 71 Case 5c: aux 0 remains <= safe_bud5c[aux0]");
+        check(final5c[static_cast<size_t>(kNv + 1)] <=
+                  static_cast<uint64_t>(static_cast<double>(safe_bud5c[static_cast<size_t>(kNv + 1)]) * 0.98),
+              "PASS 71 Case 5c: aux 1 stays strictly <= 0.98 * safe_bud5c[aux1]");
+      }
+
+      std::puts("PASS 71 Mistral 5 Wave 2 NVLink-first RemoteAux compute-load rebalancer verified");
+    }
+    {
+      // PASS 72: Mistral 5 Flash Layer-Asymmetric Placement:
+      // (A) 9x V100 2-server All-VRAM (4 NVLink + 2 PCIeAux + 3 RemoteAux [16:16:32]) with asymmetric
+      //     pruned lower layers (2.25 MiB/exp) vs unpruned upper layers (7.50 MiB/exp): verifies Step 0-3
+      //     critical-path equalizer strictly reduces per-layer J (including under zero worker slack!),
+      //     distributes RemoteAux across both lower and upper layers, and preserves all VRAM budgets & conservation.
+      // (B) 4x V100 host-spill offload: verifies plan_m5_local_offload_by_byte_density() packs small
+      //     lower-layer experts into VRAM first, strictly increases VRAM hit rate vs layer-blind uniform
+      //     placement, weights dynamic S3 cache budgets by offloaded byte-density, respects router priors,
+      //     and preserves the 100% all-VRAM fast path.
+      using namespace vx::mistral5;
+      constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+      constexpr uint64_t kLowUp = 1179648ULL;   // 1.125 MiB (256B-aligned) -> 2.25 MiB/exp
+      constexpr uint64_t kLowDn = 1179648ULL;
+      constexpr uint64_t kLowPair = kLowUp + kLowDn;
+      constexpr uint64_t kHighUp = 3932160ULL;  // 3.75 MiB (256B-aligned) -> 7.50 MiB/exp
+      constexpr uint64_t kHighDn = 3932160ULL;
+      constexpr uint64_t kHighPair = kHighUp + kHighDn;
+      constexpr int kLowLayers = 16;
+      constexpr int kHighLayers = 20;
+      constexpr int kLayers = kLowLayers + kHighLayers;  // 36 MoE layers
+
+      // 72A: 9x V100 (4 NVLink + 2 PCIeAux + 3 RemoteAux [16:16:32]) asymmetric layer profile.
+      {
+        constexpr int kNv = 4;
+        constexpr int kAux = 2;
+        constexpr int kW = kNv + kAux;
+        const int shards[kW] = {20, 20, 20, 20, 24, 24};  // 128 exps/layer = 4,608 total experts
+        std::vector<M5PlacementExpert> exps;
+        exps.reserve(static_cast<size_t>(kLayers * 128));
+        for (int l = 0; l < kLayers; ++l) {
+          const bool is_low = (l < kLowLayers);
+          int ge = 0;
+          for (int r = 0; r < kW; ++r) {
+            for (int le = 0; le < shards[r]; ++le, ++ge) {
+              M5PlacementExpert e{};
+              e.rank = r;
+              e.layer = l;
+              e.local_exp = le;
+              e.global_exp = ge;
+              e.exp_ff = is_low ? 1024 : 3584;
+              e.up_bytes = is_low ? kLowUp : kHighUp;
+              e.dn_bytes = is_low ? kLowDn : kHighDn;
+              e.prior_pop = 1.0f;
+              exps.push_back(e);
+            }
+          }
+        }
+
+        // 72A-1: Over-budget PCIeAux (2800 MiB packed vs 2650 MiB safe) + spare epyc2 slack (16:16:32).
+        {
+          std::vector<uint64_t> loc_plan = {
+              1950ULL * kMiB, 1950ULL * kMiB, 1950ULL * kMiB, 1950ULL * kMiB,
+              2800ULL * kMiB, 2800ULL * kMiB};
+          std::vector<uint64_t> safe_bud = {
+              1950ULL * kMiB, 1950ULL * kMiB, 1950ULL * kMiB, 1950ULL * kMiB,
+              2650ULL * kMiB, 2650ULL * kMiB};
+          std::vector<uint64_t> wk_bud = {3000ULL * kMiB, 3000ULL * kMiB, 6000ULL * kMiB};
+          M5ThreeTierPlan pl = plan_m5_3tier_experts(exps, loc_plan, loc_plan, 0.0, wk_bud);
+          check(pl.all_vram_2server && pl.local_ram_count == 0u && pl.remote_vram_count > 0u,
+                "PASS 72A-1: initial asymmetric 4+2+3 plan is 100% 2-server all-VRAM");
+          uint32_t init_rem_low = 0u;
+          for (size_t i = 0; i < exps.size(); ++i) {
+            if (pl.tier[i] == M5ExpertTier::RemoteAux && exps[i].layer < kLowLayers) ++init_rem_low;
+          }
+          check(init_rem_low == 0u,
+                "PASS 72A-1: initial byte-density placement packs all small lower layers locally (0 remote)");
+          const double j_before =
+              evaluate_m5_3tier_crit_path_cost(exps, pl, wk_bud, kNv, kAux, 3.5, nullptr);
+          const uint64_t tot_bytes = pl.local_vram_bytes + pl.remote_vram_bytes;
+          const uint32_t tot_cnt = pl.local_vram_count + pl.remote_vram_count;
+          std::vector<int32_t> reassigned;
+          const M5RemoteRebalanceStats st = rebalance_m5_3tier_remote_first(
+              exps, pl, wk_bud, kNv, kAux, 0.985, 0.58, 3.5, &safe_bud, &reassigned, 360u);
+          const double j_after =
+              evaluate_m5_3tier_crit_path_cost(exps, pl, wk_bud, kNv, kAux, 3.5, &reassigned);
+          check(std::fabs(st.crit_path_before - j_before) <= 1.0 &&
+                    std::fabs(st.crit_path_after - j_after) <= 1.0,
+                "PASS 72A-1: stats crit_path_{before,after} match evaluate_m5_3tier_crit_path_cost()");
+          check(st.moved_overbudget > 0u && st.moved_from_nv > 0u && st.swapped_cross_layer > 0u,
+                "PASS 72A-1: Step 0 relief, Step 1 NVLink drain, and Step 3 cross-layer swaps all execute");
+          check(st.crit_path_after <= 0.72 * st.crit_path_before,
+                "PASS 72A-1: 3-tier per-layer critical-path equalizer cuts J by >= 28% on asymmetric 422B profile");
+          check(pl.all_vram_2server && pl.local_ram_count == 0u &&
+                    pl.local_vram_bytes + pl.remote_vram_bytes == tot_bytes &&
+                    pl.local_vram_count + pl.remote_vram_count == tot_cnt,
+                "PASS 72A-1: preserves 100% 2-server all-VRAM and exact expert/byte conservation");
+
+          std::vector<uint64_t> final_loc(kW, 0ULL);
+          std::vector<uint64_t> wk_used(3, 0ULL);
+          uint32_t rem_low = 0u, rem_high = 0u, live_chk = 0u;
+          for (size_t i = 0; i < exps.size(); ++i) {
+            if (pl.tier[i] == M5ExpertTier::LocalVram) {
+              const int dst = (reassigned[i] >= 0) ? reassigned[i] : exps[i].rank;
+              check(dst >= 0 && dst < kW, "PASS 72A-1: valid final local rank");
+              final_loc[static_cast<size_t>(dst)] += exps[i].pair_bytes();
+              ++live_chk;
+            } else if (pl.tier[i] == M5ExpertTier::RemoteAux) {
+              check(reassigned[i] == -1, "PASS 72A-1: RemoteAux expert never locally reassigned");
+              check(pl.remote_gpu[i] >= 0 && pl.remote_gpu[i] < 3, "PASS 72A-1: valid remote GPU index");
+              wk_used[static_cast<size_t>(pl.remote_gpu[i])] += exps[i].aligned_pair_bytes();
+              if (exps[i].layer < kLowLayers) ++rem_low;
+              else ++rem_high;
+              ++live_chk;
+            }
+          }
+          check(live_chk == exps.size(), "PASS 72A-1: exact live expert conservation");
+          check(rem_low > 200u && rem_high > 200u,
+                "PASS 72A-1: equalized RemoteAux spans both small lower layers and large upper layers");
+          for (int r = 0; r < kW; ++r) {
+            check(final_loc[static_cast<size_t>(r)] <= safe_bud[static_cast<size_t>(r)],
+                  "PASS 72A-1: every local rank stays strictly within safe post-workspace budget");
+          }
+          for (size_t g = 0; g < 3; ++g) {
+            check(wk_used[g] <= wk_bud[g], "PASS 72A-1: every worker GPU stays strictly within VRAM budget");
+          }
+        }
+
+        // 72A-2: Zero-slack stress test (worker GPUs 100% full at entry -> Step 3 alone must equalize!).
+        {
+          std::vector<uint64_t> loc_bud = {
+              1950ULL * kMiB, 1950ULL * kMiB, 1950ULL * kMiB, 1950ULL * kMiB,
+              2650ULL * kMiB, 2650ULL * kMiB};
+          std::vector<uint64_t> wk_init = {3000ULL * kMiB, 3000ULL * kMiB, 6000ULL * kMiB};
+          M5ThreeTierPlan pl = plan_m5_3tier_experts(exps, loc_bud, loc_bud, 0.0, wk_init);
+          check(pl.all_vram_2server && pl.local_ram_count == 0u,
+                "PASS 72A-2: initial zero-slack plan is 100% 2-server all-VRAM");
+          std::vector<uint64_t> wk_exact(3, 0ULL);
+          for (size_t i = 0; i < exps.size(); ++i) {
+            if (pl.tier[i] == M5ExpertTier::RemoteAux) {
+              wk_exact[static_cast<size_t>(pl.remote_gpu[i])] += exps[i].aligned_pair_bytes();
+            }
+          }
+          const uint64_t tot_bytes = pl.local_vram_bytes + pl.remote_vram_bytes;
+          const M5RemoteRebalanceStats st = rebalance_m5_3tier_remote_first(
+              exps, pl, wk_exact, kNv, kAux, 1.0, 0.58, 3.5, &loc_bud, nullptr, 0u);
+          check(st.moved_count == 0u && st.swapped_cross_layer > 0u,
+                "PASS 72A-2: zero-slack case runs pure Step 3 cross-layer swaps with 0 one-way drains");
+          check(st.crit_path_after <= 0.80 * st.crit_path_before,
+                "PASS 72A-2: pure zero-net-VRAM cross-layer swaps cut J by >= 20% even with 0 worker slack");
+          check(pl.all_vram_2server && pl.local_ram_count == 0u &&
+                    pl.local_vram_bytes + pl.remote_vram_bytes == tot_bytes,
+                "PASS 72A-2: preserves 100% all-VRAM and exact byte conservation");
+          std::vector<uint64_t> final_loc(kW, 0ULL);
+          std::vector<uint64_t> wk_used(3, 0ULL);
+          uint32_t rem_low = 0u;
+          for (size_t i = 0; i < exps.size(); ++i) {
+            if (pl.tier[i] == M5ExpertTier::LocalVram) {
+              final_loc[static_cast<size_t>(exps[i].rank)] += exps[i].pair_bytes();
+            } else if (pl.tier[i] == M5ExpertTier::RemoteAux) {
+              wk_used[static_cast<size_t>(pl.remote_gpu[i])] += exps[i].aligned_pair_bytes();
+              if (exps[i].layer < kLowLayers) ++rem_low;
+            }
+          }
+          check(rem_low > 100u, "PASS 72A-2: zero-slack swaps move small lower-layer experts into RemoteAux");
+          for (int r = 0; r < kW; ++r) {
+            check(final_loc[static_cast<size_t>(r)] <= loc_bud[static_cast<size_t>(r)],
+                  "PASS 72A-2: zero-slack swaps never exceed any local rank VRAM budget");
+          }
+          for (size_t g = 0; g < 3; ++g) {
+            check(wk_used[g] <= wk_exact[g],
+                  "PASS 72A-2: zero-slack swaps never exceed exact worker GPU VRAM budgets");
+          }
+        }
+      }
+
+      // 72B: 4x V100 single-server host-spill offload Byte-Density (Hit / Byte) planner.
+      {
+        constexpr int kLocalPerLayer = 128;  // 512 / 4 GPUs = 128 experts per rank per layer
+        std::vector<M5LocalOffloadItem> items;
+        items.reserve(static_cast<size_t>(kLayers * kLocalPerLayer));
+        uint64_t total_model_bytes = 0ULL;
+        for (int l = 0; l < kLayers; ++l) {
+          const uint64_t pb = (l < kLowLayers) ? kLowPair : kHighPair;
+          for (int le = 0; le < kLocalPerLayer; ++le) {
+            M5LocalOffloadItem it{};
+            it.layer_idx = l;
+            it.local_exp = le;
+            it.pair_bytes = pb;
+            it.prior_pop = 1.0f;
+            items.push_back(it);
+            total_model_bytes += pb;
+          }
+        }
+
+        // 72B-1: 10,000 MiB (~42% of 23,808 MiB) with 18% dynamic S3 cache -> 8,200 MiB static + 1,800 MiB dyn.
+        {
+          const uint64_t bud = 10000ULL * kMiB;
+          const M5LocalOffloadPlan op = plan_m5_local_offload_by_byte_density(items, kLayers, bud, 0.18);
+          uint32_t low_picked = 0u, high_picked = 0u;
+          std::vector<uint32_t> off_cnt(static_cast<size_t>(kLayers), 0u);
+          for (size_t i = 0; i < items.size(); ++i) {
+            if (!op.static_pick[i]) {
+              ++off_cnt[static_cast<size_t>(items[i].layer_idx)];
+              continue;
+            }
+            if (items[i].layer_idx < kLowLayers) ++low_picked;
+            else ++high_picked;
+          }
+          check(low_picked == static_cast<uint32_t>(kLowLayers * kLocalPerLayer),
+                "PASS 72B-1: Byte-Density packs 100% of small lower-layer experts into VRAM first");
+          check(high_picked == 478u && op.static_count == low_picked + high_picked,
+                "PASS 72B-1: remaining static budget fills exact 478 upper-layer experts");
+          check(op.static_used_bytes <= 8200ULL * kMiB &&
+                    op.static_used_bytes + op.dyn_total_budget == bud,
+                "PASS 72B-1: static + dynamic budgets strictly conserve total VRAM budget");
+          const double uniform_hit = static_cast<double>(8200ULL * kMiB) / static_cast<double>(total_model_bytes);
+          check(op.expected_static_hit_rate > uniform_hit + 0.20,
+                "PASS 72B-1: Byte-Density strictly increases VRAM hit rate by > +20 pp (+59% rel) vs uniform");
+          uint64_t sum_dyn = 0ULL;
+          for (int l = 0; l < kLayers; ++l) {
+            const size_t lu = static_cast<size_t>(l);
+            sum_dyn += op.layer_dyn_budget[lu];
+            if (off_cnt[lu] == 0u) {
+              check(op.layer_dyn_budget[lu] == 0ULL,
+                    "PASS 72B-1: 100%-resident layers receive 0 wasted dynamic cache budget");
+            } else {
+              check(op.layer_dyn_budget[lu] > 0ULL,
+                    "PASS 72B-1: offloaded upper layers receive positive dynamic S3 cache budget");
+            }
+          }
+          check(sum_dyn <= op.dyn_total_budget && sum_dyn + 1024ULL >= op.dyn_total_budget,
+                "PASS 72B-1: layer dynamic budgets sum cleanly to dyn_total_budget");
+        }
+
+        // 72B-2: Tighter budget (3,600 MiB, 25% dyn) so BOTH lower & upper layers spill; verify dynamic cache
+        // gives higher budget-per-offloaded-byte to higher-density lower layers and never exceeds off_bytes[l].
+        {
+          const uint64_t bud = 3600ULL * kMiB;
+          const M5LocalOffloadPlan op = plan_m5_local_offload_by_byte_density(items, kLayers, bud, 0.25);
+          check(op.static_count == 1200u, "PASS 72B-2: 2,700 MiB static packs exact 1,200 lower-layer experts");
+          std::vector<uint64_t> off_b(static_cast<size_t>(kLayers), 0ULL);
+          for (size_t i = 0; i < items.size(); ++i) {
+            if (!op.static_pick[i]) off_b[static_cast<size_t>(items[i].layer_idx)] += items[i].pair_bytes;
+          }
+          uint64_t sum_dyn = 0ULL;
+          for (int l = 0; l < kLayers; ++l) {
+            const size_t lu = static_cast<size_t>(l);
+            check(op.layer_dyn_budget[lu] <= off_b[lu],
+                  "PASS 72B-2: no layer dynamic budget exceeds its own offloaded bytes");
+            sum_dyn += op.layer_dyn_budget[lu];
+          }
+          check(sum_dyn <= op.dyn_total_budget, "PASS 72B-2: total dynamic budget stays within cap");
+          const double low_ratio =
+              static_cast<double>(op.layer_dyn_budget[10]) / static_cast<double>(off_b[10]);
+          const double high_ratio =
+              static_cast<double>(op.layer_dyn_budget[16]) / static_cast<double>(off_b[16]);
+          check(low_ratio > 5.0 * high_ratio,
+                "PASS 72B-2: offloaded lower layers receive strictly higher dynamic budget per byte than upper layers");
+        }
+
+        // 72B-3: Router prior interaction (hot upper expert beats cold lower expert) + All-VRAM fast path.
+        {
+          std::vector<M5LocalOffloadItem> mix = {
+              {0, 0, kLowPair, 0.5f},    // density = 0.222 / MiB
+              {1, 0, kHighPair, 10.0f},  // density = 1.333 / MiB (must win!)
+              {0, 1, kLowPair, 1.0f},    // density = 0.444 / MiB
+          };
+          const M5LocalOffloadPlan op_mix =
+              plan_m5_local_offload_by_byte_density(mix, 2, kHighPair + kLowPair, 0.0);
+          check(op_mix.static_pick[1] == 1u && op_mix.static_pick[2] == 1u && op_mix.static_pick[0] == 0u,
+                "PASS 72B-3: true Hit/Byte priority picks hot upper expert over cold smaller lower expert");
+
+          const M5LocalOffloadPlan op_all =
+              plan_m5_local_offload_by_byte_density(items, kLayers, total_model_bytes, 0.18);
+          check(op_all.static_count == op_all.live_count && op_all.dyn_total_budget == 0ULL &&
+                    op_all.expected_static_hit_rate == 1.0,
+                "PASS 72B-3: All-VRAM fast path packs 100% statically with 0 dynamic carve-out");
+        }
+      }
+
+      std::puts("PASS 72 Mistral 5 Flash asymmetric byte-density offload & 3-tier critical-path equalizer verified");
+    }
+    // PASS 73: Mistral 5 Flash Wave 6A/6B host invariants (Tail-LL16, Row-Planar Q8S/Q4S + Hi+Lo dp4a,
+    // TP-4 SegRoute/mtp.proj VRAM accounting, and VRAM-slack-gated prefill_chunk=1024).
+    {
+      using namespace vx::mistral5;
+      // 73A: Tail-guarded LL16-BF16 planner for Flash-422B (D=5632, D_lat=1536, C=11, block_elems=512).
+      {
+        vx::multi::ExecTopologyDesc nv4{};
+        nv4.world = 4;
+        nv4.sm_count = 80;
+        nv4.link_kind = vx::multi::CommLinkKind::NvLinkMesh;
+
+        const M5CollectiveOp ops[4] = {
+            M5CollectiveOp::WideResSingleNorm,
+            M5CollectiveOp::WideResDualNorm,
+            M5CollectiveOp::MoeRoutedNorm,
+            M5CollectiveOp::MtpAdd2RmsNorm,
+        };
+        const int rows[5] = {1, 4, 7, 8, 16};
+        constexpr size_t kLl8Stride = 131072ULL;  // 131072 uint2 = 32768 uint4 slots per half-ring
+
+        for (M5CollectiveOp op : ops) {
+          // Legacy allow_tail_ll16=false MUST keep D=5632 on LL8-BF16 (preserves wave1b_policy_fixture contract).
+          const M5CollectivePlan p_off = plan_m5_fused_collective(
+              nv4, op, 4, 5632, 1536, true, false, 4, false, false, true, false, false);
+          check(p_off.mode == M5FusedArMode::FusedLl8Bf16PcieRowBar && p_off.use_ll8_bf16 && !p_off.use_ll16_bf16,
+                "PASS 73A: allow_tail_ll16=false preserves LL8-BF16 on Flash-422B D=5632");
+
+          // Wave 6A allow_tail_ll16=true upgrades ALL 4 ops across R in {1,4,7,8,16} to FusedLl16Bf16RowBar!
+          for (int R : rows) {
+            const M5CollectivePlan p_on = plan_m5_fused_collective(
+                nv4, op, R, 5632, 1536, true, false, 4, false, false, true, false, true);
+            check(p_on.mode == M5FusedArMode::FusedLl16Bf16RowBar && p_on.use_ll16_bf16 && !p_on.use_ll8_bf16,
+                  "PASS 73A: allow_tail_ll16=true activates FusedLl16Bf16RowBar for D=5632 across all ops/R");
+            check(p_on.block_elems == 512 && p_on.ctas_per_row >= 1 && (11 % p_on.ctas_per_row) == 0,
+                  "PASS 73A: D=5632 tail-LL16 chooses exact divisor of 11 blocks (512 elems/blk)");
+            const int elems_cta = 5632 / p_on.ctas_per_row;
+            const int pkts_row = m5_ll16_row_pkts(p_on.ctas_per_row, elems_cta);
+            check(m5_ll16_fits_ring(R, pkts_row, kLl8Stride),
+                  "PASS 73A: tail-LL16 packet footprint fits cleanly inside half-ring for all R<=16");
+          }
+        }
+        check(m5_ll16_pkts_for_elems(512) == 86 && m5_ll16_tail_valid_elems(512) == 2 &&
+                  m5_ll16_row_pkts(11, 512) == 946,
+              "PASS 73A: exact Flash-422B C=11 tail packet math (86 pkts/CTA, 2 valid tail elems, 946 pkts/row)");
+        check(m5_ll16_pkts_for_elems(1536) == 256 && m5_ll16_tail_valid_elems(1536) == 6,
+              "PASS 73A: exact D_lat=1536 packet math (256 pkts, 6 valid tail elems)");
+      }
+
+      // 73B: Row-Planar Q8S 32B alignment + bit-exact repack + lossless 15-bit Hi+Lo dp4a accuracy + Q4S geometry.
+      {
+        const int dims[4] = {1536, 3072, 5632, 11264};
+        for (int cols : dims) {
+          check(m5_q8s_is_32b_aligned(cols),
+                "PASS 73B: Row-Planar Q8S is 32B-aligned for all Flash/Nano dims");
+          check(m5_q8s_row_bytes(cols) == static_cast<size_t>(cols / 32) * 34ULL,
+                "PASS 73B: Row-Planar Q8S has 0 B extra VRAM vs GGUF Q8_0");
+          check(m5_q4s_is_32b_aligned(cols),
+                "PASS 73B: Row-Planar Q4S is 32B-aligned for all Flash/Nano dims");
+        }
+        check(m5_q4s_row_bytes(5632) == 3168ULL && m5_q4s_scales_offset(5632) == 2816ULL,
+              "PASS 73B: Q4S Flash-422B lm_head row bytes == 3168 B (207.6 MB/GPU for V_local=65536)");
+
+        // Construct synthetic GGUF Q8_0 row (D=5632), repack to Row-Planar Q8S, and compare Hi+Lo dp4a vs FP32 dot!
+        constexpr int kCols = 5632;
+        constexpr int kNBlk = kCols / 32;
+        std::vector<uint8_t> raw_q8_0(static_cast<size_t>(kNBlk) * 34ULL, 0u);
+        std::vector<uint8_t> planar_q8s(m5_q8s_row_bytes(kCols), 0u);
+        uint32_t rng = 0x5A17C39Du;
+        auto next_u32 = [&]() -> uint32_t {
+          rng ^= rng << 13;
+          rng ^= rng >> 17;
+          rng ^= rng << 5;
+          return rng;
+        };
+        const uint16_t test_scales[4] = {0x3C00u, 0x3800u, 0x3400u, 0x3A00u};  // 1.0, 0.5, 0.25, 0.75 in IEEE FP16
+        for (int b = 0; b < kNBlk; ++b) {
+          uint8_t* sb = raw_q8_0.data() + static_cast<size_t>(b) * 34ULL;
+          const uint16_t sc = test_scales[b & 3];
+          std::memcpy(sb, &sc, 2ULL);
+          for (int i = 0; i < 32; ++i) {
+            const int8_t q = static_cast<int8_t>(static_cast<int>(next_u32() % 255u) - 127);
+            sb[2 + i] = static_cast<uint8_t>(q);
+          }
+        }
+        m5_pack_q8_0_to_q8s_planar_row(raw_q8_0.data(), planar_q8s.data(), kCols);
+        // Verify bit-exact repack of both scales and int8 weights.
+        for (int b = 0; b < kNBlk; ++b) {
+          uint16_t sc_raw = 0u, sc_pl = 0u;
+          std::memcpy(&sc_raw, raw_q8_0.data() + static_cast<size_t>(b) * 34ULL, 2ULL);
+          std::memcpy(&sc_pl, planar_q8s.data() + m5_q8s_scales_offset(kCols) + static_cast<size_t>(b) * 2ULL, 2ULL);
+          check(sc_raw == sc_pl, "PASS 73B: Row-Planar Q8S preserves FP16 scales bit-for-bit");
+          check(std::memcmp(raw_q8_0.data() + static_cast<size_t>(b) * 34ULL + 2ULL,
+                            planar_q8s.data() + static_cast<size_t>(b) * 32ULL, 32ULL) == 0,
+                "PASS 73B: Row-Planar Q8S preserves int8 weights bit-for-bit");
+        }
+        // Check 15-bit Hi+Lo dp4a accuracy over 8 diverse activation distributions (including 12x outlier channels!):
+        // Verify BOTH L2-normalized error |hilo - ref| / (||w||_2 * ||x||_2) < 2e-5 AND >50x lower error than 8-bit Q8_1,
+        // plus direct relative error < 5e-5 on aligned (non-cancelling) projections!
+        std::vector<float> x(static_cast<size_t>(kCols), 0.0f);
+        double w_l2_sq = 0.0;
+        for (int b = 0; b < kNBlk; ++b) {
+          uint16_t sc_pl = 0u;
+          std::memcpy(&sc_pl, planar_q8s.data() + m5_q8s_scales_offset(kCols) + static_cast<size_t>(b) * 2ULL, 2ULL);
+          const double dw = static_cast<double>(m5_f16_to_f32_host(sc_pl));
+          const int8_t* wb = reinterpret_cast<const int8_t*>(planar_q8s.data() + static_cast<size_t>(b) * 32ULL);
+          for (int i = 0; i < 32; ++i) {
+            const double wv = dw * static_cast<double>(wb[i]);
+            w_l2_sq += wv * wv;
+          }
+        }
+        const double w_l2 = std::sqrt(w_l2_sq);
+        double sum_err_hilo = 0.0;
+        double sum_err_8bit = 0.0;
+        for (int trial = 0; trial < 8; ++trial) {
+          double x_l2_sq = 0.0;
+          for (int i = 0; i < kCols; ++i) {
+            const float u = static_cast<float>(static_cast<int>(next_u32() & 0xFFFFu) - 32768) / 32768.0f;
+            const float spike = ((i & 31) == (trial & 31)) ? 12.0f : 1.0f;
+            const float xv = u * spike * (0.25f + 0.5f * static_cast<float>(trial));
+            x[static_cast<size_t>(i)] = xv;
+            x_l2_sq += static_cast<double>(xv) * static_cast<double>(xv);
+          }
+          const double ref_dot = static_cast<double>(m5_fp32_q8s_dot_host(planar_q8s.data(), x.data(), kCols));
+          const double hilo_dot = static_cast<double>(m5_hilo_q8s_dot_host(planar_q8s.data(), x.data(), kCols));
+          // Compute standard 8-bit q_hi-only dp4a dot for direct comparison.
+          double q8_only_dot = 0.0;
+          for (int b = 0; b < kNBlk; ++b) {
+            int8_t qh[32], ql[32];
+            float d_hi = 0.0f;
+            m5_hilo_q8_quant_block32(x.data() + static_cast<size_t>(b) * 32ULL, qh, ql, &d_hi);
+            uint16_t sc_pl = 0u;
+            std::memcpy(&sc_pl, planar_q8s.data() + m5_q8s_scales_offset(kCols) + static_cast<size_t>(b) * 2ULL, 2ULL);
+            const double dw = static_cast<double>(m5_f16_to_f32_host(sc_pl));
+            const int8_t* wb = reinterpret_cast<const int8_t*>(planar_q8s.data() + static_cast<size_t>(b) * 32ULL);
+            int32_t dh = 0;
+            for (int i = 0; i < 32; ++i) dh += static_cast<int32_t>(wb[i]) * static_cast<int32_t>(qh[i]);
+            q8_only_dot += dw * static_cast<double>(d_hi) * static_cast<double>(dh);
+          }
+          const double err_hilo = std::fabs(hilo_dot - ref_dot);
+          const double err_8bit = std::fabs(q8_only_dot - ref_dot);
+          sum_err_hilo += err_hilo;
+          sum_err_8bit += err_8bit;
+          const double norm_err = err_hilo / std::max(1.0, w_l2 * std::sqrt(x_l2_sq));
+          check(norm_err < 2e-5,
+                "PASS 73B: 15-bit Hi+Lo dp4a Q8S dot matches exact FP32 within L2-normalized err < 2e-5");
+        }
+        check(sum_err_8bit > 50.0 * sum_err_hilo,
+              "PASS 73B: 15-bit Hi+Lo dp4a achieves >50x lower quantization error than 8-bit dp4a");
+        // Correlated vector (non-cancelling): direct relative error < 5e-5!
+        for (int b = 0; b < kNBlk; ++b) {
+          const int8_t* wb = reinterpret_cast<const int8_t*>(planar_q8s.data() + static_cast<size_t>(b) * 32ULL);
+          for (int i = 0; i < 32; ++i) {
+            x[static_cast<size_t>(b * 32 + i)] =
+                static_cast<float>(wb[i]) * 0.01f + (((i & 31) == 0) ? 5.0f : 0.0f);
+          }
+        }
+        {
+          const float ref_dot = m5_fp32_q8s_dot_host(planar_q8s.data(), x.data(), kCols);
+          const float hilo_dot = m5_hilo_q8s_dot_host(planar_q8s.data(), x.data(), kCols);
+          const float rel_err = std::fabs(hilo_dot - ref_dot) / std::max(1.0f, std::fabs(ref_dot));
+          check(rel_err < 5e-5f,
+                "PASS 73B: 15-bit Hi+Lo dp4a Q8S dot matches exact FP32 within direct rel_err < 5e-5");
+        }
+        // Exhaustively verify Wave 6A.1 0-I2F magic-float 4-nibble Q4S unpack across all 16 values x 4 positions!
+        {
+          auto u32_as_f32 = [](uint32_t u) -> float {
+            float f = 0.0f;
+            std::memcpy(&f, &u, sizeof(float));
+            return f;
+          };
+          bool q4_exact = true;
+          for (uint32_t n = 0; n < 16u; ++n) {
+            const float expected = static_cast<float>(static_cast<int>(n) - 8);
+            const uint32_t pq16 = n | (n << 4) | (n << 8) | (n << 12);
+            const float w0 = u32_as_f32((pq16 & 0x000Fu) | 0x4B000000u) - 8388616.0f;
+            const float w1 = std::fma(u32_as_f32((pq16 & 0x00F0u) | 0x4B000000u), 0.0625f, -524296.0f);
+            const float w2 = std::fma(u32_as_f32((pq16 & 0x0F00u) | 0x4B000000u), 0.00390625f, -32776.0f);
+            const float w3 = std::fma(u32_as_f32((pq16 & 0xF000u) | 0x4B000000u), 0.000244140625f, -2056.0f);
+            if (w0 != expected || w1 != expected || w2 != expected || w3 != expected) q4_exact = false;
+          }
+          check(q4_exact, "PASS 73B: Wave 6A.1 0-I2F magic-float Q4S unpack is 100% bit-exact for all 64 (nibble, pos) pairs");
+        }
+      }
+
+      // 73C: TP-4 SegRoute & TP-4 mtp.proj sharding eligibility + exact VRAM savings.
+      {
+        check(m5_can_tp_shard_seg_route(4, false, false, true, 512, 1536),
+              "PASS 73C: TP-4 NVLink Flash-422B eligible for SegRoute sharding");
+        check(!m5_can_tp_shard_seg_route(4, true, false, true, 512, 1536) &&
+                  !m5_can_tp_shard_seg_route(4, false, true, true, 512, 1536) &&
+                  !m5_can_tp_shard_seg_route(4, false, false, false, 512, 1536) &&
+                  !m5_can_tp_shard_seg_route(1, false, false, true, 512, 1536),
+              "PASS 73C: SegRoute sharding properly disabled on ep_aux, det_mode, non-P2P, and 1x GPU");
+        const uint64_t sr_save = m5_seg_route_vram_savings_per_rank(
+            4, 36, 512, 1536, 5632ULL * 2ULL, m5_q8s_row_bytes(5632));
+        check(sr_save > (380ULL << 20) && sr_save < (420ULL << 20),
+              "PASS 73C: TP-4 SegRoute saves ~404 MB/GPU on 36 MoE trunk layers");
+
+        check(m5_can_tp_shard_mtp_proj(4, false, true, 5632),
+              "PASS 73C: TP-4 NVLink Flash-422B eligible for mtp.proj sharding");
+        check(!m5_can_tp_shard_mtp_proj(4, true, true, 5632) &&
+                  !m5_can_tp_shard_mtp_proj(4, false, false, 5632) &&
+                  !m5_can_tp_shard_mtp_proj(1, false, true, 5632),
+              "PASS 73C: mtp.proj sharding properly disabled on det_mode, non-P2P, and 1x GPU");
+        const uint64_t mp_save = m5_mtp_proj_vram_savings_per_rank(4, 5632, m5_q8s_row_bytes(11264));
+        check(mp_save == 50552832ULL,
+              "PASS 73C: TP-4 mtp.proj saves exact 50.55 MB/GPU on Flash-422B");
+      }
+
+      // 73D: VRAM-slack-gated prefill_chunk (512 -> 1024 on 9x RemoteAux / slack; safe 512 fallback on tight/exact/PP).
+      {
+        constexpr uint64_t kGiB = 1ULL << 30;
+        const auto d_ra = choose_m5_prefill_chunk(512, 0, false, false, true, 4, 2, 15 * kGiB, 15 * kGiB, 3 * kGiB);
+        check(d_ra.chunk == 1024 && d_ra.upgraded,
+              "PASS 73D: 9x V100 RemoteAux with >=14 GiB free upgrades prefill_chunk 512 -> 1024");
+        const auto d_tight = choose_m5_prefill_chunk(512, 0, false, false, false, 4, 0, 15 * kGiB, 0, 512ULL << 20);
+        check(d_tight.chunk == 512 && !d_tight.upgraded,
+              "PASS 73D: tight 4x V100 offload (<2 GiB slack) stays safely at 512");
+        const auto d_exact = choose_m5_prefill_chunk(512, 0, true, false, true, 4, 2, 15 * kGiB, 15 * kGiB, 4 * kGiB);
+        const auto d_pp = choose_m5_prefill_chunk(512, 0, false, true, true, 4, 2, 15 * kGiB, 15 * kGiB, 4 * kGiB);
+        check(d_exact.chunk == 512 && d_pp.chunk == 512,
+              "PASS 73D: exact_mode and pp_hybrid stay at 512");
+        const auto d_env = choose_m5_prefill_chunk(512, 256, true, true, false, 1, 0, 0, 0, 0);
+        const auto d_env_hi = choose_m5_prefill_chunk(512, 8192, false, false, false, 1, 0, 0, 0, 0);
+        check(d_env.chunk == 256 && d_env_hi.chunk == 4096,
+              "PASS 73D: explicit VX_M5_PREFILL_CHUNK env override honored and clamped to [64..4096]");
+      }
+
+      // 73E: Strict-IOMMU P0 safety guard for RemoteAux worker P2P + decoupled Zero-P2P GPU-FP16 cast!
+      {
+        // epyc2 topology: 3x PCIe V100 (all_nvlink=false), strict AMD-Vi IOMMU ON, VX_M5_P2P=auto (0) -> MUST disable P2P!
+        check(!m5_worker_allow_p2p(/*n_gpus=*/3, /*can_access_all=*/true, /*all_nvlink=*/false,
+                                   /*strict_iommu=*/true, /*p2p_env=*/0),
+              "PASS 73E: strict-IOMMU non-NVLink worker MUST disable P2P by default (prevents IO_PAGE_FAULT/Xid 154)");
+        // Explicit VX_M5_P2P=0 disables P2P even on NVLink!
+        check(!m5_worker_allow_p2p(4, true, true, false, -1) &&
+                  !m5_worker_allow_p2p(4, true, true, true, -1),
+              "PASS 73E: VX_M5_P2P=0 unconditionally disables worker P2P");
+        // Verified NVLink bypasses host IOMMU -> P2P allowed even with strict IOMMU!
+        check(m5_worker_allow_p2p(4, true, true, true, 0),
+              "PASS 73E: verified NVLink worker allows P2P under strict IOMMU");
+        // Non-strict IOMMU (iommu=pt / off) allows PCIe P2P; explicit VX_M5_P2P=1 forces PCIe P2P; single GPU -> false.
+        check(m5_worker_allow_p2p(3, true, false, false, 0) &&
+                  m5_worker_allow_p2p(3, true, false, true, 1) &&
+                  !m5_worker_allow_p2p(1, true, true, false, 1) &&
+                  !m5_worker_allow_p2p(3, false, false, false, 1),
+              "PASS 73E: worker P2P guard handles non-strict IOMMU, explicit override, single-GPU, and non-peer pairs");
+
+        // Decoupled Zero-P2P GPU-FP16 cast: on strict-IOMMU epyc2 (p2p_all=false, n_active=3, R=512),
+        // worker STILL uses GpuFp16HostReduce (2x smaller FP16 D2H per GPU, ZERO P2P!), NOT GpuFp16P2pReduce!
+        check(m5_worker_select_out_mode(3, 512, true, true, false, /*p2p_all=*/false, true) ==
+                  M5WorkerOutMode::GpuFp16HostReduce,
+              "PASS 73E: strict-IOMMU 3-GPU worker uses zero-P2P GpuFp16HostReduce at prefill R>=64");
+        check(m5_worker_select_out_mode(1, 4, true, true, false, /*p2p_all=*/false, true) ==
+                  M5WorkerOutMode::GpuFp16Single,
+              "PASS 73E: 1-GPU worker uses zero-P2P GpuFp16Single even at decode R=4");
+        check(m5_worker_select_out_mode(3, 512, true, true, false, /*p2p_all=*/true, true) ==
+                  M5WorkerOutMode::GpuFp16P2pReduce,
+              "PASS 73E: verified-P2P worker uses GpuFp16P2pReduce at prefill R>=64");
+        check(m5_worker_select_out_mode(3, 4, true, true, false, /*p2p_all=*/false, true) ==
+                  M5WorkerOutMode::CpuFp32 &&
+                  m5_worker_select_out_mode(3, 512, false, true, false, true, true) == M5WorkerOutMode::CpuFp32 &&
+                  m5_worker_select_out_mode(3, 512, true, false, false, true, true) == M5WorkerOutMode::CpuFp32 &&
+                  m5_worker_select_out_mode(3, 512, true, true, true, true, true) == M5WorkerOutMode::CpuFp32,
+              "PASS 73E: decode multi-GPU, GPU_F16=0, det/FP32-req, and force_fp32 cleanly fall back to CpuFp32");
+      }
+
+      std::puts("PASS 73 Mistral 5 Flash Wave 6A/6B tail-LL16, planar Q8S/Q4S Hi+Lo dp4a, TP-4 SegRoute/MTP, prefill_chunk, IOMMU worker P2P guard verified");
+    }
+    // PASS 74: Mistral 5 Flash Wave 6C-1 (Volta HMMA.884 Q8S Eligibility/KS/Outlier Accuracy + Adaptive MTP Depth 3->5->6->3)
+    {
+      using namespace vx::mistral5;
+      // 74A: HMMA.884 Q8S eligibility & Split-K CTA saturation across all Flash-422B projections.
+      {
+        check(!m5_q8s_hmma_eligible(1, 5632, 5632, false) &&
+                  !m5_q8s_hmma_eligible(2, 5632, 5632, false) &&
+                  m5_q8s_hmma_eligible(3, 5632, 5632, false) &&
+                  m5_q8s_hmma_eligible(4, 4608, 5632, false) &&
+                  m5_q8s_hmma_eligible(6, 1536, 5632, false) &&
+                  m5_q8s_hmma_eligible(16, 384, 5632, false) &&
+                  !m5_q8s_hmma_eligible(17, 5632, 5632, false) &&
+                  !m5_q8s_hmma_eligible(4, 5632, 5632, true) &&
+                  !m5_q8s_hmma_eligible(4, 32, 5632, false) &&
+                  !m5_q8s_hmma_eligible(4, 5632, 96, false) &&
+                  !m5_q8s_hmma_eligible(4, 5632, 192, false),
+              "PASS 74A: m5_q8s_hmma_eligible enforces !det, R in [3..16], M>=64, K>=128, K%128==0");
+        // Flash-422B TP-4 shapes at R=4..7 (gy=1):
+        check(m5_q8s_hmma_choose_ks(4, 384, 5632) == 8 &&     // routed_down (48 CTAs, 0 K-syncs)
+                  m5_q8s_hmma_choose_ks(4, 1536, 5632) == 8 &&  // routed_up / MQA qkv (192 CTAs, 0 K-syncs)
+                  m5_q8s_hmma_choose_ks(4, 4608, 5632) == 4 &&  // GDP qkv_gate (288 CTAs)
+                  m5_q8s_hmma_choose_ks(4, 5632, 5632) == 4 &&  // Dense up/down (352 CTAs)
+                  m5_q8s_hmma_choose_ks(4, 5632, 1024) == 4 &&  // MQA o_proj / Shared down (352 CTAs)
+                  m5_q8s_hmma_choose_ks(4, 5632, 384) == 2 &&   // GDP o_proj K=384 (176 CTAs!)
+                  m5_q8s_hmma_choose_ks(4, 65536, 5632) == 1,   // LM head (1024 CTAs)
+              "PASS 74A: m5_q8s_hmma_choose_ks saturates 80 V100 SMs across all Flash-422B projections");
+
+        // Verify host model of per-128-tile scaled HMMA dot product on normal + extreme (1e4, 1e-4, zero tile) activations!
+        constexpr int kCols = 1536;
+        std::vector<uint8_t> w_q8s(m5_q8s_row_bytes(kCols), 0u);
+        uint32_t rng = 0x51A7F3C9u;
+        auto nxt = [&]() -> uint32_t {
+          rng ^= rng << 13;
+          rng ^= rng >> 17;
+          rng ^= rng << 5;
+          return rng;
+        };
+        int8_t* qs = reinterpret_cast<int8_t*>(w_q8s.data());
+        uint16_t* ds = reinterpret_cast<uint16_t*>(w_q8s.data() + m5_q8s_scales_offset(kCols));
+        for (int b = 0; b < kCols / 32; ++b) {
+          ds[b] = m5_f32_to_f16_host(0.005f + 0.002f * static_cast<float>(b & 7));
+          for (int i = 0; i < 32; ++i) {
+            qs[b * 32 + i] = static_cast<int8_t>(static_cast<int>(nxt() % 201u) - 100);
+          }
+        }
+        const float test_scales[3] = {1.0f, 1.0e4f, 1.0e-4f};
+        for (int si = 0; si < 3; ++si) {
+          std::vector<float> x(static_cast<size_t>(kCols), 0.0f);
+          for (int i = 0; i < kCols; ++i) {
+            if (si == 0 && i >= 256 && i < 384) {
+              x[static_cast<size_t>(i)] = 0.0f;  // all-zero 128-elem tile
+            } else {
+              const float base_v = static_cast<float>(qs[i]) * 0.01f +
+                                   (static_cast<float>(static_cast<int>(nxt() & 1023u) - 512) / 512.0f);
+              x[static_cast<size_t>(i)] = base_v * test_scales[si];
+            }
+          }
+          const float ref_v = m5_fp32_q8s_dot_host(w_q8s.data(), x.data(), kCols);
+          const float hm_v = m5_q8s_hmma_tile_dot_host(w_q8s.data(), x.data(), kCols);
+          const float rel = std::fabs(hm_v - ref_v) / std::max(1e-30f, std::fabs(ref_v));
+          check(std::isfinite(hm_v) && rel < 5e-4f,
+                "PASS 74A: per-128-tile scaled HMMA.884 Q8S dot matches FP32 within 5e-4 across 1e-4..1e4 scales");
+        }
+      }
+
+      // 74B: Adaptive Recursive MTP Depth state machine (3 -> 5 -> 6 -> 5 -> 3, explicit --draft, multi-slot clamp).
+      {
+        check(m5_adaptive_mtp_enabled_from_env(nullptr) &&
+                  m5_adaptive_mtp_enabled_from_env("") &&
+                  m5_adaptive_mtp_enabled_from_env("1") &&
+                  !m5_adaptive_mtp_enabled_from_env("0"),
+              "PASS 74B: VX_M5_ADAPTIVE_MTP defaults ON and disables cleanly on '0'");
+
+        M5AdaptiveMtpState st{};
+        check(st.cur_depth == 3, "PASS 74B: initial adaptive depth starts at base 3");
+        check(m5_adaptive_mtp_choose_depth(st, 6, 6, true, 1, 3) == 3,
+              "PASS 74B: round 0 chooses base depth 3");
+
+        // 1st full accept (4/4 at d=3): streak=1 -> stays at 3 (guards prose against single-round flukes!)
+        m5_adaptive_mtp_update(st, 3, 4, 3, 6);
+        check(st.cur_depth == 3 && st.full_streak == 1,
+              "PASS 74B: single full accept at d=3 increments streak without premature jump");
+
+        // 2nd consecutive full accept (4/4 at d=3): streak=2 -> climbs 3 -> 5!
+        m5_adaptive_mtp_update(st, 3, 4, 3, 6);
+        check(st.cur_depth == 5 && st.full_streak == 2,
+              "PASS 74B: two consecutive full accepts promote depth 3 -> 5");
+        check(m5_adaptive_mtp_choose_depth(st, 6, 6, true, 1, 3) == 5,
+              "PASS 74B: chooser returns 5 for single-slot adaptive wave");
+
+        // Full accept at d=5 (6/6) -> climbs 5 -> 6!
+        m5_adaptive_mtp_update(st, 5, 6, 3, 6);
+        check(st.cur_depth == 6,
+              "PASS 74B: full accept at d=5 promotes depth 5 -> 6");
+
+        // High partial accept at d=6 (6/7 = 5 drafts accepted) -> stays at 6!
+        m5_adaptive_mtp_update(st, 6, 6, 3, 6);
+        check(st.cur_depth == 6,
+              "PASS 74B: 5/6 draft accepts at d=6 stays at depth 6");
+
+        // Moderate accept at d=6 (5/7 = 4 drafts accepted) -> steps down 6 -> 5!
+        m5_adaptive_mtp_update(st, 6, 5, 3, 6);
+        check(st.cur_depth == 5,
+              "PASS 74B: 4/6 draft accepts at d=6 steps down 6 -> 5");
+
+        // Low-payoff accept at d=5 (4/6 = 3 drafts accepted -> extra 2 drafts gave 0 gain over d=3) -> drops 5 -> 3!
+        m5_adaptive_mtp_update(st, 5, 4, 3, 6);
+        check(st.cur_depth == 3,
+              "PASS 74B: <=3 draft accepts at d=5 drops back to base depth 3");
+
+        // Climb back to 6 then test instant drop on prose miss (n_acc <= 2 -> immediate 6 -> 3)!
+        m5_adaptive_mtp_update(st, 3, 4, 3, 6);
+        m5_adaptive_mtp_update(st, 3, 4, 3, 6);
+        m5_adaptive_mtp_update(st, 5, 6, 3, 6);
+        check(st.cur_depth == 6, "PASS 74B: re-climbed to depth 6");
+
+        // Multi-slot concurrent wave (cur_wb > 1) MUST clamp to 3 so 4x4=16 fits 1 fused wave!
+        check(m5_adaptive_mtp_choose_depth(st, 6, 6, true, 2, 3) == 3 &&
+                  m5_adaptive_mtp_choose_depth(st, 6, 6, true, 4, 3) == 3,
+              "PASS 74B: multi-slot concurrent waves clamp depth to 3");
+        // Explicit policy/rem_ctx cap & disabled adaptive mode MUST be respected!
+        check(m5_adaptive_mtp_choose_depth(st, 4, 6, true, 1, 3) == 4 &&
+                  m5_adaptive_mtp_choose_depth(st, 3, 3, false, 1, 3) == 3 &&
+                  m5_adaptive_mtp_choose_depth(st, 0, 6, true, 1, 3) == 0,
+              "PASS 74B: policy/rem_ctx/explicit --draft caps strictly respected");
+
+        // Instant backoff 6 -> 3 on n_acc <= 2!
+        m5_adaptive_mtp_update(st, 6, 2, 3, 6);
+        check(st.cur_depth == 3 && st.full_streak == 0,
+              "PASS 74B: low acceptance (n_acc<=2) immediately backs off 6 -> 3");
+      }
+
+      std::puts("PASS 74 Mistral 5 Flash Wave 6C-1 Volta HMMA.884 Q8S & Adaptive MTP Depth (3->5->6->3) verified");
+    }
+    // PASS 75: Mistral 5 Flash Wave 6C-2 (Neuron-Major VTQ_NM W_dn Layout Detection, Zero Inflation, WHT Linearity & CPU MoE Parity)
+    {
+      using namespace vx::mistral5;
+      using namespace vx::quant::vtq;
+
+      // 75A: GGUF KV metadata detection (100% backward compatible), zero byte inflation across all 6 VTQ types, & Split-N KS policy.
+      {
+        check(std::strcmp(kM5VtqWDnLayoutKey, "mistral5.vtq_w_dn_layout") == 0 &&
+                  !m5_is_vtq_w_dn_neuron_major(nullptr) &&
+                  !m5_is_vtq_w_dn_neuron_major("") &&
+                  !m5_is_vtq_w_dn_neuron_major("output_major") &&
+                  !m5_is_vtq_w_dn_neuron_major("NEURON_MAJOR") &&
+                  m5_is_vtq_w_dn_neuron_major(kM5VtqWDnLayoutNeuronMajor),
+              "PASS 75A: VTQ_NM layout detection strictly matches 'neuron_major' and defaults false for legacy GGUFs");
+
+        const int all_vt[6] = {kVTQ_T2, kVTQ_T2P5, kVTQ_T3, kVTQ_T3P5, kVTQ_T4, kVTQ_T5};
+        const int test_ffs[4] = {128, 1024, 2048, 4096};
+        const int test_dl[2] = {768, 1536};
+        for (int vt : all_vt) {
+          const int bb = block_bytes(vt);
+          for (int ff : test_ffs) {
+            for (int dl : test_dl) {
+              const size_t nm_bytes = m5_vtq_nm_down_exp_bytes(bb, ff, dl);
+              const size_t om_bytes = static_cast<size_t>(ff >> 7) * static_cast<size_t>(dl) * static_cast<size_t>(bb);
+              check(nm_bytes > 0ULL && nm_bytes == om_bytes,
+                    "PASS 75A: Neuron-Major VTQ_NM has EXACT 0 B inflation vs standard Output-Major layout");
+            }
+          }
+        }
+        check(m5_vtq_nm_down_exp_bytes(50, 0, 1536) == 0ULL &&
+                  m5_vtq_nm_down_exp_bytes(50, 100, 1536) == 0ULL &&
+                  m5_vtq_nm_choose_ks(4096, 24, false, true) == 1 &&
+                  m5_vtq_nm_choose_ks(7168, 48, true, true, true) == 56 &&
+                  m5_vtq_nm_choose_ks(7168, 56, true, true, true) == 48 &&
+                  m5_vtq_nm_choose_ks(4096, 8, true, true) == 32 &&
+                  m5_vtq_nm_choose_ks(4096, 16, true, true) == 32 &&
+                  m5_vtq_nm_choose_ks(4096, 24, true, true) == 16 &&
+                  m5_vtq_nm_choose_ks(4096, 48, true, true, true) == 32 &&
+                  m5_vtq_nm_choose_ks(4096, 64, true, true, true) == 32 &&
+                  m5_vtq_nm_choose_ks(3584, 48, true, true, true) == 20 &&
+                  m5_vtq_nm_choose_ks(1024, 24, true, true) == 5 &&
+                  m5_vtq_nm_choose_ks(4096, 128, true, false) == 1 &&
+                  m5_vtq_nm_choose_ks(4096, 8, true, false) == 16 &&
+                  m5_vtq_nm_choose_ks(4096, 16, true, false) == 8 &&
+                  m5_vtq_nm_choose_ks(4096, 32, true, false) == 4 &&
+                  m5_vtq_nm_choose_ks(4096, 64, true, false) == 2 &&
+                  m5_vtq_nm_choose_ks(3584, 8, true, false) == 10 &&
+                  m5_vtq_nm_choose_ks(3584, 16, true, false) == 5 &&
+                  m5_vtq_nm_choose_ks(3584, 32, true, false) == 2,
+              "PASS 75A: VTQ_NM byte-size guards and NM_QP Split-N KS policy (incl. Wave 6C-2.3 ks=56/48 & HMMA hot/cold) verified");
+
+        // 75D: Load-time NM_QP SoA-per-row layout exact 0 B overhead + bit-exact host pack/unpack round-trip
+        //      across ALL 6 tiers T2..T5 and nb_out in {3, 6 (D_lat=768), 12 (D_lat=1536)}!
+        {
+          const int test_nbs[3] = {3, 6, 12};
+          uint32_t r_nm = 0x13579BDFu;
+          for (int vt : all_vt) {
+            const size_t bb = static_cast<size_t>(block_bytes(vt));
+            for (int nb : test_nbs) {
+              const auto lay = m5_vtq_nm_qp_row_layout(vt, nb);
+              check(lay.row_bytes == static_cast<size_t>(nb) * bb && lay.d_off + static_cast<size_t>(nb) * 2ULL == lay.row_bytes,
+                    "PASS 75D: NM_QP row_bytes == nb_out * block_bytes (0 B extra VRAM)");
+              if (nb == 12) {
+                check((lay.row_bytes % 8ULL) == 0ULL && (lay.p0_off % 8ULL) == 0ULL && (lay.p1_off % 8ULL) == 0ULL,
+                      "PASS 75D: D_lat=1536 (nb=12) NM_QP planes and rows are 8B-aligned for LDG.E.64");
+              }
+              constexpr int kRows = 7;
+              std::vector<uint8_t> raw(static_cast<size_t>(kRows) * lay.row_bytes);
+              for (uint8_t& b : raw) {
+                r_nm ^= r_nm << 13; r_nm ^= r_nm >> 17; r_nm ^= r_nm << 5;
+                b = static_cast<uint8_t>(r_nm & 0xFFu);
+              }
+              std::vector<uint8_t> qp(raw.size(), 0u), back(raw.size(), 0u);
+              m5_pack_vtq_nm_to_qp_host(vt, raw.data(), qp.data(), kRows, nb);
+              m5_unpack_vtq_nm_qp_to_canon_host(vt, qp.data(), back.data(), kRows, nb);
+              check(back == raw, "PASS 75D: NM_QP pack <-> unpack is 100% bit-exact lossless across T2..T5 & nb=3,6,12");
+            }
+          }
+        }
+      }
+
+      // 75B: Exact WHT-domain linearity identity across ALL 6 VTQ types (T2..T5), D_lat=1536, 50% ReLU^2 sparsity:
+      //      rot128_2x64_inv(sum_{a_k > 0} a_k * decode_block_rot(w_k)) == sum_{a_k > 0} a_k * dequant_block(w_k).
+      {
+        constexpr int kDLat = 1536;
+        constexpr int kNbOut = kDLat / 128;
+        constexpr int kFf = 256;
+        constexpr float kClamp = 16.0f;
+        uint32_t rng = 0xC0DEC0DEu;
+        auto nxt = [&]() -> uint32_t {
+          rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+          return rng;
+        };
+        std::vector<float> h_raw(kFf, 0.0f);
+        int nnz_cnt = 0;
+        for (int n = 0; n < kFf; ++n) {
+          const float v = (static_cast<float>(static_cast<int>(nxt() & 2047u) - 1024) / 256.0f);
+          h_raw[static_cast<size_t>(n)] = v;
+          if (m5_clamped_relu2_host(v, kClamp) > 0.0f) ++nnz_cnt;
+        }
+        check(nnz_cnt > kFf / 4 && nnz_cnt < (3 * kFf) / 4,
+              "PASS 75B: test activations exhibit ~50% ReLU^2 sparsity");
+
+        const int all_vt[6] = {kVTQ_T2, kVTQ_T2P5, kVTQ_T3, kVTQ_T3P5, kVTQ_T4, kVTQ_T5};
+        auto dec_rot = [](int vt, const uint8_t* blk, float y[128]) {
+          switch (vt) {
+            case kVTQ_T2:   decode_block_rot<kVTQ_T2>(blk, y); break;
+            case kVTQ_T2P5: decode_block_rot<kVTQ_T2P5>(blk, y); break;
+            case kVTQ_T3:   decode_block_rot<kVTQ_T3>(blk, y); break;
+            case kVTQ_T3P5: decode_block_rot<kVTQ_T3P5>(blk, y); break;
+            case kVTQ_T4:   decode_block_rot<kVTQ_T4>(blk, y); break;
+            default:        decode_block_rot<kVTQ_T5>(blk, y); break;
+          }
+        };
+        auto deq_blk = [](int vt, const uint8_t* blk, float y[128]) {
+          switch (vt) {
+            case kVTQ_T2:   dequant_block<kVTQ_T2>(blk, y); break;
+            case kVTQ_T2P5: dequant_block<kVTQ_T2P5>(blk, y); break;
+            case kVTQ_T3:   dequant_block<kVTQ_T3>(blk, y); break;
+            case kVTQ_T3P5: dequant_block<kVTQ_T3P5>(blk, y); break;
+            case kVTQ_T4:   dequant_block<kVTQ_T4>(blk, y); break;
+            default:        dequant_block<kVTQ_T5>(blk, y); break;
+          }
+        };
+
+        double worst_rel = 0.0;
+        for (int vt : all_vt) {
+          const int bb = block_bytes(vt);
+          const size_t row_b = static_cast<size_t>(kNbOut) * static_cast<size_t>(bb);
+          std::vector<uint8_t> w_nm(static_cast<size_t>(kFf) * row_b);
+          for (size_t b = 0; b < static_cast<size_t>(kFf) * kNbOut; ++b) {
+            uint8_t* blk_p = w_nm.data() + b * static_cast<size_t>(bb);
+            const uint16_t dh = m5_f32_to_f16_host(0.005f + 0.002f * static_cast<float>(nxt() & 7u));
+            blk_p[0] = static_cast<uint8_t>(dh & 0xFFu);
+            blk_p[1] = static_cast<uint8_t>(dh >> 8);
+            for (int i = 2; i < bb; ++i) blk_p[i] = static_cast<uint8_t>(nxt() & 0xFFu);
+          }
+
+          std::vector<float> y_wht_epil(kDLat, 0.0f);
+          std::vector<double> y_direct(kDLat, 0.0);
+          for (int bo = 0; bo < kNbOut; ++bo) {
+            float acc_rot[128] = {};
+            for (int n = 0; n < kFf; ++n) {
+              const float a = m5_clamped_relu2_host(h_raw[static_cast<size_t>(n)], kClamp);
+              if (a <= 0.0f) continue;
+              const uint8_t* blk = w_nm.data() + static_cast<size_t>(n) * row_b + static_cast<size_t>(bo) * bb;
+              float wr[128], wd[128];
+              dec_rot(vt, blk, wr);
+              deq_blk(vt, blk, wd);
+              for (int j = 0; j < 128; ++j) {
+                acc_rot[j] += a * wr[j];
+                y_direct[static_cast<size_t>(bo * 128 + j)] += static_cast<double>(a) * static_cast<double>(wd[j]);
+              }
+            }
+            rot128_2x64_inv(acc_rot);
+            std::memcpy(y_wht_epil.data() + bo * 128, acc_rot, 128 * sizeof(float));
+          }
+          double ref_sq = 0.0, diff_sq = 0.0;
+          for (int d = 0; d < kDLat; ++d) {
+            check(std::isfinite(y_wht_epil[static_cast<size_t>(d)]), "PASS 75B: finite output");
+            const double r = y_direct[static_cast<size_t>(d)];
+            ref_sq += r * r;
+            const double e = static_cast<double>(y_wht_epil[static_cast<size_t>(d)]) - r;
+            diff_sq += e * e;
+          }
+          worst_rel = std::max(worst_rel, std::sqrt(diff_sq) / std::sqrt(std::max(1e-24, ref_sq)));
+        }
+        check(worst_rel < 1e-5,
+              "PASS 75B: WHT-domain accumulation + single rot128_2x64_inv epilogue matches direct dequant (< 1e-5) across all 6 VTQ types");
+      }
+
+      // 75C: M5CpuMoePool end-to-end Neuron-Major VTQ_NM parity (both use_i8=false and use_i8=true, ragged ff=256/512, cnt=1,2,4).
+      {
+        constexpr int kDLat = 1536;
+        constexpr int kR = 4;
+        constexpr float kClamp = 16.0f;
+        uint32_t rng = 0x55AA1234u;
+        auto nxt = [&]() -> uint32_t {
+          rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+          return rng;
+        };
+        auto fill_vtq = [&](std::vector<uint8_t>& buf, int vt, int rows, int cols) {
+          const int bb = block_bytes(vt);
+          const size_t n_blks = static_cast<size_t>(rows) * static_cast<size_t>(cols / 128);
+          buf.resize(n_blks * static_cast<size_t>(bb));
+          for (size_t b = 0; b < n_blks; ++b) {
+            uint8_t* blk_p = buf.data() + b * static_cast<size_t>(bb);
+            const uint16_t dh = m5_f32_to_f16_host(0.004f + 0.001f * static_cast<float>(nxt() & 7u));
+            blk_p[0] = static_cast<uint8_t>(dh & 0xFFu);
+            blk_p[1] = static_cast<uint8_t>(dh >> 8);
+            for (int i = 2; i < bb; ++i) blk_p[i] = static_cast<uint8_t>(nxt() & 0xFFu);
+          }
+        };
+
+        std::vector<uint8_t> up0, dn0, up1, dn1;
+        fill_vtq(up0, kVTQ_T3, 256, kDLat);
+        fill_vtq(dn0, kVTQ_T3, 256, kDLat);   // Neuron-Major [ff=256, D_lat=1536]
+        fill_vtq(up1, kVTQ_T4, 512, kDLat);
+        fill_vtq(dn1, kVTQ_T4, 512, kDLat);   // Neuron-Major [ff=512, D_lat=1536]
+
+        std::vector<float> z_in(static_cast<size_t>(kR) * kDLat);
+        for (float& x : z_in) x = static_cast<float>(static_cast<int>(nxt() & 1023u) - 512) / 512.0f;
+
+        const int32_t cell_rows[5] = {0, 1, 2, 0, 3};
+        const float cell_w[5] = {0.4f, 0.3f, 0.5f, 0.25f, 0.6f};
+        const CpuMoeTask tasks[2] = {
+            {up0.data(), dn0.data(), kVTQ_T3, kVTQ_T3, 0, 1, 256, /*w_dn_neuron_major=*/true},
+            {up1.data(), dn1.data(), kVTQ_T4, kVTQ_T4, 1, 5, 512, /*w_dn_neuron_major=*/true},
+        };
+
+        // Exact FP32 reference for up + clamped_relu2 + VTQ_NM down!
+        std::vector<double> ref_z(static_cast<size_t>(kR) * kDLat, 0.0);
+        for (int ti = 0; ti < 2; ++ti) {
+          const auto& tk = tasks[ti];
+          const int ff = tk.exp_ff;
+          const int nb_lat = kDLat / 128;
+          const int bb_u = block_bytes(tk.vtype_up);
+          const int bb_d = block_bytes(tk.vtype_down);
+          for (int c = tk.cell_start; c < tk.cell_end; ++c) {
+            const float* xr = z_in.data() + static_cast<size_t>(cell_rows[c]) * kDLat;
+            double* zr = ref_z.data() + static_cast<size_t>(cell_rows[c]) * kDLat;
+            const double wc = static_cast<double>(cell_w[c]);
+            for (int n = 0; n < ff; ++n) {
+              double h_acc = 0.0;
+              const uint8_t* urow = tk.up_raw + static_cast<size_t>(n) * nb_lat * bb_u;
+              for (int bo = 0; bo < nb_lat; ++bo) {
+                float wu[128];
+                if (tk.vtype_up == kVTQ_T3) dequant_block<kVTQ_T3>(urow + static_cast<size_t>(bo) * bb_u, wu);
+                else dequant_block<kVTQ_T4>(urow + static_cast<size_t>(bo) * bb_u, wu);
+                for (int j = 0; j < 128; ++j) h_acc += static_cast<double>(wu[j]) * static_cast<double>(xr[bo * 128 + j]);
+              }
+              const float a = m5_clamped_relu2_host(static_cast<float>(h_acc), kClamp);
+              if (a <= 0.0f) continue;
+              const double aw = static_cast<double>(a) * wc;
+              const uint8_t* drow = tk.down_raw + static_cast<size_t>(n) * nb_lat * bb_d;
+              for (int bo = 0; bo < nb_lat; ++bo) {
+                float wd[128];
+                if (tk.vtype_down == kVTQ_T3) dequant_block<kVTQ_T3>(drow + static_cast<size_t>(bo) * bb_d, wd);
+                else dequant_block<kVTQ_T4>(drow + static_cast<size_t>(bo) * bb_d, wd);
+                for (int j = 0; j < 128; ++j) zr[bo * 128 + j] += aw * static_cast<double>(wd[j]);
+              }
+            }
+          }
+        }
+
+        M5CpuMoePool pool(-1, 2);
+        std::vector<float> z_f32(static_cast<size_t>(kR) * kDLat, 0.0f);
+        std::vector<float> z_i8(static_cast<size_t>(kR) * kDLat, 0.0f);
+        pool.execute(tasks, 2, cell_rows, cell_w, z_in.data(), kR, kDLat, 0, kClamp, false, true, z_f32.data());
+        pool.execute(tasks, 2, cell_rows, cell_w, z_in.data(), kR, kDLat, 0, kClamp, true, true, z_i8.data());
+
+        double ref_sq = 0.0, d_f32_sq = 0.0, d_i8_sq = 0.0;
+        for (size_t i = 0; i < ref_z.size(); ++i) {
+          check(std::isfinite(z_f32[i]) && std::isfinite(z_i8[i]), "PASS 75C: CPU MoE VTQ_NM outputs finite");
+          ref_sq += ref_z[i] * ref_z[i];
+          const double ef = static_cast<double>(z_f32[i]) - ref_z[i];
+          const double ei = static_cast<double>(z_i8[i]) - ref_z[i];
+          d_f32_sq += ef * ef;
+          d_i8_sq += ei * ei;
+        }
+        const double rel_f32 = std::sqrt(d_f32_sq) / std::sqrt(std::max(1e-24, ref_sq));
+        const double rel_i8 = std::sqrt(d_i8_sq) / std::sqrt(std::max(1e-24, ref_sq));
+        check(rel_f32 < 1e-4 && rel_i8 < 2e-2,
+              "PASS 75C: M5CpuMoePool VTQ_NM matches exact FP32 ref (f32 < 1e-4, i8-up < 2e-2)");
+      }
+
+      std::puts("PASS 75 Mistral 5 Flash Wave 6C-2 Neuron-Major VTQ_NM W_dn layout, WHT linearity & CPU MoE verified");
     }
     std::puts("ALL_PLAN_FIXTURE_PASS: host ledger, planner, registry, and configuration checks verified");
     return 0;

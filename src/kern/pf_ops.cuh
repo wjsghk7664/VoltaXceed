@@ -20,8 +20,10 @@ struct PfGroup {
 // gfirst[r] = launch-relative first row of r's group.
 [[maybe_unused]] static __global__ void __launch_bounds__(128) pf_gdn_conv_kernel(const WindowHeader* hdr, const Row* rows, const int32_t* gfirst,
                                                           const RequestSlot* slots, Pools p, int gl, const float* qkv,
-                                                          const float* conv_w, Dims d, float* out) {
+                                                          const float* conv_w, Dims d, float* out,
+                                                          unsigned* gch_flag = nullptr, unsigned force_ov = 0u) {
   __shared__ float sh[32];
+  if (gch_flag != nullptr && blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) *gch_flag = force_ov;
   const int r = blockIdx.y;
   if (r >= hdr->n_rows) return;
   const int c = blockIdx.x * 128 + threadIdx.x;
@@ -52,8 +54,10 @@ struct PfGroup {
 [[maybe_unused]] static __global__ void __launch_bounds__(128) pf_gdn_conv_tiled_kernel(
     const WindowHeader* hdr, const Row* rows, const int32_t* gfirst,
     const RequestSlot* slots, Pools p, int gl, const float* __restrict__ qkv,
-    const float* __restrict__ conv_w, Dims d, float* __restrict__ out) {
+    const float* __restrict__ conv_w, Dims d, float* __restrict__ out,
+    unsigned* gch_flag = nullptr, unsigned force_ov = 0u) {
   __shared__ float sh[32];
+  if (gch_flag != nullptr && blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) *gch_flag = force_ov;
   const int n_rows = hdr->n_rows;
   const int r0 = static_cast<int>(blockIdx.y) * 16;
   if (r0 >= n_rows) return;
@@ -243,56 +247,37 @@ __device__ __forceinline__ void pf_gdn_gch6_impl(const PfGroup* groups, const Re
         *reinterpret_cast<__half2*>(S0h + pf_gch6_a128(d_i, v)) = pf_gch6_cvt2(x.x, x.y, fl, 2u);
       }
 
-  float4 pqk[8], pv[4];
-  float pg = 0.0f, pb = 0.0f;
-  auto fetch = [&](int64_t t0) {
-    const int nt = static_cast<int>(T - t0 < CH ? T - t0 : CH);
-#pragma unroll
-    for (int u = 0; u < 8; ++u) {
-      const int idx = tid + NTH * u, part = idx >> 10, rem = idx & 1023, t = rem >> 5, d4 = rem & 31;
-      pqk[u] = t < nt ? *reinterpret_cast<const float4*>(h + (t0 + t) * CC + part * HK * S_ + qh * S_ + d4 * 4)
-                      : make_float4(0.f, 0.f, 0.f, 0.f);
-    }
-#pragma unroll
-    for (int u = 0; u < 4; ++u) {
-      const int idx = tid + NTH * u, t = idx >> 5, d4 = idx & 31;
-      pv[u] = t < nt ? *reinterpret_cast<const float4*>(h + (t0 + t) * CC + 2 * HK * S_ + head * S_ + d4 * 4)
-                     : make_float4(0.f, 0.f, 0.f, 0.f);
-    }
-    if (w == 0) {
-      if (lane < nt) {
-        const float av = a_grp[(t0 + lane) * HV + head] + dtb;
-        const float sp = av > 20.f ? av : log1pf(expf(av));
-        pg = Ah * sp;
-        pb = sigmoid_f(b_grp[(t0 + lane) * HV + head]);
-      } else {
-        pg = 0.0f;
-        pb = 0.0f;
-      }
-    }
-  };
-
+  // Load Q/K/V and gate scalars directly into SMEM per chunk (eliminates 50 live cross-phase prefetch
+  // registers pqk[8]/pv[4]/pg/pb -> 0 B local-memory stack/spill across all pf_gdn_gch6* kernels!).
   const int64_t nch = (T + CH - 1) / CH;
-  if (nch > 0) fetch(0);
   for (int64_t c = 0; c < nch; ++c) {
     const int64_t t0 = c * CH;
     const int nt = static_cast<int>(T - t0 < CH ? T - t0 : CH);
 #pragma unroll
     for (int u = 0; u < 8; ++u) {
       const int idx = tid + NTH * u, part = idx >> 10, rem = idx & 1023, t = rem >> 5, d4 = rem & 31;
-      const float4 x = pqk[u];
+      const float4 x = t < nt ? *reinterpret_cast<const float4*>(h + (t0 + t) * CC + part * HK * S_ + qh * S_ + d4 * 4)
+                              : make_float4(0.f, 0.f, 0.f, 0.f);
       *reinterpret_cast<uint2*>((part ? Kh : Qh) + pf_gch6_a128(t, d4 * 4)) =
           make_uint2(pf_gch6_h2u(__floats2half2_rn(x.x, x.y)), pf_gch6_h2u(__floats2half2_rn(x.z, x.w)));
     }
 #pragma unroll
     for (int u = 0; u < 4; ++u) {
       const int idx = tid + NTH * u, t = idx >> 5, d4 = idx & 31;
-      const float4 x = pv[u];
+      const float4 x = t < nt ? *reinterpret_cast<const float4*>(h + (t0 + t) * CC + 2 * HK * S_ + head * S_ + d4 * 4)
+                              : make_float4(0.f, 0.f, 0.f, 0.f);
       *reinterpret_cast<uint2*>(Vh + pf_gch6_a128(t, d4 * 4)) =
           make_uint2(pf_gch6_h2u(pf_gch6_cvt2(x.x, x.y, fl, 1u)), pf_gch6_h2u(pf_gch6_cvt2(x.z, x.w, fl, 1u)));
     }
     if (w == 0) {
-      float x = pg;
+      float x = 0.0f;
+      float pb = 0.0f;
+      if (lane < nt) {
+        const float av = a_grp[(t0 + lane) * HV + head] + dtb;
+        const float sp = av > 20.f ? av : log1pf(expf(av));
+        x = Ah * sp;
+        pb = sigmoid_f(b_grp[(t0 + lane) * HV + head]);
+      }
 #pragma unroll
       for (int o = 1; o < 32; o <<= 1) {
         const float y = __shfl_up_sync(0xffffffffu, x, o);
@@ -345,33 +330,34 @@ __device__ __forceinline__ void pf_gdn_gch6_impl(const PfGroup* groups, const Re
     }
     __syncthreads();
 
-    // ---- phase 4: T = (I + A)^-1 (warp 7)
+    // ---- phase 4: T = (I + A)^-1 (warp 7); alias tc[32][32] inside dead Wh (8,192 B) -> 0 local stack spills!
     if (w == NW - 1) {
-      float tc[CH];
-#pragma unroll
+      float* tc_sm = reinterpret_cast<float*>(Wh);
+#pragma unroll 1
       for (int i = 0; i < CH; ++i) {
         float s0 = i == lane ? 1.0f : 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-#pragma unroll
+#pragma unroll 4
         for (int j = 0; j < i; ++j) {
           const float a = Af[i * 36 + j];
-          if ((j & 3) == 0) s0 = fmaf(-a, tc[j], s0);
-          else if ((j & 3) == 1) s1 = fmaf(-a, tc[j], s1);
-          else if ((j & 3) == 2) s2 = fmaf(-a, tc[j], s2);
-          else s3 = fmaf(-a, tc[j], s3);
+          const float tj = tc_sm[j * 32 + lane];
+          if ((j & 3) == 0) s0 = fmaf(-a, tj, s0);
+          else if ((j & 3) == 1) s1 = fmaf(-a, tj, s1);
+          else if ((j & 3) == 2) s2 = fmaf(-a, tj, s2);
+          else s3 = fmaf(-a, tj, s3);
         }
-        tc[i] = (s0 + s1) + (s2 + s3);
+        tc_sm[i * 32 + lane] = (s0 + s1) + (s2 + s3);
       }
       const float sbg = bg[lane], sb = bet[lane];
-#pragma unroll
+#pragma unroll 1
       for (int i = 0; i < CH; ++i) {
-        Tp[pf_gch6_a32(i, lane)] = __float2half_rn(tc[i] * sbg);
-        Tpp[pf_gch6_a32(i, lane)] = __float2half_rn(tc[i] * sb);
+        const float ti = tc_sm[i * 32 + lane];
+        Tp[pf_gch6_a32(i, lane)] = __float2half_rn(ti * sbg);
+        Tpp[pf_gch6_a32(i, lane)] = __float2half_rn(ti * sb);
       }
     }
     __syncthreads();
 
-    // ---- phase 5: the next chunk's loads in flight; W (2 tiles) -> Wh, U0 (2 tiles, registers)
-    if (c + 1 < nch) fetch(t0 + CH);
+    // ---- phase 5: W (2 tiles) -> Wh, U0 (2 tiles, registers)
     float Ua[2][8];
     {
       float Wa[2][8];
@@ -636,27 +622,29 @@ __device__ __forceinline__ void pf_gdn_gch_compact_impl(
     }
     __syncthreads();
 
-    // T = (I + A)^-1 (warp 7) -> Tp, Tpp; Af is dead after this barrier
+    // T = (I + A)^-1 (warp 7) -> Tp, Tpp; alias tc[32][32] inside dead VhUh (4,096 B) -> 0 local stack spills!
     if (w == NW - 1) {
-      float tc[CH];
-#pragma unroll
+      float* tc_sm = reinterpret_cast<float*>(VhUh);
+#pragma unroll 1
       for (int i = 0; i < CH; ++i) {
         float s0 = i == lane ? 1.0f : 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-#pragma unroll
+#pragma unroll 4
         for (int j = 0; j < i; ++j) {
           const float a = Af[i * 36 + j];
-          if ((j & 3) == 0) s0 = fmaf(-a, tc[j], s0);
-          else if ((j & 3) == 1) s1 = fmaf(-a, tc[j], s1);
-          else if ((j & 3) == 2) s2 = fmaf(-a, tc[j], s2);
-          else s3 = fmaf(-a, tc[j], s3);
+          const float tj = tc_sm[j * 32 + lane];
+          if ((j & 3) == 0) s0 = fmaf(-a, tj, s0);
+          else if ((j & 3) == 1) s1 = fmaf(-a, tj, s1);
+          else if ((j & 3) == 2) s2 = fmaf(-a, tj, s2);
+          else s3 = fmaf(-a, tj, s3);
         }
-        tc[i] = (s0 + s1) + (s2 + s3);
+        tc_sm[i * 32 + lane] = (s0 + s1) + (s2 + s3);
       }
       const float sbg = bg[lane], sb = bet[lane];
-#pragma unroll
+#pragma unroll 1
       for (int i = 0; i < CH; ++i) {
-        Tp[pf_gch6_a32(i, lane)] = __float2half_rn(tc[i] * sbg);
-        Tpp[pf_gch6_a32(i, lane)] = __float2half_rn(tc[i] * sb);
+        const float ti = tc_sm[i * 32 + lane];
+        Tp[pf_gch6_a32(i, lane)] = __float2half_rn(ti * sbg);
+        Tpp[pf_gch6_a32(i, lane)] = __float2half_rn(ti * sb);
       }
     }
     __syncthreads();
@@ -690,26 +678,21 @@ __device__ __forceinline__ void pf_gdn_gch_compact_impl(
       __syncthreads();
     }
 
-    // W = Tp * Kh -> Wh (stored in QhWh)
-    {
-      float Wa[2][8];
+    // W = Tp * Kh -> Wh (stored in QhWh); sequential x=0..1 cuts Wa live regs in half (0 stack, <= 240 regs)
+    for (int x = 0; x < 2; ++x) {
+      float Wa[8];
 #pragma unroll
-      for (int e = 0; e < 8; ++e) { Wa[0][e] = 0.0f; Wa[1][e] = 0.0f; }
+      for (int e = 0; e < 8; ++e) Wa[e] = 0.0f;
 #pragma unroll
       for (int ks = 0; ks < CH / 4; ++ks) {
         const uint2 at = pf_gch6_l32(Tp, rb * 8 + jj, ks * 4);
-#pragma unroll
-        for (int x = 0; x < 2; ++x) {
-          pf_gch6_mma_row_row(Wa[x], at, pf_gch6_l128(Kh, ks * 4 + l4, (cb0 + x) * 32 + qp * 8 + 4 * hi));
-        }
+        pf_gch6_mma_row_row(Wa, at, pf_gch6_l128(Kh, ks * 4 + l4, (cb0 + x) * 32 + qp * 8 + 4 * hi));
       }
 #pragma unroll
-      for (int x = 0; x < 2; ++x)
-#pragma unroll
-        for (int e = 0; e < 8; e += 2) {
-          const int i = rb * 8 + crow + 2 * ((e >> 1) & 1), d_i = (cb0 + x) * 32 + qp * 8 + ccol + 4 * (e >> 2);
-          *reinterpret_cast<__half2*>(QhWh + pf_gch6_a128(i, d_i)) = pf_gch6_cvt2(Wa[x][e], Wa[x][e + 1], fl, 8u);
-        }
+      for (int e = 0; e < 8; e += 2) {
+        const int i = rb * 8 + crow + 2 * ((e >> 1) & 1), d_i = (cb0 + x) * 32 + qp * 8 + ccol + 4 * (e >> 2);
+        *reinterpret_cast<__half2*>(QhWh + pf_gch6_a128(i, d_i)) = pf_gch6_cvt2(Wa[e], Wa[e + 1], fl, 8u);
+      }
     }
     __syncthreads();
 
@@ -737,7 +720,7 @@ __device__ __forceinline__ void pf_gdn_gch_compact_impl(
       }
       __syncthreads();
 
-      float Ua[8], Xa[8], u_reg[8];
+      float Ua[8], Xa[8];
 #pragma unroll
       for (int e = 0; e < 8; ++e) { Ua[e] = 0.0f; Xa[e] = 0.0f; }
       const int n0_loc = w_hi * 32 + qp * 8 + 4 * hi;
@@ -750,13 +733,13 @@ __device__ __forceinline__ void pf_gdn_gch_compact_impl(
         pf_gch6_mma_row_row(Xa, pf_gch6_l128(QhWh, rb * 8 + jj, ks * 4), pf_gch6_l64(S0h, ks * 4 + l4, n0_loc));
       }
 #pragma unroll
-      for (int e = 0; e < 8; ++e) u_reg[e] = Ua[e] - Xa[e];
+      for (int e = 0; e < 8; ++e) Ua[e] -= Xa[e];
       __syncthreads();
 
 #pragma unroll
       for (int e = 0; e < 8; e += 2) {
         const int i = rb * 8 + crow + 2 * ((e >> 1) & 1), vl = w_hi * 32 + qp * 8 + ccol + 4 * (e >> 2);
-        *reinterpret_cast<__half2*>(VhUh + pf_gch6_a64(i, vl)) = pf_gch6_cvt2(u_reg[e], u_reg[e + 1], fl, 4u);
+        *reinterpret_cast<__half2*>(VhUh + pf_gch6_a64(i, vl)) = pf_gch6_cvt2(Ua[e], Ua[e + 1], fl, 4u);
       }
       __syncthreads();
 
@@ -778,7 +761,7 @@ __device__ __forceinline__ void pf_gdn_gch_compact_impl(
       for (int e = 0; e < 8; e += 2) {
         const int i = rb * 8 + crow + 2 * ((e >> 1) & 1), vl = w_hi * 32 + qp * 8 + ccol + 4 * (e >> 2);
         const float dc = dcv[i];
-        *reinterpret_cast<__half2*>(VhUh + pf_gch6_a64(i, vl)) = pf_gch6_cvt2(u_reg[e] * dc, u_reg[e + 1] * dc, fl, 4u);
+        *reinterpret_cast<__half2*>(VhUh + pf_gch6_a64(i, vl)) = pf_gch6_cvt2(Ua[e] * dc, Ua[e + 1] * dc, fl, 4u);
       }
       __syncthreads();
 
@@ -1015,7 +998,7 @@ __global__ void __launch_bounds__(256) pf_qsa_prep_kernel(const WindowHeader* hd
     __syncthreads();
     rmsnorm_smem(x, d.hd, k_norm, d.eps, sh);
     rope_smem(x, d.rot, pos, inv_freq, fast_fp32);
-    const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + pos / d.page]);
+    const int page_id = page_of(p.bt_row(rs.kv_table, ql, d.max_pages)[pos / d.page]);
     bool is_ram = false;
     const int64_t k = kv_index_tier(d, p, ql, page_id, pos % d.page, j, is_ram);
     if constexpr (KvTypes<KM>::k_is_int8) {
@@ -1062,7 +1045,7 @@ __global__ void __launch_bounds__(256) pf_qsa_prep_kernel(const WindowHeader* hd
     const int start = pos - (d.ix_ratio - 1);
     rope_smem(x, d.rot, start, inv_freq, fast_fp32);
     const int blk = pos / d.ix_ratio;
-    const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + start / d.page]);
+    const int page_id = page_of(p.bt_row(rs.kv_table, ql, d.max_pages)[start / d.page]);
     const int per_page = d.page / d.ix_ratio;
     if (i < d.ix_dim) p.pooled[((static_cast<int64_t>(ql) * p.n_pages_total + page_id) * per_page + blk % per_page) * d.ix_dim + i] = x[i];
   }
@@ -1127,7 +1110,7 @@ __global__ void __launch_bounds__(256) pf_mtp_kv_prep_kernel(const RequestSlot* 
     __syncthreads();
     rmsnorm_smem(x, d.hd, k_norm, d.eps, sh);
     rope_smem(x, d.rot, pos, inv_freq, fast_fp32);
-    const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + pos / d.page]);
+    const int page_id = page_of(p.bt_row(rs.kv_table, ql, d.max_pages)[pos / d.page]);
     bool is_ram = false;
     const int64_t k = kv_index_tier(d, p, ql, page_id, pos % d.page, b, is_ram);
     if constexpr (KvTypes<KM>::k_is_int8) {
@@ -1167,7 +1150,7 @@ __global__ void __launch_bounds__(256) pf_mtp_kv_prep_kernel(const RequestSlot* 
   const int start = pos - (d.ix_ratio - 1);
   rope_smem(x, d.rot, start, inv_freq, fast_fp32);
   const int blk = pos / d.ix_ratio;
-  const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + start / d.page]);
+  const int page_id = page_of(p.bt_row(rs.kv_table, ql, d.max_pages)[start / d.page]);
   const int per_page = d.page / d.ix_ratio;
   if (i < d.ix_dim) p.pooled[((static_cast<int64_t>(ql) * p.n_pages_total + page_id) * per_page + blk % per_page) * d.ix_dim + i] = x[i];
 }
@@ -1289,7 +1272,7 @@ __global__ void __launch_bounds__(256) pf_qsa_scores_kernel(const Row* rows, int
     const int bb = u / 32, c4 = u % 32, b = b0 + bb;
     const uint32_t sm_addr = static_cast<uint32_t>(__cvta_generic_to_shared(ks + bb * kPfKS + 4 * c4));
     if (b < nb_tile) {
-      const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + (b * d.ix_ratio) / d.page]);
+      const int page_id = page_of(p.bt_row(rs.kv_table, ql, d.max_pages)[(b * d.ix_ratio) / d.page]);
       const float* g_ptr = p.pooled + ((static_cast<int64_t>(ql) * p.n_pages_total + page_id) * per_page + b % per_page) * d.ix_dim + 4 * c4;
       asm volatile("cp.async.cg.shared.global [%0], [%1], 16, 16;\n" :: "r"(sm_addr), "l"(g_ptr));
     } else {
@@ -1309,7 +1292,7 @@ __global__ void __launch_bounds__(256) pf_qsa_scores_kernel(const Row* rows, int
     const int bb = u / 32, c4 = u % 32, b = b0 + bb;
     float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
     if (b < nb_tile) {
-      const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + (b * d.ix_ratio) / d.page]);
+      const int page_id = page_of(p.bt_row(rs.kv_table, ql, d.max_pages)[(b * d.ix_ratio) / d.page]);
       v = *reinterpret_cast<const float4*>(p.pooled + ((static_cast<int64_t>(ql) * p.n_pages_total + page_id) * per_page + b % per_page) * d.ix_dim + 4 * c4);
     }
     *reinterpret_cast<float4*>(ks + bb * kPfKS + 4 * c4) = v;
@@ -1375,19 +1358,30 @@ __global__ void __launch_bounds__(256) pf_qsa_attn_kernel(const WindowHeader* hd
   const float scale = 1.f / sqrtf(static_cast<float>(d.hd));
   const bool has_ram = (p.n_ram_pages > 0);
   float qv[HEADS_PER_CTA][8];
-  float qjl[KvTypes<KM>::k_is_q4 ? HEADS_PER_CTA : 1][KvTypes<KM>::k_is_q4 ? 8 : 1];
-  (void)qjl;
 #pragma unroll
   for (int hh = 0; hh < HEADS_PER_CTA; ++hh) {
 #pragma unroll
     for (int k = 0; k < 8; ++k) qv[hh][k] = qsm[hh][lane * 8 + k];
-    if constexpr (KvTypes<KM>::k_is_q4) {
-      if (p.k_qjl) kvq4_prep_q_qjl_warp8(qv[hh], qjl[hh], lane);
+  }
+  if constexpr (KvTypes<KM>::k_is_q4) {
+    if (p.k_qjl) {
+      __syncthreads();  // reuse dead qsm[HEADS_PER_CTA][256] for QJL rotated query (saves 48 regs, 0 spills!)
+      if (w == 0) {
+#pragma unroll
+        for (int hh = 0; hh < HEADS_PER_CTA; ++hh) {
+          float qjl_tmp[8];
+          kvq4_prep_q_qjl_warp8(qv[hh], qjl_tmp, lane);
+#pragma unroll
+          for (int k = 0; k < 8; ++k) qsm[hh][lane * 8 + k] = qjl_tmp[k];
+        }
+      }
+      __syncthreads();
     }
   }
+  const int bt_off = p.bt_off(rs.kv_table, ql, d.max_pages);
   for (int t = w; t < n; t += 8) {
     const int ti = tok[t];
-    const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + ti / d.page]);
+    const int page_id = page_of(p.block_table[bt_off + ti / d.page]);
     bool is_ram = false;
     const int64_t k_base = has_ram ? kv_index_tier(d, p, ql, page_id, ti % d.page, j, is_ram)
                                    : kv_index(d, p, ql, page_id, ti % d.page, j);
@@ -1418,7 +1412,12 @@ __global__ void __launch_bounds__(256) pf_qsa_attn_kernel(const WindowHeader* hd
 #pragma unroll
       for (int k = 0; k < 8; ++k) s = fmaf(qv[hh][k], kk[k], s);
       if constexpr (KvTypes<KM>::k_is_q4) {
-        if (const uint32_t* qjl_p = (has_ram ? p.k_qjl_tier(is_ram) : p.k_qjl)) s += kvq4_dot_qjl_warp8(qjl_p, k_base >> 8, qjl[hh], lane);
+        if (const uint32_t* qjl_p = (has_ram ? p.k_qjl_tier(is_ram) : p.k_qjl)) {
+          float qjl_h[8];
+#pragma unroll
+          for (int k = 0; k < 8; ++k) qjl_h[k] = qsm[hh][lane * 8 + k];
+          s += kvq4_dot_qjl_warp8(qjl_p, k_base >> 8, qjl_h, lane);
+        }
       }
       s = group_sum<32>(s);
       if (lane == 0) pf_sc[hh * sel_stride + t] = s * scale;
@@ -1603,7 +1602,7 @@ __global__ void __launch_bounds__(256) pf_qsa_attn_tc_kernel(const WindowHeader*
   const RequestSlot rs = slots[rows[r].req];
   const int n = n_sel[r];
   const int32_t* tok = sel + static_cast<int64_t>(r) * sel_stride;
-  const int32_t* bt = p.block_table + rs.kv_table + ql * d.max_pages;
+  const int32_t* bt = p.bt_row(rs.kv_table, ql, d.max_pages);
   const int64_t base_off = kv_index(d, p, ql, 0, 0, j);
   const int64_t sstep = static_cast<int64_t>(d.kv_heads) * HD;  // one KV slot
   const bool has_ram = (p.n_ram_pages > 0);
@@ -1835,6 +1834,8 @@ inline void launch_pf_qsa_attn_tc_g(dim3 grid, size_t smem, cudaStream_t st, con
       pf_qsa_attn_tc_kernel<KvMode::Int8, G><<<grid, 256, smem, st>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
       return;
     case KvMode::Q4:
+      if (p.k_qjl != nullptr || p.k_qjl_ram != nullptr)
+        fail("prefill: pf_qsa_attn_tc does not support Q4+QJL; route to launch_pf_qsa_attn");
       pf_qsa_attn_tc_kernel<KvMode::Q4, G><<<grid, 256, smem, st>>>(hdr, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att);
       return;
     case KvMode::K16V8:

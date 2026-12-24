@@ -39,13 +39,17 @@
 #include "core/ggml_types.h"
 #include "gguf/gguf.h"
 #include "kern/kcommon.cuh"
+#include "mistral5/mistral5_collective_plan.h"
+#include "mistral5/mistral5_wave6_helpers.h"
 #include "mistral5/mistral5_cpu_moe.h"
 #include "mistral5/mistral5_env.h"
 #include "mistral5/mistral5_ep_aux.h"
 #include "mistral5/mistral5_kernels.cuh"
 #include "mistral5/mistral5_remote_aux.h"
 #include "mistral5/mistral5_spec_plan.h"
+#include "mistral5/mistral5_topk_sampler.h"
 #include "model/qwen4exp.h"
+#include "multi/exec_topology.h"
 #include "platform/platform.h"
 #include "quant/dequant.h"
 #include "quant/vtq.h"
@@ -56,6 +60,7 @@ namespace detail {
 
 constexpr int kMaxWorld = 8;
 constexpr int kMaxVerifyChainMtp = 4;
+constexpr int kMaxVerifyChainAdaptiveMtp = kM5AdaptiveMtpMaxVerifyChain;  // 7 (1 root + up to 6 drafts)
 constexpr int kMaxVerifyChainD2 = 16;
 
 inline double ms_since(std::chrono::steady_clock::time_point t0) {
@@ -235,6 +240,11 @@ inline std::vector<float> dequant_tensor_f32_host(const gguf::ModelFiles& mf, co
   return out;
 }
 
+inline bool is_gguf_vtq_w_dn_neuron_major(const gguf::ModelFiles& mf) {
+  const auto* kv = mf.kv(kM5VtqWDnLayoutKey);
+  return kv && kv->type == gguf::ValueType::STRING && m5_is_vtq_w_dn_neuron_major(kv->s.c_str());
+}
+
 struct DevMatrix {
   void* ptr = nullptr;
   uint32_t type = 0;
@@ -256,34 +266,18 @@ inline void free_dev_mat(DevMatrix& m) {
   m = {};
 }
 
-// Parallel host Q8_0 -> Volta Q8S repack (0 B extra VRAM, bit-exact weights, 892 GB/s coalesced HBM2!).
+// Parallel host Q8_0 -> 32B-aligned Row-Planar Q8S repack (0 B extra VRAM, bit-exact weights!).
 // Supports ANY cols % 128 == 0:
-//   - Every 8 consecutive Q8_0 blocks (256 elems = 272 B) -> [256 B int8 qs][16 B 8xfp16 d]
-//   - Optional trailing 4 Q8_0 blocks (128 elems = 136 B) -> [128 B int8 qs][8 B 4xfp16 d]
+//   [0 .. cols)              : contiguous int8_t qs[cols]
+//   [cols .. cols + cols/16) : contiguous uint16_t d[cols / 32]
+// For cols % 512 == 0 (D=1536, 3072, 5632, 11264), both qs and d start on 32-byte L2 cache sector boundaries!
 inline void pack_q8_0_to_q8s(const uint8_t* src, uint8_t* dst, int rows, int cols, int n_threads) {
-  const int nsteps = cols >> 8;
-  const bool has_tail128 = ((cols & 255) == 128);
-  const size_t row_bytes = static_cast<size_t>(nsteps) * 272ULL + (has_tail128 ? 136ULL : 0ULL);
+  const size_t row_bytes = m5_q8s_row_bytes(cols);
   auto worker = [&](int r0, int r1) {
     for (int r = r0; r < r1; ++r) {
       const uint8_t* srow = src + static_cast<size_t>(r) * row_bytes;
       uint8_t* drow = dst + static_cast<size_t>(r) * row_bytes;
-      for (int st = 0; st < nsteps; ++st) {
-        const uint8_t* sb = srow + static_cast<size_t>(st) * 272ULL;
-        uint8_t* db = drow + static_cast<size_t>(st) * 272ULL;
-        for (int b = 0; b < 8; ++b) {
-          std::memcpy(db + b * 32, sb + b * 34 + 2, 32);
-          std::memcpy(db + 256 + b * 2, sb + b * 34, 2);
-        }
-      }
-      if (has_tail128) {
-        const uint8_t* sb = srow + static_cast<size_t>(nsteps) * 272ULL;
-        uint8_t* db = drow + static_cast<size_t>(nsteps) * 272ULL;
-        for (int b = 0; b < 4; ++b) {
-          std::memcpy(db + b * 32, sb + b * 34 + 2, 32);
-          std::memcpy(db + 128 + b * 2, sb + b * 34, 2);
-        }
-      }
+      m5_pack_q8_0_to_q8s_planar_row(srow, drow, cols);
     }
   };
   if (rows >= 256 && n_threads > 1) {
@@ -480,6 +474,9 @@ struct MoeLayerWeights {
   };
 
   bool shortcut_moe = true;  // false for Flash-422B MTP when ffn_shortcut_norm is absent or KV=false
+  bool route_tp_sharded = false;  // Wave 6A Rank #3: gate_inp & routed_down row-sharded across s_world (-404 MB/GPU!)
+  int e_rt0 = 0, e_rt_l = 0;
+  int dlat_rt0 = 0, dlat_rt_l = 0;
   float* ffn_norm = nullptr;
   float* sc_norm = nullptr;
   DevMatrix gate_inp;     // [512, D] F32/F16
@@ -492,6 +489,7 @@ struct MoeLayerWeights {
 
   int vtype_up = 0;
   int vtype_down = 0;
+  bool w_dn_neuron_major = false;  // Wave 6C-2: W_dn stored as canonical Neuron-Major [F_exp, D_lat/128]
   bool is_ragged = false;
   bool all_live_resident = false;
   bool has_remote = false;
@@ -517,9 +515,11 @@ struct MoeLayerWeights {
   uint8_t* d_down_slab = nullptr;
   uint8_t* d_dyn_up_slab = nullptr;
   uint8_t* d_dyn_dn_slab = nullptr;
-  int32_t* d_exp_ff_loc = nullptr;     // [E_l]: device table for GPU-side ragged bucketing (100%-resident)
+  int32_t* d_exp_ff_loc = nullptr;     // [E_l]: device table for GPU-side ragged bucketing (100%-resident / static 2-server)
   uint64_t* d_vram_up_off = nullptr;   // [E_l]: device offset table into d_up_slab (kNoOff for dead)
   uint64_t* d_vram_dn_off = nullptr;   // [E_l]: device offset table into d_down_slab (kNoOff for dead)
+  uint64_t* d_static_up_ptr = nullptr; // [E_l]: direct static device pointer table (0 = dead/remote, 2-server All-VRAM GPU bucketing)
+  uint64_t* d_static_dn_ptr = nullptr; // [E_l]: direct static device pointer table (0 = dead/remote, 2-server All-VRAM GPU bucketing)
   uint8_t* h_up_raw = nullptr;     // NUMA-interleaved canonical VTQ in host RAM (when offloaded)
   uint8_t* h_down_raw = nullptr;   // NUMA-interleaved canonical VTQ in host RAM (when offloaded)
   size_t h_up_raw_bytes = 0;
@@ -532,6 +532,10 @@ struct MoeLayerWeights {
   uint64_t cache_tick = 0;
 
   bool is_all_resident() const { return all_live_resident; }
+  bool has_gpu_static_table() const {
+    return all_live_resident ||
+           (d_static_up_ptr != nullptr && d_static_dn_ptr != nullptr && d_exp_ff_loc != nullptr);
+  }
   bool is_remote(int le) const {
     return has_remote && le >= 0 && static_cast<size_t>(le) < remote_exp.size() &&
            remote_exp[static_cast<size_t>(le)] != 0u;
@@ -625,24 +629,33 @@ struct MoeLayerWeights {
 
 struct MqaLayerWeights {
   float* attn_norm = nullptr;
-  DevMatrix attn_q;       // [Q_l * 256, D]
-  DevMatrix attn_k;       // [256, D]
-  DevMatrix attn_v;       // [256, D]
+  bool qkv_fused = false;       // true => qkv_w packs [attn_k (256), attn_v (256), (idx_k if qkv_idx_fused), attn_q (Q_l*256)]
+  bool qkv_idx_fused = false;   // true => idx_k (idx_D) is packed inside qkv_w right after attn_v
+  DevMatrix qkv_w;
+  DevMatrix attn_q;       // [Q_l * 256, D] (empty if qkv_fused)
+  DevMatrix attn_k;       // [256, D] (empty if qkv_fused)
+  DevMatrix attn_v;       // [256, D] (empty if qkv_fused)
   DevMatrix attn_output;  // [D, Q_l * 256]
   DevMatrix idx_q_b;      // [512, D]
-  DevMatrix idx_k;        // [128, D]
+  DevMatrix idx_k;        // [128, D] (empty if qkv_idx_fused)
   DevMatrix idx_proj;     // [4, D]
   float* idx_q_norm_w = nullptr;
   float* idx_q_norm_b = nullptr;
   float* idx_k_norm_w = nullptr;
   float* idx_k_norm_b = nullptr;
+  // Per-component LoRA slots (used regardless of QKV/idx_k fusion)
+  int lora_q = -1;
+  int lora_k = -1;
+  int lora_v = -1;
+  int lora_idx_k = -1;
 };
 
 struct GdpLayerWeights {
   float* attn_norm = nullptr;
   bool qkv_fused = false;
   bool qkv_gate_fused = false;  // true => qkv_w packs [q, k, v, attn_gate] = H_l * 768 rows
-  DevMatrix qkv_w;        // [H_l * 768, D] when qkv_gate_fused, or [H_l * 704, D] when qkv_fused
+  bool qkv_ab_fused = false;    // true => qkv_w packs [q, k, v, attn_gate, ssm_alpha, ssm_beta] = H_l * 772 rows
+  DevMatrix qkv_w;        // [H_l * 772, D] when qkv_ab_fused, [H_l * 768, D] when qkv_gate_fused, or [H_l * 704, D] when qkv_fused
   DevMatrix attn_q;       // fallback if mixed types
   DevMatrix attn_k;
   DevMatrix attn_v;
@@ -687,9 +700,12 @@ struct LayerWeights {
 struct MtpWeights {
   bool loaded = false;
   bool shortcut_moe = true;  // false when mistral5_mtp.shortcut_moe=false or ffn_shortcut_norm is absent
+  bool proj_tp_sharded = false;  // Wave 6A Rank #2: proj [D, 2*D/s_world] col-sharded (-50.5 MB/GPU!)
+  int proj_c0 = 0;
+  int proj_nc = 0;
   float* norm_e = nullptr;
   float* norm_h = nullptr;
-  DevMatrix proj;      // [D, 2*D]
+  DevMatrix proj;      // [D, 2*D] or [D, 2*D/s_world] when proj_tp_sharded
   MqaLayerWeights mqa;
   MoeLayerWeights moe;
   float* final_norm = nullptr;
@@ -703,7 +719,11 @@ struct RankCtx {
   cudaStream_t copy_stream = nullptr;
   cudaStream_t promo_stream = nullptr;
   cudaStream_t route_stream = nullptr;
+  cudaStream_t shared_stream = nullptr;
+  cudaEvent_t shared_start = nullptr;
+  cudaEvent_t shared_done = nullptr;
   cudaEvent_t ar_ready[2] = {};
+  cudaEvent_t ar_rs_done[2] = {};
   cudaEvent_t ar_done[2] = {};
   cudaEvent_t copy_done[2] = {};
   cudaEvent_t stage_free[2] = {};
@@ -761,6 +781,7 @@ struct RankCtx {
   cudaEvent_t ep_owner_in_done2 = nullptr;  // created on ep_owner_dev (2-slice Slice 1 P2P in done)
   cudaEvent_t ep_owner_out_done = nullptr;  // created on ep_owner_dev (host-staged H2D out done)
   kern::CublasCtx cublas{};
+  kern::CublasCtx route_cublas{};  // Dedicated lead-rank cuBLAS ctx on route_stream for async prefill lookahead!
 
   // Pipeline stage topology (non-PP: stage=0, s_rank=rank, s_world=W, [0..n_layer), owns_head_and_mtp=true)
   int stage = 0;
@@ -787,6 +808,7 @@ struct RankCtx {
   float* output_norm = nullptr;
   float readout_w[3] = {1.0f, 1.0f, 1.0f};
   DevMatrix lm_head;  // [V_l, D]
+  DevMatrix draft_lm_head_q4;  // Wave 6A Rank #2: optional private Row-Planar Q4S drafter lm_head [V_l, D]
   MtpWeights mtp;
 
   // Per-slot state pools
@@ -813,7 +835,8 @@ struct RankCtx {
   // Speculative verify temporary state pools (sized for max_verify_chains * max_chain_len)
   int max_ver_chains = 0;
   float* d_gdp_S_ver = nullptr;     // [max_ver_chains, kMaxVerifyChain, n_gdp, H_l, 64, 128]
-  float* d_gdp_conv_ver = nullptr;  // [max_ver_chains, kMaxVerifyChain, n_gdp, 3, H_l * 704]
+  float* d_gdp_conv_ver = nullptr;  // [max_ver_chains, kMaxVerifyChain, n_gdp, 3, H_l * 704] (det/fallback)
+  float* d_gdp_qkv_ver = nullptr;   // [max_ver_chains, kMaxVerifyChain, n_gdp, H_l * 704] (Wave 6A Rank #6: 3x smaller!)
   float* d_h_final_ver = nullptr;   // [max_ver_chains * kMaxVerifyChain, D]
 
   // Activation scratch buffers (sized for max_buf_rows = max(max_rows, prefill_chunk))
@@ -858,9 +881,11 @@ struct RankCtx {
   float* d_mtp_res = nullptr;       // [buf_rows, D]
   float* d_ar_buf = nullptr;        // [buf_rows, D_lat + D]
   __half* d_ar_f16[2] = {};         // [buf_rows, D_lat + D]
+  __half* d_ar_rs_f16[2] = {};      // [ceil(buf_rows * (D_lat + D) / 4)] Wave 6B Rank #9 RS+AG slice
   float* d_ar_f32[2] = {};          // [buf_rows, D_lat + D]
   void* d_q8_x = nullptr;           // [buf_rows, max_K / 32 * 36]
   void* d_q8_x_route = nullptr;     // [buf_rows, D / 32 * 36] dedicated lookahead route_stream Q8 scratch
+  void* d_q8_x_shared = nullptr;    // [kLl8MaxRows, max(D, SF_l) / 32 * 36] dedicated concurrent shared_stream Q8 scratch
   float* d_wy_ws = nullptr;         // GDP WY workspace (allocated lazily on first prefill)
   size_t wy_ws_floats = 0;
 
@@ -890,6 +915,8 @@ struct RankCtx {
   uint2* d_ll8_ring = nullptr;        // [4][W][ll8_stride] (VRAM if p2p_all, mapped host ptr if host ring)
   bool owns_ll8_ring = false;
   uint32_t* d_ll8_epoch = nullptr;    // [1] monotonically incremented inside graph / pass
+  kern::M5RowBar* d_row_bars = nullptr;  // [kLl8MaxRows] self-resetting multi-CTA RowBar for Pillar 2C fusion
+  kern::M5GdpNormBar* d_gdp_norm_bar = nullptr;  // [kLl8MaxRows * max(1, H_l)] inline RMSNorm barrier for GDP Dv-split
 
   // Fused Q8S LM head argmax Stage-1 block scratch ([16, 1024])
   float* d_lm_blk_val = nullptr;
@@ -921,6 +948,10 @@ struct RankCtx {
   float* d_remote_z_out = nullptr;
   __half* d_remote_z_out_f16 = nullptr;
   void* h_remote_z_out[2] = {};
+  __half* d_z_in_f16 = nullptr;
+  uint16_t* h_z_in_f16 = nullptr;
+  uint32_t* d_z_in_f16_ovf = nullptr;
+  uint32_t* h_z_in_f16_ovf = nullptr;
 
   // Small metadata, logits, and zero-copy GPU Top-K / grammar / penalty buffers
   int32_t* d_slot_ids = nullptr;
@@ -931,8 +962,15 @@ struct RankCtx {
   const uint8_t* d_tok_embd = nullptr;    // Mapped pinned host token_embd ptr (0 B VRAM!)
   float* d_emb_ver = nullptr;             // [kLl8MaxRows, D] fused MtpChain+Verify embedding buffer
   int32_t* d_mtp_pos_ids = nullptr;       // [kLl8MaxRows] GPU-incremented MTP positions inside fused graph
+  int32_t* d_mtp_root_tok = nullptr;      // [kLl8MaxRows] Wave 6A Rank #2 GPU root token lookup (0 CPU dequant!)
   int32_t* d_mtp_chain_toks = nullptr;    // [kLl8MaxRows]
   float* d_mtp_chain_probs = nullptr;     // [kLl8MaxRows]
+  int32_t* d_mtp_sampled_root_pos = nullptr;  // [1]
+  uint64_t* d_mtp_sampled_seed = nullptr;     // [1]
+  float* d_mtp_sampled_params = nullptr;      // [4] = {inv_t, top_k_f, top_p, min_p}
+  int32_t* d_mtp_sampled_n = nullptr;         // [kLl8MaxRows]
+  int32_t* d_mtp_sampled_toks = nullptr;      // [kLl8MaxRows * kMaxGpuTopK]
+  double* d_mtp_sampled_probs = nullptr;      // [kLl8MaxRows * kMaxGpuTopK]
   float* d_logits = nullptr;        // [logits_rows_cap, V_l]
   int logits_rows_cap = 0;
   float* d_argmax_val = nullptr;    // [buf_rows]
@@ -943,6 +981,15 @@ struct RankCtx {
   float* d_topk_vals = nullptr;           // [kLl8MaxRows, kMaxGpuTopK]
   int32_t* d_topk_ids = nullptr;          // [kLl8MaxRows, kMaxGpuTopK]
   int32_t* d_topk_cnt = nullptr;          // [kLl8MaxRows]
+  float* d_topk_inv_t = nullptr;          // [kLl8MaxRows] per-row 1/T for exact GPU FP64 Z_sum
+  kern::M5TopKStats* d_topk_stats = nullptr;  // [kLl8MaxRows] exact per-shard (z_sum, max_scaled, total_valid)
+  float* d_topk_part_vals = nullptr;          // [kLl8MaxRows, kM5TopKParts, kMaxGpuTopK] 2-stage parallel Top-K scratch
+  int32_t* d_topk_part_ids = nullptr;         // [kLl8MaxRows, kM5TopKParts, kMaxGpuTopK]
+  int32_t* d_topk_part_cnt = nullptr;         // [kLl8MaxRows, kM5TopKParts]
+  kern::M5TopKStats* d_topk_part_stats = nullptr;  // [kLl8MaxRows, kM5TopKParts]
+  kern::M5TopKScratch topk_scratch() const {
+    return {d_topk_part_vals, d_topk_part_ids, d_topk_part_cnt, d_topk_part_stats};
+  }
   float* d_trace7 = nullptr;        // [7]
 
   // Pinned host buffers for low-latency H2D/D2H
@@ -954,9 +1001,14 @@ struct RankCtx {
   float* h_argmax_zsum = nullptr;
   int32_t* h_mtp_chain_toks = nullptr;
   float* h_mtp_chain_probs = nullptr;
+  int32_t* h_mtp_sampled_n = nullptr;
+  int32_t* h_mtp_sampled_toks = nullptr;
+  double* h_mtp_sampled_probs = nullptr;
   float* h_topk_vals = nullptr;
   int32_t* h_topk_ids = nullptr;
   int32_t* h_topk_cnt = nullptr;
+  kern::M5TopKStats* h_topk_stats = nullptr;
+  float* h_logits_pinned = nullptr;       // [logits_rows_cap, V_l] pinned D2H logits staging (zero pageable stall)
   // Double-buffered pinned offload/overflow expert metadata (eliminates pageable cudaMemcpyAsync stalls!)
   uint64_t* h_exp_ptrs_up[2] = {};
   uint64_t* h_exp_ptrs_down[2] = {};
@@ -1023,6 +1075,7 @@ enum class FastPassKind : int {
   MtpChain = 6,
   MtpChainVerify = 7,
   MtpWarmupVerIdx = 8,
+  MtpChainSampled = 9,
 };
 
 struct GraphKey {
@@ -1033,6 +1086,7 @@ struct GraphKey {
   int want_logits = 0;
   int has_mask = 0;
   int top_k = 0;
+  int has_temp = 0;
   bool operator<(const GraphKey& o) const {
     if (kind != o.kind) return kind < o.kind;
     if (R != o.R) return R < o.R;
@@ -1040,12 +1094,44 @@ struct GraphKey {
     if (sparse != o.sparse) return sparse < o.sparse;
     if (want_logits != o.want_logits) return want_logits < o.want_logits;
     if (has_mask != o.has_mask) return has_mask < o.has_mask;
-    return top_k < o.top_k;
+    if (top_k != o.top_k) return top_k < o.top_k;
+    return has_temp < o.has_temp;
   }
 };
 
 struct GraphEntry {
   cudaGraphExec_t exec[kMaxWorld] = {};
+};
+
+struct SegGraphKey {
+  int mode = 0;
+  int R = 0;
+  int n_chains = 0;
+  int sparse = 0;
+  bool operator<(const SegGraphKey& o) const {
+    if (mode != o.mode) return mode < o.mode;
+    if (R != o.R) return R < o.R;
+    if (n_chains != o.n_chains) return n_chains < o.n_chains;
+    return sparse < o.sparse;
+  }
+};
+
+struct SegMoeGraphs {
+  int layer_idx = -1;
+  int ep_sid = -1;
+  bool merged_mix_moe = false;       // Wave 6A Rank #4: mix_moe[r] fuses SegMix+SegMoELocal!
+  cudaGraphExec_t route_rl = nullptr;
+  cudaGraphExec_t route[kMaxWorld] = {};
+  cudaGraphExec_t mix[kMaxWorld] = {};
+  cudaGraphExec_t moe_local[kMaxWorld] = {};
+  cudaGraphExec_t mix_moe[kMaxWorld] = {};
+  cudaGraphExec_t post[kMaxWorld] = {};
+};
+
+struct SegPassEntry {
+  cudaGraphExec_t init[kMaxWorld] = {};
+  std::vector<SegMoeGraphs> moe_segs;
+  int final_sync_id = 0;
 };
 
 }  // namespace detail
@@ -1134,6 +1220,7 @@ struct Mistral5Engine::Impl {
   }
   bool trace_on = false;
   bool prof_on = false;
+  bool vx_profile_on = false;
   bool emb_inflight = false;
   struct ProfAcc {
     double wide_res = 0, gdp_proj = 0, gdp_ssm = 0, mqa_proj = 0, mqa_attn = 0;
@@ -1142,6 +1229,58 @@ struct Mistral5Engine::Impl {
     void reset() { *this = {}; }
   } prof{};
   cudaEvent_t prof_e0 = nullptr, prof_e1 = nullptr;
+
+  // Zero-overhead deferred microsecond per-phase profiler (VX_M5_PROFILE=1).
+  // Never calls cudaEventSynchronize mid-layer and never disables sc_lookahead or ep_aux!
+  enum class VxpGpuSlot : int {
+    Mixer = 0,
+    Dense = 1,
+    ArMix = 2,
+    ArFfn = 3,
+    LocalMoE = 4,
+    PCIeAux = 5,
+    Count = 6,
+  };
+  struct VxpAcc {
+    double step_wall_us = 0.0;
+    double mixer_us = 0.0;
+    double dense_us = 0.0;
+    double nvlink_ar_us = 0.0;
+    double local_moe_us = 0.0;
+    double pcie_aux_us = 0.0;
+    double ra_send_us = 0.0;
+    double ra_wait_us = 0.0;
+    double ra_worker_us = 0.0;
+    double mtp_draft_us = 0.0;
+    double host_sync_us = 0.0;
+    uint64_t steps = 0;
+    uint64_t total_layers = 0;
+    uint64_t total_moe_layers = 0;
+    uint64_t total_rows = 0;
+    void reset() { *this = {}; }
+  };
+  struct VxpState {
+    int max_layers = 0;
+    int main_dev = -1;
+    std::vector<int> aux_devs;            // all ep_aux GPU devices (captures slowest straggler across 4+K!)
+    std::vector<cudaEvent_t> ev_beg;      // [max_layers * VxpGpuSlot::Count] (main_dev slots)
+    std::vector<cudaEvent_t> ev_end;      // [max_layers * VxpGpuSlot::Count] (main_dev slots)
+    std::vector<uint8_t> ev_used;         // [max_layers * VxpGpuSlot::Count]
+    std::vector<cudaEvent_t> aux_ev_beg;  // [max_layers * aux_devs.size()]
+    std::vector<cudaEvent_t> aux_ev_end;  // [max_layers * aux_devs.size()]
+    std::vector<uint8_t> aux_ev_used;     // [max_layers * aux_devs.size()]
+    int cur_layer = -1;
+    bool in_step = false;
+    bool cur_is_prefill = false;
+    std::chrono::steady_clock::time_point step_t0{};
+    double cur_ra_send_us = 0.0;
+    double cur_ra_wait_us = 0.0;
+    double cur_ra_worker_us = 0.0;
+    double cur_host_sync_us = 0.0;
+    VxpAcc dec_acc{};
+    VxpAcc pf_acc{};
+    double pending_mtp_draft_us = 0.0;
+  } vxp{};
   int ar_parity = 0;
   bool ar_buf_in_use[2] = {false, false};
   bool host_ar_h2d_inflight = false;
@@ -1151,10 +1290,36 @@ struct Mistral5Engine::Impl {
   bool ll8_enabled = false;
   bool ll8_is_host = false;
   int ll8_pack_mode = 0;  // 0 = FP32, 1 = FP16 pair, 2 = warp-scaled INT16 Q16, 3 = BF16 pair, 4 = LL128_BF16
+  bool ll128_force_ll8 = false;  // true when VX_M5_LL128=0 explicitly forces LL8 (blocks NVLink LL16 upgrade)
+  bool fused_ar_enabled = true;  // diagnostic toggle VX_M5_FUSED_AR=0 forces unfused AR+WideRes+Norm fallback
+  bool tail_ll16_enabled = true;       // Wave 6A Rank #5: tail-guarded LL16-BF16 for D=5632 (VX_M5_TAIL_LL16=0 disables)
+  bool fused_gdp_conv_enabled = true;  // Wave 6A Rank #6: fused GDP conv+dvsplit+1x qkv_ver (VX_M5_FUSED_GDP_CONV=0 disables)
+  bool tp_seg_route_enabled = true;    // Wave 6A Rank #3: TP-sharded SegRoute (-404 MB/GPU, VX_M5_TP_SEG_ROUTE=0 disables)
+  bool tp_mtp_proj_enabled = true;     // Wave 6A Rank #2: TP-sharded mtp.proj (-50.5 MB/GPU, VX_M5_TP_MTP_PROJ=0 disables)
+  bool rs_ag_ar_enabled = true;        // Wave 6B Rank #9: 2-stage RS+AG NVLink FP16 AR (VX_M5_RS_AG_AR=0 disables)
+  bool prefill_2slice_enabled = true;  // Wave 6B Rank #8: 2-slice RemoteAux+PCIeAux+LocalMoE (VX_M5_PREFILL_2SLICE=0 disables)
+  bool draft_q4_head_ready = false;    // Wave 6A Rank #2: private Row-Planar Q4S drafter lm_head active on all head ranks
+  int32_t* h_mtp_root_tok_pinned = nullptr;  // [kLl8MaxRows] pinned root token staging for GPU emb lookup
+  // Wave 6B Rank #8: persistent zero-alloc scratch for exec_vtq_batch (eliminates per-layer heap allocs!)
+  struct VtqPackItem {
+    int le = 0;
+    int ge = 0;
+    int c0 = 0;
+    int nc = 0;
+    int ff = 0;
+  };
+  std::vector<VtqPackItem> s3_vtq_cold;
+  std::vector<VtqPackItem> s3_vtq_mid;
+  std::vector<VtqPackItem> s3_vtq_hot;
+  std::vector<int> s3_rank_res_les[kMaxWorld];
+  std::vector<int> s3_rank_off_les[kMaxWorld];
+  multi::ExecTopologyDesc tp_topo{};  // Probed primary TP group topology for Pillar 2C adaptive collective dispatch
   int vtq_grouped_min_r = 9;  // R >= vtq_grouped_min_r uses HMMA grouped VTQ kernel (env VX_M5_VTQ_GROUPED_MIN_R)
   bool router_f16 = false;
   bool vtq_prefill_f16 = true;
   bool graphs_enabled = false;
+  bool seg_graphs_enabled = false;
+  bool ra_balance_enabled = true;
   // S3 Hybrid CPU MoE + Dynamic LFU/LRU VRAM Cache controls & reusable host scratch
   std::unique_ptr<M5CpuMoePool> cpu_moe;
   bool cpu_moe_enabled = true;
@@ -1458,6 +1623,7 @@ struct Mistral5Engine::Impl {
   std::condition_variable promo_done_cv;
   std::deque<PromoJob> promo_q;
   bool promo_stop = false;
+  bool trunk_w_dn_neuron_major = false;  // Wave 6C-2: trunk GGUF declares mistral5.vtq_w_dn_layout = "neuron_major"
   std::thread promo_thread;
   std::atomic<bool> promo_gpu_recorded[kMaxWorld]{};
   std::atomic<int> promo_err[kMaxWorld]{};
@@ -1483,6 +1649,7 @@ struct Mistral5Engine::Impl {
   uint64_t remote_res_bytes_all = 0;
   uint32_t remote_res_count_all = 0;
   bool remote_all_vram_2server = false;
+  std::vector<std::vector<uint8_t>> layer_is_remote_global;  // [n_layer][E] = 1 iff global expert owned by RemoteAux
   std::vector<M5RaExecGroupDesc> s3_remote_groups;
   std::vector<int32_t> s3_remote_rows;
   std::vector<float> s3_remote_w;
@@ -1492,13 +1659,25 @@ struct Mistral5Engine::Impl {
     bool cpu_kicked = false;
     bool remote_kicked = false;
     bool used_route_stream = false;
+    bool used_gpu_f16_z = false;
+    bool all_ranks_routed = false;
+    bool remote_2slice = false;
+    bool remote_z_f16_ok = false;
     bool allow_promo = false;
     int layer_idx = -1;
     int r_beg = 0;
     int r_end = 0;
+    int all_r_end = 0;
     int R = 0;
     int cpu_cp = -1;
     int remote_rp = -1;
+    int remote_slice_half = 0;
+    std::vector<M5RaExecGroupDesc> s3_remote_groups_s0;
+    std::vector<int32_t> s3_remote_rows_s0;
+    std::vector<float> s3_remote_w_s0;
+    std::vector<M5RaExecGroupDesc> s3_remote_groups_s1;
+    std::vector<int32_t> s3_remote_rows_s1;
+    std::vector<float> s3_remote_w_s1;
     std::vector<int> rank_res_les[kMaxWorld];
     std::vector<int> gpu_off_les[kMaxWorld];
     int promo_cand_le[kMaxWorld] = {};
@@ -1512,6 +1691,7 @@ struct Mistral5Engine::Impl {
   int ll8_next_slot = 0;
   bool ll8_eager_pending = false;
   std::map<GraphKey, GraphEntry> graph_cache;
+  std::map<SegGraphKey, SegPassEntry> seg_graph_cache;
 
   // Host token embedding table (zero VRAM!) & pinned host staging buffers
   const uint8_t* h_tok_embd = nullptr;
@@ -1529,6 +1709,9 @@ struct Mistral5Engine::Impl {
   int32_t* h_meta_pinned = nullptr;          // [5 * kLl8MaxRows] pinned step metadata (sids/pids/ch_*)
   uint32_t* h_mask_pinned = nullptr;         // [kLl8MaxRows * mask_stride_words] pinned grammar bitmasks
   kern::M5PenaltyDesc* h_pen_pinned = nullptr;  // [kLl8MaxRows] pinned penalty descriptors
+  float* h_topk_inv_t_pinned = nullptr;      // [kLl8MaxRows] pinned per-row 1/T for GPU Z_sum
+  int last_logits_r0 = 0;                    // valid cached row range [last_logits_r0, last_logits_r1) in Rk.d_logits
+  int last_logits_r1 = 0;
   int load_threads = 4;
 
   // Optional sidecar MTP file & DFlash2 block-diffusion session
@@ -1648,6 +1831,8 @@ struct Mistral5Engine::Impl {
                                       MoeLayerWeights& m, std::vector<uint8_t>& tmp_up,
                                       std::vector<uint8_t>& tmp_dn, uint64_t& out_res_bytes);
   void load_rank_experts(RankCtx& Rk, uint64_t& out_total_bytes, uint64_t& out_res_bytes);
+  uint64_t compute_rank_remote_aux_lead_reserve(int r) const;
+  uint64_t compute_rank_base_exp_budget(const RankCtx& Rk, uint64_t* out_phys_bud = nullptr) const;
   void load_all_ranks_with_remote_aux(uint64_t& out_total_bytes, uint64_t& out_local_res_bytes,
                                       uint64_t& out_remote_res_bytes, bool& out_any_local_ram_offload);
   void ensure_dsa_graph_scratch(RankCtx& Rk);
@@ -1662,18 +1847,40 @@ struct Mistral5Engine::Impl {
   void prof_begin();
   void prof_end(double& dst_ms);
   void prof_print(const char* tag);
+  void vxp_init();
+  void vxp_destroy() noexcept;
+  void vxp_begin_step(bool is_prefill);
+  void vxp_rec_beg(int layer_idx, VxpGpuSlot slot);
+  void vxp_rec_beg_aux_rank(int layer_idx, int ar);
+  void vxp_rec_end(int layer_idx, VxpGpuSlot slot);
+  void vxp_rec_end_nothrow(int layer_idx, VxpGpuSlot slot) noexcept;
+  void vxp_finish_step(const char* tag, int R, int n_layers, int n_moe_layers, bool is_prefill);
+  void vxp_print_acc(const char* tag, VxpAcc& acc);
+  void vxp_flush_all();
   bool det_mode() const;
   bool can_use_ll8(int64_t n_elems) const;
+  M5CollectivePlan plan_fused_ar(M5CollectiveOp op, int R) const;
   void begin_ll8_pass();
   void allreduce_ar_buf(int64_t n_elems, bool force_f32 = false, int stage_id = 1);
+  bool try_eager_fused_ar_wide_res_to_ffn(int r_beg, int r_end, int stage_id, int l, int R);
+  bool try_eager_fused_ar_wide_res_to_next(int r_beg, int r_end, int stage_id, int l, bool is_ffn_wr, int R);
+  bool try_eager_fused_ar_moe_routed_norm(int r_beg, int r_end, int stage_id, int layer_idx, bool is_mtp, int R);
+  bool try_eager_fused_ar_mtp_add2_norm(int r_beg, int r_end, int stage_id, int R);
+  bool try_eager_fused_ar_mtp_copy_norm(int r_beg, int r_end, int stage_id, int R);
+  void allgather_seg_route(int r_beg, int r_end, int R);
+  void enqueue_seg_route_shard_rank(RankCtx& Rk, const MoeLayerWeights& m, const float* x_in, int R,
+                                    bool use_det, cudaStream_t s, void* q8_scratch, kern::CublasCtx* cb);
   void gather_embeddings_to_gpus(const std::vector<int32_t>& tokens, int r_beg = 0, int r_end = -1,
                                  bool use_s1_buf = false);
   void handoff_s0_to_s1_direct(int R);
   void handoff_s0_to_s1_pipe(int R, int b, bool b_s0_used);
-  void prepare_gpu_shapes(const LogitShapeRow* shapes, int R, int row_off, bool& any_mask, bool& any_pen);
+  void prepare_gpu_shapes(const LogitShapeRow* shapes, int R, int row_off,
+                          bool& any_mask, bool& any_pen, bool& any_temp);
   void upload_rank_mask_slice(RankCtx& Rk, int R);
   void merge_global_topk_rows(int R, int K_fetch, int K_out, int row_off,
-                              std::vector<TopKRow>& topk_out, std::vector<int32_t>& argmax_out);
+                              std::vector<TopKRow>& topk_out, std::vector<int32_t>& argmax_out,
+                              bool has_stats = false);
+  bool fetch_last_lm_logits_row(int row_idx, std::vector<float>& out_logits);
   void run_lm_head(const float* const* h_in_per_rank, int n_rows, bool want_logits,
                    std::vector<int32_t>& argmax_out, std::vector<std::vector<float>>* logits_out,
                    int top_k = 0, const LogitShapeRow* shapes = nullptr,
@@ -1683,6 +1890,7 @@ struct Mistral5Engine::Impl {
   void launch_linear(RankCtx& Rk, const DevMatrix& W, const float* X, float* Y,
                      int R, int ld_x, int ld_y, bool add_to_y, bool det, bool use_q8_scratch = true);
   void enqueue_gdp_qkv_ab(RankCtx& Rk, const GdpLayerWeights& g, int R, bool det);
+  void enqueue_mqa_qkv_idx(RankCtx& Rk, const MqaLayerWeights& m, int R, bool det, bool kv_only = false);
   void trace_streams_row0(const char* tag, int stage_id = 0);
 
   // ---- mistral5_engine_moe.cu ----
@@ -1691,11 +1899,12 @@ struct Mistral5Engine::Impl {
   void reap_rank_promo(RankCtx& Rk, bool block);
   void run_mqa_dsa(int R, int max_kv_len, bool is_prefill_single, int pf_slot, int pf_pos0,
                    int n_kv_layers_unused, int kv_l, bool is_mtp, int r_beg = 0, int r_end = -1,
-                   int stage_id = 1);
+                   int stage_id = 1, bool skip_ar = false);
   void enqueue_resident_moe_routed_chunk(RankCtx& Rk, const MoeLayerWeights& m, int r,
-                                         int r0, int rb, bool use_det);
+                                         int r0, int rb, bool use_det, bool route_ready = false);
   void enqueue_resident_moe_vtq_body(RankCtx& Rk, const MoeLayerWeights& m, int r,
                                      int r0, int rb, bool use_det, bool use_pf_f16);
+  bool enqueue_shared_expert_concurrent(RankCtx& Rk, const MoeLayerWeights& m, int R, bool det);
   void enqueue_resident_moe_rank(int r, int R, int layer_idx, bool is_mtp, bool use_ll8, int& sync_id,
                                  int ep_sid = -1);
   void begin_sc_lookahead(int R, int layer_idx, int r_beg, int r_end);
@@ -1707,6 +1916,8 @@ struct Mistral5Engine::Impl {
   void enqueue_wide_res_write_and_next(RankCtx& Rk, const WideResWeights& wr,
                                        const float* u1, const float* u2,
                                        int next_l, int R);
+  bool enqueue_rank_fused_ar_wide_res_to_ffn(RankCtx& Rk, const LayerWeights& lw, int R, int& sync_id);
+  bool enqueue_rank_fused_ar_wide_res_to_next(RankCtx& Rk, const WideResWeights& wr, int next_l, int R, int& sync_id);
   void mtp_warmup_kv_pairs_graph(FastPassKind gkind, const std::vector<int32_t>& tokens,
                                  const std::vector<int32_t>& slot_ids,
                                  const std::vector<int32_t>& mtp_pos_ids,
@@ -1717,6 +1928,8 @@ struct Mistral5Engine::Impl {
                            const float* const* h_prev_per_rank);
   void run_trunk_stage_body(int stage_id, RunMode mode, int R, int max_kv_len, int n_chains,
                             int pf_slot, int pf_pos0);
+  bool can_use_segmented_graphs(RunMode mode, int R) const;
+  void run_trunk_stage_body_segmented_graphs(RunMode mode, int R, int max_kv_len, int n_chains);
   void run_trunk_chunk(RunMode mode, const std::vector<int32_t>& tokens,
                        const std::vector<int32_t>& slot_ids, const std::vector<int32_t>& pos_ids,
                        const std::vector<int32_t>& chain_slots, const std::vector<int32_t>& chain_offs,
@@ -1732,7 +1945,7 @@ struct Mistral5Engine::Impl {
                                     const int32_t* pos_ids_override, int& sync_id,
                                     const int32_t* slot_ids_override = nullptr);
   void enqueue_fast_pass_rank(int r, FastPassKind kind, int R, int n_chains, bool need_sparse,
-                              bool want_logits, bool has_mask, int top_k = 0);
+                              bool want_logits, bool has_mask, int top_k = 0, bool has_temp = false);
   void run_fast_graph_pass(FastPassKind kind, const std::vector<int32_t>& tokens,
                            const std::vector<int32_t>& sids, const std::vector<int32_t>& pids,
                            const std::vector<int32_t>& ch_slots, const std::vector<int32_t>& ch_offs,
@@ -1765,6 +1978,12 @@ struct Mistral5Engine::Impl {
   bool mtp_draft_chain_greedy(int sl, int32_t root_token, int depth,
                               std::vector<int32_t>& draft_toks_out,
                               std::vector<float>* draft_probs_out = nullptr);
+  bool mtp_draft_chain_sampled(int sl, int32_t root_token, int depth,
+                               int32_t root_pos, uint64_t seed,
+                               float temperature, int top_k, float top_p, float min_p,
+                               std::vector<int32_t>& draft_toks_out,
+                               std::vector<std::vector<int32_t>>& dist_toks_out,
+                               std::vector<std::vector<double>>& dist_probs_out);
   bool mtp_chain_and_verify_greedy(int sl, int32_t root_token, int depth, int verify_top_k,
                                    std::vector<int32_t>& draft_toks_out, ChainVerifyOut& vout);
   bool mtp_chain_and_verify_greedy_batch(const std::vector<int>& req_slots,

@@ -21,6 +21,7 @@
 
 #include "kern/dense_tc2_dispatch.cuh"
 #include "kern/dense_tc2_mma.cuh"
+#include "multi/collective_policy.h"
 
 namespace vx::kern::dense::p15 {
 
@@ -53,7 +54,7 @@ inline bool l1x_on() {
 inline bool fused_head_argmax_on() {
   static const int env = [] {
     const char* e = std::getenv("VX_FUSED_HEAD_ARGMAX");
-    return (e && *e) ? (std::atoi(e) != 0 ? 1 : 0) : 1;
+    return (e && *e) ? (std::atoi(e) != 0 ? 1 : 0) : 0;
   }();
   return env != 0 && l1x_on();
 }
@@ -179,7 +180,7 @@ inline void pack_q8_to_q8s_up(const uint8_t* q8, uint8_t* q8s, int M, int K) {
 //    already produced at ~0 us cost inside C*R-CTA tp_ll8_allreduce_[moe_]inject_ss4_kernel!
 // =================================================================================================
 inline constexpr int kQ8sSlots = tc2v3::kTc2Slots;  // 6
-inline constexpr int kQ8sSs4MaxRows = 512;
+inline constexpr int kQ8sSs4MaxRows = vx::multi::kSs4MaxRows;  // 512
 inline constexpr size_t kQ8sSs4SlotElems = static_cast<size_t>(kQ8sSs4MaxRows) * 4 * 10;
 __device__ float g_q8s_ss4[kQ8sSlots][kQ8sSs4SlotElems];
 static __device__ float g_q8s_ss4_ffn[kQ8sSlots][kQ8sSs4SlotElems];
@@ -1592,24 +1593,24 @@ __global__ void __launch_bounds__(128, NP <= 2 ? 3 : 2) l1x_packed_tc2_kernel(
             if (t0 < n) {
               if (r0 < a.total_rows) {
                 const float val = __fmul_rn(acc[p][0] + acc[p][4], sc0);
-                a.seg[0].y[static_cast<int64_t>(t0) * a.seg[0].ldy + r0] = val;
+                if (a.seg[0].y) a.seg[0].y[static_cast<int64_t>(t0) * a.seg[0].ldy + r0] = val;
                 if (am_v && S == 1) l1x_am_upd(bv0, bi0, val, r0 + row_off);
               }
               if (r2 < a.total_rows) {
                 const float val = __fmul_rn(acc[p][2] + acc[p][6], sc0);
-                a.seg[0].y[static_cast<int64_t>(t0) * a.seg[0].ldy + r2] = val;
+                if (a.seg[0].y) a.seg[0].y[static_cast<int64_t>(t0) * a.seg[0].ldy + r2] = val;
                 if (am_v && S == 1) l1x_am_upd(bv0, bi0, val, r2 + row_off);
               }
             }
             if (t1 < n) {
               if (r0 < a.total_rows) {
                 const float val = __fmul_rn(acc[p][1] + acc[p][5], sc1);
-                a.seg[0].y[static_cast<int64_t>(t1) * a.seg[0].ldy + r0] = val;
+                if (a.seg[0].y) a.seg[0].y[static_cast<int64_t>(t1) * a.seg[0].ldy + r0] = val;
                 if (am_v && S == 1) l1x_am_upd(bv1, bi1, val, r0 + row_off);
               }
               if (r2 < a.total_rows) {
                 const float val = __fmul_rn(acc[p][3] + acc[p][7], sc1);
-                a.seg[0].y[static_cast<int64_t>(t1) * a.seg[0].ldy + r2] = val;
+                if (a.seg[0].y) a.seg[0].y[static_cast<int64_t>(t1) * a.seg[0].ldy + r2] = val;
                 if (am_v && S == 1) l1x_am_upd(bv1, bi1, val, r2 + row_off);
               }
             }
@@ -1871,24 +1872,24 @@ __global__ void __launch_bounds__(128, NP <= 2 ? 4 : 3) l1x_q8_tc2_kernel(
             if (t0 < n) {
               if (r0 < a.total_rows) {
                 const float val = __fmul_rn(acc[p][0] + acc[p][4], sc0);
-                a.seg[0].y[static_cast<int64_t>(t0) * a.seg[0].ldy + r0] = val;
+                if (a.seg[0].y) a.seg[0].y[static_cast<int64_t>(t0) * a.seg[0].ldy + r0] = val;
                 if (am_v && S == 1) l1x_am_upd(bv0, bi0, val, r0 + row_off);
               }
               if (r2 < a.total_rows) {
                 const float val = __fmul_rn(acc[p][2] + acc[p][6], sc0);
-                a.seg[0].y[static_cast<int64_t>(t0) * a.seg[0].ldy + r2] = val;
+                if (a.seg[0].y) a.seg[0].y[static_cast<int64_t>(t0) * a.seg[0].ldy + r2] = val;
                 if (am_v && S == 1) l1x_am_upd(bv0, bi0, val, r2 + row_off);
               }
             }
             if (t1 < n) {
               if (r0 < a.total_rows) {
                 const float val = __fmul_rn(acc[p][1] + acc[p][5], sc1);
-                a.seg[0].y[static_cast<int64_t>(t1) * a.seg[0].ldy + r0] = val;
+                if (a.seg[0].y) a.seg[0].y[static_cast<int64_t>(t1) * a.seg[0].ldy + r0] = val;
                 if (am_v && S == 1) l1x_am_upd(bv1, bi1, val, r0 + row_off);
               }
               if (r2 < a.total_rows) {
                 const float val = __fmul_rn(acc[p][3] + acc[p][7], sc1);
-                a.seg[0].y[static_cast<int64_t>(t1) * a.seg[0].ldy + r2] = val;
+                if (a.seg[0].y) a.seg[0].y[static_cast<int64_t>(t1) * a.seg[0].ldy + r2] = val;
                 if (am_v && S == 1) l1x_am_upd(bv1, bi1, val, r2 + row_off);
               }
             }
@@ -2123,24 +2124,24 @@ __global__ void __launch_bounds__(128, NP == 1 ? 4 : 3) l1x_q8s_tc2_kernel(
             if (t0 < n) {
               if (r0 < a.total_rows) {
                 const float val = __fmul_rn(acc[p][0] + acc[p][4], sc0);
-                a.seg[0].y[static_cast<int64_t>(t0) * a.seg[0].ldy + r0] = val;
+                if (a.seg[0].y) a.seg[0].y[static_cast<int64_t>(t0) * a.seg[0].ldy + r0] = val;
                 if (am_v && S == 1) l1x_am_upd(bv0, bi0, val, r0 + row_off);
               }
               if (r2 < a.total_rows) {
                 const float val = __fmul_rn(acc[p][2] + acc[p][6], sc0);
-                a.seg[0].y[static_cast<int64_t>(t0) * a.seg[0].ldy + r2] = val;
+                if (a.seg[0].y) a.seg[0].y[static_cast<int64_t>(t0) * a.seg[0].ldy + r2] = val;
                 if (am_v && S == 1) l1x_am_upd(bv0, bi0, val, r2 + row_off);
               }
             }
             if (t1 < n) {
               if (r0 < a.total_rows) {
                 const float val = __fmul_rn(acc[p][1] + acc[p][5], sc1);
-                a.seg[0].y[static_cast<int64_t>(t1) * a.seg[0].ldy + r0] = val;
+                if (a.seg[0].y) a.seg[0].y[static_cast<int64_t>(t1) * a.seg[0].ldy + r0] = val;
                 if (am_v && S == 1) l1x_am_upd(bv1, bi1, val, r0 + row_off);
               }
               if (r2 < a.total_rows) {
                 const float val = __fmul_rn(acc[p][3] + acc[p][7], sc1);
-                a.seg[0].y[static_cast<int64_t>(t1) * a.seg[0].ldy + r2] = val;
+                if (a.seg[0].y) a.seg[0].y[static_cast<int64_t>(t1) * a.seg[0].ldy + r2] = val;
                 if (am_v && S == 1) l1x_am_upd(bv1, bi1, val, r2 + row_off);
               }
             }
@@ -2375,24 +2376,24 @@ __global__ void __launch_bounds__(128, 3) l1x_q8s_tc2_128_kernel(
             if (t0 < n) {
               if (r0 < a.total_rows) {
                 const float val = __fmul_rn(acc[p][0] + acc[p][4], sc0);
-                a.seg[0].y[static_cast<int64_t>(t0) * a.seg[0].ldy + r0] = val;
+                if (a.seg[0].y) a.seg[0].y[static_cast<int64_t>(t0) * a.seg[0].ldy + r0] = val;
                 if (am_v && S == 1) l1x_am_upd(bv0, bi0, val, r0 + row_off);
               }
               if (r2 < a.total_rows) {
                 const float val = __fmul_rn(acc[p][2] + acc[p][6], sc0);
-                a.seg[0].y[static_cast<int64_t>(t0) * a.seg[0].ldy + r2] = val;
+                if (a.seg[0].y) a.seg[0].y[static_cast<int64_t>(t0) * a.seg[0].ldy + r2] = val;
                 if (am_v && S == 1) l1x_am_upd(bv0, bi0, val, r2 + row_off);
               }
             }
             if (t1 < n) {
               if (r0 < a.total_rows) {
                 const float val = __fmul_rn(acc[p][1] + acc[p][5], sc1);
-                a.seg[0].y[static_cast<int64_t>(t1) * a.seg[0].ldy + r0] = val;
+                if (a.seg[0].y) a.seg[0].y[static_cast<int64_t>(t1) * a.seg[0].ldy + r0] = val;
                 if (am_v && S == 1) l1x_am_upd(bv1, bi1, val, r0 + row_off);
               }
               if (r2 < a.total_rows) {
                 const float val = __fmul_rn(acc[p][3] + acc[p][7], sc1);
-                a.seg[0].y[static_cast<int64_t>(t1) * a.seg[0].ldy + r2] = val;
+                if (a.seg[0].y) a.seg[0].y[static_cast<int64_t>(t1) * a.seg[0].ldy + r2] = val;
                 if (am_v && S == 1) l1x_am_upd(bv1, bi1, val, r2 + row_off);
               }
             }
@@ -2659,7 +2660,7 @@ inline int l1x_launch_fmt_argmax(const GemvArgs& a, int R, float* am_v, int32_t*
 inline bool l1x_try_launch_head_argmax(int type, const GemvArgs& a, int R, float* am_v, int32_t* am_i,
                                        int max_parts, int* out_parts, cudaStream_t st,
                                        int row_off = 0, int min_rows = 24576) {
-  if (!l1x_on() || !am_v || !am_i || !out_parts || max_parts <= 0 || R < 2 || R > 16) return false;
+  if (!l1x_on() || !am_v || !am_i || !out_parts || max_parts <= 0 || R < 1 || R > 16) return false;
   if (a.nseg != 1 || a.seg[0].epi != EPI_NONE || a.total_rows <= min_rows || (a.total_rows & 31) != 0) return false;
   if (a.ncols < 128 || a.ncols > kL1xMaxK) return false;
   int grid = 0;

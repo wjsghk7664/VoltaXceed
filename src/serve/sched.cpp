@@ -15,6 +15,7 @@
 #include "core/json.h"
 #include "platform/ram_probe.h"
 #include "spec/adaptive_relax.h"
+#include "spec/batch_cohort_policy.h"
 #include "spec/philox.h"
 #include "spec/prose.h"
 
@@ -1283,6 +1284,10 @@ void Scheduler::loop() {
             handle_tick_error(true, re.slot, re.http_status > 0 ? re.http_status : 400, re.what());
             er->ok = false;
             er->err = re.what();
+          } catch (const std::bad_alloc& ba) {
+            handle_tick_error(true, -1, 503, ba.what());
+            er->ok = false;
+            er->err = ba.what();
           } catch (const std::exception& e) {
             handle_tick_error(false, -1, 503, e.what());
             er->ok = false;
@@ -3314,6 +3319,7 @@ bool Scheduler::tick() {
       items[0].vision_spans = r.vision_spans;
       items[0].remaining_tokens = remaining;
       items[0].segment_tokens = segment;
+      items[0].vision_spans = r.g.vision_spans;
       ws_lent_idle_ = false;
       const auto t0 = Clock::now();
       b_.prefill(items);
@@ -3458,6 +3464,7 @@ DecodeItem Scheduler::item_for(Req& r, int need) const {
   it.seed = r.g.seed;
   it.policy = c_.policy;
   it.policy.allow_cross_req_suffix = r.g.reuse;
+  it.policy.draft_pinned = c_.draft_explicit;
   if (r.g.sampler.prose) it.policy.prose_now = r.prose.prose();
   if (r.g.sampler.relaxed()) {
     const bool pr = r.g.sampler.prose && r.prose.prose();
@@ -3559,6 +3566,36 @@ void Scheduler::decode_window_sync() {
     quantum_ids_.clear();
     quantum_left_ = 0;
   }
+  // Wave 2 (Pillar 5D): Heterogeneous per-slot K micro-cohort budgeting for mixed prose/code batches.
+  // When concurrent active slots diverge in adaptive draft length (e.g. prose B<=8 vs code B=16),
+  // cap prose slots to their cohort block budget so remaining verify rows flow to code slots.
+  std::vector<int> cohort_want_cap(static_cast<size_t>(m), 0);
+  if (m >= 2 && !c_.reproducible && !c_.draft_explicit) {
+    static const bool cohort_k_on = [] {
+      const char* s = std::getenv("VX_BATCH_COHORT_K");
+      return !s || !*s || s[0] != '0';
+    }();
+    if (cohort_k_on) {
+      std::vector<vx::spec::SlotDraftBudget> slot_budgets;
+      slot_budgets.reserve(static_cast<size_t>(m));
+      for (int i = 0; i < m; ++i) {
+        const Req* r = dec[static_cast<size_t>(i)];
+        int target_b = static_cast<int>(std::clamp<int64_t>(1 + std::max<int64_t>(0, r->g.draft_nodes), 2, 16));
+        if (r->g.sampler.prose && r->prose.prose() && !r->g.sampler.grammar) {
+          target_b = std::min(target_b, 8);
+        }
+        slot_budgets.push_back({i, target_b});
+      }
+      const auto cohorts = vx::spec::partition_mixed_k_cohorts(slot_budgets, true, 4);
+      if (cohorts.size() >= 2) {
+        for (const auto& coh : cohorts) {
+          for (int idx : coh.slot_indices) {
+            if (idx >= 0 && idx < m) cohort_want_cap[static_cast<size_t>(idx)] = coh.block_b;
+          }
+        }
+      }
+    }
+  }
   LaneRun run;
   int used = 0;
   const bool check_kv = b_.kv_total_pages() >= 0;
@@ -3567,7 +3604,10 @@ void Scheduler::decode_window_sync() {
     Req* r = dec[static_cast<size_t>(i)];
     if (used >= rows) break;
     int fair = cap_multi_spec_fair((rows - used) / (m - i), m, rows, multi_mode, offload, c_.reproducible, b_.info());
-    const int64_t want = 1 + std::max<int64_t>(0, static_cast<int64_t>(r->g.draft_nodes));
+    int64_t want = 1 + std::max<int64_t>(0, static_cast<int64_t>(r->g.draft_nodes));
+    if (cohort_want_cap[static_cast<size_t>(i)] > 0) {
+      want = std::min<int64_t>(want, static_cast<int64_t>(cohort_want_cap[static_cast<size_t>(i)]));
+    }
     int need = static_cast<int>(std::min<int64_t>({want, static_cast<int64_t>(rows - used), static_cast<int64_t>(std::max(1, fair))}));
     if (need < 1) continue;
     if (check_kv) {

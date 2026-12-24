@@ -984,8 +984,8 @@ TopologyAdvice evaluate_topology_advice(const Inputs& in, const std::vector<Topo
   }
 
   int maj_node = -1, maj_cnt = 0;
-  for (const auto& kv : node_counts) {
-    if (kv.second > maj_cnt) { maj_cnt = kv.second; maj_node = kv.first; }
+  for (const auto& nc : node_counts) {
+    if (nc.second > maj_cnt) { maj_cnt = nc.second; maj_node = nc.first; }
   }
   if (adv.link_class == LinkClass::CrossSocketSysPcie && node_counts.size() >= 2 &&
       maj_cnt * 2 > n && cards[0].numa_node >= 0 && cards[0].numa_node != maj_node) {

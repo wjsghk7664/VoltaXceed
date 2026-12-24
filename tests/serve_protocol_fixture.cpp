@@ -953,6 +953,15 @@ void test_parse_util_and_env_registry() {
       } else if (ev.name == "VX_M5_REMOTE_AUX_SPIN_MS") {
         const auto v = parse_m5_auto_nonneg_int_env(ev.name, def_s.c_str());
         check(v.has_value() && *v == 25, "VX_M5_REMOTE_AUX_SPIN_MS default parses as 25");
+      } else if (ev.name == "VX_M5_RDMA") {
+        check(parse_m5_tristate_env(ev.name, def_s.c_str()) == M5TriState::On,
+              "VX_M5_RDMA default parses as On");
+      } else if (ev.name == "VX_M5_PROFILE") {
+        check(parse_m5_tristate_env(ev.name, def_s.c_str()) == M5TriState::Off,
+              "VX_M5_PROFILE default parses as Off");
+      } else if (ev.name == "VX_M5_VTQ_CUBLAS_MIN_NC") {
+        const auto v = parse_m5_auto_nonneg_int_env(ev.name, def_s.c_str());
+        check(v.has_value() && *v == 48, "VX_M5_VTQ_CUBLAS_MIN_NC default parses as 48");
       } else {
         const M5TriState ts = parse_m5_tristate_env(ev.name, def_s.c_str());
         check(ts == M5TriState::On || ts == M5TriState::Off || ts == M5TriState::Auto,
@@ -960,7 +969,7 @@ void test_parse_util_and_env_registry() {
       }
       ++m5_checked;
     }
-    check(m5_checked == 17, "all 17 public VX_M5_* env vars verified against real parsers");
+    check(m5_checked == 22, "all 22 public VX_M5_* env vars verified against real parsers");
     check(parse_m5_tristate_env("VX_M5_P2P", "AUTO") == M5TriState::Auto, "VX_M5_P2P uppercase AUTO");
     check(parse_m5_tristate_env("VX_M5_P2P", "0") == M5TriState::Off, "VX_M5_P2P 0 -> Off");
     check(parse_m5_tristate_env("VX_M5_P2P", "1") == M5TriState::On, "VX_M5_P2P 1 -> On");
@@ -6019,6 +6028,35 @@ void test_track_a_serve_dsml_thinking_vision_fixes() {
             "vx bench --no-think shared thinking-kwargs helper matches OpenAI API render on thinking_mode template");
     }
 
+    // Qwen4-35B strict reasoning_effort template ('xhigh', 'high', 'low', 'off'): --no-think must emit "off", not "none"
+    {
+      static constexpr const char* kQwen4ReTmpl =
+          "{%- if reasoning_effort is defined and reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}"
+          "{{ raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported efforts are xhigh, high, low and off.') }}"
+          "{%- endif -%}"
+          "{%- set eff = reasoning_effort if (reasoning_effort is defined and reasoning_effort is not none) else 'high' -%}"
+          "[EFF={{ eff }}]{%- for m in messages -%}{{ m['content'] }}{%- endfor -%}";
+      vx::serve::Tokenizer tok_q4(make_test_vocab(kQwen4ReTmpl));
+      vx::serve::ChatTemplate tmpl_q4(kQwen4ReTmpl, "", "</s>");
+      auto trie_q4 = make_trie(tok_q4);
+      vx::serve::Api api_q4_nt(sched, tok_q4, &tmpl_q4, trie_q4, ac_nothink);
+      const std::string r_q4_nt = api_q4_nt.render_chat(json{
+          {"messages", json::array({json{{"role", "user"}, {"content", "hi"}}})},
+      }.dump());
+      check(r_q4_nt.find("[EFF=off]") != std::string::npos,
+            "--no-think syncs reasoning_effort='off' for Qwen4-35B ('xhigh','high','low','off') templates");
+
+      json bench_kw_q4 = json::object();
+      bench_kw_q4["enable_thinking"] = false;
+      vx::serve::sync_chat_template_thinking_kwargs(bench_kw_q4, &tmpl_q4);
+      check(bench_kw_q4["reasoning_effort"] == "off",
+            "sync_chat_template_thinking_kwargs sets reasoning_effort='off' for Qwen4-35B template");
+      const std::string r_q4_bench = tmpl_q4.render(
+          json::array({json{{"role", "user"}, {"content", "hi"}}}), json(nullptr), true, bench_kw_q4);
+      check(r_q4_bench == r_q4_nt,
+            "vx bench --no-think renders Qwen4-35B strict reasoning_effort template identically to OpenAI API");
+    }
+
     // Regression (P1 #5): --remote-aux rejects explicit multi-replica (--replicas 2 / --stages 0;1) before model load
     {
       auto run_bench_cli = [](std::vector<std::string> args) {
@@ -8164,6 +8202,75 @@ void test_v045_production_serving_complete() {
       check(threw_no, "v0.4.5: split GGUF rejects mismatched split.no metadata");
     }
 
+    // 7c2. Shared 1-tensor PLE tail shard (`per_layer_token_embd.weight` with original split.no=1, split.count=2)
+    // must be accepted in 3-shard models, while non-PLE tensors or out-of-range split.no must still throw.
+    {
+      auto write_1tensor_gguf = [](const fs::path& p, int split_no, int split_count, std::string_view tensor_name) {
+        std::ofstream f(p, std::ios::binary | std::ios::trunc);
+        check(static_cast<bool>(f), "v0.4.5: open synthetic 1-tensor GGUF shard for write");
+        auto put_u32 = [&](uint32_t v) { f.write(reinterpret_cast<const char*>(&v), 4); };
+        auto put_u64 = [&](uint64_t v) { f.write(reinterpret_cast<const char*>(&v), 8); };
+        auto put_u16 = [&](uint16_t v) { f.write(reinterpret_cast<const char*>(&v), 2); };
+        auto put_str = [&](std::string_view s) {
+          put_u64(static_cast<uint64_t>(s.size()));
+          f.write(s.data(), static_cast<std::streamsize>(s.size()));
+        };
+        put_u32(0x46554747u);  // "GGUF"
+        put_u32(3u);           // version 3
+        put_u64(1u);           // n_tensors = 1
+        uint64_t n_kv = 0;
+        if (split_no >= 0) ++n_kv;
+        if (split_count >= 0) ++n_kv;
+        put_u64(n_kv);
+        if (split_no >= 0) {
+          put_str("split.no");
+          put_u32(static_cast<uint32_t>(vx::gguf::ValueType::U16));
+          put_u16(static_cast<uint16_t>(split_no));
+        }
+        if (split_count >= 0) {
+          put_str("split.count");
+          put_u32(static_cast<uint32_t>(vx::gguf::ValueType::U16));
+          put_u16(static_cast<uint16_t>(split_count));
+        }
+        // Tensor header: name, n_dims=1, ne[0]=4, type=F32(0), offset=0
+        put_str(tensor_name);
+        put_u32(1u);
+        put_u64(4u);
+        put_u32(0u);  // GGML_TYPE_F32
+        put_u64(0u);
+        // Pad to 32-byte alignment + 16 bytes of F32 tensor data
+        const auto pos = static_cast<size_t>(f.tellp());
+        const size_t pad = (32u - (pos % 32u)) % 32u;
+        for (size_t i = 0; i < pad + 16u; ++i) f.put('\0');
+        f.flush();
+        check(static_cast<bool>(f), "v0.4.5: flushed synthetic 1-tensor GGUF shard");
+      };
+
+      const fs::path p1 = uni_dir / vx::platform::utf8_path("ple3-00001-of-00003.gguf");
+      const fs::path p2 = uni_dir / vx::platform::utf8_path("ple3-00002-of-00003.gguf");
+      const fs::path p3 = uni_dir / vx::platform::utf8_path("ple3-00003-of-00003.gguf");
+      write_min_gguf(p1, 0, 3);
+      write_min_gguf(p2, 1, 3);
+      write_1tensor_gguf(p3, 1, 2, "per_layer_token_embd.weight");
+      {
+        auto mf = vx::gguf::ModelFiles::open(p1);
+        check(mf.shards().size() == 3 && mf.tensor("per_layer_token_embd.weight") != nullptr,
+              "v0.4.5: split GGUF accepts shared 1-tensor PLE tail shard with split.no=1, split.count=2");
+      }
+
+      // Out-of-range split.no on PLE tail shard must still be rejected
+      write_1tensor_gguf(p3, 2, 2, "per_layer_token_embd.weight");
+      bool threw_ple_oor = false;
+      try { (void)vx::gguf::ModelFiles::open(p1); } catch (const std::exception&) { threw_ple_oor = true; }
+      check(threw_ple_oor, "v0.4.5: split GGUF rejects out-of-range split.no on PLE tail shard");
+
+      // Non-PLE 1-tensor tail shard with mismatched split.count must still be rejected
+      write_1tensor_gguf(p3, 1, 2, "blk.0.attn_q.weight");
+      bool threw_non_ple = false;
+      try { (void)vx::gguf::ModelFiles::open(p1); } catch (const std::exception&) { threw_non_ple = true; }
+      check(threw_non_ple, "v0.4.5: split GGUF rejects non-PLE tail shard with mismatched split.count");
+    }
+
     // 7d. PrefixDiskCache UTF-8 round-trip inside Unicode temp directory
     {
       const std::string cache_dir_u8 = vx::platform::path_to_utf8(uni_dir / vx::platform::utf8_path("pfx_cache"));
@@ -8430,13 +8537,14 @@ void test_v045_codex_r1_regressions() {
           "R1 P1-2: n=2 EventQueue overflow on terminal finish event completes without deadlock");
 
     // n=2 Finish::Error branch inside on_done() overflowing EventQueue:
-    // 2 role chunks (~398B) + 2 first-token chunks from prefill (~366B) = ~764B fit under 820B,
-    // then decode() throws RequestError (throw_resource_once) and ApiSink::on_done(Finish::Error) overflows 820B!
-    ac.stream_queue_max_bytes = 820;
+    // 2 role chunks (~398B) fit under 460B; token 65 ('A') is held back by stop="AZ" so prefill emits 0 content
+    // bytes whether 1 or 2 choices prefill before decode() throws RequestError (throw_resource_once), and then
+    // ApiSink::on_done(Finish::Error) pushes the error payload (~114B) -> deterministic overflow > 460B!
+    ac.stream_queue_max_bytes = 460;
     vx::serve::Api api_err(sched, tok, &tmpl, trie, ac);
     sb.set_script({65, 66, tok.data().eos});
     sb.throw_resource_once = true;
-    auto r_err = api_err.chat(R"({"messages":[{"role":"user","content":"hi"}],"n":2,"stream":true,"stop":"ZZZ","max_tokens":4,"temperature":0})");
+    auto r_err = api_err.chat(R"({"messages":[{"role":"user","content":"hi"}],"n":2,"stream":true,"stop":"AZ","max_tokens":4,"temperature":0})");
     check(r_err.stream != nullptr, "R1 P1-2: n=2 error-branch small-queue stream created");
     bool drained_err = false;
     for (int i = 0; i < 200; ++i) {

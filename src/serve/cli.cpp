@@ -202,7 +202,7 @@ const std::set<std::string> kValueOpts = {
     "url", "system", "max-tokens", "set", "relax",
     "relax-prose", "route-tau", "pf-far-topk", "pf-far-near", "tail-skip", "seed", "item-idx", "reps", "cancel-after", "turns",
     "turns-items", "out", "python", "conns", "tool", "dir", "rev", "ram", "mtp-gb", "bw-cpu", "cards", "what-if",
-    "storage", "plan-margin-gb", "plan-hit-threshold", "aux-peer", "remote-aux"};
+    "storage", "plan-margin-gb", "plan-hit-threshold", "aux-peer", "pp-peer", "remote-aux"};
 
 bool is_auto_value(std::string_view raw) {
   std::string s(vx::cli::trim_ascii(raw));

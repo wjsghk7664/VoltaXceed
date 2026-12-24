@@ -49,8 +49,14 @@ void Mistral5Engine::Impl::start_promo_worker() {
                                   ? m.dyn_slot_dn(job.vic_cls, job.vic_slot)
                                   : (m.d_down_slab + static_cast<size_t>(job.vic_slot) * m.down_exp_bytes);
             kern::launch_m5_moe_vtq_swizzle_raw_to_qp(m.vtype_up, Rk.d_promo_raw_up, dst_up, ffe, D_lat, Rk.promo_stream);
-            kern::launch_m5_moe_vtq_swizzle_raw_to_qp(m.vtype_down, Rk.d_promo_raw_down, dst_dn, D_lat, ffe, Rk.promo_stream);
-            ce = cudaGetLastError();
+            if (m.w_dn_neuron_major) {
+              kern::launch_m5_moe_vtq_swizzle_nm_row(m.vtype_down, Rk.d_promo_raw_down, dst_dn, ffe, D_lat, Rk.promo_stream);
+              ce = cudaGetLastError();
+            } else {
+              kern::launch_m5_moe_vtq_swizzle_raw_to_qp(m.vtype_down, Rk.d_promo_raw_down, dst_dn, D_lat, ffe, Rk.promo_stream);
+              ce = cudaGetLastError();
+            }
+            if (ce == cudaSuccess) ce = cudaGetLastError();
           }
           if (ce == cudaSuccess) ce = cudaEventRecord(Rk.promo_done, Rk.promo_stream);
         } else {
@@ -129,7 +135,7 @@ void Mistral5Engine::Impl::reap_rank_promo(RankCtx& Rk, bool block) {
 // ---- Shared Sparse MQA + DSA Block (used by both trunk layers and MTP blk.0!) ----
 void Mistral5Engine::Impl::run_mqa_dsa(int R, int max_kv_len, bool is_prefill_single, int pf_slot, int pf_pos0,
                  int n_kv_layers_unused, int kv_l, bool is_mtp, int r_beg, int r_end,
-                 int stage_id) {
+                 int stage_id, bool skip_ar) {
   (void)n_kv_layers_unused;
   if (r_end < 0) r_end = tp_end();
   const bool need_sparse = (max_kv_len > idx_topk);
@@ -147,10 +153,7 @@ void Mistral5Engine::Impl::run_mqa_dsa(int R, int max_kv_len, bool is_prefill_si
 
     if (prof_on && r == s1_beg()) prof_begin();
     const bool det = det_mode();
-    launch_linear(Rk, m.attn_q, Rk.d_x_mix, Rk.d_q_mqa, R, D, Rk.Q_l * 256, false, det);
-    launch_linear(Rk, m.attn_k, Rk.d_x_mix, Rk.d_k_mqa, R, D, 256, false, det);
-    launch_linear(Rk, m.attn_v, Rk.d_x_mix, Rk.d_v_mqa, R, D, 256, false, det);
-    launch_linear(Rk, m.idx_k, Rk.d_x_mix, Rk.d_k_idx_raw, R, D, idx_D, false, det);
+    enqueue_mqa_qkv_idx(Rk, m, R, det, /*kv_only=*/false);
     kern::launch_m5_layernorm(Rk.d_k_idx_raw, m.idx_k_norm_w, m.idx_k_norm_b, ln_eps,
                               Rk.d_k_idx, R, idx_D, Rk.stream);
     if (prof_on && r == s1_beg()) prof_end(prof.mqa_proj);
@@ -201,16 +204,28 @@ void Mistral5Engine::Impl::run_mqa_dsa(int R, int max_kv_len, bool is_prefill_si
     launch_linear(Rk, m.attn_output, Rk.d_attn_out, Rk.d_ar_buf, R, Rk.Q_l * 256, D, false, det);
     if (prof_on && r == s1_beg()) prof_end(prof.mqa_proj);
   }
-  if (!is_mtp && sc_la.active && !sc_la.cpu_kicked) {
-    kick_sc_lookahead_cpu_moe();
+  if (!is_mtp && vx_profile_on && vxp.in_step) vxp_rec_end(kv_l, VxpGpuSlot::Mixer);
+  if (!skip_ar && p2p_all && R >= 16) {
+    // Wave 6B Rank #8: Enqueue non-blocking P2P/RS+AG Mixer AR FIRST so all 4 GPUs execute AR concurrently
+    // while host waits on RL.d2h_ready, buckets experts, and kicks RemoteAux RDMA!
+    allreduce_ar_buf(static_cast<int64_t>(R) * D, false, stage_id);
+    if (!is_mtp && sc_la.active && !sc_la.cpu_kicked) {
+      kick_sc_lookahead_cpu_moe();
+    }
+  } else {
+    if (!is_mtp && sc_la.active && !sc_la.cpu_kicked) {
+      kick_sc_lookahead_cpu_moe();
+    }
+    if (!skip_ar) {
+      allreduce_ar_buf(static_cast<int64_t>(R) * D, false, stage_id);
+    }
   }
-  allreduce_ar_buf(static_cast<int64_t>(R) * D, false, stage_id);
 }
 
 
 // ---- Single-Rank 100% GPU-Side Resident MoE (ZERO Host Sync, CUDA-Graph Safe!) ----
 void Mistral5Engine::Impl::enqueue_resident_moe_routed_chunk(RankCtx& Rk, const MoeLayerWeights& m, int r,
-                                       int r0, int rb, bool use_det) {
+                                       int r0, int rb, bool use_det, bool route_ready) {
   const float* x_sc_sub = (m.shortcut_moe ? Rk.d_x_sc : Rk.d_x_ffn) + static_cast<size_t>(r0) * D;
   float* ar_sub = Rk.d_ar_buf + static_cast<size_t>(r0) * D_lat;
   const int lff = m.layer_max_ff;
@@ -218,7 +233,9 @@ void Mistral5Engine::Impl::enqueue_resident_moe_routed_chunk(RankCtx& Rk, const 
   const int32_t* cell_nb = m.is_ragged ? Rk.d_exp_cell_nb : nullptr;
 
   if (prof_on && r == s1_beg()) prof_begin();
-  launch_linear(Rk, m.gate_inp, x_sc_sub, Rk.d_router_logits, rb, D, E, false, use_det, false);
+  if (!route_ready) {
+    launch_linear(Rk, m.gate_inp, x_sc_sub, Rk.d_router_logits, rb, D, E, false, use_det, false);
+  }
   kern::launch_m5_router_topk_bucket_resident(
       Rk.d_router_logits, m.exp_bias, rb, E, K_top,
       bias_in_logits, weights_norm, routed_scale,
@@ -236,7 +253,9 @@ void Mistral5Engine::Impl::enqueue_resident_moe_routed_chunk(RankCtx& Rk, const 
   if (lff <= 0) return;
 
   if (prof_on && r == s1_beg()) prof_begin();
-  launch_linear(Rk, m.routed_down, x_sc_sub, Rk.d_z_in, rb, D, D_lat, false, use_det);
+  if (!route_ready) {
+    launch_linear(Rk, m.routed_down, x_sc_sub, Rk.d_z_in, rb, D, D_lat, false, use_det);
+  }
   const int ng_max = std::min(rb * K_top, m.E_l);
   const int cells_max = rb * K_top;
   const bool use_pf_f16 = !use_det && vtq_prefill_f16 && (rb >= 64) && ensure_vtq_f16_scratch(Rk);
@@ -245,11 +264,17 @@ void Mistral5Engine::Impl::enqueue_resident_moe_routed_chunk(RankCtx& Rk, const 
     kern::launch_m5_moe_vtq_up_f16(m.vtype_up, ng_max, D_lat, lff,
                                    Rk.d_exp_ptrs_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
                                    Rk.d_z_rot_f16, Rk.d_exp_h, Rk.stream, Rk.d_exp_counts, g_ff);
-    kern::launch_m5_moe_vtq_rot_f16(Rk.d_exp_h, Rk.d_exp_h_rot_f16, cells_max, lff, true, clamp_c,
-                                    Rk.stream, Rk.d_exp_counts, cell_nb);
-    kern::launch_m5_moe_vtq_down_f16(m.vtype_down, ng_max, lff, D_lat, true,
-                                     Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
-                                     Rk.d_exp_h_rot_f16, ar_sub, Rk.stream, Rk.d_exp_counts, g_ff);
+    if (m.w_dn_neuron_major) {
+      kern::launch_m5_moe_vtq_nm_down(m.vtype_down, ng_max, lff, D_lat, clamp_c, true,
+                                      Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+                                      Rk.d_exp_h, ar_sub, Rk.stream, Rk.d_exp_counts, false, g_ff);
+    } else {
+      kern::launch_m5_moe_vtq_rot_f16(Rk.d_exp_h, Rk.d_exp_h_rot_f16, cells_max, lff, true, clamp_c,
+                                      Rk.stream, Rk.d_exp_counts, cell_nb);
+      kern::launch_m5_moe_vtq_down_f16(m.vtype_down, ng_max, lff, D_lat, true,
+                                       Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+                                       Rk.d_exp_h_rot_f16, ar_sub, Rk.stream, Rk.d_exp_counts, g_ff);
+    }
   } else {
     const void* z_act = nullptr;
     if (cfg.exact_mode) {
@@ -267,26 +292,40 @@ void Mistral5Engine::Impl::enqueue_resident_moe_routed_chunk(RankCtx& Rk, const 
     kern::launch_m5_moe_vtq_up(m.vtype_up, ng_max, D_lat, lff, cfg.exact_mode,
                                Rk.d_exp_ptrs_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
                                z_act, Rk.d_exp_h, Rk.stream, Rk.d_exp_counts, decode_fast, g_ff);
-    const void* h_act = nullptr;
-    if (cfg.exact_mode) {
-      kern::launch_m5_moe_vtq_rot_f32(Rk.d_exp_h, Rk.d_exp_h_rot, cells_max, lff, true, clamp_c,
-                                      Rk.stream, Rk.d_exp_counts, cell_nb);
-      h_act = Rk.d_exp_h_rot;
+    if (m.w_dn_neuron_major) {
+      if (use_det) {
+        kern::launch_m5_moe_vtq_nm_down(m.vtype_down, ng_max, lff, D_lat, clamp_c, false,
+                                        Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+                                        Rk.d_exp_h, Rk.d_exp_cell_out, Rk.stream, Rk.d_exp_counts, decode_fast, g_ff);
+        kern::launch_m5_moe_reduce_cells(Rk.d_exp_cell_out, Rk.d_exp_cell_row, cells_max, rb, D_lat,
+                                         ar_sub, Rk.stream, Rk.d_exp_counts);
+      } else {
+        kern::launch_m5_moe_vtq_nm_down(m.vtype_down, ng_max, lff, D_lat, clamp_c, true,
+                                        Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+                                        Rk.d_exp_h, ar_sub, Rk.stream, Rk.d_exp_counts, decode_fast, g_ff);
+      }
     } else {
-      kern::launch_m5_moe_vtq_relu2_quant_act(Rk.d_exp_h, Rk.d_exp_hq, cells_max, lff, clamp_c,
-                                              Rk.stream, Rk.d_exp_counts, cell_nb);
-      h_act = Rk.d_exp_hq;
-    }
-    if (use_det) {
-      kern::launch_m5_moe_vtq_down(m.vtype_down, ng_max, lff, D_lat, cfg.exact_mode, false,
-                                   Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
-                                   h_act, Rk.d_exp_cell_out, Rk.stream, Rk.d_exp_counts, decode_fast, g_ff);
-      kern::launch_m5_moe_reduce_cells(Rk.d_exp_cell_out, Rk.d_exp_cell_row, cells_max, rb, D_lat,
-                                       ar_sub, Rk.stream, Rk.d_exp_counts);
-    } else {
-      kern::launch_m5_moe_vtq_down(m.vtype_down, ng_max, lff, D_lat, cfg.exact_mode, true,
-                                   Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
-                                   h_act, ar_sub, Rk.stream, Rk.d_exp_counts, decode_fast, g_ff);
+      const void* h_act = nullptr;
+      if (cfg.exact_mode) {
+        kern::launch_m5_moe_vtq_rot_f32(Rk.d_exp_h, Rk.d_exp_h_rot, cells_max, lff, true, clamp_c,
+                                        Rk.stream, Rk.d_exp_counts, cell_nb);
+        h_act = Rk.d_exp_h_rot;
+      } else {
+        kern::launch_m5_moe_vtq_relu2_quant_act(Rk.d_exp_h, Rk.d_exp_hq, cells_max, lff, clamp_c,
+                                                Rk.stream, Rk.d_exp_counts, cell_nb);
+        h_act = Rk.d_exp_hq;
+      }
+      if (use_det) {
+        kern::launch_m5_moe_vtq_down(m.vtype_down, ng_max, lff, D_lat, cfg.exact_mode, false,
+                                     Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+                                     h_act, Rk.d_exp_cell_out, Rk.stream, Rk.d_exp_counts, decode_fast, g_ff);
+        kern::launch_m5_moe_reduce_cells(Rk.d_exp_cell_out, Rk.d_exp_cell_row, cells_max, rb, D_lat,
+                                         ar_sub, Rk.stream, Rk.d_exp_counts);
+      } else {
+        kern::launch_m5_moe_vtq_down(m.vtype_down, ng_max, lff, D_lat, cfg.exact_mode, true,
+                                     Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+                                     h_act, ar_sub, Rk.stream, Rk.d_exp_counts, decode_fast, g_ff);
+      }
     }
   }
   if (prof_on && r == s1_beg()) prof_end(prof.moe_vtq);
@@ -306,11 +345,17 @@ void Mistral5Engine::Impl::enqueue_resident_moe_vtq_body(RankCtx& Rk, const MoeL
     kern::launch_m5_moe_vtq_up_f16(m.vtype_up, ng_max, D_lat, lff,
                                    Rk.d_exp_ptrs_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
                                    Rk.d_z_rot_f16, Rk.d_exp_h, Rk.stream, Rk.d_exp_counts, g_ff);
-    kern::launch_m5_moe_vtq_rot_f16(Rk.d_exp_h, Rk.d_exp_h_rot_f16, cells_max, lff, true, clamp_c,
-                                    Rk.stream, Rk.d_exp_counts, cell_nb);
-    kern::launch_m5_moe_vtq_down_f16(m.vtype_down, ng_max, lff, D_lat, true,
-                                     Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
-                                     Rk.d_exp_h_rot_f16, ar_sub, Rk.stream, Rk.d_exp_counts, g_ff);
+    if (m.w_dn_neuron_major) {
+      kern::launch_m5_moe_vtq_nm_down(m.vtype_down, ng_max, lff, D_lat, clamp_c, true,
+                                      Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+                                      Rk.d_exp_h, ar_sub, Rk.stream, Rk.d_exp_counts, false, g_ff);
+    } else {
+      kern::launch_m5_moe_vtq_rot_f16(Rk.d_exp_h, Rk.d_exp_h_rot_f16, cells_max, lff, true, clamp_c,
+                                      Rk.stream, Rk.d_exp_counts, cell_nb);
+      kern::launch_m5_moe_vtq_down_f16(m.vtype_down, ng_max, lff, D_lat, true,
+                                       Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+                                       Rk.d_exp_h_rot_f16, ar_sub, Rk.stream, Rk.d_exp_counts, g_ff);
+    }
   } else {
     const void* z_act = cfg.exact_mode ? static_cast<const void*>(Rk.d_z_rot_f32)
                                        : static_cast<const void*>(Rk.d_z_xq);
@@ -318,29 +363,68 @@ void Mistral5Engine::Impl::enqueue_resident_moe_vtq_body(RankCtx& Rk, const MoeL
     kern::launch_m5_moe_vtq_up(m.vtype_up, ng_max, D_lat, lff, cfg.exact_mode,
                                Rk.d_exp_ptrs_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
                                z_act, Rk.d_exp_h, Rk.stream, Rk.d_exp_counts, decode_fast, g_ff);
-    const void* h_act = nullptr;
-    if (cfg.exact_mode) {
-      kern::launch_m5_moe_vtq_rot_f32(Rk.d_exp_h, Rk.d_exp_h_rot, cells_max, lff, true, clamp_c,
-                                      Rk.stream, Rk.d_exp_counts, cell_nb);
-      h_act = Rk.d_exp_h_rot;
+    if (m.w_dn_neuron_major) {
+      if (use_det) {
+        kern::launch_m5_moe_vtq_nm_down(m.vtype_down, ng_max, lff, D_lat, clamp_c, false,
+                                        Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+                                        Rk.d_exp_h, Rk.d_exp_cell_out, Rk.stream, Rk.d_exp_counts, decode_fast, g_ff);
+        kern::launch_m5_moe_reduce_cells(Rk.d_exp_cell_out, Rk.d_exp_cell_row, cells_max, rb, D_lat,
+                                         ar_sub, Rk.stream, Rk.d_exp_counts);
+      } else {
+        kern::launch_m5_moe_vtq_nm_down(m.vtype_down, ng_max, lff, D_lat, clamp_c, true,
+                                        Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+                                        Rk.d_exp_h, ar_sub, Rk.stream, Rk.d_exp_counts, decode_fast, g_ff);
+      }
     } else {
-      kern::launch_m5_moe_vtq_relu2_quant_act(Rk.d_exp_h, Rk.d_exp_hq, cells_max, lff, clamp_c,
-                                              Rk.stream, Rk.d_exp_counts, cell_nb);
-      h_act = Rk.d_exp_hq;
-    }
-    if (use_det) {
-      kern::launch_m5_moe_vtq_down(m.vtype_down, ng_max, lff, D_lat, cfg.exact_mode, false,
-                                   Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
-                                   h_act, Rk.d_exp_cell_out, Rk.stream, Rk.d_exp_counts, decode_fast, g_ff);
-      kern::launch_m5_moe_reduce_cells(Rk.d_exp_cell_out, Rk.d_exp_cell_row, cells_max, rb, D_lat,
-                                       ar_sub, Rk.stream, Rk.d_exp_counts);
-    } else {
-      kern::launch_m5_moe_vtq_down(m.vtype_down, ng_max, lff, D_lat, cfg.exact_mode, true,
-                                   Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
-                                   h_act, ar_sub, Rk.stream, Rk.d_exp_counts, decode_fast, g_ff);
+      const void* h_act = nullptr;
+      if (cfg.exact_mode) {
+        kern::launch_m5_moe_vtq_rot_f32(Rk.d_exp_h, Rk.d_exp_h_rot, cells_max, lff, true, clamp_c,
+                                        Rk.stream, Rk.d_exp_counts, cell_nb);
+        h_act = Rk.d_exp_h_rot;
+      } else {
+        kern::launch_m5_moe_vtq_relu2_quant_act(Rk.d_exp_h, Rk.d_exp_hq, cells_max, lff, clamp_c,
+                                                Rk.stream, Rk.d_exp_counts, cell_nb);
+        h_act = Rk.d_exp_hq;
+      }
+      if (use_det) {
+        kern::launch_m5_moe_vtq_down(m.vtype_down, ng_max, lff, D_lat, cfg.exact_mode, false,
+                                     Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+                                     h_act, Rk.d_exp_cell_out, Rk.stream, Rk.d_exp_counts, decode_fast, g_ff);
+        kern::launch_m5_moe_reduce_cells(Rk.d_exp_cell_out, Rk.d_exp_cell_row, cells_max, rb, D_lat,
+                                         ar_sub, Rk.stream, Rk.d_exp_counts);
+      } else {
+        kern::launch_m5_moe_vtq_down(m.vtype_down, ng_max, lff, D_lat, cfg.exact_mode, true,
+                                     Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+                                     h_act, ar_sub, Rk.stream, Rk.d_exp_counts, decode_fast, g_ff);
+      }
     }
   }
   (void)r;
+}
+
+
+bool Mistral5Engine::Impl::enqueue_shared_expert_concurrent(RankCtx& Rk, const MoeLayerWeights& m, int R, bool det) {
+  const bool can_fork = !det && !prof_on && (R > 0) && (R <= kLl8MaxRows) &&
+                        (m.sh_up.lora_slot < 0) && (m.sh_down.lora_slot < 0) &&
+                        (Rk.shared_stream != nullptr) && (Rk.shared_start != nullptr) &&
+                        (Rk.shared_done != nullptr) && (Rk.d_q8_x_shared != nullptr);
+  if (!can_fork) {
+    launch_linear(Rk, m.sh_up, Rk.d_x_ffn, Rk.d_ff_h, R, D, Rk.SF_l, false, det);
+    kern::launch_m5_clamped_relu2_inplace(Rk.d_ff_h, static_cast<int64_t>(R) * Rk.SF_l, clamp_c, Rk.stream);
+    launch_linear(Rk, m.sh_down, Rk.d_ff_h, Rk.d_ar_buf + static_cast<size_t>(R) * D_lat,
+                  R, Rk.SF_l, D, false, det);
+    return false;
+  }
+  VX_CK(cudaEventRecord(Rk.shared_start, Rk.stream));
+  VX_CK(cudaStreamWaitEvent(Rk.shared_stream, Rk.shared_start, 0));
+  kern::launch_m5_linear(nullptr, m.sh_up.type, m.sh_up.ptr, Rk.d_x_ffn, Rk.d_ff_h,
+                         R, Rk.SF_l, D, D, Rk.SF_l, false, false, false, Rk.d_q8_x_shared, Rk.shared_stream);
+  kern::launch_m5_clamped_relu2_inplace(Rk.d_ff_h, static_cast<int64_t>(R) * Rk.SF_l, clamp_c, Rk.shared_stream);
+  kern::launch_m5_linear(nullptr, m.sh_down.type, m.sh_down.ptr, Rk.d_ff_h,
+                         Rk.d_ar_buf + static_cast<size_t>(R) * D_lat,
+                         R, D, Rk.SF_l, Rk.SF_l, D, false, false, false, Rk.d_q8_x_shared, Rk.shared_stream);
+  VX_CK(cudaEventRecord(Rk.shared_done, Rk.shared_stream));
+  return true;
 }
 
 
@@ -350,15 +434,29 @@ void Mistral5Engine::Impl::enqueue_resident_moe_rank(int r, int R, int layer_idx
   const MoeLayerWeights& m = is_mtp ? Rk.mtp.moe : Rk.layers[static_cast<size_t>(layer_idx)].moe;
   const bool det_reduce = cfg.exact_mode || cfg.reproducible;
   const bool use_ep_aux_ring = (ep_aux && !is_mtp && use_ll8 && ep_sid >= 0);
+  const bool use_tp_route = (m.route_tp_sharded && !is_mtp && Rk.s_world > 1);
 
   if (use_ep_aux_ring) {
     // Overlap-first order for Asymmetric TP4-NVLink + EP5-Asym (CUDA Graph):
     // 1) Router + routed_down + quant_act FIRST, immediately waking PCIe aux GPU via 7.5 KB Direct-PUSH!
-    // 2) Run Shared Expert + local 100-expert VTQ while PCIe aux executes its 112-expert shard in parallel!
-    // 3) Fold PCIe aux exact FP32 z_out (0 us wait!) -> 4x NVLink LL128_BF16 AllReduce!
+    // 2) Fork Shared Expert onto Rk.shared_stream in parallel with local routed VTQ & PCIe aux MoE!
+    // 3) Fold PCIe aux exact FP32 z_out (0 us wait!) + join Shared Expert -> 4x NVLink LL128_BF16 AllReduce!
     static_assert(sizeof(kern::VtqAct128) == 36 * sizeof(uint32_t), "VtqAct128 u32 stride mismatch");
     const float* x_routed = m.shortcut_moe ? Rk.d_x_sc : Rk.d_x_ffn;
-    launch_linear(Rk, m.gate_inp, x_routed, Rk.d_router_logits, R, D, E, false, det_reduce, false);
+    if (use_tp_route) {
+      enqueue_seg_route_shard_rank(Rk, m, x_routed, R, det_reduce, Rk.stream, Rk.d_q8_x, nullptr);
+      if (sync_id >= 256) {
+        kern::launch_m5_bump_ll8_epoch(ll8_peers, Rk.s_rank, Rk.s_world, ll8_is_host,
+                                       Rk.d_ll8_epoch, ll8_stride, Rk.stream);
+        sync_id = 0;
+      }
+      const int rsid = sync_id++;
+      kern::launch_m5_ll8_allgather_route_f32(
+          ll8_peers, Rk.s_rank, Rk.s_world, ll8_is_host, Rk.d_ll8_epoch, rsid, ll8_stride,
+          Rk.d_router_logits, E, Rk.d_z_in, D_lat, R, Rk.stream);
+    } else {
+      launch_linear(Rk, m.gate_inp, x_routed, Rk.d_router_logits, R, D, E, false, det_reduce, false);
+    }
     kern::launch_m5_router_topk_bucket_resident(
         Rk.d_router_logits, m.exp_bias, R, E, K_top,
         bias_in_logits, weights_norm, routed_scale,
@@ -371,8 +469,11 @@ void Mistral5Engine::Impl::enqueue_resident_moe_rank(int r, int R, int layer_idx
         m.is_ragged ? m.d_vram_up_off : nullptr,
         m.is_ragged ? m.d_vram_dn_off : nullptr,
         m.is_ragged ? Rk.d_exp_ff_active : nullptr,
-        m.is_ragged ? Rk.d_exp_cell_nb : nullptr);
-    launch_linear(Rk, m.routed_down, x_routed, Rk.d_z_in, R, D, D_lat, false, det_reduce);
+        m.is_ragged ? Rk.d_exp_cell_nb : nullptr,
+        m.d_static_up_ptr, m.d_static_dn_ptr);
+    if (!use_tp_route) {
+      launch_linear(Rk, m.routed_down, x_routed, Rk.d_z_in, R, D, D_lat, false, det_reduce);
+    }
     kern::launch_m5_moe_vtq_quant_act(Rk.d_z_in, Rk.d_z_xq, R, D_lat, Rk.stream);
     if (Rk.owns_ep_aux_peers) {
       for (int ar = ep_aux_beg(); ar < ep_aux_end(); ++ar) {
@@ -384,10 +485,8 @@ void Mistral5Engine::Impl::enqueue_resident_moe_rank(int r, int R, int layer_idx
                                        R * K_top, R * (D_lat >> 7) * 36, Rk.stream);
       }
     }
-    // Shared Expert (hidden completely behind PCIe aux MoE!)
-    launch_linear(Rk, m.sh_up, Rk.d_x_ffn, Rk.d_ff_h, R, D, Rk.SF_l, false, det_reduce);
-    kern::launch_m5_clamped_relu2_inplace(Rk.d_ff_h, static_cast<int64_t>(R) * Rk.SF_l, clamp_c, Rk.stream);
-    launch_linear(Rk, m.sh_down, Rk.d_ff_h, Rk.d_ar_buf + static_cast<size_t>(R) * D_lat, R, Rk.SF_l, D, false, det_reduce);
+    // Shared Expert on concurrent Rk.shared_stream (overlaps with BOTH local routed VTQ and PCIe aux MoE!)
+    const bool sh_forked = enqueue_shared_expert_concurrent(Rk, m, R, det_reduce);
     // Local routed VTQ experts (also overlapped with PCIe aux MoE!)
     enqueue_resident_moe_vtq_body(Rk, m, r, 0, R, det_reduce, false);
     if (Rk.owns_ep_aux_peers) {
@@ -399,17 +498,31 @@ void Mistral5Engine::Impl::enqueue_resident_moe_rank(int r, int R, int layer_idx
                                         Rk.d_ar_buf, R * D_lat, /*pack_bf16=*/false, Rk.stream);
       }
     }
+    if (sh_forked) {
+      VX_CK(cudaStreamWaitEvent(Rk.stream, Rk.shared_done, 0));
+    }
   } else {
-    // 1. Shared Expert (writes directly to d_ar_buf + R * D_lat)
+    // 1. Shared Expert (writes directly to d_ar_buf + R * D_lat; overlaps with Routed MoE on R <= 16!)
     if (prof_on && r == s1_beg()) prof_begin();
-    launch_linear(Rk, m.sh_up, Rk.d_x_ffn, Rk.d_ff_h, R, D, Rk.SF_l, false, det_reduce);
-    kern::launch_m5_clamped_relu2_inplace(Rk.d_ff_h, static_cast<int64_t>(R) * Rk.SF_l, clamp_c, Rk.stream);
-    launch_linear(Rk, m.sh_down, Rk.d_ff_h, Rk.d_ar_buf + static_cast<size_t>(R) * D_lat, R, Rk.SF_l, D, false, det_reduce);
+    const bool sh_forked = enqueue_shared_expert_concurrent(Rk, m, R, det_reduce);
     if (prof_on && r == s1_beg()) prof_end(prof.moe_shared);
 
     // 2. Routed Experts: slice cleanly whenever R * K_top exceeds scratch capacity (fixes chunk=2048 host-sync!)
     //    and keep <= 64-row sub-batches in reproducible/exact mode (P1-09)!
-    if (det_reduce && (R > 64 || R * K_top > Rk.det_cells_cap)) {
+    if (use_tp_route && use_ll8) {
+      const float* x_routed = m.shortcut_moe ? Rk.d_x_sc : Rk.d_x_ffn;
+      enqueue_seg_route_shard_rank(Rk, m, x_routed, R, det_reduce, Rk.stream, Rk.d_q8_x, nullptr);
+      if (sync_id >= 256) {
+        kern::launch_m5_bump_ll8_epoch(ll8_peers, Rk.s_rank, Rk.s_world, ll8_is_host,
+                                       Rk.d_ll8_epoch, ll8_stride, Rk.stream);
+        sync_id = 0;
+      }
+      const int rsid = sync_id++;
+      kern::launch_m5_ll8_allgather_route_f32(
+          ll8_peers, Rk.s_rank, Rk.s_world, ll8_is_host, Rk.d_ll8_epoch, rsid, ll8_stride,
+          Rk.d_router_logits, E, Rk.d_z_in, D_lat, R, Rk.stream);
+      enqueue_resident_moe_routed_chunk(Rk, m, r, 0, R, det_reduce, /*route_ready=*/true);
+    } else if (det_reduce && (R > 64 || R * K_top > Rk.det_cells_cap)) {
       const int row_step = std::max(1, std::min(64, Rk.det_cells_cap / K_top));
       for (int r0 = 0; r0 < R; r0 += row_step) {
         const int rb = std::min(row_step, R - r0);
@@ -424,20 +537,36 @@ void Mistral5Engine::Impl::enqueue_resident_moe_rank(int r, int R, int layer_idx
     } else {
       enqueue_resident_moe_routed_chunk(Rk, m, r, 0, R, det_reduce);
     }
+    if (sh_forked) {
+      VX_CK(cudaStreamWaitEvent(Rk.stream, Rk.shared_done, 0));
+    }
   }
 
   // 3. Combined AllReduce of [z_out_partial (R*768) | u_shared_partial (R*3072)] + routed_norm + routed_up (if inline!)
   if (use_ll8) {
+    bool norm_fused = false;
     if (Rk.s_world > 1) {
       if (sync_id >= 256) {
-        kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+        kern::launch_m5_bump_ll8_epoch(ll8_peers, Rk.s_rank, Rk.s_world, ll8_is_host,
+                                       Rk.d_ll8_epoch, ll8_stride, Rk.stream);
         sync_id = 0;
       }
       const int sid = sync_id++;
-      kern::launch_m5_ll8_allreduce(ll8_peers, Rk.s_rank, Rk.s_world, ll8_is_host, Rk.d_ll8_epoch, sid, ll8_stride,
-                                    Rk.d_ar_buf, static_cast<int64_t>(R) * (D_lat + D), Rk.stream, ll8_pack_mode);
+      const M5CollectivePlan moe_plan = plan_fused_ar(M5CollectiveOp::MoeRoutedNorm, R);
+      if (moe_plan.is_fused()) {
+        kern::launch_m5_ll16_bf16_ar_moe_routed_norm(
+            ll8_peers, Rk.s_rank, Rk.s_world, moe_plan.use_ll16_bf16,
+            Rk.d_ll8_epoch, sid, ll8_stride, moe_plan.ctas_per_row,
+            Rk.d_ar_buf, m.routed_norm, rms_eps, Rk.d_z_norm, R, D_lat, D, Rk.stream);
+        norm_fused = true;
+      } else {
+        kern::launch_m5_ll8_allreduce(ll8_peers, Rk.s_rank, Rk.s_world, ll8_is_host, Rk.d_ll8_epoch, sid, ll8_stride,
+                                      Rk.d_ar_buf, static_cast<int64_t>(R) * (D_lat + D), Rk.stream, ll8_pack_mode);
+      }
     }
-    kern::launch_m5_rmsnorm(Rk.d_ar_buf, m.routed_norm, rms_eps, Rk.d_z_norm, R, D_lat, Rk.stream);
+    if (!norm_fused) {
+      kern::launch_m5_rmsnorm(Rk.d_ar_buf, m.routed_norm, rms_eps, Rk.d_z_norm, R, D_lat, Rk.stream);
+    }
     launch_linear(Rk, m.routed_up, Rk.d_z_norm, Rk.d_u_routed, R, D_lat, D, false, det_reduce);
   }
 }
@@ -459,23 +588,30 @@ void Mistral5Engine::Impl::cancel_sc_lookahead() noexcept {
   sc_la.cpu_kicked = false;
   sc_la.remote_kicked = false;
   sc_la.used_route_stream = false;
+  sc_la.used_gpu_f16_z = false;
+  sc_la.all_ranks_routed = false;
+  sc_la.remote_2slice = false;
+  sc_la.remote_z_f16_ok = false;
   sc_la.allow_promo = false;
   sc_la.layer_idx = -1;
+  sc_la.all_r_end = 0;
   sc_la.cpu_cp = -1;
   sc_la.remote_rp = -1;
+  sc_la.remote_slice_half = 0;
 }
 
 
 void Mistral5Engine::Impl::begin_sc_lookahead(int R, int layer_idx, int r_beg, int r_end) {
-  if (!sc_lookahead_enabled || det_mode() || trace_on || prof_on || ep_aux || R <= 0) return;
+  if (!sc_lookahead_enabled || det_mode() || trace_on || prof_on || R <= 0) return;
   if (r_end < 0) r_end = tp_end();
+  const int all_r_end = ep_aux ? ep_aux_end() : r_end;
   RankCtx& RL = ranks[static_cast<size_t>(r_beg)];
   const MoeLayerWeights& m0 = RL.layers[static_cast<size_t>(layer_idx)].moe;
   if (!m0.shortcut_moe) return;
-  // Skip lookahead if this layer is 100% resident on all stage ranks (takes pure GPU resident path).
+  // Skip lookahead if this layer is 100% resident on all local ranks (takes pure GPU resident path).
   bool layer_all_res = true;
   bool layer_has_remote = false;
-  for (int r = r_beg; r < r_end; ++r) {
+  for (int r = r_beg; r < all_r_end; ++r) {
     const RankCtx& Rk = ranks[static_cast<size_t>(r)];
     const MoeLayerWeights& m = Rk.layers[static_cast<size_t>(layer_idx)].moe;
     if (m.has_remote) layer_has_remote = true;
@@ -496,18 +632,53 @@ void Mistral5Engine::Impl::begin_sc_lookahead(int R, int layer_idx, int r_beg, i
   VX_CK(cudaSetDevice(RL.dev));
   const size_t z_out_bytes = static_cast<size_t>(R) * static_cast<size_t>(D_lat) * sizeof(float);
   const bool has_sc_lora = (m0.gate_inp.lora_slot >= 0 || m0.routed_down.lora_slot >= 0);
-  const bool use_route_stream = (R < 16) && !has_sc_lora;
-  if (use_route_stream) {
-    // Decode/Verify (R < 16): pure CUDA GEMV kernels on dedicated RL.route_stream (ZERO cuBLAS contention!)
+  const bool tp_route = m0.route_tp_sharded && (r_end - r_beg > 1);
+  const bool use_route_stream = !tp_route && !has_sc_lora && ((R < 16) || (RL.route_cublas.usable && !det_mode()));
+  // On 2-server All-VRAM prefill (R >= 32, !has_cpu_pool), convert z_in -> FP16 with overflow check on GPU
+  // for 2x smaller PCIe D2H and ZERO CPU FP32->FP16 conversion!
+  // Uses the session-cached `remote_aux->force_fp32_wire()` so GPU pre-conversion and EXEC wire flags never diverge.
+  const bool use_gpu_f16_z = has_remote && !has_cpu_pool && (R >= 32) &&
+                             !remote_aux->force_fp32_wire() && RL.d_z_in_f16 && RL.h_z_in_f16 &&
+                             RL.d_z_in_f16_ovf && RL.h_z_in_f16_ovf;
+  if (tp_route) {
+    // Wave 6A Rank #3: TP-4 sharded SegRoute (gate_inp + routed_down) across all NVLink ranks + exact FP32 AllGather!
+    // Materializes complete d_router_logits & d_z_in on EVERY rank so run_latent_moe skips redundant routed_down!
+    for (int r = r_beg; r < r_end; ++r) {
+      RankCtx& Rk = ranks[static_cast<size_t>(r)];
+      VX_CK(cudaSetDevice(Rk.dev));
+      const MoeLayerWeights& mr = Rk.layers[static_cast<size_t>(layer_idx)].moe;
+      enqueue_seg_route_shard_rank(Rk, mr, Rk.d_x_sc, R, false, Rk.stream, Rk.d_q8_x,
+                                   (R >= 16) ? &Rk.cublas : nullptr);
+    }
+    allgather_seg_route(r_beg, r_end, R);
+    VX_CK(cudaSetDevice(RL.dev));
+    kern::launch_m5_router_topk(RL.d_router_logits, m0.exp_bias, R, E, K_top,
+                                bias_in_logits, weights_norm, routed_scale,
+                                RL.d_top_ids, RL.d_top_w, RL.stream);
+    if (use_gpu_f16_z) {
+      VX_CK(cudaMemsetAsync(RL.d_z_in_f16_ovf, 0, sizeof(uint32_t), RL.stream));
+      kern::launch_m5_f32_to_f16_checked(RL.d_z_in, RL.d_z_in_f16, RL.d_z_in_f16_ovf,
+                                         static_cast<int64_t>(R) * D_lat, RL.stream);
+    }
+    VX_CK(cudaEventRecord(RL.router_ready, RL.stream));
+  } else if (use_route_stream) {
+    // Decode/Verify (R < 16, pure GEMV) AND Prefill (R >= 16, dedicated RL.route_cublas):
+    // runs gate_inp + router_topk + routed_down (+ f16 cast) on RL.route_stream in parallel with GDP/MQA mixer!
+    kern::CublasCtx* route_cb = (R >= 16 && RL.route_cublas.usable) ? &RL.route_cublas : nullptr;
     VX_CK(cudaEventRecord(RL.sc_ready, RL.stream));
     VX_CK(cudaStreamWaitEvent(RL.route_stream, RL.sc_ready, 0));
-    kern::launch_m5_linear(nullptr, m0.gate_inp.type, m0.gate_inp.ptr, RL.d_x_sc, RL.d_router_logits,
+    kern::launch_m5_linear(route_cb, m0.gate_inp.type, m0.gate_inp.ptr, RL.d_x_sc, RL.d_router_logits,
                            R, E, D, D, E, false, false, false, RL.d_q8_x_route, RL.route_stream);
     kern::launch_m5_router_topk(RL.d_router_logits, m0.exp_bias, R, E, K_top,
                                 bias_in_logits, weights_norm, routed_scale,
                                 RL.d_top_ids, RL.d_top_w, RL.route_stream);
-    kern::launch_m5_linear(nullptr, m0.routed_down.type, m0.routed_down.ptr, RL.d_x_sc, RL.d_z_in,
+    kern::launch_m5_linear(route_cb, m0.routed_down.type, m0.routed_down.ptr, RL.d_x_sc, RL.d_z_in,
                            R, D_lat, D, D, D_lat, false, false, false, RL.d_q8_x_route, RL.route_stream);
+    if (use_gpu_f16_z) {
+      VX_CK(cudaMemsetAsync(RL.d_z_in_f16_ovf, 0, sizeof(uint32_t), RL.route_stream));
+      kern::launch_m5_f32_to_f16_checked(RL.d_z_in, RL.d_z_in_f16, RL.d_z_in_f16_ovf,
+                                         static_cast<int64_t>(R) * D_lat, RL.route_stream);
+    }
     VX_CK(cudaEventRecord(RL.router_ready, RL.route_stream));
   } else {
     // Prefill (R >= 16) or LoRA on router/routed_down: run at head of RL.stream before mixer (zero cuBLAS/d_lora_tmp race!),
@@ -517,6 +688,11 @@ void Mistral5Engine::Impl::begin_sc_lookahead(int R, int layer_idx, int r_beg, i
                                 bias_in_logits, weights_norm, routed_scale,
                                 RL.d_top_ids, RL.d_top_w, RL.stream);
     launch_linear(RL, m0.routed_down, RL.d_x_sc, RL.d_z_in, R, D, D_lat, false, false);
+    if (use_gpu_f16_z) {
+      VX_CK(cudaMemsetAsync(RL.d_z_in_f16_ovf, 0, sizeof(uint32_t), RL.stream));
+      kern::launch_m5_f32_to_f16_checked(RL.d_z_in, RL.d_z_in_f16, RL.d_z_in_f16_ovf,
+                                         static_cast<int64_t>(R) * D_lat, RL.stream);
+    }
     VX_CK(cudaEventRecord(RL.router_ready, RL.stream));
   }
   VX_CK(cudaStreamWaitEvent(RL.copy_stream, RL.router_ready, 0));
@@ -524,20 +700,34 @@ void Mistral5Engine::Impl::begin_sc_lookahead(int R, int layer_idx, int r_beg, i
                         cudaMemcpyDeviceToHost, RL.copy_stream));
   VX_CK(cudaMemcpyAsync(RL.h_top_w, RL.d_top_w, static_cast<size_t>(R) * K_top * sizeof(float),
                         cudaMemcpyDeviceToHost, RL.copy_stream));
-  VX_CK(cudaMemcpyAsync(RL.h_cpu_z_in, RL.d_z_in, z_out_bytes, cudaMemcpyDeviceToHost, RL.copy_stream));
+  if (use_gpu_f16_z) {
+    VX_CK(cudaMemcpyAsync(RL.h_z_in_f16, RL.d_z_in_f16,
+                          static_cast<size_t>(R) * static_cast<size_t>(D_lat) * sizeof(__half),
+                          cudaMemcpyDeviceToHost, RL.copy_stream));
+    VX_CK(cudaMemcpyAsync(RL.h_z_in_f16_ovf, RL.d_z_in_f16_ovf, sizeof(uint32_t),
+                          cudaMemcpyDeviceToHost, RL.copy_stream));
+  } else {
+    VX_CK(cudaMemcpyAsync(RL.h_cpu_z_in, RL.d_z_in, z_out_bytes, cudaMemcpyDeviceToHost, RL.copy_stream));
+  }
   VX_CK(cudaEventRecord(RL.d2h_ready, RL.copy_stream));
 
   sc_la.active = true;
   sc_la.cpu_kicked = false;
   sc_la.remote_kicked = false;
   sc_la.used_route_stream = use_route_stream;
+  sc_la.used_gpu_f16_z = use_gpu_f16_z;
+  sc_la.all_ranks_routed = tp_route;
+  sc_la.remote_2slice = false;
+  sc_la.remote_z_f16_ok = false;
   sc_la.allow_promo = dynamic_cache_enabled && (R < kS3HybridMinR);
   sc_la.layer_idx = layer_idx;
   sc_la.r_beg = r_beg;
   sc_la.r_end = r_end;
+  sc_la.all_r_end = all_r_end;
   sc_la.R = R;
   sc_la.cpu_cp = -1;
   sc_la.remote_rp = -1;
+  sc_la.remote_slice_half = 0;
 }
 
 
@@ -547,11 +737,17 @@ void Mistral5Engine::Impl::kick_sc_lookahead_cpu_moe() {
   const int layer_idx = sc_la.layer_idx;
   const int r_beg = sc_la.r_beg;
   const int r_end = sc_la.r_end;
+  const int all_r_end = (sc_la.all_r_end > r_end) ? sc_la.all_r_end : r_end;
   const bool allow_promo = sc_la.allow_promo;
   RankCtx& RL = ranks[static_cast<size_t>(r_beg)];
 
   VX_CK(cudaSetDevice(RL.dev));
+  const auto hs_t0 = vx_profile_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   VX_CK(cudaEventSynchronize(RL.d2h_ready));
+  if (vx_profile_on && vxp.in_step) {
+    vxp.cur_host_sync_us +=
+        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - hs_t0).count();
+  }
 
   const int32_t* top_ids = RL.h_top_ids;
   const float* top_w = RL.h_top_w;
@@ -581,20 +777,21 @@ void Mistral5Engine::Impl::kick_sc_lookahead_cpu_moe() {
     }
   }
 
-  for (int r = r_beg; r < r_end; ++r) {
+  for (int r = r_beg; r < all_r_end; ++r) {
     reap_rank_promo(ranks[static_cast<size_t>(r)], !allow_promo);
     sc_la.rank_res_les[r].clear();
     sc_la.gpu_off_les[r].clear();
+    s3_rank_off_les[r].clear();
     sc_la.promo_cand_le[r] = -1;
     sc_la.promo_vic_slot[r] = -1;
     sc_la.promo_vic_cls[r] = -1;
   }
 
-  std::vector<int> rank_off_les[kMaxWorld];
+  auto& rank_off_les = s3_rank_off_les;
   s3_remote_groups.clear();
   s3_remote_rows.clear();
   s3_remote_w.clear();
-  for (int r = r_beg; r < r_end; ++r) {
+  for (int r = r_beg; r < all_r_end; ++r) {
     RankCtx& Rk = ranks[static_cast<size_t>(r)];
     MoeLayerWeights& m = Rk.layers[static_cast<size_t>(layer_idx)].moe;
     const bool has_cache = !m.vram_slot.empty();
@@ -718,45 +915,120 @@ void Mistral5Engine::Impl::kick_sc_lookahead_cpu_moe() {
     }
   }
 
-  // Immediately kick async 40GbE RemoteAux RPC BEFORE mixer AllReduce + Shared Expert + Local VRAM experts!
+  const bool has_cpu_pool =
+      (cpu_moe_enabled && cpu_moe != nullptr && RL.d_cpu_z_out != nullptr && RL.h_cpu_z_in != nullptr);
+
+  // Immediately kick async 40GbE/RoCEv2 RemoteAux RPC BEFORE mixer AllReduce + Shared Expert + Local VRAM experts!
   if (!s3_remote_groups.empty()) {
     if (!remote_aux_active || !remote_aux || !remote_aux->is_ready()) {
       const std::string detail = (remote_aux && !remote_aux->last_error().empty()) ? remote_aux->last_error() : "disconnected";
       fail_device(-1, "mistral5: remote-aux session unavailable during lookahead at layer {}: {}", layer_idx, detail);
     }
-    const int rp = RL.remote_out_parity;
-    RL.remote_out_parity ^= 1;
-    if (RL.remote_h2d_inflight[rp]) {
-      VX_CK(cudaSetDevice(RL.dev));
-      VX_CK(cudaEventSynchronize(RL.remote_h2d_done[rp]));
-      RL.remote_h2d_inflight[rp] = false;
+    const uint16_t* z_f16_ptr = nullptr;
+    if (sc_la.used_gpu_f16_z) {
+      if (*RL.h_z_in_f16_ovf == 0u) {
+        z_f16_ptr = RL.h_z_in_f16;
+      } else {
+        VX_CK(cudaSetDevice(RL.dev));
+        VX_CK(cudaMemcpy(RL.h_cpu_z_in, RL.d_z_in,
+                         static_cast<size_t>(R) * static_cast<size_t>(D_lat) * sizeof(float),
+                         cudaMemcpyDeviceToHost));
+      }
     }
-    const bool use_pf_f16 = vtq_prefill_f16 && (R >= 64);
-    sc_la.remote_rp = rp;
-    sc_la.remote_kicked = true;
-    remote_aux->dispatch_async(layer_idx, R, D_lat, RL.h_cpu_z_in,
-                               s3_remote_groups.data(), static_cast<int>(s3_remote_groups.size()),
-                               s3_remote_rows.data(), s3_remote_w.data(), static_cast<int>(s3_remote_rows.size()),
-                               /*exact_mode=*/false, /*det_reduce=*/false, use_pf_f16,
-                               RL.h_remote_z_out[rp]);
+    // Wave 6B Rank #8: Async 2-Slice RemoteAux pipelining for large prefill chunks (R >= 768, e.g. 1024 -> 2x512).
+    const bool do_2slice = prefill_2slice_enabled && remote_all_vram_2server && !has_cpu_pool && (R >= 768);
+    if (do_2slice) {
+      const int half = R / 2;
+      sc_la.s3_remote_groups_s0.clear();
+      sc_la.s3_remote_rows_s0.clear();
+      sc_la.s3_remote_w_s0.clear();
+      sc_la.s3_remote_groups_s1.clear();
+      sc_la.s3_remote_rows_s1.clear();
+      sc_la.s3_remote_w_s1.clear();
+      for (const auto& gd : s3_remote_groups) {
+        const int32_t off0 = static_cast<int32_t>(sc_la.s3_remote_rows_s0.size());
+        const int32_t off1 = static_cast<int32_t>(sc_la.s3_remote_rows_s1.size());
+        int cnt0 = 0, cnt1 = 0;
+        for (int i = 0; i < gd.n_cells; ++i) {
+          const int32_t rw = s3_remote_rows[static_cast<size_t>(gd.cell_off + i)];
+          const float ww = s3_remote_w[static_cast<size_t>(gd.cell_off + i)];
+          if (rw < half) {
+            sc_la.s3_remote_rows_s0.push_back(rw);
+            sc_la.s3_remote_w_s0.push_back(ww);
+            ++cnt0;
+          } else {
+            sc_la.s3_remote_rows_s1.push_back(rw - half);
+            sc_la.s3_remote_w_s1.push_back(ww);
+            ++cnt1;
+          }
+        }
+        if (cnt0 > 0) sc_la.s3_remote_groups_s0.push_back({gd.expert, off0, cnt0, 0});
+        if (cnt1 > 0) sc_la.s3_remote_groups_s1.push_back({gd.expert, off1, cnt1, 0});
+      }
+      sc_la.remote_2slice = true;
+      sc_la.remote_slice_half = half;
+      sc_la.remote_z_f16_ok = (z_f16_ptr != nullptr);
+      if (!sc_la.s3_remote_groups_s0.empty()) {
+        const int rp = RL.remote_out_parity;
+        RL.remote_out_parity ^= 1;
+        if (RL.remote_h2d_inflight[rp]) {
+          VX_CK(cudaSetDevice(RL.dev));
+          const auto hs_t0 = vx_profile_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+          VX_CK(cudaEventSynchronize(RL.remote_h2d_done[rp]));
+          if (vx_profile_on && vxp.in_step) {
+            vxp.cur_host_sync_us +=
+                std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - hs_t0).count();
+          }
+          RL.remote_h2d_inflight[rp] = false;
+        }
+        const bool use_pf_f16 = vtq_prefill_f16 && (half >= 64);
+        sc_la.remote_rp = rp;
+        sc_la.remote_kicked = true;
+        remote_aux->dispatch_async(layer_idx, half, D_lat, RL.h_cpu_z_in,
+                                   sc_la.s3_remote_groups_s0.data(), static_cast<int>(sc_la.s3_remote_groups_s0.size()),
+                                   sc_la.s3_remote_rows_s0.data(), sc_la.s3_remote_w_s0.data(),
+                                   static_cast<int>(sc_la.s3_remote_rows_s0.size()),
+                                   /*exact_mode=*/false, /*det_reduce=*/false, use_pf_f16,
+                                   RL.h_remote_z_out[rp], z_f16_ptr);
+      }
+    } else {
+      const int rp = RL.remote_out_parity;
+      RL.remote_out_parity ^= 1;
+      if (RL.remote_h2d_inflight[rp]) {
+        VX_CK(cudaSetDevice(RL.dev));
+        const auto hs_t0 = vx_profile_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        VX_CK(cudaEventSynchronize(RL.remote_h2d_done[rp]));
+        if (vx_profile_on && vxp.in_step) {
+          vxp.cur_host_sync_us +=
+              std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - hs_t0).count();
+        }
+        RL.remote_h2d_inflight[rp] = false;
+      }
+      const bool use_pf_f16 = vtq_prefill_f16 && (R >= 64);
+      sc_la.remote_rp = rp;
+      sc_la.remote_kicked = true;
+      remote_aux->dispatch_async(layer_idx, R, D_lat, RL.h_cpu_z_in,
+                                 s3_remote_groups.data(), static_cast<int>(s3_remote_groups.size()),
+                                 s3_remote_rows.data(), s3_remote_w.data(), static_cast<int>(s3_remote_rows.size()),
+                                 /*exact_mode=*/false, /*det_reduce=*/false, use_pf_f16,
+                                 RL.h_remote_z_out[rp], z_f16_ptr);
+    }
   }
 
-  const bool has_cpu_pool =
-      (cpu_moe_enabled && cpu_moe != nullptr && RL.d_cpu_z_out != nullptr && RL.h_cpu_z_in != nullptr);
   s3_cpu_tasks.clear();
   if (!has_cpu_pool) {
-    for (int r = r_beg; r < r_end; ++r) {
+    for (int r = r_beg; r < all_r_end; ++r) {
       sc_la.gpu_off_les[r] = std::move(rank_off_les[r]);
     }
   } else if (R < kS3HybridMinR) {
-    for (int r = r_beg; r < r_end; ++r) {
+    for (int r = r_beg; r < all_r_end; ++r) {
       const MoeLayerWeights& m = ranks[static_cast<size_t>(r)].layers[static_cast<size_t>(layer_idx)].moe;
       for (int le : rank_off_les[r]) {
         const int ge = m.e0 + le;
         const int b = s3_e_off[static_cast<size_t>(ge)];
         const int cnt = s3_e_cnt[static_cast<size_t>(ge)];
         const int ffe = m.exp_ff_loc(le);
-        s3_cpu_tasks.push_back({m.host_up_raw(le), m.host_down_raw(le), m.vtype_up, m.vtype_down, b, b + cnt, ffe});
+        s3_cpu_tasks.push_back({m.host_up_raw(le), m.host_down_raw(le), m.vtype_up, m.vtype_down, b, b + cnt, ffe, m.w_dn_neuron_major});
         st.expert_misses += 1;
         st.expert_miss_bytes += static_cast<uint64_t>(m.exp_pair_bytes_loc(le));
       }
@@ -768,7 +1040,7 @@ void Mistral5Engine::Impl::kick_sc_lookahead_cpu_moe() {
     };
     std::vector<MissItem> all_miss;
     int64_t tot_blks = 0;
-    for (int r = r_beg; r < r_end; ++r) {
+    for (int r = r_beg; r < all_r_end; ++r) {
       const MoeLayerWeights& m = ranks[static_cast<size_t>(r)].layers[static_cast<size_t>(layer_idx)].moe;
       for (int le : rank_off_les[r]) {
         const int ge = m.e0 + le;
@@ -816,7 +1088,7 @@ void Mistral5Engine::Impl::kick_sc_lookahead_cpu_moe() {
       const auto& it = all_miss[static_cast<size_t>(i)];
       const MoeLayerWeights& m = ranks[static_cast<size_t>(it.r)].layers[static_cast<size_t>(layer_idx)].moe;
       const int b = s3_e_off[static_cast<size_t>(it.ge)];
-      s3_cpu_tasks.push_back({m.host_up_raw(it.le), m.host_down_raw(it.le), m.vtype_up, m.vtype_down, b, b + it.cnt, it.ff});
+      s3_cpu_tasks.push_back({m.host_up_raw(it.le), m.host_down_raw(it.le), m.vtype_up, m.vtype_down, b, b + it.cnt, it.ff, m.w_dn_neuron_major});
       st.expert_misses += 1;
       st.expert_miss_bytes += static_cast<uint64_t>(m.exp_pair_bytes_loc(it.le));
     }
@@ -889,6 +1161,9 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
   }
   if (layer_all_res) {
     st.expert_cells += static_cast<uint64_t>(R) * K_top;
+    if (!is_mtp && vx_profile_on && vxp.in_step) {
+      vxp_rec_beg(layer_idx, VxpGpuSlot::LocalMoE);
+    }
     if (use_ep_aux) {
       // Async Parallel Prefill / Exact / Reproducible Path for Asymmetric TP(N)-NVLink + EP(N+K)-Asym:
       // Each NVLink owner rank (e.g. R0->Aux0, R1->Aux1 on 4+2) computes router + routed_down + z_act FIRST,
@@ -921,8 +1196,7 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
             aux_pf_f16 = ensure_vtq_f16_scratch(ranks[static_cast<size_t>(ar)]);
           }
         }
-        const bool aux_out_f16 = !det_reduce && (rb >= 64);
-        const bool use_2slice_pipe = (all_aux_p2p && aux_pf_f16 && aux_out_f16 && rb >= 256);
+        const bool use_2slice_pipe = (all_aux_p2p && aux_pf_f16 && !det_reduce && rb >= 256);
 
         if (use_2slice_pipe) {
           // 2-Slice Async P2P Prefill Pipeline across all K PCIe aux GPUs in parallel!
@@ -931,24 +1205,43 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
           const size_t ids0_b = static_cast<size_t>(half) * K_top * sizeof(int32_t);
           const size_t w0_b = static_cast<size_t>(half) * K_top * sizeof(float);
           const size_t z0_b = static_cast<size_t>(half) * static_cast<size_t>(D_lat) * sizeof(__half);
+          const size_t out0_b = static_cast<size_t>(half) * static_cast<size_t>(D_lat) * sizeof(float);
           const size_t ids1_b = static_cast<size_t>(rem) * K_top * sizeof(int32_t);
           const size_t w1_b = static_cast<size_t>(rem) * K_top * sizeof(float);
           const size_t z1_b = static_cast<size_t>(rem) * static_cast<size_t>(D_lat) * sizeof(__half);
+          const size_t out1_b = static_cast<size_t>(rem) * static_cast<size_t>(D_lat) * sizeof(float);
 
+          const bool res_tp_route = ranks[static_cast<size_t>(r_beg)].layers[static_cast<size_t>(layer_idx)].moe.route_tp_sharded &&
+                                    (r_end - r_beg > 1);
           // Slice 0 on all NVLink owner ranks -> immediate parallel P2P kick to all K aux GPUs!
+          if (res_tp_route) {
+            for (int r = r_beg; r < r_end; ++r) {
+              RankCtx& Rk = ranks[static_cast<size_t>(r)];
+              VX_CK(cudaSetDevice(Rk.dev));
+              const MoeLayerWeights& m_r = Rk.layers[static_cast<size_t>(layer_idx)].moe;
+              const float* x_sc_sub = (m_r.shortcut_moe ? Rk.d_x_sc : Rk.d_x_ffn) + static_cast<size_t>(r0) * D;
+              enqueue_seg_route_shard_rank(Rk, m_r, x_sc_sub, half, false, Rk.stream, Rk.d_q8_x, &Rk.cublas);
+            }
+            allgather_seg_route(r_beg, r_end, half);
+          }
           for (int r = r_beg; r < r_end; ++r) {
             RankCtx& RO = ranks[static_cast<size_t>(r)];
-            if (!RO.owns_ep_aux_peers) continue;
+            if (!res_tp_route && !RO.owns_ep_aux_peers) continue;
             const MoeLayerWeights& m_o = RO.layers[static_cast<size_t>(layer_idx)].moe;
             const float* x_sc_sub = (m_o.shortcut_moe ? RO.d_x_sc : RO.d_x_ffn) + static_cast<size_t>(r0) * D;
             VX_CK(cudaSetDevice(RO.dev));
             if (prof_on && r == s1_beg()) prof_begin();
-            launch_linear(RO, m_o.gate_inp, x_sc_sub, RO.d_router_logits, half, D, E, false, false, false);
+            if (!res_tp_route) {
+              launch_linear(RO, m_o.gate_inp, x_sc_sub, RO.d_router_logits, half, D, E, false, false, false);
+            }
             kern::launch_m5_router_topk(RO.d_router_logits, m_o.exp_bias, half, E, K_top,
                                         bias_in_logits, weights_norm, routed_scale,
                                         RO.d_top_ids, RO.d_top_w, RO.stream);
-            launch_linear(RO, m_o.routed_down, x_sc_sub, RO.d_z_in, half, D, D_lat, false, false);
+            if (!res_tp_route) {
+              launch_linear(RO, m_o.routed_down, x_sc_sub, RO.d_z_in, half, D, D_lat, false, false);
+            }
             kern::launch_m5_moe_vtq_rot_f16(RO.d_z_in, RO.d_z_rot_f16, half, D_lat, false, 0.0f, RO.stream);
+            if (!RO.owns_ep_aux_peers) continue;
             VX_CK(cudaEventRecord(RO.router_ready, RO.stream));
             VX_CK(cudaStreamWaitEvent(RO.copy_stream, RO.router_ready, 0));
             for (int ar = ep_aux_beg(); ar < ep_aux_end(); ++ar) {
@@ -962,20 +1255,35 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
           }
 
           // Slice 1 on all NVLink owner ranks (overlapped with Slice 0 P2P!)
+          if (res_tp_route) {
+            for (int r = r_beg; r < r_end; ++r) {
+              RankCtx& Rk = ranks[static_cast<size_t>(r)];
+              VX_CK(cudaSetDevice(Rk.dev));
+              const MoeLayerWeights& m_r = Rk.layers[static_cast<size_t>(layer_idx)].moe;
+              const float* x_sc_s1 = (m_r.shortcut_moe ? Rk.d_x_sc : Rk.d_x_ffn) + static_cast<size_t>(r0 + half) * D;
+              enqueue_seg_route_shard_rank(Rk, m_r, x_sc_s1, rem, false, Rk.stream, Rk.d_q8_x, &Rk.cublas);
+            }
+            allgather_seg_route(r_beg, r_end, rem);
+          }
           for (int r = r_beg; r < r_end; ++r) {
             RankCtx& RO = ranks[static_cast<size_t>(r)];
-            if (!RO.owns_ep_aux_peers) continue;
+            if (!res_tp_route && !RO.owns_ep_aux_peers) continue;
             const MoeLayerWeights& m_o = RO.layers[static_cast<size_t>(layer_idx)].moe;
             const float* x_sc_s1 = (m_o.shortcut_moe ? RO.d_x_sc : RO.d_x_ffn) + static_cast<size_t>(r0 + half) * D;
             VX_CK(cudaSetDevice(RO.dev));
-            launch_linear(RO, m_o.gate_inp, x_sc_s1, RO.d_router_logits, rem, D, E, false, false, false);
+            if (!res_tp_route) {
+              launch_linear(RO, m_o.gate_inp, x_sc_s1, RO.d_router_logits, rem, D, E, false, false, false);
+            }
             kern::launch_m5_router_topk(RO.d_router_logits, m_o.exp_bias, rem, E, K_top,
                                         bias_in_logits, weights_norm, routed_scale,
                                         RO.d_top_ids + static_cast<size_t>(half) * K_top,
                                         RO.d_top_w + static_cast<size_t>(half) * K_top, RO.stream);
-            launch_linear(RO, m_o.routed_down, x_sc_s1, RO.d_z_in, rem, D, D_lat, false, false);
+            if (!res_tp_route) {
+              launch_linear(RO, m_o.routed_down, x_sc_s1, RO.d_z_in, rem, D, D_lat, false, false);
+            }
             kern::launch_m5_moe_vtq_rot_f16(RO.d_z_in, RO.d_z_rot_f16 + static_cast<size_t>(half) * D_lat,
                                             rem, D_lat, false, 0.0f, RO.stream);
+            if (!RO.owns_ep_aux_peers) continue;
             VX_CK(cudaEventRecord(RO.ep_in_ready2, RO.stream));
             if (prof_on && r == s1_beg()) prof_end(prof.moe_route);
             VX_CK(cudaStreamWaitEvent(RO.copy_stream, RO.ep_in_ready2, 0));
@@ -1002,6 +1310,7 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
             const int32_t* aux_cell_nb = m_aux.is_ragged ? RA.d_exp_cell_nb : nullptr;
             VX_CK(cudaSetDevice(RA.dev));
             VX_CK(cudaStreamWaitEvent(RA.stream, RA.ep_owner_in_done, 0));
+            if (!is_mtp && r0 == 0 && vx_profile_on && vxp.in_step) vxp_rec_beg_aux_rank(layer_idx, ar);
             VX_CK(cudaMemsetAsync(RA.d_ar_buf, 0, static_cast<size_t>(half) * static_cast<size_t>(D_lat) * sizeof(float), RA.stream));
             if (aux_ff > 0) {
               kern::launch_m5_moe_bucket_resident(
@@ -1018,16 +1327,22 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
               kern::launch_m5_moe_vtq_up_f16(m_aux.vtype_up, ng0, D_lat, aux_ff,
                                              RA.d_exp_ptrs_up, RA.d_exp_starts, RA.d_exp_cell_row,
                                              RA.d_z_rot_f16, RA.d_exp_h, RA.stream, RA.d_exp_counts, aux_g_ff);
-              kern::launch_m5_moe_vtq_rot_f16(RA.d_exp_h, RA.d_exp_h_rot_f16, half * K_top, aux_ff, true, clamp_c,
-                                              RA.stream, RA.d_exp_counts, aux_cell_nb);
-              kern::launch_m5_moe_vtq_down_f16(m_aux.vtype_down, ng0, aux_ff, D_lat, true,
-                                               RA.d_exp_ptrs_down, RA.d_exp_starts, RA.d_exp_cell_row, RA.d_exp_cell_w,
-                                               RA.d_exp_h_rot_f16, RA.d_ar_buf, RA.stream, RA.d_exp_counts, aux_g_ff);
+              if (m_aux.w_dn_neuron_major) {
+                kern::launch_m5_moe_vtq_nm_down(m_aux.vtype_down, ng0, aux_ff, D_lat, clamp_c, true,
+                                                RA.d_exp_ptrs_down, RA.d_exp_starts, RA.d_exp_cell_row, RA.d_exp_cell_w,
+                                                RA.d_exp_h, RA.d_ar_buf, RA.stream, RA.d_exp_counts, false, aux_g_ff);
+              } else {
+                kern::launch_m5_moe_vtq_rot_f16(RA.d_exp_h, RA.d_exp_h_rot_f16, half * K_top, aux_ff, true, clamp_c,
+                                                RA.stream, RA.d_exp_counts, aux_cell_nb);
+                kern::launch_m5_moe_vtq_down_f16(m_aux.vtype_down, ng0, aux_ff, D_lat, true,
+                                                 RA.d_exp_ptrs_down, RA.d_exp_starts, RA.d_exp_cell_row, RA.d_exp_cell_w,
+                                                 RA.d_exp_h_rot_f16, RA.d_ar_buf, RA.stream, RA.d_exp_counts, aux_g_ff);
+              }
             }
-            kern::launch_m5_f32_to_f16(RA.d_ar_buf, RA.d_ar_f16[0], static_cast<int64_t>(half) * D_lat, RA.stream);
+            // Keep PCIe aux partial sums in exact FP32 to prevent FP16 >65504 overflow/Inf before cross-GPU summation.
             VX_CK(cudaEventRecord(RA.compute_done, RA.stream));
             VX_CK(cudaStreamWaitEvent(RA.copy_stream, RA.compute_done, 0));
-            VX_CK(cudaMemcpyPeerAsync(RA.d_ep_out_f16, RO.dev, RA.d_ar_f16[0], RA.dev, z0_b, RA.copy_stream));
+            VX_CK(cudaMemcpyPeerAsync(RA.d_ep_out_f32, RO.dev, RA.d_ar_buf, RA.dev, out0_b, RA.copy_stream));
             VX_CK(cudaEventRecord(RA.ep_out_done, RA.copy_stream));
 
             VX_CK(cudaStreamWaitEvent(RA.stream, RA.ep_owner_in_done2, 0));
@@ -1050,18 +1365,22 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
                                              RA.d_exp_ptrs_up, RA.d_exp_starts, RA.d_exp_cell_row,
                                              RA.d_z_rot_f16 + static_cast<size_t>(half) * D_lat,
                                              RA.d_exp_h, RA.stream, RA.d_exp_counts, aux_g_ff);
-              kern::launch_m5_moe_vtq_rot_f16(RA.d_exp_h, RA.d_exp_h_rot_f16, rem * K_top, aux_ff, true, clamp_c,
-                                              RA.stream, RA.d_exp_counts, aux_cell_nb);
-              kern::launch_m5_moe_vtq_down_f16(m_aux.vtype_down, ng1, aux_ff, D_lat, true,
-                                               RA.d_exp_ptrs_down, RA.d_exp_starts, RA.d_exp_cell_row, RA.d_exp_cell_w,
-                                               RA.d_exp_h_rot_f16, RA.d_ar_buf + static_cast<size_t>(half) * D_lat,
-                                               RA.stream, RA.d_exp_counts, aux_g_ff);
+              if (m_aux.w_dn_neuron_major) {
+                kern::launch_m5_moe_vtq_nm_down(m_aux.vtype_down, ng1, aux_ff, D_lat, clamp_c, true,
+                                                RA.d_exp_ptrs_down, RA.d_exp_starts, RA.d_exp_cell_row, RA.d_exp_cell_w,
+                                                RA.d_exp_h, RA.d_ar_buf + static_cast<size_t>(half) * D_lat,
+                                                RA.stream, RA.d_exp_counts, false, aux_g_ff);
+              } else {
+                kern::launch_m5_moe_vtq_rot_f16(RA.d_exp_h, RA.d_exp_h_rot_f16, rem * K_top, aux_ff, true, clamp_c,
+                                                RA.stream, RA.d_exp_counts, aux_cell_nb);
+                kern::launch_m5_moe_vtq_down_f16(m_aux.vtype_down, ng1, aux_ff, D_lat, true,
+                                                 RA.d_exp_ptrs_down, RA.d_exp_starts, RA.d_exp_cell_row, RA.d_exp_cell_w,
+                                                 RA.d_exp_h_rot_f16, RA.d_ar_buf + static_cast<size_t>(half) * D_lat,
+                                                 RA.stream, RA.d_exp_counts, aux_g_ff);
+              }
             }
-            kern::launch_m5_f32_to_f16(RA.d_ar_buf + static_cast<size_t>(half) * D_lat,
-                                       RA.d_ar_f16[0] + static_cast<size_t>(half) * D_lat,
-                                       static_cast<int64_t>(rem) * D_lat, RA.stream);
-            VX_CK(cudaMemcpyPeerAsync(RA.d_ep_out_f16 + static_cast<size_t>(half) * D_lat, RO.dev,
-                                      RA.d_ar_f16[0] + static_cast<size_t>(half) * D_lat, RA.dev, z1_b, RA.stream));
+            VX_CK(cudaMemcpyPeerAsync(RA.d_ep_out_f32 + static_cast<size_t>(half) * D_lat, RO.dev,
+                                      RA.d_ar_buf + static_cast<size_t>(half) * D_lat, RA.dev, out1_b, RA.stream));
             VX_CK(cudaEventRecord(RA.ep_out_done2, RA.stream));
           }
 
@@ -1082,7 +1401,7 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
             RankCtx& Rk = ranks[static_cast<size_t>(r)];
             VX_CK(cudaSetDevice(Rk.dev));
             const MoeLayerWeights& m = Rk.layers[static_cast<size_t>(layer_idx)].moe;
-            if (Rk.owns_ep_aux_peers) {
+            if (Rk.owns_ep_aux_peers || res_tp_route) {
               float* ar_sub = Rk.d_ar_buf + static_cast<size_t>(r0) * D_lat;
               if (prof_on && r == s1_beg()) prof_begin();
               VX_CK(cudaMemsetAsync(ar_sub, 0, static_cast<size_t>(rb) * static_cast<size_t>(D_lat) * sizeof(float), Rk.stream));
@@ -1112,7 +1431,7 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
             VX_CK(cudaSetDevice(RO.dev));
             VX_CK(cudaStreamWaitEvent(RO.stream, RA.ep_out_done, 0));
             VX_CK(cudaStreamWaitEvent(RO.stream, RA.ep_out_done2, 0));
-            kern::launch_m5_add_f16_inplace(ar_sub, RA.d_ep_out_f16, static_cast<int64_t>(rb) * D_lat, RO.stream);
+            kern::launch_m5_add_inplace(ar_sub, RA.d_ep_out_f32, static_cast<int64_t>(rb) * D_lat, RO.stream);
           }
           continue;
         }
@@ -1126,6 +1445,18 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
                                : (cfg.exact_mode
                                       ? (static_cast<size_t>(rb) * static_cast<size_t>(D_lat) * sizeof(float))
                                       : (static_cast<size_t>(rb) * static_cast<size_t>(D_lat >> 7) * sizeof(kern::VtqAct128)));
+        const bool phase_tp_route = ranks[static_cast<size_t>(r_beg)].layers[static_cast<size_t>(layer_idx)].moe.route_tp_sharded &&
+                                    (r_end - r_beg > 1);
+        if (phase_tp_route) {
+          for (int r = r_beg; r < r_end; ++r) {
+            RankCtx& Rk = ranks[static_cast<size_t>(r)];
+            VX_CK(cudaSetDevice(Rk.dev));
+            const MoeLayerWeights& m_r = Rk.layers[static_cast<size_t>(layer_idx)].moe;
+            const float* x_sc_sub = (m_r.shortcut_moe ? Rk.d_x_sc : Rk.d_x_ffn) + static_cast<size_t>(r0) * D;
+            enqueue_seg_route_shard_rank(Rk, m_r, x_sc_sub, rb, det_reduce, Rk.stream, Rk.d_q8_x, &Rk.cublas);
+          }
+          allgather_seg_route(r_beg, r_end, rb);
+        }
         for (int r = r_beg; r < r_end; ++r) {
           RankCtx& RO = ranks[static_cast<size_t>(r)];
           if (!RO.owns_ep_aux_peers) continue;
@@ -1134,7 +1465,9 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
           float* ar_sub = RO.d_ar_buf + static_cast<size_t>(r0) * D_lat;
           VX_CK(cudaSetDevice(RO.dev));
           if (prof_on && r == s1_beg()) prof_begin();
-          launch_linear(RO, m_o.gate_inp, x_sc_sub, RO.d_router_logits, rb, D, E, false, det_reduce, false);
+          if (!phase_tp_route) {
+            launch_linear(RO, m_o.gate_inp, x_sc_sub, RO.d_router_logits, rb, D, E, false, det_reduce, false);
+          }
           kern::launch_m5_router_topk_bucket_resident(
               RO.d_router_logits, m_o.exp_bias, rb, E, K_top,
               bias_in_logits, weights_norm, routed_scale,
@@ -1149,7 +1482,9 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
               m_o.is_ragged ? RO.d_exp_ff_active : nullptr,
               m_o.is_ragged ? RO.d_exp_cell_nb : nullptr);
           if (prof_on && r == s1_beg()) prof_end(prof.moe_route);
-          launch_linear(RO, m_o.routed_down, x_sc_sub, RO.d_z_in, rb, D, D_lat, false, det_reduce);
+          if (!phase_tp_route) {
+            launch_linear(RO, m_o.routed_down, x_sc_sub, RO.d_z_in, rb, D, D_lat, false, det_reduce);
+          }
           if (aux_pf_f16) {
             kern::launch_m5_moe_vtq_rot_f16(RO.d_z_in, RO.d_z_rot_f16, rb, D_lat, false, 0.0f, RO.stream);
           } else if (cfg.exact_mode) {
@@ -1196,6 +1531,7 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
           const MoeLayerWeights& m_aux = RA.layers[static_cast<size_t>(layer_idx)].moe;
           VX_CK(cudaSetDevice(RA.dev));
           VX_CK(cudaStreamWaitEvent(RA.stream, RA.ep_aux_p2p ? RA.ep_owner_in_done : RA.ep_in_done, 0));
+          if (!is_mtp && r0 == 0 && vx_profile_on && vxp.in_step) vxp_rec_beg_aux_rank(layer_idx, ar);
           VX_CK(cudaMemsetAsync(RA.d_ar_buf, 0, static_cast<size_t>(rb) * static_cast<size_t>(D_lat) * sizeof(float), RA.stream));
           if (m_aux.layer_max_ff > 0) {
             kern::launch_m5_moe_bucket_resident(
@@ -1210,33 +1546,18 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
                 m_aux.is_ragged ? RA.d_exp_cell_nb : nullptr);
             enqueue_resident_moe_vtq_body(RA, m_aux, ar, 0, rb, det_reduce, aux_pf_f16);
           }
-          if (aux_out_f16) {
-            const size_t out_b = static_cast<size_t>(rb) * static_cast<size_t>(D_lat) * sizeof(__half);
-            kern::launch_m5_f32_to_f16(RA.d_ar_buf, RA.d_ar_f16[0], static_cast<int64_t>(rb) * D_lat, RA.stream);
-            if (RA.ep_aux_p2p) {
-              VX_CK(cudaMemcpyPeerAsync(RA.d_ep_out_f16, RO.dev, RA.d_ar_f16[0], RA.dev, out_b, RA.stream));
-              VX_CK(cudaEventRecord(RA.ep_out_done, RA.stream));
-            } else {
-              VX_CK(cudaMemcpyAsync(RA.h_ep_z_out, RA.d_ar_f16[0], out_b, cudaMemcpyDeviceToHost, RA.stream));
-              VX_CK(cudaEventRecord(RA.ep_out_done, RA.stream));
-              VX_CK(cudaSetDevice(RO.dev));
-              VX_CK(cudaStreamWaitEvent(RO.copy_stream, RA.ep_out_done, 0));
-              VX_CK(cudaMemcpyAsync(RA.d_ep_out_f16, RA.h_ep_z_out, out_b, cudaMemcpyHostToDevice, RO.copy_stream));
-              VX_CK(cudaEventRecord(RA.ep_owner_out_done, RO.copy_stream));
-            }
+          // Keep PCIe aux partial-sum transfer in exact FP32 (zero overflow risk, zero host sync).
+          const size_t out_b = static_cast<size_t>(rb) * static_cast<size_t>(D_lat) * sizeof(float);
+          if (RA.ep_aux_p2p) {
+            VX_CK(cudaMemcpyPeerAsync(RA.d_ep_out_f32, RO.dev, RA.d_ar_buf, RA.dev, out_b, RA.stream));
+            VX_CK(cudaEventRecord(RA.ep_out_done, RA.stream));
           } else {
-            const size_t out_b = static_cast<size_t>(rb) * static_cast<size_t>(D_lat) * sizeof(float);
-            if (RA.ep_aux_p2p) {
-              VX_CK(cudaMemcpyPeerAsync(RA.d_ep_out_f32, RO.dev, RA.d_ar_buf, RA.dev, out_b, RA.stream));
-              VX_CK(cudaEventRecord(RA.ep_out_done, RA.stream));
-            } else {
-              VX_CK(cudaMemcpyAsync(RA.h_ep_z_out, RA.d_ar_buf, out_b, cudaMemcpyDeviceToHost, RA.stream));
-              VX_CK(cudaEventRecord(RA.ep_out_done, RA.stream));
-              VX_CK(cudaSetDevice(RO.dev));
-              VX_CK(cudaStreamWaitEvent(RO.copy_stream, RA.ep_out_done, 0));
-              VX_CK(cudaMemcpyAsync(RA.d_ep_out_f32, RA.h_ep_z_out, out_b, cudaMemcpyHostToDevice, RO.copy_stream));
-              VX_CK(cudaEventRecord(RA.ep_owner_out_done, RO.copy_stream));
-            }
+            VX_CK(cudaMemcpyAsync(RA.h_ep_z_out, RA.d_ar_buf, out_b, cudaMemcpyDeviceToHost, RA.stream));
+            VX_CK(cudaEventRecord(RA.ep_out_done, RA.stream));
+            VX_CK(cudaSetDevice(RO.dev));
+            VX_CK(cudaStreamWaitEvent(RO.copy_stream, RA.ep_out_done, 0));
+            VX_CK(cudaMemcpyAsync(RA.d_ep_out_f32, RA.h_ep_z_out, out_b, cudaMemcpyHostToDevice, RO.copy_stream));
+            VX_CK(cudaEventRecord(RA.ep_owner_out_done, RO.copy_stream));
           }
         }
 
@@ -1262,7 +1583,7 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
             enqueue_resident_moe_vtq_body(Rk, m, r, r0, rb, det_reduce, aux_pf_f16);
             if (prof_on && r == s1_beg()) prof_end(prof.moe_vtq);
           } else {
-            enqueue_resident_moe_routed_chunk(Rk, m, r, r0, rb, det_reduce);
+            enqueue_resident_moe_routed_chunk(Rk, m, r, r0, rb, det_reduce, phase_tp_route);
           }
         }
 
@@ -1273,43 +1594,82 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
           float* ar_sub = RO.d_ar_buf + static_cast<size_t>(r0) * D_lat;
           VX_CK(cudaSetDevice(RO.dev));
           VX_CK(cudaStreamWaitEvent(RO.stream, RA.ep_aux_p2p ? RA.ep_out_done : RA.ep_owner_out_done, 0));
-          if (aux_out_f16) {
-            kern::launch_m5_add_f16_inplace(ar_sub, RA.d_ep_out_f16, static_cast<int64_t>(rb) * D_lat, RO.stream);
-          } else {
-            kern::launch_m5_add_inplace(ar_sub, RA.d_ep_out_f32, static_cast<int64_t>(rb) * D_lat, RO.stream);
-          }
+          kern::launch_m5_add_inplace(ar_sub, RA.d_ep_out_f32, static_cast<int64_t>(rb) * D_lat, RO.stream);
         }
       }
     } else {
-      for (int r = r_beg; r < r_end; ++r) {
-        VX_CK(cudaSetDevice(ranks[static_cast<size_t>(r)].dev));
-        int dummy_sid = 0;
-        enqueue_resident_moe_rank(r, R, layer_idx, is_mtp, false, dummy_sid);
+      const bool res_tp_route = !is_mtp && (r_end - r_beg > 1) &&
+                                ranks[static_cast<size_t>(r_beg)].layers[static_cast<size_t>(layer_idx)].moe.route_tp_sharded;
+      if (res_tp_route) {
+        bool sh_forked[kMaxWorld] = {};
+        int min_max_cap = std::numeric_limits<int>::max();
+        for (int r = r_beg; r < r_end; ++r) {
+          RankCtx& Rk = ranks[static_cast<size_t>(r)];
+          min_max_cap = std::min(min_max_cap, Rk.max_cells_cap);
+          VX_CK(cudaSetDevice(Rk.dev));
+          const MoeLayerWeights& m = Rk.layers[static_cast<size_t>(layer_idx)].moe;
+          sh_forked[r] = enqueue_shared_expert_concurrent(Rk, m, R, det_reduce);
+        }
+        const int row_step = std::max(1, min_max_cap / K_top);
+        for (int r0 = 0; r0 < R; r0 += row_step) {
+          const int rb = std::min(row_step, R - r0);
+          for (int r = r_beg; r < r_end; ++r) {
+            RankCtx& Rk = ranks[static_cast<size_t>(r)];
+            VX_CK(cudaSetDevice(Rk.dev));
+            const MoeLayerWeights& m = Rk.layers[static_cast<size_t>(layer_idx)].moe;
+            const float* x_sc_sub = (m.shortcut_moe ? Rk.d_x_sc : Rk.d_x_ffn) + static_cast<size_t>(r0) * D;
+            enqueue_seg_route_shard_rank(Rk, m, x_sc_sub, rb, det_reduce, Rk.stream, Rk.d_q8_x, &Rk.cublas);
+          }
+          allgather_seg_route(r_beg, r_end, rb);
+          for (int r = r_beg; r < r_end; ++r) {
+            RankCtx& Rk = ranks[static_cast<size_t>(r)];
+            VX_CK(cudaSetDevice(Rk.dev));
+            const MoeLayerWeights& m = Rk.layers[static_cast<size_t>(layer_idx)].moe;
+            enqueue_resident_moe_routed_chunk(Rk, m, r, r0, rb, det_reduce, /*route_ready=*/true);
+          }
+        }
+        for (int r = r_beg; r < r_end; ++r) {
+          if (!sh_forked[r]) continue;
+          RankCtx& Rk = ranks[static_cast<size_t>(r)];
+          VX_CK(cudaSetDevice(Rk.dev));
+          VX_CK(cudaStreamWaitEvent(Rk.stream, Rk.shared_done, 0));
+        }
+      } else {
+        for (int r = r_beg; r < r_end; ++r) {
+          VX_CK(cudaSetDevice(ranks[static_cast<size_t>(r)].dev));
+          int dummy_sid = 0;
+          enqueue_resident_moe_rank(r, R, layer_idx, is_mtp, false, dummy_sid);
+        }
       }
     }
-    allreduce_ar_buf(static_cast<int64_t>(R) * (D_lat + D), false, stage_id);
+    if (!is_mtp && vx_profile_on && vxp.in_step) {
+      vxp_rec_end(layer_idx, VxpGpuSlot::LocalMoE);
+      if (use_ep_aux) vxp_rec_end(layer_idx, VxpGpuSlot::PCIeAux);
+    }
+    const bool moe_norm_fused = try_eager_fused_ar_moe_routed_norm(r_beg, r_end, stage_id, layer_idx, is_mtp, R);
+    if (!moe_norm_fused) {
+      allreduce_ar_buf(static_cast<int64_t>(R) * (D_lat + D), false, stage_id);
+    }
     for (int r = r_beg; r < r_end; ++r) {
       RankCtx& Rk = ranks[static_cast<size_t>(r)];
       VX_CK(cudaSetDevice(Rk.dev));
       if (prof_on && r == s1_beg()) prof_begin();
       const MoeLayerWeights& m = is_mtp ? Rk.mtp.moe : Rk.layers[static_cast<size_t>(layer_idx)].moe;
-      kern::launch_m5_rmsnorm(Rk.d_ar_buf, m.routed_norm, rms_eps, Rk.d_z_norm, R, D_lat, Rk.stream);
+      if (!moe_norm_fused) {
+        kern::launch_m5_rmsnorm(Rk.d_ar_buf, m.routed_norm, rms_eps, Rk.d_z_norm, R, D_lat, Rk.stream);
+      }
       launch_linear(Rk, m.routed_up, Rk.d_z_norm, Rk.d_u_routed, R, D_lat, D, false, det_reduce);
       if (prof_on && r == s1_beg()) prof_end(prof.moe_vtq);
     }
     return;
   }
 
-  if (use_ep_aux) {
-    fail("mistral5: ep_aux requires 100% resident trunk experts (layer {} offloaded); set VX_M5_EP_AUX=0 for offloaded hybrid mode",
-         layer_idx);
-  }
-
-  // S3 Offload Hybrid CPU+GPU + 40GbE RemoteAux + Dynamic Size-Class LFU/LRU VRAM Cache + Shortcut-MoE Lookahead:
+  // S3 Offload Hybrid CPU+GPU + 40GbE/RoCEv2 RemoteAux + Optional PCIe EP-Aux + Dynamic Size-Class LFU/LRU VRAM Cache + Lookahead:
+  const int all_r_end = use_ep_aux ? ep_aux_end() : r_end;
   RankCtx& RL = ranks[static_cast<size_t>(r_beg)];
   bool layer_has_remote = false;
   if (!is_mtp && remote_aux_active) {
-    for (int r = r_beg; r < r_end; ++r) {
+    for (int r = r_beg; r < all_r_end; ++r) {
       if (ranks[static_cast<size_t>(r)].layers[static_cast<size_t>(layer_idx)].moe.has_remote) {
         layer_has_remote = true;
         break;
@@ -1332,6 +1692,10 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
     kick_sc_lookahead_cpu_moe();
   }
   const bool la_used_route_stream = use_la && sc_la.used_route_stream;
+  const bool la_all_ranks_routed = use_la && sc_la.all_ranks_routed;
+  const bool la_remote_2slice = use_la && sc_la.remote_2slice;
+  const bool la_remote_z_f16_ok = use_la && sc_la.remote_z_f16_ok;
+  const int la_remote_slice_half = use_la ? sc_la.remote_slice_half : 0;
   const int la_cpu_cp = use_la ? sc_la.cpu_cp : -1;
   const bool la_remote_kicked = use_la && sc_la.remote_kicked;
   const int la_remote_rp = use_la ? sc_la.remote_rp : -1;
@@ -1354,26 +1718,400 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
     sc_la.cpu_kicked = false;
     sc_la.remote_kicked = false;
     sc_la.used_route_stream = false;
+    sc_la.used_gpu_f16_z = false;
+    sc_la.all_ranks_routed = false;
+    sc_la.remote_2slice = false;
+    sc_la.remote_z_f16_ok = false;
     sc_la.layer_idx = -1;
+    sc_la.all_r_end = 0;
     sc_la.cpu_cp = -1;
     sc_la.remote_rp = -1;
+    sc_la.remote_slice_half = 0;
   }
 
-  // Step 1: Launch router + (if CPU MoE active) routed_down FIRST on stage lead rank RL, then enqueue non-blocking
+  // Per-rank decoupled FP16 prefill VTQ rotation: a single tight PCIe aux GPU never forces NVLink/other aux GPUs to INT8!
+  bool rank_pf_f16[kMaxWorld] = {};
+  if (!det_reduce && vtq_prefill_f16 && (R >= 64)) {
+    for (int r = r_beg; r < all_r_end; ++r) {
+      rank_pf_f16[r] = ensure_vtq_f16_scratch(ranks[static_cast<size_t>(r)]);
+    }
+    if (use_ep_aux) {
+      // An aux rank can receive FP16 rotated activations iff its owning NVLink rank also has FP16 scratch.
+      for (int ar = ep_aux_beg(); ar < ep_aux_end(); ++ar) {
+        const int owner = ranks[static_cast<size_t>(ar)].ep_owner_rank;
+        if (owner < 0 || owner >= kMaxWorld || !rank_pf_f16[owner]) {
+          rank_pf_f16[ar] = false;
+        }
+      }
+    }
+  }
+
+  if (!is_mtp && vx_profile_on && vxp.in_step) {
+    vxp_rec_beg(layer_idx, VxpGpuSlot::LocalMoE);
+  }
+
+  // Wave 2.2: Zero-H2D GPU-side Static Bucketing + Concurrent Shared Expert fast path for eager 2-server All-VRAM
+  // decode/verify (R <= kLl8MaxRows; active when VX_M5_SEG_GRAPHS=0, VX_M5_PROFILE=1, or R == 16!).
+  // Eliminates all 7x6 = 42 per-layer metadata H2Ds and overlaps Shared Expert || LocalMoE || PCIeAux || RemoteAux!
+  bool use_gpu_static_fast =
+      remote_all_vram_2server && !is_mtp && !det_reduce && !prof_on && !prof_s3_on &&
+      (R > 0) && (R <= kLl8MaxRows) && !has_cpu_pool &&
+      layer_idx >= 0 && static_cast<size_t>(layer_idx) < layer_is_remote_global.size() &&
+      !layer_is_remote_global[static_cast<size_t>(layer_idx)].empty();
+  if (use_gpu_static_fast) {
+    for (int r = r_beg; r < all_r_end; ++r) {
+      const RankCtx& Rk = ranks[static_cast<size_t>(r)];
+      const MoeLayerWeights& m = Rk.layers[static_cast<size_t>(layer_idx)].moe;
+      if (!m.has_gpu_static_table() || !m.vram_slot.empty() || R * K_top > Rk.max_cells_cap) {
+        use_gpu_static_fast = false;
+        break;
+      }
+    }
+  }
+  if (use_gpu_static_fast) {
+    const size_t z_out_bytes_f = static_cast<size_t>(R) * static_cast<size_t>(D_lat) * sizeof(float);
+    const size_t ids_b = static_cast<size_t>(R) * static_cast<size_t>(K_top) * sizeof(int32_t);
+    const size_t w_b = static_cast<size_t>(R) * static_cast<size_t>(K_top) * sizeof(float);
+    const size_t xq_b = static_cast<size_t>(R) * static_cast<size_t>(D_lat >> 7) * sizeof(kern::VtqAct128);
+    const bool fast_tp_route = RL.layers[static_cast<size_t>(layer_idx)].moe.route_tp_sharded && (r_end - r_beg > 1);
+    if (!use_la) {
+      if (fast_tp_route) {
+        for (int r = r_beg; r < r_end; ++r) {
+          RankCtx& Rk = ranks[static_cast<size_t>(r)];
+          VX_CK(cudaSetDevice(Rk.dev));
+          const MoeLayerWeights& mr = Rk.layers[static_cast<size_t>(layer_idx)].moe;
+          const float* x_routed_r = mr.shortcut_moe ? Rk.d_x_sc : Rk.d_x_ffn;
+          enqueue_seg_route_shard_rank(Rk, mr, x_routed_r, R, false, Rk.stream, Rk.d_q8_x, nullptr);
+        }
+        allgather_seg_route(r_beg, r_end, R);
+      }
+      VX_CK(cudaSetDevice(RL.dev));
+      const MoeLayerWeights& m0 = RL.layers[static_cast<size_t>(layer_idx)].moe;
+      const float* x_routed0 = m0.shortcut_moe ? RL.d_x_sc : RL.d_x_ffn;
+      if (!fast_tp_route) {
+        launch_linear(RL, m0.gate_inp, x_routed0, RL.d_router_logits, R, D, E, false, false, false);
+      }
+      kern::launch_m5_router_topk(RL.d_router_logits, m0.exp_bias, R, E, K_top,
+                                  bias_in_logits, weights_norm, routed_scale,
+                                  RL.d_top_ids, RL.d_top_w, RL.stream);
+      if (!fast_tp_route) {
+        launch_linear(RL, m0.routed_down, x_routed0, RL.d_z_in, R, D, D_lat, false, false);
+      }
+      VX_CK(cudaEventRecord(RL.router_ready, RL.stream));
+      VX_CK(cudaStreamWaitEvent(RL.copy_stream, RL.router_ready, 0));
+      VX_CK(cudaMemcpyAsync(RL.h_top_ids, RL.d_top_ids, ids_b, cudaMemcpyDeviceToHost, RL.copy_stream));
+      VX_CK(cudaMemcpyAsync(RL.h_top_w, RL.d_top_w, w_b, cudaMemcpyDeviceToHost, RL.copy_stream));
+      VX_CK(cudaMemcpyAsync(RL.h_cpu_z_in, RL.d_z_in, z_out_bytes_f, cudaMemcpyDeviceToHost, RL.copy_stream));
+      VX_CK(cudaEventRecord(RL.d2h_ready, RL.copy_stream));
+    }
+
+    // Launch GPU-side router/bucketing + z_xq on NVLink ranks and immediately feed PCIe EP-Aux peers!
+    for (int r = r_beg; r < r_end; ++r) {
+      RankCtx& Rk = ranks[static_cast<size_t>(r)];
+      VX_CK(cudaSetDevice(Rk.dev));
+      const MoeLayerWeights& m = Rk.layers[static_cast<size_t>(layer_idx)].moe;
+      const float* x_routed_r = m.shortcut_moe ? Rk.d_x_sc : Rk.d_x_ffn;
+      if (r == r_beg) {
+        if (la_used_route_stream) {
+          VX_CK(cudaStreamWaitEvent(Rk.stream, Rk.router_ready, 0));
+        }
+        VX_CK(cudaMemsetAsync(Rk.d_ar_buf, 0, z_out_bytes_f, Rk.stream));
+        if (m.layer_max_ff > 0) {
+          kern::launch_m5_moe_bucket_resident(
+              Rk.d_top_ids, Rk.d_top_w, R, K_top, m.e0, m.E_l,
+              m.d_up_slab, m.up_exp_bytes, m.d_down_slab, m.down_exp_bytes,
+              Rk.d_exp_ptrs_up, Rk.d_exp_ptrs_down, Rk.d_exp_starts,
+              Rk.d_exp_cell_row, Rk.d_exp_cell_w, Rk.d_exp_counts, Rk.stream,
+              m.is_ragged ? m.d_exp_ff_loc : nullptr,
+              m.is_ragged ? m.d_vram_up_off : nullptr,
+              m.is_ragged ? m.d_vram_dn_off : nullptr,
+              m.is_ragged ? Rk.d_exp_ff_active : nullptr,
+              m.is_ragged ? Rk.d_exp_cell_nb : nullptr,
+              m.d_static_up_ptr, m.d_static_dn_ptr);
+        }
+        kern::launch_m5_moe_vtq_quant_act(Rk.d_z_in, Rk.d_z_xq, R, D_lat, Rk.stream);
+      } else {
+        if (!fast_tp_route) {
+          launch_linear(Rk, m.gate_inp, x_routed_r, Rk.d_router_logits, R, D, E, false, false, false);
+        }
+        kern::launch_m5_router_topk_bucket_resident(
+            Rk.d_router_logits, m.exp_bias, R, E, K_top,
+            bias_in_logits, weights_norm, routed_scale,
+            m.e0, m.E_l, D_lat,
+            m.d_up_slab, m.up_exp_bytes, m.d_down_slab, m.down_exp_bytes,
+            Rk.d_top_ids, Rk.d_top_w,
+            Rk.d_exp_ptrs_up, Rk.d_exp_ptrs_down, Rk.d_exp_starts,
+            Rk.d_exp_cell_row, Rk.d_exp_cell_w, Rk.d_exp_counts, Rk.d_ar_buf, Rk.stream,
+            m.is_ragged ? m.d_exp_ff_loc : nullptr,
+            m.is_ragged ? m.d_vram_up_off : nullptr,
+            m.is_ragged ? m.d_vram_dn_off : nullptr,
+            m.is_ragged ? Rk.d_exp_ff_active : nullptr,
+            m.is_ragged ? Rk.d_exp_cell_nb : nullptr,
+            m.d_static_up_ptr, m.d_static_dn_ptr);
+        if (!fast_tp_route) {
+          launch_linear(Rk, m.routed_down, x_routed_r, Rk.d_z_in, R, D, D_lat, false, false);
+        }
+        kern::launch_m5_moe_vtq_quant_act(Rk.d_z_in, Rk.d_z_xq, R, D_lat, Rk.stream);
+      }
+      if (use_ep_aux && Rk.owns_ep_aux_peers) {
+        VX_CK(cudaEventRecord(Rk.router_ready, Rk.stream));
+        VX_CK(cudaStreamWaitEvent(Rk.copy_stream, Rk.router_ready, 0));
+        for (int ar = ep_aux_beg(); ar < ep_aux_end(); ++ar) {
+          RankCtx& RA = ranks[static_cast<size_t>(ar)];
+          if (RA.ep_owner_rank != r) continue;
+          VX_CK(cudaSetDevice(Rk.dev));
+          if (RA.ep_aux_p2p) {
+            VX_CK(cudaMemcpyPeerAsync(RA.d_top_ids, RA.dev, Rk.d_top_ids, Rk.dev, ids_b, Rk.copy_stream));
+            VX_CK(cudaMemcpyPeerAsync(RA.d_top_w, RA.dev, Rk.d_top_w, Rk.dev, w_b, Rk.copy_stream));
+            VX_CK(cudaMemcpyPeerAsync(RA.d_z_xq, RA.dev, Rk.d_z_xq, Rk.dev, xq_b, Rk.copy_stream));
+            VX_CK(cudaEventRecord(RA.ep_owner_in_done, Rk.copy_stream));
+          } else {
+            VX_CK(cudaMemcpyAsync(RA.h_ep_top_ids, Rk.d_top_ids, ids_b, cudaMemcpyDeviceToHost, Rk.copy_stream));
+            VX_CK(cudaMemcpyAsync(RA.h_ep_top_w, Rk.d_top_w, w_b, cudaMemcpyDeviceToHost, Rk.copy_stream));
+            VX_CK(cudaMemcpyAsync(RA.h_ep_z_in, Rk.d_z_xq, xq_b, cudaMemcpyDeviceToHost, Rk.copy_stream));
+            VX_CK(cudaEventRecord(RA.ep_owner_in_done, Rk.copy_stream));
+            VX_CK(cudaSetDevice(RA.dev));
+            VX_CK(cudaStreamWaitEvent(RA.copy_stream, RA.ep_owner_in_done, 0));
+            VX_CK(cudaMemcpyAsync(RA.d_top_ids, RA.h_ep_top_ids, ids_b, cudaMemcpyHostToDevice, RA.copy_stream));
+            VX_CK(cudaMemcpyAsync(RA.d_top_w, RA.h_ep_top_w, w_b, cudaMemcpyHostToDevice, RA.copy_stream));
+            VX_CK(cudaMemcpyAsync(RA.d_z_xq, RA.h_ep_z_in, xq_b, cudaMemcpyHostToDevice, RA.copy_stream));
+            VX_CK(cudaEventRecord(RA.ep_in_done, RA.copy_stream));
+          }
+        }
+      }
+    }
+
+    // Launch ALL PCIe EP-Aux ranks (GPU-side static bucketing + VTQ + async FP32 return, 0 metadata H2Ds!)
+    if (use_ep_aux) {
+      for (int ar = ep_aux_beg(); ar < ep_aux_end(); ++ar) {
+        RankCtx& RA = ranks[static_cast<size_t>(ar)];
+        RankCtx& RO = ranks[static_cast<size_t>(RA.ep_owner_rank)];
+        const MoeLayerWeights& m_aux = RA.layers[static_cast<size_t>(layer_idx)].moe;
+        VX_CK(cudaSetDevice(RA.dev));
+        VX_CK(cudaStreamWaitEvent(RA.stream, RA.ep_aux_p2p ? RA.ep_owner_in_done : RA.ep_in_done, 0));
+        if (vx_profile_on && vxp.in_step) vxp_rec_beg_aux_rank(layer_idx, ar);
+        VX_CK(cudaMemsetAsync(RA.d_ar_buf, 0, z_out_bytes_f, RA.stream));
+        if (m_aux.layer_max_ff > 0) {
+          kern::launch_m5_moe_bucket_resident(
+              RA.d_top_ids, RA.d_top_w, R, K_top, m_aux.e0, m_aux.E_l,
+              m_aux.d_up_slab, m_aux.up_exp_bytes, m_aux.d_down_slab, m_aux.down_exp_bytes,
+              RA.d_exp_ptrs_up, RA.d_exp_ptrs_down, RA.d_exp_starts,
+              RA.d_exp_cell_row, RA.d_exp_cell_w, RA.d_exp_counts, RA.stream,
+              m_aux.is_ragged ? m_aux.d_exp_ff_loc : nullptr,
+              m_aux.is_ragged ? m_aux.d_vram_up_off : nullptr,
+              m_aux.is_ragged ? m_aux.d_vram_dn_off : nullptr,
+              m_aux.is_ragged ? RA.d_exp_ff_active : nullptr,
+              m_aux.is_ragged ? RA.d_exp_cell_nb : nullptr,
+              m_aux.d_static_up_ptr, m_aux.d_static_dn_ptr);
+          enqueue_resident_moe_vtq_body(RA, m_aux, ar, 0, R, false, false);
+        }
+        if (RA.ep_aux_p2p) {
+          VX_CK(cudaMemcpyPeerAsync(RA.d_ep_out_f32, RO.dev, RA.d_ar_buf, RA.dev, z_out_bytes_f, RA.stream));
+          VX_CK(cudaEventRecord(RA.ep_out_done, RA.stream));
+        } else {
+          VX_CK(cudaMemcpyAsync(RA.h_ep_z_out, RA.d_ar_buf, z_out_bytes_f, cudaMemcpyDeviceToHost, RA.stream));
+          VX_CK(cudaEventRecord(RA.ep_out_done, RA.stream));
+          VX_CK(cudaSetDevice(RO.dev));
+          VX_CK(cudaStreamWaitEvent(RO.copy_stream, RA.ep_out_done, 0));
+          VX_CK(cudaMemcpyAsync(RA.d_ep_out_f32, RA.h_ep_z_out, z_out_bytes_f, cudaMemcpyHostToDevice, RO.copy_stream));
+          VX_CK(cudaEventRecord(RA.ep_owner_out_done, RO.copy_stream));
+        }
+      }
+      if (vx_profile_on && vxp.in_step) vxp_rec_end(layer_idx, VxpGpuSlot::PCIeAux);
+    }
+
+    // Launch Concurrent Shared Expert + Local Routed VTQ on all NVLink ranks (ZERO waiting on CPU!)
+    bool sh_forked[kMaxWorld] = {};
+    for (int r = r_beg; r < r_end; ++r) {
+      RankCtx& Rk = ranks[static_cast<size_t>(r)];
+      VX_CK(cudaSetDevice(Rk.dev));
+      const MoeLayerWeights& m = Rk.layers[static_cast<size_t>(layer_idx)].moe;
+      sh_forked[r] = enqueue_shared_expert_concurrent(Rk, m, R, false);
+      enqueue_resident_moe_vtq_body(Rk, m, r, 0, R, false, false);
+    }
+    if (use_ep_aux) {
+      for (int ar = ep_aux_beg(); ar < ep_aux_end(); ++ar) {
+        RankCtx& RA = ranks[static_cast<size_t>(ar)];
+        RankCtx& RO = ranks[static_cast<size_t>(RA.ep_owner_rank)];
+        VX_CK(cudaSetDevice(RO.dev));
+        VX_CK(cudaStreamWaitEvent(RO.stream, RA.ep_aux_p2p ? RA.ep_out_done : RA.ep_owner_out_done, 0));
+        kern::launch_m5_add_inplace(RO.d_ar_buf, RA.d_ep_out_f32, static_cast<int64_t>(R) * D_lat, RO.stream);
+      }
+    }
+    for (int r = r_beg; r < r_end; ++r) {
+      if (!sh_forked[r]) continue;
+      RankCtx& Rk = ranks[static_cast<size_t>(r)];
+      VX_CK(cudaSetDevice(Rk.dev));
+      VX_CK(cudaStreamWaitEvent(Rk.stream, Rk.shared_done, 0));
+    }
+
+    // Kick RemoteAux if !use_la (under lookahead it was ALREADY fired during the Mixer!), then wait & fold!
+    bool remote_ran_f = la_remote_kicked && (la_remote_rp >= 0);
+    int remote_rp_f = la_remote_rp;
+    AsyncRemoteGuard remote_wait_guard_f{remote_aux.get(), false};
+    if (!use_la) {
+      VX_CK(cudaSetDevice(RL.dev));
+      const auto hs_t0 = vx_profile_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+      VX_CK(cudaEventSynchronize(RL.d2h_ready));
+      if (vx_profile_on && vxp.in_step) {
+        vxp.cur_host_sync_us +=
+            std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - hs_t0).count();
+      }
+      const auto& is_rem = layer_is_remote_global[static_cast<size_t>(layer_idx)];
+      s3_remote_groups.clear();
+      s3_remote_rows.clear();
+      s3_remote_w.clear();
+      int16_t rem_slot[512];
+      std::fill(std::begin(rem_slot), std::end(rem_slot), static_cast<int16_t>(-1));
+      int uniq_ge[512];
+      int uniq_cnt[512];
+      int n_uniq = 0;
+      const int n_tot = R * K_top;
+      for (int i = 0; i < n_tot; ++i) {
+        const int32_t ge = RL.h_top_ids[i];
+        if (ge >= 0 && ge < E && is_rem[static_cast<size_t>(ge)] != 0u) {
+          if (rem_slot[ge] < 0) {
+            rem_slot[ge] = static_cast<int16_t>(n_uniq);
+            uniq_ge[n_uniq] = ge;
+            uniq_cnt[n_uniq] = 1;
+            ++n_uniq;
+          } else {
+            uniq_cnt[rem_slot[ge]] += 1;
+          }
+        }
+      }
+      if (n_uniq > 0) {
+        int uniq_off[512];
+        int tot_rc = 0;
+        for (int u = 0; u < n_uniq; ++u) {
+          uniq_off[u] = tot_rc;
+          s3_remote_groups.push_back({uniq_ge[u], tot_rc, uniq_cnt[u], 0});
+          tot_rc += uniq_cnt[u];
+        }
+        s3_remote_rows.resize(static_cast<size_t>(tot_rc));
+        s3_remote_w.resize(static_cast<size_t>(tot_rc));
+        for (int row = 0; row < R; ++row) {
+          for (int k = 0; k < K_top; ++k) {
+            const int idx = row * K_top + k;
+            const int32_t ge = RL.h_top_ids[idx];
+            if (ge >= 0 && ge < E && rem_slot[ge] >= 0) {
+              const int u = rem_slot[ge];
+              const int dst = uniq_off[u]++;
+              s3_remote_rows[static_cast<size_t>(dst)] = row;
+              s3_remote_w[static_cast<size_t>(dst)] = RL.h_top_w[idx];
+            }
+          }
+        }
+        remote_rp_f = RL.remote_out_parity;
+        RL.remote_out_parity ^= 1;
+        if (RL.remote_h2d_inflight[remote_rp_f]) {
+          VX_CK(cudaSetDevice(RL.dev));
+          const auto hs2_t0 = vx_profile_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+          VX_CK(cudaEventSynchronize(RL.remote_h2d_done[remote_rp_f]));
+          if (vx_profile_on && vxp.in_step) {
+            vxp.cur_host_sync_us +=
+                std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - hs2_t0).count();
+          }
+          RL.remote_h2d_inflight[remote_rp_f] = false;
+        }
+        remote_ran_f = true;
+        remote_wait_guard_f.active = true;
+        remote_aux->dispatch_async(layer_idx, R, D_lat, RL.h_cpu_z_in,
+                                   s3_remote_groups.data(), static_cast<int>(s3_remote_groups.size()),
+                                   s3_remote_rows.data(), s3_remote_w.data(), tot_rc,
+                                   false, false, false,
+                                   RL.h_remote_z_out[remote_rp_f], nullptr);
+      }
+    }
+    st.expert_cells += static_cast<uint64_t>(R) * K_top;
+    if (remote_ran_f) {
+      remote_wait_guard_f.active = false;
+      la_remote_guard.active = false;
+      bool resp_is_fp16 = false;
+      std::string ra_err;
+      if (!remote_aux->wait_and_receive(&resp_is_fp16, &ra_err)) {
+        fail_device(-1, "mistral5: remote-aux EXEC failed at layer {} (session closed): {}", layer_idx, ra_err);
+      }
+      if (vx_profile_on && vxp.in_step) {
+        vxp.cur_ra_send_us += remote_aux->last_rpc_send_us();
+        vxp.cur_ra_wait_us += remote_aux->last_rpc_wait_us();
+        vxp.cur_ra_worker_us += remote_aux->last_rpc_worker_us();
+      }
+      VX_CK(cudaSetDevice(RL.dev));
+      if (resp_is_fp16) {
+        const size_t f16_bytes = static_cast<size_t>(R) * static_cast<size_t>(D_lat) * sizeof(__half);
+        VX_CK(cudaMemcpyAsync(RL.d_remote_z_out_f16, RL.h_remote_z_out[remote_rp_f], f16_bytes,
+                              cudaMemcpyHostToDevice, RL.stream));
+        VX_CK(cudaEventRecord(RL.remote_h2d_done[remote_rp_f], RL.stream));
+        RL.remote_h2d_inflight[remote_rp_f] = true;
+        kern::launch_m5_add_f16_inplace(RL.d_ar_buf, RL.d_remote_z_out_f16, static_cast<int64_t>(R) * D_lat, RL.stream);
+      } else {
+        VX_CK(cudaMemcpyAsync(RL.d_remote_z_out, RL.h_remote_z_out[remote_rp_f], z_out_bytes_f,
+                              cudaMemcpyHostToDevice, RL.stream));
+        VX_CK(cudaEventRecord(RL.remote_h2d_done[remote_rp_f], RL.stream));
+        RL.remote_h2d_inflight[remote_rp_f] = true;
+        kern::launch_m5_add_inplace(RL.d_ar_buf, RL.d_remote_z_out, static_cast<int64_t>(R) * D_lat, RL.stream);
+      }
+    }
+    if (vx_profile_on && vxp.in_step) vxp_rec_end(layer_idx, VxpGpuSlot::LocalMoE);
+
+    const bool moe_norm_fused_f = try_eager_fused_ar_moe_routed_norm(r_beg, r_end, stage_id, layer_idx, false, R);
+    if (!moe_norm_fused_f) {
+      allreduce_ar_buf(static_cast<int64_t>(R) * (D_lat + D), false, stage_id);
+    }
+    for (int r = r_beg; r < r_end; ++r) {
+      RankCtx& Rk = ranks[static_cast<size_t>(r)];
+      VX_CK(cudaSetDevice(Rk.dev));
+      const MoeLayerWeights& m = Rk.layers[static_cast<size_t>(layer_idx)].moe;
+      if (!moe_norm_fused_f) {
+        kern::launch_m5_rmsnorm(Rk.d_ar_buf, m.routed_norm, rms_eps, Rk.d_z_norm, R, D_lat, Rk.stream);
+      }
+      launch_linear(Rk, m.routed_up, Rk.d_z_norm, Rk.d_u_routed, R, D_lat, D, false, false);
+    }
+    return;
+  }
+
+  // Step 1: Launch router + (if CPU/RemoteAux active) routed_down FIRST on stage lead rank RL, then enqueue non-blocking
   // tiny D2H on RL.copy_stream so GPU immediately moves on to Shared Expert while D2H flies!
   // (Skipped when Shortcut-MoE Lookahead already ran Step 1 + Step 3 before the GDP/MQA mixer!)
   const size_t z_out_bytes = static_cast<size_t>(R) * static_cast<size_t>(D_lat) * sizeof(float);
+  bool step1_gpu_f16_z = false;
+  bool all_ranks_routed = la_all_ranks_routed;
   if (!use_la) {
-    VX_CK(cudaSetDevice(RL.dev));
     const MoeLayerWeights& m0 = is_mtp ? RL.mtp.moe : RL.layers[static_cast<size_t>(layer_idx)].moe;
+    const bool s3_tp_route = !is_mtp && m0.route_tp_sharded && (r_end - r_beg > 1);
+    if (s3_tp_route) {
+      for (int r = r_beg; r < r_end; ++r) {
+        RankCtx& Rk = ranks[static_cast<size_t>(r)];
+        VX_CK(cudaSetDevice(Rk.dev));
+        const MoeLayerWeights& mr = Rk.layers[static_cast<size_t>(layer_idx)].moe;
+        const float* x_routed_r = mr.shortcut_moe ? Rk.d_x_sc : Rk.d_x_ffn;
+        enqueue_seg_route_shard_rank(Rk, mr, x_routed_r, R, det_reduce, Rk.stream, Rk.d_q8_x, &Rk.cublas);
+      }
+      allgather_seg_route(r_beg, r_end, R);
+      all_ranks_routed = true;
+    }
+    VX_CK(cudaSetDevice(RL.dev));
     const float* x_routed0 = m0.shortcut_moe ? RL.d_x_sc : RL.d_x_ffn;
+    step1_gpu_f16_z = need_cpu_z_in && layer_has_remote && !has_cpu_pool && !det_reduce && (R >= 32) &&
+                      remote_aux && !remote_aux->force_fp32_wire() && RL.d_z_in_f16 && RL.h_z_in_f16 &&
+                      RL.d_z_in_f16_ovf && RL.h_z_in_f16_ovf;
     if (prof_on && r_beg == s1_beg()) prof_begin();
-    launch_linear(RL, m0.gate_inp, x_routed0, RL.d_router_logits, R, D, E, false, det_reduce, false);
+    if (!s3_tp_route) {
+      launch_linear(RL, m0.gate_inp, x_routed0, RL.d_router_logits, R, D, E, false, det_reduce, false);
+    }
     kern::launch_m5_router_topk(RL.d_router_logits, m0.exp_bias, R, E, K_top,
                                 bias_in_logits, weights_norm, routed_scale,
                                 RL.d_top_ids, RL.d_top_w, RL.stream);
     if (need_cpu_z_in) {
-      launch_linear(RL, m0.routed_down, x_routed0, RL.d_z_in, R, D, D_lat, false, det_reduce);
+      if (!s3_tp_route) {
+        launch_linear(RL, m0.routed_down, x_routed0, RL.d_z_in, R, D, D_lat, false, det_reduce);
+      }
+      if (step1_gpu_f16_z) {
+        VX_CK(cudaMemsetAsync(RL.d_z_in_f16_ovf, 0, sizeof(uint32_t), RL.stream));
+        kern::launch_m5_f32_to_f16_checked(RL.d_z_in, RL.d_z_in_f16, RL.d_z_in_f16_ovf,
+                                           static_cast<int64_t>(R) * D_lat, RL.stream);
+      }
     }
     if (prof_on && r_beg == s1_beg()) prof_end(prof.moe_route);
     VX_CK(cudaEventRecord(RL.router_ready, RL.stream));
@@ -1383,14 +2121,104 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
     VX_CK(cudaMemcpyAsync(RL.h_top_w, RL.d_top_w, static_cast<size_t>(R) * K_top * sizeof(float),
                           cudaMemcpyDeviceToHost, RL.copy_stream));
     if (need_cpu_z_in) {
-      VX_CK(cudaMemcpyAsync(RL.h_cpu_z_in, RL.d_z_in, z_out_bytes,
-                            cudaMemcpyDeviceToHost, RL.copy_stream));
+      if (step1_gpu_f16_z) {
+        VX_CK(cudaMemcpyAsync(RL.h_z_in_f16, RL.d_z_in_f16,
+                              static_cast<size_t>(R) * static_cast<size_t>(D_lat) * sizeof(__half),
+                              cudaMemcpyDeviceToHost, RL.copy_stream));
+        VX_CK(cudaMemcpyAsync(RL.h_z_in_f16_ovf, RL.d_z_in_f16_ovf, sizeof(uint32_t),
+                              cudaMemcpyDeviceToHost, RL.copy_stream));
+      } else {
+        VX_CK(cudaMemcpyAsync(RL.h_cpu_z_in, RL.d_z_in, z_out_bytes,
+                              cudaMemcpyDeviceToHost, RL.copy_stream));
+      }
     }
     VX_CK(cudaEventRecord(RL.d2h_ready, RL.copy_stream));
   }
 
-  // Step 2 (ZERO SYNC): While RL.copy_stream transfers top_ids/top_w/z_in (or while CPU MoE runs in lookahead!),
-  // enqueue Shared Expert + routed_down (ranks > r_beg) + z_in quantization on ALL stage ranks' compute streams!
+  // Step 2 (ZERO SYNC):
+  // When ep_aux is active, owning NVLink ranks compute routed_down + z_act FIRST and kick async P2P/host-staged
+  // transfer of z_act -> PCIe EP-Aux GPUs BEFORE Shared Expert so PCIe aux overlaps 100% behind Shared + LocalMoE!
+  bool ra_has_input[kMaxWorld] = {};
+  if (use_ep_aux) {
+    const size_t z_f16_bytes = static_cast<size_t>(R) * static_cast<size_t>(D_lat) * sizeof(__half);
+    const size_t z_non_f16_bytes =
+        cfg.exact_mode ? (static_cast<size_t>(R) * static_cast<size_t>(D_lat) * sizeof(float))
+                       : (static_cast<size_t>(R) * static_cast<size_t>(D_lat >> 7) * sizeof(kern::VtqAct128));
+    for (int r = r_beg; r < r_end; ++r) {
+      RankCtx& RO = ranks[static_cast<size_t>(r)];
+      if (!RO.owns_ep_aux_peers) continue;
+      bool any_peer_needed = false;
+      bool any_peer_needs_non_f16 = false;
+      for (int ar = ep_aux_beg(); ar < ep_aux_end(); ++ar) {
+        if (ranks[static_cast<size_t>(ar)].ep_owner_rank != r) continue;
+        if (use_la && sc_la.rank_res_les[ar].empty() && sc_la.gpu_off_les[ar].empty()) continue;
+        any_peer_needed = true;
+        if (!rank_pf_f16[ar]) any_peer_needs_non_f16 = true;
+      }
+      VX_CK(cudaSetDevice(RO.dev));
+      const MoeLayerWeights& m = RO.layers[static_cast<size_t>(layer_idx)].moe;
+      const float* x_routed_r = m.shortcut_moe ? RO.d_x_sc : RO.d_x_ffn;
+      if (!all_ranks_routed) {
+        if (r > r_beg || (!need_cpu_z_in && !use_la)) {
+          launch_linear(RO, m.routed_down, x_routed_r, RO.d_z_in, R, D, D_lat, false, det_reduce);
+        } else if (la_used_route_stream) {
+          VX_CK(cudaStreamWaitEvent(RO.stream, RO.router_ready, 0));
+        }
+      }
+      if (rank_pf_f16[r]) {
+        kern::launch_m5_moe_vtq_rot_f16(RO.d_z_in, RO.d_z_rot_f16, R, D_lat, false, 0.0f, RO.stream);
+        if (any_peer_needs_non_f16) {
+          if (cfg.exact_mode) {
+            kern::launch_m5_moe_vtq_rot_f32(RO.d_z_in, RO.d_z_rot_f32, R, D_lat, false, 0.0f, RO.stream);
+          } else {
+            kern::launch_m5_moe_vtq_quant_act(RO.d_z_in, RO.d_z_xq, R, D_lat, RO.stream);
+          }
+        }
+      } else if (cfg.exact_mode) {
+        kern::launch_m5_moe_vtq_rot_f32(RO.d_z_in, RO.d_z_rot_f32, R, D_lat, false, 0.0f, RO.stream);
+      } else {
+        kern::launch_m5_moe_vtq_quant_act(RO.d_z_in, RO.d_z_xq, R, D_lat, RO.stream);
+      }
+      if (!any_peer_needed) continue;
+      VX_CK(cudaEventRecord(RO.router_ready, RO.stream));
+      VX_CK(cudaStreamWaitEvent(RO.copy_stream, RO.router_ready, 0));
+      for (int ar = ep_aux_beg(); ar < ep_aux_end(); ++ar) {
+        RankCtx& RA = ranks[static_cast<size_t>(ar)];
+        if (RA.ep_owner_rank != r) continue;
+        if (use_la && sc_la.rank_res_les[ar].empty() && sc_la.gpu_off_les[ar].empty()) continue;
+        ra_has_input[ar] = true;
+        const bool pair_f16 = rank_pf_f16[ar];
+        const size_t z_act_bytes = pair_f16 ? z_f16_bytes : z_non_f16_bytes;
+        const void* src_z = pair_f16 ? static_cast<const void*>(RO.d_z_rot_f16)
+                                     : (cfg.exact_mode ? static_cast<const void*>(RO.d_z_rot_f32)
+                                                       : static_cast<const void*>(RO.d_z_xq));
+        void* dst_z = pair_f16 ? static_cast<void*>(RA.d_z_rot_f16)
+                               : (cfg.exact_mode ? static_cast<void*>(RA.d_z_rot_f32)
+                                                 : static_cast<void*>(RA.d_z_xq));
+        VX_CK(cudaSetDevice(RO.dev));
+        if (RA.ep_aux_p2p) {
+          VX_CK(cudaMemcpyPeerAsync(dst_z, RA.dev, src_z, RO.dev, z_act_bytes, RO.copy_stream));
+          VX_CK(cudaEventRecord(RA.ep_owner_in_done, RO.copy_stream));
+        } else {
+          VX_CK(cudaMemcpyAsync(RA.h_ep_z_in, src_z, z_act_bytes, cudaMemcpyDeviceToHost, RO.copy_stream));
+          VX_CK(cudaEventRecord(RA.ep_owner_in_done, RO.copy_stream));
+          VX_CK(cudaSetDevice(RA.dev));
+          VX_CK(cudaStreamWaitEvent(RA.copy_stream, RA.ep_owner_in_done, 0));
+          VX_CK(cudaMemcpyAsync(dst_z, RA.h_ep_z_in, z_act_bytes, cudaMemcpyHostToDevice, RA.copy_stream));
+          VX_CK(cudaEventRecord(RA.ep_in_done, RA.copy_stream));
+        }
+      }
+    }
+    for (int ar = ep_aux_beg(); ar < ep_aux_end(); ++ar) {
+      if (!ra_has_input[ar]) continue;
+      RankCtx& RA = ranks[static_cast<size_t>(ar)];
+      VX_CK(cudaSetDevice(RA.dev));
+      VX_CK(cudaStreamWaitEvent(RA.stream, RA.ep_aux_p2p ? RA.ep_owner_in_done : RA.ep_in_done, 0));
+      if (!is_mtp && vx_profile_on && vxp.in_step) vxp_rec_beg_aux_rank(layer_idx, ar);
+      VX_CK(cudaMemsetAsync(RA.d_ar_buf, 0, z_out_bytes, RA.stream));
+    }
+  }
+
   for (int r = r_beg; r < r_end; ++r) {
     RankCtx& Rk = ranks[static_cast<size_t>(r)];
     VX_CK(cudaSetDevice(Rk.dev));
@@ -1404,14 +2232,16 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
     launch_linear(Rk, m.sh_down, Rk.d_ff_h, Rk.d_ar_buf + static_cast<size_t>(R) * D_lat, R, Rk.SF_l, D, false, det_reduce);
     if (prof_on && r == s1_beg()) prof_end(prof.moe_shared);
 
-    if (r > r_beg || (!need_cpu_z_in && !use_la)) {
-      launch_linear(Rk, m.routed_down, x_routed_r, Rk.d_z_in, R, D, D_lat, false, det_reduce);
-    } else if (la_used_route_stream) {
-      // Ensure RL.route_stream finished writing RL.d_z_in before RL.stream quantizes it!
-      VX_CK(cudaStreamWaitEvent(Rk.stream, Rk.router_ready, 0));
+    if (use_ep_aux && Rk.owns_ep_aux_peers) continue;  // routed_down + z_act already launched above!
+    if (!all_ranks_routed) {
+      if (r > r_beg || (!need_cpu_z_in && !use_la)) {
+        launch_linear(Rk, m.routed_down, x_routed_r, Rk.d_z_in, R, D, D_lat, false, det_reduce);
+      } else if (la_used_route_stream) {
+        // Ensure RL.route_stream finished writing RL.d_z_in before RL.stream quantizes it!
+        VX_CK(cudaStreamWaitEvent(Rk.stream, Rk.router_ready, 0));
+      }
     }
-    const bool use_pf_f16_r = !det_reduce && vtq_prefill_f16 && (R >= 64) && ensure_vtq_f16_scratch(Rk);
-    if (use_pf_f16_r) {
+    if (rank_pf_f16[r]) {
       kern::launch_m5_moe_vtq_rot_f16(Rk.d_z_in, Rk.d_z_rot_f16, R, D_lat, false, 0.0f, Rk.stream);
     } else if (cfg.exact_mode) {
       kern::launch_m5_moe_vtq_rot_f32(Rk.d_z_in, Rk.d_z_rot_f32, R, D_lat, false, 0.0f, Rk.stream);
@@ -1421,15 +2251,18 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
   }
 
   // Step 3: Wait ONLY for RL.d2h_ready (skipped when lookahead already synchronized & bucketed!)
-  const auto s3_t0 = prof_s3_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  const auto s3_t0 = (prof_s3_on || vx_profile_on) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   if (!use_la) {
     VX_CK(cudaSetDevice(RL.dev));
     VX_CK(cudaEventSynchronize(RL.d2h_ready));
   }
-  const auto s3_t1 = prof_s3_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  const auto s3_t1 = (prof_s3_on || vx_profile_on) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   if (prof_s3_on) {
     s3_prof.d2h_ms += std::chrono::duration<double, std::milli>(s3_t1 - s3_t0).count();
     ++s3_prof.calls;
+  }
+  if (!use_la && vx_profile_on && vxp.in_step) {
+    vxp.cur_host_sync_us += std::chrono::duration<double, std::micro>(s3_t1 - s3_t0).count();
   }
   const int32_t* top_ids = RL.h_top_ids;
   const float* top_w = RL.h_top_w;
@@ -1447,47 +2280,196 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
     const int lff = m.layer_max_ff;
     if (ng <= 0 || n_cells <= 0 || lff <= 0) return;
     const int batch_cells_cap = det_reduce ? Rk.det_cells_cap : Rk.max_cells_cap;
-    const bool use_pf_f16 = !det_reduce && vtq_prefill_f16 && (R >= 64) && Rk.d_z_rot_f16 && Rk.d_exp_h_rot_f16;
+    const bool use_pf_f16 = rank_pf_f16[Rk.rank];
+    const int cublas_min_nc = use_pf_f16 ? kern::m5_vtq_cublas_min_nc() : 0;
+    const bool split_cublas = use_pf_f16 && (cublas_min_nc > 0) && Rk.cublas.usable;
+    const int nm_cublas_min_nc =
+        (!det_reduce && !cfg.exact_mode && m.w_dn_neuron_major && Rk.cublas.usable && (use_pf_f16 || R >= 16))
+            ? kern::m5_vtq_nm_cublas_min_nc()
+            : 0;
     const void* z_act = cfg.exact_mode ? static_cast<const void*>(Rk.d_z_rot_f32)
                                        : static_cast<const void*>(Rk.d_z_xq);
     const int32_t* d_g_ff = m.is_ragged ? Rk.d_exp_ff_active : nullptr;
     const int32_t* d_c_nb = m.is_ragged ? Rk.d_exp_cell_nb : nullptr;
 
-    auto run_sub_batch = [&](int sub_ng, int sub_cells) {
+    auto run_nm_cublas_one = [&](int k, int mp) {
+      const int c_off = Rk.h_exp_starts[mp][k];
+      const int nc = Rk.h_exp_starts[mp][k + 1] - c_off;
+      const int ff_e = m.is_ragged ? Rk.h_exp_ff_active[mp][k] : lff;
+      const auto* w_dn = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(Rk.h_exp_ptrs_down[mp][k]));
+      int done_cells = 0;
+      if (!kern::launch_m5_moe_vtq_nm_cublas_down_f16(
+              &Rk.cublas, m.vtype_down, w_dn, ff_e, D_lat,
+              Rk.d_exp_h + static_cast<size_t>(c_off) * static_cast<size_t>(lff), lff, clamp_c,
+              Rk.d_exp_cell_row + c_off, Rk.d_exp_cell_w + c_off, nc, Rk.d_ar_buf, Rk.stream, &done_cells)) {
+        if (done_cells < nc) {
+          const int32_t* fb_starts = Rk.d_exp_starts + k;
+          if (done_cells > 0) {
+            if (Rk.cublas.d_fallback_starts) {
+              kern::launch_m5_set_i32_pair(Rk.cublas.d_fallback_starts, c_off + done_cells, c_off + nc, Rk.stream);
+              fb_starts = Rk.cublas.d_fallback_starts;
+            } else {
+              kern::launch_m5_set_i32_pair(Rk.d_exp_starts + k, c_off + done_cells, c_off + nc, Rk.stream);
+            }
+          }
+          kern::launch_m5_moe_vtq_nm_down(m.vtype_down, 1, lff, D_lat, clamp_c, true,
+                                          Rk.d_exp_ptrs_down + k, fb_starts,
+                                          Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+                                          Rk.d_exp_h, Rk.d_ar_buf, Rk.stream, nullptr, false,
+                                          d_g_ff ? (d_g_ff + k) : nullptr);
+        }
+      }
+    };
+
+    auto run_sub_batch = [&](int sub_ng, int sub_cells, int n_mid, int n_cold_up, int mp) {
       if (use_pf_f16) {
-        kern::launch_m5_moe_vtq_up_f16(m.vtype_up, sub_ng, D_lat, lff,
-                                       Rk.d_exp_ptrs_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
-                                       Rk.d_z_rot_f16, Rk.d_exp_h, Rk.stream, nullptr, d_g_ff);
+        if (n_cold_up > 0) {
+          kern::launch_m5_moe_vtq_up_f16(m.vtype_up, n_cold_up, D_lat, lff,
+                                         Rk.d_exp_ptrs_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
+                                         Rk.d_z_rot_f16, Rk.d_exp_h, Rk.stream, nullptr, d_g_ff);
+        }
+        for (int k = n_cold_up; k < sub_ng; ++k) {
+          const int c_off = Rk.h_exp_starts[mp][k];
+          const int nc = Rk.h_exp_starts[mp][k + 1] - c_off;
+          const int ff_e = m.is_ragged ? Rk.h_exp_ff_active[mp][k] : lff;
+          const auto* w_up = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(Rk.h_exp_ptrs_up[mp][k]));
+          if (!kern::launch_m5_moe_vtq_cublas_up_f16(
+                  &Rk.cublas, m.vtype_up, w_up, ff_e, D_lat,
+                  Rk.d_z_rot_f16, Rk.d_exp_cell_row + c_off, nc,
+                  Rk.d_exp_h + static_cast<size_t>(c_off) * static_cast<size_t>(lff), lff, Rk.stream)) {
+            kern::launch_m5_moe_vtq_up_f16(m.vtype_up, 1, D_lat, lff,
+                                           Rk.d_exp_ptrs_up + k, Rk.d_exp_starts + k, Rk.d_exp_cell_row,
+                                           Rk.d_z_rot_f16, Rk.d_exp_h, Rk.stream, nullptr,
+                                           d_g_ff ? (d_g_ff + k) : nullptr);
+          }
+        }
+        if (m.w_dn_neuron_major) {
+          if (nm_cublas_min_nc == 0) {
+            // Wave 6C-2.3: Split hot (nc>=48, small count -> ks=10..16!) from cold (nc<=32, LPT -> ks=2..4!)
+            // so heavy un-chunked hot experts NEVER stall the tail wave at ks=1!
+            const int n_hot = sub_ng - n_cold_up;
+            if (n_hot > 0) {
+              kern::launch_m5_moe_vtq_nm_down(m.vtype_down, n_hot, lff, D_lat, clamp_c, true,
+                                              Rk.d_exp_ptrs_down + n_cold_up, Rk.d_exp_starts + n_cold_up,
+                                              Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+                                              Rk.d_exp_h, Rk.d_ar_buf, Rk.stream, nullptr, false,
+                                              d_g_ff ? (d_g_ff + n_cold_up) : nullptr);
+            }
+            if (n_cold_up > 0) {
+              kern::launch_m5_moe_vtq_nm_down(m.vtype_down, n_cold_up, lff, D_lat, clamp_c, true,
+                                              Rk.d_exp_ptrs_down, Rk.d_exp_starts,
+                                              Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+                                              Rk.d_exp_h, Rk.d_ar_buf, Rk.stream, nullptr, false, d_g_ff);
+            }
+          } else {
+            const int n_dn_cold = n_cold_up - n_mid;
+            if (n_dn_cold > 0) {
+              kern::launch_m5_moe_vtq_nm_down(m.vtype_down, n_dn_cold, lff, D_lat, clamp_c, true,
+                                              Rk.d_exp_ptrs_down + n_mid, Rk.d_exp_starts + n_mid,
+                                              Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+                                              Rk.d_exp_h, Rk.d_ar_buf, Rk.stream, nullptr, false,
+                                              d_g_ff ? (d_g_ff + n_mid) : nullptr);
+            }
+            for (int k = 0; k < n_mid; ++k) {
+              run_nm_cublas_one(k, mp);
+            }
+            for (int k = n_cold_up; k < sub_ng; ++k) {
+              const int nc = Rk.h_exp_starts[mp][k + 1] - Rk.h_exp_starts[mp][k];
+              if (nc >= nm_cublas_min_nc) {
+                run_nm_cublas_one(k, mp);
+              } else {
+                kern::launch_m5_moe_vtq_nm_down(m.vtype_down, 1, lff, D_lat, clamp_c, true,
+                                                Rk.d_exp_ptrs_down + k, Rk.d_exp_starts + k,
+                                                Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+                                                Rk.d_exp_h, Rk.d_ar_buf, Rk.stream, nullptr, false,
+                                                d_g_ff ? (d_g_ff + k) : nullptr);
+              }
+            }
+          }
+          return;
+        }
         kern::launch_m5_moe_vtq_rot_f16(Rk.d_exp_h, Rk.d_exp_h_rot_f16, sub_cells, lff, true, clamp_c,
                                         Rk.stream, nullptr, d_c_nb);
-        kern::launch_m5_moe_vtq_down_f16(m.vtype_down, sub_ng, lff, D_lat, true,
-                                         Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
-                                         Rk.d_exp_h_rot_f16, Rk.d_ar_buf, Rk.stream, nullptr, d_g_ff);
+        if (n_cold_up > 0) {
+          kern::launch_m5_moe_vtq_down_f16(m.vtype_down, n_cold_up, lff, D_lat, true,
+                                           Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+                                           Rk.d_exp_h_rot_f16, Rk.d_ar_buf, Rk.stream, nullptr, d_g_ff);
+        }
+        for (int k = n_cold_up; k < sub_ng; ++k) {
+          const int c_off = Rk.h_exp_starts[mp][k];
+          const int nc = Rk.h_exp_starts[mp][k + 1] - c_off;
+          const int ff_e = m.is_ragged ? Rk.h_exp_ff_active[mp][k] : lff;
+          const auto* w_dn = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(Rk.h_exp_ptrs_down[mp][k]));
+          int done_cells = 0;
+          if (!kern::launch_m5_moe_vtq_cublas_down_f16(
+                  &Rk.cublas, m.vtype_down, w_dn, ff_e, D_lat,
+                  Rk.d_exp_h_rot_f16 + static_cast<size_t>(c_off) * static_cast<size_t>(lff), lff,
+                  Rk.d_exp_cell_row + c_off, Rk.d_exp_cell_w + c_off, nc, Rk.d_ar_buf, Rk.stream, &done_cells)) {
+            if (done_cells < nc) {
+              const int32_t* fb_starts = Rk.d_exp_starts + k;
+              if (done_cells > 0) {
+                if (Rk.cublas.d_fallback_starts) {
+                  kern::launch_m5_set_i32_pair(Rk.cublas.d_fallback_starts, c_off + done_cells, c_off + nc, Rk.stream);
+                  fb_starts = Rk.cublas.d_fallback_starts;
+                } else {
+                  kern::launch_m5_set_i32_pair(Rk.d_exp_starts + k, c_off + done_cells, c_off + nc, Rk.stream);
+                }
+              }
+              kern::launch_m5_moe_vtq_down_f16(m.vtype_down, 1, lff, D_lat, true,
+                                               Rk.d_exp_ptrs_down + k, fb_starts,
+                                               Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+                                               Rk.d_exp_h_rot_f16, Rk.d_ar_buf, Rk.stream, nullptr,
+                                               d_g_ff ? (d_g_ff + k) : nullptr);
+            }
+          }
+        }
         return;
       }
       kern::launch_m5_moe_vtq_up(m.vtype_up, sub_ng, D_lat, lff, cfg.exact_mode,
                                  Rk.d_exp_ptrs_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
                                  z_act, Rk.d_exp_h, Rk.stream, nullptr, decode_fast, d_g_ff);
-      const void* h_act = nullptr;
-      if (cfg.exact_mode) {
-        kern::launch_m5_moe_vtq_rot_f32(Rk.d_exp_h, Rk.d_exp_h_rot, sub_cells, lff, true, clamp_c,
-                                        Rk.stream, nullptr, d_c_nb);
-        h_act = Rk.d_exp_h_rot;
+      if (m.w_dn_neuron_major) {
+        if (det_reduce) {
+          kern::launch_m5_moe_vtq_nm_down(m.vtype_down, sub_ng, lff, D_lat, clamp_c, false,
+                                          Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+                                          Rk.d_exp_h, Rk.d_exp_cell_out, Rk.stream, nullptr, decode_fast, d_g_ff);
+          kern::launch_m5_moe_reduce_cells(Rk.d_exp_cell_out, Rk.d_exp_cell_row, sub_cells, R, D_lat,
+                                           Rk.d_ar_buf, Rk.stream);
+        } else {
+          const int n_dn_cold = sub_ng - n_mid;
+          if (n_dn_cold > 0) {
+            kern::launch_m5_moe_vtq_nm_down(m.vtype_down, n_dn_cold, lff, D_lat, clamp_c, true,
+                                            Rk.d_exp_ptrs_down + n_mid, Rk.d_exp_starts + n_mid,
+                                            Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+                                            Rk.d_exp_h, Rk.d_ar_buf, Rk.stream, nullptr, decode_fast,
+                                            d_g_ff ? (d_g_ff + n_mid) : nullptr);
+          }
+          for (int k = 0; k < n_mid; ++k) {
+            run_nm_cublas_one(k, mp);
+          }
+        }
       } else {
-        kern::launch_m5_moe_vtq_relu2_quant_act(Rk.d_exp_h, Rk.d_exp_hq, sub_cells, lff, clamp_c,
-                                                Rk.stream, nullptr, d_c_nb);
-        h_act = Rk.d_exp_hq;
-      }
-      if (det_reduce) {
-        kern::launch_m5_moe_vtq_down(m.vtype_down, sub_ng, lff, D_lat, cfg.exact_mode, false,
-                                     Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
-                                     h_act, Rk.d_exp_cell_out, Rk.stream, nullptr, decode_fast, d_g_ff);
-        kern::launch_m5_moe_reduce_cells(Rk.d_exp_cell_out, Rk.d_exp_cell_row, sub_cells, R, D_lat,
-                                         Rk.d_ar_buf, Rk.stream);
-      } else {
-        kern::launch_m5_moe_vtq_down(m.vtype_down, sub_ng, lff, D_lat, cfg.exact_mode, true,
-                                     Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
-                                     h_act, Rk.d_ar_buf, Rk.stream, nullptr, decode_fast, d_g_ff);
+        const void* h_act = nullptr;
+        if (cfg.exact_mode) {
+          kern::launch_m5_moe_vtq_rot_f32(Rk.d_exp_h, Rk.d_exp_h_rot, sub_cells, lff, true, clamp_c,
+                                          Rk.stream, nullptr, d_c_nb);
+          h_act = Rk.d_exp_h_rot;
+        } else {
+          kern::launch_m5_moe_vtq_relu2_quant_act(Rk.d_exp_h, Rk.d_exp_hq, sub_cells, lff, clamp_c,
+                                                  Rk.stream, nullptr, d_c_nb);
+          h_act = Rk.d_exp_hq;
+        }
+        if (det_reduce) {
+          kern::launch_m5_moe_vtq_down(m.vtype_down, sub_ng, lff, D_lat, cfg.exact_mode, false,
+                                       Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+                                       h_act, Rk.d_exp_cell_out, Rk.stream, nullptr, decode_fast, d_g_ff);
+          kern::launch_m5_moe_reduce_cells(Rk.d_exp_cell_out, Rk.d_exp_cell_row, sub_cells, R, D_lat,
+                                           Rk.d_ar_buf, Rk.stream);
+        } else {
+          kern::launch_m5_moe_vtq_down(m.vtype_down, sub_ng, lff, D_lat, cfg.exact_mode, true,
+                                       Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+                                       h_act, Rk.d_ar_buf, Rk.stream, nullptr, decode_fast, d_g_ff);
+        }
       }
     };
 
@@ -1529,7 +2511,11 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
           }
           VX_CK(cudaEventRecord(Rk.meta_done[mp], Rk.stream));
           Rk.meta_inflight[mp] = true;
-          run_sub_batch(1, cn);
+          const bool hot_up = split_cublas && cn >= cublas_min_nc;
+          const bool hot_dn_mid = !hot_up && (nm_cublas_min_nc > 0) && (cn >= nm_cublas_min_nc);
+          const int n_mid = hot_dn_mid ? 1 : 0;
+          const int n_cold_up = hot_up ? 0 : 1;
+          run_sub_batch(1, cn, n_mid, n_cold_up, mp);
         }
         g0 = g0 + 1;
         continue;
@@ -1543,26 +2529,115 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
         VX_CK(cudaEventSynchronize(Rk.meta_done[mp]));
         Rk.meta_inflight[mp] = false;
       }
-      std::memcpy(Rk.h_exp_ptrs_up[mp], p_up.data() + g0, static_cast<size_t>(sub_ng) * sizeof(uint64_t));
-      std::memcpy(Rk.h_exp_ptrs_down[mp], p_dn.data() + g0, static_cast<size_t>(sub_ng) * sizeof(uint64_t));
-      for (int i = 0; i <= sub_ng; ++i) Rk.h_exp_starts[mp][i] = starts[static_cast<size_t>(g0 + i)] - c_base;
-      std::memcpy(Rk.h_exp_cell_row[mp], crow.data() + c_base, static_cast<size_t>(sub_cells) * sizeof(int32_t));
-      std::memcpy(Rk.h_exp_cell_w[mp], cw.data() + c_base, static_cast<size_t>(sub_cells) * sizeof(float));
 
-      VX_CK(cudaMemcpyAsync(Rk.d_exp_ptrs_up, Rk.h_exp_ptrs_up[mp], static_cast<size_t>(sub_ng) * sizeof(uint64_t),
+      int out_ng = sub_ng;
+      int n_mid = 0;
+      int n_cold_up = sub_ng;
+      if ((use_pf_f16 || nm_cublas_min_nc > 0) && !det_reduce) {
+        // Wave 3.4 + Wave 6B Rank #8 + Wave 6C-2.1: Zero-alloc persistent packing workspace.
+        // Decouples W_dn VTQ_NM cuBLAS cutoff (default 8) from W_up Quadpair cuBLAS cutoff (default 48)
+        // while preserving heaviest-first LPT order across [mid (8..47) | cold (1..7)] for W_up!
+        s3_vtq_mid.clear();
+        s3_vtq_cold.clear();
+        s3_vtq_hot.clear();
+        int extra_budget = use_pf_f16 ? std::max(0, E - sub_ng) : 0;
+        for (int g = g0; g < g1; ++g) {
+          const int s0 = starts[static_cast<size_t>(g)];
+          const int cn = starts[static_cast<size_t>(g + 1)] - s0;
+          const int ff_e = m.is_ragged ? g_ff_vec[static_cast<size_t>(g)] : lff;
+          if (split_cublas && cn >= cublas_min_nc) {
+            s3_vtq_hot.push_back({g, 0, s0, cn, ff_e});
+          } else if (nm_cublas_min_nc > 0 && cn >= nm_cublas_min_nc) {
+            if (use_pf_f16 && cn > 32 && extra_budget > 0) {
+              const int n_chunks = std::min((cn + 31) / 32, 1 + extra_budget);
+              if (cn / n_chunks >= nm_cublas_min_nc) {
+                extra_budget -= (n_chunks - 1);
+                const int base_sz = cn / n_chunks;
+                const int rem_sz = cn % n_chunks;
+                int cur_s = s0;
+                for (int ci = 0; ci < n_chunks; ++ci) {
+                  const int csz = base_sz + (ci < rem_sz ? 1 : 0);
+                  s3_vtq_mid.push_back({g, 0, cur_s, csz, ff_e});
+                  cur_s += csz;
+                }
+              } else {
+                s3_vtq_mid.push_back({g, 0, s0, cn, ff_e});
+              }
+            } else {
+              s3_vtq_mid.push_back({g, 0, s0, cn, ff_e});
+            }
+          } else if (use_pf_f16 && cn > 32 && extra_budget > 0) {
+            const int n_chunks = std::min((cn + 31) / 32, 1 + extra_budget);
+            extra_budget -= (n_chunks - 1);
+            const int base_sz = cn / n_chunks;
+            const int rem_sz = cn % n_chunks;
+            int cur_s = s0;
+            for (int ci = 0; ci < n_chunks; ++ci) {
+              const int csz = base_sz + (ci < rem_sz ? 1 : 0);
+              s3_vtq_cold.push_back({g, 0, cur_s, csz, ff_e});
+              cur_s += csz;
+            }
+          } else {
+            s3_vtq_cold.push_back({g, 0, s0, cn, ff_e});
+          }
+        }
+        auto lpt_cmp = [](const VtqPackItem& a, const VtqPackItem& b) {
+          const int64_t wa = static_cast<int64_t>(a.ff) * static_cast<int64_t>((a.nc + 7) >> 3);
+          const int64_t wb = static_cast<int64_t>(b.ff) * static_cast<int64_t>((b.nc + 7) >> 3);
+          if (wa != wb) return wa > wb;
+          if (a.nc != b.nc) return a.nc > b.nc;
+          return a.le < b.le;
+        };
+        if (s3_vtq_mid.size() > 1) std::sort(s3_vtq_mid.begin(), s3_vtq_mid.end(), lpt_cmp);
+        if (use_pf_f16 && s3_vtq_cold.size() > 1) std::sort(s3_vtq_cold.begin(), s3_vtq_cold.end(), lpt_cmp);
+        if (use_pf_f16 && s3_vtq_hot.size() > 1) std::sort(s3_vtq_hot.begin(), s3_vtq_hot.end(), lpt_cmp);
+        n_mid = static_cast<int>(s3_vtq_mid.size());
+        n_cold_up = n_mid + static_cast<int>(s3_vtq_cold.size());
+        out_ng = n_cold_up + static_cast<int>(s3_vtq_hot.size());
+        int dst_k = 0;
+        int cpos = 0;
+        Rk.h_exp_starts[mp][0] = 0;
+        auto emit_item = [&](const VtqPackItem& it) {
+          Rk.h_exp_ptrs_up[mp][dst_k] = p_up[static_cast<size_t>(it.le)];
+          Rk.h_exp_ptrs_down[mp][dst_k] = p_dn[static_cast<size_t>(it.le)];
+          std::memcpy(Rk.h_exp_cell_row[mp] + cpos, crow.data() + it.c0, static_cast<size_t>(it.nc) * sizeof(int32_t));
+          std::memcpy(Rk.h_exp_cell_w[mp] + cpos, cw.data() + it.c0, static_cast<size_t>(it.nc) * sizeof(float));
+          if (m.is_ragged) {
+            Rk.h_exp_ff_active[mp][dst_k] = it.ff;
+            std::memcpy(Rk.h_exp_cell_nb[mp] + cpos, cell_nb_vec.data() + it.c0,
+                        static_cast<size_t>(it.nc) * sizeof(int32_t));
+          }
+          cpos += it.nc;
+          ++dst_k;
+          Rk.h_exp_starts[mp][dst_k] = cpos;
+        };
+        for (const auto& it : s3_vtq_mid) emit_item(it);
+        for (const auto& it : s3_vtq_cold) emit_item(it);
+        for (const auto& it : s3_vtq_hot) emit_item(it);
+      } else {
+        std::memcpy(Rk.h_exp_ptrs_up[mp], p_up.data() + g0, static_cast<size_t>(sub_ng) * sizeof(uint64_t));
+        std::memcpy(Rk.h_exp_ptrs_down[mp], p_dn.data() + g0, static_cast<size_t>(sub_ng) * sizeof(uint64_t));
+        for (int i = 0; i <= sub_ng; ++i) Rk.h_exp_starts[mp][i] = starts[static_cast<size_t>(g0 + i)] - c_base;
+        std::memcpy(Rk.h_exp_cell_row[mp], crow.data() + c_base, static_cast<size_t>(sub_cells) * sizeof(int32_t));
+        std::memcpy(Rk.h_exp_cell_w[mp], cw.data() + c_base, static_cast<size_t>(sub_cells) * sizeof(float));
+        if (m.is_ragged) {
+          std::memcpy(Rk.h_exp_ff_active[mp], g_ff_vec.data() + g0, static_cast<size_t>(sub_ng) * sizeof(int32_t));
+          std::memcpy(Rk.h_exp_cell_nb[mp], cell_nb_vec.data() + c_base, static_cast<size_t>(sub_cells) * sizeof(int32_t));
+        }
+      }
+
+      VX_CK(cudaMemcpyAsync(Rk.d_exp_ptrs_up, Rk.h_exp_ptrs_up[mp], static_cast<size_t>(out_ng) * sizeof(uint64_t),
                             cudaMemcpyHostToDevice, Rk.stream));
-      VX_CK(cudaMemcpyAsync(Rk.d_exp_ptrs_down, Rk.h_exp_ptrs_down[mp], static_cast<size_t>(sub_ng) * sizeof(uint64_t),
+      VX_CK(cudaMemcpyAsync(Rk.d_exp_ptrs_down, Rk.h_exp_ptrs_down[mp], static_cast<size_t>(out_ng) * sizeof(uint64_t),
                             cudaMemcpyHostToDevice, Rk.stream));
-      VX_CK(cudaMemcpyAsync(Rk.d_exp_starts, Rk.h_exp_starts[mp], static_cast<size_t>(sub_ng + 1) * sizeof(int32_t),
+      VX_CK(cudaMemcpyAsync(Rk.d_exp_starts, Rk.h_exp_starts[mp], static_cast<size_t>(out_ng + 1) * sizeof(int32_t),
                             cudaMemcpyHostToDevice, Rk.stream));
       VX_CK(cudaMemcpyAsync(Rk.d_exp_cell_row, Rk.h_exp_cell_row[mp], static_cast<size_t>(sub_cells) * sizeof(int32_t),
                             cudaMemcpyHostToDevice, Rk.stream));
       VX_CK(cudaMemcpyAsync(Rk.d_exp_cell_w, Rk.h_exp_cell_w[mp], static_cast<size_t>(sub_cells) * sizeof(float),
                             cudaMemcpyHostToDevice, Rk.stream));
       if (m.is_ragged) {
-        std::memcpy(Rk.h_exp_ff_active[mp], g_ff_vec.data() + g0, static_cast<size_t>(sub_ng) * sizeof(int32_t));
-        std::memcpy(Rk.h_exp_cell_nb[mp], cell_nb_vec.data() + c_base, static_cast<size_t>(sub_cells) * sizeof(int32_t));
-        VX_CK(cudaMemcpyAsync(Rk.d_exp_ff_active, Rk.h_exp_ff_active[mp], static_cast<size_t>(sub_ng) * sizeof(int32_t),
+        VX_CK(cudaMemcpyAsync(Rk.d_exp_ff_active, Rk.h_exp_ff_active[mp], static_cast<size_t>(out_ng) * sizeof(int32_t),
                               cudaMemcpyHostToDevice, Rk.stream));
         VX_CK(cudaMemcpyAsync(Rk.d_exp_cell_nb, Rk.h_exp_cell_nb[mp], static_cast<size_t>(sub_cells) * sizeof(int32_t),
                               cudaMemcpyHostToDevice, Rk.stream));
@@ -1570,16 +2645,21 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
       VX_CK(cudaEventRecord(Rk.meta_done[mp], Rk.stream));
       Rk.meta_inflight[mp] = true;
 
-      run_sub_batch(sub_ng, sub_cells);
+      run_sub_batch(out_ng, sub_cells, n_mid, n_cold_up, mp);
       g0 = g1;
     }
   };
 
-  std::vector<int> rank_off_les[kMaxWorld];
+  for (int r = r_beg; r < all_r_end; ++r) {
+    s3_rank_off_les[r].clear();
+    s3_rank_res_les[r].clear();
+  }
+  auto& rank_off_les = s3_rank_off_les;
+  bool ra_ran[kMaxWorld] = {};
   int promo_cand_le[kMaxWorld];
   int promo_vic_slot[kMaxWorld];
   int promo_vic_cls[kMaxWorld];
-  for (int r = r_beg; r < r_end; ++r) {
+  for (int r = r_beg; r < all_r_end; ++r) {
     promo_cand_le[r] = -1;
     promo_vic_slot[r] = -1;
     promo_vic_cls[r] = -1;
@@ -1587,11 +2667,23 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
 
   bool remote_ran = la_remote_kicked && (la_remote_rp >= 0);
   int remote_rp = la_remote_rp;
+  int remote_res_row_off = 0;
+  int remote_res_rows = la_remote_2slice ? la_remote_slice_half : R;
   AsyncRemoteGuard remote_wait_guard{remote_aux.get(), false};
 
+  // Launch PCIe EP-Aux ranks BEFORE NVLink ranks so slower PCIe aux GPUs start immediately while NVLink queues up!
+  int hit_launch_order[kMaxWorld] = {};
+  int n_hit_order = 0;
+  if (use_ep_aux) {
+    for (int ar = ep_aux_beg(); ar < all_r_end; ++ar) hit_launch_order[n_hit_order++] = ar;
+  }
+  for (int r = r_beg; r < r_end; ++r) hit_launch_order[n_hit_order++] = r;
+  const int split_oi = (n_hit_order > 0) ? ((n_hit_order - 1) / 2) : 0;
+
   if (use_la) {
-    // Lookahead already bucketed hosts & started CPU MoE concurrently; enqueue VRAM hits on GPU streams now!
-    for (int r = r_beg; r < r_end; ++r) {
+    // Lookahead already bucketed hosts & started RemoteAux + CPU MoE concurrently; enqueue VRAM hits on ALL local GPUs now!
+    for (int oi = 0; oi < n_hit_order; ++oi) {
+      const int r = hit_launch_order[oi];
       RankCtx& Rk = ranks[static_cast<size_t>(r)];
       VX_CK(cudaSetDevice(Rk.dev));
       MoeLayerWeights& m = Rk.layers[static_cast<size_t>(layer_idx)].moe;
@@ -1623,6 +2715,7 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
         s3_res_st.push_back(static_cast<int32_t>(s3_res_row.size()));
       }
       if (!s3_res_up.empty()) {
+        if (Rk.is_ep_aux) ra_ran[r] = true;
         exec_vtq_batch(Rk, m, s3_res_up, s3_res_dn, s3_res_st, s3_res_row, s3_res_w, s3_res_ff, s3_res_cell_nb,
                        static_cast<int>(s3_res_up.size()), static_cast<int>(s3_res_row.size()));
       }
@@ -1631,6 +2724,68 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
       promo_vic_cls[r] = sc_la.promo_vic_cls[r];
       if (promo_cand_le[r] >= 0 && promo_vic_slot[r] >= 0) {
         VX_CK(cudaEventRecord(Rk.compute_done, Rk.stream));
+      }
+      // Wave 6B Rank #8: Mid-way through local hit launches, receive RemoteAux Slice 0 & kick Slice 1!
+      if (la_remote_2slice && oi == split_oi) {
+        if (remote_ran) {
+          la_remote_guard.active = false;
+          bool resp_is_fp16 = false;
+          std::string ra_err;
+          if (!remote_aux->wait_and_receive(&resp_is_fp16, &ra_err)) {
+            fail_device(-1, "mistral5: remote-aux EXEC Slice 0 failed at layer {} (session closed): {}", layer_idx, ra_err);
+          }
+          if (vx_profile_on && vxp.in_step) {
+            vxp.cur_ra_send_us += remote_aux->last_rpc_send_us();
+            vxp.cur_ra_wait_us += remote_aux->last_rpc_wait_us();
+            vxp.cur_ra_worker_us += remote_aux->last_rpc_worker_us();
+          }
+          VX_CK(cudaSetDevice(RL.dev));
+          const size_t s0_elems = static_cast<size_t>(la_remote_slice_half) * static_cast<size_t>(D_lat);
+          if (resp_is_fp16) {
+            VX_CK(cudaMemcpyAsync(RL.d_remote_z_out_f16, RL.h_remote_z_out[remote_rp], s0_elems * sizeof(__half),
+                                  cudaMemcpyHostToDevice, RL.stream));
+            VX_CK(cudaEventRecord(RL.remote_h2d_done[remote_rp], RL.stream));
+            RL.remote_h2d_inflight[remote_rp] = true;
+            kern::launch_m5_add_f16_inplace(RL.d_ar_buf, RL.d_remote_z_out_f16, static_cast<int64_t>(s0_elems), RL.stream);
+          } else {
+            VX_CK(cudaMemcpyAsync(RL.d_remote_z_out, RL.h_remote_z_out[remote_rp], s0_elems * sizeof(float),
+                                  cudaMemcpyHostToDevice, RL.stream));
+            VX_CK(cudaEventRecord(RL.remote_h2d_done[remote_rp], RL.stream));
+            RL.remote_h2d_inflight[remote_rp] = true;
+            kern::launch_m5_add_inplace(RL.d_ar_buf, RL.d_remote_z_out, static_cast<int64_t>(s0_elems), RL.stream);
+          }
+          remote_ran = false;
+        }
+        if (!sc_la.s3_remote_groups_s1.empty()) {
+          const int r1_rows = R - la_remote_slice_half;
+          remote_rp = RL.remote_out_parity;
+          RL.remote_out_parity ^= 1;
+          if (RL.remote_h2d_inflight[remote_rp]) {
+            VX_CK(cudaSetDevice(RL.dev));
+            const auto hs_t0 = vx_profile_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            VX_CK(cudaEventSynchronize(RL.remote_h2d_done[remote_rp]));
+            if (vx_profile_on && vxp.in_step) {
+              vxp.cur_host_sync_us +=
+                  std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - hs_t0).count();
+            }
+            RL.remote_h2d_inflight[remote_rp] = false;
+          }
+          const uint16_t* z_f16_s1 = la_remote_z_f16_ok
+              ? (RL.h_z_in_f16 + static_cast<size_t>(la_remote_slice_half) * static_cast<size_t>(D_lat))
+              : nullptr;
+          const float* z_f32_s1 = RL.h_cpu_z_in + static_cast<size_t>(la_remote_slice_half) * static_cast<size_t>(D_lat);
+          const bool use_pf_f16_s1 = vtq_prefill_f16 && (r1_rows >= 64);
+          remote_ran = true;
+          remote_wait_guard.active = true;
+          remote_res_row_off = la_remote_slice_half;
+          remote_res_rows = r1_rows;
+          remote_aux->dispatch_async(layer_idx, r1_rows, D_lat, z_f32_s1,
+                                     sc_la.s3_remote_groups_s1.data(), static_cast<int>(sc_la.s3_remote_groups_s1.size()),
+                                     sc_la.s3_remote_rows_s1.data(), sc_la.s3_remote_w_s1.data(),
+                                     static_cast<int>(sc_la.s3_remote_rows_s1.size()),
+                                     /*exact_mode=*/false, /*det_reduce=*/false, use_pf_f16_s1,
+                                     RL.h_remote_z_out[remote_rp], z_f16_s1);
+        }
       }
     }
   } else {
@@ -1662,17 +2817,18 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
     }
 
     // Reap completed async promotions (non-blocking during decode/verify, blocking before prefill/det).
-    for (int r = r_beg; r < r_end; ++r) {
+    for (int r = r_beg; r < all_r_end; ++r) {
       reap_rank_promo(ranks[static_cast<size_t>(r)], !allow_promo);
     }
 
     s3_remote_groups.clear();
     s3_remote_rows.clear();
     s3_remote_w.clear();
+    auto& rank_res_les = s3_rank_res_les;
 
-    for (int r = r_beg; r < r_end; ++r) {
+    // Phase 4a: Classify ALL local ranks + collect RemoteAux groups FIRST so RemoteAux RDMA flies BEFORE local GPU launches!
+    for (int r = r_beg; r < all_r_end; ++r) {
       RankCtx& Rk = ranks[static_cast<size_t>(r)];
-      VX_CK(cudaSetDevice(Rk.dev));
       MoeLayerWeights& m = is_mtp ? Rk.mtp.moe : Rk.layers[static_cast<size_t>(layer_idx)].moe;
       const bool has_cache = !m.vram_slot.empty();
       if (has_cache) {
@@ -1681,15 +2837,6 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
           for (int le = 0; le < m.E_l; ++le) m.exp_hits[static_cast<size_t>(le)] >>= 1;
         }
       }
-
-      s3_res_up.clear();
-      s3_res_dn.clear();
-      s3_res_st.clear();
-      s3_res_st.push_back(0);
-      s3_res_row.clear();
-      s3_res_w.clear();
-      s3_res_ff.clear();
-      s3_res_cell_nb.clear();
       if (allow_promo && has_cache) s3_active_le.assign(static_cast<size_t>(m.E_l), 0u);
 
       for (int le = 0; le < m.E_l; ++le) {
@@ -1703,19 +2850,9 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
           m.exp_last_used[static_cast<size_t>(le)] = m.cache_tick;
           if (allow_promo) s3_active_le[static_cast<size_t>(le)] = 1u;
         }
-        if (const uint8_t* du = m.dev_up(le)) {
+        if (m.dev_up(le) != nullptr) {
           s3_cache_hits += static_cast<uint64_t>(cnt);
-          s3_res_up.push_back(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(du)));
-          s3_res_dn.push_back(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(m.dev_down(le))));
-          s3_res_ff.push_back(ffe);
-          const int nb_e = ffe >> 7;
-          const int b = s3_e_off[static_cast<size_t>(ge)];
-          for (int i = 0; i < cnt; ++i) {
-            s3_res_row.push_back(s3_all_row[static_cast<size_t>(b + i)]);
-            s3_res_w.push_back(s3_all_w[static_cast<size_t>(b + i)]);
-            if (m.is_ragged) s3_res_cell_nb.push_back(nb_e);
-          }
-          s3_res_st.push_back(static_cast<int32_t>(s3_res_row.size()));
+          rank_res_les[r].push_back(le);
         } else if (m.is_remote(le)) {
           s3_cache_hits += static_cast<uint64_t>(cnt);
           const int b = s3_e_off[static_cast<size_t>(ge)];
@@ -1729,12 +2866,6 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
           s3_cache_misses += static_cast<uint64_t>(cnt);
           rank_off_les[r].push_back(le);
         }
-      }
-
-      // Immediately dispatch VRAM-hit experts onto GPU stream BEFORE CPU MoE runs (full GPU/CPU overlap!)
-      if (!s3_res_up.empty()) {
-        exec_vtq_batch(Rk, m, s3_res_up, s3_res_dn, s3_res_st, s3_res_row, s3_res_w, s3_res_ff, s3_res_cell_nb,
-                       static_cast<int>(s3_res_up.size()), static_cast<int>(s3_res_row.size()));
       }
 
       // Select at most 1 promotion candidate for async background copy AFTER CPU MoE finishes.
@@ -1784,7 +2915,6 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
                 promo_cand_le[r] = best_le;
                 promo_vic_slot[r] = vic_slot;
                 promo_vic_cls[r] = best_cls;
-                VX_CK(cudaEventRecord(Rk.compute_done, Rk.stream));
               }
             }
           }
@@ -1828,11 +2958,12 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
             promo_cand_le[r] = best_le;
             promo_vic_slot[r] = vic_slot;
             promo_vic_cls[r] = -1;
-            VX_CK(cudaEventRecord(Rk.compute_done, Rk.stream));
           }
         }
       }
     }
+
+    // Phase 4b: Kick RemoteAux RPC IMMEDIATELY BEFORE local GPU launches (maximizes overlap!).
     if (!s3_remote_groups.empty()) {
       if (!layer_has_remote || !remote_aux || !remote_aux->is_ready()) {
         const std::string detail = (remote_aux && !remote_aux->last_error().empty()) ? remote_aux->last_error() : "disconnected";
@@ -1842,8 +2973,22 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
       RL.remote_out_parity ^= 1;
       if (RL.remote_h2d_inflight[remote_rp]) {
         VX_CK(cudaSetDevice(RL.dev));
+        const auto hs_t0 = vx_profile_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         VX_CK(cudaEventSynchronize(RL.remote_h2d_done[remote_rp]));
+        if (vx_profile_on && vxp.in_step) {
+          vxp.cur_host_sync_us +=
+              std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - hs_t0).count();
+        }
         RL.remote_h2d_inflight[remote_rp] = false;
+      }
+      const uint16_t* z_f16_ptr = nullptr;
+      if (step1_gpu_f16_z) {
+        if (*RL.h_z_in_f16_ovf == 0u) {
+          z_f16_ptr = RL.h_z_in_f16;
+        } else {
+          VX_CK(cudaSetDevice(RL.dev));
+          VX_CK(cudaMemcpy(RL.h_cpu_z_in, RL.d_z_in, z_out_bytes, cudaMemcpyDeviceToHost));
+        }
       }
       const bool use_pf_f16 = !det_reduce && vtq_prefill_f16 && (R >= 64);
       remote_ran = true;
@@ -1852,7 +2997,50 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
                                  s3_remote_groups.data(), static_cast<int>(s3_remote_groups.size()),
                                  s3_remote_rows.data(), s3_remote_w.data(), static_cast<int>(s3_remote_rows.size()),
                                  cfg.exact_mode, det_reduce, use_pf_f16,
-                                 RL.h_remote_z_out[remote_rp]);
+                                 RL.h_remote_z_out[remote_rp], z_f16_ptr);
+    }
+
+    // Phase 4c: Launch local VRAM hits across ALL local ranks (PCIe EP-Aux FIRST, then NVLink) in parallel with RemoteAux!
+    for (int oi = 0; oi < n_hit_order; ++oi) {
+      const int r = hit_launch_order[oi];
+      RankCtx& Rk = ranks[static_cast<size_t>(r)];
+      VX_CK(cudaSetDevice(Rk.dev));
+      MoeLayerWeights& m = is_mtp ? Rk.mtp.moe : Rk.layers[static_cast<size_t>(layer_idx)].moe;
+      s3_res_up.clear();
+      s3_res_dn.clear();
+      s3_res_st.clear();
+      s3_res_st.push_back(0);
+      s3_res_row.clear();
+      s3_res_w.clear();
+      s3_res_ff.clear();
+      s3_res_cell_nb.clear();
+      for (int le : rank_res_les[r]) {
+        const uint8_t* du = m.dev_up(le);
+        const uint8_t* dd = m.dev_down(le);
+        const int ffe = m.exp_ff_loc(le);
+        if (!du || !dd || ffe <= 0) continue;
+        const int ge = m.e0 + le;
+        const int cnt = s3_e_cnt[static_cast<size_t>(ge)];
+        const int b = s3_e_off[static_cast<size_t>(ge)];
+        s3_res_up.push_back(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(du)));
+        s3_res_dn.push_back(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dd)));
+        s3_res_ff.push_back(ffe);
+        const int nb_e = ffe >> 7;
+        for (int i = 0; i < cnt; ++i) {
+          s3_res_row.push_back(s3_all_row[static_cast<size_t>(b + i)]);
+          s3_res_w.push_back(s3_all_w[static_cast<size_t>(b + i)]);
+          if (m.is_ragged) s3_res_cell_nb.push_back(nb_e);
+        }
+        s3_res_st.push_back(static_cast<int32_t>(s3_res_row.size()));
+      }
+      if (!s3_res_up.empty()) {
+        if (Rk.is_ep_aux) ra_ran[r] = true;
+        exec_vtq_batch(Rk, m, s3_res_up, s3_res_dn, s3_res_st, s3_res_row, s3_res_w, s3_res_ff, s3_res_cell_nb,
+                       static_cast<int>(s3_res_up.size()), static_cast<int>(s3_res_row.size()));
+      }
+      if (promo_cand_le[r] >= 0 && promo_vic_slot[r] >= 0) {
+        VX_CK(cudaEventRecord(Rk.compute_done, Rk.stream));
+      }
     }
   }
   const auto s3_t2 = prof_s3_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -1861,7 +3049,7 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
   // Step 5: Execute all VRAM-missed experts via AVX2 CPU MoE (decode/verify & det) OR Hybrid CPU+PCIe (prefill)!
   if (!use_la && cpu_all_misses) {
     s3_cpu_tasks.clear();
-    for (int r = r_beg; r < r_end; ++r) {
+    for (int r = r_beg; r < all_r_end; ++r) {
       const RankCtx& Rk = ranks[static_cast<size_t>(r)];
       const MoeLayerWeights& m = is_mtp ? Rk.mtp.moe : Rk.layers[static_cast<size_t>(layer_idx)].moe;
       for (int le : rank_off_les[r]) {
@@ -1869,7 +3057,7 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
         const int b = s3_e_off[static_cast<size_t>(ge)];
         const int cnt = s3_e_cnt[static_cast<size_t>(ge)];
         const int ffe = m.exp_ff_loc(le);
-        s3_cpu_tasks.push_back({m.host_up_raw(le), m.host_down_raw(le), m.vtype_up, m.vtype_down, b, b + cnt, ffe});
+        s3_cpu_tasks.push_back({m.host_up_raw(le), m.host_down_raw(le), m.vtype_up, m.vtype_down, b, b + cnt, ffe, m.w_dn_neuron_major});
         st.expert_misses += 1;
         st.expert_miss_bytes += static_cast<uint64_t>(m.exp_pair_bytes_loc(le));
       }
@@ -1901,7 +3089,7 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
     bool cpu_ran = (use_la && la_cpu_cp >= 0);
     AsyncCpuGuard cpu_wait_guard{&s3_cpu_runner, false};
     if (use_la) {
-      for (int r = r_beg; r < r_end; ++r) gpu_off_les[r] = std::move(sc_la.gpu_off_les[r]);
+      for (int r = r_beg; r < all_r_end; ++r) gpu_off_les[r] = std::move(sc_la.gpu_off_les[r]);
     } else {
       s3_cpu_tasks.clear();
       if (cpu_hybrid_prefill) {
@@ -1912,7 +3100,7 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
         };
         std::vector<MissItem> all_miss;
         int64_t tot_blks = 0;
-        for (int r = r_beg; r < r_end; ++r) {
+        for (int r = r_beg; r < all_r_end; ++r) {
           const RankCtx& Rk = ranks[static_cast<size_t>(r)];
           const MoeLayerWeights& m = is_mtp ? Rk.mtp.moe : Rk.layers[static_cast<size_t>(layer_idx)].moe;
           for (int le : rank_off_les[r]) {
@@ -1962,7 +3150,7 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
           const RankCtx& Rk = ranks[static_cast<size_t>(it.r)];
           const MoeLayerWeights& m = is_mtp ? Rk.mtp.moe : Rk.layers[static_cast<size_t>(layer_idx)].moe;
           const int b = s3_e_off[static_cast<size_t>(it.ge)];
-          s3_cpu_tasks.push_back({m.host_up_raw(it.le), m.host_down_raw(it.le), m.vtype_up, m.vtype_down, b, b + it.cnt, it.ff});
+          s3_cpu_tasks.push_back({m.host_up_raw(it.le), m.host_down_raw(it.le), m.vtype_up, m.vtype_down, b, b + it.cnt, it.ff, m.w_dn_neuron_major});
           st.expert_misses += 1;
           st.expert_miss_bytes += static_cast<uint64_t>(m.exp_pair_bytes_loc(it.le));
         }
@@ -1976,7 +3164,7 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
           gpu_off_les[it.r].push_back(it.le);
         }
       } else {
-        for (int r = r_beg; r < r_end; ++r) gpu_off_les[r] = std::move(rank_off_les[r]);
+        for (int r = r_beg; r < all_r_end; ++r) gpu_off_les[r] = std::move(rank_off_les[r]);
       }
 
       if (!s3_cpu_tasks.empty()) {
@@ -2010,7 +3198,7 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
 
     int off_pos[kMaxWorld] = {};
     int buf_idx[kMaxWorld] = {};
-    for (int r = r_beg; r < r_end; ++r) {
+    for (int r = r_beg; r < all_r_end; ++r) {
       const MoeLayerWeights& m = is_mtp ? ranks[static_cast<size_t>(r)].mtp.moe
                                         : ranks[static_cast<size_t>(r)].layers[static_cast<size_t>(layer_idx)].moe;
       st.expert_misses += static_cast<uint64_t>(gpu_off_les[r].size());
@@ -2020,7 +3208,7 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
     }
     while (true) {
       bool any_work = false;
-      for (int r = r_beg; r < r_end; ++r) {
+      for (int r = r_beg; r < all_r_end; ++r) {
         const int n_off = static_cast<int>(gpu_off_les[r].size());
         if (off_pos[r] >= n_off) continue;
         any_work = true;
@@ -2101,7 +3289,11 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
             uint8_t* du = Rk.d_stage_up[b] + s3_st_up_off[static_cast<size_t>(k)];
             uint8_t* dd = Rk.d_stage_down[b] + s3_st_dn_off[static_cast<size_t>(k)];
             kern::launch_m5_moe_vtq_swizzle_raw_to_qp(m.vtype_up, su, du, ffe, D_lat, Rk.stream);
-            kern::launch_m5_moe_vtq_swizzle_raw_to_qp(m.vtype_down, sd, dd, D_lat, ffe, Rk.stream);
+            if (m.w_dn_neuron_major) {
+              kern::launch_m5_moe_vtq_swizzle_nm_row(m.vtype_down, sd, dd, ffe, D_lat, Rk.stream);
+            } else {
+              kern::launch_m5_moe_vtq_swizzle_raw_to_qp(m.vtype_down, sd, dd, D_lat, ffe, Rk.stream);
+            }
           }
         } else {
           const int cap = std::max(1, Rk.stage_slots_per_buf);
@@ -2141,10 +3333,15 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
             uint8_t* du = Rk.d_stage_up[b] + static_cast<size_t>(k) * m.up_exp_bytes;
             uint8_t* dd = Rk.d_stage_down[b] + static_cast<size_t>(k) * m.down_exp_bytes;
             kern::launch_m5_moe_vtq_swizzle_raw_to_qp(m.vtype_up, su, du, lff, D_lat, Rk.stream);
-            kern::launch_m5_moe_vtq_swizzle_raw_to_qp(m.vtype_down, sd, dd, D_lat, lff, Rk.stream);
+            if (m.w_dn_neuron_major) {
+              kern::launch_m5_moe_vtq_swizzle_nm_row(m.vtype_down, sd, dd, lff, D_lat, Rk.stream);
+            } else {
+              kern::launch_m5_moe_vtq_swizzle_raw_to_qp(m.vtype_down, sd, dd, D_lat, lff, Rk.stream);
+            }
           }
         }
         VX_CK(cudaEventRecord(Rk.stage_free[b], Rk.stream));
+        if (Rk.is_ep_aux) ra_ran[r] = true;
         exec_vtq_batch(Rk, m, s3_st_up, s3_st_dn, s3_st_starts, s3_st_row, s3_st_w, s3_st_ff, s3_st_cell_nb,
                        ob, static_cast<int>(s3_st_row.size()));
         off_pos[r] += ob;
@@ -2168,7 +3365,45 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
     }
   }
 
-  // Fold async 40GbE RemoteAux partial sum into RL.d_ar_buf (already waiting in pinned RAM under Lookahead!).
+  // Fold PCIe EP-Aux partial sums into their owning NVLink ranks in exact FP32 (zero overflow, zero host sync!).
+  if (use_ep_aux) {
+    for (int ar = ep_aux_beg(); ar < ep_aux_end(); ++ar) {
+      if (!ra_ran[ar]) continue;
+      RankCtx& RA = ranks[static_cast<size_t>(ar)];
+      RankCtx& RO = ranks[static_cast<size_t>(RA.ep_owner_rank)];
+      VX_CK(cudaSetDevice(RA.dev));
+      if (RA.ep_aux_p2p) {
+        VX_CK(cudaMemcpyPeerAsync(RA.d_ep_out_f32, RO.dev, RA.d_ar_buf, RA.dev, z_out_bytes, RA.stream));
+        VX_CK(cudaEventRecord(RA.ep_out_done, RA.stream));
+      } else {
+        VX_CK(cudaMemcpyAsync(RA.h_ep_z_out, RA.d_ar_buf, z_out_bytes, cudaMemcpyDeviceToHost, RA.stream));
+        VX_CK(cudaEventRecord(RA.ep_out_done, RA.stream));
+        VX_CK(cudaSetDevice(RO.dev));
+        VX_CK(cudaStreamWaitEvent(RO.copy_stream, RA.ep_out_done, 0));
+        VX_CK(cudaMemcpyAsync(RA.d_ep_out_f32, RA.h_ep_z_out, z_out_bytes, cudaMemcpyHostToDevice, RO.copy_stream));
+        VX_CK(cudaEventRecord(RA.ep_owner_out_done, RO.copy_stream));
+      }
+    }
+    if (!is_mtp && vx_profile_on && vxp.in_step) {
+      vxp_rec_end(layer_idx, VxpGpuSlot::PCIeAux);
+    }
+    for (int ar = ep_aux_beg(); ar < ep_aux_end(); ++ar) {
+      RankCtx& RA = ranks[static_cast<size_t>(ar)];
+      RankCtx& RO = ranks[static_cast<size_t>(RA.ep_owner_rank)];
+      if (!ra_ran[ar]) {
+        if (ra_has_input[ar] && !RA.ep_aux_p2p) {
+          VX_CK(cudaSetDevice(RO.dev));
+          VX_CK(cudaStreamWaitEvent(RO.stream, RA.ep_in_done, 0));
+        }
+        continue;
+      }
+      VX_CK(cudaSetDevice(RO.dev));
+      VX_CK(cudaStreamWaitEvent(RO.stream, RA.ep_aux_p2p ? RA.ep_out_done : RA.ep_owner_out_done, 0));
+      kern::launch_m5_add_inplace(RO.d_ar_buf, RA.d_ep_out_f32, static_cast<int64_t>(R) * D_lat, RO.stream);
+    }
+  }
+
+  // Fold async 40GbE/RoCEv2 RemoteAux partial sum into RL.d_ar_buf (already waiting in pinned RAM under Lookahead!).
   if (remote_ran) {
     remote_wait_guard.active = false;
     la_remote_guard.active = false;
@@ -2177,31 +3412,49 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
     if (!remote_aux->wait_and_receive(&resp_is_fp16, &ra_err)) {
       fail_device(-1, "mistral5: remote-aux EXEC failed at layer {} (session closed): {}", layer_idx, ra_err);
     }
+    if (vx_profile_on && vxp.in_step) {
+      vxp.cur_ra_send_us += remote_aux->last_rpc_send_us();
+      vxp.cur_ra_wait_us += remote_aux->last_rpc_wait_us();
+      vxp.cur_ra_worker_us += remote_aux->last_rpc_worker_us();
+    }
     VX_CK(cudaSetDevice(RL.dev));
+    const size_t ra_off_elems = static_cast<size_t>(remote_res_row_off) * static_cast<size_t>(D_lat);
+    const size_t ra_elems = static_cast<size_t>(remote_res_rows) * static_cast<size_t>(D_lat);
     if (resp_is_fp16) {
-      const size_t f16_bytes = static_cast<size_t>(R) * static_cast<size_t>(D_lat) * sizeof(__half);
+      const size_t f16_bytes = ra_elems * sizeof(__half);
       VX_CK(cudaMemcpyAsync(RL.d_remote_z_out_f16, RL.h_remote_z_out[remote_rp], f16_bytes,
                             cudaMemcpyHostToDevice, RL.stream));
       VX_CK(cudaEventRecord(RL.remote_h2d_done[remote_rp], RL.stream));
       RL.remote_h2d_inflight[remote_rp] = true;
-      kern::launch_m5_add_f16_inplace(RL.d_ar_buf, RL.d_remote_z_out_f16, static_cast<int64_t>(R) * D_lat, RL.stream);
+      kern::launch_m5_add_f16_inplace(RL.d_ar_buf + ra_off_elems, RL.d_remote_z_out_f16,
+                                      static_cast<int64_t>(ra_elems), RL.stream);
     } else {
-      VX_CK(cudaMemcpyAsync(RL.d_remote_z_out, RL.h_remote_z_out[remote_rp], z_out_bytes,
+      VX_CK(cudaMemcpyAsync(RL.d_remote_z_out, RL.h_remote_z_out[remote_rp], ra_elems * sizeof(float),
                             cudaMemcpyHostToDevice, RL.stream));
       VX_CK(cudaEventRecord(RL.remote_h2d_done[remote_rp], RL.stream));
       RL.remote_h2d_inflight[remote_rp] = true;
-      kern::launch_m5_add_inplace(RL.d_ar_buf, RL.d_remote_z_out, static_cast<int64_t>(R) * D_lat, RL.stream);
+      kern::launch_m5_add_inplace(RL.d_ar_buf + ra_off_elems, RL.d_remote_z_out,
+                                  static_cast<int64_t>(ra_elems), RL.stream);
     }
+  }
+
+  if (!is_mtp && vx_profile_on && vxp.in_step) {
+    vxp_rec_end(layer_idx, VxpGpuSlot::LocalMoE);
   }
 
   // Step 6: ONE combined AllReduce of [z_out_partial (R*D_lat) | u_shared_partial (R*D)] + routed_norm + routed_up!
   const auto s3_ta0 = prof_s3_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-  allreduce_ar_buf(static_cast<int64_t>(R) * (D_lat + D), false, stage_id);
+  const bool moe_norm_fused = try_eager_fused_ar_moe_routed_norm(r_beg, r_end, stage_id, layer_idx, is_mtp, R);
+  if (!moe_norm_fused) {
+    allreduce_ar_buf(static_cast<int64_t>(R) * (D_lat + D), false, stage_id);
+  }
   for (int r = r_beg; r < r_end; ++r) {
     RankCtx& Rk = ranks[static_cast<size_t>(r)];
     VX_CK(cudaSetDevice(Rk.dev));
     const MoeLayerWeights& m = is_mtp ? Rk.mtp.moe : Rk.layers[static_cast<size_t>(layer_idx)].moe;
-    kern::launch_m5_rmsnorm(Rk.d_ar_buf, m.routed_norm, rms_eps, Rk.d_z_norm, R, D_lat, Rk.stream);
+    if (!moe_norm_fused) {
+      kern::launch_m5_rmsnorm(Rk.d_ar_buf, m.routed_norm, rms_eps, Rk.d_z_norm, R, D_lat, Rk.stream);
+    }
     launch_linear(Rk, m.routed_up, Rk.d_z_norm, Rk.d_u_routed, R, D_lat, D, false, det_reduce);
   }
   if (prof_s3_on) s3_prof.ar_ms += ms_since(s3_ta0);
@@ -2209,7 +3462,7 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
   // Step 7: Enqueue non-blocking async hot-expert promotion onto persistent background promo_thread
   const auto s3_tp0 = prof_s3_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   bool queued_any = false;
-  for (int r = r_beg; r < r_end; ++r) {
+  for (int r = r_beg; r < all_r_end; ++r) {
     const int cand_le = promo_cand_le[r];
     const int vic_slot = promo_vic_slot[r];
     const int vic_cls = promo_vic_cls[r];

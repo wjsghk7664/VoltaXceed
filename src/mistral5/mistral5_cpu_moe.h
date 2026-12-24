@@ -16,12 +16,13 @@ namespace vx::mistral5 {
 
 struct CpuMoeTask {
   const uint8_t* up_raw = nullptr;    // [exp_ff, D_lat] canonical VTQ
-  const uint8_t* down_raw = nullptr;  // [D_lat, exp_ff] canonical VTQ
+  const uint8_t* down_raw = nullptr;  // [D_lat, exp_ff] or [exp_ff, D_lat] (when w_dn_neuron_major) canonical VTQ
   int vtype_up = 0;
   int vtype_down = 0;
   int cell_start = 0;                 // slice into cell_rows / cell_w: [cell_start, cell_end)
   int cell_end = 0;
   int exp_ff = 0;                     // 0 = use execute()'s exp_ff; >0 = per-expert ragged ff (multiple of 128)
+  bool w_dn_neuron_major = false;     // true => down_raw is Neuron-Major VTQ_NM [exp_ff, D_lat/128]
 };
 
 class M5CpuMoePool {

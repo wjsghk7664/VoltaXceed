@@ -338,7 +338,7 @@ __global__ void __launch_bounds__(kXThreads, NP <= 2 ? 2 : 1) tx_kernel(const Ge
             if (S == 1) {
               int sg, lo;
               seg_of(a, r, sg, lo);
-              ep.store(a, sg, lo, t, v);
+              ep_store_compact(ep, a, sg, lo, t, v);
             } else {
               constexpr int kWsRow = NP <= 2 ? 8 : 4 * NP;
               ws[(static_cast<int64_t>(s) * kWsRow + t) * a.total_rows + r] = v;
@@ -362,7 +362,7 @@ __global__ void __launch_bounds__(kXThreads, NP <= 2 ? 2 : 1) tx_kernel(const Ge
           for (int k = 0; k < S; ++k) v += __ldcg(ws + (static_cast<int64_t>(k) * kWsRow + t) * a.total_rows + r);
           int sg, lo;
           seg_of(a, r, sg, lo);
-          ep.store(a, sg, lo, t, v);
+          ep_store_compact(ep, a, sg, lo, t, v);
         }
         if (threadIdx.x == 0) tc2v3::g_tc2_cnt[slot][ct] = 0u;
       }

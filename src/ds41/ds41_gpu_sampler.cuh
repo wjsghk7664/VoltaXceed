@@ -72,26 +72,34 @@ class GpuSamplerWorkspace {
   void destroy();
 
   bool sample_single(int dev, cudaStream_t stream, const float* d_logits, int n_eval, int vocab,
-                     const GpuSampleParams& p, int32_t* out_toks, bool* out_fallback);
+                     const GpuSampleParams& p, int32_t* out_toks, bool* out_fallback,
+                     uint32_t* out_row_fb_mask = nullptr);
 
   bool sample_tp4(const int devs[4], const cudaStream_t streams[4], const float* const d_logits[4],
                   int n_eval, int v_loc, int vocab, const GpuSampleParams& p,
-                  int32_t* out_toks, bool* out_fallback);
+                  int32_t* out_toks, bool* out_fallback,
+                  uint32_t* out_row_fb_mask = nullptr);
 
   // Exact lossless speculative tree verification on GPU (1-GPU or 4-GPU NVLink TP-4).
-  // Returns n_acc in [1, n_eval] with *out_fallback = false on success, or 0 with *out_fallback = true
-  // if any visited node requires exact host fallback (e.g., flat top-p nucleus > top-K or all tokens masked).
+  // Returns n_acc in [1, n_eval] with *out_fallback = false on success.
+  // When a visited node requires host fallback (e.g. flat top-p nucleus > top-K):
+  //   - If `out_fallback_node != nullptr`, preserves the already-verified prefix [0..prefix_acc-1] in
+  //     out_accepted/out_accepted_nodes, sets *out_fallback_node = visited_node, *out_fallback = true,
+  //     and returns prefix_acc (in [0, n_eval-1]) so callers can finish via per-row 517 KB D2H!
+  //   - If `out_fallback_node == nullptr` (or on CUDA/non-node error), sets *out_fallback = true and returns 0.
   int verify_single(int dev, cudaStream_t stream, const float* d_logits, int n_eval, int vocab,
                     const GpuVerifyParams& vp,
                     int32_t out_accepted[Config::kMaxSpecWindow],
                     int8_t out_accepted_nodes[Config::kMaxSpecWindow],
-                    int* out_relaxed, bool* out_fallback);
+                    int* out_relaxed, bool* out_fallback,
+                    int* out_fallback_node = nullptr);
 
   int verify_tp4(const int devs[4], const cudaStream_t streams[4], const float* const d_logits[4],
                  int n_eval, int v_loc, int vocab, const GpuVerifyParams& vp,
                  int32_t out_accepted[Config::kMaxSpecWindow],
                  int8_t out_accepted_nodes[Config::kMaxSpecWindow],
-                 int* out_relaxed, bool* out_fallback);
+                 int* out_relaxed, bool* out_fallback,
+                 int* out_fallback_node = nullptr);
 
  private:
   struct Impl;

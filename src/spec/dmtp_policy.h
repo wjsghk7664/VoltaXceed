@@ -77,16 +77,47 @@ struct DraftPlanOverride {
   bool prefer_128k = true;
 };
 
-// Sliding-window ring-buffer capacity for DFlash2/DMTP KV cache:
-// When `sliding_window > 0`, caps physical KV storage to the smallest power-of-2 >= sliding_window + 512
-// (e.g. 4096 for window=2048, giving 2048 tokens of rollback cushion while saving 63-315 MB/slot at 16K-64K).
+// Max speculative block overshoot reserved inside power-of-2 sliding-window KV rings (B_max = 16).
+inline constexpr int kKvRingSpecMargin = 16;
+
+// Exact power-of-2 sliding-window ring-buffer capacity for DFlash2/DMTP KV cache:
+// When `sliding_window > 0`, caps physical KV storage to the smallest power-of-2 >= sliding_window
+// (exact 2048 for window=2048, halving draft KV VRAM from 83.9 MB to 41.9 MB/slot at 4K-64K ctx).
+// Uncommitted speculative safety is enforced via kv_effective_sliding_window() (= 2032 for ring=2048).
 inline int kv_ring_capacity(int max_ctx, int sliding_window = 2048) {
   const int eff_ctx = std::max(1, max_ctx);
   if (sliding_window <= 0) return eff_ctx;
-  const int need = sliding_window + 512;
   int ring = 1;
-  while (ring < need && ring < (1 << 20)) ring <<= 1;
+  while (ring < sliding_window && ring < (1 << 20)) ring <<= 1;
   return (eff_ctx > ring) ? ring : eff_ctx;
+}
+
+// Effective attention sliding window inside a wrapping power-of-2 KV ring buffer:
+// Reserves `kKvRingSpecMargin` (16) slots whenever wrapping is active (`kv_ring_cap < max_ctx`)
+// so up to B_max=16 uncommitted speculative pre-ingest writes can never overwrite readable live KV
+// before commit/rollback.
+// Note for long-context drafter parity comparisons (`max_ctx > 2048`): when `sliding_window == 2048`
+// and the physical ring shrinks to `kv_ring_cap == 2048`, the effective drafter attention window is
+// `2032` (`2048 - kKvRingSpecMargin`). Target verification stays 100% lossless (speculative rejection
+// sampling guarantees exact target distribution equivalence), while draft-proposal parity checks at
+// `pos > 2032` must compare against window `2032` rather than an unshrunk `2048`-slot buffer.
+inline int kv_effective_sliding_window(int sliding_window, int kv_ring_cap, int max_ctx) {
+  if (sliding_window <= 0) return sliding_window;
+  const bool ring_active = (kv_ring_cap > 0 && kv_ring_cap < max_ctx &&
+                            (kv_ring_cap & (kv_ring_cap - 1)) == 0);
+  if (!ring_active) return sliding_window;
+  const int max_safe = std::max(1, kv_ring_cap - kKvRingSpecMargin);
+  return std::min(sliding_window, max_safe);
+}
+
+// Exact ring-coverage predicate shared by DFlash2Engine::kv_ring_covers(), restore_req(), and unit tests.
+inline bool kv_ring_covers_bounds(int start_pos, int written_max, int eff_window,
+                                  int kv_ring_cap, int kv_ring_mask) {
+  if (kv_ring_mask <= 0 || kv_ring_cap <= 0) return true;
+  const int eff_w = std::max(1, eff_window);
+  const int k_lo = std::max(0, start_pos - (eff_w - 1));
+  const int min_valid = std::max(0, written_max - kv_ring_cap + 1);
+  return k_lo >= min_valid;
 }
 
 // Exact per-slot fp16 KV cache footprint of a DFlash2 / DMTP draft engine.
@@ -708,9 +739,28 @@ inline int count_vocab_file_rows(const std::filesystem::path& p, int max_rows) {
   return count;
 }
 
+inline bool env_prefers_en_vocab() {
+  auto to_lower = [](std::string s) {
+    for (char& ch : s) {
+      if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    return s;
+  };
+  if (const auto lp = vx::platform::env_utf8("VX_LANG_PROFILE"); lp && !lp->empty()) {
+    const std::string s = to_lower(*lp);
+    if (s == "en" || s == "en-only" || s == "english" || s == "latin" || s == "global") return true;
+  }
+  if (const auto lg = vx::platform::env_utf8("VX_LANG_GUARD"); lg && !lg->empty()) {
+    const std::string s = to_lower(*lg);
+    if (s == "auto-en" || s == "force-en" || s == "auto-latin" || s == "force-latin") return true;
+  }
+  return false;
+}
+
 inline std::string resolve_vocab_file_path(const std::string& model_dir, const std::filesystem::path& gguf_dir,
                                            int hidden_size, int active_vocab, bool prefer_128k,
-                                           const std::filesystem::path& exe_dir_in = {}) {
+                                           const std::filesystem::path& exe_dir_in = {},
+                                           bool prefer_en_vocab = false) {
   if (const auto vf = vx::platform::env_utf8("VX_DFLASH2_VOCAB"); vf && !vf->empty()) {
     const std::string_view sv(*vf);
     if (sv == "none" || sv == "full" || sv == "off" || sv == "0") return "";
@@ -720,46 +770,83 @@ inline std::string resolve_vocab_file_path(const std::string& model_dir, const s
   std::error_code ec;
   std::filesystem::path mdir = vx::platform::utf8_path(model_dir);
   if (std::filesystem::is_regular_file(mdir, ec)) mdir = mdir.parent_path();
-  std::vector<std::filesystem::path> dirs;
-  if (!mdir.empty()) dirs.push_back(mdir);
+
+  std::vector<std::filesystem::path> target_dirs;
   if (!gguf_dir.empty()) {
-    dirs.push_back(gguf_dir);
-    dirs.push_back(gguf_dir / "vx_assets");
+    target_dirs.push_back(gguf_dir);
+    target_dirs.push_back(gguf_dir / "vx_assets");
   }
+
+  std::vector<std::filesystem::path> asset_dirs;
   if (const auto ad = vx::platform::env_utf8("VX_ASSETS_DIR"); ad && !ad->empty()) {
-    dirs.push_back(vx::platform::utf8_path(*ad));
+    asset_dirs.push_back(vx::platform::utf8_path(*ad));
   }
   if (const auto cdir = vx::platform::cache_dir(); !cdir.empty()) {
-    dirs.push_back(cdir);
-    dirs.push_back(cdir / "assets");
+    asset_dirs.push_back(cdir);
+    asset_dirs.push_back(cdir / "assets");
   }
   const std::filesystem::path edir = !exe_dir_in.empty() ? exe_dir_in : vx::platform::executable_dir();
   if (!edir.empty()) {
-    dirs.push_back(edir / "assets");
+    asset_dirs.push_back(edir / "assets");
     if (edir.has_parent_path()) {
-      dirs.push_back(edir.parent_path() / "assets");
-      dirs.push_back(edir.parent_path() / "share" / "voltaxceed" / "assets");
-      dirs.push_back(edir.parent_path() / "share" / "cudaxceed" / "assets");
-      dirs.push_back(edir.parent_path() / "share" / "amperexceed" / "assets");
-      dirs.push_back(edir.parent_path() / "share" / "blackwellxceed" / "assets");
+      asset_dirs.push_back(edir.parent_path() / "assets");
+      asset_dirs.push_back(edir.parent_path() / "share" / "voltaxceed" / "assets");
+      asset_dirs.push_back(edir.parent_path() / "share" / "cudaxceed" / "assets");
+      asset_dirs.push_back(edir.parent_path() / "share" / "amperexceed" / "assets");
+      asset_dirs.push_back(edir.parent_path() / "share" / "blackwellxceed" / "assets");
     }
   }
-  dirs.push_back(std::filesystem::path("assets"));
+  asset_dirs.push_back(std::filesystem::path("assets"));
+
   const bool is_fn = (hidden_size == 2560);
   std::vector<std::filesystem::path> cands;
-  if (prefer_128k) {
-    for (const auto& d : dirs) {
-      if (is_fn) cands.push_back(d / "qwen38fn_enko_vocab128k_ids.txt");
-      cands.push_back(d / "qwen4_enko_vocab128k_ids.txt");
-    }
-  }
-  for (const auto& d : dirs) {
+  auto push_en64k = [&](const std::filesystem::path& d) {
+    if (d.empty()) return;
+    cands.push_back(d / "vocab64k_en.txt");
+    if (is_fn) cands.push_back(d / "qwen38fn_en_vocab64k_ids.txt");
+    cands.push_back(d / "qwen4_en_vocab64k_ids.txt");
+  };
+  auto push_64k = [&](const std::filesystem::path& d, bool include_en_first) {
+    if (d.empty()) return;
+    if (include_en_first) cands.push_back(d / "vocab64k_en.txt");
     if (is_fn) {
       cands.push_back(d / "vocab64k_ko_en.txt");
       cands.push_back(d / "qwen38fn_vocab64k_ids.txt");
     }
     cands.push_back(d / "qwen4_ko_vocab64k_ids.txt");
     cands.push_back(d / "vocab64k_ids.txt");
+    cands.push_back(d / "vocab_ids.txt");
+  };
+  auto push_128k = [&](const std::filesystem::path& d) {
+    if (d.empty()) return;
+    if (is_fn) cands.push_back(d / "qwen38fn_enko_vocab128k_ids.txt");
+    cands.push_back(d / "qwen4_enko_vocab128k_ids.txt");
+  };
+
+  // Explicit EN/Latin language profile: check EN 64K vocabs in strict 3-tier order (draft_dir -> target_model_dir -> assets/).
+  if (prefer_en_vocab) {
+    push_en64k(mdir);
+    for (const auto& d : target_dirs) push_en64k(d);
+    for (const auto& d : asset_dirs) push_en64k(d);
+  }
+
+  // Strict 3-tier auto-discovery priority when no explicit --draft-vocab / VX_DFLASH2_VOCAB is passed:
+  //   1. draft_dir        (EN-DFlash2 grabs its co-located vocab64k_en.txt first)
+  //   2. target_model_dir (KO-DFlash2 grabs target_model_dir/qwen4_ko_vocab64k_ids.txt before repo 128K assets)
+  //   3. shared/repo assets/ fallback (128K if prefer_128k, else 64K)
+  if (!mdir.empty()) {
+    push_64k(mdir, /*include_en_first=*/!prefer_en_vocab);
+    if (prefer_128k && !prefer_en_vocab) push_128k(mdir);
+  }
+  for (const auto& d : target_dirs) {
+    push_64k(d, /*include_en_first=*/!prefer_en_vocab);
+    if (prefer_128k && !prefer_en_vocab) push_128k(d);
+  }
+  if (prefer_128k && !prefer_en_vocab) {
+    for (const auto& d : asset_dirs) push_128k(d);
+  }
+  for (const auto& d : asset_dirs) {
+    push_64k(d, /*include_en_first=*/false);
   }
   for (const auto& vp : cands) {
     if (!vp.empty() && std::filesystem::exists(vp, ec) && std::filesystem::is_regular_file(vp, ec)) {
@@ -771,9 +858,11 @@ inline std::string resolve_vocab_file_path(const std::string& model_dir, const s
 
 inline int resolve_vocab_head_rows(const std::string& model_dir, const std::filesystem::path& gguf_dir,
                                    int hidden_size, int active_vocab, bool prefer_128k,
-                                   const std::filesystem::path& exe_dir = {}) {
+                                   const std::filesystem::path& exe_dir = {},
+                                   bool prefer_en_vocab = false) {
   const int full_v = std::max(1, active_vocab);
-  const std::string vp = resolve_vocab_file_path(model_dir, gguf_dir, hidden_size, full_v, prefer_128k, exe_dir);
+  const std::string vp =
+      resolve_vocab_file_path(model_dir, gguf_dir, hidden_size, full_v, prefer_128k, exe_dir, prefer_en_vocab);
   if (vp.empty()) return full_v;
   const int n = count_vocab_file_rows(vx::platform::utf8_path(vp), full_v);
   return (n > 0) ? n : full_v;
@@ -1198,5 +1287,296 @@ inline CheckpointShape read_checkpoint_shape(const std::string& model_dir, int f
   if (parse_checkpoint_shape_json(text, parsed)) return parsed;
   return out;
 }
+
+// Adaptive per-slot DFlash2 draft window controller (Pillar 1A):
+// Dynamically selects block size B in {4, (5), 8, 16} (draft length K = B - 1 in {3, (4), 7, 15})
+// matching exact target CUDA Graph buckets R in {4, (5), 8, 16}.
+// Driven by per-slot rolling EMA `ema_tau` (alpha=0.25, init=7.0), ProseState::prose(),
+// expert_vram_residency + H2D link penalty on offload/PCIe topologies, has_grammar,
+// right-censoring compensation on full-block acceptance, and 2-round +/-0.6 deadband hysteresis.
+inline bool resolve_adaptive_draft_k_enabled(bool preset_default_or_lossless,
+                                             bool require_batch_invariance,
+                                             bool verify_mode,
+                                             bool draft_explicitly_pinned,
+                                             bool block_env_explicit,
+                                             const char* env_val = nullptr) noexcept {
+  // Never break reproducibility / batch-invariance / verification runs.
+  if (require_batch_invariance || verify_mode) return false;
+  if (env_val && *env_val) {
+    if (iequals_ascii(env_val, "0") || iequals_ascii(env_val, "off") ||
+        iequals_ascii(env_val, "false") || iequals_ascii(env_val, "no")) {
+      return false;
+    }
+    if (iequals_ascii(env_val, "1") || iequals_ascii(env_val, "on") ||
+        iequals_ascii(env_val, "true") || iequals_ascii(env_val, "yes") ||
+        iequals_ascii(env_val, "5")) {
+      return true;
+    }
+    return std::atoi(env_val) != 0;
+  }
+  if (!preset_default_or_lossless) return false;
+  if (draft_explicitly_pinned || block_env_explicit) return false;
+  return true;
+}
+
+struct AdaptiveDraftKConfig {
+  bool enabled = true;
+  bool allow_b5 = false;               // optional K=4 / B=5 (exact R=5 target graph when VX_BUCKET5=1)
+  int max_block_size = 16;             // session upper bound (typically 16)
+  int min_block_size = 4;              // lower bound (B=4 -> K=3 -> R=4)
+  float ema_alpha = 0.25f;             // rolling EMA smoothing factor
+  float ema_init = 7.0f;               // initial E[tau] estimate
+  float low_thresh = 3.2f;             // ema_tau < 3.2 -> low bucket (B=4 or B=5; lossless prose E[tau]~2.5)
+  float high_thresh = 6.0f;            // ema_tau >= 6.0 -> high bucket (B=16; keeps code/struct locked at B=16)
+  float hysteresis_band = 0.6f;        // +/- 0.6 deadband around thresholds
+  int hysteresis_rounds = 2;           // consecutive rounds required before switching bucket
+  double expert_vram_residency = 1.0;  // 1.0 = All-VRAM, < 1.0 = S3/3-tier offload
+  double h2d_gbs = 12.0;               // host-to-device bandwidth (GB/s) for offload penalty scaling
+  double miss_cost_ms = 8.0;           // nominal cold-miss penalty weight
+};
+
+struct AdaptiveDraftKController {
+  struct SlotState {
+    float ema_tau = 7.0f;
+    int current_B = 16;
+    int pending_B = 0;
+    int pending_streak = 0;
+    uint32_t rounds = 0;
+    int last_drafted_k = 0;
+    int last_draft_B = 16;
+    bool last_prose = false;
+    bool last_grammar = false;
+    bool initialized = false;
+  };
+
+  AdaptiveDraftKConfig cfg{};
+  std::array<SlotState, kMaxBatchReqs> slots{};
+  uint64_t count_b4 = 0;
+  uint64_t count_b5 = 0;
+  uint64_t count_b8 = 0;
+  uint64_t count_b16 = 0;
+
+  int low_bucket(bool has_grammar = false) const noexcept {
+    const int max_b = std::clamp(cfg.max_block_size, 2, 16);
+    int lo = cfg.allow_b5 ? 5 : std::clamp(cfg.min_block_size, 2, 16);
+    if (has_grammar && cfg.expert_vram_residency >= 0.70) {
+      lo = std::max(lo, 8);
+    }
+    return std::min(lo, max_b);
+  }
+
+  int mid_bucket() const noexcept {
+    const int max_b = std::clamp(cfg.max_block_size, 2, 16);
+    return std::min(8, max_b);
+  }
+
+  int high_bucket() const noexcept {
+    return std::clamp(cfg.max_block_size, 2, 16);
+  }
+
+  double offload_reject_penalty() const noexcept {
+    const double res = std::isfinite(cfg.expert_vram_residency)
+                           ? std::clamp(cfg.expert_vram_residency, 0.0, 1.0)
+                           : 1.0;
+    if (res >= 0.99) return 0.0;
+    const double bw = (std::isfinite(cfg.h2d_gbs) && cfg.h2d_gbs > 1.0) ? cfg.h2d_gbs : 1.0;
+    const double cost = (std::isfinite(cfg.miss_cost_ms) && cfg.miss_cost_ms > 0.0) ? cfg.miss_cost_ms : 8.0;
+    return (1.0 - res) * cost / bw;
+  }
+
+  void effective_thresholds(bool prose_now, bool has_grammar,
+                            float& out_low, float& out_high) const noexcept {
+    float lo = cfg.low_thresh;
+    float hi = cfg.high_thresh;
+    const double raw_pen = offload_reject_penalty();
+    const double res = std::isfinite(cfg.expert_vram_residency)
+                           ? std::clamp(cfg.expert_vram_residency, 0.0, 1.0)
+                           : 1.0;
+    // Offload/PCIe amplification: residency < 0.90 raises low_thresh from 3.2 -> >=6.0 (up to 7.2 on slow PCIe,
+    // 7.5 with prose bump) so 1x/2x/6x-9x offload rigs shrink K decisively on prose without B=4<->B=8 oscillation.
+    if (raw_pen > 0.0) {
+      const float off_shift = (res < 0.90)
+                                  ? std::clamp(static_cast<float>(std::max(2.8, 4.5 * raw_pen + 1.5)), 0.0f, 4.0f)
+                                  : std::clamp(static_cast<float>(4.5 * raw_pen), 0.0f, 1.5f);
+      lo += off_shift;
+      hi += off_shift * 1.2f;
+    }
+    if (prose_now && !has_grammar) {
+      lo += 0.3f;
+      hi += 0.3f;
+    }
+    out_low = lo;
+    out_high = std::max(lo + 2.0f, hi);
+  }
+
+  void configure(const AdaptiveDraftKConfig& c) noexcept {
+    cfg = c;
+    cfg.max_block_size = std::clamp(cfg.max_block_size, 2, 16);
+    cfg.min_block_size = std::clamp(cfg.min_block_size, 2, cfg.max_block_size);
+    cfg.ema_alpha = std::clamp(cfg.ema_alpha, 0.01f, 0.95f);
+    cfg.hysteresis_band = std::max(0.0f, cfg.hysteresis_band);
+    cfg.hysteresis_rounds = std::max(1, cfg.hysteresis_rounds);
+    reset_all();
+  }
+
+  void set_offload(double expert_vram_residency, double h2d_gbs = 0.0) noexcept {
+    if (std::isfinite(expert_vram_residency)) {
+      cfg.expert_vram_residency = std::clamp(expert_vram_residency, 0.0, 1.0);
+    }
+    if (std::isfinite(h2d_gbs) && h2d_gbs > 0.0) {
+      cfg.h2d_gbs = h2d_gbs;
+    }
+  }
+
+  void reset_slot(int req) noexcept {
+    if (req < 0 || req >= kMaxBatchReqs) return;
+    auto& st = slots[static_cast<size_t>(req)];
+    st = SlotState{};
+    st.ema_tau = cfg.ema_init;
+    st.current_B = high_bucket();
+    st.last_draft_B = st.current_B;
+    st.initialized = true;
+  }
+
+  void reset_all() noexcept {
+    for (int r = 0; r < kMaxBatchReqs; ++r) reset_slot(r);
+    count_b4 = count_b5 = count_b8 = count_b16 = 0;
+  }
+
+  void note_slot_context(int req, bool prose_now, bool has_grammar) noexcept {
+    if (req < 0 || req >= kMaxBatchReqs) return;
+    auto& st = slots[static_cast<size_t>(req)];
+    if (!st.initialized) reset_slot(req);
+    st.last_prose = prose_now;
+    st.last_grammar = has_grammar;
+  }
+
+  void note_draft_emitted(int req, int drafted_k, int draft_B) noexcept {
+    if (req < 0 || req >= kMaxBatchReqs) return;
+    auto& st = slots[static_cast<size_t>(req)];
+    if (!st.initialized) reset_slot(req);
+    st.last_drafted_k = std::max(0, drafted_k);
+    st.last_draft_B = std::clamp(draft_B, 2, high_bucket());
+    if (st.last_draft_B <= 4) ++count_b4;
+    else if (st.last_draft_B == 5) ++count_b5;
+    else if (st.last_draft_B <= 8) ++count_b8;
+    else ++count_b16;
+  }
+
+  int target_B(int req, bool prose_now, bool has_grammar, bool draft_pinned = false) const noexcept {
+    const int hi_b = high_bucket();
+    if (!cfg.enabled || draft_pinned || hi_b <= cfg.min_block_size) return hi_b;
+    if (req < 0 || req >= kMaxBatchReqs) return hi_b;
+    const auto& st = slots[static_cast<size_t>(req)];
+    if (!st.initialized) return hi_b;
+    const int lo_b = low_bucket(has_grammar);
+    const int cur = std::clamp(st.current_B, lo_b, hi_b);
+    if (has_grammar && cur < lo_b) return lo_b;
+    (void)prose_now;
+    return cur;
+  }
+
+  int target_B(int req, bool draft_pinned = false) const noexcept {
+    if (req < 0 || req >= kMaxBatchReqs) return high_bucket();
+    const auto& st = slots[static_cast<size_t>(req)];
+    return target_B(req, st.last_prose, st.last_grammar, draft_pinned);
+  }
+
+  // Observe a committed decode round for `req` where `committed_tokens` = 1 (root) + accepted_drafts.
+  // Returns the updated active block size B in {4/(5), 8, 16}.
+  int observe_commit(int req, int committed_tokens,
+                     std::optional<bool> prose_override = std::nullopt,
+                     std::optional<bool> grammar_override = std::nullopt,
+                     int drafted_k_override = -1) noexcept {
+    const int hi_b = high_bucket();
+    if (req < 0 || req >= kMaxBatchReqs) return hi_b;
+    auto& st = slots[static_cast<size_t>(req)];
+    if (!st.initialized) reset_slot(req);
+    if (prose_override.has_value()) st.last_prose = *prose_override;
+    if (grammar_override.has_value()) st.last_grammar = *grammar_override;
+
+    const int tau_raw = std::clamp(committed_tokens, 1, 16);
+    const int drafted_k = (drafted_k_override >= 0) ? drafted_k_override : st.last_drafted_k;
+    const int accepted_drafts = std::max(0, tau_raw - 1);
+    const int rejected_drafts = std::max(0, drafted_k - accepted_drafts);
+
+    // Right-censoring compensation: when a smaller active block size B < max_block_size
+    // experiences 100% full-chain acceptance (accepted_drafts >= cur_B - 1), the observed tau
+    // is right-censored at B. Impute 2*B (clamped to max_block_size) so ema_tau can cleanly
+    // climb across hysteresis bands and burst back to B=8 -> B=16 when entering code/structured!
+    float tau_eff = static_cast<float>(tau_raw);
+    const bool full_block_hit = (st.current_B < hi_b && drafted_k >= (st.current_B - 1) &&
+                                 accepted_drafts >= (st.current_B - 1));
+    if (full_block_hit) {
+      tau_eff = static_cast<float>(std::min(hi_b, st.current_B * 2));
+    } else if (rejected_drafts > 0) {
+      // Offload/PCIe rejected-token penalty: wasting cold MoE rows pulls ema_tau down faster.
+      const double raw_pen = offload_reject_penalty();
+      if (raw_pen > 0.0) {
+        const float pen = std::min(1.75f, static_cast<float>(rejected_drafts) * static_cast<float>(raw_pen) * 0.25f);
+        tau_eff = std::max(1.0f, tau_eff - pen);
+      }
+    }
+
+    st.ema_tau = (1.0f - cfg.ema_alpha) * st.ema_tau + cfg.ema_alpha * tau_eff;
+    ++st.rounds;
+
+    if (!cfg.enabled || hi_b <= cfg.min_block_size) {
+      st.current_B = hi_b;
+      st.pending_B = 0;
+      st.pending_streak = 0;
+      return st.current_B;
+    }
+
+    const int lo_b = low_bucket(st.last_grammar);
+    const int mid_b = std::clamp(mid_bucket(), lo_b, hi_b);
+    float lo_thr = cfg.low_thresh;
+    float hi_thr = cfg.high_thresh;
+    effective_thresholds(st.last_prose, st.last_grammar, lo_thr, hi_thr);
+    const float db = cfg.hysteresis_band;
+
+    int desired = st.current_B;
+    if (st.current_B >= hi_b) {
+      if (st.ema_tau < lo_thr - db) desired = lo_b;
+      else if (st.ema_tau < hi_thr - db) desired = mid_b;
+    } else if (st.current_B > lo_b) {
+      if (st.ema_tau < lo_thr - db) desired = lo_b;
+      else if (st.ema_tau >= hi_thr + db) desired = hi_b;
+    } else {
+      if (st.ema_tau >= hi_thr + db) desired = hi_b;
+      else if (st.ema_tau >= lo_thr + db) desired = mid_b;
+    }
+
+    // Directional round confirmation guard: avoid cold-start false downshifts while ema_tau is still
+    // warming up from ema_init=7.0 on high-acceptance code/structured rounds (tau_eff >= hi_thr).
+    if (desired < st.current_B) {
+      const float stay_thr = (st.current_B >= hi_b) ? hi_thr : lo_thr;
+      if (tau_eff >= stay_thr) {
+        desired = st.current_B;
+      }
+    }
+
+    if (desired == st.current_B) {
+      st.pending_B = 0;
+      st.pending_streak = 0;
+    } else if (desired == st.pending_B) {
+      ++st.pending_streak;
+      if (st.pending_streak >= cfg.hysteresis_rounds) {
+        st.current_B = desired;
+        st.pending_B = 0;
+        st.pending_streak = 0;
+      }
+    } else {
+      st.pending_B = desired;
+      st.pending_streak = 1;
+      if (cfg.hysteresis_rounds <= 1) {
+        st.current_B = desired;
+        st.pending_B = 0;
+        st.pending_streak = 0;
+      }
+    }
+    return st.current_B;
+  }
+};
 
 }  // namespace vx::spec::dflash2

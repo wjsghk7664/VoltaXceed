@@ -1287,6 +1287,8 @@ VxdsShard::VxdsShard(VxdsShard&& o) noexcept
       win_map_(o.win_map_),
       extras_(std::move(o.extras_)),
       meta_blob_(std::move(o.meta_blob_)),
+      mem_bufs_(std::move(o.mem_bufs_)),
+      memory_backed_(o.memory_backed_),
       expected_split_count_(o.expected_split_count_),
       seen_split_nos_(std::move(o.seen_split_nos_)) {
   o.base_ = nullptr;
@@ -1295,6 +1297,8 @@ VxdsShard::VxdsShard(VxdsShard&& o) noexcept
   o.win_file_ = nullptr;
   o.win_map_ = nullptr;
   o.extras_.clear();
+  o.mem_bufs_.clear();
+  o.memory_backed_ = false;
   o.expected_split_count_ = 0;
   o.seen_split_nos_.clear();
 }
@@ -1315,6 +1319,8 @@ VxdsShard& VxdsShard::operator=(VxdsShard&& o) noexcept {
     win_map_ = o.win_map_;
     extras_ = std::move(o.extras_);
     meta_blob_ = std::move(o.meta_blob_);
+    mem_bufs_ = std::move(o.mem_bufs_);
+    memory_backed_ = o.memory_backed_;
     expected_split_count_ = o.expected_split_count_;
     seen_split_nos_ = std::move(o.seen_split_nos_);
     o.base_ = nullptr;
@@ -1323,6 +1329,8 @@ VxdsShard& VxdsShard::operator=(VxdsShard&& o) noexcept {
     o.win_file_ = nullptr;
     o.win_map_ = nullptr;
     o.extras_.clear();
+    o.mem_bufs_.clear();
+    o.memory_backed_ = false;
     o.expected_split_count_ = 0;
     o.seen_split_nos_.clear();
   }
@@ -1364,6 +1372,8 @@ void VxdsShard::close() {
   index_.clear();
   meta_json_.clear();
   meta_blob_.clear();
+  mem_bufs_.clear();
+  memory_backed_ = false;
   expected_split_count_ = 0;
   seen_split_nos_.clear();
   kind_ = ShardKind::Unknown;
@@ -2295,6 +2305,71 @@ bool VxdsShard::open(const std::filesystem::path& path, std::string* err) {
 
 bool VxdsShard::open_extra(const std::filesystem::path& path, std::string* err, bool allow_override) {
   return open_extra_any(path, err, allow_override);
+}
+
+void VxdsShard::open_memory_begin(SourceFormat fmt, ShardKind kind, const std::string& label) {
+  close();
+  path_ = utf8_p(label);
+  format_ = fmt;
+  kind_ = kind;
+  memory_backed_ = true;
+}
+
+bool VxdsShard::add_memory_tensor(const std::string& name, DType dtype, uint32_t ndim,
+                                  const int64_t shape[4], std::vector<uint8_t>&& data,
+                                  bool allow_override) {
+  if (!memory_backed_ || name.empty() || ndim > 4) return false;
+  const uint64_t nb = static_cast<uint64_t>(data.size());
+  mem_bufs_.push_back(std::move(data));
+  const uint8_t* ptr = mem_bufs_.back().empty() ? nullptr : mem_bufs_.back().data();
+  TensorView tv{};
+  tv.name = name;
+  tv.dtype = dtype;
+  tv.ndim = ndim;
+  for (uint32_t d = 0; d < 4; ++d) tv.shape[d] = (shape && d < ndim) ? shape[d] : 1;
+  tv.file_offset = 0;
+  tv.nbytes = nb;
+  tv.ptr = ptr;
+  tv.fd = -1;
+  if (allow_override) {
+    auto it = index_.find(tv.name);
+    if (it != index_.end()) {
+      tensors_[it->second] = std::move(tv);
+    } else {
+      index_.emplace(tv.name, tensors_.size());
+      tensors_.push_back(std::move(tv));
+    }
+  } else {
+    auto it = index_.find(tv.name);
+    if (it != index_.end()) {
+      mem_bufs_.pop_back();
+      return false;
+    }
+    index_.emplace(tv.name, tensors_.size());
+    tensors_.push_back(std::move(tv));
+  }
+  size_ += nb;
+  return true;
+}
+
+void VxdsShard::open_memory_finish() {
+  // No-op finalizer; tensors_ and index_ are already ready for zero-copy lookup.
+}
+
+void VxdsShard::release_memory_buffers(const std::unordered_set<const uint8_t*>* keep_ptrs) {
+  if (mem_bufs_.empty()) return;
+  for (auto& buf : mem_bufs_) {
+    if (buf.empty()) continue;
+    const uint8_t* p = buf.data();
+    if (keep_ptrs != nullptr && keep_ptrs->count(p) > 0) continue;
+    std::vector<uint8_t>().swap(buf);
+  }
+  for (auto& tv : tensors_) {
+    if (tv.ptr == nullptr) continue;
+    if (keep_ptrs == nullptr || keep_ptrs->count(tv.ptr) == 0) {
+      tv.ptr = nullptr;
+    }
+  }
 }
 
 void VxdsShard::evict_expert_mmap_pages() const {

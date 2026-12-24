@@ -1193,6 +1193,9 @@ class GpuBackend final : public Backend {
     gpu::resolve_max_context(mb, c);
     spec::SpecConfig sc;
     sc.allow_dflash2 = allow_d2_session;
+    sc.adaptive_draft_k = !explicit_draft_opt.has_value() &&
+                          (c.sel.mode == kern::Mode::Default || c.sel.lossless_preset) &&
+                          !c.sel.require_batch_invariance && !c.sel.verify && !o.count("arm");
     bool d2_model_on = allow_d2_env && (d2_env && !d2_env->empty());
     const bool d2_is_dmtp_dir = d2_model_on && spec::dflash2::checkpoint_is_dmtp(*d2_env);
     const bool d2_hybrid_mtp = [&] {
@@ -1444,13 +1447,29 @@ class GpuBackend final : public Backend {
           const bool prefer_128k = !prefer_en_vocab && !pph_active && (vocab_vram == 0 || vocab_vram >= (10ULL << 30));
           std::vector<fs::path> v_cands;
           if (ev && !ev->empty()) v_cands.push_back(utf8_path(*ev));
+          auto push_en64k = [&](const fs::path& dir) {
+            if (dir.empty()) return;
+            v_cands.push_back(dir / "vocab64k_en.txt");
+            if (is_flash_next) v_cands.push_back(dir / "qwen38fn_en_vocab64k_ids.txt");
+            if (is_qwen4_35b) v_cands.push_back(dir / "qwen4_en_vocab64k_ids.txt");
+          };
+          auto push_64k = [&](const fs::path& dir, bool include_en_first) {
+            if (dir.empty()) return;
+            if (include_en_first) v_cands.push_back(dir / "vocab64k_en.txt");
+            if (is_flash_next) {
+              v_cands.push_back(dir / "vocab64k_ko_en.txt");
+              v_cands.push_back(dir / "qwen38fn_vocab64k_ids.txt");
+            }
+            if (is_qwen4_35b) v_cands.push_back(dir / "qwen4_ko_vocab64k_ids.txt");
+            v_cands.push_back(dir / "vocab64k_ids.txt");
+            v_cands.push_back(dir / "vocab_ids.txt");
+          };
+          auto push_128k = [&](const fs::path& dir) {
+            if (dir.empty()) return;
+            if (is_flash_next) v_cands.push_back(dir / "qwen38fn_enko_vocab128k_ids.txt");
+            if (is_qwen4_35b) v_cands.push_back(dir / "qwen4_enko_vocab128k_ids.txt");
+          };
           if (prefer_en_vocab) {
-            auto push_en64k = [&](const fs::path& dir) {
-              if (dir.empty()) return;
-              v_cands.push_back(dir / "vocab64k_en.txt");
-              if (is_flash_next) v_cands.push_back(dir / "qwen38fn_en_vocab64k_ids.txt");
-              if (is_qwen4_35b) v_cands.push_back(dir / "qwen4_en_vocab64k_ids.txt");
-            };
             push_en64k(d_dir);
             if (!model_dir.empty()) {
               push_en64k(model_dir);
@@ -1458,34 +1477,25 @@ class GpuBackend final : public Backend {
             }
             for (const auto& dir : public_asset_dirs) push_en64k(dir);
           }
-          if (prefer_128k) {
-            auto push_128k = [&](const fs::path& dir) {
-              if (dir.empty()) return;
-              if (is_flash_next) v_cands.push_back(dir / "qwen38fn_enko_vocab128k_ids.txt");
-              if (is_qwen4_35b) v_cands.push_back(dir / "qwen4_enko_vocab128k_ids.txt");
-            };
-            push_128k(d_dir);
-            if (!model_dir.empty()) {
-              push_128k(model_dir);
-              push_128k(model_dir / "vx_assets");
-            }
-            for (const auto& dir : public_asset_dirs) push_128k(dir);
-          }
+          // Strict 3-tier priority: 1. draft_dir -> 2. target_model_dir -> 3. shared/repo assets/.
           if (!d_dir.empty()) {
-            if (is_flash_next) v_cands.push_back(d_dir / "qwen38fn_vocab64k_ids.txt");
-            if (is_qwen4_35b) v_cands.push_back(d_dir / "qwen4_ko_vocab64k_ids.txt");
-            v_cands.push_back(d_dir / "vocab64k_ids.txt");
+            push_64k(d_dir, /*include_en_first=*/!prefer_en_vocab);
+            if (prefer_128k && !prefer_en_vocab) push_128k(d_dir);
           }
           if (!model_dir.empty()) {
-            if (is_flash_next) v_cands.push_back(model_dir / "qwen38fn_vocab64k_ids.txt");
-            if (is_qwen4_35b) v_cands.push_back(model_dir / "qwen4_ko_vocab64k_ids.txt");
-            v_cands.push_back(model_dir / "vocab64k_ids.txt");
-            if (is_flash_next) v_cands.push_back(model_dir / "vx_assets" / "qwen38fn_vocab64k_ids.txt");
-            if (is_qwen4_35b) v_cands.push_back(model_dir / "vx_assets" / "qwen4_ko_vocab64k_ids.txt");
-            v_cands.push_back(model_dir / "vx_assets" / "vocab64k_ids.txt");
+            push_64k(model_dir, /*include_en_first=*/!prefer_en_vocab);
+            if (prefer_128k && !prefer_en_vocab) push_128k(model_dir);
+            push_64k(model_dir / "vx_assets", /*include_en_first=*/!prefer_en_vocab);
+            if (prefer_128k && !prefer_en_vocab) push_128k(model_dir / "vx_assets");
+          }
+          if (prefer_128k && !prefer_en_vocab) {
+            for (const auto& dir : public_asset_dirs) push_128k(dir);
           }
           for (const auto& dir : public_asset_dirs) {
-            if (is_flash_next) v_cands.push_back(dir / "qwen38fn_vocab64k_ids.txt");
+            if (is_flash_next) {
+              v_cands.push_back(dir / "vocab64k_ko_en.txt");
+              v_cands.push_back(dir / "qwen38fn_vocab64k_ids.txt");
+            }
             if (is_qwen4_35b && lg_preview_mode != spec::LangGuardMode::Off) v_cands.push_back(dir / "qwen4_ko_vocab64k_ids.txt");
             v_cands.push_back(dir / "vocab64k_ids.txt");
           }
@@ -1978,8 +1988,14 @@ class GpuBackend final : public Backend {
     ws_lend_on_ = (!env_ws_lend || !*env_ws_lend || std::atoi(env_ws_lend) != 0) &&
                   cfg_.prefill_allowed && !multi_tpep && cfg_.sel.mode == kern::Mode::Default && !cfg_.sel.verify;
     if (ws_lend_on_) {
-      (void)se_->release_prefill_workspace();
-      ws_lent_ = true;
+      try {
+        (void)se_->release_prefill_workspace();
+        ws_lent_ = true;
+      } catch (const ResourceExhaustedError& ex) {
+        ws_lend_on_ = false;
+        ws_lent_ = false;
+        std::fprintf(stderr, "[vx serve] warning: prefill workspace lending disabled at startup (%s)\n", ex.what());
+      }
     }
 
     info_.name = std::format("gpu: S2 verify windows on S1{}{}", c.tracks_off.empty() ? " + tracks" : " (tracks off: " + track_off + ")",
@@ -3380,8 +3396,14 @@ class GpuBackend final : public Backend {
     next_se->set_device_sampler(scfg_.device_sampler);
     if (kv_evict_cb_) next_se->set_kv_evict_callback(kv_evict_cb_);
     if (ws_lend_on_) {
-      (void)next_se->release_prefill_workspace();
-      next_lent = true;
+      try {
+        (void)next_se->release_prefill_workspace();
+        next_lent = true;
+      } catch (const ResourceExhaustedError& ex) {
+        ws_lend_on_ = false;
+        next_lent = false;
+        std::fprintf(stderr, "[vx serve] warning: prefill workspace lending disabled on wake (%s)\n", ex.what());
+      }
     }
     measured_short_cap_ = resolve_short_prefill_cap(*next_se);
     scfg_.pf_short_max = measured_short_cap_;

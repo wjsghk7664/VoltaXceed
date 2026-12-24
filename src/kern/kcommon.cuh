@@ -28,6 +28,11 @@ constexpr const char* vx_file_basename(const char* path) noexcept {
   do {                                                                                                         \
     const cudaError_t vx_e_ = (x);                                                                             \
     if (vx_e_ != cudaSuccess) {                                                                                \
+      if (vx_e_ == cudaErrorMemoryAllocation) {                                                                \
+        (void)cudaGetLastError();                                                                              \
+        ::vx::fail_resource(-1, "CUDA {} at {}:{}: {}", #x, ::vx::vx_file_basename(__FILE__), __LINE__,        \
+                            cudaGetErrorString(vx_e_));                                                        \
+      }                                                                                                        \
       int vx_dev_ = -1;                                                                                        \
       if (cudaGetDevice(&vx_dev_) != cudaSuccess) vx_dev_ = -1;                                                \
       ::vx::fail_device(vx_dev_, "CUDA {} at {}:{}: {}", #x, ::vx::vx_file_basename(__FILE__), __LINE__,       \

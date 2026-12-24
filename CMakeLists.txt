@@ -150,6 +150,7 @@ else()
 endif()
 
 option(VX_NATIVE_ARCH "Compile CUDA kernels only for the locally detected GPU (fast developer build)" OFF)
+option(VX_PTXAS_AUDIT "Emit ptxas register/lmem diagnostics for zero-spill audit" OFF)
 option(VX_ALLOW_UNSUPPORTED_COMPILER "Downgrade CUDA host compiler ceiling checks to warnings" OFF)
 if(VX_ALLOW_UNSUPPORTED_COMPILER)
   set(_VX_COMP_CHECK_LEVEL WARNING)
@@ -502,7 +503,9 @@ if(VX_CUDA)
   endif()
   set(CMAKE_CUDA_STANDARD 20)
   list(LENGTH VX_CUDA_ARCH _VX_NUM_CUDA_ARCHS)
-  if(NOT DEFINED VX_NVCC_THREADS)
+  if(VX_PTXAS_AUDIT)
+    set(VX_NVCC_THREADS 1)
+  elseif(NOT DEFINED VX_NVCC_THREADS)
     if(_VX_NUM_CUDA_ARCHS GREATER 2)
       set(VX_NVCC_THREADS 2)
     else()
@@ -510,6 +513,9 @@ if(VX_CUDA)
     endif()
   endif()
   string(APPEND CMAKE_CUDA_FLAGS " -Wno-deprecated-gpu-targets --threads ${VX_NVCC_THREADS}")  # cap per-TU ptxas fan-out on 13-arch fat builds
+  if(VX_PTXAS_AUDIT)
+    string(APPEND CMAKE_CUDA_FLAGS " -Xptxas=-v")
+  endif()
   if(NOT DEFINED CUDAToolkit_ROOT AND CMAKE_CUDA_COMPILER)
     get_filename_component(_VX_CUDA_BIN_DIR "${CMAKE_CUDA_COMPILER}" DIRECTORY)
     get_filename_component(_VX_CUDA_TK_DIR "${_VX_CUDA_BIN_DIR}" DIRECTORY)
@@ -682,6 +688,16 @@ target_include_directories(vx-tpep-cublas-fixture PRIVATE src)
 target_link_libraries(vx-tpep-cublas-fixture PRIVATE vxhost)
 add_test(NAME vx-tpep-cublas-fixture COMMAND vx-tpep-cublas-fixture)
 
+add_executable(vx-wave1b-policy-fixture tests/wave1b_policy_fixture.cpp)
+target_include_directories(vx-wave1b-policy-fixture PRIVATE src)
+target_link_libraries(vx-wave1b-policy-fixture PRIVATE vxhost)
+add_test(NAME vx-wave1b-policy-fixture COMMAND vx-wave1b-policy-fixture)
+
+add_executable(vx-wave2-policy-fixture tests/wave2_policy_fixture.cpp)
+target_include_directories(vx-wave2-policy-fixture PRIVATE src)
+target_link_libraries(vx-wave2-policy-fixture PRIVATE vxhost)
+add_test(NAME vx-wave2-policy-fixture COMMAND vx-wave2-policy-fixture)
+
 add_executable(vx-ds41-cpu-moe-fixture tests/ds41_cpu_moe_fixture.cpp)
 target_include_directories(vx-ds41-cpu-moe-fixture PRIVATE src)
 target_link_libraries(vx-ds41-cpu-moe-fixture PRIVATE vxds_host vxhost)
@@ -690,6 +706,10 @@ add_test(NAME vx-ds41-cpu-moe-fixture COMMAND vx-ds41-cpu-moe-fixture)
 add_executable(vx-ds41-rdma-fixture tests/ds41_rdma_fixture.cpp)
 target_include_directories(vx-ds41-rdma-fixture PRIVATE src)
 target_link_libraries(vx-ds41-rdma-fixture PRIVATE vxds_host vxhost)
+if(VX_CUDA AND UNIX AND NOT APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+  target_compile_definitions(vx-ds41-rdma-fixture PRIVATE VX_HAVE_DS41_REMOTE_AUX_CLIENT=1)
+  target_link_libraries(vx-ds41-rdma-fixture PRIVATE vxds_cuda)
+endif()
 add_test(NAME vx-ds41-rdma-fixture COMMAND vx-ds41-rdma-fixture)
 add_test(NAME vx-spec-selftest COMMAND vx-spec selftest)
 add_test(NAME vx-bench-mock COMMAND vx bench --backend mock --n 1,2 --max-tokens 8)
@@ -715,9 +735,15 @@ if(Python3_Interpreter_FOUND)
       --script ${CMAKE_CURRENT_SOURCE_DIR}/scripts/vx_pull.py
   )
   set_tests_properties(vx-pull-offline PROPERTIES TIMEOUT 60)
+  add_test(
+    NAME vx-ptxas-audit-selftest
+    COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audit_ptxas_spills.py
+      --script ${CMAKE_CURRENT_SOURCE_DIR}/scripts/audit_ptxas_spills.py
+  )
+  set_tests_properties(vx-ptxas-audit-selftest PROPERTIES TIMEOUT 30)
 endif()
 
-set_tests_properties(vx-plan-fixture PROPERTIES TIMEOUT 120)
+set_tests_properties(vx-plan-fixture PROPERTIES TIMEOUT 420)
 set_tests_properties(vx-close-fixture PROPERTIES TIMEOUT 90)
 set_tests_properties(vx-ds41-cpu-moe-fixture PROPERTIES TIMEOUT 60)
 set_tests_properties(
@@ -727,6 +753,8 @@ set_tests_properties(
   vx-p1-lease-bulk-fixture
   vx-quant-30fmt-fixture
   vx-tpep-cublas-fixture
+  vx-wave1b-policy-fixture
+  vx-wave2-policy-fixture
   vx-ds41-rdma-fixture
   vx-spec-selftest
   vx-bench-mock

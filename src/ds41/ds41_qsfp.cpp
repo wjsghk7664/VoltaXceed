@@ -659,7 +659,34 @@ inline constexpr uint32_t kImmCreditFlag = 0x80000000u;
 inline constexpr uint64_t kWrIdCredit = 0xFF00ULL;
 inline constexpr uint64_t kWrIdRecvBase = 0xAA00ULL;
 inline constexpr uint32_t kProbeMagic = 0x56585244u;  // "VXRD"
-inline constexpr int kBusyPollSpinUs = 5000;          // 5 ms tight busy-poll before yielding
+inline constexpr int kDefaultBusyPollSpinUs = 5000;   // 5 ms tight busy-poll before yielding
+
+// Wave 6C: Env-tunable active-decode RDMA busy-poll & tiered adaptive sleep (zero CPU burn during idle-wait!).
+inline int rdma_busy_poll_spin_us() {
+  static const int spin_us = []() {
+    if (const char* e = std::getenv("VXDS_RDMA_BUSY_SPIN_US"); e && *e) {
+      const int v = std::atoi(e);
+      return (v < 0) ? 0 : ((v > 50000) ? 50000 : v);
+    }
+    return kDefaultBusyPollSpinUs;
+  }();
+  return spin_us;
+}
+
+inline unsigned int rdma_adaptive_sleep_us(int64_t elapsed_us) {
+  static const int override_us = []() {
+    if (const char* e = std::getenv("VXDS_RDMA_IDLE_SLEEP_US"); e && *e) {
+      const int v = std::atoi(e);
+      return (v <= 0) ? 1 : ((v > 1000) ? 1000 : v);
+    }
+    return -1;
+  }();
+  if (override_us > 0) return static_cast<unsigned int>(override_us);
+  // Active decode wait (< 200 ms): 15 us low-jitter poll -> 50 us warm (< 2 s) -> 200 us deep idle (0% CPU burn!).
+  if (elapsed_us < 200000) return 15u;
+  if (elapsed_us < 2000000) return 50u;
+  return 200u;
+}
 
 inline void rdma_cpu_pause() {
 #if defined(__x86_64__) && !defined(_MSC_VER)
@@ -1168,13 +1195,13 @@ bool rdma_wait_sq_room(const IbvApi& api, QsfpLink::RdmaState& r, int sock_fd,
         if (err) *err = "RDMA send completion timeout";
         return false;
       }
-      if (elapsed_us >= kBusyPollSpinUs) {
+      if (elapsed_us >= rdma_busy_poll_spin_us()) {
         idle_yield = true;
         if (tcp_peer_closed(sock_fd)) {
           if (err) *err = aborted.load(std::memory_order_acquire) ? "RDMA send interrupted" : "RDMA peer disconnected";
           return false;
         }
-        ::usleep(50);
+        ::usleep(rdma_adaptive_sleep_us(elapsed_us));
       }
     }
   }
@@ -1255,13 +1282,13 @@ bool rdma_wait_tx_slot(const IbvApi& api, QsfpLink::RdmaState& r, int sock_fd,
         if (err) *err = "RDMA TX credit/slot wait timeout";
         return false;
       }
-      if (elapsed_us >= kBusyPollSpinUs) {
+      if (elapsed_us >= rdma_busy_poll_spin_us()) {
         idle_yield = true;
         if (tcp_peer_closed(sock_fd)) {
           if (err) *err = aborted.load(std::memory_order_acquire) ? "RDMA send interrupted" : "RDMA peer disconnected";
           return false;
         }
-        ::usleep(50);
+        ::usleep(rdma_adaptive_sleep_us(elapsed_us));
       }
     }
   }
@@ -1303,6 +1330,9 @@ bool rdma_post_data_slot(const IbvApi& api, QsfpLink::RdmaState& r, uint32_t slo
   --r.remote_credits;
   r.tx_seq = (r.tx_seq + 1u) & (kRdmaSlots - 1u);
   if (rdma_poll_send_cq_once(api, r, err) < 0) return false;
+  if (r.remote_credits <= 2u) {
+    if (rdma_poll_recv_cq_once(api, r, err) < 0) return false;
+  }
   return true;
 }
 
@@ -2243,13 +2273,13 @@ bool QsfpLink::rdma_recv_bytes(void* dst, uint64_t nbytes, int timeout_ms, std::
               }
             }
             const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(now - t0).count();
-            if (elapsed_us >= kBusyPollSpinUs) {
+            if (elapsed_us >= rdma_busy_poll_spin_us()) {
               idle_yield = true;
               if (tcp_peer_closed(fd)) {
                 if (err) *err = aborted_.load(std::memory_order_acquire) ? "RDMA recv interrupted" : "RDMA peer disconnected";
                 return false;
               }
-              ::usleep(50);
+              ::usleep(rdma_adaptive_sleep_us(elapsed_us));
             }
           }
         }

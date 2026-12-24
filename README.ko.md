@@ -12,7 +12,7 @@
 
 **VoltaXceed**는 **NVIDIA Volta (`sm_70`: Tesla V100 16/32 GB, Titan V)** GPU 전용으로 설계된 독립형 C++20/CUDA 추론 엔진입니다.
 
-- **지원 모델**: **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next (120B)**, **Mistral 5 (95B)**를 최고 속도로 구동합니다.
+- **지원 모델**: **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next (120B)**, **Mistral 5 (`95B` 및 `Flash-422B`)**, **DeepSeek-V4.1-Flash**를 최고 속도로 구동합니다.
 - **커널 · 오프로드**: 네이티브 **[VTQ 1.0](https://github.com/wjsghk7664/VTQ)** Direct-`HMMA.884` 텐서 코어 커널 및 자동 3계층(`VRAM ↔ 고정 RAM ↔ SSD`) 오프로딩.
 - **투기 · 서빙**: 투기적 디코딩(`DFlash2-B16` / `DMTP` / 네이티브 `MTP`), 프롬프트 인지형 `--lang-guard`, OpenAI·Anthropic·Ollama 호환 HTTP 서버.
 
@@ -117,8 +117,8 @@ VoltaXceed는 범용 추론 프레임워크가 아니라 V100(`sm_70`)에 의도
 - **플랫폼**: Linux `x86_64` (`AVX2`), **CUDA 12.8 / 12.9** *(CUDA 13.x에서 `sm_70` 제거)*, NVIDIA 독점 드라이버 **`< R590`** *(`nvidia-open`은 Volta 미지원)*.
 - **지원 모델 아키텍처**:
   - **`qwen4exp`**: `Qwen4-35B-A3B` (`40L / 256E`), `Qwen3.8-Flash-Next` (`48L / 512E`) — 전 **44종** 가중치 형식(`1.5–16 bpw`: `VTQ_T2..T5`, `FITQ-128`, `NL3`/`NL4`, 표준 GGUF `IQ3_*..Q8_0/BF16`).
-  - **`mistral5`**: `NemoChonk-Nano-95B-A7B-Preview` (`40L`: `32× GDP + 8× Sparse MQA/DSA`, `512E [top-10]` Latent MoE, Tekken v15).
-    - `VTQ 1.0` 라우팅 전문가 + `Q8_0`/`F16`/`BF16`/`F32` 밀집층 + `mistral5_mtp` 지원.
+  - **`mistral5`**: `NemoChonk-Nano-95B-A7B-Preview` (`40L`) 및 `NemoChonk-Flash-422B-A24B-Preview` (`52L`: `40× GDP + 12× Sparse MQA/DSA`, `512E` 가변 `pad128` `VTQ` / Neuron-Major `VTQ_NM`, Tekken v15, `mistral5_mtp`, 2-서버 RoCEv2 RDMA `vx m5-aux-worker`).
+  - **`deepseek_v41`**: `DeepSeek-V4.1-Flash` (`40L / 384E`, CSA2, `Engram` RAM 사이드카, 멀티-티어 `VTQ` `Opt265`, `DSpark-3L` + `TreeSpark`, 2-서버 RoCEv2 RDMA `vx ds41-aux-worker` 및 `vx ds41-pp-worker`).
 - **CI 및 재현성**:
   - GitHub Actions에서 호스트 빌드(`-DVX_CUDA=OFF`, `CTest 12/12`), ASan+UBSan, `sm_70` CUDA 12.9 컴파일(`-DVX_WERROR=ON`)을 자동 검증합니다.
   - 실기 벤치마크는 [`benchmarks/prompts/`](benchmarks/prompts/README.md)(`SHA256SUMS.txt`)로 직접 측정했습니다([재현 가이드](docs/BENCHMARKS.md#6-reproducing-benchmarks--verification-gates)).
@@ -261,6 +261,16 @@ VoltaXceed는 범용 추론 프레임워크가 아니라 V100(`sm_70`)에 의도
 | **`6× Hybrid`** (`5.1bpw`, `2+4`) | `TP4-NVL + EP6-Asym` (`100%` VRAM, `192E` 보조) | `144.36` | **`267.79`** (`247.55`, `3.04`) | **`216.04`** (`188.34`) | **`302.80`** (`281.01`) | **`5,200.1` / `4,794.9` / `4,567.1`** |
 | **`6× Hybrid`** (`4.2bpw`, `2+4`) | `TP4-NVL + EP6-Asym` (`100%` VRAM, `192E` 보조) | — | **`259.96`** (`259.96`, `2.99`) | — | **`301.44`** (`278.97`) | **`5,242.3` / `4,827.3` / `4,602.9`** |
 
+### 3. 초대형 프론티어 2-서버 `9× Tesla V100` 순정 실측 요약 (`Mistral 5 Flash 422B` & `DeepSeek-V4.1-Flash`)
+
+100% 공장 순정 클럭(`6× V100-SXM2-16GB` 주 서버 + `2× 16 GB + 1× 32 GB` 원격 서버, `40GbE/RoCEv2 RDMA`, `ECC DBE = 0`, 워밍업 제외 Best-of-3, 엄격 무손실 `--no-relax --no-think --no-reuse`; 전체 10도메인 상세 표: **[docs/BENCHMARKS.md](docs/BENCHMARKS.md#26-deepseek-v41-flash-1214-multi-tier-vtq-opt265-active-3156-bpw-verified-pure-stock-volta-sm_70-benchmarks)**):
+
+| 프론티어 모델 | 토폴로지 · VRAM 상주율 | **무손실 `T=0.0`** (`10도메인 평균` · `최고`) | **무손실 `T=0.7`** (`평균` · `최고`) | **순수 프리필 `4K / 16K / 32K`** (`tok/s`) |
+| :--- | :--- | ---: | ---: | ---: |
+| **`NemoChonk-Flash-422B`** (`VTQ_NM` + `NM_QP`) | `9× V100` (`4+2+3R` RoCEv2 RDMA, **`100%` All-VRAM**) | **`146.59`** (`216.14` EN Struct · `192.94` KO Guided) | **`139.60`** (`7`도메인 · `214.91`) | **`2,200.1` / `2,109.5` / `2,002.4`** |
+| **`DeepSeek-V4.1-Flash`** (`VTQ-Opt265`) | `9× V100` (`4+2+3R` RoCEv2 RemoteAux, `72.4%` VRAM) | **`143.83`** (`173.41` EN Code · `170.35` EN Struct) | **`140.41`** (`10`도메인 · `168.95`) | **`1,021.9` / `1,360.0` / `1,415.7`** |
+| **`DeepSeek-V4.1-Flash`** (`VTQ-Opt265`) | `9× V100` (`2-노드 RoCEv2 PP`, **`100%` All-VRAM**) | **`123.83`** (`143.61` KO JSON · `138.73` EN Code) | **`105.41`** (`7`도메인 · `122.99`) | **`2,204.8` / `3,465.7` / `3,894.7`** |
+
 <details>
 <summary><b>지원되는 특수 · 이기종 Volta 토폴로지 (<code>32GB</code>, 혼합 VRAM, <code>3×</code>, <code>5×/6×</code>, <code>VRS</code> SSD)</b></summary>
 
@@ -303,7 +313,7 @@ VoltaXceed는 범용 추론 프레임워크가 아니라 V100(`sm_70`)에 의도
 | **[benchmarks/prompts/README.md](benchmarks/prompts/README.md)** | 재현용 `.tok` / `.json` 프롬프트셋, `SHA256SUMS.txt`, `gen_long_ctx.py` |
 | **[docs/MODELS.md](docs/MODELS.md)** | Qwen4, Flash-Next, Mistral 5 전체 모델·드래프터 카탈로그, 3계층 메모리 및 `vx fetch-mtp` |
 | **[docs/PRECISION_MODES.md](docs/PRECISION_MODES.md)** | `--mode default\|reproducible\|exact\|lossless\|fast`, Strict vs Relax 규칙 및 `sm_70` KL 공개 |
-| **[docs/CLI_AND_ENV.md](docs/CLI_AND_ENV.md)** | 상세 빌드 방법, CLI 레퍼런스, HTTP 루프백 보안, 공식 지원 `VX_*` 환경변수 119종 |
+| **[docs/CLI_AND_ENV.md](docs/CLI_AND_ENV.md)** | 상세 빌드 방법, CLI 레퍼런스, HTTP 루프백 보안, 공식 지원 `VX_*` 환경변수 141종 |
 | **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | 내부 엔진 설계, 3계층 이동 시장, Volta `sm_70` 커널 구조 및 코드베이스 로드맵 |
 | **[CHANGELOG.md](CHANGELOG.md)** · **[SECURITY.md](SECURITY.md)** · **[CONTRIBUTING.md](CONTRIBUTING.md)** | 릴리스 이력(`v0.4.4`), 보안 정책 및 기여 가이드 |
 

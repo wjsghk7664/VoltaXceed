@@ -100,6 +100,7 @@ struct SpecConfig {
   int pf_short_max = -1;        // runtime short-prefill certain-chain cap (< 0 = use pf_short_max_tokens env/default 32)
   int32_t special_token_start = -1;  // first control/special token id excluded from relaxed acceptance (< 0 = derive from GGUF tokenizer)
   bool allow_dflash2 = true;         // false disables env-configured DFlash2/DMTP sessions (--no-drafter, --draft 0, exact/reproducible)
+  bool adaptive_draft_k = true;      // false disables adaptive per-slot DFlash2 K in {3/(4),7,15} (explicit --draft, exact/reproducible)
   std::string pp_fallback_drafter;   // auto-resolved MTP drafter to restore if final multi-GPU plan cannot attach standalone DFlash2
   std::string pp_fallback_draft_vocab;
   bool auto_max_rows = false;        // true when max_rows was auto-selected (safe to clamp <= 64 if final PP/Hybrid plan activates S3)

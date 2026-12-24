@@ -56,7 +56,13 @@ void sync_chat_template_thinking_kwargs(nlohmann::ordered_json& kw, const ChatTe
   if ((!kw.contains("reasoning_effort") || kw["reasoning_effort"].is_null()) &&
       !*resolved_et &&
       src.find("reasoning_effort") != std::string::npos) {
-    kw["reasoning_effort"] = "none";
+    // Qwen4 templates validate `reasoning_effort in ('xhigh', 'high', 'low', 'off')` and reject "none",
+    // whereas Mistral v15 / Harmony templates accept "none" (or pass `reasoning_effort` verbatim).
+    const bool has_off_lit =
+        src.find("'off'") != std::string::npos || src.find("\"off\"") != std::string::npos;
+    const bool has_none_lit =
+        src.find("'none'") != std::string::npos || src.find("\"none\"") != std::string::npos;
+    kw["reasoning_effort"] = (has_off_lit && !has_none_lit) ? "off" : "none";
   }
 }
 

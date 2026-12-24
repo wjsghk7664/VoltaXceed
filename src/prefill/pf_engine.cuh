@@ -883,8 +883,12 @@ struct Prefiller::Impl {
     }
   }
 
-  // QSA attention on tensor cores: fp16, int8, q4, k16v8, or k8v4 KV, head dim 256, GQA group in {12, 8, 6, 4, 2}
+  bool has_q4_qjl() const {
+    return (I.P.kv_mode == KvMode::Q4) && (I.P.k_qjl != nullptr || I.P.k_qjl_ram != nullptr);
+  }
+  // QSA attention on tensor cores: fp16, int8, q4 (without QJL), k16v8, or k8v4 KV, head dim 256, GQA group in {12, 8, 6, 4, 2}
   bool attn_tc() const {
+    if (has_q4_qjl()) return false;
     const bool supported = (I.P.kv_mode == KvMode::F16 || I.P.kv_mode == KvMode::Int8 || I.P.kv_mode == KvMode::Q4 ||
                             I.P.kv_mode == KvMode::K16V8 || I.P.kv_mode == KvMode::K8V4);
     const int qg = D.q_heads / std::max(1, D.kv_heads);
@@ -908,7 +912,8 @@ struct Prefiller::Impl {
     if (!I.reg.find("pf_moe_fx", kAnyFormat, 1, I.cfg.card, Selection{Mode::Default, {}, true, {}})) register_prefill(I.reg);
     const uint32_t kv_fmt = kv_format_of(I.P.kv_mode);
     const Selection kv_sel = effective_selection_for_kv(I.cfg);
-    attn_tc_ok = (I.P.kv_mode == KvMode::F16 || I.P.kv_mode == KvMode::Int8 || I.P.kv_mode == KvMode::Q4 ||
+    attn_tc_ok = !has_q4_qjl() &&
+                 (I.P.kv_mode == KvMode::F16 || I.P.kv_mode == KvMode::Int8 || I.P.kv_mode == KvMode::Q4 ||
                   I.P.kv_mode == KvMode::K16V8 || I.P.kv_mode == KvMode::K8V4) &&
                  I.reg.find("pf_qsa_attn_tc", kv_fmt, 2048, I.cfg.card, kv_sel) != nullptr;
     const Entry* e_gch = I.P.n_gdn > 0 ? I.reg.find("pf_gdn_gch", kAnyFormat, 2048, I.cfg.card, I.cfg.sel) : nullptr;
@@ -1130,7 +1135,16 @@ struct Prefiller::Impl {
       const exec::WindowHeader mh{S, 0, 0, 0};
       VX_CK(cudaMemcpy(mtp_hdr, &mh, sizeof(mh), cudaMemcpyHostToDevice));
       // Read the row from mapped host memory so H2D on cs does not wait behind the expert copies on the copy engine
-      VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&mtp_xemb_h), embd_stride, cudaHostAllocMapped | cudaHostAllocPortable));
+      {
+        const cudaError_t ha_e =
+            cudaHostAlloc(reinterpret_cast<void**>(&mtp_xemb_h), embd_stride, cudaHostAllocMapped | cudaHostAllocPortable);
+        if (ha_e != cudaSuccess) {
+          (void)cudaGetLastError();
+          if (ha_e == cudaErrorMemoryAllocation)
+            throw PfWorkspaceOom("prefill workspace: out of mapped host memory for mtp_xemb_h");
+          VX_CK_ALLOC(ha_e);
+        }
+      }
       VX_CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&mtp_xemb), mtp_xemb_h, 0));
       VX_CK(cudaEventCreateWithFlags(&mtp_xemb_ev, cudaEventDisableTiming));
       VX_CK(cudaEventRecord(mtp_xemb_ev, cs));
@@ -2636,14 +2650,6 @@ struct Prefiller::Impl {
           gemm(w.alpha, PA, n, ab_a, D.v_heads);
           gemm(w.beta, PA, n, ab_b, D.v_heads);
         }
-        if (n >= 16) {
-          pf_gdn_conv_tiled_kernel<<<dim3(D.conv_dim / 128, (n + 15) / 16), 128, 0, cs>>>(
-              hk, rk, gk, I.d_slots, I.P, w.gl, qkvb, w.conv_w, D, conv_out);
-        } else {
-          pf_gdn_conv_kernel<<<dim3(D.conv_dim / 128, n), 128, 0, cs>>>(
-              hk, rk, gk, I.d_slots, I.P, w.gl, qkvb, w.conv_w, D, conv_out);
-        }
-        pf_gdn_hist_kernel<<<dim3((D.conv_dim + 255) / 256, sb.ng), 256, 0, cs>>>(grk, I.d_slots, I.P, w.gl, qkvb, D);
         int env_gch_min = 0;
         if (gdn_gch_ok) {
           const char* s = std::getenv("VX_PF_GDN_GCH");
@@ -2689,17 +2695,26 @@ struct Prefiller::Impl {
           has_gch = false;
           has_loop = true;
         }
-        if (has_gch) {
 #if defined(VX_ENABLE_TEST_HOOKS)
-          static const unsigned force_ov = [] {
-            const char* s_force_ov = std::getenv("VX_TEST_FORCE_GCH_OVERFLOW");
-            return (s_force_ov && *s_force_ov && std::atoi(s_force_ov) != 0) ? kPfFlagGdnOverflow : 0u;
-          }();
+        static const unsigned force_ov = [] {
+          const char* s_force_ov = std::getenv("VX_TEST_FORCE_GCH_OVERFLOW");
+          return (s_force_ov && *s_force_ov && std::atoi(s_force_ov) != 0) ? kPfFlagGdnOverflow : 0u;
+        }();
 #else
-          constexpr unsigned force_ov = 0u;
+        constexpr unsigned force_ov = 0u;
 #endif
+        // Wave 2 (Pillar 5A): clear gch_flag inside pf_gdn_conv* (strictly ordered before WY2 Stage 1)
+        // so WY2 Stage 2 fuses state backup into its prologue (-30 pf_gdn_save_state_kernel launches/chunk!).
+        if (n >= 16) {
+          pf_gdn_conv_tiled_kernel<<<dim3(D.conv_dim / 128, (n + 15) / 16), 128, 0, cs>>>(
+              hk, rk, gk, I.d_slots, I.P, w.gl, qkvb, w.conv_w, D, conv_out, has_gch ? gch_flag : nullptr, force_ov);
+        } else {
+          pf_gdn_conv_kernel<<<dim3(D.conv_dim / 128, n), 128, 0, cs>>>(
+              hk, rk, gk, I.d_slots, I.P, w.gl, qkvb, w.conv_w, D, conv_out, has_gch ? gch_flag : nullptr, force_ov);
+        }
+        pf_gdn_hist_kernel<<<dim3((D.conv_dim + 255) / 256, sb.ng), 256, 0, cs>>>(grk, I.d_slots, I.P, w.gl, qkvb, D);
+        if (has_gch) {
           const bool q4_v4_ok = use_gch6 && (gch_fn_shape || gch_fn_tp2_shape || gch_q4_tp4_shape || gch_q4_tp2_shape || gch_q4_shape);
-          pf_gdn_save_state_kernel<<<dim3(D.v_heads, sb.ng), 256, 0, cs>>>(grk, I.d_slots, I.P, w.gl, D, gch_min, gdn_state_bak, gch_flag, force_ov);
           int32_t host_group_n[kPfMaxGroups]{};
           int max_grp_n = 0;
           for (int gi = 0; gi < sb.ng; ++gi) {
@@ -2713,8 +2728,10 @@ struct Prefiller::Impl {
               pf_try_launch_gdn_volta_wy2(I.cfg.device, I.cfg.card.cc_major, I.cfg.card.cc_minor, sb.ng, cs,
                                           grk, host_group_n, max_grp_n, I.d_slots, I.P, w.gl,
                                           conv_out, ab_a, ab_b, w.A, w.dt, D, ob, gch_min, gch_flag,
-                                          PG.h, ext_pg_b, PB.h, ext_pb_b);
+                                          PG.h, ext_pg_b, PB.h, ext_pb_b,
+                                          gdn_state_bak, !pf_repro_or_exact());
           if (!launched_wy2) {
+            pf_gdn_save_state_kernel<<<dim3(D.v_heads, sb.ng), 256, 0, cs>>>(grk, I.d_slots, I.P, w.gl, D, gch_min, gdn_state_bak, gch_flag, force_ov);
             if (gch_tpep_shape || q4_v4_ok)
               pf_launch_gdn_gch_tpep(use_gch6, dim3(D.v_heads, sb.ng), cs, grk, I.d_slots, I.P, w.gl, conv_out, ab_a, ab_b,
                                      w.A, w.dt, D, ob, gch_min, gch_flag);
@@ -2864,27 +2881,50 @@ struct Prefiller::Impl {
             launch_qsa_select(hs_, rb, bk.n, bk.nb, scores, D_qsa, sel, n_sel, I.sel_stride, cs);
           }
           if (cfg.timing) VX_CK(cudaEventRecord(idx_e1, cs));
-          if (D.hd == kPfAttnHd && D.q_heads == D.kv_heads * 4 && attn_tc_ok && cfg.attn_tc &&
-              pf_tpep_qsa_attn_tc_g4_supported(I.P.kv_mode, I.cfg.card.cc_major, optin_smem))
+          // Wave 2 (Pillar 5A): Block-coherent multi-row (Br=16) lossless sparse QSA FA2 for pos >= 2048 (opt-in on sm_70)
+          static const bool env_pf_fa2_sparse = [] {
+            const char* s = std::getenv("VX_PF_FA2_SPARSE");
+            return (s && *s) && std::atoi(s) != 0;
+          }();
+          const bool q4_qjl = has_q4_qjl();
+          const bool tc_en = attn_tc_ok && cfg.attn_tc;
+          const int tpep_tc_g =
+              (D.hd == kPfAttnHd && tc_en && !q4_qjl)
+                  ? ((D.q_heads == D.kv_heads * 4 && pf_tpep_qsa_attn_tc_g4_supported(I.P.kv_mode, I.cfg.card.cc_major, optin_smem)) ? 4
+                     : (D.q_heads == D.kv_heads * 6 && pf_tpep_qsa_attn_tc_g6_supported(I.P.kv_mode, I.cfg.card.cc_major, optin_smem)) ? 6
+                     : (D.q_heads == D.kv_heads * 8 && pf_tpep_qsa_attn_tc_g8_supported(I.P.kv_mode, I.cfg.card.cc_major, optin_smem)) ? 8
+                     : (D.q_heads == D.kv_heads * 12 && pf_tpep_qsa_attn_tc_g12_supported(I.P.kv_mode, I.cfg.card.cc_major, optin_smem)) ? 12
+                     : 0)
+                  : 0;
+          const bool tc_generic_ok = attn_tc();
+          const auto attn_path = vx::prefill::select_pf_qsa_attn_path(
+              bk.n, D.hd, D.q_heads, D.kv_heads, D.page, tc_en,
+              tpep_tc_g != 0, tc_generic_ok, eff_hilo(), pf_repro_or_exact(),
+              env_pf_fa2_sparse, q4_qjl);
+          if (attn_path == vx::prefill::PfQsaAttnPath::SparseFa2 &&
+              pf_try_launch_fa2_sparse_volta(I.cfg.device, I.cfg.card.cc_major, I.cfg.card.cc_minor, bk.n, cs,
+                                             R.drows_d + bk.r0, I.d_slots, I.P, w.ql,
+                                             q_out + static_cast<size_t>(lr) * qq, qg + static_cast<size_t>(lr) * qq * 2,
+                                             sel, n_sel, I.sel_stride, D, att + static_cast<size_t>(lr) * qq, eff_hilo())) {
+            continue;
+          }
+          if (attn_path != vx::prefill::PfQsaAttnPath::ScalarQjlAttn && tpep_tc_g == 4)
             pf_launch_qsa_attn_tc_g4(dim3(bk.n, D.kv_heads), cs,
                                      hs_, R.drows_d + bk.r0, I.d_slots, I.P, w.ql, q_out + static_cast<size_t>(lr) * qq, qg + static_cast<size_t>(lr) * qq * 2, sel,
                                      n_sel, I.sel_stride, D, att + static_cast<size_t>(lr) * qq, eff_hilo());
-          else if (D.hd == kPfAttnHd && D.q_heads == D.kv_heads * 6 && attn_tc_ok && cfg.attn_tc &&
-                   pf_tpep_qsa_attn_tc_g6_supported(I.P.kv_mode, I.cfg.card.cc_major, optin_smem))
+          else if (attn_path != vx::prefill::PfQsaAttnPath::ScalarQjlAttn && tpep_tc_g == 6)
             pf_launch_qsa_attn_tc_g6(dim3(bk.n, D.kv_heads), cs,
                                      hs_, R.drows_d + bk.r0, I.d_slots, I.P, w.ql, q_out + static_cast<size_t>(lr) * qq, qg + static_cast<size_t>(lr) * qq * 2, sel,
                                      n_sel, I.sel_stride, D, att + static_cast<size_t>(lr) * qq, eff_hilo());
-          else if (D.hd == kPfAttnHd && D.q_heads == D.kv_heads * 8 && attn_tc_ok && cfg.attn_tc &&
-                   pf_tpep_qsa_attn_tc_g8_supported(I.P.kv_mode, I.cfg.card.cc_major, optin_smem))
+          else if (attn_path != vx::prefill::PfQsaAttnPath::ScalarQjlAttn && tpep_tc_g == 8)
             pf_launch_qsa_attn_tc_g8(dim3(bk.n, D.kv_heads), cs,
                                      hs_, R.drows_d + bk.r0, I.d_slots, I.P, w.ql, q_out + static_cast<size_t>(lr) * qq, qg + static_cast<size_t>(lr) * qq * 2, sel,
                                      n_sel, I.sel_stride, D, att + static_cast<size_t>(lr) * qq, eff_hilo());
-          else if (D.hd == kPfAttnHd && D.q_heads == D.kv_heads * 12 && attn_tc_ok && cfg.attn_tc &&
-                   pf_tpep_qsa_attn_tc_g12_supported(I.P.kv_mode, I.cfg.card.cc_major, optin_smem))
+          else if (attn_path != vx::prefill::PfQsaAttnPath::ScalarQjlAttn && tpep_tc_g == 12)
             pf_launch_qsa_attn_tc_g12(dim3(bk.n, D.kv_heads), cs,
                                       hs_, R.drows_d + bk.r0, I.d_slots, I.P, w.ql, q_out + static_cast<size_t>(lr) * qq, qg + static_cast<size_t>(lr) * qq * 2, sel,
                                       n_sel, I.sel_stride, D, att + static_cast<size_t>(lr) * qq, eff_hilo());
-          else if (attn_tc())
+          else if (attn_path != vx::prefill::PfQsaAttnPath::ScalarQjlAttn && tc_generic_ok)
             launch_pf_qsa_attn_tc(dim3(bk.n, D.kv_heads), sizeof(PfAttnSmem), cs,
                                   hs_, R.drows_d + bk.r0, I.d_slots, I.P, w.ql, q_out + static_cast<size_t>(lr) * qq, qg + static_cast<size_t>(lr) * qq * 2, sel,
                                   n_sel, I.sel_stride, D, att + static_cast<size_t>(lr) * qq);
@@ -3097,11 +3137,6 @@ struct Prefiller::Impl {
           pf_x_rows(cpos_cap) * static_cast<size_t>(D.ff),
           reinterpret_cast<int32_t*>(PG.sum),
           (cpos_cap * static_cast<size_t>(D.H)) / 32u};
-      const bool fitq_cublas_moe = !use_hilo && !pf_repro_or_exact() && !w.exp_tp &&
-                                   (w.slab_gu == static_cast<int64_t>(D.ff) * (w.slab_gu / D.ff)) &&
-                                   pf_fitq_cublas_moe_available(I.cfg.device, I.cfg.card.cc_major,
-                                                                w.t_gu, w.t_down, n_f, moe_n_local, D.H, D.ff, k_keep, npos,
-                                                                &fitq_ext_ws, cs, w.lane_from_canon);
       const bool fitq_t64_ok = allow_t64_tiles && use_tpep_moe_plan && !dev_shared &&
                                pf_fitq_t64_available(I.cfg.card.cc_major) && pf_tpep_is_t64_ntiles(n_tiles);
       const bool gu_is_vtq = quant::vtq::is_vtq(static_cast<int>(w.t_gu));
@@ -3110,6 +3145,20 @@ struct Prefiller::Impl {
       const bool vtq_dn_t64 = dn_is_vtq && w.fitq_sp_dn && ((D.H % 8) == 0);
       const bool fitq_gu_prerot = fitq_t64_ok && (quant::fitq::is_fitq(static_cast<int>(w.t_gu)) || vtq_gu_t64) && ((D.H % 128) == 0);
       const bool fitq_dn_prerot = fitq_t64_ok && (quant::fitq::is_fitq(static_cast<int>(w.t_down)) || vtq_dn_t64) && ((D.ff % 128) == 0);
+      // Wave 2 (Pillar 5A): Opt-in zero-host-sync device-scheduled fused HMMA.884 grouped MoE prefill
+      // for VTQ/FITQ (default 0 on sm_70 where cuBLAS FP16 MoE delivers higher 4K-32K prefill throughput).
+      static const bool env_pf_moe_zerosync = [] {
+        const char* s = std::getenv("VX_PF_MOE_ZEROSYNC");
+        return (s && *s) && std::atoi(s) != 0;
+      }();
+      const bool prefer_zerosync_t64 = vx::prefill::pf_moe_prefer_zerosync_t64(
+          n_f, D.H, D.ff, fitq_gu_prerot && fitq_dn_prerot, w.exp_tp, dev_shared,
+          use_hilo != 0, pf_repro_or_exact(), env_pf_moe_zerosync);
+      const bool fitq_cublas_moe = !prefer_zerosync_t64 && !use_hilo && !pf_repro_or_exact() && !w.exp_tp &&
+                                   (w.slab_gu == static_cast<int64_t>(D.ff) * (w.slab_gu / D.ff)) &&
+                                   pf_fitq_cublas_moe_available(I.cfg.device, I.cfg.card.cc_major,
+                                                                w.t_gu, w.t_down, n_f, moe_n_local, D.H, D.ff, k_keep, npos,
+                                                                &fitq_ext_ws, cs, w.lane_from_canon);
       if (!fitq_cublas_moe) {
         if (!ffn_pa_prepped_full) {
           prep(mixed, D.H, D.H, n_f, PA);
@@ -5409,6 +5458,7 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
     if (e.D.max_blocks <= e.D.ix_top_blocks || free_b < (300ULL << 20)) cfg.idx_tc = false;
   }
   const int min_c = (tpep_stage || e.prefill_reserve_bytes == 0) ? 128 : kPfMinChunk;
+  const int oom_min_c = 128;
   const bool offload_shrink_sub_first = !tpep_stage && (e.n_ram > 0 || source != nullptr);
   if (!tpep_stage) {
     const bool d2_tap = e.last_stage && ::vx::spec::dflash2::enabled() && !::vx::spec::dflash2::tap_dump_enabled();
@@ -5425,16 +5475,14 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
       break;
     } catch (const PfWorkspaceOom&) {
       PfConfig next = cfg;
-      if (!pf_smaller_workspace(next, e.cfg.max_context, min_c, offload_shrink_sub_first)) {
+      if (!pf_smaller_workspace(next, e.cfg.max_context, oom_min_c, offload_shrink_sub_first)) {
         std::fprintf(stderr, "prefill workspace fallback: nothing fits (chunk %d, %d stream buffer(s)); this request fails, the engine stays up\n",
                      std::min(cfg.chunk, e.cfg.max_context), cfg.bufs);
         throw;
       }
       next.sub = std::min(next.sub, next.chunk);
-      if (tpep_stage || e.prefill_reserve_bytes == 0) {
-        next.sel_rows = std::min(next.sel_rows, next.sub);
-        if (next.chunk <= 256) next.idx_tc = false;
-      }
+      next.sel_rows = std::min(next.sel_rows, next.sub);
+      if (next.chunk <= 256) next.idx_tc = false;
       std::fprintf(stderr, "prefill workspace fallback: out of memory at chunk %d sub %d with %d stream buffer(s); retrying at chunk %d sub %d with %d\n",
                    std::min(cfg.chunk, e.cfg.max_context), std::min(cfg.sub, std::min(cfg.chunk, e.cfg.max_context)), cfg.bufs,
                    std::min(next.chunk, e.cfg.max_context), std::min(next.sub, std::min(next.chunk, e.cfg.max_context)), next.bufs);

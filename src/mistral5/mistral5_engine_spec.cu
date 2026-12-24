@@ -13,6 +13,17 @@ void Mistral5Engine::Impl::mtp_draft_batch_impl(const std::vector<int>& req_slot
                           std::vector<int32_t>& argmax_out,
                           std::vector<float>* argmax_prob_out) {
   if (!mtp_mf || req_slots.empty()) return;
+  const auto mtp_prof_t0 = vx_profile_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  struct VxpMtpScope {
+    Impl* self;
+    std::chrono::steady_clock::time_point t0;
+    ~VxpMtpScope() {
+      if (self->vx_profile_on) {
+        self->vxp.pending_mtp_draft_us +=
+            std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+      }
+    }
+  } vxp_mtp_guard{this, mtp_prof_t0};
   const int B = static_cast<int>(req_slots.size());
   std::vector<int32_t> sids(static_cast<size_t>(B));
   std::vector<int32_t> pids(static_cast<size_t>(B));
@@ -45,6 +56,8 @@ void Mistral5Engine::Impl::mtp_draft_batch_impl(const std::vector<int>& req_slot
 
   gather_embeddings_to_gpus(tokens, r_s1, r_end, pp_hybrid);
 
+  const bool det = det_mode();
+  const bool proj_tp = ranks[static_cast<size_t>(r_s1)].mtp.proj_tp_sharded && (r_end - r_s1 > 1);
   for (int r = r_s1; r < r_end; ++r) {
     RankCtx& Rk = ranks[static_cast<size_t>(r)];
     VX_CK(cudaSetDevice(Rk.dev));
@@ -61,19 +74,50 @@ void Mistral5Engine::Impl::mtp_draft_batch_impl(const std::vector<int>& req_slot
     }
     kern::launch_m5_rmsnorm_concat2(Rk.d_emb, Rk.mtp.norm_e, Rk.d_h_final, Rk.mtp.norm_h,
                                     rms_eps, Rk.d_mtp_cat, B, D, Rk.stream);
-    launch_linear(Rk, Rk.mtp.proj, Rk.d_mtp_cat, Rk.d_mtp_x, B, 2 * D, D, false, det_mode());
-    kern::launch_m5_rmsnorm(Rk.d_mtp_x, Rk.mtp.mqa.attn_norm, rms_eps, Rk.d_x_mix, B, D, Rk.stream);
+    if (proj_tp) {
+      kern::launch_m5_linear(&Rk.cublas, Rk.mtp.proj.type, Rk.mtp.proj.ptr,
+                             Rk.d_mtp_cat + Rk.mtp.proj_c0, Rk.d_ar_buf,
+                             B, D, Rk.mtp.proj_nc, 2 * D, D, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+    } else {
+      launch_linear(Rk, Rk.mtp.proj, Rk.d_mtp_cat, Rk.d_mtp_x, B, 2 * D, D, false, det);
+      kern::launch_m5_rmsnorm(Rk.d_mtp_x, Rk.mtp.mqa.attn_norm, rms_eps, Rk.d_x_mix, B, D, Rk.stream);
+    }
+  }
+  if (proj_tp) {
+    if (!try_eager_fused_ar_mtp_copy_norm(r_s1, r_end, 1, B)) {
+      allreduce_ar_buf(static_cast<int64_t>(B) * D, false, 1);
+      for (int r = r_s1; r < r_end; ++r) {
+        RankCtx& Rk = ranks[static_cast<size_t>(r)];
+        VX_CK(cudaSetDevice(Rk.dev));
+        VX_CK(cudaMemcpyAsync(Rk.d_mtp_x, Rk.d_ar_buf, static_cast<size_t>(B) * static_cast<size_t>(D) * sizeof(float),
+                              cudaMemcpyDeviceToDevice, Rk.stream));
+        kern::launch_m5_rmsnorm(Rk.d_mtp_x, Rk.mtp.mqa.attn_norm, rms_eps, Rk.d_x_mix, B, D, Rk.stream);
+      }
+    }
   }
 
-  run_mqa_dsa(B, max_kv_len, false, -1, 0, 1, 0, true, r_s1, r_end, 1);
+  const bool mtp_ar_can_fuse =
+      (r_end - r_s1 > 1) && (B <= kLl8MaxRows) && ranks[static_cast<size_t>(r_s1)].mtp.shortcut_moe &&
+      ranks[static_cast<size_t>(r_s1)].mtp.moe.sc_norm != nullptr &&
+      plan_fused_ar(M5CollectiveOp::MtpAdd2RmsNorm, B).is_fused();
+  run_mqa_dsa(B, max_kv_len, false, -1, 0, 1, 0, true, r_s1, r_end, 1, /*skip_ar=*/mtp_ar_can_fuse);
 
-  for (int r = r_s1; r < r_end; ++r) {
-    RankCtx& Rk = ranks[static_cast<size_t>(r)];
-    VX_CK(cudaSetDevice(Rk.dev));
-    kern::launch_m5_add2(Rk.d_mtp_res, Rk.d_mtp_x, Rk.d_ar_buf, nullptr, static_cast<int64_t>(B) * D, Rk.stream);
-    kern::launch_m5_rmsnorm(Rk.d_mtp_res, Rk.mtp.moe.ffn_norm, rms_eps, Rk.d_x_ffn, B, D, Rk.stream);
-    if (Rk.mtp.shortcut_moe) {
-      kern::launch_m5_rmsnorm(Rk.d_mtp_x, Rk.mtp.moe.sc_norm, rms_eps, Rk.d_x_sc, B, D, Rk.stream);
+  bool mtp_fused_done = false;
+  if (mtp_ar_can_fuse) {
+    mtp_fused_done = try_eager_fused_ar_mtp_add2_norm(r_s1, r_end, 1, B);
+    if (!mtp_fused_done) {
+      allreduce_ar_buf(static_cast<int64_t>(B) * D, false, 1);
+    }
+  }
+  if (!mtp_fused_done) {
+    for (int r = r_s1; r < r_end; ++r) {
+      RankCtx& Rk = ranks[static_cast<size_t>(r)];
+      VX_CK(cudaSetDevice(Rk.dev));
+      kern::launch_m5_add2(Rk.d_mtp_res, Rk.d_mtp_x, Rk.d_ar_buf, nullptr, static_cast<int64_t>(B) * D, Rk.stream);
+      kern::launch_m5_rmsnorm(Rk.d_mtp_res, Rk.mtp.moe.ffn_norm, rms_eps, Rk.d_x_ffn, B, D, Rk.stream);
+      if (Rk.mtp.shortcut_moe) {
+        kern::launch_m5_rmsnorm(Rk.d_mtp_x, Rk.mtp.moe.sc_norm, rms_eps, Rk.d_x_sc, B, D, Rk.stream);
+      }
     }
   }
 
@@ -154,6 +198,7 @@ bool Mistral5Engine::Impl::mtp_draft_chain_greedy(int sl, int32_t root_token, in
 
   const int r_s1 = s1_beg();
   const int r_end = tp_end();
+  const auto mtp_prof_t0 = vx_profile_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   if (need_sparse) {
     for (int r = r_s1; r < r_end; ++r) ensure_dsa_graph_scratch(ranks[static_cast<size_t>(r)]);
   }
@@ -165,17 +210,29 @@ bool Mistral5Engine::Impl::mtp_draft_chain_greedy(int sl, int32_t root_token, in
     ll8_eager_pending = false;
   }
 
-  const GraphKey key{static_cast<int>(FastPassKind::MtpChain), depth, 0, need_sparse ? 1 : 0, 0, 0, 0};
+  const int want_probs_k = (draft_probs_out != nullptr) ? 1 : 0;
+  const GraphKey key{static_cast<int>(FastPassKind::MtpChain), depth, 0, need_sparse ? 1 : 0, 0, 0, want_probs_k, 0};
   const GraphEntry& entry = capture_or_get_graph(key, r_s1, r_end, [&](int r, RankCtx&) {
-    enqueue_fast_pass_rank(r, FastPassKind::MtpChain, depth, 0, need_sparse, false, false, 0);
+    enqueue_fast_pass_rank(r, FastPassKind::MtpChain, depth, 0, need_sparse, false, false, want_probs_k);
   });
 
-  gather_embeddings_to_gpus({root_token}, r_s1, r_end, pp_hybrid);
+  const bool use_gpu_root_emb = gpu_emb_ready && (ranks[static_cast<size_t>(r_s1)].d_tok_embd != nullptr) &&
+                                (ranks[static_cast<size_t>(r_s1)].d_mtp_root_tok != nullptr) &&
+                                (h_mtp_root_tok_pinned != nullptr);
+  if (use_gpu_root_emb) {
+    h_mtp_root_tok_pinned[0] = (root_token >= 0 && root_token < V) ? root_token : 0;
+  } else {
+    gather_embeddings_to_gpus({root_token}, r_s1, r_end, pp_hybrid);
+  }
   h_meta_pinned[0] = sl;
   h_mtp_pos_pinned[0] = mp0;
   for (int r = r_s1; r < r_end; ++r) {
     RankCtx& Rk = ranks[static_cast<size_t>(r)];
     VX_CK(cudaSetDevice(Rk.dev));
+    if (use_gpu_root_emb) {
+      VX_CK(cudaMemcpyAsync(Rk.d_mtp_root_tok, h_mtp_root_tok_pinned, sizeof(int32_t),
+                            cudaMemcpyHostToDevice, Rk.stream));
+    }
     VX_CK(cudaMemcpyAsync(Rk.d_slot_ids, h_meta_pinned, sizeof(int32_t), cudaMemcpyHostToDevice, Rk.stream));
     VX_CK(cudaMemcpyAsync(Rk.d_mtp_pos_ids, h_mtp_pos_pinned, sizeof(int32_t), cudaMemcpyHostToDevice, Rk.stream));
     VX_CK(cudaGraphLaunch(entry.exec[r], Rk.stream));
@@ -187,6 +244,10 @@ bool Mistral5Engine::Impl::mtp_draft_chain_greedy(int sl, int32_t root_token, in
     Rk.emb_inflight = false;
   }
   emb_inflight = false;
+  if (vx_profile_on) {
+    vxp.pending_mtp_draft_us +=
+        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - mtp_prof_t0).count();
+  }
   sm.mtp_draft_pos = mp0 + depth;
   sm.mtp_kv_pos = std::max(sm.mtp_kv_pos, sm.pos);
   st.expert_cells += static_cast<uint64_t>(depth) * K_top;
@@ -197,6 +258,110 @@ bool Mistral5Engine::Impl::mtp_draft_chain_greedy(int sl, int32_t root_token, in
   if (draft_probs_out) {
     draft_probs_out->resize(static_cast<size_t>(depth));
     for (int s = 0; s < depth; ++s) (*draft_probs_out)[static_cast<size_t>(s)] = ranks[static_cast<size_t>(r_s1)].h_mtp_chain_probs[s];
+  }
+  return true;
+}
+
+
+// ---- Wave 6A Rank #2: 1-Graph GPU-Fused K-Step Sampled (T>0) MTP Drafting (100% Lossless via exact Top-128 Dist!) ----
+bool Mistral5Engine::Impl::mtp_draft_chain_sampled(int sl, int32_t root_token, int depth,
+                             int32_t root_pos, uint64_t seed,
+                             float temperature, int top_k, float top_p, float min_p,
+                             std::vector<int32_t>& draft_toks_out,
+                             std::vector<std::vector<int32_t>>& dist_toks_out,
+                             std::vector<std::vector<double>>& dist_probs_out) {
+  auto fail_fused = [&]() -> bool {
+    st.fused_fallbacks += 1;
+    return false;
+  };
+  if (!can_fused_mtp_draft()) return fail_fused();
+  if (depth < 1 || depth > std::min(8, kLl8MaxRows - 1)) return fail_fused();
+  if (sl < 0 || sl >= cfg.max_requests || !slots[static_cast<size_t>(sl)].active) return fail_fused();
+  if (!(temperature > 0.0f) || !std::isfinite(temperature)) return fail_fused();
+
+  const int r_s1 = s1_beg();
+  const int r_end = tp_end();
+  const RankCtx& RL = ranks[static_cast<size_t>(r_s1)];
+  if (!RL.d_tok_embd || !RL.d_mtp_root_tok || !RL.d_mtp_sampled_root_pos || !RL.d_mtp_sampled_seed || !RL.d_mtp_sampled_params ||
+      !RL.d_mtp_sampled_n || !RL.d_mtp_sampled_toks || !RL.d_mtp_sampled_probs ||
+      !RL.h_mtp_sampled_n || !RL.h_mtp_sampled_toks || !RL.h_mtp_sampled_probs ||
+      !RL.d_topk_inv_t || !RL.d_topk_stats || !h_mtp_root_tok_pinned || !h_topk_inv_t_pinned) {
+    return fail_fused();
+  }
+  SlotMeta& sm = slots[static_cast<size_t>(sl)];
+  const int mp0 = sm.pos - 1;
+  if (mp0 < 0 || mp0 + depth >= cfg.max_context) return fail_fused();
+  const bool need_sparse = (mp0 + depth > idx_topk);
+  if (need_sparse && mp0 < idx_topk) return fail_fused();
+
+  const auto mtp_prof_t0 = vx_profile_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  if (need_sparse) {
+    for (int r = r_s1; r < r_end; ++r) ensure_dsa_graph_scratch(ranks[static_cast<size_t>(r)]);
+  }
+  if (ll8_eager_pending) {
+    for (int r = r_s1; r < r_end; ++r) {
+      VX_CK(cudaSetDevice(ranks[static_cast<size_t>(r)].dev));
+      VX_CK(cudaStreamSynchronize(ranks[static_cast<size_t>(r)].stream));
+    }
+    ll8_eager_pending = false;
+  }
+
+  const GraphKey key{static_cast<int>(FastPassKind::MtpChainSampled), depth, 0, need_sparse ? 1 : 0, 0, 0, 0, 1};
+  const GraphEntry& entry = capture_or_get_graph(key, r_s1, r_end, [&](int r, RankCtx&) {
+    enqueue_fast_pass_rank(r, FastPassKind::MtpChainSampled, depth, 0, need_sparse, false, false, 0, true);
+  });
+
+  const float inv_t = 1.0f / temperature;
+  // Stage all scalar params inside pinned h_meta_pinned (capacity 5*kLl8MaxRows = 80 int32s) so every H2D is 100% async pinned!
+  const float h_sp[4] = {inv_t, static_cast<float>(top_k), top_p, min_p};
+  h_meta_pinned[0] = sl;
+  std::memcpy(h_meta_pinned + 16, &seed, sizeof(uint64_t));   // 64B offset (8B aligned)
+  h_meta_pinned[18] = root_pos;                                // 72B offset (4B aligned)
+  std::memcpy(h_meta_pinned + 20, h_sp, sizeof(h_sp));         // 80B offset (16B aligned)
+  h_mtp_pos_pinned[0] = mp0;
+  h_mtp_root_tok_pinned[0] = (root_token >= 0 && root_token < V) ? root_token : 0;
+  h_topk_inv_t_pinned[0] = inv_t;
+
+  for (int r = r_s1; r < r_end; ++r) {
+    RankCtx& Rk = ranks[static_cast<size_t>(r)];
+    VX_CK(cudaSetDevice(Rk.dev));
+    VX_CK(cudaMemcpyAsync(Rk.d_mtp_root_tok, h_mtp_root_tok_pinned, sizeof(int32_t), cudaMemcpyHostToDevice, Rk.stream));
+    VX_CK(cudaMemcpyAsync(Rk.d_slot_ids, h_meta_pinned, sizeof(int32_t), cudaMemcpyHostToDevice, Rk.stream));
+    VX_CK(cudaMemcpyAsync(Rk.d_mtp_pos_ids, h_mtp_pos_pinned, sizeof(int32_t), cudaMemcpyHostToDevice, Rk.stream));
+    VX_CK(cudaMemcpyAsync(Rk.d_topk_inv_t, h_topk_inv_t_pinned, sizeof(float), cudaMemcpyHostToDevice, Rk.stream));
+    VX_CK(cudaMemcpyAsync(Rk.d_mtp_sampled_seed, h_meta_pinned + 16, sizeof(uint64_t), cudaMemcpyHostToDevice, Rk.stream));
+    VX_CK(cudaMemcpyAsync(Rk.d_mtp_sampled_root_pos, h_meta_pinned + 18, sizeof(int32_t), cudaMemcpyHostToDevice, Rk.stream));
+    VX_CK(cudaMemcpyAsync(Rk.d_mtp_sampled_params, h_meta_pinned + 20, sizeof(h_sp), cudaMemcpyHostToDevice, Rk.stream));
+    VX_CK(cudaGraphLaunch(entry.exec[r], Rk.stream));
+  }
+  for (int r = r_s1; r < r_end; ++r) {
+    RankCtx& Rk = ranks[static_cast<size_t>(r)];
+    VX_CK(cudaSetDevice(Rk.dev));
+    VX_CK(cudaStreamSynchronize(Rk.stream));
+    Rk.emb_inflight = false;
+  }
+  emb_inflight = false;
+  if (vx_profile_on) {
+    vxp.pending_mtp_draft_us +=
+        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - mtp_prof_t0).count();
+  }
+  sm.mtp_draft_pos = mp0 + depth;
+  sm.mtp_kv_pos = std::max(sm.mtp_kv_pos, sm.pos);
+  st.expert_cells += static_cast<uint64_t>(depth) * K_top;
+  st.fused_draft_calls += 1;
+
+  draft_toks_out.resize(static_cast<size_t>(depth));
+  dist_toks_out.resize(static_cast<size_t>(depth));
+  dist_probs_out.resize(static_cast<size_t>(depth));
+  for (int s = 0; s < depth; ++s) {
+    draft_toks_out[static_cast<size_t>(s)] = RL.h_mtp_chain_toks[s];
+    const int n_s = std::clamp(RL.h_mtp_sampled_n[s], 1, 128);
+    dist_toks_out[static_cast<size_t>(s)].assign(
+        RL.h_mtp_sampled_toks + static_cast<size_t>(s) * 128ULL,
+        RL.h_mtp_sampled_toks + static_cast<size_t>(s) * 128ULL + static_cast<size_t>(n_s));
+    dist_probs_out[static_cast<size_t>(s)].assign(
+        RL.h_mtp_sampled_probs + static_cast<size_t>(s) * 128ULL,
+        RL.h_mtp_sampled_probs + static_cast<size_t>(s) * 128ULL + static_cast<size_t>(n_s));
   }
   return true;
 }
@@ -267,11 +432,11 @@ bool Mistral5Engine::Impl::mtp_chain_and_verify_greedy_batch(const std::vector<i
   const bool want_topk = (verify_top_k > 0);
   const GraphEntry* entry_mtp = nullptr;
   if (pp_hybrid) {
-    const GraphKey key_a{static_cast<int>(FastPassKind::MtpChain), depth, 0, need_sparse ? 1 : 0, 1, 0, 0};
+    const GraphKey key_a{static_cast<int>(FastPassKind::MtpChain), depth, 0, need_sparse ? 1 : 0, 1, 0, 0, 0};
     entry_mtp = &ensure_graph_range(key_a, r_s1, W, FastPassKind::MtpChain, depth, 0, true, 0);
   }
   const GraphKey key{static_cast<int>(FastPassKind::MtpChainVerify), R_ver, B,
-                     need_sparse ? 1 : 0, want_topk ? 1 : 0, 0, want_topk ? verify_top_k : 0};
+                     need_sparse ? 1 : 0, want_topk ? 1 : 0, 0, want_topk ? verify_top_k : 0, 0};
   const GraphEntry& entry = ensure_graph_range(key, 0, W, FastPassKind::MtpChainVerify, R_ver,
                                                B, want_topk, want_topk ? verify_top_k : 0);
 
@@ -379,6 +544,8 @@ bool Mistral5Engine::Impl::mtp_chain_and_verify_greedy_batch(const std::vector<i
     Rk.emb_inflight = false;
   }
   emb_inflight = false;
+  last_logits_r0 = 0;
+  last_logits_r1 = 0;
 
   last_ver_slots.assign(req_slots.begin(), req_slots.end());
   last_ver_offs.resize(static_cast<size_t>(B));
@@ -493,7 +660,7 @@ void Mistral5Engine::Impl::verify_chains(const std::vector<ChainVerifyIn>& chain
       pids.push_back(slots[static_cast<size_t>(sl)].pos + t);
       if (static_cast<int>(ch.shapes.size()) == cl) {
         const auto& sh = ch.shapes[static_cast<size_t>(t)];
-        if (sh.has_mask() || sh.has_penalties()) any_shape = true;
+        if (sh.has_mask() || sh.has_penalties() || sh.has_temperature()) any_shape = true;
         all_shapes.push_back(sh);
       } else {
         all_shapes.emplace_back();
@@ -692,14 +859,21 @@ void Mistral5Engine::Impl::commit_chains(const std::vector<ChainCommitIn>& commi
       VX_CK(cudaSetDevice(Rk.dev));
       if (Rk.n_gdp_local > 0) {
         const size_t s_slot_elems = static_cast<size_t>(Rk.n_gdp_local) * Rk.H_l * 64 * 128;
-        const size_t c_slot_elems = static_cast<size_t>(Rk.n_gdp_local) * 3 * Rk.H_l * 704;
         const size_t ver_idx = ci * static_cast<size_t>(max_verify_chain) + static_cast<size_t>(step_idx);
         VX_CK(cudaMemcpyAsync(Rk.d_gdp_S + static_cast<size_t>(sl) * s_slot_elems,
                               Rk.d_gdp_S_ver + ver_idx * s_slot_elems,
                               s_slot_elems * sizeof(float), cudaMemcpyDeviceToDevice, Rk.stream));
-        VX_CK(cudaMemcpyAsync(Rk.d_gdp_conv + static_cast<size_t>(sl) * c_slot_elems,
-                              Rk.d_gdp_conv_ver + ver_idx * c_slot_elems,
-                              c_slot_elems * sizeof(float), cudaMemcpyDeviceToDevice, Rk.stream));
+        if (Rk.d_gdp_qkv_ver != nullptr) {
+          // Wave 6A Rank #6: Single-launch float4 reconstruction of all n_gdp_local conv histories from 1x qkv_ver!
+          kern::launch_m5_gdp_conv_commit_all(Rk.d_gdp_conv, Rk.d_gdp_qkv_ver, sl,
+                                              static_cast<int>(ci), cm.n_accept_total, max_verify_chain,
+                                              Rk.n_gdp_local, Rk.H_l * 704, Rk.stream);
+        } else {
+          const size_t c_slot_elems = static_cast<size_t>(Rk.n_gdp_local) * 3 * Rk.H_l * 704;
+          VX_CK(cudaMemcpyAsync(Rk.d_gdp_conv + static_cast<size_t>(sl) * c_slot_elems,
+                                Rk.d_gdp_conv_ver + ver_idx * c_slot_elems,
+                                c_slot_elems * sizeof(float), cudaMemcpyDeviceToDevice, Rk.stream));
+        }
       }
       if (Rk.owns_head_and_mtp) {
         VX_CK(cudaMemcpyAsync(Rk.d_slot_h_final + static_cast<size_t>(sl) * D,
@@ -1151,6 +1325,8 @@ int Mistral5Engine::Impl::replay_mtphid_from_d2tap_list(const std::string& list_
       const float* h_src = aligned_final.data() + static_cast<size_t>(c0) * static_cast<size_t>(D);
       begin_ll8_pass();
       gather_embeddings_to_gpus(c_toks, r_s1, r_end, pp_hybrid);
+      const bool det = det_mode();
+      const bool proj_tp = ranks[static_cast<size_t>(r_s1)].mtp.proj_tp_sharded && (r_end - r_s1 > 1);
       for (int r = r_s1; r < r_end; ++r) {
         RankCtx& Rk = ranks[static_cast<size_t>(r)];
         VX_CK(cudaSetDevice(Rk.dev));
@@ -1160,11 +1336,29 @@ int Mistral5Engine::Impl::replay_mtphid_from_d2tap_list(const std::string& list_
                               cudaMemcpyHostToDevice, Rk.stream));
         VX_CK(cudaMemcpyAsync(Rk.d_h_final, h_src, static_cast<size_t>(cb) * static_cast<size_t>(D) * sizeof(float),
                               cudaMemcpyHostToDevice, Rk.stream));
-        const bool det = det_mode();
         kern::launch_m5_rmsnorm_concat2(Rk.d_emb, Rk.mtp.norm_e, Rk.d_h_final, Rk.mtp.norm_h,
                                         rms_eps, Rk.d_mtp_cat, cb, D, Rk.stream);
-        launch_linear(Rk, Rk.mtp.proj, Rk.d_mtp_cat, Rk.d_mtp_x, cb, 2 * D, D, false, det);
-        kern::launch_m5_rmsnorm(Rk.d_mtp_x, Rk.mtp.mqa.attn_norm, rms_eps, Rk.d_x_mix, cb, D, Rk.stream);
+        if (proj_tp) {
+          kern::launch_m5_linear(&Rk.cublas, Rk.mtp.proj.type, Rk.mtp.proj.ptr,
+                                 Rk.d_mtp_cat + Rk.mtp.proj_c0, Rk.d_ar_buf,
+                                 cb, D, Rk.mtp.proj_nc, 2 * D, D, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+        } else {
+          launch_linear(Rk, Rk.mtp.proj, Rk.d_mtp_cat, Rk.d_mtp_x, cb, 2 * D, D, false, det);
+          kern::launch_m5_rmsnorm(Rk.d_mtp_x, Rk.mtp.mqa.attn_norm, rms_eps, Rk.d_x_mix, cb, D, Rk.stream);
+        }
+      }
+      if (proj_tp) {
+        if (!try_eager_fused_ar_mtp_copy_norm(r_s1, r_end, 1, cb)) {
+          allreduce_ar_buf(static_cast<int64_t>(cb) * D, false, 1);
+          for (int r = r_s1; r < r_end; ++r) {
+            RankCtx& Rk = ranks[static_cast<size_t>(r)];
+            VX_CK(cudaSetDevice(Rk.dev));
+            VX_CK(cudaMemcpyAsync(Rk.d_mtp_x, Rk.d_ar_buf,
+                                  static_cast<size_t>(cb) * static_cast<size_t>(D) * sizeof(float),
+                                  cudaMemcpyDeviceToDevice, Rk.stream));
+            kern::launch_m5_rmsnorm(Rk.d_mtp_x, Rk.mtp.mqa.attn_norm, rms_eps, Rk.d_x_mix, cb, D, Rk.stream);
+          }
+        }
       }
       run_mqa_dsa(cb, c0 + cb, /*is_prefill_single=*/(cb > 1), sl, c0, 1, 0, /*is_mtp=*/true, r_s1, r_end, 1);
       for (int r = r_s1; r < r_end; ++r) {

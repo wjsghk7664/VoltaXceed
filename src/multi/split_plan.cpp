@@ -373,90 +373,9 @@ bool d2_checkpoint_has_dmtp(const std::string& model_dir) {
 
 int d2_resolve_head_vocab_rows(const std::string& model_dir, const std::filesystem::path& gguf_dir,
                                int hidden_size, int active_vocab, bool prefer_128k) {
-  const int full_v = std::max(1, active_vocab);
-  auto count_rows = [&](const std::filesystem::path& vp) -> int {
-    std::error_code ec;
-    if (vp.empty() || !std::filesystem::is_regular_file(vp, ec)) return 0;
-    const std::string u8 = platform::path_to_utf8(vp);
-    if (u8.size() >= 4 && u8.compare(u8.size() - 4, 4, ".bin") == 0) {
-      const uint64_t sz = std::filesystem::file_size(vp, ec);
-      return (!ec && sz > 0 && (sz % 4ull) == 0)
-                 ? static_cast<int>(std::min<uint64_t>(sz / 4ull, static_cast<uint64_t>(full_v)))
-                 : 0;
-    }
-    std::ifstream vf(vp, std::ios::binary);
-    if (!vf) return 0;
-    const std::string text((std::istreambuf_iterator<char>(vf)), std::istreambuf_iterator<char>());
-    int cnt = 0;
-    bool in_tok = false;
-    for (char ch : text) {
-      const bool ws = (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\v' || ch == '\f');
-      if (ws) in_tok = false;
-      else if (!in_tok) {
-        in_tok = true;
-        if (++cnt >= full_v) return full_v;
-      }
-    }
-    return cnt;
-  };
-  if (const auto vf = platform::env_utf8("VX_DFLASH2_VOCAB"); vf && !vf->empty()) {
-    const std::string_view sv(*vf);
-    if (sv == "none" || sv == "full" || sv == "off" || sv == "0") return full_v;
-    const int n = count_rows(platform::utf8_path(*vf));
-    return n > 0 ? n : full_v;
-  }
-  if (full_v < 248320) return full_v;
-  std::error_code ec;
-  std::filesystem::path mdir = platform::utf8_path(model_dir);
-  if (std::filesystem::is_regular_file(mdir, ec)) mdir = mdir.parent_path();
-  std::vector<std::filesystem::path> dirs;
-  if (!mdir.empty()) dirs.push_back(mdir);
-  if (!gguf_dir.empty()) {
-    dirs.push_back(gguf_dir);
-    dirs.push_back(gguf_dir / "vx_assets");
-  }
-  if (const auto ad = platform::env_utf8("VX_ASSETS_DIR"); ad && !ad->empty()) dirs.push_back(platform::utf8_path(*ad));
-  if (const auto cdir = platform::cache_dir(); !cdir.empty()) {
-    dirs.push_back(cdir);
-    dirs.push_back(cdir / "assets");
-  }
-  {
-    std::error_code exe_ec;
-    const auto exe_p = std::filesystem::read_symlink("/proc/self/exe", exe_ec);
-    const auto edir = (!exe_ec && !exe_p.empty()) ? exe_p.parent_path() : std::filesystem::path{};
-    if (!edir.empty()) {
-      dirs.push_back(edir / "assets");
-      if (edir.has_parent_path()) {
-        dirs.push_back(edir.parent_path() / "assets");
-        dirs.push_back(edir.parent_path() / "share" / "voltaxceed" / "assets");
-        dirs.push_back(edir.parent_path() / "share" / "cudaxceed" / "assets");
-      }
-    }
-  }
-  dirs.push_back(std::filesystem::path("assets"));
-  const bool is_fn = (hidden_size == 2560);
-  std::vector<std::filesystem::path> cands;
-  if (prefer_128k) {
-    for (const auto& d : dirs) {
-      if (is_fn) cands.push_back(d / "qwen38fn_enko_vocab128k_ids.txt");
-      cands.push_back(d / "qwen4_enko_vocab128k_ids.txt");
-    }
-  }
-  for (const auto& d : dirs) {
-    if (is_fn) {
-      cands.push_back(d / "vocab64k_ko_en.txt");
-      cands.push_back(d / "qwen38fn_vocab64k_ids.txt");
-    }
-    cands.push_back(d / "qwen4_ko_vocab64k_ids.txt");
-    cands.push_back(d / "vocab64k_ids.txt");
-  }
-  for (const auto& vp : cands) {
-    if (std::filesystem::is_regular_file(vp, ec)) {
-      const int n = count_rows(vp);
-      if (n > 0) return n;
-    }
-  }
-  return full_v;
+  return spec::dflash2::resolve_vocab_head_rows(
+      model_dir, gguf_dir, hidden_size, active_vocab, prefer_128k, /*exe_dir=*/{},
+      spec::dflash2::env_prefers_en_vocab());
 }
 
 bool dflash2_primary_on_card(const PlanIn& in, int card_dev, int target_dev) {

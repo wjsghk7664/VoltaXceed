@@ -52,6 +52,8 @@
 
 #include "offload/moe_stage.h"
 #include "spec/dsampler_gpu.cuh"
+#include "spec/ple_host_worker.h"
+#include "spec/topk_lse_policy.h"
 #include "spec/topk_sliced.cuh"
 #include "spec/topk_fast.cuh"
 #include "spec/qsa_tree_fast.cuh"
@@ -180,6 +182,9 @@ using namespace vx::kern;
       std::memcpy(h_in + lay.embd + lay.embd_stride * i, E->embd_host + static_cast<uint64_t>(w.token) * E->embd_row_bytes,
                   static_cast<size_t>(E->embd_row_bytes));
       if (ple && E->ple_layer >= 0) {
+        uint8_t* ple_base = (s7_late_ple_on() && h_ple_stage[0] && h_ple_stage[1])
+                                ? h_ple_stage[hdr->epoch & 1u]
+                                : (h_in + lay.ple);
         if (E->d_ple_tab != nullptr) {
           std::vector<int64_t> row_pids;
           row_pids.reserve(static_cast<size_t>(E->ple_rows));
@@ -193,15 +198,33 @@ using namespace vx::kern;
         } else if (controller_ple_rows == static_cast<size_t>(n) && controller_ple_stride == lay.ple_stride &&
                    controller_ple_buf.size() >= static_cast<size_t>(n) * lay.ple_stride) {
           if (i == 0) {
-            std::memcpy(h_in + lay.ple, controller_ple_buf.data(), static_cast<size_t>(n) * lay.ple_stride);
+            std::memcpy(ple_base, controller_ple_buf.data(), static_cast<size_t>(n) * lay.ple_stride);
           }
         } else {
-          ple_ids(w.ngram, h_in + lay.ple + lay.ple_stride * i, pids, pdst);
+          ple_ids(w.ngram, ple_base + lay.ple_stride * i, pids, pdst);
         }
       }
     }
     if (!pids.empty()) {
-      if (ple_defer && (E->ple_reader || s7_late_ple_on())) {  // --ple-ahead >= 1: reads start now, the copy waits for the graph launch
+      if (ple_defer && E->ple_tab != nullptr && !E->ple_reader && E->d_ple_tab == nullptr && s7_late_ple_on()) {
+        // Pillar 3A: Async Host-RAM PLE gather on persistent NUMA-aware worker into double-buffered h_ple_stage[ep & 1],
+        // overlapped behind GPU layers 0..ple_layer-1 via s7_ple_wait_copy_kernel.
+        ensure_host_ple_worker();
+        ple_pend_epoch = hdr->epoch;
+        if (ple_ready_host)
+          std::atomic_ref<uint32_t>(*ple_ready_host).store(0u, std::memory_order_relaxed);
+        HostRamPleWorker::Job job{};
+        job.ids = std::move(pids);
+        job.dsts = std::move(pdst);
+        job.ple_tab = E->ple_tab;
+        job.ple_table_rows = E->ple_table_rows;
+        job.ple_row_bytes = static_cast<size_t>(E->ple_row_bytes);
+        job.epoch = hdr->epoch;
+        job.ready_host = ple_ready_host;
+        ple_worker_slot = static_cast<int>(hdr->epoch & 1u);
+        ple_worker_in_flight = true;
+        (void)host_ple_worker->submit(ple_worker_slot, std::move(job));
+      } else if (ple_defer && (E->ple_reader || s7_late_ple_on())) {  // --ple-ahead >= 1: reads start now, the copy waits for the graph launch
         if (E->ple_reader) E->ple_reader->prefetch(pids.data(), static_cast<int>(pids.size()));
         ple_pend_ids = std::move(pids);
         ple_pend_dst = std::move(pdst);
@@ -232,23 +255,68 @@ using namespace vx::kern;
   }
   uint32_t epoch = 0;
 
+  void ensure_host_ple_worker() {
+    if (host_ple_worker) return;
+    int numa_node = -1;
+#if defined(__linux__)
+    if (E && E->cfg.device >= 0) {
+      char bdf[32] = {};
+      if (cudaDeviceGetPCIBusId(bdf, sizeof(bdf), E->cfg.device) == cudaSuccess) {
+        for (char* q = bdf; *q; ++q) if (*q >= 'A' && *q <= 'F') *q = static_cast<char>(*q - 'A' + 'a');
+        std::ifstream nf(std::string("/sys/bus/pci/devices/") + bdf + "/numa_node");
+        int n = -1;
+        if (nf >> n && n >= 0) numa_node = n;
+      } else {
+        (void)cudaGetLastError();
+      }
+    }
+#endif
+    host_ple_worker = std::make_unique<HostRamPleWorker>();
+    host_ple_worker->start(numa_node);
+  }
+
+  static void prefetch_host_ple_rows(const gpu::Engine::Impl* pe, const int64_t* ids, int n) {
+    if (!pe || !pe->ple_tab || pe->ple_row_bytes <= 0 || pe->ple_table_rows <= 0 || !ids || n <= 0) return;
+    const size_t rb = static_cast<size_t>(pe->ple_row_bytes);
+    for (int k = 0; k < n; ++k) {
+      const int64_t id = ids[k];
+      if (id < 0 || id >= pe->ple_table_rows) continue;
+      const uint8_t* p = pe->ple_tab + static_cast<uint64_t>(id) * rb;
+#if defined(__GNUC__) || defined(__clang__)
+      __builtin_prefetch(p, 0, 1);
+#elif defined(_MSC_VER)
+      _mm_prefetch(reinterpret_cast<const char*>(p), _MM_HINT_T2);
+#else
+      (void)p;
+#endif
+    }
+  }
+
   gpu::Engine::Impl* ple_engine() const {
-    if (E && E->ple_layer >= 0 && E->ple_reader) return E;
+    auto has_host_or_disk_ple = [](const gpu::Engine::Impl* e) {
+      return e && e->ple_layer >= 0 && e->d_ple_tab == nullptr && (e->ple_reader != nullptr || e->ple_tab != nullptr);
+    };
+    if (has_host_or_disk_ple(E)) return E;
     if (vx_s7_opt_on()) {
       for (auto* stage : controller_stages)
-        if (stage && stage->E && stage->E->ple_layer >= 0 && stage->E->ple_reader) return stage->E;
+        if (stage && has_host_or_disk_ple(stage->E)) return stage->E;
     }
     return nullptr;
   }
   void ple_prefetch_all(const int64_t* ids, int n) {
     if (n <= 0) return;
     if (vx_s7_opt_on() && controller_stages.size() > 1) {
-      for (auto* stage : controller_stages)
-        if (stage && stage->E && stage->E->ple_layer >= 0 && stage->E->ple_reader)
-          stage->E->ple_reader->prefetch(ids, n);
+      for (auto* stage : controller_stages) {
+        if (!stage || !stage->E || stage->E->ple_layer < 0 || stage->E->d_ple_tab != nullptr) continue;
+        if (stage->E->ple_reader) stage->E->ple_reader->prefetch(ids, n);
+        else if (stage->E->ple_tab) prefetch_host_ple_rows(stage->E, ids, n);
+      }
       return;
     }
-    if (gpu::Engine::Impl* pe = ple_engine()) pe->ple_reader->prefetch(ids, n);
+    if (gpu::Engine::Impl* pe = ple_engine()) {
+      if (pe->ple_reader) pe->ple_reader->prefetch(ids, n);
+      else if (pe->ple_tab) prefetch_host_ple_rows(pe, ids, n);
+    }
   }
 
   // PLE n-gram table row ids (Engine::Impl::ple_rows_for with the tokens given)
@@ -282,6 +350,18 @@ using namespace vx::kern;
   std::vector<int64_t> ple_pend_ids;  // a main window's rows queued by fill, gathered at the graph launch (ple_ahead >= 1)
   std::vector<uint8_t*> ple_pend_dst;
   void ple_finish() {
+    if (ple_worker_in_flight) {
+      ple_worker_in_flight = false;
+      if (host_ple_worker) {
+        const auto res = host_ple_worker->wait_slot(ple_worker_slot);
+        if (res.ran && E) {
+          E->ple_us += res.gather_us;
+          ++E->ple_windows;
+        }
+        if (res.err) std::rethrow_exception(res.err);
+      }
+      return;
+    }
     if (ple_pend_ids.empty()) return;
     struct PleGuard {
       SpecEngine::Impl* self;
@@ -300,7 +380,9 @@ using namespace vx::kern;
   }
   bool ple_ahead_on() const {
     if (vx_s7_opt_on() && pipeline) return ple_engine() != nullptr;
-    return (sc.ple_ahead >= 2 || vx_s7_opt_on()) && E->ple_layer >= 0 && E->ple_reader && !pipeline && !attached_steps;
+    const bool has_ple = E && E->ple_layer >= 0 && E->d_ple_tab == nullptr &&
+                         (E->ple_reader != nullptr || E->ple_tab != nullptr);
+    return (sc.ple_ahead >= 2 || vx_s7_opt_on()) && has_ple && !pipeline && !attached_steps;
   }
   // the rows of a token at `pos` of request `q`, given the token lookup at positions <= pos
   template <class Tok>
@@ -2764,14 +2846,16 @@ using namespace vx::kern;
     dev(P.gdn_conv + static_cast<size_t>(rs.state) * P.n_gdn * 3 * D.conv_dim, static_cast<size_t>(P.n_gdn) * 3 * D.conv_dim * sizeof(float));
     dev(P.ple_hist + static_cast<size_t>(rs.ple_slot) * 9 * D.HCH, 9 * static_cast<size_t>(D.HCH) * sizeof(float));
     dev(P.raw_keys + static_cast<size_t>(rs.state) * P.n_qsa * 4 * D.ix_dim, static_cast<size_t>(P.n_qsa) * 4 * D.ix_dim * sizeof(float));
-    std::vector<int32_t> bt(static_cast<size_t>(P.n_qsa) * D.max_pages);
+    const int bt_layers = P.bt_layers(P.n_qsa);
+    const int bt_stride = P.bt_stride(D.max_pages);
+    std::vector<int32_t> bt(static_cast<size_t>(bt_layers) * D.max_pages);
     if (!bt.empty()) VX_CK(cudaMemcpy(bt.data(), P.block_table + rs.kv_table, bt.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
     const size_t row = static_cast<size_t>(D.kv_heads) * D.hd;
     const int per_page = D.page / D.ix_ratio;
     for (int ql = 0; ql < P.n_qsa; ++ql)
       for (int t0 = 0; t0 < pos; t0 += D.page) {
         const int pg = t0 / D.page;
-        const int64_t pid = static_cast<int64_t>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql * D.max_pages + pg)])));
+        const int64_t pid = static_cast<int64_t>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql * bt_stride + pg)])));
         const int nt = std::min(D.page, pos - t0);
         const bool rm = P.is_ram_page(static_cast<int>(pid));
         const int64_t t_np = rm ? P.n_ram_pages : P.vram_pages_stride();
@@ -2966,6 +3050,81 @@ using namespace vx::kern;
     });
     VX_CK(cudaSetDevice(prepared_device));
     main_logits_deferred = false;
+  }
+  // Pillar 3C: Multi-GPU TP Bounded Top-64 + Online LSE (~8.3 KB vs 15.9 MB full-logits gather!).
+  // Returns true iff all jobs completed exact kList RowDist on GPU without needing full logits gather;
+  // returns false cleanly if any job's top_p/min_p mass falls outside Top-64 so caller runs ensure_main_logits().
+  bool try_tp_topk_lse_build(const std::vector<ds::BuildJob>& jobs, const std::vector<ds::Params>& params) {
+    if (!main_logits_deferred || !pipeline || controller_stages.size() <= 1 || main_last_R <= 0 || jobs.empty())
+      return false;
+    if (!E || !gpu::s7track::tp_topk_lse_supported(*E) || !ds::sliced_topk_env_on() ||
+        !ds_sliced_keys || !ds_sliced_fb || !h_ds_topk_any_fb || !d_ds_topk_any_fb)
+      return false;
+    const size_t tb = pipeline->tp_begin();
+    const int tp_world = (controller_stages.size() > tb) ? static_cast<int>(controller_stages.size() - tb) : 0;
+    if (tp_world < 2 || tp_world > ds::kSlicedTopKSlices) return false;
+    const int n_jobs = static_cast<int>(jobs.size());
+    bool all_klist = true;
+    for (const auto& jb : jobs) {
+      const auto& pp = params[static_cast<size_t>(jb.param)];
+      const auto mode = ds::classify_topk_lse_job(
+          pp.temperature, pp.top_k, pp.top_p, pp.min_p, pp.q_min_p, jb.drafter != 0,
+          std::min(pp.cap, ds::kMaxList), jb.mask >= 0, jb.pen_n, /*want_logprobs=*/false);
+      // Only TopK and TopPMinP yield kList (ds_walk never reads logits); PureTemp yields kWide (needs logits).
+      if (mode != ds::TopKLseMode::TopK && mode != ds::TopKLseMode::TopPMinP) {
+        all_klist = false;
+        break;
+      }
+    }
+    const auto topo = gpu::s7track::tp_stage_topology(*E);
+    const auto plan = ds::plan_topk_lse_dispatch(
+        topo, main_last_R, n_jobs, all_klist,
+        E->cfg.sel.mode == kern::Mode::Default, E->cfg.sel.require_batch_invariance,
+        /*want_logprobs=*/false, any_lang_guard_slot_active(), ds::sliced_topk_env_on());
+    if (!plan.eligible || !plan.use_tp_push) return false;
+    for (size_t k = tb; k < controller_stages.size(); ++k) {
+      Impl* stg = controller_stages[k];
+      if (!stg || !stg->E || !stg->logits_local || !stg->ds_jobs || !stg->ds_params ||
+          !stg->ds_sliced_keys || !stg->ds_sliced_fb || !stg->ds_topk_local_shards ||
+          n_jobs > stg->ds_sliced_cap || n_jobs > ds::kTopK64MaxRows ||
+          static_cast<int>(params.size()) > stg->ds_nreq ||
+          n_jobs > static_cast<int>(stg->Rm + stg->ds_qall) || stg->E->head.nrows <= 0)
+        return false;
+    }
+    *h_ds_topk_any_fb = 0u;
+    pipeline->tp_run([&](size_t k) {
+      Impl* stg = controller_stages[k];
+      VX_CK(cudaSetDevice(stg->prepared_device));
+      if (stg != this) {
+        VX_CK(cudaMemcpyAsync(stg->ds_params, params.data(), sizeof(ds::Params) * params.size(),
+                              cudaMemcpyHostToDevice, stg->st));
+        VX_CK(cudaMemcpyAsync(stg->ds_jobs, jobs.data(), sizeof(ds::BuildJob) * jobs.size(),
+                              cudaMemcpyHostToDevice, stg->st));
+      }
+      VX_CK(cudaMemsetAsync(stg->ds_sliced_fb, 0, static_cast<size_t>(n_jobs) * sizeof(uint32_t), stg->st));
+      ds::ds_topk_sliced_stage1_kernel<<<dim3(ds::kSlicedTopKSlices, static_cast<unsigned>(n_jobs)), 256, 0, stg->st>>>(
+          stg->ds_jobs, stg->ds_params, stg->logits_local, stg->E->head.nrows, ds::kMaxList,
+          stg->ds_sliced_keys, stg->ds_sliced_fb, stg->E->tp_head_off);
+      ds::ds_topk_lse_reduce_local_kernel<<<static_cast<unsigned>(n_jobs), 256, 0, stg->st>>>(
+          stg->ds_jobs, stg->ds_params, ds::kMaxList,
+          stg->ds_sliced_keys, stg->ds_sliced_fb, stg->ds_topk_local_shards);
+      gpu::s7track::tp_push_topk_lse(
+          *stg->E, stg->E->d_hdr, stg->E->tp_sync_logits() + 12, n_jobs,
+          stg->ds_topk_local_shards,
+          stg->non_terminal_stage ? nullptr : ds_sliced_keys,
+          stg->non_terminal_stage ? nullptr : ds_sliced_fb,
+          stg->st);
+      if (!stg->non_terminal_stage) {
+        ds::ds_topk_sliced_stage2_kernel<<<static_cast<unsigned>(n_jobs), 256, 0, stg->st>>>(
+            ds_jobs, ds_params, nullptr, D.vocab, nullptr, nullptr, nullptr,
+            ds_tdist, ds_tids, ds_te, ds::kMaxList, ds_sliced_keys, ds_sliced_fb,
+            tp_world, d_ds_topk_any_fb);
+        VX_CK(cudaGetLastError());
+      }
+      VX_CK(cudaStreamSynchronize(stg->st));
+    });
+    VX_CK(cudaSetDevice(prepared_device));
+    return (*h_ds_topk_any_fb == 0u);
   }
   void run_tp_relax_tests(const l3::Tests& a) {
     if (!pipeline || controller_stages.size() <= 1 || !l3_tp_hcnt || !l3_tp_hzt || !h_maxv) {

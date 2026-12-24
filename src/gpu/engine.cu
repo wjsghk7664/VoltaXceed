@@ -56,7 +56,12 @@
 #include "kern/dense_gdn_input.cuh"  // candidate launch grouping; existing selected GEMV2 precision class only
 #include "kern/dense_hcq8.h"     // "HC int8": BF16 HC down / up re-quantized to Q8_0 at load (dense track)
 #include "kern/pf_gemm.cuh"
+#include "kern/skinny_moe_policy.h"
+#include "multi/dcp_policy.h"
+#include "prefill/pf_wave2_policy.h"
 #include "prefill/tpep_pf_ops.h"
+#include "spec/batch_cohort_policy.h"
+#include "spec/paged_attn_policy.h"
 #include "kern/registry.h"
 #include "mem/market.h"
 #include "tier/ple_tier.h"  // S5: PLE rows read ahead
@@ -1045,7 +1050,7 @@ void selftest_engine_repairs(int device) {
         auto* s = s7track::stage_of(eng_tp.impl());
         check(s != nullptr && s->tp_ep && !s->tpep_published, "TP+EP stage must exist and be unpublished before link");
         struct OverrideReset {
-          int prev_e, prev_3;
+          int prev_e, prev_3, prev_f16;
           s7track::Stage* stg;
           s7track::TpEpView prev_h;
           bool prev_pub, prev_nvl, prev_host;
@@ -1054,6 +1059,7 @@ void selftest_engine_repairs(int device) {
           ~OverrideReset() {
             s7track::tp_vtq_eager_test_override_ref() = prev_e;
             s7track::tp_ll16_3peer_test_override_ref() = prev_3;
+            s7track::tp_ll16_f16_test_override_ref() = prev_f16;
             if (stg) {
               stg->h_tpep = prev_h;
               stg->tpep_published = prev_pub;
@@ -1067,6 +1073,7 @@ void selftest_engine_repairs(int device) {
         } ov_guard{
             s7track::tp_vtq_eager_test_override_ref(),
             s7track::tp_ll16_3peer_test_override_ref(),
+            s7track::tp_ll16_f16_test_override_ref(),
             s,
             s->h_tpep,
             s->tpep_published,
@@ -1172,13 +1179,15 @@ void selftest_engine_repairs(int device) {
           return out;
         };
 
-        const void* fn_3p_inj = reinterpret_cast<const void*>(&s7track::tp_ll16_allreduce_3peer_inject_ss4_kernel<2048, 48>);
-        const void* fn_eg_inj = reinterpret_cast<const void*>(&s7track::tp_ll16_allreduce_inject_ss4_kernel<2048, 4, true>);
-        const void* fn_bs_inj = reinterpret_cast<const void*>(&s7track::tp_ll16_allreduce_inject_ss4_kernel<2048, 4, false>);
+        const void* fn_3p_inj = reinterpret_cast<const void*>(&s7track::tp_ll16_allreduce_3peer_inject_ss4_kernel<2048, 48, true, false>);
+        const void* fn_3p_inj_f16 = reinterpret_cast<const void*>(&s7track::tp_ll16_allreduce_3peer_inject_ss4_kernel<2048, 48, true, true>);
+        const void* fn_eg_inj = reinterpret_cast<const void*>(&s7track::tp_ll16_allreduce_inject_ss4_kernel<2048, 4, true, false>);
+        const void* fn_bs_inj = reinterpret_cast<const void*>(&s7track::tp_ll16_allreduce_inject_ss4_kernel<2048, 4, false, false>);
         const void* fn_l8_inj = reinterpret_cast<const void*>(&s7track::tp_ll8_allreduce_inject_ss4_kernel<2048, 4>);
-        const void* fn_3p_moe = reinterpret_cast<const void*>(&s7track::tp_ll16_allreduce_3peer_moe_inject_ss4_kernel<2048, 48>);
-        const void* fn_eg_moe = reinterpret_cast<const void*>(&s7track::tp_ll16_allreduce_moe_inject_ss4_kernel<2048, 4, true>);
-        const void* fn_bs_moe = reinterpret_cast<const void*>(&s7track::tp_ll16_allreduce_moe_inject_ss4_kernel<2048, 4, false>);
+        const void* fn_3p_moe = reinterpret_cast<const void*>(&s7track::tp_ll16_allreduce_3peer_moe_inject_ss4_kernel<2048, 48, true, 8, false>);
+        const void* fn_3p_moe_f16 = reinterpret_cast<const void*>(&s7track::tp_ll16_allreduce_3peer_moe_inject_ss4_kernel<2048, 48, true, 8, true>);
+        const void* fn_eg_moe = reinterpret_cast<const void*>(&s7track::tp_ll16_allreduce_moe_inject_ss4_kernel<2048, 4, true, 8, false>);
+        const void* fn_bs_moe = reinterpret_cast<const void*>(&s7track::tp_ll16_allreduce_moe_inject_ss4_kernel<2048, 4, false, 8, false>);
         const void* fn_l8_moe = reinterpret_cast<const void*>(&s7track::tp_ll8_allreduce_moe_inject_ss4_kernel<2048, 4>);
 
         // (i) Unpublished / null peer_ll8[1..3] guard: must NOT select 3peer or Eager4.
@@ -1192,6 +1201,7 @@ void selftest_engine_repairs(int device) {
         s->h_tpep.peer_ll8[3] = nullptr;
         s7track::tp_vtq_eager_test_override_ref() = 1;
         s7track::tp_ll16_3peer_test_override_ref() = 1;
+        s7track::tp_ll16_f16_test_override_ref() = 1;
         {
           const auto ci = capture_probe(false);
           const auto cm = capture_probe(true);
@@ -1204,32 +1214,45 @@ void selftest_engine_repairs(int device) {
         for (int p = 0; p < 4; ++p) s->h_tpep.peer_ll8[p] = ds.ll8[p];
         s->tpep_published = true;
 
-        // (ii) Default (unset env -> EAGER=1, 3PEER=1) and explicit (1, 1) -> 3-peer (288 threads).
+        // (ii) Default (unset env -> EAGER=1, 3PEER=1, LL16_F16=1) -> symmetric LL16-F16 3-peer (288 threads).
         const char* env_eg = std::getenv("VX_VTQ_LL16_EAGER");
         const char* env_3p = std::getenv("VX_VTQ_LL16_3PEER");
-        const char* env_l16 = std::getenv("VX_TP_LL16");
-        if ((!env_eg || !*env_eg) && (!env_3p || !*env_3p) && (!env_l16 || std::atoi(env_l16) != 0)) {
+        const bool ll16_on = multi::parse_tp_ll16_env(std::getenv("VX_TP_LL16"));
+        const char* env_f16 = std::getenv("VX_TP_LL16_F16");
+        if ((!env_eg || !*env_eg) && (!env_3p || !*env_3p) && ll16_on &&
+            (!env_f16 || !*env_f16)) {
           s7track::tp_vtq_eager_test_override_ref() = -1;
           s7track::tp_ll16_3peer_test_override_ref() = -1;
+          s7track::tp_ll16_f16_test_override_ref() = -1;
           const auto ci = capture_probe(false);
           const auto cm = capture_probe(true);
-          check(ci.funcs.size() == 1 && ci.funcs[0] == fn_3p_inj && ci.block_x[0] == 288u &&
+          check(ci.funcs.size() == 1 && ci.funcs[0] == fn_3p_inj_f16 && ci.block_x[0] == 288u &&
                     ci.mask == static_cast<uint32_t>(s7track::TpSs4CaptureBit::Ll16ThreePeer) &&
-                    cm.funcs.size() == 1 && cm.funcs[0] == fn_3p_moe && cm.block_x[0] == 288u &&
+                    cm.funcs.size() == 1 && cm.funcs[0] == fn_3p_moe_f16 && cm.block_x[0] == 288u &&
                     cm.mask == static_cast<uint32_t>(s7track::TpSs4CaptureBit::Ll16ThreePeer),
-                "zero-env default on published 4-GPU NVLink mesh must capture 288-thread 3-peer SS4 kernels");
+                "zero-env default on published 4-GPU NVLink mesh must capture 288-thread symmetric LL16-F16 3-peer SS4 kernels");
         }
-        if (!env_l16 || std::atoi(env_l16) != 0) {
+        if (ll16_on) {
           s7track::tp_vtq_eager_test_override_ref() = 1;
           s7track::tp_ll16_3peer_test_override_ref() = 1;
+          s7track::tp_ll16_f16_test_override_ref() = 1;
+          {
+            const auto ci = capture_probe(false);
+            const auto cm = capture_probe(true);
+            check(ci.funcs.size() == 1 && ci.funcs[0] == fn_3p_inj_f16 && ci.block_x[0] == 288u &&
+                      cm.funcs.size() == 1 && cm.funcs[0] == fn_3p_moe_f16 && cm.block_x[0] == 288u,
+                  "EAGER=1, 3PEER=1, LL16_F16=1 must capture 288-thread symmetric LL16-F16 3-peer SS4 kernels");
+          }
+          // Exact FP32 toggle (VX_TP_LL16_F16=0)
+          s7track::tp_ll16_f16_test_override_ref() = 0;
           {
             const auto ci = capture_probe(false);
             const auto cm = capture_probe(true);
             check(ci.funcs.size() == 1 && ci.funcs[0] == fn_3p_inj && ci.block_x[0] == 288u &&
                       cm.funcs.size() == 1 && cm.funcs[0] == fn_3p_moe && cm.block_x[0] == 288u,
-                  "EAGER=1, 3PEER=1 must capture 288-thread 3-peer SS4 kernels");
+                  "EAGER=1, 3PEER=1, LL16_F16=0 must capture 288-thread exact FP32 3-peer SS4 kernels");
           }
-          // (iii) EAGER=1, 3PEER=0 -> Eager4 (256 threads).
+          // (iii) EAGER=1, 3PEER=0, LL16_F16=0 -> Eager4 FP32 (256 threads).
           s7track::tp_vtq_eager_test_override_ref() = 1;
           s7track::tp_ll16_3peer_test_override_ref() = 0;
           {
@@ -1266,6 +1289,7 @@ void selftest_engine_repairs(int device) {
           // (vi) Misaligned peer_ll8 pointer (+8B) -> falls back from LL16 to LL8 (8B uint2).
           s7track::tp_vtq_eager_test_override_ref() = 1;
           s7track::tp_ll16_3peer_test_override_ref() = 1;
+          s7track::tp_ll16_f16_test_override_ref() = 1;
           s->h_tpep.peer_ll8[2] = ds.ll8[2] + 1;  // +8 bytes -> not 16B aligned
           {
             const auto ci = capture_probe(false);
@@ -1282,15 +1306,18 @@ void selftest_engine_repairs(int device) {
         // (vii) PCIe / Host-mailbox fallback -> captures PCIe SS4 kernels (zero LL16/3-peer kernels).
         s7track::tp_vtq_eager_test_override_ref() = 1;
         s7track::tp_ll16_3peer_test_override_ref() = 1;
+        s7track::tp_ll16_f16_test_override_ref() = 1;
         s->nvlink_clique = false;
         s->host_link = true;
         s->h_tpep.host = s7track::tp_host_flags(eng_tp.impl());
         {
           const auto ci = capture_probe(false);
           const auto cm = capture_probe(true);
-          check(!ci.funcs.empty() && ci.funcs[0] != fn_3p_inj && ci.funcs[0] != fn_eg_inj && ci.funcs[0] != fn_bs_inj &&
+          check(!ci.funcs.empty() && ci.funcs[0] != fn_3p_inj && ci.funcs[0] != fn_3p_inj_f16 &&
+                    ci.funcs[0] != fn_eg_inj && ci.funcs[0] != fn_bs_inj &&
                     ci.mask == static_cast<uint32_t>(s7track::TpSs4CaptureBit::PcieHost) &&
-                    !cm.funcs.empty() && cm.funcs[0] != fn_3p_moe && cm.funcs[0] != fn_eg_moe && cm.funcs[0] != fn_bs_moe &&
+                    !cm.funcs.empty() && cm.funcs[0] != fn_3p_moe && cm.funcs[0] != fn_3p_moe_f16 &&
+                    cm.funcs[0] != fn_eg_moe && cm.funcs[0] != fn_bs_moe &&
                     cm.mask == static_cast<uint32_t>(s7track::TpSs4CaptureBit::PcieHost),
                 "PCIe host-mailbox fallback must capture PCIe SS4 kernels and never capture LL16/3-peer");
         }
@@ -1358,12 +1385,12 @@ void selftest_engine_repairs(int device) {
 #if defined(CX_ARCH_PACK_VOLTA)
         const char* env_eg = std::getenv("VX_VTQ_LL16_EAGER");
         const char* env_3p = std::getenv("VX_VTQ_LL16_3PEER");
-        const char* env_l16 = std::getenv("VX_TP_LL16");
+        const bool ll16_on = multi::parse_tp_ll16_env(std::getenv("VX_TP_LL16"));
         const bool sm70_ss4 = (prop.major == 7 && prop.minor == 0) &&
                               kern::dense::p15::ss4_on() && kern::dense::p15::hc_q8s_on();
         if (sm70_ss4) {
           exp_host_bit = static_cast<uint32_t>(s7track::TpSs4CaptureBit::PcieHost);
-          if ((!env_eg || !*env_eg) && (!env_3p || !*env_3p) && (!env_l16 || std::atoi(env_l16) != 0)) {
+          if ((!env_eg || !*env_eg) && (!env_3p || !*env_3p) && ll16_on) {
             exp_nvl_bit = static_cast<uint32_t>(s7track::TpSs4CaptureBit::Ll16ThreePeer);
           }
         }

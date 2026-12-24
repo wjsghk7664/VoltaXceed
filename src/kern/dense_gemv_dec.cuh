@@ -838,6 +838,72 @@ struct EpCombine {
 #pragma unroll
     for (int k = 0; k < kEpHC; ++k) hp[k * H] = hv[k] + y * iv[k];
   }
+  // Zero-stack compact combine for register-constrained wide/TC2 kernels (eliminates 272B/296B stack frames).
+  __device__ __forceinline__ void store_compact(const GemvArgs& a, int s, int lo, int t, float v) const {
+    const float shared = epilogue(a.seg[s].epi, v);
+    float y = 0.f;
+    const int base = t * n_used;
+#pragma unroll 1
+    for (int k = 0; k < n_used; ++k) {
+      const int idx = base + k;
+      y += __ldg(wts + idx) * __ldg(dbuf + static_cast<int64_t>(idx) * H + lo);
+    }
+    y += __ldg(sg + t) * shared;
+    float* hp = hyper + static_cast<int64_t>(t) * HCH + lo;
+#pragma unroll
+    for (int k = 0; k < kEpHC; ++k) {
+      hp[k * H] = hp[k * H] + y * __ldg(inj + t * kEpHC + k);
+    }
+  }
+};
+
+template <class EP>
+__device__ __forceinline__ void ep_store_compact(const EP& ep, const GemvArgs& a, int s, int lo, int t, float v) {
+  if constexpr (std::is_same_v<EP, EpCombine>) {
+    ep.store_compact(a, s, lo, t, v);
+  } else {
+    ep.store(a, s, lo, t, v);
+  }
+}
+
+// Single-transaction PTX-formal 64-bit scalar atomic LL8 (8B) NVLink volatile packet write:
+// PTX ISA §8.2.4 guarantees single-copy atomicity for naturally 8B-aligned scalar u64 accesses
+// (unlike v2.u32). Emits STG.E.64.STRONG.SYS with 0 MEMBAR.ALL.SYS and 0 ERRBAR on Volta sm_70.
+__device__ __forceinline__ void ep_st_ll8_pkt(uint2* p, uint2 v) {
+  static_assert(sizeof(uint2) == 8 && alignof(uint2) == 8,
+                "LL8 packet must be 8B-aligned for PTX scalar u64 atomicity");
+  const uint64_t packed = static_cast<uint64_t>(v.x) | (static_cast<uint64_t>(v.y) << 32);
+  asm volatile("st.volatile.global.u64 [%0], %1;" ::"l"(p), "l"(packed) : "memory");
+}
+
+// Direct-PUSH LL16-F16 epilogue: packs clamped FP16 + seq directly into peers' dedicated disjoint
+// DirectPush ring (`TpEpView::peer_dp_ll8`, physically separate from the 16B `peer_ll8` LL16 ring!)
+// from the GEMV epilogue (zero ybuf HBM write, zero __threadfence_system(), bit-symmetric FP16 across ranks!).
+struct EpDirectPushLL16 {
+  uint2* const* peer_ll8;    // device pointer to disjoint TpEpView::peer_dp_ll8[0]
+  const uint32_t* host_flag; // device pointer to &TpEpView::host (if !=0, write only self slot)
+  int rank, world, H, sync_id;
+  size_t stride_u2;
+  __device__ __forceinline__ void store(const GemvArgs& a, int s, int lo, int t, float v) const {
+    const float val = epilogue(a.seg[s].epi, v);
+    const float vc = isfinite(val) ? fminf(65504.0f, fmaxf(-65504.0f, val)) : 0.0f;
+    const uint32_t h16 = static_cast<uint32_t>(__half_as_ushort(__float2half_rn(vc)));
+    const uint32_t ep = a.hdr ? a.hdr->epoch : 0u;
+    const uint32_t seq = ((ep & 0x3fffffu) << 10) | static_cast<uint32_t>((sync_id + 1) & 0x3ff);
+    const int slot = sync_id & 3;
+    const size_t off = (static_cast<size_t>(slot) * static_cast<size_t>(world) + static_cast<size_t>(rank)) * stride_u2 +
+                       static_cast<size_t>(t) * static_cast<size_t>(H) + static_cast<size_t>(lo);
+    const uint2 pkt = make_uint2(h16, seq);
+    if (host_flag && *host_flag != 0u) {
+      uint2* dst = peer_ll8[rank];
+      if (dst) ep_st_ll8_pkt(dst + off, pkt);
+    } else {
+      for (int p = 0; p < world; ++p) {
+        uint2* dst = peer_ll8[p];
+        if (dst) ep_st_ll8_pkt(dst + off, pkt);
+      }
+    }
+  }
 };
 
 // segment of output row o (rows concatenated in segment order)

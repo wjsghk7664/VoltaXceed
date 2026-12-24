@@ -77,7 +77,7 @@
     if (std::find(covered.begin(), covered.end(), false) != covered.end()) fail("spec: uncovered Tree rows");
     // fill uses E.epoch without increment. E.fill_inputs was the sole main-epoch owner.
     // Pass main=true so E->d_hdr is always updated (fill() guards PLE reads with E->ple_layer >= 0).
-    const bool late_ple = s7_late_ple_on() && E->ple_reader != nullptr;
+    const bool late_ple = s7_late_ple_on() && (E->ple_reader != nullptr || E->ple_tab != nullptr);
     const bool defer_ple = late_ple;
     fill(rows, requests, bucket_for(buckets, static_cast<int>(rows.size())), 4 * static_cast<int>(rows.size()), true, {}, {}, {}, 0.f, defer_ple);
     controller_ple_rows = 0;
@@ -1580,6 +1580,7 @@
         dr.relax_on = (pols[i].relax_r > 0.0f) || (cfgs[i] != nullptr && cfgs[i]->relaxed());
         dr.greedy_unshaped = greedy_unshaped;
         dr.has_grammar = has_gram;
+        dr.draft_pinned = pols[i].draft_pinned || (pols[i].hard_max_draft >= 0) || !sc.adaptive_draft_k;
         if (has_gram) any_grammar = true;
         dreqs.push_back(dr);
         dmap.push_back(i);
@@ -3969,17 +3970,24 @@
     VX_CK(cudaMemcpyAsync(ds_nodes, nodes.data(), sizeof(ds::WNode) * nodes.size(), cudaMemcpyHostToDevice, st));
     if (!cand.empty()) VX_CK(cudaMemcpyAsync(ds_cand, cand.data(), sizeof(int32_t) * cand.size(), cudaMemcpyHostToDevice, st));
     VX_CK(cudaMemcpyAsync(ds_wjobs, wj.data(), sizeof(ds::WalkJob) * wj.size(), cudaMemcpyHostToDevice, st));
-    ensure_main_logits();
+    bool tp_topk_done = false;
+    if (!jobs.empty() && main_logits_deferred) {
+      tp_topk_done = try_tp_topk_lse_build(jobs, params);
+    }
+    if (!tp_topk_done) {
+      ensure_main_logits();
+    }
     VX_CK(cudaEventRecord(ev2, st));
-    if (!jobs.empty()) {
+    if (!jobs.empty() && !tp_topk_done) {
       bool sliced_ok = false;
       if (E && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance &&
           E->cfg.card.cc_major >= 7) {
         bool any_elig = false;
         for (const auto& jb : jobs) {
           const auto& pp = params[static_cast<size_t>(jb.param)];
-          if (jb.mask < 0 && jb.pen_n == 0 && pp.temperature > 0.f &&
-              pp.top_k >= 0 && pp.top_k <= ds::kSlicedTopKMaxK) {
+          if (ds::classify_topk_lse_job(pp.temperature, pp.top_k, pp.top_p, pp.min_p, pp.q_min_p, jb.drafter != 0,
+                                        std::min(pp.cap, ds::kMaxList), jb.mask >= 0, jb.pen_n,
+                                        /*want_logprobs=*/false) != ds::TopKLseMode::Disabled) {
             any_elig = true;
             break;
           }
@@ -5082,13 +5090,15 @@
     const auto io = [&](void* dev, size_t bytes) { regions.push_back({dev, bytes}); };
     auto pages = [&](const Pools& p, const Dims& pd, int nq, int n) {
       if (!nq) return;
-      std::vector<int32_t> bt(static_cast<size_t>(nq) * D.max_pages);
-      VX_CK(cudaMemcpy(bt.data(), p.block_table + static_cast<size_t>(slot) * nq * D.max_pages, bt.size() * 4, cudaMemcpyDeviceToHost));
+      const int bt_layers = p.bt_layers(nq);
+      const int bt_stride = p.bt_stride(D.max_pages);
+      std::vector<int32_t> bt(static_cast<size_t>(bt_layers) * D.max_pages);
+      VX_CK(cudaMemcpy(bt.data(), p.block_table + static_cast<size_t>(slot) * bt_layers * D.max_pages, bt.size() * 4, cudaMemcpyDeviceToHost));
       const size_t pe = static_cast<size_t>(D.page) * pd.kv_heads * pd.hd;    // K or V elements per page
       const size_t pp = static_cast<size_t>(D.page / D.ix_ratio) * D.ix_dim;  // pooled floats per page
       for (int ql = 0; ql < nq; ++ql)
         for (int pg = 0; pg < (n + D.page - 1) / D.page; ++pg) {
-          const int pid = static_cast<int>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql) * D.max_pages + pg])));
+          const int pid = static_cast<int>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql) * bt_stride + pg])));
           const bool rm = p.is_ram_page(pid);
           const int64_t t_np = rm ? p.n_ram_pages : p.vram_pages_stride();
           const int64_t t_pid = rm ? (static_cast<int64_t>(pid) - p.vram_pages_stride()) : static_cast<int64_t>(pid);
@@ -5334,13 +5344,15 @@
     if (ple) append(out, p.ple_hist + static_cast<size_t>(slot) * 9 * D.HCH, static_cast<size_t>(9) * D.HCH);
     if (!nq) return out;
     append(out, p.raw_keys + static_cast<size_t>(slot) * nq * 4 * D.ix_dim, static_cast<size_t>(nq) * 4 * D.ix_dim);
-    std::vector<int32_t> bt(static_cast<size_t>(nq) * D.max_pages);
-    VX_CK(cudaMemcpy(bt.data(), p.block_table + static_cast<size_t>(slot) * nq * D.max_pages, bt.size() * 4, cudaMemcpyDeviceToHost));
+    const int bt_layers = p.bt_layers(nq);
+    const int bt_stride = p.bt_stride(D.max_pages);
+    std::vector<int32_t> bt(static_cast<size_t>(bt_layers) * D.max_pages);
+    VX_CK(cudaMemcpy(bt.data(), p.block_table + static_cast<size_t>(slot) * bt_layers * D.max_pages, bt.size() * 4, cudaMemcpyDeviceToHost));
     const size_t row = static_cast<size_t>(kv_heads_override > 0 ? kv_heads_override : D.kv_heads) * D.hd;
     const int per_page = D.page / D.ix_ratio;
     for (int ql = 0; ql < nq; ++ql)
       for (int t = 0; t < n_ctx; ++t) {
-        const int pid = static_cast<int>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql * D.max_pages + t / D.page)])));
+        const int pid = static_cast<int>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql * bt_stride + t / D.page)])));
         const bool rm = p.is_ram_page(pid);
         const int64_t t_np = rm ? p.n_ram_pages : p.vram_pages_stride();
         const int64_t t_pid = rm ? (static_cast<int64_t>(pid) - p.vram_pages_stride()) : static_cast<int64_t>(pid);
@@ -5425,7 +5437,12 @@ inline void SpecEngine::Impl::dflash2_init_session(const gguf::ModelFiles& mf, i
                              : ((exp_tot > 0 && E->expert_vram_bytes > 0)
                                     ? std::min(1.0, static_cast<double>(E->expert_vram_bytes) / static_cast<double>(exp_tot))
                                     : 0.45);
-      dflash2::set_offload_coverage(dflash2_sess, cov);
+      const double h2d_bw = (E->link_gbs > 0.0) ? E->link_gbs : E->cfg.cached_h2d_gbs;
+      dflash2::set_offload_coverage(dflash2_sess, cov, h2d_bw);
+      const bool hard_dis = E->cfg.sel.require_batch_invariance || E->cfg.sel.verify;
+      const bool preset_ok = (E->cfg.sel.mode == kern::Mode::Default || E->cfg.sel.lossless_preset) && !hard_dis;
+      const bool b5_avail = std::find(buckets.begin(), buckets.end(), 5) != buckets.end();
+      dflash2::set_adaptive_draft_k(dflash2_sess, sc.adaptive_draft_k && preset_ok, b5_avail, hard_dis);
     }
   }
 }
@@ -5698,6 +5715,26 @@ struct PipelineCaller {
         static_cast<unsigned long long>(stage.spec_stage->ledger.total_device_bytes),
         static_cast<unsigned long long>(estimated.total_device_bytes), stage.spec_stage->ledger.has_drafter ? 1 : 0);
     }
+    // Reconcile per-rank VRAM-aware Tree graph buckets across every TP+EP group before MultiEngine
+    // builds engines & captures graphs so heterogeneous free VRAM never causes rank bucket drift.
+    for (const auto& grp : groups) {
+      if (!grp.is_tp_ep() || grp.world() <= 1) continue;
+      std::vector<std::vector<int>> per_rank;
+      per_rank.reserve(grp.world());
+      for (size_t si = grp.stage_begin; si < grp.stage_end && si < pc.stages.size(); ++si) {
+        if (pc.stages[si].spec_stage && pc.stages[si].spec_stage->state) {
+          per_rank.push_back(pc.stages[si].spec_stage->state->buckets);
+        }
+      }
+      if (per_rank.size() < 2) continue;
+      const std::vector<int> consensus = vx::spec::intersect_sorted_buckets(per_rank);
+      if (consensus.empty()) fail("spec: tp_ep group has disjoint Tree graph buckets across ranks");
+      for (size_t si = grp.stage_begin; si < grp.stage_end && si < pc.stages.size(); ++si) {
+        if (pc.stages[si].spec_stage && pc.stages[si].spec_stage->state) {
+          pc.stages[si].spec_stage->state->buckets = consensus;
+        }
+      }
+    }
     // Reuse the existing multi-card load spacing for the MTP preload -> stage0 transition.
     if (pc.stages.size() > 1 && pc.stages.back().spec_stage->ledger.has_drafter && pc.load_gap_s > 0) {
       std::printf("s2: %.0f s pause after terminal MTP preload before stage 0 load\n", pc.load_gap_s);
@@ -5743,6 +5780,22 @@ struct PipelineCaller {
     result->pipeline_ = std::make_unique<multi::MultiEngine>(mf, mb, pc);
     auto& state = *result->impl_;
     state.pipeline = result->pipeline_.get();
+    if (state.dflash2_sess && state.E) {
+      const bool m_off = (state.s3 != nullptr && !state.s3->all_vram_static()) ||
+                         (state.s3 == nullptr && state.E->n_ram > 0);
+      const uint64_t m_exp_tot = state.sc.dflash2_model_hint.routed_expert_bytes;
+      const double m_cov = !m_off
+                               ? 1.0
+                               : ((m_exp_tot > 0 && state.E->expert_vram_bytes > 0)
+                                      ? std::min(1.0, static_cast<double>(state.E->expert_vram_bytes) / static_cast<double>(m_exp_tot))
+                                      : 0.45);
+      const double m_h2d = (state.E->link_gbs > 0.0) ? state.E->link_gbs : state.E->cfg.cached_h2d_gbs;
+      dflash2::set_offload_coverage(state.dflash2_sess, m_cov, m_h2d);
+      const bool m_hard_dis = state.E->cfg.sel.require_batch_invariance || state.E->cfg.sel.verify;
+      const bool m_preset_ok = (state.E->cfg.sel.mode == kern::Mode::Default || state.E->cfg.sel.lossless_preset) && !m_hard_dis;
+      const bool m_b5 = std::find(state.buckets.begin(), state.buckets.end(), 5) != state.buckets.end();
+      dflash2::set_adaptive_draft_k(state.dflash2_sess, state.sc.adaptive_draft_k && m_preset_ok, m_b5, m_hard_dis);
+    }
     if (state.dflash2_sess && pc.link != "host" && state.pipeline->has_terminal_tp_ep() &&
         state.pipeline->n_groups() > 0 &&
         !state.pipeline->group_tp_ep_host_link(state.pipeline->n_groups() - 1)) {
@@ -6330,8 +6383,10 @@ std::vector<SpecEngine::StatePart> SpecEngine::state_parts(int slot, int n_ctx) 
     VX_CK(cudaMemcpy(sp.bytes.data(), dev, bytes, cudaMemcpyDeviceToHost));
     out.push_back(std::move(sp));
   };
-  std::vector<int32_t> bt(static_cast<size_t>(I.n_qsa) * D.max_pages);
-  if (I.n_qsa) VX_CK(cudaMemcpy(bt.data(), p.block_table + static_cast<size_t>(slot) * I.n_qsa * D.max_pages, bt.size() * 4, cudaMemcpyDeviceToHost));
+  const int bt_layers = p.bt_layers(I.n_qsa);
+  const int bt_stride = p.bt_stride(D.max_pages);
+  std::vector<int32_t> bt(static_cast<size_t>(bt_layers) * D.max_pages);
+  if (I.n_qsa) VX_CK(cudaMemcpy(bt.data(), p.block_table + static_cast<size_t>(slot) * bt_layers * D.max_pages, bt.size() * 4, cudaMemcpyDeviceToHost));
   const size_t row = static_cast<size_t>(D.kv_heads) * D.hd;
   const int per_page = D.page / D.ix_ratio;
   int gl = 0, ql = 0;
@@ -6354,7 +6409,7 @@ std::vector<SpecEngine::StatePart> SpecEngine::state_parts(int slot, int n_ctx) 
       k.elem_bytes = (p.kv_mode == KvMode::Q4) ? 1 : static_cast<int>(kb);
       v.elem_bytes = (p.kv_mode == KvMode::Q4 || p.kv_mode == KvMode::K8V4) ? 1 : static_cast<int>(vb);
       for (int t = 0; t < n_ctx; ++t) {
-        const int pid = static_cast<int>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql * D.max_pages + t / D.page)])));
+        const int pid = static_cast<int>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql * bt_stride + t / D.page)])));
         const bool rm = p.is_ram_page(pid);
         const int64_t t_np = rm ? p.n_ram_pages : p.vram_pages_stride();
         const int64_t t_pid = rm ? (static_cast<int64_t>(pid) - p.vram_pages_stride()) : static_cast<int64_t>(pid);

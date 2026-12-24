@@ -229,7 +229,8 @@ __global__ void __launch_bounds__(256, WideMinB<F, T, RW>::value)
         if (o0 + i < a.total_rows && t < n) {
           int s, lo;
           seg_of(a, o0 + i, s, lo);
-          ep.store(a, s, lo, t, v);
+          if constexpr (WideMinB<F, T, RW>::value >= 2) ep_store_compact(ep, a, s, lo, t, v);
+          else ep.store(a, s, lo, t, v);
         }
       }
     } else {
@@ -247,7 +248,8 @@ __global__ void __launch_bounds__(256, WideMinB<F, T, RW>::value)
           for (int k = 1; k < KS; ++k) v += part[((rg * KS + k) * RW + i) * T + t];
           int s, lo;
           seg_of(a, o, s, lo);
-          ep.store(a, s, lo, t, v);
+          if constexpr (WideMinB<F, T, RW>::value >= 2) ep_store_compact(ep, a, s, lo, t, v);
+          else ep.store(a, s, lo, t, v);
         }
       }
       __syncthreads();  // part[] is reused by the next row group
@@ -454,7 +456,7 @@ __global__ void __launch_bounds__(256, 2)
 #pragma unroll
         for (int tt = 0; tt < T; ++tt)
           if (tt == lane) v = acc[tt];
-        if (o0 < a.total_rows && lane < n) ep.store(a, s_w, lo_w, lane, v);
+        if (o0 < a.total_rows && lane < n) ep_store_compact(ep, a, s_w, lo_w, lane, v);
       }
     } else {
       if (lane == 0) {
@@ -467,7 +469,7 @@ __global__ void __launch_bounds__(256, 2)
           float v = part[(rg * KS + 0) * T + lane];
 #pragma unroll
           for (int k = 1; k < KS; ++k) v += part[(rg * KS + k) * T + lane];
-          ep.store(a, s_w, lo_w, lane, v);
+          ep_store_compact(ep, a, s_w, lo_w, lane, v);
         }
       }
       __syncthreads();

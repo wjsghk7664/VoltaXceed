@@ -24,7 +24,7 @@ __global__ void l1_pooled_copy_kernel(kern::Pools p, kern::Dims d, exec::Request
   const int per_page = d.page / d.ix_ratio;
   const int pg = (b * d.ix_ratio) / d.page;
   if (pg >= d.max_pages) return;
-  const int pid = kern::page_of(p.block_table[rs.kv_table + ql * d.max_pages + pg]);
+  const int pid = kern::page_of(p.bt_row(rs.kv_table, ql, d.max_pages)[pg]);
   float* live = p.pooled + ((static_cast<int64_t>(ql) * p.n_pages_total + pid) * per_page + b % per_page) * d.ix_dim;
   float* snap = buf + (static_cast<int64_t>(ql) * nb + bi) * d.ix_dim;
   for (int i = threadIdx.x; i < d.ix_dim; i += blockDim.x) {
@@ -166,7 +166,7 @@ __device__ __forceinline__ void __nanosleep(unsigned int) {
 
 __global__ void __launch_bounds__(256) s7_ple_wait_copy_kernel(
     const exec::WindowHeader* hdr, const uint32_t* ready_flag,
-    const uint8_t* src_ple, uint8_t* dst_ple, size_t ple_stride,
+    const uint8_t* src_ple0, const uint8_t* src_ple1, uint8_t* dst_ple, size_t ple_stride,
     uint32_t* timeout_flag = nullptr) {
   const uint32_t ep = hdr->epoch;
   if (threadIdx.x == 0) {
@@ -201,6 +201,7 @@ __global__ void __launch_bounds__(256) s7_ple_wait_copy_kernel(
   }
   __syncthreads();
   if (timeout_flag && *reinterpret_cast<const volatile uint32_t*>(timeout_flag) != 0u) return;
+  const uint8_t* src_ple = (src_ple1 != nullptr && (ep & 1u) != 0u) ? src_ple1 : src_ple0;
   const size_t total_u4 = (static_cast<size_t>(hdr->n_rows) * ple_stride) / sizeof(uint4);
   const uint4* s4 = reinterpret_cast<const uint4*>(src_ple);
   uint4* d4 = reinterpret_cast<uint4*>(dst_ple);
@@ -721,6 +722,7 @@ struct SpecEngine::Impl {
   int a2_chunks = 0;
   bool attn_mtp = false;  // capture time: attention is the MTP layer's
   float *a2_o = nullptr, *a2_ml = nullptr;
+  uint32_t* a2_split_done = nullptr;
   // S3 (offloading core, merged track): when its stage is up it places the experts (S1's tables stay empty) and S2's
   // main windows take their MoE from the stage's hooks - plan / pull / join, window begin / tail / end, the host cog
   offload::MoeStage* s3 = nullptr;
@@ -788,6 +790,11 @@ struct SpecEngine::Impl {
   } lay{};
   uint8_t* h_in = nullptr;
   uint8_t* h_in_dev = nullptr;
+  uint8_t* h_ple_stage[2] = {nullptr, nullptr};      // double-buffered pinned Host-RAM PLE staging (epoch parity)
+  uint8_t* h_ple_stage_dev[2] = {nullptr, nullptr};
+  std::unique_ptr<HostRamPleWorker> host_ple_worker;
+  bool ple_worker_in_flight = false;
+  int ple_worker_slot = 0;
   uint32_t* ple_ready_host = nullptr;
   uint32_t* ple_ready_dev = nullptr;
   uint32_t* ple_timeout_host = nullptr;
@@ -987,6 +994,9 @@ struct SpecEngine::Impl {
   double *ds_dq = nullptr, *h_dq = nullptr;
   uint64_t* ds_sliced_keys = nullptr;
   uint32_t* ds_sliced_fb = nullptr;
+  uint64_t* ds_topk_local_shards = nullptr;  // [kTopK64MaxRows * 66] per-rank compact Top-64+LSE shard
+  uint32_t* h_ds_topk_any_fb = nullptr;      // mapped pinned 4B fallback flag for TP Top-64+LSE
+  uint32_t* d_ds_topk_any_fb = nullptr;
   int ds_sliced_cap = 0;
   cudaEvent_t ev2 = nullptr, ev3 = nullptr;
   // (VX_L3_GPU_RELAX): 1 (default) = greedy relax requests walk on l3_walk, 2 = on the device-sampler walk; 1 and 2 keep the
@@ -1640,14 +1650,30 @@ struct SpecEngine::Impl {
       vx::kern::dense::p15::init_hc_q8s_mt_carveout(nullptr);
 #endif
       static const bool pow2_bkt = [] { const char* s = std::getenv("VX_BUCKETS_POW2"); return s && *s && s[0] != '0'; }();
-      for (int r = 1; r <= Rw; r = (pow2_bkt || r < 16) ? r * 2 : (r < 128 ? r + 16 : r + 32)) buckets.push_back(r);
-      if (buckets.back() < Rw) buckets.push_back(Rw);
       static const bool b3_on = [] { const char* s = std::getenv("VX_BUCKET3"); return !s || !*s || s[0] != '0'; }();
-      if (Rw >= 4 && b3_on && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance)
-        buckets.insert(std::find(buckets.begin(), buckets.end(), 4), 3);
+      static const bool b5_explicit = [] { const char* s = std::getenv("VX_BUCKET5"); return s && *s; }();
+      static const bool b5_val = [] {
+        const char* s = std::getenv("VX_BUCKET5");
+        if (s && *s) return s[0] != '0';
+        const char* ak = std::getenv("VX_ADAPTIVE_DRAFT_K");
+        return ak && *ak && std::string_view(ak) == "5";
+      }();
       static const bool b12_on = [] { const char* s = std::getenv("VX_BUCKET12"); return s && *s && s[0] != '0'; }();
-      if (Rw >= 16 && b12_on && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance)
-        buckets.insert(std::find(buckets.begin(), buckets.end(), 16), 12);
+      {
+        size_t free_b = 0, total_b = 0;
+        (void)cudaMemGetInfo(&free_b, &total_b);
+        const bool mode_ok = (E->cfg.sel.mode == Mode::Default || E->cfg.sel.lossless_preset) && !E->cfg.sel.require_batch_invariance;
+        const bool include_r3 = (Rw >= 4 && b3_on && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance);
+        const bool include_r5 = mode_ok && (b5_explicit ? b5_val : (b5_val || (max_req_slots >= 4 && free_b > vx::spec::kVramRichGraphBucketThresholdBytes)));
+        buckets = vx::spec::build_vram_aware_graph_buckets(
+            Rw, mode_ok ? max_req_slots : 1, static_cast<uint64_t>(free_b), pow2_bkt, include_r3, include_r5);
+        if (Rw >= 16 && b12_on && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance) {
+          if (std::find(buckets.begin(), buckets.end(), 12) == buckets.end()) {
+            buckets.push_back(12);
+            std::sort(buckets.begin(), buckets.end());
+          }
+        }
+      }
       for (int r = 1; r <= Rmtp; r = r < 8 ? r * 2 : r + 8) mbuckets.push_back(r);
       if (mbuckets.back() < Rmtp) mbuckets.push_back(Rmtp);
       if (mtp && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance) {
@@ -1724,6 +1750,9 @@ struct SpecEngine::Impl {
         const size_t ar = static_cast<size_t>(max_rows_all) * static_cast<size_t>(D_full.q_heads) * static_cast<size_t>(a2_chunks);
         a2_o = dalloc<float>(ar * D.hd);
         a2_ml = dalloc<float>(ar * 2);
+        const size_t sd_len = std::max<size_t>(1, static_cast<size_t>(max_rows_all) * static_cast<size_t>(std::max(1, D_full.kv_heads)));
+        a2_split_done = dalloc<uint32_t>(sd_len);
+        VX_CK(cudaMemset(a2_split_done, 0, sd_len * sizeof(uint32_t)));
       }
       load_drafter(mf, mb.hp.n_layer);
       {
@@ -1779,6 +1808,7 @@ struct SpecEngine::Impl {
     const char* env_tpd0 = std::getenv("VX_TP_DENSE");
     const bool tpd_want0 = !env_tpd0 || !*env_tpd0 || std::atoi(env_tpd0) != 0;
     const bool tp_mtp_pre = (has_model_end && cfg.ep_world > 1 && tpd_want0 && vx_tp_mtp_on() && !sc.drafter.empty() && sc.draft_pph.empty());
+    const bool want_tp_topk_shard = (!terminal && has_model_end && cfg.ep_world > 1 && tpd_want0 && sc.device_sampler);
     if (!terminal) {
       if (!tp_mtp_pre) { sc.drafter.clear(); sc.draft_vocab.clear(); }
       sc.device_sampler = false;
@@ -1819,19 +1849,39 @@ struct SpecEngine::Impl {
       resolve_mtp_resident(cfg);
       before = bytes; if (!sc.drafter.empty()) load_drafter(mf, mb.hp.n_layer);
       ledger.mtp_bytes = bytes - before; ledger.has_drafter = mtp;
-      before = bytes; if (sc.device_sampler) alloc_dsampler(); ledger.sampler_bytes = bytes - before;
+      before = bytes;
+      if (sc.device_sampler) alloc_dsampler();
+      else if (want_tp_topk_shard && tp_dense_active) alloc_dsampler_tp_shard();
+      ledger.sampler_bytes = bytes - before;
       ledger.total_device_bytes = bytes;
       reqs.assign(static_cast<size_t>(max_req_slots), {});
       if (!sizing_only) { VX_CK(cudaEventCreate(&ev0)); VX_CK(cudaEventCreate(&ev1)); make_side_streams(); }
       static const bool pow2_bkt2 = [] { const char* s = std::getenv("VX_BUCKETS_POW2"); return s && *s && s[0] != '0'; }();
-      for (int r = 1; r <= Rw; r = (pow2_bkt2 || r < 16) ? r * 2 : (r < 128 ? r + 16 : r + 32)) buckets.push_back(r);
-      if (buckets.back() < Rw) buckets.push_back(Rw);
       static const bool b3_on = [] { const char* s = std::getenv("VX_BUCKET3"); return !s || !*s || s[0] != '0'; }();
-      if (Rw >= 4 && b3_on && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance)
-        buckets.insert(std::find(buckets.begin(), buckets.end(), 4), 3);
+      static const bool b5_explicit2 = [] { const char* s = std::getenv("VX_BUCKET5"); return s && *s; }();
+      static const bool b5_val2 = [] {
+        const char* s = std::getenv("VX_BUCKET5");
+        if (s && *s) return s[0] != '0';
+        const char* ak = std::getenv("VX_ADAPTIVE_DRAFT_K");
+        return ak && *ak && std::string_view(ak) == "5";
+      }();
       static const bool b12_on = [] { const char* s = std::getenv("VX_BUCKET12"); return s && *s && s[0] != '0'; }();
-      if (Rw >= 16 && b12_on && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance)
-        buckets.insert(std::find(buckets.begin(), buckets.end(), 16), 12);
+      {
+        size_t free_b = 0, total_b = 0;
+        if (!sizing_only) (void)cudaMemGetInfo(&free_b, &total_b);
+        else free_b = static_cast<size_t>(vx::spec::kVramRichGraphBucketThresholdBytes) * 2u;
+        const bool mode_ok = (cfg.sel.mode == Mode::Default || cfg.sel.lossless_preset) && !cfg.sel.require_batch_invariance;
+        const bool include_r3 = (Rw >= 4 && b3_on && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance);
+        const bool include_r5 = mode_ok && (b5_explicit2 ? b5_val2 : (b5_val2 || (max_req_slots >= 4 && free_b > vx::spec::kVramRichGraphBucketThresholdBytes)));
+        buckets = vx::spec::build_vram_aware_graph_buckets(
+            Rw, mode_ok ? max_req_slots : 1, static_cast<uint64_t>(free_b), pow2_bkt2, include_r3, include_r5);
+        if (Rw >= 16 && b12_on && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance) {
+          if (std::find(buckets.begin(), buckets.end(), 12) == buckets.end()) {
+            buckets.push_back(12);
+            std::sort(buckets.begin(), buckets.end());
+          }
+        }
+      }
       for (int r = 1; r <= Rmtp; r = r < 8 ? r * 2 : r + 8) mbuckets.push_back(r);
       if (mbuckets.back() < Rmtp) mbuckets.push_back(Rmtp);
     } catch (...) { if (!sizing_only) release_buffers(); throw; }
@@ -1908,6 +1958,9 @@ struct SpecEngine::Impl {
     };
     e.recapture_spec_graphs = [](gpu::Engine::Impl& eng) {
       if (eng.cfg.spec_stage && eng.cfg.spec_stage->state) eng.cfg.spec_stage->state->recapture_attached_graphs();
+    };
+    e.sync_spec_buckets = [](gpu::Engine::Impl& eng, const std::vector<int>& consensus) {
+      if (eng.cfg.spec_stage && eng.cfg.spec_stage->state) eng.cfg.spec_stage->state->buckets = consensus;
     };
     if (mtp && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance) {
       static const int mtp_win_tok = [] {
@@ -1993,6 +2046,11 @@ struct SpecEngine::Impl {
   }
 
   void release_buffers() noexcept {
+    if (host_ple_worker) {
+      host_ple_worker->stop();
+      host_ple_worker.reset();
+    }
+    ple_worker_in_flight = false;
     struct DevRestoreGuard {
       int prev = -1;
       DevRestoreGuard() noexcept { (void)cudaGetDevice(&prev); }
@@ -2028,7 +2086,9 @@ struct SpecEngine::Impl {
     }
     wallocs.clear();
     auto pinned = [](auto*& p) { if (p) { (void)cudaFreeHost(p); p = nullptr; } };
-    pinned(h_in); pinned(h_out); pinned(h_pruned); pinned(h_creq); pinned(h_cent);
+    pinned(h_in); pinned(h_ple_stage[0]); pinned(h_ple_stage[1]);
+    h_ple_stage_dev[0] = nullptr; h_ple_stage_dev[1] = nullptr;
+    pinned(h_out); pinned(h_pruned); pinned(h_creq); pinned(h_cent);
     pinned(h_s3_stats); pinned(h_pstats);
     pinned(h_p0_creq); pinned(h_p0_cent);
     pinned(h_topk_tok); pinned(h_topk_p); pinned(h_vout); pinned(h_dtok); pinned(h_dq);
@@ -2283,6 +2343,15 @@ struct SpecEngine::Impl {
       ple_ready_dev = reinterpret_cast<uint32_t*>(h_in_dev + lay.total - 16);
       ple_timeout_host = reinterpret_cast<uint32_t*>(h_in + lay.total - 12);
       ple_timeout_dev = reinterpret_cast<uint32_t*>(h_in_dev + lay.total - 12);
+      const size_t ple_stage_bytes = lay.ple_stride * static_cast<size_t>(R);
+      if (ple_rows > 0 && ple_row_bytes > 0 && ple_stage_bytes > 0) {
+        for (int s = 0; s < 2; ++s) {
+          VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&h_ple_stage[s]), ple_stage_bytes,
+                                    cudaHostAllocMapped | cudaHostAllocPortable));
+          std::memset(h_ple_stage[s], 0, ple_stage_bytes);
+          VX_CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&h_ple_stage_dev[s]), h_ple_stage[s], 0));
+        }
+      }
     }
     d_in = dalloc<uint8_t>(lay.total);
     if (!sizing_only) {
@@ -2450,6 +2519,9 @@ struct SpecEngine::Impl {
       const size_t ar = static_cast<size_t>(max_rows_all) * q_a2 * a2_chunks;
       a2_o = dalloc<float>(ar * D.hd);
       a2_ml = dalloc<float>(ar * 2);
+      const size_t sd_len = std::max<size_t>(1, static_cast<size_t>(max_rows_all) * static_cast<size_t>(std::max(1, D_full.kv_heads)));
+      a2_split_done = dalloc<uint32_t>(sd_len);
+      if (!sizing_only) VX_CK(cudaMemset(a2_split_done, 0, sd_len * sizeof(uint32_t)));
     }
     scr.pooled = dalloc<float>(static_cast<size_t>(n_qsa) * S * D.ix_dim);
     const size_t gkv_dim = static_cast<size_t>(D.conv_dim - D.k_heads * D.kd);
@@ -3491,6 +3563,23 @@ struct SpecEngine::Impl {
   float* pw_mtp_pooled = nullptr;
   float* pw_mtp_pend = nullptr;
 
+  // Minimal Top-64+LSE shard scratch on non-terminal TP ranks (~1.1 MB VRAM, tracked in ledger.sampler_bytes).
+  // Leaves `dsamp = false` so full device-walk tables stay exclusively on the terminal rank while
+  // allowing `try_tp_topk_lse_build()` to reduce local vocab shards in parallel across all TP ranks!
+  void alloc_dsampler_tp_shard() {
+    ds_nreq = std::max({sc.max_req, max_req_slots, 1});
+    ds_qcap = pw_alloc_overlap() ? 2 * Rm : Rm;
+    ds_qall = ds_qcap + std::max(Rmtp, ds_nreq);
+    const size_t rows = static_cast<size_t>(Rm + ds_qall);
+    const size_t nparam = static_cast<size_t>(ds_nreq);
+    ds_jobs = ds_alloc<ds::BuildJob>(rows);
+    ds_params = ds_alloc<ds::Params>(nparam);
+    ds_sliced_cap = std::max(Rm, ds_qall);
+    ds_sliced_keys = dalloc<uint64_t>(static_cast<size_t>(ds_sliced_cap) * ds::kSlicedTopKSlices * ds::kSlicedTopKStride);
+    ds_sliced_fb = dalloc<uint32_t>(static_cast<size_t>(ds_sliced_cap));
+    ds_topk_local_shards = dalloc<uint64_t>(static_cast<size_t>(ds::kTopK64MaxRows) * ds::kTopK64ShardStrideU64);
+  }
+
   // device sampler buffers - q' rows of sampled drafts (one window's worth), list storage of target and q' rows,
   // masks, penalty lists, the walk tables and the VerifyOut / draw read-back
   void alloc_dsampler() {
@@ -3525,6 +3614,17 @@ struct SpecEngine::Impl {
     ds_sliced_cap = std::max(Rm, ds_qall);
     ds_sliced_keys = dalloc<uint64_t>(static_cast<size_t>(ds_sliced_cap) * ds::kSlicedTopKSlices * ds::kSlicedTopKStride);
     ds_sliced_fb = dalloc<uint32_t>(static_cast<size_t>(ds_sliced_cap));
+    ds_topk_local_shards = dalloc<uint64_t>(static_cast<size_t>(ds::kTopK64MaxRows) * ds::kTopK64ShardStrideU64);
+    if (!sizing_only) {
+      void* pfb = nullptr;
+      VX_CK_ALLOC(cudaHostAlloc(&pfb, 64, cudaHostAllocMapped | cudaHostAllocPortable));
+      std::memset(pfb, 0, 64);
+      l3_host.push_back(pfb);
+      h_ds_topk_any_fb = static_cast<uint32_t*>(pfb);
+      void* dfb = nullptr;
+      VX_CK(cudaHostGetDevicePointer(&dfb, pfb, 0));
+      d_ds_topk_any_fb = static_cast<uint32_t*>(dfb);
+    }
     if (!sizing_only) VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&h_vout), sizeof(ds::DeviceWalkOut) * nreq, cudaHostAllocDefault));
     if (!sizing_only) VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&h_dtok), sizeof(int32_t) * ds_qall * ds::kMaxCand, cudaHostAllocDefault));
     if (!sizing_only) VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&h_dq), sizeof(double) * ds_qall * ds::kMaxCand, cudaHostAllocDefault));
@@ -3741,8 +3841,9 @@ struct SpecEngine::Impl {
       bool any_elig = false;
       for (const auto& jb : jobs) {
         const auto& pp = params[static_cast<size_t>(jb.param)];
-        if (jb.mask < 0 && jb.pen_n == 0 && pp.temperature > 0.f &&
-            pp.top_k >= 0 && pp.top_k <= ds::kSlicedTopKMaxK) {
+        if (ds::classify_topk_lse_job(pp.temperature, pp.top_k, pp.top_p, pp.min_p, pp.q_min_p, jb.drafter != 0,
+                                      std::min(pp.cap, ds::kMaxList), jb.mask >= 0, jb.pen_n,
+                                      /*want_logprobs=*/false) != ds::TopKLseMode::Disabled) {
           any_elig = true;
           break;
         }

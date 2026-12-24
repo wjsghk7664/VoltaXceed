@@ -46,14 +46,19 @@ struct Mistral5Config {
   std::vector<std::string> lora_specs;  // --lora <path.gguf>[:scale] runtime LoRA adapters
 };
 
-// Exact per-row Top-K (val, token_id) pairs extracted directly on GPU (descending val, lowest-id tie-break).
+// Exact per-row Top-K (val, token_id) pairs extracted directly on GPU (descending val, lowest-id tie-break),
+// plus optional exact global FP64 softmax statistics across all vocab shards when temperature > 0.
 struct TopKRow {
   std::vector<int32_t> ids;
   std::vector<float> vals;
+  double z_sum = 0.0;
+  float max_scaled = -1e38f;
+  int32_t total_valid = -1;  // >= 0 when total finite allowed count across all shards is known
+  bool has_z_sum = false;
 };
 
-// Optional per-row GPU logit shaping (grammar bitmask + <=64 token repeat/presence/frequency penalties)
-// used by zero-copy GPU argmax & Top-K paths so full-vocab [R, V] logits never cross PCIe.
+// Optional per-row GPU logit shaping (grammar bitmask + <=64 token repeat/presence/frequency penalties
+// + optional temperature for exact GPU FP64 Z_sum reduction) so full-vocab [R, V] logits never cross PCIe.
 struct LogitShapeRow {
   std::vector<uint32_t> mask_words;  // empty = unmasked; otherwise (V + 31) / 32 bitset words (1 = allowed)
   std::vector<int32_t> pen_ids;      // <= 64 unique token ids in penalty window
@@ -61,11 +66,13 @@ struct LogitShapeRow {
   float repeat_penalty = 1.0f;
   float presence_penalty = 0.0f;
   float frequency_penalty = 0.0f;
+  float temperature = 0.0f;          // > 0 => GPU Top-K also emits exact per-shard (max_scaled, z_sum)
   bool has_mask() const { return !mask_words.empty(); }
   bool has_penalties() const {
     return !pen_ids.empty() &&
            (repeat_penalty != 1.0f || presence_penalty != 0.0f || frequency_penalty != 0.0f);
   }
+  bool has_temperature() const { return temperature > 0.0f; }
 };
 
 struct StepRowIn {
@@ -127,6 +134,7 @@ struct EngineInfo {
   int max_rows = 0;
   int world_size = 1;
   int mtp_depth = 0;
+  int mtp_max_adaptive_depth = 0;
   bool has_mtp = false;
   bool has_dflash2 = false;
   bool has_dflash2_tap_dump = false;
@@ -229,6 +237,13 @@ class Mistral5Engine {
   bool mtp_draft_chain_greedy(int slot, int32_t root_token, int depth,
                               std::vector<int32_t>& draft_toks_out,
                               std::vector<float>* draft_probs_out = nullptr);
+  // Wave 6A Rank #2: 1-Graph GPU-Fused K-step T>0 Philox Top-128 sampled MTP drafting (100% lossless via stored Dist!).
+  bool mtp_draft_chain_sampled(int slot, int32_t root_token, int depth,
+                               int32_t root_pos, uint64_t seed,
+                               float temperature, int top_k, float top_p, float min_p,
+                               std::vector<int32_t>& draft_toks_out,
+                               std::vector<std::vector<int32_t>>& dist_toks_out,
+                               std::vector<std::vector<double>>& dist_probs_out);
   // 1-Graph GPU-Fused K-step greedy MTP drafting + Target Verify (LITERALLY 1 CPU sync per round!
   // Supports both T=0.0 Lossless [verify_top_k == 0] and T=0.0 Relaxed [verify_top_k > 0]; returns false if unsupported).
   bool mtp_chain_and_verify_greedy(int slot, int32_t root_token, int depth, int verify_top_k,
@@ -243,6 +258,9 @@ class Mistral5Engine {
   // Verifies speculative chains for one or more slots in a single batched trunk forward pass
   // without mutating committed GDP/conv states until commit_chains() is called.
   void verify_chains(const std::vector<ChainVerifyIn>& chains, std::vector<ChainVerifyOut>& out);
+  // Zero-recompute single-row pinned D2H fetch from the last LM-head pass's device logits buffer
+  // (used on rare ultra-flat tail or lazy-tail rejection fallbacks; returns false if row not cached).
+  bool fetch_last_lm_logits_row(int row_idx, std::vector<float>& out_logits);
   // Commits the accepted prefix [0, n_accept_total) of each verified chain, restoring the exact
   // post-accept GDP S + conv1d states, KV length, last_h_final, and exact MTP KV positions.
   void commit_chains(const std::vector<ChainCommitIn>& commits);
@@ -285,5 +303,9 @@ int run_cli_kcheck(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
 // Fast persistent-pool AVX2/F16C host-pinned AllReduce helpers (in-place into bufs[0]).
 void m5_host_allreduce_f16(uint16_t* const* bufs, int world, int64_t n_elems, int max_threads);
 void m5_host_allreduce_f32(float* const* bufs, int world, int64_t n_elems, int max_threads);
+
+// Single-GPU simulated-4-rank loopback synthetic kernel check for Mistral 5 fused LL8/LL16 RowBar collectives.
+// Returns the number of failed subtests (0 = all pass).
+int run_m5_synthetic_kcheck(int device);
 
 }  // namespace vx::mistral5

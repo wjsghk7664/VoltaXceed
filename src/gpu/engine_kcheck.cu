@@ -31,6 +31,7 @@
 #include "kern/dense_expert.cuh"
 #include "kern/hc3_expert.cuh"
 #include "kern/expert_lane_layout.h"
+#include "mistral5/mistral5_engine.h"
 #include "quant/dequant.h"
 #include "quant/ggml_tables.h"
 #include "quant/nl3.h"
@@ -3403,6 +3404,7 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
     }
   }
   check_tc2_16816(ck, device, timing);
+  ck.fails += vx::mistral5::run_m5_synthetic_kcheck(device);
   VX_CK(cudaDeviceSynchronize());
   std::printf("kernel check: %d failure(s)\n", ck.fails);
   return ck.fails;
