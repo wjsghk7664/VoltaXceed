@@ -371,7 +371,8 @@ void apply_kv_mode_str(std::string_view mode_str, bool& kv_q8, bool& kv_fp4) {
   return n;
 }
 
-void parse_tp_cli_flag(int& i, int argc, char** argv, axd::plan::ParallelPref& pref, int* out_tp_world = nullptr) {
+// Parses `--tp [1|2|4]`. Returns explicit width (1/2/4) if provided, or 0 for bare `--tp`.
+int parse_tp_cli_flag(int& i, int argc, char** argv, axd::plan::ParallelPref& pref) {
   if (i + 1 < argc) {
     const std::string_view nxt = argv[i + 1];
     if (!nxt.empty() && nxt[0] >= '0' && nxt[0] <= '9') {
@@ -380,13 +381,26 @@ void parse_tp_cli_flag(int& i, int argc, char** argv, axd::plan::ParallelPref& p
         vx::fail("--tp: expected 1, 2, or 4 (got {})", w);
       }
       ++i;
-      if (out_tp_world) *out_tp_world = w;
       pref = (w > 1) ? axd::plan::ParallelPref::TensorParallel : axd::plan::ParallelPref::Auto;
-      return;
+      return w;
     }
   }
   pref = axd::plan::ParallelPref::TensorParallel;
-  if (out_tp_world) *out_tp_world = 2;
+  return 0;
+}
+
+void materialize_tp_devices(int tp_world_req, axd::plan::ParallelPref pref,
+                            std::vector<int>& devices_list, const char* cmd_label) {
+  if (pref != axd::plan::ParallelPref::TensorParallel) return;
+  if (devices_list.empty()) {
+    const int n = (tp_world_req > 1) ? tp_world_req : 2;
+    for (int r = 0; r < n; ++r) devices_list.push_back(r);
+    return;
+  }
+  if (tp_world_req > 1 && static_cast<int>(devices_list.size()) != tp_world_req) {
+    vx::fail("{}: --tp {} requires {} device(s), but --devices specified {}",
+             cmd_label, tp_world_req, tp_world_req, devices_list.size());
+  }
 }
 
 #if defined(AXD_HAVE_CUDA)
@@ -701,7 +715,7 @@ int cmd_plan(int argc, char** argv) {
     else if (a == "--devices") popts.devices = parse_int_csv(next());
     else if (a == "--parallel") popts.parallel_pref = axd::plan::parse_parallel_pref(next());
     else if (a == "--pp") popts.parallel_pref = axd::plan::ParallelPref::Pipeline;
-    else if (a == "--tp") parse_tp_cli_flag(i, argc, argv, popts.parallel_pref, &tp_world_req);
+    else if (a == "--tp") tp_world_req = parse_tp_cli_flag(i, argc, argv, popts.parallel_pref);
     else if (a == "--tp-link") popts.tp_link_mode = axd::plan::parse_tp_link_mode(next());
     else if (a == "--gpu-share" || a == "--tensor-split") popts.gpu_share = parse_double_csv(next());
     else if (a == "--no-dma") popts.enable_pcie_dma_overlap = false;
@@ -727,8 +741,11 @@ int cmd_plan(int argc, char** argv) {
   if (force_paged_kv && popts.paged_kv_pool_tokens == 0) {
     popts.paged_kv_pool_tokens = std::max(1, popts.max_context * std::max(1, popts.max_slots));
   }
-  if (tp_world_req > 1 && popts.devices.empty() && card.find(',') == std::string::npos) {
-    for (int r = 0; r < tp_world_req; ++r) popts.devices.push_back(r);
+  if (card.find(',') == std::string::npos) {
+    materialize_tp_devices(tp_world_req, popts.parallel_pref, popts.devices, "vx dense plan");
+  }
+  if (popts.parallel_pref == axd::plan::ParallelPref::TensorParallel && tp_world_req > 1) {
+    popts.tp_world = tp_world_req;
   }
   if (!auto_ctx && popts.max_context < 128) vx::fail("vx dense plan: --ctx must be >= 128");
   if (popts.spec_window_m < 1 || popts.spec_window_m > 32) vx::fail("vx dense plan: --spec-m must be in [1, 32]");
@@ -1531,6 +1548,7 @@ int cmd_run(int argc, char** argv) {
   bool auto_ctx = false;
   int device = 0;
   std::vector<int> devices_list;
+  int tp_world_req = 0;
   axd::plan::ParallelPref parallel_pref = axd::plan::ParallelPref::Auto;
   axd::plan::TpLinkMode tp_link_mode = axd::plan::TpLinkMode::Auto;
   std::vector<double> gpu_share;
@@ -1622,7 +1640,7 @@ int cmd_run(int argc, char** argv) {
     else if (a == "--devices") devices_list = parse_int_csv(next());
     else if (a == "--parallel") parallel_pref = axd::plan::parse_parallel_pref(next());
     else if (a == "--pp") parallel_pref = axd::plan::ParallelPref::Pipeline;
-    else if (a == "--tp") parse_tp_cli_flag(i, argc, argv, parallel_pref);
+    else if (a == "--tp") tp_world_req = parse_tp_cli_flag(i, argc, argv, parallel_pref);
     else if (a == "--tp-link") tp_link_mode = axd::plan::parse_tp_link_mode(next());
     else if (a == "--gpu-share" || a == "--tensor-split") gpu_share = parse_double_csv(next());
     else if (a == "--paged-kv") force_paged_kv = true;
@@ -1717,6 +1735,7 @@ int cmd_run(int argc, char** argv) {
     cases.push_back(LoadedPrompt{"inline", prompt_text, ""});
   }
 
+  materialize_tp_devices(tp_world_req, parallel_pref, devices_list, "vx dense run");
   if (!devices_list.empty()) device = devices_list[0];
   vx::probe::Options po;
   po.devices = devices_list.empty() ? std::vector<int>{device} : devices_list;
@@ -1808,6 +1827,10 @@ int cmd_run(int argc, char** argv) {
   popts.kv_fp4 = kv_fp4;
   popts.devices = devices_list;
   popts.parallel_pref = parallel_pref;
+  if (parallel_pref == axd::plan::ParallelPref::TensorParallel &&
+      (devices_list.size() == 2 || devices_list.size() == 4)) {
+    popts.tp_world = static_cast<int>(devices_list.size());
+  }
   popts.tp_link_mode = tp_link_mode;
   popts.tp_keep_full_head_on_rank0 =
       ((devices_list.size() == 2 || devices_list.size() == 4) &&
@@ -2296,6 +2319,10 @@ std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
   popts.kv_fp4 = lp.kv_fp4;
   popts.devices = lp.devices_list;
   popts.parallel_pref = lp.parallel_pref;
+  if (lp.parallel_pref == axd::plan::ParallelPref::TensorParallel &&
+      (lp.devices_list.size() == 2 || lp.devices_list.size() == 4)) {
+    popts.tp_world = static_cast<int>(lp.devices_list.size());
+  }
   popts.tp_link_mode = lp.tp_link_mode;
   popts.tp_keep_full_head_on_rank0 =
       ((lp.devices_list.size() == 2 || lp.devices_list.size() == 4) &&
@@ -2480,6 +2507,7 @@ int cmd_serve(int argc, char** argv) {
   srv_cfg.cors_origin = "*";
   int port_int = 8080;
   int prefill_chunk = axd::engine::kPrefillChunkSize;
+  int tp_world_req = 0;
   DenseServeLoadParams lp;
   lp.max_ctx = 4096;
   lp.auto_ctx = true;
@@ -2591,7 +2619,7 @@ int cmd_serve(int argc, char** argv) {
     else if (a == "--devices") lp.devices_list = parse_int_csv(next());
     else if (a == "--parallel") lp.parallel_pref = axd::plan::parse_parallel_pref(next());
     else if (a == "--pp") lp.parallel_pref = axd::plan::ParallelPref::Pipeline;
-    else if (a == "--tp") parse_tp_cli_flag(i, argc, argv, lp.parallel_pref);
+    else if (a == "--tp") tp_world_req = parse_tp_cli_flag(i, argc, argv, lp.parallel_pref);
     else if (a == "--tp-link") lp.tp_link_mode = axd::plan::parse_tp_link_mode(next());
     else if (a == "--gpu-share" || a == "--tensor-split") lp.gpu_share = parse_double_csv(next());
     else if (a == "--lora") lp.lora_specs.push_back(std::string(next()));
@@ -2654,6 +2682,7 @@ int cmd_serve(int argc, char** argv) {
     vx::fail("vx dense serve: specify a model path, directory, hf:org/repo, or --models-dir <dir> (or run `vx dense pull hf:org/repo`)");
   }
 
+  materialize_tp_devices(tp_world_req, lp.parallel_pref, lp.devices_list, "vx dense serve");
   if (!lp.devices_list.empty()) lp.device = lp.devices_list[0];
   vx::probe::Options po;
   po.devices = lp.devices_list.empty() ? std::vector<int>{lp.device} : lp.devices_list;
@@ -2919,6 +2948,7 @@ int cmd_chat(int argc, char** argv) {
   float temperature = 0.7f;
   int device = 0;
   std::vector<int> devices_list;
+  int tp_world_req = 0;
   axd::plan::ParallelPref parallel_pref = axd::plan::ParallelPref::Auto;
   axd::plan::TpLinkMode tp_link_mode = axd::plan::TpLinkMode::Auto;
   std::vector<double> gpu_share;
@@ -2987,7 +3017,7 @@ int cmd_chat(int argc, char** argv) {
     else if (a == "--devices") devices_list = parse_int_csv(next());
     else if (a == "--parallel") parallel_pref = axd::plan::parse_parallel_pref(next());
     else if (a == "--pp") parallel_pref = axd::plan::ParallelPref::Pipeline;
-    else if (a == "--tp") parse_tp_cli_flag(i, argc, argv, parallel_pref);
+    else if (a == "--tp") tp_world_req = parse_tp_cli_flag(i, argc, argv, parallel_pref);
     else if (a == "--tp-link") tp_link_mode = axd::plan::parse_tp_link_mode(next());
     else if (a == "--gpu-share" || a == "--tensor-split") gpu_share = parse_double_csv(next());
     else if (a == "--paged-kv") force_paged_kv = true;
@@ -3020,6 +3050,7 @@ int cmd_chat(int argc, char** argv) {
     }
   }
   if (model_path.empty()) vx::fail("vx dense chat: specify a model path, directory, hf:org/repo, or --model <path>");
+  materialize_tp_devices(tp_world_req, parallel_pref, devices_list, "vx dense chat");
   if (!devices_list.empty()) device = devices_list[0];
   (void)resolve_cli_model_input(model_path, drafter_arg, explicit_drafter, no_drafter,
                                 mmproj_path, explicit_mmproj, no_vision, cache_dir);
@@ -3070,6 +3101,10 @@ int cmd_chat(int argc, char** argv) {
   popts.kv_fp4 = kv_fp4;
   popts.devices = devices_list;
   popts.parallel_pref = parallel_pref;
+  if (parallel_pref == axd::plan::ParallelPref::TensorParallel &&
+      (devices_list.size() == 2 || devices_list.size() == 4)) {
+    popts.tp_world = static_cast<int>(devices_list.size());
+  }
   popts.tp_link_mode = tp_link_mode;
   popts.tp_keep_full_head_on_rank0 =
       ((devices_list.size() == 2 || devices_list.size() == 4) &&
@@ -3357,6 +3392,7 @@ int cmd_bench_serve(int argc, char** argv) {
   float temperature = 0.0f;
   int device = 0;
   std::vector<int> devices_list;
+  int tp_world_req = 0;
   axd::plan::ParallelPref parallel_pref = axd::plan::ParallelPref::Auto;
   axd::plan::TpLinkMode tp_link_mode = axd::plan::TpLinkMode::Auto;
   std::vector<double> gpu_share;
@@ -3403,11 +3439,11 @@ int cmd_bench_serve(int argc, char** argv) {
     else if (a == "--no-chat") use_chat = false;
     else if (a == "--reasoning-effort") reasoning_effort = std::string(next());
     else if (a == "--shared-prefix-repeats") shared_prefix_repeats = std::max(0, std::stoi(std::string(next())));
-    else if (a == "--device") device = std::stoi(std::string(next()));
+    else if (a == "--device") { device = std::stoi(std::string(next())); devices_list.clear(); }
     else if (a == "--devices") devices_list = parse_int_csv(next());
     else if (a == "--parallel") parallel_pref = axd::plan::parse_parallel_pref(next());
     else if (a == "--pp") parallel_pref = axd::plan::ParallelPref::Pipeline;
-    else if (a == "--tp") parse_tp_cli_flag(i, argc, argv, parallel_pref);
+    else if (a == "--tp") tp_world_req = parse_tp_cli_flag(i, argc, argv, parallel_pref);
     else if (a == "--tp-link") tp_link_mode = axd::plan::parse_tp_link_mode(next());
     else if (a == "--gpu-share" || a == "--tensor-split") gpu_share = parse_double_csv(next());
     else if (a == "--lora") lora_specs.push_back(std::string(next()));
@@ -3431,6 +3467,7 @@ int cmd_bench_serve(int argc, char** argv) {
   for (int c : concurrencies) max_c = std::max(max_c, c);
   if (max_slots <= 0) max_slots = std::min(axd::engine::kMaxBatchSlots, max_c);
   if (force_paged_kv && paged_kv_tokens == 0) paged_kv_tokens = std::max(1, max_ctx * max_slots);
+  materialize_tp_devices(tp_world_req, parallel_pref, devices_list, "vx dense bench-serve");
   if (!devices_list.empty()) device = devices_list[0];
 
   const auto items = load_prompt_items(prompt_file);
@@ -3483,6 +3520,10 @@ int cmd_bench_serve(int argc, char** argv) {
   popts.kv_fp4 = kv_fp4;
   popts.devices = devices_list;
   popts.parallel_pref = parallel_pref;
+  if (parallel_pref == axd::plan::ParallelPref::TensorParallel &&
+      (devices_list.size() == 2 || devices_list.size() == 4)) {
+    popts.tp_world = static_cast<int>(devices_list.size());
+  }
   popts.tp_link_mode = tp_link_mode;
   popts.tp_keep_full_head_on_rank0 =
       ((devices_list.size() == 2 || devices_list.size() == 4) &&
