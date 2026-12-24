@@ -593,6 +593,8 @@ inline void tx_init_ep_device() {
   if (sm_out <= tc2_max_blk_smem()) (void)tc2v3::tc2_prepare<T_Q6_K, 1, EP>(sm_out);
 }
 
+bool tx_is_sm70();
+
 void tx_init_device() {
 #if defined(CX_ARCH_PACK_AMPERE) && !defined(CX_ARCH_PACK_VOLTA)
   return;
