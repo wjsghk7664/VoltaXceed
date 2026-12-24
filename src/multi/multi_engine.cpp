@@ -25,10 +25,12 @@
 #include <immintrin.h>
 #endif
 
+#include "arch/rank_route.h"
 #include "core/error.h"
-#include "core/parse_util.h"
+#include "gpu/device_ctx.cuh"
 #include "kern/kcommon.cuh"
 #include "multi/peer_lifetime.h"
+#include "multi/peer_link_policy.h"
 #include "plan/ledger.h"
 #include "plan/loss_identity.h"
 #include "serve/sha256.h"
@@ -164,7 +166,7 @@ struct DevRestoreGuard {
 double now_s() { return static_cast<double>(platform::now_ns()) * 1e-9; }
 
 std::string read_file(const std::string& p) {
-  std::ifstream f(platform::utf8_path(p));
+  std::ifstream f(p);
   if (!f) fail("s7: cannot read {}", p);
   std::stringstream ss;
   ss << f.rdbuf();
@@ -188,6 +190,18 @@ std::string slice_layers(const std::string& text, int lb, int le) {
   return out;
 }
 
+std::map<std::string, std::string> parse_opts(const std::string& src) {
+  std::map<std::string, std::string> m;
+  std::stringstream ss(src);
+  std::string kv;
+  while (std::getline(ss, kv, ';')) {
+    if (kv.empty()) continue;
+    const size_t q = kv.find('=');
+    if (q == std::string::npos) m[kv] = "1";
+    else m[kv.substr(0, q)] = kv.substr(q + 1);
+  }
+  return m;
+}
 std::string join_opts(const std::map<std::string, std::string>& m) {
   std::string s;
   for (const auto& [k, v] : m) s += (s.empty() ? "" : ";") + k + "=" + v;
@@ -275,15 +289,10 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
         if (cfg_.stages[k].spec_stage == cfg_.stages[j].spec_stage) fail("s7: stages {} and {} share S2 scratch", j, k);
     }
   }
-  const bool s3_track_off =
-      std::find(cfg_.base.tracks_off.begin(), cfg_.base.tracks_off.end(), "s3") != cfg_.base.tracks_off.end();
-  const auto s3o = (!all_tp_ep && !s3_track_off)
-                       ? cli::resolve_s3_opts_map(cfg_.base.track_opts)
-                       : std::map<std::string, std::string>{};
-  const bool s3_any_active = !all_tp_ep && !s3_track_off && !cli::s3_opts_is_off(s3o);
+  const auto s3o = cfg_.base.track_opts.count("s3") ? parse_opts(cfg_.base.track_opts.at("s3")) : std::map<std::string, std::string>{};
   // Reject invalid global per-layer top-k rows/stage partitions before any GPU probe or engine allocation.
   const auto topk_it = s3o.find("topk");
-  const auto stage_topk = (!s3_any_active || topk_it == s3o.end())
+  const auto stage_topk = (all_tp_ep || topk_it == s3o.end())
                               ? std::vector<std::string>{}
                               : remap_layer_topk(read_file(topk_it->second), mb.hp.n_layer, mb.hp.n_expert_used, layer_ranges);
   // the cards as the cached probe sees them (name, VRAM, PCIe link, HBM, clock: the registry's card key per stage)
@@ -299,10 +308,10 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
   }
   const auto tmp = std::filesystem::temp_directory_path() / std::format("vx-s7-{}", platform::now_ns());
   std::filesystem::create_directories(tmp);
-  tmp_dir_ = platform::path_to_utf8(tmp);
+  tmp_dir_ = tmp.string();
   const std::string pop_text = cfg_.base.popularity.empty() ? std::string() : read_file(cfg_.base.popularity);
   // Preserve the pre-load error for an unreadable q2_mask input, but keep its full-model contents and path.
-  if (s3_any_active && s3o.count("q2_mask")) (void)read_file(s3o.at("q2_mask"));
+  if (s3o.count("q2_mask")) (void)read_file(s3o.at("q2_mask"));
   // Prepare every stage input before constructing the first Engine. The future common-parent load boundary
   // needs all stage inputs together; this does not produce a parent or bypass S1/S3 placement admission.
   const auto ci_s7 = platform::cpu_info();
@@ -543,9 +552,8 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
     if (is_tp_rank) {
       sc.popularity.clear();
     } else if (!pop_text.empty()) {
-      const auto pp = tmp / std::format("popularity_stage{}.txt", k);
-      const std::string p = platform::path_to_utf8(pp);
-      std::ofstream pf(pp, std::ios::trunc);
+      const auto p = (tmp / std::format("popularity_stage{}.txt", k)).string();
+      std::ofstream pf(p, std::ios::trunc);
       pf << slice_layers(pop_text, s.layer_begin, s.layer_end);
       pf.flush();
       if (!pf.good()) fail("s7: failed to write {}", p);
@@ -556,25 +564,13 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
       if (grp.world() > 1) {
         bool tp_host = (cfg_.link == "host");
         if (!tp_host && cfg_.link == "auto") {
-          std::vector<int> grp_devs;
-          grp_devs.reserve(grp.world());
-          for (size_t a = grp.stage_begin; a < grp.stage_end; ++a) grp_devs.push_back(cfg_.stages[a].device);
-          const bool grp_nvlink = probe::all_pairs_nvlink(grp_devs);
           for (size_t a = grp.stage_begin; a < grp.stage_end && !tp_host; ++a)
             for (size_t b = grp.stage_begin; b < grp.stage_end && !tp_host; ++b) {
               const int da = cfg_.stages[a].device;
               const int db = cfg_.stages[b].device;
               if (da == db) continue;
-              int ok = 0;
-              // All S7 TP+EP decode (LL8 / push) and S4 prefill P2P kernels use posted volatile
-              // global stores and .cv loads with zero peer BAR1 atomics, so PCIe switch / PHB BAR1 P2P
-              // is safe even when cudaDevP2PAttrNativeAtomicSupported == 0. Guard against cross-NUMA
-              // root-complex P2P when direct NVLink is absent.
-              const bool cross_numa_pcie = !grp_nvlink &&
-                                           stage_node[a] >= 0 && stage_node[b] >= 0 &&
-                                           stage_node[a] != stage_node[b];
-              if (cross_numa_pcie || cudaDeviceCanAccessPeer(&ok, da, db) != cudaSuccess || !ok) {
-                (void)cudaGetLastError();
+              const auto dec = probe_live_pair_link(da, db, /*p2p_force_on=*/false, /*p2p_force_off=*/false);
+              if (!dec.is_nvlink) {
                 tp_host = true;
               }
             }
@@ -582,7 +578,7 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
         bool tp_nvlink = false;
         if (!tp_host) {
           std::vector<int> grp_devs;
-          grp_devs.reserve(grp.world());
+          grp_devs.reserve(grp.stage_end - grp.stage_begin);
           for (size_t a = grp.stage_begin; a < grp.stage_end; ++a) grp_devs.push_back(cfg_.stages[a].device);
           tp_nvlink = probe::all_pairs_nvlink(grp_devs);
         }
@@ -597,10 +593,9 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
       auto so = s3o;
       // q2_mask is model-global: S3 checks the full canonical SHA before taking its own stage slice.
       // Unlike popularity and topk, neither q2_mask nor q2_sha256 is rewritten per stage.
-      if (s3_any_active && topk_it != s3o.end()) {
-        const auto tp = tmp / std::format("topk_stage{}.txt", k);
-        const std::string p = platform::path_to_utf8(tp);
-        std::ofstream f(tp);
+      if (topk_it != s3o.end()) {
+        const auto p = (tmp / std::format("topk_stage{}.txt", k)).string();
+        std::ofstream f(p);
         f << stage_topk[gi];
         f.close();
         if (!f) fail("s7: cannot write stage topk table {}", p);
@@ -612,7 +607,7 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
         if (tier_stats_path_.empty()) tier_stats_path_ = ts_it->second;
         const std::string st_ts = ts_it->second + ".stage" + std::to_string(k);
         std::error_code ec;
-        std::filesystem::remove(platform::utf8_path(st_ts), ec);
+        std::filesystem::remove(st_ts, ec);
         ts_it->second = st_ts;
         stage_tier_stats_files_.push_back(st_ts);
       }
@@ -658,11 +653,11 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
       }
       const char* env_ws_lend = std::getenv("VX_WS_LEND");
       const bool ws_lend_default_on = !env_ws_lend || !*env_ws_lend || std::atoi(env_ws_lend) != 0;
-      if (ws_lend_default_on && (!hybrid_mode || stage_needs_cpu[static_cast<size_t>(k)]) && sc.prefill_allowed &&
-          !so.count("ws_lend") && sc.sel.mode == kern::Mode::Default && !sc.sel.require_batch_invariance) {
+      if (ws_lend_default_on && !hybrid_mode && sc.prefill_allowed && !so.count("ws_lend") &&
+          sc.sel.mode == kern::Mode::Default && !sc.sel.require_batch_invariance) {
         so["ws_lend"] = "1";
       }
-      if (!s3_track_off && (!so.empty() || cfg_.base.track_opts.count("s3"))) sc.track_opts["s3"] = join_opts(so);
+      if (!so.empty() || cfg_.base.track_opts.count("s3")) sc.track_opts["s3"] = join_opts(so);
       if (groups_.size() > 1) sc.track_opts["s7"] = std::format("stage={};stages={}", gi, groups_.size());
     }
     stage_configs.push_back(std::move(sc));
@@ -774,10 +769,6 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
     for (int k = begin_idx; k < end_idx; ++k) tp_ptrs.push_back(st_[static_cast<size_t>(k)].get());
     bool host = (cfg_.link == "host");
     if (!host) {
-      std::vector<int> grp_devs;
-      grp_devs.reserve(static_cast<size_t>(end_idx - begin_idx));
-      for (int k = begin_idx; k < end_idx; ++k) grp_devs.push_back(cfg_.stages[static_cast<size_t>(k)].device);
-      const bool grp_nvlink = (cfg_.link == "auto") ? probe::all_pairs_nvlink(grp_devs) : false;
       for (int a = begin_idx; a < end_idx && !host; ++a)
         for (int b = begin_idx; b < end_idx && !host; ++b) {
           const int da = cfg_.stages[static_cast<size_t>(a)].device;
@@ -790,11 +781,14 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
             host = true;
             break;
           }
-          if (cfg_.link == "auto" && !grp_nvlink &&
-              stage_node[static_cast<size_t>(a)] >= 0 && stage_node[static_cast<size_t>(b)] >= 0 &&
-              stage_node[static_cast<size_t>(a)] != stage_node[static_cast<size_t>(b)]) {
-            host = true;
-            break;
+          if (cfg_.link == "auto") {
+            int native_atomic = 0;
+            if (cudaDeviceGetP2PAttribute(&native_atomic, cudaDevP2PAttrNativeAtomicSupported, da, db) != cudaSuccess ||
+                !native_atomic) {
+              (void)cudaGetLastError();
+              host = true;
+              break;
+            }
           }
           VX_S7CK(cudaSetDevice(da));
           const cudaError_t e = cudaDeviceEnablePeerAccess(db, 0);
@@ -826,11 +820,13 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
       VX_S7CK(cudaDeviceCanAccessPeer(&ok, a, b));
       if (cfg_.link == "p2p" && !ok) fail("s7: device {} cannot access device {} directly (P2P), and the link mode is p2p", a, b);
       host = cfg_.link == "host" || !ok;
-      if (!host && cfg_.link == "auto" &&
-          stage_node[src_idx] >= 0 && stage_node[dst_idx] >= 0 &&
-          stage_node[src_idx] != stage_node[dst_idx] &&
-          !probe::all_pairs_nvlink({a, b})) {
-        host = true;
+      if (!host && cfg_.link == "auto") {
+        int native_atomic = 0;
+        if (cudaDeviceGetP2PAttribute(&native_atomic, cudaDevP2PAttrNativeAtomicSupported, a, b) != cudaSuccess ||
+            !native_atomic) {
+          (void)cudaGetLastError();
+          host = true;
+        }
       }
       if (!host) {
         VX_S7CK(cudaSetDevice(a));
@@ -904,15 +900,15 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
     }
     for (const auto& sf : stage_tier_stats_files_) {
       std::error_code ec;
-      std::filesystem::remove(platform::utf8_path(sf), ec);
+      std::filesystem::remove(sf, ec);
     }
     for (const auto& f : tmp_files_) {
       std::error_code ec;
-      std::filesystem::remove(platform::utf8_path(f), ec);
+      std::filesystem::remove(f, ec);
     }
     if (!tmp_dir_.empty()) {
       std::error_code ec;
-      std::filesystem::remove_all(platform::utf8_path(tmp_dir_), ec);
+      std::filesystem::remove_all(tmp_dir_, ec);
       tmp_dir_.clear();
     }
     std::rethrow_exception(original);
@@ -956,17 +952,17 @@ MultiEngine::~MultiEngine() {
     bool any_stage_file = false;
     for (const auto& sf : stage_tier_stats_files_) {
       std::error_code ec;
-      if (std::filesystem::exists(platform::utf8_path(sf), ec)) {
+      if (std::filesystem::exists(sf, ec)) {
         any_stage_file = true;
         break;
       }
     }
     if (any_stage_file) {
-      std::ofstream out(platform::utf8_path(tier_stats_path_), std::ios::trunc);
+      std::ofstream out(tier_stats_path_, std::ios::trunc);
       if (out) {
         out << "# vx popularity: layer expert count\n";
         for (const auto& sf : stage_tier_stats_files_) {
-          std::ifstream in(platform::utf8_path(sf));
+          std::ifstream in(sf);
           if (!in) continue;
           std::string line;
           while (std::getline(in, line)) {
@@ -979,16 +975,16 @@ MultiEngine::~MultiEngine() {
     }
     for (const auto& sf : stage_tier_stats_files_) {
       std::error_code ec;
-      std::filesystem::remove(platform::utf8_path(sf), ec);
+      std::filesystem::remove(sf, ec);
     }
   }
   for (const auto& f : tmp_files_) {
     std::error_code ec;
-    std::filesystem::remove(platform::utf8_path(f), ec);
+    std::filesystem::remove(f, ec);
   }
   if (!tmp_dir_.empty()) {
     std::error_code ec;
-    std::filesystem::remove_all(platform::utf8_path(tmp_dir_), ec);
+    std::filesystem::remove_all(tmp_dir_, ec);
     tmp_dir_.clear();
   }
 }
@@ -1715,6 +1711,30 @@ std::string MultiEngine::load_report() const {
   } else {
     s += std::format("pipeline: {} stage(s), links checked (pattern through every inbox slot), load {:.1f} s\n",
                      st_.size(), t_load_);
+  }
+  if (!cfg_.stages.empty()) {
+    std::vector<arch::RankRoute> routes;
+    routes.reserve(cfg_.stages.size());
+    for (size_t k = 0; k < cfg_.stages.size(); ++k) {
+      const int dev = cfg_.stages[k].device;
+      const auto info = gpu::query_device_exec_info(dev);
+      cudaDeviceProp prop{};
+      std::string dname;
+      if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) dname = prop.name;
+      (void)cudaGetLastError();
+      routes.push_back(arch::resolve_rank_route(
+          arch::ModelFamily::Qwen4Exp, static_cast<int>(k), dev,
+          info.cc_major, info.cc_minor, info.sm_count, info.max_optin_smem,
+          cfg_.stages[k].card_vram, /*vram_bw_gbs=*/0.0, dname));
+    }
+    const auto cs = arch::summarize_cluster_routes(std::move(routes));
+    std::string links;
+    for (size_t k = 0; k + 1 < cfg_.stages.size(); ++k) {
+      const auto lk = probe_live_pair_link(cfg_.stages[k].device, cfg_.stages[k + 1].device, false, false);
+      if (!links.empty()) links += ", ";
+      links += std::format("s{}->s{}:{}", k, k + 1, peer_link_kind_name(lk.kind));
+    }
+    s += cs.format_report(parallel_mode_name(cfg_.mode), links.empty() ? "single-stage" : links.c_str());
   }
   return s;
 }

@@ -2,17 +2,16 @@
 // 4-bit KV cache (`KvMode::Q4`, `--kv q4 --opt-in kv_q4`):
 // Orthonormal 256-point Walsh-Hadamard transform (H^T = H, H^2 = I) on Q & K + NVFP4 micro-scaled E2M1 codes
 // (16 values per E4M3 scale byte = 9 B / 16 values = 4.50 bits/value; -71.9% KV VRAM vs FP16).
-// Pure Volta sm_70-safe software FP8 E4M3 / FP4 E2M1 math via `quant::nvfp::*` (zero sm_89+ FP8 PTX).
 //
 // Zero-attention-overhead orthogonality trick:
-//   - Prep (qsa_prep / pf_qsa_prep / tree_qsa_prep):
+//   - Prep (qsa_prep / pf_qsa_prep / tree_qsa_prep / r5_qsa_phase1_prep):
 //       q' = H_256(q) -> written to q_out (used solely for Q . K^T dot products)
 //       k' = H_256(k) -> quantized to per-16 E4M3 NVFP4 in K cache
 //       v  -> quantized directly to per-16 E4M3 NVFP4 in V cache (fine-grained 16-elem micro-scales handle V cleanly)
-//   - Attention (all decode, split-K, tree-spec, FA2, Sparse-QSA, TC prefill kernels):
+//   - Attention (all decode, split-K, R5 mega-kernel, tree-spec, FA2, Sparse-QSA, TC prefill kernels):
 //       q' . dequant(k'_t) == (H q) . (H k) == q . k   with ZERO Hadamard code inside any attention kernel,
 //       sum p_t * dequant(v_t) -> directly fed to fused sigmoid(qg) output gate with ZERO inverse Hadamard!
-//   - 100% compatible with DFlash2/MTP speculative tree verification and CoW Paged KV.
+//   - 100% compatible with DFlash2/MTP speculative tree verification (M=16/32) and CoW Paged KV.
 //
 // Layout:
 //   - codes (`uint8_t*`): 2 E2M1 nibbles per byte (low nibble = even element, high nibble = odd element),
@@ -53,16 +52,28 @@ __device__ __forceinline__ float kvq4_e2m1_val14(uint32_t c) {
   return __half2float(__ushort_as_half(static_cast<unsigned short>(((c & 8u) << 12) | ((c & 7u) << 9))));
 }
 
-// Compute 1-byte E4M3 scale for a 16-element group whose max |x| is `amax` (pure sm_70 software E4M3).
+// Compute 1-byte E4M3 scale for a 16-element group whose max |x| is `amax`.
 __device__ __forceinline__ uint8_t kvq4_scale_byte(float amax) {
   if (!isfinite(amax) || amax <= 0.0f) return 0u;
   const float s = fmaxf(amax, 6.0f * 0.001953125f) * (1.0f / 6.0f);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+  uint16_t out = 0;
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(out) : "f"(s), "f"(0.0f));
+  return static_cast<uint8_t>(out & 0xffu);
+#else
   return quant::nvfp::f32_to_e4m3_rn_satfinite(s);
+#endif
 }
 
 __device__ __forceinline__ float kvq4_scale_f32(uint8_t sb) {
   if (sb == 0u) return 0.0f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+  uint32_t h2 = 0;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"(static_cast<uint16_t>(sb)));
+  const float s = __half2float(__ushort_as_half(static_cast<uint16_t>(h2 & 0xffffu)));
+#else
   const float s = quant::nvfp::e4m3_to_f32(sb);
+#endif
   return isfinite(s) ? s : 0.0f;
 }
 
@@ -83,8 +94,8 @@ __device__ __forceinline__ void kvq4_hadamard256_inplace(float* x, int i) {
   __syncthreads();
 }
 
-// In-place orthonormal 256-point Walsh-Hadamard transform on shared `x[0..255]` with 128 threads (`tid = 0..127`).
-// Bitwise equivalent to `kvq4_hadamard256_inplace`.
+// In-place orthonormal 256-point Walsh-Hadamard transform on shared `x[0..255]` with 128 threads (`tid = 0..127`,
+// used by `r5_qsa_phase1_prep`). Bitwise equivalent to `kvq4_hadamard256_inplace`.
 __device__ __forceinline__ void kvq4_hadamard256_inplace128(float* x, int tid) {
   if (!isfinite(x[tid])) x[tid] = 0.0f;
   if (!isfinite(x[tid + 128])) x[tid + 128] = 0.0f;
@@ -210,7 +221,7 @@ __device__ __forceinline__ void kvq4_store_qjl_256(uint32_t* qjl_buf, int64_t he
   if (i == 0) dst[8] = __float_as_uint(qjl_scale);
 }
 
-// Store 1-bit QJL residual sketch for one 256-element K head with 128 threads.
+// Store 1-bit QJL residual sketch for one 256-element K head with 128 threads (`r5_qsa_phase1_prep`).
 // `sh` >= 256 floats; `x0_rot/x0_hat` at `g64 = warp*64 + lane`, `x1_rot/x1_hat` at `g64 + 32`.
 __device__ __forceinline__ void kvq4_store_qjl_128(uint32_t* qjl_buf, int64_t head_idx,
                                                    float x0_rot, float x0_hat, float x1_rot, float x1_hat,
@@ -277,7 +288,7 @@ __device__ __forceinline__ float kvq4_dot_qjl_warp8(const uint32_t* qjl_buf, int
 }
 
 // Store one 256-element head row with 128 threads (4 warps x 32 lanes; each lane stores `y0` at `warp*64 + lane`
-// and `y1` at `warp*64 + 32 + lane`). Optional out `hat0`/`hat1`.
+// and `y1` at `warp*64 + 32 + lane`), matching `r5_qsa_kvq8_store_row128` calling convention. Optional out `hat0`/`hat1`.
 __device__ __forceinline__ void kvq4_store_row_nohad128(
     uint8_t* codes, uint8_t* scales, int64_t e0, float x0, float x1, int warp, int lane,
     float* hat0 = nullptr, float* hat1 = nullptr) {

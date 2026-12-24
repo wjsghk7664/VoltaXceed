@@ -10,6 +10,16 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" /></a>
 </p>
 
+
+<!-- XCEED_V1_CONVERGENCE_START -->
+> [!NOTE]
+> **v1.0.0 Ecosystem Convergence (`VoltaXceed` · `vx`, `vx-serve`, `vx-prefill`, `vx-spec`, `vx-tier`)** — Synced from `CUDAXceed v1.0.0` SSOT for NVIDIA Volta (`sm_70`: Tesla V100 16/32 GB, Titan V).
+> - Synced 1:1 from **CUDAXceed v1.0.0 SSOT** with active `fork/profile.cmake` (`volta;portable` arch packs, `VX_CUDA_ARCH=70-real`).
+> - Includes **DeepSeek-V4.1 Wave 6C.2 (`sm_70`)** + RoCEv2/TCP RemotePP/RemoteAux + unified fail-closed `ds41_sidecar_select.h`, **Mistral 5 Dual-Engine** (Volta Wave 6C-2 `VTQ_NM`/RemoteAux + Ampere FITQ 1.0/AVX-VNNI/Pixtral/Waves 1–6), and **Gemma 4 SigLIP/Pixtral Vision**.
+> - Absorbs **Hyper Waves 1A–2** (`st.release.sys`/`ld.acquire.sys` LL8/LL16, `ExecTopologyDesc`, zero-spill `audit_ptxas_spills.py`), **#51 topology-aware `vx plan` advisor**, **PR #63 sparse VTQ skip-cuBLAS**, **PR #58 `logprobs`**, `/v1/embeddings`, multi-protocol OpenAI/Ollama/Anthropic + Router mode, and unified `vx dense` (`VoltaXceed-Dense` v1.0.0).
+> - Verified on Linux GCC 13.3 `-Werror` (**27/27 CTest PASS**, 0 warnings). Pre-release low-VRAM & high-VRAM Vast.ai physical benchmarks are scheduled before tagging `v1.0.0`.
+<!-- XCEED_V1_CONVERGENCE_END -->
+
 **VoltaXceed** is a standalone C++20/CUDA inference engine engineered specifically for **NVIDIA Volta (`sm_70`: Tesla V100 16/32 GB, Titan V)** GPUs.
 
 - **Models**: Runs **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next (120B)**, and **Mistral 5 (95B)** at maximum throughput.

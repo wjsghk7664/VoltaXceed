@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "core/error.h"
+#include "vision/vision_types.h"
 
 namespace vx::gpu {
 
@@ -24,7 +25,7 @@ struct PfConfig {
   int bufs = 2;             // expert stream buffers (2 = double buffering, 3 = triple)
   bool hilo = true;         // activations as fp16 hi + lo (exact-grade candidate); false = hi only (single fp16)
   bool timing = false;      // GPU timestamps per layer phase (dense / attention / experts / ...)
-  int logit_rows = 64;      // rows per head launch when logits are kept
+  int logit_rows = 8;       // rows per head launch when logits are kept (all_logits loops in batches of logit_rows)
   int sel_rows = 256;       // query rows per indexer score tile pass (score buffer = sel_rows x max_blocks floats)
   bool attn_tc = true;      // registry-approved TC attention for this KV format; otherwise SIMT (I8 TC is verify-only)
   bool idx_tc = true;       // indexer selection: certified tensor-core path (v2, same ids as S1), else S1's exact scores (v1)
@@ -81,6 +82,7 @@ struct PfHchConsumer {
 struct PfRequest {
   int req = -1;                   // an open request slot of the engine (Engine::open_request)
   std::vector<int32_t> tokens;    // tokens read after the request's committed context
+  std::vector<vision::VisionSpan> vision_spans;  // optional multimodal vision spans (empty for text-only)
   bool all_logits = false;        // keep the logits of every row (reference check); else the last row only
   int total_prompt_tokens = 0;    // optional full prompt length across scheduler chunks (0 => tokens.size())
   int prompt_token_offset = 0;    // optional starting token offset of this chunk within the full prompt
@@ -176,21 +178,17 @@ struct PfHybridGroup {
 };
 
 // Run lockstep TP+EP, Hybrid (PP + TP+EP), or Pipeline S4 prefill across `stages` (each from MultiEngine::stage(k)).
-// When results_out is non-null it receives the last stage's per-request state (logits, next) after the run.
 PfTimes pf_run_tpep_stages(const std::vector<Engine*>& stages,
                            const std::vector<PfRequest>& base_reqs,
                            bool host_link,
-                           int32_t* next_out = nullptr,
-                           std::vector<PfRequest>* results_out = nullptr);
+                           int32_t* next_out = nullptr);
 PfTimes pf_run_hybrid_stages(const std::vector<Engine*>& stages,
                              const std::vector<PfHybridGroup>& groups,
                              const std::vector<PfRequest>& base_reqs,
-                             int32_t* next_out = nullptr,
-                             std::vector<PfRequest>* results_out = nullptr);
+                             int32_t* next_out = nullptr);
 PfTimes pf_run_pp_stages(const std::vector<Engine*>& stages,
                          const std::vector<PfRequest>& base_reqs,
-                         int32_t* next_out = nullptr,
-                         std::vector<PfRequest>* results_out = nullptr);
+                         int32_t* next_out = nullptr);
 
 // The prefill workspace did not fit in the device memory left after placement (cudaMalloc out of memory). The engine's
 // own executor (Prefill / Mixed windows, S2's HCH prefill) then retries with half the chunk (the sub-chunk follows:

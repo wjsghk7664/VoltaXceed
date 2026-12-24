@@ -22,6 +22,11 @@ template <int F, int T, int RW> struct WideMinB { static constexpr int value = 1
 template <int T, int RW> struct WideMinB<T_Q6_K, T, RW> {
   static constexpr int value = T <= 2 ? (RW == 2 ? VX_Q6_MINB_RW2 : VX_Q6_MINB_RW1) : 1;
 };
+#if defined(CX_ARCH_PACK_AMPERE)
+template <int T, int RW> struct WideMinB<T_Q8_0, T, RW> {
+  static constexpr int value = T <= 2 ? 4 : 2;
+};
+#endif
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610) && (__CUDA_ARCH__ < 700)
 __device__ __forceinline__ void quant8_3limb_sm61(const float4& v0, const float4& v1, int32_t (&q0)[2], int32_t (&q1)[2],
                                                   int32_t (&q2)[2], float& d0, float& d1, float& d2, float& xsum) {
@@ -93,45 +98,6 @@ __global__ void __launch_bounds__(256, WideMinB<F, T, RW>::value)
     for (int i = 0; i < RW; ++i)
 #pragma unroll
       for (int t = 0; t < T; ++t) acc[i][t] = 0.f;
-    if constexpr (F == T_Q8S) {
-      // Zero-spill aligned LDG.E.64 (uint2) + factored-scale FP32 FMA (892 GB/s = 99.2% V100 peak).
-      for (int st = ks; st < nsteps; st += KS) {
-        typename D::Raw raw[RW];
-#pragma unroll
-        for (int i = 0; i < RW; ++i) D::load(wrow[i] + st * D::STEP_BYTES, L, raw[i]);
-        const int col = st * D::SC + L.col[0];
-        float4 x0[T], x1[T];
-#pragma unroll
-        for (int t = 0; t < T; ++t) {
-          x0[t] = __ldg(reinterpret_cast<const float4*>(xr[t] + col));
-          x1[t] = __ldg(reinterpret_cast<const float4*>(xr[t] + col + 4));
-        }
-#pragma unroll
-        for (int i = 0; i < RW; ++i) {
-          typename D::Sc sc;
-          D::scales(raw[i], L, sc);
-          const uint32_t v0 = raw[i].q.x ^ 0x80808080u;
-          const uint32_t v1 = raw[i].q.y ^ 0x80808080u;
-          const float w0 = u8f_minus<128>(v0, 0), w1 = u8f_minus<128>(v0, 1);
-          const float w2 = u8f_minus<128>(v0, 2), w3 = u8f_minus<128>(v0, 3);
-          const float w4 = u8f_minus<128>(v1, 0), w5 = u8f_minus<128>(v1, 1);
-          const float w6 = u8f_minus<128>(v1, 2), w7 = u8f_minus<128>(v1, 3);
-#pragma unroll
-          for (int t = 0; t < T; ++t) {
-            float dot = 0.f;
-            dot = fmaf(w0, x0[t].x, dot);
-            dot = fmaf(w1, x0[t].y, dot);
-            dot = fmaf(w2, x0[t].z, dot);
-            dot = fmaf(w3, x0[t].w, dot);
-            dot = fmaf(w4, x1[t].x, dot);
-            dot = fmaf(w5, x1[t].y, dot);
-            dot = fmaf(w6, x1[t].z, dot);
-            dot = fmaf(w7, x1[t].w, dot);
-            acc[i][t] = fmaf(sc.d, dot, acc[i][t]);
-          }
-        }
-      }
-    } else {
     for (int st = ks; st < nsteps; st += KS) {
       typename D::Raw raw[RW];
 #pragma unroll
@@ -189,6 +155,61 @@ __global__ void __launch_bounds__(256, WideMinB<F, T, RW>::value)
         }
       }
 #endif
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+      if constexpr (F == T_Q8_0) {
+        if (sm61_dp4a != 0) {
+          float4 xv0[T], xv1[T];
+#pragma unroll
+          for (int t = 0; t < T; ++t) {
+            xv0[t] = __ldg(reinterpret_cast<const float4*>(xr[t] + st * D::SC + L.col[0]));
+            xv1[t] = __ldg(reinterpret_cast<const float4*>(xr[t] + st * D::SC + L.col[1]));
+          }
+#pragma unroll
+          for (int i = 0; i < RW; ++i) {
+            const uint32_t v0 = raw[i].q.x ^ 0x80808080u;
+            const uint32_t v1 = raw[i].q.y ^ 0x80808080u;
+            const float sd = sc[i].d;
+            if constexpr (T == 1) {
+              float p = fmaf(u8f_minus<128>(v0, 0), xv0[0].x, 0.f);
+              p = fmaf(u8f_minus<128>(v0, 1), xv0[0].y, p);
+              p = fmaf(u8f_minus<128>(v0, 2), xv0[0].z, p);
+              p = fmaf(u8f_minus<128>(v0, 3), xv0[0].w, p);
+              p = fmaf(u8f_minus<128>(v1, 0), xv1[0].x, p);
+              p = fmaf(u8f_minus<128>(v1, 1), xv1[0].y, p);
+              p = fmaf(u8f_minus<128>(v1, 2), xv1[0].z, p);
+              p = fmaf(u8f_minus<128>(v1, 3), xv1[0].w, p);
+              acc[i][0] = fmaf(p, sd, acc[i][0]);
+            } else {
+              float p_t[T];
+              {
+                const float w0 = u8f_minus<128>(v0, 0), w1 = u8f_minus<128>(v0, 1);
+                const float w2 = u8f_minus<128>(v0, 2), w3 = u8f_minus<128>(v0, 3);
+#pragma unroll
+                for (int t = 0; t < T; ++t) {
+                  float p = fmaf(w0, xv0[t].x, 0.f);
+                  p = fmaf(w1, xv0[t].y, p);
+                  p = fmaf(w2, xv0[t].z, p);
+                  p_t[t] = fmaf(w3, xv0[t].w, p);
+                }
+              }
+              {
+                const float w4 = u8f_minus<128>(v1, 0), w5 = u8f_minus<128>(v1, 1);
+                const float w6 = u8f_minus<128>(v1, 2), w7 = u8f_minus<128>(v1, 3);
+#pragma unroll
+                for (int t = 0; t < T; ++t) {
+                  float p = fmaf(w4, xv1[t].x, p_t[t]);
+                  p = fmaf(w5, xv1[t].y, p);
+                  p = fmaf(w6, xv1[t].z, p);
+                  p = fmaf(w7, xv1[t].w, p);
+                  acc[i][t] = fmaf(p, sd, acc[i][t]);
+                }
+              }
+            }
+          }
+          continue;
+        }
+      }
+#endif
 #pragma unroll
       for (int g = 0; g < D::G; ++g) {
         float4 xv[T];
@@ -210,7 +231,6 @@ __global__ void __launch_bounds__(256, WideMinB<F, T, RW>::value)
         }
       }
     }
-    }  // else (F != T_Q8S)
 #pragma unroll
     for (int i = 0; i < RW; ++i)
 #pragma unroll
@@ -229,7 +249,8 @@ __global__ void __launch_bounds__(256, WideMinB<F, T, RW>::value)
         if (o0 + i < a.total_rows && t < n) {
           int s, lo;
           seg_of(a, o0 + i, s, lo);
-          ep.store(a, s, lo, t, v);
+          if constexpr (WideMinB<F, T, RW>::value >= 2) ep_store_compact(ep, a, s, lo, t, v);
+          else ep.store(a, s, lo, t, v);
         }
       }
     } else {
@@ -247,7 +268,8 @@ __global__ void __launch_bounds__(256, WideMinB<F, T, RW>::value)
           for (int k = 1; k < KS; ++k) v += part[((rg * KS + k) * RW + i) * T + t];
           int s, lo;
           seg_of(a, o, s, lo);
-          ep.store(a, s, lo, t, v);
+          if constexpr (WideMinB<F, T, RW>::value >= 2) ep_store_compact(ep, a, s, lo, t, v);
+          else ep.store(a, s, lo, t, v);
         }
       }
       __syncthreads();  // part[] is reused by the next row group
@@ -343,9 +365,52 @@ __global__ void __launch_bounds__(256) gemv2_narrow_kernel(const GemvArgs a, con
 }
 
 
+#if defined(CX_ARCH_PACK_AMPERE)
+template <int RW, int KS, class EP>
+__global__ void __launch_bounds__(128, 6)
+    gemv2_q8_r1_dp4a_kernel(const GemvArgs a, const EP ep) {
+  q8_r1_dp4a_body<RW, KS, EP>(a, ep, static_cast<int>(blockIdx.x), static_cast<int>(gridDim.x));
+}
+
+
+template <class EP>
+inline bool try_launch_gemv2_q8_r1_dp4a(const GemvArgs& a, const EP& ep, cudaStream_t st) {
+  if (!ampere_q8_r1_dp4a_on() || !compiled_ampere_q8_r1_sm80()) return false;
+  if (a.ncols < 512 || (a.ncols & 255) != 0 || a.total_rows < 256) return false;
+  if ((reinterpret_cast<uintptr_t>(a.x) & 15) != 0) return false;
+  for (int i = 0; i < a.nseg; ++i) {
+    if ((reinterpret_cast<uintptr_t>(a.seg[i].w) & 15) != 0 || (a.seg[i].row_bytes & 15) != 0) return false;
+  }
+  const int nsteps = a.ncols >> 8;
+  if (nsteps >= 4 && a.total_rows <= 4096) {
+    const unsigned blocks = static_cast<unsigned>((a.total_rows + 3) / 4);
+    gemv2_q8_r1_dp4a_kernel<4, 4, EP><<<blocks, 128, 0, st>>>(a, ep);
+    return true;
+  }
+  if (nsteps >= 4 && a.total_rows <= 16384) {
+    const unsigned blocks = static_cast<unsigned>((a.total_rows + 7) / 8);
+    gemv2_q8_r1_dp4a_kernel<4, 2, EP><<<blocks, 128, 0, st>>>(a, ep);
+    return true;
+  }
+  if (nsteps >= 2 && a.total_rows <= 4096) {
+    const unsigned blocks = static_cast<unsigned>((a.total_rows + 3) / 4);
+    gemv2_q8_r1_dp4a_kernel<2, 2, EP><<<blocks, 128, 0, st>>>(a, ep);
+    return true;
+  }
+  const unsigned blocks = static_cast<unsigned>((a.total_rows + 15) / 16);
+  gemv2_q8_r1_dp4a_kernel<4, 1, EP><<<blocks, 128, 0, st>>>(a, ep);
+  return true;
+}
+#endif
+
 template <int F, int T, class EP = EpStore>
 inline void gemv2_launch_t(const GemvArgs& a, const Shape& s, cudaStream_t st, const EP& ep = EP{}) {
   const int dp4a = gemv2_sm61_dp4a_flag();
+#if defined(CX_ARCH_PACK_AMPERE)
+  if constexpr (F == T_Q8_0 && T == 1) {
+    if (dp4a != 0 && try_launch_gemv2_q8_r1_dp4a(a, ep, st)) return;
+  }
+#endif
   if constexpr (WideOk<F>::value) {
     if (s.wide) {
 #define VX_W(RW, KS) if (s.rw == RW && s.ks == KS) { gemv2_wide_kernel<F, T, RW, KS, EP><<<s.blocks, 256, 0, st>>>(a, ep, dp4a); return; }
@@ -379,12 +444,8 @@ inline void gemv2_launch_t(const GemvArgs& a, const Shape& s, cudaStream_t st, c
 }
 
 
-// Bucket 3: a 3-row window runs the T = 3 kernel for formats where T = 3 is faster than T = 4
-// (Q4_K / Q5_K / IQ4_XS / IQ4_NL), else the bucket-4 kernel and shape (Q6_K
-// 2560 x 10240, Q8_0, BF16, F32 are no faster at 3). A row's summation order depends on (format, K, KS) only, so every
-// output is bit-identical to the bucket-4 run.
 template <int F>
-inline constexpr bool gemv2_t3_slower = F == T_Q6_K || F == T_Q8_0 || F == T_Q8S || F == T_BF16 || F == T_F16 || F == T_F32;
+inline constexpr bool gemv2_t3_slower = F == T_Q6_K || F == T_Q8_0 || F == T_BF16 || F == T_F16 || F == T_F32;
 template <int F, class EP = EpStore>
 inline void gemv2_launch_f(const GemvArgs& a, int T, cudaStream_t st, const EP& ep = EP{}) {
   const Shape s = gemv2_shape<F>(a.ncols, a.total_rows, T == 3 && gemv2_t3_slower<F> ? 4 : T);
@@ -454,7 +515,7 @@ __global__ void __launch_bounds__(256, 2)
 #pragma unroll
         for (int tt = 0; tt < T; ++tt)
           if (tt == lane) v = acc[tt];
-        if (o0 < a.total_rows && lane < n) ep.store(a, s_w, lo_w, lane, v);
+        if (o0 < a.total_rows && lane < n) ep_store_compact(ep, a, s_w, lo_w, lane, v);
       }
     } else {
       if (lane == 0) {
@@ -467,7 +528,7 @@ __global__ void __launch_bounds__(256, 2)
           float v = part[(rg * KS + 0) * T + lane];
 #pragma unroll
           for (int k = 1; k < KS; ++k) v += part[(rg * KS + k) * T + lane];
-          ep.store(a, s_w, lo_w, lane, v);
+          ep_store_compact(ep, a, s_w, lo_w, lane, v);
         }
       }
       __syncthreads();
@@ -492,6 +553,7 @@ inline void gemv2_launch_t16_f(const GemvArgs& a, cudaStream_t st, const EP& ep 
   }
 }
 
+
 template <class EP = EpStore>
 inline void launch_gemv2_t16_ep_impl(int type, const GemvArgs& a, const EP& ep, cudaStream_t st) {
   switch (type) {
@@ -499,7 +561,6 @@ inline void launch_gemv2_t16_ep_impl(int type, const GemvArgs& a, const EP& ep, 
     case T_BF16: gemv2_launch_t16_f<T_BF16, EP>(a, st, ep); break;
     case T_F32: gemv2_launch_t16_f<T_F32, EP>(a, st, ep); break;
     case T_Q8_0: gemv2_launch_t16_f<T_Q8_0, EP>(a, st, ep); break;
-    case T_Q8S: gemv2_launch_t16_f<T_Q8S, EP>(a, st, ep); break;
     case T_Q4_K: gemv2_launch_t16_f<T_Q4_K, EP>(a, st, ep); break;
     case T_Q5_K: gemv2_launch_t16_f<T_Q5_K, EP>(a, st, ep); break;
     case T_Q6_K: gemv2_launch_t16_f<T_Q6_K, EP>(a, st, ep); break;
@@ -509,7 +570,6 @@ inline void launch_gemv2_t16_ep_impl(int type, const GemvArgs& a, const EP& ep, 
 }
 
 
-// the same with a fused output stage (formats of the projections that feed an inject / combine)
 template <class EP>
 inline void launch_gemv2_ep_impl(int type, const GemvArgs& a, int T, const EP& ep, cudaStream_t st) {
   switch (type) {
@@ -521,7 +581,6 @@ inline void launch_gemv2_ep_impl(int type, const GemvArgs& a, int T, const EP& e
     case T_Q5_0: gemv2_launch_f<T_Q5_0, EP>(a, T, st, ep); break;
     case T_Q5_1: gemv2_launch_f<T_Q5_1, EP>(a, T, st, ep); break;
     case T_Q8_0: gemv2_launch_f<T_Q8_0, EP>(a, T, st, ep); break;
-    case T_Q8S: gemv2_launch_f<T_Q8S, EP>(a, T, st, ep); break;
     case T_Q8_1: gemv2_launch_f<T_Q8_1, EP>(a, T, st, ep); break;
     case T_Q2_0: gemv2_launch_f<T_Q2_0, EP>(a, T, st, ep); break;
     case T_GGML_NVFP4: gemv2_launch_f<T_GGML_NVFP4, EP>(a, T, st, ep); break;

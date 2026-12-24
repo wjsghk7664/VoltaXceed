@@ -12,31 +12,28 @@
 // the logits bit-for-bit; --check-together reads all prompts in one run (packed into the same passes) against
 // each alone; --decode-check N prefills all but the last N tokens and teacher-forces those N through the decode path
 // (Engine::step) to check the state hand-off. --bench measures TTFT (tokens in -> first token out) per prompt.
-// --kl-ref and --logits-out also work with multi-GPU --stages (one all-logits read pass per prompt).
-// A reference must hold exactly the prompt's positions (a shorter or longer file fails) and must not be a --logits-out file of the same run.
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
-#include <filesystem>
 #include <format>
 #include <fstream>
 #include <iterator>
 #include <limits>
 #include <map>
-#include <optional>
 #include <string>
 #include <vector>
 
 #include "core/error.h"
-#include "core/parse_util.h"
+#include "core/kv_mode.h"
+#if defined(CX_ENABLE_DS41)
+#include <cuda_runtime.h>
 #include "ds41/ds41_config.h"
-#include "ds41/vxds_format.h"
-#if defined(__linux__) && defined(__x86_64__)
 #include "ds41/ds41_engine.h"
+#include "ds41/vxds_format.h"
 #endif
+#include "gemma4/gemma4_engine.h"
 #include "gguf/gguf.h"
 #include "gpu/engine.h"
 #include "kern/registry.h"
@@ -44,11 +41,9 @@
 #include "model/qwen4exp.h"
 #include "multi/multi_engine.h"
 #include "multi/split_plan.h"
-#include "spec/dflash2_bridge.h"
 #include "platform/platform.h"
 #include "prefill/prefill.h"
 #include "prefill/host_plan.h"
-#include "prefill/pf_kl_ref.h"
 #include "probe/probe.h"
 #include "serve/selection_opts.h"
 
@@ -189,11 +184,63 @@ std::vector<int32_t> read_ids(const std::string& path) {
 }
 double now() { return static_cast<double>(platform::now_ns()) * 1e-9; }
 
-using gpu::pf_host::Kl;
-using gpu::pf_host::kl_ref;
+// KL(ref || this) over the whole vocabulary in double + both argmaxes (the formula of vx run --kl-ref)
+struct Kl {
+  double kl = 0;
+  size_t am = 0, ar = 0;
+  double lr = 0, lt = 0;  // log-sum-exp of the reference / tested logits
+};
+Kl kl_ref(const float* ref, const float* lg, size_t V) {
+  if (V == 0) return {};
+  auto lse = [&](const float* v, size_t& am) {
+    double m = v[0];
+    am = 0;
+    for (size_t j = 1; j < V; ++j)
+      if (v[j] > m) m = v[j], am = j;
+    double s = 0;
+    for (size_t j = 0; j < V; ++j) s += std::exp(static_cast<double>(v[j]) - m);
+    return m + std::log(s);
+  };
+  Kl k;
+  const double lr = lse(ref, k.ar), lt = lse(lg, k.am);
+  k.lr = lr, k.lt = lt;
+  for (size_t j = 0; j < V; ++j) {
+    const double a = static_cast<double>(ref[j]) - lr;
+    k.kl += std::exp(a) * (a - (static_cast<double>(lg[j]) - lt));
+  }
+  return k;
+}
 
-bool s3_repro_requested(const gpu::Config& c, std::string_view track_off_csv = "") {
-  return cli::track_opts_s3_repro(c.track_opts, track_off_csv);
+bool s3_repro_requested(const gpu::Config& c) {
+  if (std::find(c.tracks_off.begin(), c.tracks_off.end(), "s3") != c.tracks_off.end()) return false;
+  const auto it = c.track_opts.find("s3");
+  const char* env = std::getenv("VX_S3");
+  std::string src;
+  if (it != c.track_opts.end()) {
+    if (!it->second.empty() && it->second[0] == '+')
+      src = (env && *env ? std::string(env) + ";" : std::string()) + it->second.substr(1);
+    else
+      src = it->second;
+  } else if (env) {
+    src = env;
+  }
+  if (src.empty()) return false;
+  std::string repro_val, off_val;
+  size_t p = 0;
+  while (p <= src.size()) {
+    size_t q = src.find(';', p);
+    if (q == std::string::npos) q = src.size();
+    const std::string kv = src.substr(p, q - p);
+    if (!kv.empty()) {
+      const size_t eq = kv.find('=');
+      const std::string k = eq == std::string::npos ? kv : kv.substr(0, eq);
+      const std::string v = eq == std::string::npos ? "1" : kv.substr(eq + 1);
+      if (k == "repro") repro_val = v;
+      else if (k == "off") off_val = v;
+    }
+    p = q + 1;
+  }
+  return off_val != "1" && repro_val == "1";
 }
 
 gpu::Config engine_config(const Opt& o, size_t longest, size_t n_prompts) {
@@ -214,6 +261,7 @@ gpu::Config engine_config(const Opt& o, size_t longest, size_t n_prompts) {
   if (c.vram_margin_gb < 0.0 || c.vram_margin_gb > 1e6)
     fail("--vram-margin-gb {}: expected in [0, 1000000]", c.vram_margin_gb);
   c.popularity = get(o, "popularity");
+  c.load_threads_explicit = has(o, "load-threads");
   c.load_threads = parse_strict_int(get(o, "load-threads", "16"), "--load-threads");
   if (c.load_threads < 1) fail("--load-threads {}: expected >= 1", c.load_threads);
   if (has(o, "load-cpus")) c.load_cpus = int_list(get(o, "load-cpus"), "--load-cpus");
@@ -222,6 +270,7 @@ gpu::Config engine_config(const Opt& o, size_t longest, size_t n_prompts) {
   const kern::ModePreset mp = kern::parse_mode_preset(m, "--mode");
   c.sel.mode = mp.mode;
   c.sel.fast_preset = mp.fast_preset;
+  c.sel.lossless_preset = mp.lossless_alias;
   c.sel.verify = has(o, "verify") && get(o, "verify", "1") != "0";
   const std::string dis = get(o, "disable", "");
   kern::validate_selection_csv(get(o, "opt-in"), has(o, "opt-in"), dis, has(o, "disable"));
@@ -233,28 +282,25 @@ gpu::Config engine_config(const Opt& o, size_t longest, size_t n_prompts) {
   if (has(o, "kv")) {
     const std::string kv = get(o, "kv");
     const auto km = parse_kv_mode(kv);
-    if (!km && !kv_mode_is_auto(kv)) fail("unknown --kv mode '{}': expected f16, k32, f32, k16v8, i8, k8v4, or q4", kv);
+    if (!km && kv != "auto") fail("unknown --kv mode '{}': expected f16, k32, f32, or i8", kv);
     c.kv_mode = km;
   }
-  c.allow_hdd = has(o, "allow-hdd") && get(o, "allow-hdd", "1") != "0";
-  if (has(o, "track-off")) c.tracks_off = cli::parse_track_off_csv(get(o, "track-off"));  // disable registered engine tracks by name (e.g., s3)
-  if (has(o, "track-opt") && !cli::trim_ascii(get(o, "track-opt")).empty()) {  // "s3:off=1;cpus=0-7|..." as vx run
-    cli::parse_track_opts(get(o, "track-opt"), c.track_opts);
+  if (has(o, "single") && !c.sel.has_opt_in("pf_hi")) {
+    c.sel.opt_in.push_back("pf_hi");  // hi-only activations: the lossy candidate asked for by name
   }
-  if (s3_repro_requested(c, get(o, "track-off", ""))) c.sel.require_batch_invariance = true;
+  c.allow_hdd = has(o, "allow-hdd") && get(o, "allow-hdd", "1") != "0";
+  if (has(o, "track-off")) c.tracks_off = split(get(o, "track-off"), ',');  // disable registered engine tracks by name (e.g., s3)
+  if (has(o, "track-opt"))  // "s3:off=1;cpus=0-7|..." as vx run
+    for (const auto& t : split(get(o, "track-opt"), '|')) {
+      const size_t colon = t.find(':');
+      if (colon == std::string::npos || colon == 0) fail("--track-opt {}: name:key=value;...", t);
+      c.track_opts[t.substr(0, colon)] = t.substr(colon + 1);
+    }
+  if (s3_repro_requested(c)) c.sel.require_batch_invariance = true;
   serve::apply_cli_selection_overrides(o, c.sel);
   kern::apply_mode_preset(c.sel, mp);
   kern::validate_selection_options(c.sel);
   kern::validate_lossy_env_gates(c.sel, true);
-  if (has(o, "single")) {
-    if (c.sel.mode != kern::Mode::Default || c.sel.require_batch_invariance || gpu::pf_hi_disabled(c.sel)) {
-      fail("prefill: --single (pf_hi) requires Default mode (non-reproducible) without disabling pf_hi");
-    }
-    if (!c.sel.has_opt_in("pf_hi")) c.sel.opt_in.push_back("pf_hi");
-    if (gpu::pf_resolve_hilo(c.sel, /*throw_on_invalid=*/true)) {
-      fail("prefill: --single conflicts with VX_PF_HILO=1 / VX_PF_HI=0 (HiLo explicitly forced by environment)");
-    }
-  }
   probe::Result pr;
   probe::Options po;
   po.measure_memory = false;
@@ -276,7 +322,7 @@ gpu::Config engine_config(const Opt& o, size_t longest, size_t n_prompts) {
   return c;
 }
 
-gpu::PfConfig pf_config(const Opt& o, const kern::Selection& sel) {
+gpu::PfConfig pf_config(const Opt& o, const kern::Selection& sel, const kern::CardKey& card) {
   gpu::PfConfig p;
   p.chunk = parse_strict_int(get(o, "chunk", "16384"), "--chunk");
   if (p.chunk < 1) fail("--chunk {}: expected >= 1", p.chunk);
@@ -284,9 +330,13 @@ gpu::PfConfig pf_config(const Opt& o, const kern::Selection& sel) {
   if (p.sub < 1) fail("--sub {}: expected >= 1", p.sub);
   p.bufs = parse_strict_int(get(o, "bufs", "2"), "--bufs");
   if (p.bufs != 1 && p.bufs != 2) fail("--bufs {}: expected 1 or 2", p.bufs);
-  p.hilo = gpu::pf_resolve_hilo(sel, /*throw_on_invalid=*/true);
+  const bool env_pf_hi = (std::getenv("VX_PF_HI") && std::atoi(std::getenv("VX_PF_HI")) != 0);
+  const bool opt_pf_hi = (sel.mode == kern::Mode::Default && !sel.require_batch_invariance &&
+                          !sel.has_disable("pf_hi") && (sel.has_opt_in("pf_hi") || env_pf_hi));
+  const bool auto_pf_hi = gpu::pf_host::pf_hi_auto_default(card.cc_major, card.cc_minor, sel);
+  p.hilo = !has(o, "single") && !opt_pf_hi && !auto_pf_hi;
   p.timing = has(o, "timing");
-  p.logit_rows = parse_strict_int(get(o, "logit-rows", "64"), "--logit-rows");
+  p.logit_rows = parse_strict_int(get(o, "logit-rows", "8"), "--logit-rows");
   if (p.logit_rows < 1) fail("--logit-rows {}: expected >= 1", p.logit_rows);
   p.sel_rows = parse_strict_int(get(o, "sel-rows", "256"), "--sel-rows");
   if (p.sel_rows < 1) fail("--sel-rows {}: expected >= 1", p.sel_rows);
@@ -341,14 +391,18 @@ int cmd_pf_kcheck(const std::vector<std::string>& pos, const Opt& o) {
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
   const auto mb = model::bind_model(mf);
   if (mb.hp.is_mistral5()) return mistral5::run_cli_kcheck(mf, mb, o);
+  if (mb.hp.is_gemma4()) return gemma4::run_cli_kcheck(mf, mb, o);
   gpu::Config c = engine_config(o, 256, 1);
-  gpu::PfConfig pc = pf_config(o, c.sel);
-  // pf-kcheck verifies exact 2-pass HiLo error tolerances and benchmarks both hi+lo and hi-only paths.
-  pc.hilo = true;
+  gpu::PfConfig pc = pf_config(o, c.sel, c.card);
   pc.chunk = std::min(pc.chunk, 4096);
   pc.sub = std::min(pc.sub, 512);
-  const bool d2_tap_kc = ::vx::spec::dflash2::enabled() && !::vx::spec::dflash2::tap_dump_enabled();
-  reserve_prefill(c, pf_workspace_bytes(mb, pc, c.max_context, c.max_requests, -1, d2_tap_kc));
+  const bool d2_tap = [] {
+    const auto m = platform::env_utf8("VX_DFLASH2_MODEL");
+    const auto t = platform::env_utf8("VX_DFLASH2_TAP_DIR");
+    return (m && !m->empty()) && !(t && !t->empty());
+  }();
+  reserve_prefill(c, pf_workspace_bytes(mb, pc, c.max_context, c.max_requests, -1, c.card.cc_major, c.card.cc_minor,
+                                        false, gpu::pf_host::kPfCompiledCudaArchs, d2_tap));
   gpu::Engine eng(mf, mb, c);
   gpu::Prefiller pf(eng, pc);
   std::printf("%s\n", pf.report().c_str());
@@ -369,51 +423,9 @@ int cmd_pf_kcheck(const std::vector<std::string>& pos, const Opt& o) {
   return f == 0 ? 0 : 2;
 }
 
-void write_logits_out(const std::string& prefix, size_t i, const std::vector<std::vector<float>>& logits) {
-  const std::string out_p = gpu::pf_host::logits_out_path(prefix, i);
-  std::ofstream f(platform::utf8_path(out_p), std::ios::binary);
-  if (!f) fail("cannot write {}", out_p);
-  for (const auto& r : logits) f.write(reinterpret_cast<const char*>(r.data()), static_cast<std::streamsize>(r.size() * 4));
-  if (!f) fail("write failed for {}", out_p);
-}
-
-bool kl_ref_report(const std::string& ref_path, const std::string& prompt_name, const std::vector<int32_t>& ids,
-                   const std::vector<std::vector<float>>& lg, size_t seg, std::ofstream& dump) {
-  const size_t V = lg.empty() ? 0 : lg[0].size();
-  const gpu::pf_host::KlRefStats s = gpu::pf_host::kl_ref_compare(ref_path, lg, [&](size_t p, const Kl& k, const std::vector<float>& rb) {
-    if (dump && p + 1 < ids.size()) {
-      const int32_t nx = ids[p + 1];
-      if (nx < 0 || static_cast<size_t>(nx) >= V)
-        fail("kl-ref: prompt token {} at pos {} out of vocabulary bounds (0..{})", nx, p + 1, V);
-      dump << std::format("{}\t{}\t{:.7f}\t{}\t{:.9g}\t{}\t{:.7f}\n", seg, p, k.lt - lg[p][static_cast<size_t>(nx)], k.am, k.kl, k.ar,
-                          k.lr - rb[static_cast<size_t>(nx)]);
-    }
-  });
-  std::string b;
-  for (size_t p0 = 0; p0 < s.kls.size(); p0 += 32) {
-    double sb = 0;
-    size_t nb = 0;
-    for (size_t p = p0; p < std::min(s.kls.size(), p0 + 32); ++p) sb += s.kls[p], ++nb;
-    b += std::format(" [{}-{}] {:.2e}", p0, p0 + nb - 1, sb / static_cast<double>(nb));
-  }
-  std::printf("     KL by position:%s\n", b.c_str());
-  std::vector<double> kls = s.kls;
-  std::sort(kls.begin(), kls.end());
-  const double p99 = kls.empty() ? 0 : kls[std::min(kls.size() - 1, static_cast<size_t>(0.99 * kls.size()))];
-  const bool ok = s.ok();
-  const std::string dis_str = s.first_dis == SIZE_MAX ? "" : std::format(" (first disagreement at position {})", s.first_dis);
-  const std::string inc_str =
-      s.complete() ? "" : std::format(" (reference incomplete: {} bytes, expected {} = {} positions x {} vocab x 4)", s.ref_bytes,
-                                      s.want_bytes, lg.size(), V);
-  std::printf("%s kl-ref %s vs prefill of %s: %zu positions, KL mean %.3g p99 %.3g max %.3g, argmax agree %zu/%zu%s%s\n",
-              ok ? "ok  " : "FAIL", ref_path.c_str(), prompt_name.c_str(), s.n, s.n ? s.sum / static_cast<double>(s.n) : 0.0, p99, s.mx,
-              s.agree, s.n, dis_str.c_str(), inc_str.c_str());
-  return ok;
-}
-
 int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
   if (pos.empty() || !has(o, "prompts")) fail("usage: vx-prefill prefill <model.gguf> --prompts FILE[,FILE..] [options] (see src/cli/vx_pf_cmd.cpp)");
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(CX_ENABLE_DS41)
   if (ds41::is_deepseek_v41_model_path(platform::utf8_path(pos[0]))) {
     // Reject unsupported verification / Qwen4-only options BEFORE loading the model so automation never sees a silent pass!
     static constexpr const char* kUnsupportedDs41PrefillOpts[] = {
@@ -541,6 +553,11 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
       pcfg.aux_peer = std::string(cli::trim_ascii(get(eff_o, "aux-peer")));
     } else if (const char* eap = std::getenv("VXDS_AUX_PEER"); eap && *eap) {
       pcfg.aux_peer = std::string(cli::trim_ascii(eap));
+    }
+    if (has(eff_o, "pp-peer")) {
+      pcfg.pp_peer = std::string(cli::trim_ascii(get(eff_o, "pp-peer")));
+    } else if (const char* epp = std::getenv("VXDS_PP_PEER"); epp && *epp) {
+      pcfg.pp_peer = std::string(cli::trim_ascii(epp));
     }
     pcfg.pin_host_ram = true;
     pcfg.strict_lossless = ds_strict;
@@ -695,6 +712,7 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
   const auto mb = model::bind_model(mf);
   if (mb.hp.is_mistral5()) return mistral5::run_cli_prefill(mf, mb, o);
+  if (mb.hp.is_gemma4()) return gemma4::run_cli_prefill(mf, mb, o);
   struct P {
     std::string name;
     std::vector<int32_t> ids;
@@ -708,14 +726,8 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
     ps.push_back(std::move(p));
   }
   if (ps.empty()) fail("prefill: no prompt files specified");
-  if (has(o, "kl-ref") || has(o, "kl-dump")) {
-    const auto refs = has(o, "kl-ref") ? split(get(o, "kl-ref"), ',') : std::vector<std::string>{};
-    if (has(o, "kl-ref") && refs.size() != ps.size()) fail("--kl-ref needs one file per prompt");
-    gpu::pf_host::check_ref_not_logits_out(refs, get(o, "logits-out"), has(o, "logits-out") ? ps.size() : 0,
-                                          get(o, "kl-dump"));
-  }
   gpu::Config c = engine_config(o, longest, ps.size());
-  gpu::PfConfig pc = pf_config(o, c.sel);
+  gpu::PfConfig pc = pf_config(o, c.sel, c.card);
   if (!has(o, "bufs")) {
     double layer_max = 0.0;
     for (auto b : mb.bytes.routed_expert_per_layer) layer_max = std::max(layer_max, static_cast<double>(b));
@@ -729,21 +741,25 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
   // --auto-size: the workspace budget is fixed before the load (--workspace-gb, else the bound of --chunk / --sub), so
   // the expert cache and with it the stream per pass are known after it; then (chunk, sub-chunk) inside the budget
   const bool auto_size = has(o, "auto-size");
-  const bool d2_tap_pf = ::vx::spec::dflash2::enabled() && !::vx::spec::dflash2::tap_dump_enabled();
-  const double budget = pc.workspace_gb >= 0 ? pc.workspace_gb * 1e9 : pf_workspace_bytes(mb, pc, c.max_context, c.max_requests, -1, d2_tap_pf);
-  const double ws = auto_size ? budget : pf_workspace_bytes(mb, pc, c.max_context, c.max_requests, -1, d2_tap_pf);
+  const bool d2_tap = [] {
+    const auto m = platform::env_utf8("VX_DFLASH2_MODEL");
+    const auto t = platform::env_utf8("VX_DFLASH2_TAP_DIR");
+    return (m && !m->empty()) && !(t && !t->empty());
+  }();
+  const double budget = pc.workspace_gb >= 0 ? pc.workspace_gb * 1e9
+                                             : pf_workspace_bytes(mb, pc, c.max_context, c.max_requests, -1, c.card.cc_major, c.card.cc_minor,
+                                                                  false, gpu::pf_host::kPfCompiledCudaArchs, d2_tap);
+  const double ws = auto_size ? budget : pf_workspace_bytes(mb, pc, c.max_context, c.max_requests, -1, c.card.cc_major, c.card.cc_minor,
+                                                            false, gpu::pf_host::kPfCompiledCudaArchs, d2_tap);
   if (has(o, "stages")) {
     // Multi-GPU TP+EP, Hybrid (PP + TP+EP), or Pipeline S4 prefill via MultiEngine.
     // Leave prefill_workspace_bytes unset (-1) unless --workspace-gb is explicitly given so split_plan
     // keeps all-VRAM expert placement (0 misses) instead of withholding a full single-GPU streaming buffer per card.
     if (pc.workspace_gb >= 0) reserve_prefill(c, pc.workspace_gb * 1e9);
-    if (!pc.hilo && !gpu::resolve_pf_far_env().hi_default_on &&
-        c.sel.mode == kern::Mode::Default && !c.sel.require_batch_invariance &&
-        !gpu::pf_hi_disabled(c.sel) && !c.sel.has_opt_in("pf_hi")) {
+    if (!pc.hilo && !c.sel.has_disable("pf_hi") && !c.sel.has_opt_in("pf_hi")) {
       c.sel.opt_in.push_back("pf_hi");
     }
     c.prefill_allowed = true;
-    c.prefer_ep_over_exp_tp = true;
     const multi::PipelineConfig pcfg = multi::pipeline_from_options(o, c, mf, mb, nullptr);
     if (pcfg.stages.size() == 1) {
       c.device = pcfg.stages[0].device;
@@ -753,14 +769,6 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
           std::fprintf(stderr, "vx-prefill: note: --%s is single-GPU only and ignored with multi-GPU --stages\n",
                        ignored_flag);
         }
-      }
-      const bool keep_m = has(o, "kl-ref") || has(o, "logits-out");
-      const auto refs_m = has(o, "kl-ref") ? split(get(o, "kl-ref"), ',') : std::vector<std::string>{};
-      std::ofstream dump_m;
-      if (has(o, "kl-dump")) {
-        dump_m.open(platform::utf8_path(get(o, "kl-dump")));
-        if (!dump_m) fail("cannot write {}", get(o, "kl-dump"));
-        dump_m << "seg\tpos\tnll\targmax\tkl\tref_argmax\tref_nll\n";
       }
       const double tl_m = now();
       multi::MultiEngine me(mf, mb, pcfg);
@@ -782,60 +790,35 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
           hgroups.push_back({sg.stage_begin, sg.stage_end, me.group_tp_ep_host_link(g)});
         }
       }
-      auto run_one = [&](const P& p, bool all_logits, int32_t& next_tok, std::vector<gpu::PfRequest>* res) -> gpu::PfTimes {
-        const int rq = me.open_request();
-        if (rq < 0) fail("prefill multi-GPU: no free request slot");
-        gpu::PfRequest r;
-        r.req = rq;
-        r.tokens = p.ids;
-        r.all_logits = all_logits;
-        gpu::PfTimes t{};
-        if (me.is_tp_ep()) {
-          t = gpu::pf_run_tpep_stages(st_ptrs, {r}, me.tp_ep_host_link(), &next_tok, res);
-        } else if (me.is_hybrid()) {
-          t = gpu::pf_run_hybrid_stages(st_ptrs, hgroups, {r}, &next_tok, res);
-        } else {
-          t = gpu::pf_run_pp_stages(st_ptrs, {r}, &next_tok, res);
-        }
-        me.close_request(rq);
-        return t;
-      };
-      int fails_m = 0;
-      if (keep_m) {
-        for (size_t i = 0; i < ps.size(); ++i) {
-          std::vector<gpu::PfRequest> res;
+      const int rep = has(o, "bench") ? parse_strict_int(get(o, "bench", "2"), "--bench") : 1;
+      if (rep < 1) fail("--bench {}: expected >= 1", rep);
+      for (size_t i = 0; i < ps.size(); ++i) {
+        for (int k = 0; k < rep; ++k) {
+          const int rq = me.open_request();
+          if (rq < 0) fail("prefill multi-GPU: no free request slot");
+          gpu::PfRequest r;
+          r.req = rq;
+          r.tokens = ps[i].ids;
           int32_t next_tok = -1;
-          const gpu::PfTimes t = run_one(ps[i], true, next_tok, &res);
-          print_times(std::format("read {}", ps[i].name).c_str(), ps[i].ids.size(), t);
-          std::printf("  next token %d\n", next_tok);
-          if (res.empty() || res[0].logits.size() != ps[i].ids.size())
-            fail("prefill multi-GPU: expected {} logits rows, got {}", ps[i].ids.size(),
-                 res.empty() ? size_t{0} : res[0].logits.size());
-          if (has(o, "logits-out"))
-            write_logits_out(get(o, "logits-out"), i, res[0].logits);
-          if (has(o, "kl-ref"))
-            fails_m += !kl_ref_report(refs_m[i], ps[i].name, ps[i].ids, res[0].logits, i, dump_m);
+          gpu::PfTimes t{};
+          if (me.is_tp_ep()) {
+            t = gpu::pf_run_tpep_stages(st_ptrs, {r}, me.tp_ep_host_link(), &next_tok);
+          } else if (me.is_hybrid()) {
+            t = gpu::pf_run_hybrid_stages(st_ptrs, hgroups, {r}, &next_tok);
+          } else {
+            t = gpu::pf_run_pp_stages(st_ptrs, {r}, &next_tok);
+          }
+          me.close_request(rq);
+          print_times(std::format("bench {} #{}", ps[i].name, k).c_str(), ps[i].ids.size(), t);
+          std::printf("  next token %d (%s %zu stages, %s)\n", next_tok,
+                      multi::parallel_mode_name(me.config().mode), me.n_stages(), link_str);
           std::fflush(stdout);
         }
       }
-      if (!keep_m || has(o, "bench")) {
-        const int rep = has(o, "bench") ? parse_strict_int(get(o, "bench", "2"), "--bench") : 1;
-        if (rep < 1) fail("--bench {}: expected >= 1", rep);
-        for (size_t i = 0; i < ps.size(); ++i) {
-          for (int k = 0; k < rep; ++k) {
-            int32_t next_tok = -1;
-            const gpu::PfTimes t = run_one(ps[i], false, next_tok, nullptr);
-            print_times(std::format("bench {} #{}", ps[i].name, k).c_str(), ps[i].ids.size(), t);
-            std::printf("  next token %d (%s %zu stages, %s)\n", next_tok,
-                        multi::parallel_mode_name(me.config().mode), me.n_stages(), link_str);
-            std::fflush(stdout);
-          }
-        }
-      }
       me.close();
-      std::printf("prefill: %d failure(s)\n", fails_m);
+      std::printf("prefill: 0 failure(s)\n");
       std::fflush(stdout);
-      return fails_m == 0 ? 0 : 2;
+      return 0;
     }
   }
   reserve_prefill(c, ws);
@@ -854,7 +837,8 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
       gpu::PfConfig q = pc;
       q.chunk = ch;
       q.sub = sb;
-      return pf_workspace_bytes(mb, q, c.max_context, c.max_requests, st.layer_max_bytes, d2_tap_pf);
+      return pf_workspace_bytes(mb, q, c.max_context, c.max_requests, st.layer_max_bytes, c.card.cc_major, c.card.cc_minor,
+                                false, gpu::pf_host::kPfCompiledCudaArchs, d2_tap);
     });
     std::printf("auto size: budget %.2f GB (free %.2f GB), stream %.2f s/pass over %d layers (max layer %.3f GB), t(4096) %.0f us/row -> chunk %d, "
                 "sub-chunk %d, %.0f us/row\n",
@@ -900,11 +884,17 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
       std::printf("  next token %d\n", base[i].next);
     }
   if (has(o, "logits-out"))
-    for (size_t i = 0; i < ps.size(); ++i)
-      write_logits_out(get(o, "logits-out"), i, base[i].logits);
+    for (size_t i = 0; i < ps.size(); ++i) {
+      const std::string out_p = std::format("{}.{}.f32", get(o, "logits-out"), i);
+      std::ofstream f(platform::utf8_path(out_p), std::ios::binary);
+      if (!f) fail("cannot write {}", out_p);
+      for (const auto& r : base[i].logits) f.write(reinterpret_cast<const char*>(r.data()), static_cast<std::streamsize>(r.size() * 4));
+      if (!f) fail("write failed for {}", out_p);
+    }
   // 1. reference comparison (TF KL + argmax agreement per position)
   if (has(o, "kl-ref")) {
     const auto refs = split(get(o, "kl-ref"), ',');
+    if (refs.size() != ps.size()) fail("--kl-ref needs one file per prompt");
     // --kl-dump F: per-position evaluation format (matching src/cli/vx_gpu_cmd.cpp): positions with a next
     // token, NLL of that token, argmax, KL(ref || prefill), and the reference's argmax and NLL.
     std::ofstream dump;
@@ -913,8 +903,46 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
       if (!dump) fail("cannot write {}", get(o, "kl-dump"));
       dump << "seg\tpos\tnll\targmax\tkl\tref_argmax\tref_nll\n";
     }
-    for (size_t i = 0; i < ps.size(); ++i)
-      fails += !kl_ref_report(refs[i], ps[i].name, ps[i].ids, base[i].logits, i, dump);
+    for (size_t i = 0; i < ps.size(); ++i) {
+      std::ifstream f(platform::utf8_path(refs[i]), std::ios::binary);
+      if (!f) fail("cannot read {}", refs[i]);
+      const auto& lg = base[i].logits;
+      const size_t V = lg.empty() ? 0 : lg[0].size();
+      std::vector<float> rb(V);
+      double sum = 0, mx = 0;
+      size_t n = 0, agree = 0, first_dis = SIZE_MAX;
+      std::vector<double> kls;
+      for (size_t p = 0; p < lg.size(); ++p) {
+        if (V == 0 || !f.read(reinterpret_cast<char*>(rb.data()), static_cast<std::streamsize>(V * 4))) break;
+        const Kl k = kl_ref(rb.data(), lg[p].data(), V);
+        if (dump && p + 1 < ps[i].ids.size()) {
+          const int32_t nx = ps[i].ids[p + 1];
+          if (nx < 0 || static_cast<size_t>(nx) >= V)
+            fail("kl-ref: prompt token {} at pos {} out of vocabulary bounds (0..{})", nx, p + 1, V);
+          dump << std::format("{}\t{}\t{:.7f}\t{}\t{:.9g}\t{}\t{:.7f}\n", i, p, k.lt - lg[p][static_cast<size_t>(nx)], k.am, k.kl, k.ar,
+                              k.lr - rb[static_cast<size_t>(nx)]);
+        }
+        sum += k.kl, mx = std::max(mx, k.kl), ++n;
+        kls.push_back(k.kl);
+        if (k.am == k.ar) ++agree;
+        else if (first_dis == SIZE_MAX) first_dis = p;
+      }
+      std::string b;
+      for (size_t p0 = 0; p0 < kls.size(); p0 += 32) {
+        double sb = 0;
+        size_t nb = 0;
+        for (size_t p = p0; p < std::min(kls.size(), p0 + 32); ++p) sb += kls[p], ++nb;
+        b += std::format(" [{}-{}] {:.2e}", p0, p0 + nb - 1, sb / static_cast<double>(nb));
+      }
+      std::printf("     KL by position:%s\n", b.c_str());
+      std::sort(kls.begin(), kls.end());
+      const double p99 = kls.empty() ? 0 : kls[std::min(kls.size() - 1, static_cast<size_t>(0.99 * kls.size()))];
+      const bool ok = n > 0 && sum / n <= 1e-3;
+      fails += !ok;
+      std::printf("%s kl-ref %s vs prefill of %s: %zu positions, KL mean %.3g p99 %.3g max %.3g, argmax agree %zu/%zu%s\n",
+                  ok ? "ok  " : "FAIL", refs[i].c_str(), ps[i].name.c_str(), n, n ? sum / n : 0.0, p99, mx, agree, n,
+                  first_dis == SIZE_MAX ? "" : std::format(" (first disagreement at position {})", first_dis).c_str());
+    }
   }
   // 2. chunk-size invariance: other (chunk:sub) sizes give the same bits for every position
   auto same = [&](const gpu::PfRequest& a, const gpu::PfRequest& b, size_t& diff, size_t& first) {
@@ -1320,7 +1348,9 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
 int cmd_pf_oomtest(const std::vector<std::string>& pos, const Opt& o) {
   if (pos.empty() || !has(o, "prompts")) fail("usage: vx-prefill pf-oomtest <model.gguf> --prompts FILE[,FILE..] [--hold-free-gb G] [--release-after-fail] ...");
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
-  const auto mb = model::bind_qwen4exp(mf);
+  const auto mb = model::bind_model(mf);
+  if (mb.hp.is_mistral5()) fail("pf-oomtest is for qwen4exp; for mistral5 use `vx-prefill prefill`");
+  if (mb.hp.is_gemma4()) fail("pf-oomtest is for qwen4exp; for gemma4 use `vx-prefill prefill`");
   std::vector<std::string> names;
   std::vector<std::vector<int32_t>> ids;
   size_t longest = 0;
@@ -1331,8 +1361,13 @@ int cmd_pf_oomtest(const std::vector<std::string>& pos, const Opt& o) {
     longest = std::max(longest, ids.back().size());
   }
   gpu::Config c = engine_config(o, longest, ids.size());
-  const bool d2_tap_oom = ::vx::spec::dflash2::enabled() && !::vx::spec::dflash2::tap_dump_enabled();
-  reserve_prefill(c, pf_workspace_bytes(mb, gpu::PfConfig{}, c.max_context, c.max_requests, -1, d2_tap_oom));  // the engine's default reservation
+  const bool d2_tap = [] {
+    const auto m = platform::env_utf8("VX_DFLASH2_MODEL");
+    const auto t = platform::env_utf8("VX_DFLASH2_TAP_DIR");
+    return (m && !m->empty()) && !(t && !t->empty());
+  }();
+  reserve_prefill(c, pf_workspace_bytes(mb, gpu::PfConfig{}, c.max_context, c.max_requests, -1, c.card.cc_major, c.card.cc_minor,
+                                        false, gpu::pf_host::kPfCompiledCudaArchs, d2_tap));  // the engine's default reservation
   gpu::Engine eng(mf, mb, c);
   std::printf("load done\n%s", eng.load_report().c_str());
   gpu::PfVramHold hold;

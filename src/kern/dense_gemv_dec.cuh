@@ -23,12 +23,14 @@
 // get_int_from_table_16 (ggml-cuda vecdotq.cuh, MIT) - rewritten here (selector bit 3 handled by a third PRMT);
 // the 0x4B000000 exact int -> float trick (IEEE-754 2^23 + byte bias). Formulas: ggml dequantize_row_*.
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
+#include <type_traits>
 
 #include "core/error.h"
 #include "kern/fitq_kernels.cuh"
-#include "kern/gemv.cuh"
 #include "kern/vtq_kernels.cuh"
+#include "kern/gemv.cuh"
 
 namespace vx::kern::dense {
 
@@ -149,44 +151,6 @@ template <> struct Dec<T_Q8_0> {
     const uint32_t v = (g ? r.q.y : r.q.x) ^ 0x80808080u;
 #pragma unroll
     for (int k = 0; k < 4; ++k) w[k] = __fmul_rn(u8f_minus<128>(v, k), s.d);  // ggml: x * d
-  }
-};
-
-// Q8S (runtime-only 16B-aligned split-Q8_0 VRAM layout, 0 B extra vs Q8_0, bit-exact weights):
-// 272-byte super-blocks of 256 elements = [256B int8 qs][16B 8xfp16 d]. Step = 1 super-block (256 cols = 272 B).
-// Each lane reads 8 consecutive int8 weights of one 32-element block with ONE aligned LDG.E.64 (uint2);
-// only lanes 0..3 load the 16B of fp16 scales (zero redundant scale loads) and __shfl_sync broadcasts them.
-// Zero register spills across T = 1..8 (40..76 regs) -> 892 GB/s (99.2% V100 peak) on large dense projections.
-template <> struct Dec<T_Q8S> {
-  static constexpr int E = 8, SC = 256, STEP_BYTES = 272, G = 2;
-  struct Lane {
-    int q_off, d_off, d_src;
-    bool d_load, d_hi;
-    int col[G];
-  };
-  struct Raw { uint2 q; uint32_t d_raw; };
-  struct Sc { float d; };
-  static __device__ __forceinline__ Lane lane_init(int lane) {
-    const int c = lane * 8;
-    return {lane * 8,
-            256 + (lane & 3) * 4,
-            lane >> 3,
-            lane < 4,
-            (lane & 4) != 0,
-            {c, c + 4}};
-  }
-  static __device__ __forceinline__ void load(const uint8_t* p, const Lane& L, Raw& r) {
-    r.q = wld(reinterpret_cast<const uint2*>(p + L.q_off));
-    r.d_raw = L.d_load ? wld(reinterpret_cast<const uint32_t*>(p + L.d_off)) : 0u;
-  }
-  static __device__ __forceinline__ void scales(const Raw& r, const Lane& L, Sc& s) {
-    const uint32_t pair = __shfl_sync(0xffffffffu, r.d_raw, L.d_src);
-    s.d = f16f(L.d_hi ? (pair >> 16) : (pair & 0xffffu));
-  }
-  static __device__ __forceinline__ void dec4(const Raw& r, const Sc& s, const Lane&, int g, float (&w)[4]) {
-    const uint32_t v = (g ? r.q.y : r.q.x) ^ 0x80808080u;
-#pragma unroll
-    for (int k = 0; k < 4; ++k) w[k] = __fmul_rn(u8f_minus<128>(v, k), s.d);
   }
 };
 
@@ -755,7 +719,7 @@ template <> struct Dec<T_IQ3_S> {
 
 template <int F> struct WideOk { static constexpr bool value = false; };
 #define VX_DENSE_WIDE(F) template <> struct WideOk<F> { static constexpr bool value = true; };
-VX_DENSE_WIDE(T_BF16) VX_DENSE_WIDE(T_F16) VX_DENSE_WIDE(T_F32) VX_DENSE_WIDE(T_Q8_0) VX_DENSE_WIDE(T_Q8S) VX_DENSE_WIDE(T_Q4_K) VX_DENSE_WIDE(T_Q5_K) VX_DENSE_WIDE(T_Q6_K)
+VX_DENSE_WIDE(T_BF16) VX_DENSE_WIDE(T_F16) VX_DENSE_WIDE(T_F32) VX_DENSE_WIDE(T_Q8_0) VX_DENSE_WIDE(T_Q4_K) VX_DENSE_WIDE(T_Q5_K) VX_DENSE_WIDE(T_Q6_K)
 VX_DENSE_WIDE(T_IQ4_XS) VX_DENSE_WIDE(T_IQ3_XXS) VX_DENSE_WIDE(T_IQ3_S) VX_DENSE_WIDE(T_MXFP4) VX_DENSE_WIDE(T_NVFP4) VX_DENSE_WIDE(T_NVFP3)
 #undef VX_DENSE_WIDE
 
@@ -785,7 +749,7 @@ struct EpInject {
     for (int k = 0; k < kEpHC; ++k) hp[k * H] = hv[k] + y * iv[k];
   }
 };
-// R=1 fused inject + next-HC hyp4s & ss4 pre-reduction (eliminates HcFfn hc_ss4_hyp4s launch).
+// Ampere R=1 fused inject + next-HC hyp4s & ss4 pre-reduction (eliminates HcFfn hc_ss4_hyp4s_ampere_kernel launch).
 struct EpInjectSs4 {
   float* hyper;
   const float* inj;
@@ -837,6 +801,72 @@ struct EpCombine {
     y += sg[t] * shared;
 #pragma unroll
     for (int k = 0; k < kEpHC; ++k) hp[k * H] = hv[k] + y * iv[k];
+  }
+  // Zero-stack compact combine for register-constrained wide/TC2 kernels (eliminates stack frames on sm_86).
+  __device__ __forceinline__ void store_compact(const GemvArgs& a, int s, int lo, int t, float v) const {
+    const float shared = epilogue(a.seg[s].epi, v);
+    float y = 0.f;
+    const int base = t * n_used;
+#pragma unroll 1
+    for (int k = 0; k < n_used; ++k) {
+      const int idx = base + k;
+      y += __ldg(wts + idx) * __ldg(dbuf + static_cast<int64_t>(idx) * H + lo);
+    }
+    y += __ldg(sg + t) * shared;
+    float* hp = hyper + static_cast<int64_t>(t) * HCH + lo;
+#pragma unroll
+    for (int k = 0; k < kEpHC; ++k) {
+      hp[k * H] = hp[k * H] + y * __ldg(inj + t * kEpHC + k);
+    }
+  }
+};
+
+template <class EP>
+__device__ __forceinline__ void ep_store_compact(const EP& ep, const GemvArgs& a, int s, int lo, int t, float v) {
+  if constexpr (std::is_same_v<EP, EpCombine>) {
+    ep.store_compact(a, s, lo, t, v);
+  } else {
+    ep.store(a, s, lo, t, v);
+  }
+}
+
+// Release-ordered LL8 packet write (payload word first, then system-scope release sequence tag).
+__device__ __forceinline__ void ep_st_ll8_pkt(uint2* p, uint2 v) {
+  uint32_t* u = reinterpret_cast<uint32_t*>(p);
+  asm volatile("st.global.u32 [%0], %1;" ::"l"(u), "r"(v.x) : "memory");
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(u + 1), "r"(v.y) : "memory");
+#else
+  asm volatile("membar.sys;\n\tst.volatile.global.u32 [%0], %1;" ::"l"(u + 1), "r"(v.y) : "memory");
+#endif
+}
+
+// Direct-PUSH LL16-F16 epilogue: packs clamped FP16 + seq directly into peers' LL8/LL16 rings
+// from the GEMV epilogue (zero ybuf HBM write, zero __threadfence_system(), bit-symmetric FP16 across ranks).
+struct EpDirectPushLL16 {
+  uint2* const* peer_ll8;    // device pointer to TpEpView::peer_ll8[0]
+  const uint32_t* host_flag; // device pointer to &TpEpView::host (if !=0, write only self slot)
+  int rank, world, H, sync_id;
+  size_t stride_u2;
+  __device__ __forceinline__ void store(const GemvArgs& a, int s, int lo, int t, float v) const {
+    const float val = epilogue(a.seg[s].epi, v);
+    const float vc = isfinite(val) ? fminf(65504.0f, fmaxf(-65504.0f, val)) : 0.0f;
+    const uint32_t h16 = static_cast<uint32_t>(__half_as_ushort(__float2half_rn(vc)));
+    const uint32_t ep = a.hdr ? a.hdr->epoch : 0u;
+    const uint32_t seq = ((ep & 0x3fffffu) << 10) | static_cast<uint32_t>((sync_id + 1) & 0x3ff);
+    const int slot = sync_id & 3;
+    const size_t off = (static_cast<size_t>(slot) * static_cast<size_t>(world) + static_cast<size_t>(rank)) * stride_u2 +
+                       static_cast<size_t>(t) * static_cast<size_t>(H) + static_cast<size_t>(lo);
+    const uint2 pkt = make_uint2(h16, seq);
+    if (host_flag && *host_flag != 0u) {
+      uint2* dst = peer_ll8[rank];
+      if (dst) ep_st_ll8_pkt(dst + off, pkt);
+    } else {
+      for (int p = 0; p < world; ++p) {
+        uint2* dst = peer_ll8[p];
+        if (dst) ep_st_ll8_pkt(dst + off, pkt);
+      }
+    }
   }
 };
 
@@ -1008,6 +1038,28 @@ template <> struct Unit<T_GGML_NVFP4> {
     const uint8_t* b = row + 36 * (u >> 1);
     const int half = u & 1;
     const uint32_t sw = ld16_al2(b + 2 * half);
+#if VX_ARCH_HAS_HW_FP4_CVT
+    const uint32_t sc_h2_u = ::vx::gpu::cvt_ue4m3x2_to_f16x2_u32(static_cast<uint16_t>(sw));
+    const float2 sc2 = __half22float2(*reinterpret_cast<const __half2*>(&sc_h2_u));
+    const float sc[2] = {sc2.x, sc2.y};
+#pragma unroll
+    for (int sub = 0; sub < 2; ++sub) {
+      const float s_val = sc[sub];
+      const uint2 q2 = ld8_unal(b + 4 + 16 * half + 8 * sub);
+      const uint32_t qw[2] = {q2.x, q2.y};
+#pragma unroll
+      for (int k = 0; k < 2; ++k) {
+        const uint32_t w4 = qw[k];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const uint32_t h2_u = ::vx::gpu::cvt_e2m1x2_to_f16x2_u32(static_cast<uint8_t>((w4 >> (8 * j)) & 0xffu));
+          const float2 fv = __half22float2(*reinterpret_cast<const __half2*>(&h2_u));
+          w[16 * sub + 4 * k + j] = __fmul_rn(s_val, fv.x);
+          w[16 * sub + 8 + 4 * k + j] = __fmul_rn(s_val, fv.y);
+        }
+      }
+    }
+#else
     const float sc[2] = {quant::nvfp::ue4m3_to_f32_half(static_cast<uint8_t>(sw & 0xffu)),
                          quant::nvfp::ue4m3_to_f32_half(static_cast<uint8_t>(sw >> 8))};
     const Iq4Table t = nvfp4_table();
@@ -1026,6 +1078,7 @@ template <> struct Unit<T_GGML_NVFP4> {
         }
       }
     }
+#endif
   }
 };
 template <> struct Unit<T_Q1_0> {
@@ -1183,11 +1236,26 @@ inline Shape gemv2_shape(int ncols, int total_rows, int T) {
   if constexpr (WideOk<F>::value) {
     if (ncols % Dec<F>::SC == 0) {
       const int steps = ncols / Dec<F>::SC;
+#if defined(CX_ARCH_PACK_AMPERE)
+      // Ampere 108-SM GA100 occupancy & MLP targeting:
+      // For Q8_0 with M>=2048 at R<=2, RW=2 doubles per-warp memory-level parallelism and reuses float4 x across 2 rows
+      // (raising Q8_0 effective HBM BW from ~500-630 GB/s toward ~1200+ GB/s on A100, controlled by VX_GEMV_R1_RW2).
+      static const bool q8_r1_rw2 = [] {
+        const char* e = std::getenv("VX_GEMV_R1_RW2");
+        return !(e && e[0] == '0');
+      }();
+      s.rw = T >= 4 ? 2 : (total_rows >= 12288 ? 2 : ((F == T_Q8_0 && q8_r1_rw2 && total_rows >= 2048) ? 2 : 1));
+      const long warps1 = total_rows;  // independent of R bucket so KS fixes the summation order
+      const int max_ks = (total_rows >= 1024 && steps >= 4) ? (steps / 2) : steps;
+      s.ks = 1;
+      while (s.ks < 8 && s.ks * 2 <= max_ks && warps1 * s.ks < 6144) s.ks *= 2;
+#else
       s.rw = T >= 8 ? 2 : (T >= 4 ? 2 : (total_rows >= 4096 ? 2 : 1));
       // enough warps to fill 80 SMs x ~24 resident warps: split the steps when the matrix has few rows
       const long warps1 = total_rows;  // independent of R bucket so KS fixes the summation order
       s.ks = 1;
       while (s.ks < 8 && s.ks * 2 <= steps && warps1 * s.ks < 2048) s.ks *= 2;
+#endif
       if (g_sweep_rw) s.rw = g_sweep_rw;
       if (g_sweep_ks) s.ks = g_sweep_ks;
       const int rows_per_block = (8 / s.ks) * s.rw;
@@ -1197,18 +1265,21 @@ inline Shape gemv2_shape(int ncols, int total_rows, int T) {
     }
   }
   s.wide = false;
-  if constexpr (F == T_Q8S) {
-    return s;
-  } else {
   constexpr int uc = Unit<F>::UC;
   const int units = ncols / uc;
-  s.lpr = 1;  // avoid SM under-fill when units is not power-of-2 (e.g. K=640 Q8_0: units=20 -> LPR=32, batch-invariant)
+  s.lpr = 1;  // lanes per row
+#if defined(CX_ARCH_PACK_AMPERE)
+  // On 108-SM Ampere: at T<=4, avoid under-filling SMs when units is not power-of-2 (K=640 Q8_0: units=20 -> LPR=32
+  // cuts R=1 shared down 13.6->6.87us, 2.0x!). At T>=8, exact divisibility avoids wasting 12/32 lanes across 8-16 rows.
   for (int l : {32, 16, 8, 4, 2})
-    if (units >= (l * 5) / 8 || (units % l == 0)) { s.lpr = l; break; }
+    if ((T <= 4 && units >= (l * 5) / 8) || (units % l == 0)) { s.lpr = l; break; }
+#else
+  for (int l : {32, 16, 8, 4, 2})
+    if (units % l == 0) { s.lpr = l; break; }
+#endif
   const int rows_per_block = 8 * (32 / s.lpr);
   s.blocks = (total_rows + rows_per_block - 1) / rows_per_block;
   return s;
-  }
 }
 
 int& gemv2_disable_sm61_dp4a_tls();
@@ -1231,6 +1302,206 @@ inline int gemv2_sm61_dp4a_flag() {
   return flag;
 }
 
+#if defined(CX_ARCH_PACK_AMPERE)
+// =================================================================================================
+// Ampere v4 128-bit cp.async.cg.16B + 2-Limb __dp4a Q8_0 R=1 GEMV Fast Path:
+//   - Replaces 4x scalar 32-bit LDG + 32x u8f_minus FP32 unpack per 8 weights with:
+//     * 100% coalesced 128-bit cp.async.cg.16B double-buffered warp loads (272B = 17 x uint4)
+//     * In-warp 2-limb Q8_1 activation quant (~4e-6 RMS exactness) hidden behind cp.async
+//     * 4x __dp4a per 8 weights across RW in {2, 4} rows/warp (128T/CTA, 8+ CTAs/SM, 0 spill)
+//   - Strictly Default non-invariant mode (dp4a != 0, controlled by VX_AMPERE_Q8_R1_DP4A default 1).
+// =================================================================================================
+__device__ __forceinline__ int32_t q8_r1_pack4_i8(float a0, float a1, float a2, float a3, float id) {
+  const uint32_t b0 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(max(-127, min(127, __float2int_rn(a0 * id))))));
+  const uint32_t b1 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(max(-127, min(127, __float2int_rn(a1 * id))))));
+  const uint32_t b2 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(max(-127, min(127, __float2int_rn(a2 * id))))));
+  const uint32_t b3 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(max(-127, min(127, __float2int_rn(a3 * id))))));
+  return static_cast<int32_t>(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+}
+
+__device__ __forceinline__ void q8_r1_quant8_2limb_4lane(
+    float4 xv0, float4 xv1, int32_t& xq1_0, int32_t& xq1_1, float& d1,
+    int32_t& xq2_0, int32_t& xq2_1, float& d2) {
+  // Per-lane 8-element 2-limb INT8 quantization (0 shuffles, ~2-3x tighter rel-L2 than 32-elem block!).
+  const float am1 = fmaxf(fmaxf(fmaxf(fabsf(xv0.x), fabsf(xv0.y)), fmaxf(fabsf(xv0.z), fabsf(xv0.w))),
+                          fmaxf(fmaxf(fabsf(xv1.x), fabsf(xv1.y)), fmaxf(fabsf(xv1.z), fabsf(xv1.w))));
+  d1 = am1 * (1.0f / 127.0f);
+  const float id1 = (am1 > 0.f) ? (127.0f / am1) : 0.f;
+  const int q1_0 = max(-127, min(127, __float2int_rn(xv0.x * id1)));
+  const int q1_1 = max(-127, min(127, __float2int_rn(xv0.y * id1)));
+  const int q1_2 = max(-127, min(127, __float2int_rn(xv0.z * id1)));
+  const int q1_3 = max(-127, min(127, __float2int_rn(xv0.w * id1)));
+  const int q1_4 = max(-127, min(127, __float2int_rn(xv1.x * id1)));
+  const int q1_5 = max(-127, min(127, __float2int_rn(xv1.y * id1)));
+  const int q1_6 = max(-127, min(127, __float2int_rn(xv1.z * id1)));
+  const int q1_7 = max(-127, min(127, __float2int_rn(xv1.w * id1)));
+  xq1_0 = static_cast<int32_t>(
+      static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q1_0))) |
+      (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q1_1))) << 8) |
+      (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q1_2))) << 16) |
+      (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q1_3))) << 24));
+  xq1_1 = static_cast<int32_t>(
+      static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q1_4))) |
+      (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q1_5))) << 8) |
+      (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q1_6))) << 16) |
+      (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q1_7))) << 24));
+  const float r0 = xv0.x - static_cast<float>(q1_0) * d1;
+  const float r1 = xv0.y - static_cast<float>(q1_1) * d1;
+  const float r2 = xv0.z - static_cast<float>(q1_2) * d1;
+  const float r3 = xv0.w - static_cast<float>(q1_3) * d1;
+  const float r4 = xv1.x - static_cast<float>(q1_4) * d1;
+  const float r5 = xv1.y - static_cast<float>(q1_5) * d1;
+  const float r6 = xv1.z - static_cast<float>(q1_6) * d1;
+  const float r7 = xv1.w - static_cast<float>(q1_7) * d1;
+  const float am2 = fmaxf(fmaxf(fmaxf(fabsf(r0), fabsf(r1)), fmaxf(fabsf(r2), fabsf(r3))),
+                          fmaxf(fmaxf(fabsf(r4), fabsf(r5)), fmaxf(fabsf(r6), fabsf(r7))));
+  d2 = am2 * (1.0f / 127.0f);
+  const float id2 = (am2 > 0.f) ? (127.0f / am2) : 0.f;
+  xq2_0 = q8_r1_pack4_i8(r0, r1, r2, r3, id2);
+  xq2_1 = q8_r1_pack4_i8(r4, r5, r6, r7, id2);
+}
+
+template <int RW, int KS, class EP>
+__device__ __forceinline__ void q8_r1_dp4a_body(const GemvArgs& a, const EP& ep, int virtual_block, int virtual_grid) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  static_assert(RW == 2 || RW == 4);
+  static_assert(KS == 1 || KS == 2 || KS == 4);
+  constexpr int RG = 4 / KS;
+  __shared__ __align__(16) uint4 sm_w[2][4][RW][18];
+  __shared__ float part[KS > 1 ? RG * KS * RW : 1];
+  const int n = active_rows(a.hdr, a.rows, 1);
+  if (n <= 0) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31, warp = tid >> 5;
+  const int ks = warp % KS, rg = warp / KS;
+  const int b = lane >> 2, pp = lane & 3;
+  const int od = 34 * b;
+  const int oq = 34 * b + 2 + 8 * pp;
+  const int oq_al = oq & ~3;
+  const uint32_t oq_sh = (oq & 2) ? 16u : 0u;
+  const int col0 = 32 * b + 8 * pp;
+  const int pair_r = lane >> 4;
+  const int u16 = lane & 15;
+  const int nblk = (a.total_rows + RG * RW - 1) / (RG * RW);
+  const int nsteps = a.ncols >> 8;
+
+  for (int bg = virtual_block; bg < nblk; bg += virtual_grid) {
+    const int o0 = (bg * RG + rg) * RW;
+    const uint8_t* wrow[RW];
+#pragma unroll
+    for (int i = 0; i < RW; ++i) {
+      int s, lo;
+      seg_of(a, min(o0 + i, a.total_rows - 1), s, lo);
+      wrow[i] = a.seg[s].w + static_cast<int64_t>(lo) * a.seg[s].row_bytes;
+    }
+    auto issue_step = [&](int stage, int st) {
+      const size_t step_off = static_cast<size_t>(st) * 272ull;
+#pragma unroll
+      for (int p = 0; p < RW / 2; ++p) {
+        const int r_i = p * 2 + pair_r;
+        const uint8_t* src = wrow[r_i] + step_off;
+        const uint32_t dst_u = static_cast<uint32_t>(__cvta_generic_to_shared(&sm_w[stage][warp][r_i][u16]));
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(dst_u), "l"(src + u16 * 16));
+        if (u16 == 0) {
+          const uint32_t dst_t = static_cast<uint32_t>(__cvta_generic_to_shared(&sm_w[stage][warp][r_i][16]));
+          asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(dst_t), "l"(src + 256));
+        }
+      }
+      asm volatile("cp.async.commit_group;\n" ::: "memory");
+    };
+
+    float acc[RW];
+#pragma unroll
+    for (int i = 0; i < RW; ++i) acc[i] = 0.f;
+
+    if (ks < nsteps) issue_step(0, ks);
+    int iter = 0;
+    for (int st = ks; st < nsteps; st += KS, ++iter) {
+      const int cur = iter & 1;
+      const int nxt = cur ^ 1;
+      const bool has_nxt = (st + KS < nsteps);
+      if (has_nxt) issue_step(nxt, st + KS);
+
+      const float4 xv0 = __ldg(reinterpret_cast<const float4*>(a.x + st * 256 + col0));
+      const float4 xv1 = __ldg(reinterpret_cast<const float4*>(a.x + st * 256 + col0 + 4));
+      int32_t xq1_0, xq1_1, xq2_0, xq2_1;
+      float d1, d2;
+      q8_r1_quant8_2limb_4lane(xv0, xv1, xq1_0, xq1_1, d1, xq2_0, xq2_1, d2);
+
+      if (has_nxt) {
+        asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+      } else {
+        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+      }
+      __syncwarp();
+
+#pragma unroll
+      for (int i = 0; i < RW; ++i) {
+        const uint8_t* sb = reinterpret_cast<const uint8_t*>(sm_w[cur][warp][i]);
+        const uint16_t dh = *reinterpret_cast<const uint16_t*>(sb + od);
+        const uint32_t* qp = reinterpret_cast<const uint32_t*>(sb + oq_al);
+        const uint32_t t0 = qp[0], t1 = qp[1], t2 = qp[2];
+        const int32_t w0 = static_cast<int32_t>(__funnelshift_r(t0, t1, oq_sh));
+        const int32_t w1 = static_cast<int32_t>(__funnelshift_r(t1, t2, oq_sh));
+        int s1 = __dp4a(w0, xq1_0, 0);
+        s1 = __dp4a(w1, xq1_1, s1);
+        int s2 = __dp4a(w0, xq2_0, 0);
+        s2 = __dp4a(w1, xq2_1, s2);
+        acc[i] = fmaf(f16f(dh), fmaf(static_cast<float>(s1), d1, static_cast<float>(s2) * d2), acc[i]);
+      }
+      __syncwarp();
+    }
+
+#pragma unroll
+    for (int i = 0; i < RW; ++i) acc[i] = group_sum<32>(acc[i]);
+    if constexpr (KS == 1) {
+      if (lane < RW) {
+        float v = 0.f;
+#pragma unroll
+        for (int ii = 0; ii < RW; ++ii) if (ii == lane) v = acc[ii];
+        if (o0 + lane < a.total_rows) {
+          int s, lo;
+          seg_of(a, o0 + lane, s, lo);
+          ep.store(a, s, lo, 0, v);
+        }
+      }
+    } else {
+      if (lane == 0) {
+#pragma unroll
+        for (int i = 0; i < RW; ++i) part[(rg * KS + ks) * RW + i] = acc[i];
+      }
+      __syncthreads();
+      if (ks == 0 && lane < RW) {
+        const int o = o0 + lane;
+        if (o < a.total_rows) {
+          float v = part[(rg * KS + 0) * RW + lane];
+#pragma unroll
+          for (int k = 1; k < KS; ++k) v += part[(rg * KS + k) * RW + lane];
+          int s, lo;
+          seg_of(a, o, s, lo);
+          ep.store(a, s, lo, 0, v);
+        }
+      }
+      __syncthreads();
+    }
+  }
+#else
+  (void)a; (void)ep; (void)virtual_block; (void)virtual_grid;
+#endif
+}
+
+inline bool ampere_q8_r1_dp4a_on() {
+  static const bool on = [] {
+    const char* e = std::getenv("VX_AMPERE_Q8_R1_DP4A");
+    // Opt-in only: A100 SXM4 ablation showed R=1 Q8_0 GEMV is HBM-bound where direct __ldg gemv2_wide
+    // outperforms SMEM cp.async + 2-limb dp4a re-quantization (+3.3 tok/s at R=1 with default OFF).
+    return (e && *e && std::atoi(e) != 0);
+  }();
+  return on;
+}
+
+bool compiled_ampere_q8_r1_sm80();
+#endif
 
 // true when (format, K) has a v2 kernel
 inline bool gemv2_supported(int type, int ncols) {
@@ -1238,7 +1509,6 @@ inline bool gemv2_supported(int type, int ncols) {
   switch (type) {
     case T_F16: case T_BF16: case T_F32: return ncols % 8 == 0;
     case T_Q8_0: return ncols % 32 == 0 && (ncols / 32 * 34) % 4 == 0;  // rows start 4-aligned (the wide loads)
-    case T_Q8S: return ncols % 256 == 0;
     case T_Q2_0: return ncols % 64 == 0 && (ncols / 64 * 18) % 4 == 0;
     case T_Q4_0: case T_Q4_1: case T_Q5_0: case T_Q5_1: case T_Q8_1:
     case T_IQ4_NL: case T_MXFP4: return ncols % 32 == 0;
@@ -1255,10 +1525,14 @@ inline bool gemv2_supported(int type, int ncols) {
   }
 }
 
+// Bucket 3: a 3-row window runs the T = 3 kernel for formats where T = 3 is faster than T = 4
+// (Q4_K / Q5_K / IQ4_XS / IQ4_NL), else the bucket-4 kernel and shape (Q6_K
+// 2560 x 10240, Q8_0, BF16, F32 are no faster at 3). A row's summation order depends on (format, K, KS) only, so every
+// output is bit-identical to the bucket-4 run.
 
 inline bool gemv2_t16_supported(int type, int ncols) {
   switch (type) {
-    case T_F16: case T_BF16: case T_F32: case T_Q8_0: case T_Q8S: return ncols > 0 && (ncols % 256) == 0;
+    case T_F16: case T_BF16: case T_F32: case T_Q8_0: return ncols > 0 && (ncols % 256) == 0;
     case T_Q4_K: case T_Q5_K: case T_Q6_K: case T_IQ4_XS: return ncols > 0 && (ncols % 512) == 0;
     default: return false;
   }

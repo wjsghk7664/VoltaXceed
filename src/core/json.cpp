@@ -77,5 +77,6 @@ JsonWriter& JsonWriter::value(int64_t v) { sep(); out_ += std::to_string(v); ret
 JsonWriter& JsonWriter::value(uint64_t v) { sep(); out_ += std::to_string(v); return *this; }
 JsonWriter& JsonWriter::value(bool v) { sep(); out_ += v ? "true" : "false"; return *this; }
 JsonWriter& JsonWriter::null() { sep(); out_ += "null"; return *this; }
+JsonWriter& JsonWriter::raw(std::string_view raw_json) { sep(); out_.append(raw_json); return *this; }
 
 }  // namespace vx

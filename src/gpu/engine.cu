@@ -1,6 +1,5 @@
 // S1 execution skeleton: loading, expert placement, CUDA graphs per R bucket, the step loop and the kernel check.
 // One translation unit holds every S1 kernel (src/kern/*.cuh) so the device tables need no relocatable device code.
-#define VX_ENGINE_TU 1
 #include "gpu/engine.h"
 
 #include <cuda_runtime.h>
@@ -49,14 +48,17 @@
 #include "gpu/engine_tu_tables.cuh"
 #include "gpu/weight_cache.h"  // bench --arms: weights the next engine of this process takes over
 #include "kern/ops.cuh"
-#include "kern/qsa_fast.cuh"
 #include "kern/dense_register.h"
 #include "kern/hc3_expert.cuh"   // q8_1 routed experts on the S3 cell layout (Default mode)
 #include "kern/dense_tc2_dispatch.cuh"  // dense track kernels v2 (impl "dense2"), after ops.cuh
 #include "kern/dense_gdn_input.cuh"  // candidate launch grouping; existing selected GEMV2 precision class only
 #include "kern/dense_hcq8.h"     // "HC int8": BF16 HC down / up re-quantized to Q8_0 at load (dense track)
 #include "kern/pf_gemm.cuh"
-#include "prefill/tpep_pf_ops.h"
+#include "kern/skinny_moe_policy.h"
+#include "multi/dcp_policy.h"
+#include "prefill/pf_wave2_policy.h"
+#include "spec/batch_cohort_policy.h"
+#include "spec/paged_attn_policy.h"
 #include "kern/registry.h"
 #include "mem/market.h"
 #include "tier/ple_tier.h"  // S5: PLE rows read ahead
@@ -465,245 +467,6 @@ void write_synthetic_qwen4exp_gguf(const std::filesystem::path& path) {
   if (!out) fail("selftest: failed writing synthetic GGUF {}", path.string());
 }
 
-void write_synthetic_qwen4exp_tpep4_h2048_gguf(const std::filesystem::path& path) {
-  struct KvRec {
-    std::string key;
-    uint32_t type = 0;
-    uint32_t u32 = 0;
-    float f32 = 0.0f;
-    std::string str;
-    std::vector<int32_t> i32_arr;
-  };
-  struct TensorSpec {
-    std::string name;
-    std::vector<uint64_t> shape;
-    uint32_t ggml_type = 0u;  // 0 = F32, 30 = BF16
-    float fill_val = 0.0f;
-    uint16_t bf16_val = 0x3c80u;  // 0.015625f in BF16
-    uint64_t n_elems = 0;
-    uint64_t n_bytes = 0;
-    uint64_t offset = 0;
-  };
-
-  auto kv_str = [](std::string k, std::string v) {
-    KvRec r;
-    r.key = std::move(k);
-    r.type = 8u;
-    r.str = std::move(v);
-    return r;
-  };
-  auto kv_u32 = [](std::string k, uint32_t v) {
-    KvRec r;
-    r.key = std::move(k);
-    r.type = 4u;
-    r.u32 = v;
-    return r;
-  };
-  auto kv_f32 = [](std::string k, float v) {
-    KvRec r;
-    r.key = std::move(k);
-    r.type = 6u;
-    r.f32 = v;
-    return r;
-  };
-  auto kv_i32_arr = [](std::string k, std::vector<int32_t> v) {
-    KvRec r;
-    r.key = std::move(k);
-    r.type = 9u;
-    r.i32_arr = std::move(v);
-    return r;
-  };
-
-  const std::vector<KvRec> kvs = {
-      kv_str("general.architecture", "qwen4exp"),
-      kv_u32("general.alignment", 32u),
-      kv_u32("qwen4exp.block_count", 2u),
-      kv_u32("qwen4exp.embedding_length", 2048u),
-      kv_u32("qwen4exp.context_length", 256u),
-      kv_u32("qwen4exp.vocab_size", 64u),
-      kv_u32("qwen4exp.attention.head_count", 16u),
-      kv_u32("qwen4exp.attention.head_count_kv", 4u),
-      kv_u32("qwen4exp.attention.key_length", 256u),
-      kv_u32("qwen4exp.attention.value_length", 256u),
-      kv_u32("qwen4exp.rope.dimension_count", 64u),
-      kv_u32("qwen4exp.expert_count", 32u),
-      kv_u32("qwen4exp.expert_used_count", 8u),
-      kv_u32("qwen4exp.expert_feed_forward_length", 32u),
-      kv_u32("qwen4exp.expert_shared_feed_forward_length", 128u),
-      kv_u32("qwen4exp.ssm.conv_kernel", 4u),
-      kv_u32("qwen4exp.ssm.state_size", 128u),
-      kv_u32("qwen4exp.ssm.group_count", 8u),
-      kv_u32("qwen4exp.ssm.time_step_rank", 8u),
-      kv_u32("qwen4exp.ssm.inner_size", 1024u),
-      kv_u32("qwen4exp.full_attention_interval", 2u),
-      kv_u32("qwen4exp.hyper_connection.count", 4u),
-      kv_u32("qwen4exp.hyper_connection.low_rank", 256u),
-      kv_u32("qwen4exp.attention.indexer.head_count", 4u),
-      kv_u32("qwen4exp.attention.indexer.key_length", 128u),
-      kv_u32("qwen4exp.attention.indexer.top_k", 64u),
-      kv_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f),
-      kv_f32("qwen4exp.rope.freq_base", 1e7f),
-      kv_i32_arr("qwen4exp.attention.compress_ratios", {0, 4}),
-  };
-
-  std::vector<TensorSpec> tensors;
-  auto add_f32 = [&](std::string name, std::initializer_list<uint64_t> dims, float fill_val = 1e-3f) {
-    TensorSpec t;
-    t.name = std::move(name);
-    t.shape.assign(dims.begin(), dims.end());
-    t.ggml_type = 0u;
-    t.fill_val = fill_val;
-    t.n_elems = 1;
-    for (uint64_t d : t.shape) t.n_elems *= d;
-    t.n_bytes = t.n_elems * sizeof(float);
-    tensors.push_back(std::move(t));
-  };
-  auto add_bf16 = [&](std::string name, std::initializer_list<uint64_t> dims, uint16_t bf16_val = 0x3c80u) {
-    TensorSpec t;
-    t.name = std::move(name);
-    t.shape.assign(dims.begin(), dims.end());
-    t.ggml_type = 30u;  // BF16 -> repacked to Q8S HC in Mode::Default
-    t.bf16_val = bf16_val;
-    t.n_elems = 1;
-    for (uint64_t d : t.shape) t.n_elems *= d;
-    t.n_bytes = t.n_elems * sizeof(uint16_t);
-    tensors.push_back(std::move(t));
-  };
-
-  add_f32("token_embd.weight", {2048, 64}, 0.02f);
-  add_f32("per_layer_token_embd.weight", {2048, 64}, 0.01f);
-  add_f32("output_hc_norm.weight", {8192}, 1.0f);
-  add_bf16("output_hc_down.weight", {8192, 256});
-  add_bf16("output_hc_up.weight", {256, 8192});
-  add_f32("output.weight", {2048, 64}, 0.02f);
-
-  for (int l = 0; l < 2; ++l) {
-    const std::string p = "blk." + std::to_string(l) + ".";
-    add_f32(p + "hc_attn_norm.weight", {8192}, 1.0f);
-    add_bf16(p + "hc_attn_down.weight", {8192, 256});
-    add_bf16(p + "hc_attn_up.weight", {256, 8192});
-    add_f32(p + "hc_attn_inject.weight", {8192, 4}, 0.01f);
-    add_f32(p + "hc_ffn_norm.weight", {8192}, 1.0f);
-    add_bf16(p + "hc_ffn_down.weight", {8192, 256});
-    add_bf16(p + "hc_ffn_up.weight", {256, 8192});
-    add_f32(p + "hc_ffn_inject.weight", {8192, 4}, 0.01f);
-    add_f32(p + "ffn_gate_inp.weight", {2048, 32}, 0.005f);
-    add_f32(p + "ffn_gate_inp_shexp.weight", {2048, 1}, 0.005f);
-    add_f32(p + "ffn_gate_shexp.weight", {2048, 128}, 0.01f);
-    add_f32(p + "ffn_up_shexp.weight", {2048, 128}, 0.01f);
-    add_f32(p + "ffn_down_shexp.weight", {128, 2048}, 0.01f);
-    add_f32(p + "ffn_gate_exps.weight", {2048, 32, 32}, 0.005f);
-    add_f32(p + "ffn_up_exps.weight", {2048, 32, 32}, 0.005f);
-    add_f32(p + "ffn_down_exps.weight", {32, 2048, 32}, 0.005f);
-    if (l == 0) {
-      add_f32(p + "attn_qkv.weight", {2048, 3072}, 0.01f);
-      add_f32(p + "attn_gate.weight", {2048, 1024}, 0.01f);
-      add_f32(p + "ssm_alpha.weight", {2048, 8}, 0.01f);
-      add_f32(p + "ssm_beta.weight", {2048, 8}, 0.01f);
-      add_f32(p + "ssm_out.weight", {1024, 2048}, 0.01f);
-      add_f32(p + "ssm_a", {8}, -1.0f);
-      add_f32(p + "ssm_dt.bias", {8}, 0.1f);
-      add_f32(p + "ssm_conv1d.weight", {4, 3072}, 0.05f);
-      add_f32(p + "ssm_norm.weight", {128}, 1.0f);
-    } else {
-      add_f32(p + "attn_q.weight", {2048, 8192}, 0.01f);
-      add_f32(p + "attn_k.weight", {2048, 1024}, 0.01f);
-      add_f32(p + "attn_v.weight", {2048, 1024}, 0.01f);
-      add_f32(p + "attn_output.weight", {4096, 2048}, 0.01f);
-      add_f32(p + "indexer.q_proj.weight", {2048, 512}, 0.01f);
-      add_f32(p + "indexer.k_proj.weight", {2048, 128}, 0.01f);
-      add_f32(p + "attn_q_norm.weight", {256}, 1.0f);
-      add_f32(p + "attn_k_norm.weight", {256}, 1.0f);
-      add_f32(p + "indexer.q_norm.weight", {128}, 1.0f);
-      add_f32(p + "indexer.k_norm.weight", {128}, 1.0f);
-    }
-  }
-
-  auto align32 = [](uint64_t x) { return (x + 31ull) & ~31ull; };
-  uint64_t data_off = 0;
-  for (auto& t : tensors) {
-    data_off = align32(data_off);
-    t.offset = data_off;
-    data_off += t.n_bytes;
-  }
-
-  std::vector<uint8_t> hdr;
-  hdr.reserve(8192);
-  auto put_raw = [&](const void* p, size_t n) {
-    const auto* b = static_cast<const uint8_t*>(p);
-    hdr.insert(hdr.end(), b, b + n);
-  };
-  auto put_u32 = [&](uint32_t v) { put_raw(&v, sizeof(v)); };
-  auto put_i32 = [&](int32_t v) { put_raw(&v, sizeof(v)); };
-  auto put_u64 = [&](uint64_t v) { put_raw(&v, sizeof(v)); };
-  auto put_f32 = [&](float v) { put_raw(&v, sizeof(v)); };
-  auto put_str = [&](const std::string& s) {
-    put_u64(static_cast<uint64_t>(s.size()));
-    put_raw(s.data(), s.size());
-  };
-
-  put_u32(0x46554747u);
-  put_u32(3u);
-  put_u64(static_cast<uint64_t>(tensors.size()));
-  put_u64(static_cast<uint64_t>(kvs.size()));
-  for (const auto& kv : kvs) {
-    put_str(kv.key);
-    put_u32(kv.type);
-    if (kv.type == 8u) put_str(kv.str);
-    else if (kv.type == 4u) put_u32(kv.u32);
-    else if (kv.type == 6u) put_f32(kv.f32);
-    else if (kv.type == 9u) {
-      put_u32(5u);
-      put_u64(static_cast<uint64_t>(kv.i32_arr.size()));
-      for (int32_t x : kv.i32_arr) put_i32(x);
-    }
-  }
-  for (const auto& t : tensors) {
-    put_str(t.name);
-    put_u32(static_cast<uint32_t>(t.shape.size()));
-    for (uint64_t d : t.shape) put_u64(d);
-    put_u32(t.ggml_type);
-    put_u64(t.offset);
-  }
-  hdr.resize(static_cast<size_t>(align32(static_cast<uint64_t>(hdr.size()))), 0u);
-
-  std::ofstream out(path, std::ios::binary | std::ios::trunc);
-  if (!out) fail("selftest: cannot create synthetic H=2048 GGUF {}", path.string());
-  out.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
-
-  constexpr size_t kChunkElems = 65536;
-  std::vector<float> fchunk(kChunkElems);
-  std::vector<uint16_t> bchunk(kChunkElems);
-  const char zeros[32] = {};
-  uint64_t cur_off = 0;
-  for (const auto& t : tensors) {
-    if (t.offset > cur_off) {
-      out.write(zeros, static_cast<std::streamsize>(t.offset - cur_off));
-      cur_off = t.offset;
-    }
-    if (t.ggml_type == 30u) {
-      std::fill(bchunk.begin(), bchunk.end(), t.bf16_val);
-      uint64_t rem = t.n_elems;
-      while (rem > 0) {
-        const size_t n = static_cast<size_t>(std::min<uint64_t>(rem, kChunkElems));
-        out.write(reinterpret_cast<const char*>(bchunk.data()), static_cast<std::streamsize>(n * sizeof(uint16_t)));
-        rem -= n;
-      }
-    } else {
-      std::fill(fchunk.begin(), fchunk.end(), t.fill_val);
-      uint64_t rem = t.n_elems;
-      while (rem > 0) {
-        const size_t n = static_cast<size_t>(std::min<uint64_t>(rem, kChunkElems));
-        out.write(reinterpret_cast<const char*>(fchunk.data()), static_cast<std::streamsize>(n * sizeof(float)));
-        rem -= n;
-      }
-    }
-    cur_off += t.n_bytes;
-  }
-  out.flush();
-  if (!out) fail("selftest: failed writing synthetic H=2048 GGUF {}", path.string());
-}
-
 }  // namespace
 
 void selftest_engine_repairs(int device) {
@@ -1004,728 +767,169 @@ void selftest_engine_repairs(int device) {
 
       pipe.close();
     }
-
-    // 4. TP+EP post-link deferred CUDA Graph capture + LL16 SS4 kernel selection regression:
-    //    (a) Pre-link 4-rank TP+EP Engine defers graph capture until link_tp_ep_stages() publishes peer_ll8[].
-    //    (b) Actual CUDA stream-captured cudaGraph_t kernel nodes verify Default (3-peer, 288 threads),
-    //        EAGER=1/3PEER=0 (Eager4, 256 threads), EAGER=0/3PEER=1 (Base4, 256 threads),
-    //        EAGER=0/3PEER=0 (Base4, 256 threads), null/unaligned peer_ll8 guards, and PCIe host-mailbox fallback.
-    //    (c) MultiEngine 4-GPU TP+EP host-mailbox & (when 4 NVLink GPUs are visible) live 4-GPU NVLink H=2048 SS4 capture.
-    {
-      const std::filesystem::path tmp_h2048 =
-          std::filesystem::temp_directory_path() /
-          std::format("vx_selftest_tpep4_h2048_{}_{}.gguf", device, platform::now_ns());
-      struct TempH2048Guard {
-        std::filesystem::path p;
-        ~TempH2048Guard() {
-          std::error_code ec;
-          std::filesystem::remove(p, ec);
-        }
-      } h2048_guard{tmp_h2048};
-      write_synthetic_qwen4exp_tpep4_h2048_gguf(tmp_h2048);
-      const gguf::ModelFiles mf4 = gguf::ModelFiles::open(tmp_h2048);
-      check(mf4.validate().empty(), "synthetic H=2048 4-rank TP+EP GGUF must pass ModelFiles::validate()");
-      const model::ModelBinding mb4 = model::bind_qwen4exp(mf4);
-      check(mb4.missing.empty() && mb4.unknown.empty(), "synthetic H=2048 ModelBinding must have zero missing/unknown tensors");
-
-      Config c_tp = base_cfg;
-      c_tp.sel.mode = kern::Mode::Default;
-      c_tp.max_requests = 1;
-      c_tp.max_rows = 4;
-      c_tp.ep_rank = 0;
-      c_tp.ep_world = 4;
-      c_tp.track_opts["s7"] = "mode=tp_ep;stage=0;stages=4;nvlink=1";
-      Engine eng_tp(mf4, mb4, c_tp);
-      check(eng_tp.impl().tp_dense_active &&
-                s7track::tp_ep_awaiting_peer_links(eng_tp.impl()) && eng_tp.impl().graphs.empty(),
-            "pre-link 4-rank TP+EP Engine must activate tp_dense_active and defer CUDA Graph capture until link_tp_ep_stages()");
-
-#if defined(CX_ARCH_PACK_VOLTA)
-      if (kern::dense::p15::ss4_on()) {
-        auto* s = s7track::stage_of(eng_tp.impl());
-        check(s != nullptr && s->tp_ep && !s->tpep_published, "TP+EP stage must exist and be unpublished before link");
-        struct OverrideReset {
-          int prev_e, prev_3;
-          s7track::Stage* stg;
-          s7track::TpEpView prev_h;
-          bool prev_pub, prev_nvl, prev_host;
-          int prev_rcap, prev_lcap;
-          uint2* prev_ll8;
-          ~OverrideReset() {
-            s7track::tp_vtq_eager_test_override_ref() = prev_e;
-            s7track::tp_ll16_3peer_test_override_ref() = prev_3;
-            if (stg) {
-              stg->h_tpep = prev_h;
-              stg->tpep_published = prev_pub;
-              stg->nvlink_clique = prev_nvl;
-              stg->host_link = prev_host;
-              stg->rows_cap = prev_rcap;
-              stg->ll8_rows_cap = prev_lcap;
-              stg->tp_ll8 = prev_ll8;
-            }
-          }
-        } ov_guard{
-            s7track::tp_vtq_eager_test_override_ref(),
-            s7track::tp_ll16_3peer_test_override_ref(),
-            s,
-            s->h_tpep,
-            s->tpep_published,
-            s->nvlink_clique,
-            s->host_link,
-            s->rows_cap,
-            s->ll8_rows_cap,
-            s->tp_ll8,
-        };
-
-        constexpr int kTestH = 2048;
-        constexpr int kTestR = 4;
-        check(eng_tp.impl().D.H == kTestH && eng_tp.impl().D.HC == 4 && eng_tp.impl().D.n_used == 8,
-              "synthetic H=2048 TP+EP Engine must initialize H=2048, HC=4, n_used=8");
-
-        struct DevScratch {
-          uint2* ll8[4] = {};
-          float* ybuf = nullptr;
-          float* inj = nullptr;
-          float* hyper = nullptr;
-          float* nw = nullptr;
-          float* xn = nullptr;
-          uint64_t* cell = nullptr;
-          float* dbuf = nullptr;
-          float* wts = nullptr;
-          float* sg = nullptr;
-          float* shared = nullptr;
-          ~DevScratch() {
-            for (auto* p : ll8) if (p) (void)cudaFree(p);
-            if (ybuf) (void)cudaFree(ybuf);
-            if (inj) (void)cudaFree(inj);
-            if (hyper) (void)cudaFree(hyper);
-            if (nw) (void)cudaFree(nw);
-            if (xn) (void)cudaFree(xn);
-            if (cell) (void)cudaFree(cell);
-            if (dbuf) (void)cudaFree(dbuf);
-            if (wts) (void)cudaFree(wts);
-            if (sg) (void)cudaFree(sg);
-            if (shared) (void)cudaFree(shared);
-          }
-        } ds;
-
-        const size_t ll8_elems = static_cast<size_t>(s7track::kTpPushSlots) * 4 * 16 * kTestH;
-        for (int p = 0; p < 4; ++p) VX_CK(cudaMalloc(&ds.ll8[p], ll8_elems * sizeof(uint2)));
-        VX_CK(cudaMalloc(&ds.ybuf, static_cast<size_t>(kTestR) * kTestH * sizeof(float)));
-        VX_CK(cudaMalloc(&ds.inj, static_cast<size_t>(kTestR) * 4 * sizeof(float)));
-        VX_CK(cudaMalloc(&ds.hyper, static_cast<size_t>(kTestR) * 4 * kTestH * sizeof(float)));
-        VX_CK(cudaMalloc(&ds.nw, static_cast<size_t>(4 * kTestH) * sizeof(float)));
-        VX_CK(cudaMalloc(&ds.xn, static_cast<size_t>(kTestR) * 4 * kTestH * sizeof(float)));
-        VX_CK(cudaMalloc(&ds.cell, static_cast<size_t>(kTestR) * 8 * sizeof(uint64_t)));
-        VX_CK(cudaMalloc(&ds.dbuf, static_cast<size_t>(kTestR) * 8 * kTestH * sizeof(float)));
-        VX_CK(cudaMalloc(&ds.wts, static_cast<size_t>(kTestR) * 8 * sizeof(float)));
-        VX_CK(cudaMalloc(&ds.sg, static_cast<size_t>(kTestR) * sizeof(float)));
-        VX_CK(cudaMalloc(&ds.shared, static_cast<size_t>(kTestR) * kTestH * sizeof(float)));
-
-        s->rows_cap = 16;
-        s->ll8_rows_cap = 16;
-        s->tp_ll8 = ds.ll8[0];
-        s->h_tpep.world = 4;
-        s->h_tpep.rank = 0;
-        s->h_tpep.H = kTestH;
-        s->h_tpep.rows_cap = 16;
-        s->h_tpep.ll8_rows_cap = 16;
-
-        struct CapturedNodes {
-          std::vector<const void*> funcs;
-          std::vector<unsigned int> block_x;
-          uint32_t mask = 0u;
-        };
-        auto capture_probe = [&](bool is_moe) -> CapturedNodes {
-          s->captured_ss4_mask = 0u;
-          cudaGraph_t g = nullptr;
-          VX_CK(cudaStreamBeginCapture(eng_tp.impl().st, cudaStreamCaptureModeThreadLocal));
-          bool ok = false;
-          if (is_moe) {
-            ok = s7track::tp_push_allreduce_moe_inject_hcnorm(
-                eng_tp.impl(), eng_tp.impl().d_hdr, 0, kTestR, ds.cell, ds.dbuf, ds.wts, ds.sg, ds.shared, 1,
-                ds.inj, ds.hyper, ds.nw, eng_tp.impl().rr, ds.xn, 4 * kTestH, eng_tp.impl().st, true);
-          } else {
-            ok = s7track::tp_push_allreduce_inject_hcnorm(
-                eng_tp.impl(), eng_tp.impl().d_hdr, 0, kTestR, ds.ybuf, ds.inj, ds.hyper, ds.nw, eng_tp.impl().rr,
-                ds.xn, 4 * kTestH, eng_tp.impl().st, true);
-          }
-          VX_CK(cudaStreamEndCapture(eng_tp.impl().st, &g));
-          check(ok && g != nullptr, "SS4 hcnorm stream capture must succeed");
-          size_t nn = 0;
-          VX_CK(cudaGraphGetNodes(g, nullptr, &nn));
-          std::vector<cudaGraphNode_t> nodes(nn);
-          if (nn > 0) VX_CK(cudaGraphGetNodes(g, nodes.data(), &nn));
-          CapturedNodes out;
-          out.mask = s->captured_ss4_mask;
-          for (cudaGraphNode_t nd : nodes) {
-            cudaGraphNodeType nt{};
-            VX_CK(cudaGraphNodeGetType(nd, &nt));
-            if (nt == cudaGraphNodeTypeKernel) {
-              cudaKernelNodeParams kp{};
-              VX_CK(cudaGraphKernelNodeGetParams(nd, &kp));
-              out.funcs.push_back(kp.func);
-              out.block_x.push_back(kp.blockDim.x);
-            }
-          }
-          VX_CK(cudaGraphDestroy(g));
-          return out;
-        };
-
-        const void* fn_3p_inj = reinterpret_cast<const void*>(&s7track::tp_ll16_allreduce_3peer_inject_ss4_kernel<2048, 48>);
-        const void* fn_eg_inj = reinterpret_cast<const void*>(&s7track::tp_ll16_allreduce_inject_ss4_kernel<2048, 4, true>);
-        const void* fn_bs_inj = reinterpret_cast<const void*>(&s7track::tp_ll16_allreduce_inject_ss4_kernel<2048, 4, false>);
-        const void* fn_l8_inj = reinterpret_cast<const void*>(&s7track::tp_ll8_allreduce_inject_ss4_kernel<2048, 4>);
-        const void* fn_3p_moe = reinterpret_cast<const void*>(&s7track::tp_ll16_allreduce_3peer_moe_inject_ss4_kernel<2048, 48>);
-        const void* fn_eg_moe = reinterpret_cast<const void*>(&s7track::tp_ll16_allreduce_moe_inject_ss4_kernel<2048, 4, true>);
-        const void* fn_bs_moe = reinterpret_cast<const void*>(&s7track::tp_ll16_allreduce_moe_inject_ss4_kernel<2048, 4, false>);
-        const void* fn_l8_moe = reinterpret_cast<const void*>(&s7track::tp_ll8_allreduce_moe_inject_ss4_kernel<2048, 4>);
-
-        // (i) Unpublished / null peer_ll8[1..3] guard: must NOT select 3peer or Eager4.
-        s->nvlink_clique = true;
-        s->host_link = false;
-        s->h_tpep.host = 0u;
-        s->tpep_published = false;
-        s->h_tpep.peer_ll8[0] = ds.ll8[0];
-        s->h_tpep.peer_ll8[1] = nullptr;
-        s->h_tpep.peer_ll8[2] = nullptr;
-        s->h_tpep.peer_ll8[3] = nullptr;
-        s7track::tp_vtq_eager_test_override_ref() = 1;
-        s7track::tp_ll16_3peer_test_override_ref() = 1;
-        {
-          const auto ci = capture_probe(false);
-          const auto cm = capture_probe(true);
-          check(ci.funcs.size() == 1 && ci.funcs[0] == fn_bs_inj && ci.block_x[0] == 256u &&
-                    cm.funcs.size() == 1 && cm.funcs[0] == fn_bs_moe && cm.block_x[0] == 256u,
-                "unpublished / null peer_ll8 must guard against 3-peer and Eager4");
-        }
-
-        // Publish full 4-peer 16B-aligned NVLink mesh.
-        for (int p = 0; p < 4; ++p) s->h_tpep.peer_ll8[p] = ds.ll8[p];
-        s->tpep_published = true;
-
-        // (ii) Default (unset env -> EAGER=1, 3PEER=1) and explicit (1, 1) -> 3-peer (288 threads).
-        const char* env_eg = std::getenv("VX_VTQ_LL16_EAGER");
-        const char* env_3p = std::getenv("VX_VTQ_LL16_3PEER");
-        const char* env_l16 = std::getenv("VX_TP_LL16");
-        if ((!env_eg || !*env_eg) && (!env_3p || !*env_3p) && (!env_l16 || std::atoi(env_l16) != 0)) {
-          s7track::tp_vtq_eager_test_override_ref() = -1;
-          s7track::tp_ll16_3peer_test_override_ref() = -1;
-          const auto ci = capture_probe(false);
-          const auto cm = capture_probe(true);
-          check(ci.funcs.size() == 1 && ci.funcs[0] == fn_3p_inj && ci.block_x[0] == 288u &&
-                    ci.mask == static_cast<uint32_t>(s7track::TpSs4CaptureBit::Ll16ThreePeer) &&
-                    cm.funcs.size() == 1 && cm.funcs[0] == fn_3p_moe && cm.block_x[0] == 288u &&
-                    cm.mask == static_cast<uint32_t>(s7track::TpSs4CaptureBit::Ll16ThreePeer),
-                "zero-env default on published 4-GPU NVLink mesh must capture 288-thread 3-peer SS4 kernels");
-        }
-        if (!env_l16 || std::atoi(env_l16) != 0) {
-          s7track::tp_vtq_eager_test_override_ref() = 1;
-          s7track::tp_ll16_3peer_test_override_ref() = 1;
-          {
-            const auto ci = capture_probe(false);
-            const auto cm = capture_probe(true);
-            check(ci.funcs.size() == 1 && ci.funcs[0] == fn_3p_inj && ci.block_x[0] == 288u &&
-                      cm.funcs.size() == 1 && cm.funcs[0] == fn_3p_moe && cm.block_x[0] == 288u,
-                  "EAGER=1, 3PEER=1 must capture 288-thread 3-peer SS4 kernels");
-          }
-          // (iii) EAGER=1, 3PEER=0 -> Eager4 (256 threads).
-          s7track::tp_vtq_eager_test_override_ref() = 1;
-          s7track::tp_ll16_3peer_test_override_ref() = 0;
-          {
-            const auto ci = capture_probe(false);
-            const auto cm = capture_probe(true);
-            check(ci.funcs.size() == 1 && ci.funcs[0] == fn_eg_inj && ci.block_x[0] == 256u &&
-                      ci.mask == static_cast<uint32_t>(s7track::TpSs4CaptureBit::Ll16Eager4) &&
-                      cm.funcs.size() == 1 && cm.funcs[0] == fn_eg_moe && cm.block_x[0] == 256u &&
-                      cm.mask == static_cast<uint32_t>(s7track::TpSs4CaptureBit::Ll16Eager4),
-                  "EAGER=1, 3PEER=0 must capture 256-thread Eager4 LL16 SS4 kernels");
-          }
-          // (iv) EAGER=0, 3PEER=1 -> Base4 (256 threads; EAGER=0 blocks 3-peer as well).
-          s7track::tp_vtq_eager_test_override_ref() = 0;
-          s7track::tp_ll16_3peer_test_override_ref() = 1;
-          {
-            const auto ci = capture_probe(false);
-            const auto cm = capture_probe(true);
-            check(ci.funcs.size() == 1 && ci.funcs[0] == fn_bs_inj && ci.block_x[0] == 256u &&
-                      ci.mask == static_cast<uint32_t>(s7track::TpSs4CaptureBit::Ll16Base4) &&
-                      cm.funcs.size() == 1 && cm.funcs[0] == fn_bs_moe && cm.block_x[0] == 256u &&
-                      cm.mask == static_cast<uint32_t>(s7track::TpSs4CaptureBit::Ll16Base4),
-                  "EAGER=0, 3PEER=1 must block 3-peer and capture baseline LL16 SS4 kernels");
-          }
-          // (v) EAGER=0, 3PEER=0 -> Base4 (256 threads).
-          s7track::tp_vtq_eager_test_override_ref() = 0;
-          s7track::tp_ll16_3peer_test_override_ref() = 0;
-          {
-            const auto ci = capture_probe(false);
-            const auto cm = capture_probe(true);
-            check(ci.funcs.size() == 1 && ci.funcs[0] == fn_bs_inj && ci.block_x[0] == 256u &&
-                      cm.funcs.size() == 1 && cm.funcs[0] == fn_bs_moe && cm.block_x[0] == 256u,
-                  "EAGER=0, 3PEER=0 must capture baseline LL16 SS4 kernels");
-          }
-          // (vi) Misaligned peer_ll8 pointer (+8B) -> falls back from LL16 to LL8 (8B uint2).
-          s7track::tp_vtq_eager_test_override_ref() = 1;
-          s7track::tp_ll16_3peer_test_override_ref() = 1;
-          s->h_tpep.peer_ll8[2] = ds.ll8[2] + 1;  // +8 bytes -> not 16B aligned
-          {
-            const auto ci = capture_probe(false);
-            const auto cm = capture_probe(true);
-            check(ci.funcs.size() == 1 && ci.funcs[0] == fn_l8_inj &&
-                      ci.mask == static_cast<uint32_t>(s7track::TpSs4CaptureBit::Ll8) &&
-                      cm.funcs.size() == 1 && cm.funcs[0] == fn_l8_moe &&
-                      cm.mask == static_cast<uint32_t>(s7track::TpSs4CaptureBit::Ll8),
-                  "8-byte-misaligned peer_ll8 must reject LL16/3-peer and fall back to LL8");
-          }
-          s->h_tpep.peer_ll8[2] = ds.ll8[2];
-        }
-
-        // (vii) PCIe / Host-mailbox fallback -> captures PCIe SS4 kernels (zero LL16/3-peer kernels).
-        s7track::tp_vtq_eager_test_override_ref() = 1;
-        s7track::tp_ll16_3peer_test_override_ref() = 1;
-        s->nvlink_clique = false;
-        s->host_link = true;
-        s->h_tpep.host = s7track::tp_host_flags(eng_tp.impl());
-        {
-          const auto ci = capture_probe(false);
-          const auto cm = capture_probe(true);
-          check(!ci.funcs.empty() && ci.funcs[0] != fn_3p_inj && ci.funcs[0] != fn_eg_inj && ci.funcs[0] != fn_bs_inj &&
-                    ci.mask == static_cast<uint32_t>(s7track::TpSs4CaptureBit::PcieHost) &&
-                    !cm.funcs.empty() && cm.funcs[0] != fn_3p_moe && cm.funcs[0] != fn_eg_moe && cm.funcs[0] != fn_bs_moe &&
-                    cm.mask == static_cast<uint32_t>(s7track::TpSs4CaptureBit::PcieHost),
-                "PCIe host-mailbox fallback must capture PCIe SS4 kernels and never capture LL16/3-peer");
-        }
-      }
-#endif
-      eng_tp.close();
-
-      // (c) When >= 4 CUDA GPUs are visible, run end-to-end 4-GPU MultiEngine TP+EP H=2048 post-link graph capture
-      //     and live Decode execution on PCIe host-mailbox link AND (when an all-pairs NVLink clique exists) NVLink 3-peer.
-      int ndev_tp = 0;
-      if (cudaGetDeviceCount(&ndev_tp) == cudaSuccess && ndev_tp >= 4) {
-        std::vector<int> devs4;
-        for (int a = 0; a < ndev_tp && devs4.size() < 4; ++a) {
-          for (int b = a + 1; b < ndev_tp && devs4.size() < 4; ++b) {
-            for (int c = b + 1; c < ndev_tp && devs4.size() < 4; ++c) {
-              for (int d = c + 1; d < ndev_tp && devs4.size() < 4; ++d) {
-                if (probe::all_pairs_nvlink({a, b, c, d})) devs4 = {a, b, c, d};
-              }
-            }
-          }
-        }
-        const bool has_nvl4 = (devs4.size() == 4);
-        if (!has_nvl4) devs4 = {0, 1, 2, 3};
-
-        auto run_tpep4_case = [&](const char* link_mode, uint32_t expected_ss4_bit) {
-          multi::PipelineConfig pc_tp;
-          pc_tp.base = base_cfg;
-          pc_tp.base.sel.mode = kern::Mode::Default;
-          pc_tp.base.max_requests = 1;
-          pc_tp.base.max_rows = 2;
-          pc_tp.mode = multi::ParallelMode::TpEp;
-          pc_tp.link = link_mode;
-          pc_tp.stages.resize(4);
-          for (int k = 0; k < 4; ++k) {
-            pc_tp.stages[static_cast<size_t>(k)].device = devs4[static_cast<size_t>(k)];
-            pc_tp.stages[static_cast<size_t>(k)].layer_begin = 0;
-            pc_tp.stages[static_cast<size_t>(k)].layer_end = 2;
-            pc_tp.stages[static_cast<size_t>(k)].ep_rank = k;
-            pc_tp.stages[static_cast<size_t>(k)].ep_world = 4;
-          }
-          multi::MultiEngine pipe_tp(mf4, mb4, pc_tp);
-          for (int k = 0; k < 4; ++k) {
-            auto* stg = s7track::stage_of(pipe_tp.stage(k).impl());
-            check(stg != nullptr && !s7track::tp_ep_awaiting_peer_links(pipe_tp.stage(k).impl()) &&
-                      !pipe_tp.stage(k).impl().graphs.empty(),
-                  "4-GPU MultiEngine TP+EP must populate deferred CUDA Graphs during link_tp_ep_stages()");
-            if (expected_ss4_bit != 0u) {
-              check((stg->captured_ss4_mask & expected_ss4_bit) != 0u,
-                    "4-GPU MultiEngine TP+EP captured_ss4_mask must match expected SS4 kernel family");
-            }
-          }
-          const int rq = pipe_tp.open_request();
-          WindowIn w_tp;
-          w_tp.kind = WindowKind::Decode;
-          w_tp.rows.push_back({rq, 0, 0, -1, 1, exec::kRowCommit});
-          StepOut out_tp;
-          pipe_tp.run_window(w_tp, out_tp, false);
-          check(out_tp.next.size() == 1 && pipe_tp.position(rq) == 1,
-                "4-GPU MultiEngine TP+EP post-link graph must execute Decode cleanly");
-          pipe_tp.close();
-        };
-
-        uint32_t exp_host_bit = 0u;
-        uint32_t exp_nvl_bit = 0u;
-#if defined(CX_ARCH_PACK_VOLTA)
-        const char* env_eg = std::getenv("VX_VTQ_LL16_EAGER");
-        const char* env_3p = std::getenv("VX_VTQ_LL16_3PEER");
-        const char* env_l16 = std::getenv("VX_TP_LL16");
-        const bool sm70_ss4 = (prop.major == 7 && prop.minor == 0) &&
-                              kern::dense::p15::ss4_on() && kern::dense::p15::hc_q8s_on();
-        if (sm70_ss4) {
-          exp_host_bit = static_cast<uint32_t>(s7track::TpSs4CaptureBit::PcieHost);
-          if ((!env_eg || !*env_eg) && (!env_3p || !*env_3p) && (!env_l16 || std::atoi(env_l16) != 0)) {
-            exp_nvl_bit = static_cast<uint32_t>(s7track::TpSs4CaptureBit::Ll16ThreePeer);
-          }
-        }
-#endif
-        run_tpep4_case("host", exp_host_bit);
-        if (has_nvl4) run_tpep4_case("auto", exp_nvl_bit);
-      }
-
-      // (d) Verify block-interleaved pf_pack_hyper_f16s / pf_unpack_hyper_f16s GPU partition invariance:
-      //     (1) TP-EP host AllGather 256+256+256 pack -> 504+264 unpack (HCH = 8192), and
-      //     (2) PP/Hybrid host stage hop S_send = 64+64 pack -> S_recv = 32*4 unpack (HCH = 8192 & HCH = 128).
-      {
-        VX_CK(cudaSetDevice(device));
-        for (int hch_test : {8192, 128}) {
-          const int n_rows = (hch_test == 8192) ? 768 : 128;
-          const size_t row_wb = pf_hyper_f16s_bytes(1, hch_test);
-          std::vector<float> h_in(static_cast<size_t>(n_rows) * static_cast<size_t>(hch_test));
-          for (int r = 0; r < n_rows; ++r) {
-            const float base_v = (r + 1 == n_rows) ? 1.5f : (0.125f * static_cast<float>((r % 19) - 9));
-            for (int c = 0; c < hch_test; ++c) {
-              h_in[static_cast<size_t>(r) * hch_test + c] =
-                  (r + 1 == n_rows) ? 1.5f : (base_v + 0.01f * static_cast<float>((c % 31) - 15));
-            }
-          }
-          std::vector<uint8_t> h_wire_ref(static_cast<size_t>(n_rows) * row_wb);
-          std::vector<float> h_out_ref(h_in.size(), 0.0f);
-          pf_pack_hyper_f16s_host(h_in.data(), h_wire_ref.data(), n_rows, hch_test);
-          pf_unpack_hyper_f16s_host(h_wire_ref.data(), h_out_ref.data(), n_rows, hch_test);
-
-          float* d_in = nullptr;
-          float* d_out = nullptr;
-          uint8_t* d_wire = nullptr;
-          VX_CK(cudaMalloc(&d_in, h_in.size() * sizeof(float)));
-          VX_CK(cudaMalloc(&d_out, h_in.size() * sizeof(float)));
-          VX_CK(cudaMalloc(&d_wire, static_cast<size_t>(n_rows) * row_wb));
-          VX_CK(cudaMemcpy(d_in, h_in.data(), h_in.size() * sizeof(float), cudaMemcpyHostToDevice));
-          VX_CK(cudaMemset(d_out, 0, h_in.size() * sizeof(float)));
-          VX_CK(cudaMemset(d_wire, 0, static_cast<size_t>(n_rows) * row_wb));
-
-          if (hch_test == 8192) {
-            for (int rk = 0; rk < 3; ++rk) {
-              const int off = rk * 256;
-              pf_pack_hyper_f16s(d_in + static_cast<size_t>(off) * hch_test, d_wire + static_cast<size_t>(off) * row_wb,
-                                 256, hch_test, nullptr);
-            }
-            pf_unpack_hyper_f16s(d_wire, d_out, 504, hch_test, nullptr);
-            pf_unpack_hyper_f16s(d_wire + static_cast<size_t>(504) * row_wb,
-                                 d_out + static_cast<size_t>(504) * hch_test, 264, hch_test, nullptr);
-          } else {
-            for (int off = 0; off < n_rows; off += 64) {
-              pf_pack_hyper_f16s(d_in + static_cast<size_t>(off) * hch_test, d_wire + static_cast<size_t>(off) * row_wb,
-                                 64, hch_test, nullptr);
-            }
-            for (int off = 0; off < n_rows; off += 32) {
-              pf_unpack_hyper_f16s(d_wire + static_cast<size_t>(off) * row_wb,
-                                   d_out + static_cast<size_t>(off) * hch_test, 32, hch_test, nullptr);
-            }
-          }
-          VX_CK(cudaDeviceSynchronize());
-          std::vector<float> h_out_gpu(h_in.size(), 0.0f);
-          VX_CK(cudaMemcpy(h_out_gpu.data(), d_out, h_in.size() * sizeof(float), cudaMemcpyDeviceToHost));
-          cudaFree(d_wire);
-          cudaFree(d_out);
-          cudaFree(d_in);
-          for (size_t idx = 0; idx < h_out_gpu.size(); ++idx) {
-            check(h_out_gpu[idx] == h_out_ref[idx],
-                  "pf_pack_hyper_f16s / pf_unpack_hyper_f16s GPU split-span output must match per-row reference bit-for-bit");
-          }
-        }
-      }
-    }
   }
 }
 
-void kcheck_volta_p15(int& fails) {
-#if defined(CX_ARCH_PACK_VOLTA)
-  using namespace vx::kern;
-  auto line = [&](bool ok, const std::string& msg) {
-    std::printf("%s %s\n", ok ? "ok  " : "FAIL", msg.c_str());
-    if (!ok) ++fails;
-  };
-  auto dev_copy = [](const void* p, size_t n) {
-    void* d = nullptr;
-    VX_CK(cudaMalloc(&d, n));
-    VX_CK(cudaMemcpy(d, p, n, cudaMemcpyHostToDevice));
-    return d;
-  };
-  std::mt19937 rng(20261209u);
-  std::normal_distribution<float> nd(0.f, 1.f);
+bool engine_try_launch_router_bf16_tc(int type, const kern::GemvArgs& a, int rc, cudaStream_t st) {
+  return kern::dense::hc_tc::try_launch_router_bf16_tc(type, a, rc, st);
+}
 
-  // 1) Verify l1x_q8s_tc2_kernel (NP=1,2) and l1x_q8s_tc2_128_kernel (NP=4) directly across R={4,8,16}
-  {
-    const int K = 2048, M = 512, Rmax = 16;
-    const int64_t rb = (K / 32) * 34;
-    std::vector<uint8_t> h_q8(static_cast<size_t>(M) * rb);
-    for (int r = 0; r < M; ++r) {
-      for (int b = 0; b < K / 32; ++b) {
-        uint8_t* blk = h_q8.data() + static_cast<size_t>(r) * rb + b * 34;
-        const __half dh = __float2half((0.02f + 0.08f * static_cast<float>((r * 7 + b * 13) % 19) / 19.f) *
-                                       (((r + b) & 1) ? 1.f : -1.f));
-        std::memcpy(blk, &dh, 2);
-        for (int j = 0; j < 32; ++j)
-          blk[2 + j] = static_cast<uint8_t>(static_cast<int8_t>(((r * 31 + b * 17 + j * 11) % 251) - 125));
-      }
-    }
-    std::vector<uint8_t> h_q8s(h_q8.size());
-    dense::p15::pack_q8_to_q8s_down(h_q8.data(), h_q8s.data(), M, K);
-    std::vector<float> h_wf(static_cast<size_t>(M) * K);
-    for (int r = 0; r < M; ++r)
-      quant::dequant_row(T_Q8_0, h_q8.data() + static_cast<size_t>(r) * rb, h_wf.data() + static_cast<size_t>(r) * K, K);
-    std::vector<float> h_x(static_cast<size_t>(Rmax) * K);
-    for (auto& v : h_x) v = nd(rng);
-    std::vector<double> h_ref(static_cast<size_t>(Rmax) * M, 0.0), h_den(h_ref.size(), 0.0);
-    for (int t = 0; t < Rmax; ++t) {
-      for (int o = 0; o < M; ++o) {
-        double s = 0.0, a = 0.0;
-        for (int k = 0; k < K; ++k) {
-          const double p = static_cast<double>(h_wf[static_cast<size_t>(o) * K + k]) *
-                           static_cast<double>(h_x[static_cast<size_t>(t) * K + k]);
-          s += p;
-          a += std::fabs(p);
-        }
-        h_ref[static_cast<size_t>(t) * M + o] = s;
-        h_den[static_cast<size_t>(t) * M + o] = a;
-      }
-    }
-    auto* d_q8s = static_cast<uint8_t*>(dev_copy(h_q8s.data(), h_q8s.size()));
-    auto* d_x = static_cast<float*>(dev_copy(h_x.data(), h_x.size() * sizeof(float)));
-    float* d_y = nullptr;
-    VX_CK(cudaMalloc(&d_y, h_ref.size() * sizeof(float)));
-    for (int rtest : {4, 8, 16}) {
-      GemvArgs a{};
-      a.nseg = 1;
-      a.seg[0] = {d_q8s, rb, M, d_y, M, EPI_NONE};
-      a.total_rows = M;
-      a.ncols = K;
-      a.x = d_x;
-      a.ldx = K;
-      a.rows = rtest;
-      dense::p15::l1x_launch_q8s(a, rtest, nullptr);
-      VX_CK(cudaGetLastError());
-      std::vector<float> h_got(static_cast<size_t>(rtest) * M);
-      VX_CK(cudaMemcpy(h_got.data(), d_y, h_got.size() * sizeof(float), cudaMemcpyDeviceToHost));
-      double err_tc = 0.0;
-      bool fin = true;
-      for (size_t i = 0; i < h_got.size(); ++i) {
-        fin &= std::isfinite(h_got[i]);
-        err_tc = std::max(err_tc, std::fabs(h_got[i] - h_ref[i]) / std::max(h_den[i], 1e-30));
-      }
-      line(fin && err_tc <= 1e-5, std::format("q8s l1x_tc2 R={} ({}x{}): max |err|/sum|wx| = {:.2e}", rtest, M, K, err_tc));
-    }
-    // 1b) Verify Volta m8n8k4 FUSED_AM head + partial argmax (l1x_try_launch_head_argmax + argmax_final_kernel)
-    float* d_amv = nullptr;
-    int32_t *d_ami = nullptr, *d_am_out = nullptr;
-    exec::WindowHeader* d_wh = nullptr;
-    VX_CK(cudaMalloc(&d_amv, static_cast<size_t>(Rmax) * 512 * sizeof(float)));
-    VX_CK(cudaMalloc(&d_ami, static_cast<size_t>(Rmax) * 512 * sizeof(int32_t)));
-    VX_CK(cudaMalloc(&d_am_out, static_cast<size_t>(Rmax) * sizeof(int32_t)));
-    VX_CK(cudaMalloc(&d_wh, sizeof(exec::WindowHeader)));
-    for (int row_off : {0, 1000}) {
-      for (int rtest : {4, 8, 16}) {
-        exec::WindowHeader h_wh{};
-        h_wh.n_rows = rtest;
-        VX_CK(cudaMemcpy(d_wh, &h_wh, sizeof(h_wh), cudaMemcpyHostToDevice));
-        VX_CK(cudaMemset(d_y, 0, static_cast<size_t>(rtest) * M * sizeof(float)));
-        GemvArgs a{};
-        a.nseg = 1;
-        a.seg[0] = {d_q8s, rb, M, d_y, M, EPI_NONE};
-        a.total_rows = M;
-        a.ncols = K;
-        a.x = d_x;
-        a.ldx = K;
-        a.hdr = d_wh;
-        a.rows = rtest;
-        int nparts = 0;
-        const bool launched = dense::p15::l1x_try_launch_head_argmax(
-            T_Q8S, a, rtest, d_amv, d_ami, 512, &nparts, nullptr, row_off, 256);
-        if (launched) {
-          argmax_final_kernel<<<rtest, 32, 0, nullptr>>>(d_wh, d_amv, d_ami, nparts, d_am_out);
-          VX_CK(cudaGetLastError());
-          std::vector<float> h_got(static_cast<size_t>(rtest) * M);
-          std::vector<int32_t> h_top(static_cast<size_t>(rtest));
-          VX_CK(cudaMemcpy(h_got.data(), d_y, h_got.size() * sizeof(float), cudaMemcpyDeviceToHost));
-          VX_CK(cudaMemcpy(h_top.data(), d_am_out, h_top.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
-          double err_tc = 0.0;
-          bool fin = true, am_ok = true;
-          for (int t = 0; t < rtest; ++t) {
-            float bv = -INFINITY;
-            int32_t bi = -1;
-            for (int o = 0; o < M; ++o) {
-              const float v = h_got[static_cast<size_t>(t) * M + o];
-              fin &= std::isfinite(v);
-              err_tc = std::max(err_tc, std::fabs(v - h_ref[static_cast<size_t>(t) * M + o]) /
-                                            std::max(h_den[static_cast<size_t>(t) * M + o], 1e-30));
-              if (std::isfinite(v) && (v > bv || (v == bv && o + row_off < bi))) {
-                bv = v;
-                bi = o + row_off;
-              }
-            }
-            if (h_top[static_cast<size_t>(t)] != bi) am_ok = false;
-          }
-          line(fin && err_tc <= 1e-5 && am_ok,
-               std::format("q8s l1x_fused_am R={} off={} parts={}: max |err|/sum|wx| = {:.2e}, argmax={}",
-                           rtest, row_off, nparts, err_tc, am_ok ? "exact" : "MISMATCH"));
-        }
-      }
-    }
-    cudaFree(d_amv), cudaFree(d_ami), cudaFree(d_am_out), cudaFree(d_wh);
-    cudaFree(d_q8s), cudaFree(d_x), cudaFree(d_y);
-  }
+int engine_kcheck_q8s_up_row_bytes(int K) {
+  return kern::dense::p15::q8s_up_row_bytes(K);
+}
 
-  // 2) Verify hc_down_q8s_r1 (4-CTA inject, F32 & Q8_0 inject weights) + hc_up_q8s_r1 vs FP64 for H=2048, pre_ss={0,1}
-  for (int H_hc : {2048}) {
-    const int M_hc = H_hc / 8, K_hc = 4 * H_hc;
-    const int64_t dn_rb = (K_hc / 32) * 34;
-    const int64_t up_rb_q8 = (M_hc / 32) * 34;
-    const int64_t up_rb_q8s = dense::p15::q8s_up_row_bytes(M_hc);
-    std::vector<uint8_t> h_dn_q8(static_cast<size_t>(M_hc) * dn_rb);
-    std::vector<uint8_t> h_up_q8(static_cast<size_t>(K_hc) * up_rb_q8);
-    std::vector<uint8_t> h_inj_q8(static_cast<size_t>(4) * dn_rb);
-    for (int r = 0; r < M_hc; ++r)
-      for (int b = 0; b < K_hc / 32; ++b) {
-        uint8_t* p = h_dn_q8.data() + static_cast<size_t>(r) * dn_rb + b * 34;
-        const __half dh = __float2half(0.03f * (((r + b) & 1) ? 1.f : -1.f));
-        std::memcpy(p, &dh, 2);
-        for (int j = 0; j < 32; ++j) p[2 + j] = static_cast<uint8_t>(static_cast<int8_t>(((r * 13 + b * 7 + j * 5) % 121) - 60));
-      }
-    for (int r = 0; r < K_hc; ++r)
-      for (int b = 0; b < M_hc / 32; ++b) {
-        uint8_t* p = h_up_q8.data() + static_cast<size_t>(r) * up_rb_q8 + b * 34;
-        const __half dh = __float2half(0.02f * (((r + b) & 1) ? 1.f : -1.f));
-        std::memcpy(p, &dh, 2);
-        for (int j = 0; j < 32; ++j) p[2 + j] = static_cast<uint8_t>(static_cast<int8_t>(((r * 11 + b * 19 + j * 3) % 121) - 60));
-      }
-    for (int r = 0; r < 4; ++r)
-      for (int b = 0; b < K_hc / 32; ++b) {
-        uint8_t* p = h_inj_q8.data() + static_cast<size_t>(r) * dn_rb + b * 34;
-        const __half dh = __float2half(0.015f * (((r + b) & 1) ? 1.f : -1.f));
-        std::memcpy(p, &dh, 2);
-        for (int j = 0; j < 32; ++j) p[2 + j] = static_cast<uint8_t>(static_cast<int8_t>(((r * 17 + b * 23 + j * 7) % 121) - 60));
-      }
-    std::vector<uint8_t> h_dn_q8s(h_dn_q8.size()), h_up_q8s(static_cast<size_t>(K_hc) * up_rb_q8s);
-    dense::p15::pack_q8_to_q8s_down(h_dn_q8.data(), h_dn_q8s.data(), M_hc, K_hc);
-    dense::p15::pack_q8_to_q8s_up(h_up_q8.data(), h_up_q8s.data(), K_hc, M_hc);
-    std::vector<float> h_dn_f(static_cast<size_t>(M_hc) * K_hc), h_up_f(static_cast<size_t>(K_hc) * M_hc);
-    std::vector<float> h_inj_f32(static_cast<size_t>(4) * K_hc);
-    for (int r = 0; r < M_hc; ++r) quant::dequant_row(T_Q8_0, h_dn_q8.data() + static_cast<size_t>(r) * dn_rb, h_dn_f.data() + static_cast<size_t>(r) * K_hc, K_hc);
-    for (int r = 0; r < K_hc; ++r) quant::dequant_row(T_Q8_0, h_up_q8.data() + static_cast<size_t>(r) * up_rb_q8, h_up_f.data() + static_cast<size_t>(r) * M_hc, M_hc);
-    for (int r = 0; r < 4; ++r) quant::dequant_row(T_Q8_0, h_inj_q8.data() + static_cast<size_t>(r) * dn_rb, h_inj_f32.data() + static_cast<size_t>(r) * K_hc, K_hc);
-    std::vector<float> h_hyp(K_hc), h_nw(K_hc);
-    for (auto& v : h_hyp) v = nd(rng) * 0.5f;
-    for (auto& v : h_nw) v = 0.7f + 0.2f * nd(rng);
-    const float eps_hc = 1e-6f;
-    double rv_ref[4] = {};
-    std::vector<double> hyp4_ref(K_hc);
-    for (int s = 0; s < 4; ++s) {
-      double ss = 0.0;
-      for (int i = 0; i < H_hc; ++i) {
-        const double hv = h_hyp[s * H_hc + i];
-        ss += hv * hv;
-        hyp4_ref[s * H_hc + i] = hv * h_nw[s * H_hc + i];
-      }
-      rv_ref[s] = 1.0 / std::sqrt(ss / H_hc + eps_hc);
-    }
-    std::vector<double> t320_ref(M_hc, 0.0), inj_ref(4, 0.0), mix_ref(H_hc, 0.0);
-    for (int o = 0; o < M_hc; ++o) {
-      double tot = 0.0;
-      for (int s = 0; s < 4; ++s) {
-        double acc = 0.0;
-        for (int i = 0; i < H_hc; ++i) acc += h_dn_f[static_cast<size_t>(o) * K_hc + s * H_hc + i] * hyp4_ref[s * H_hc + i];
-        tot += acc * rv_ref[s];
-      }
-      const double z = tot * 0.25;
-      t320_ref[o] = z / (1.0 + std::exp(-z));
-    }
-    for (int r = 0; r < 4; ++r) {
-      double tot = 0.0;
-      for (int s = 0; s < 4; ++s) {
-        double acc = 0.0;
-        for (int i = 0; i < H_hc; ++i) acc += h_inj_f32[static_cast<size_t>(r) * K_hc + s * H_hc + i] * hyp4_ref[s * H_hc + i];
-        tot += acc * rv_ref[s];
-      }
-      inj_ref[r] = 2.0 / (1.0 + std::exp(-(tot * 0.25)));
-    }
-    for (int i = 0; i < H_hc; ++i) {
-      double m = 0.0;
-      for (int s = 0; s < 4; ++s) {
-        double acc = 0.0;
-        for (int o = 0; o < M_hc; ++o) acc += h_up_f[static_cast<size_t>(s * H_hc + i) * M_hc + o] * t320_ref[o];
-        m += (1.0 / (1.0 + std::exp(-acc))) * (rv_ref[s] * 0.25) * hyp4_ref[s * H_hc + i];
-      }
-      mix_ref[i] = m;
-    }
-    auto* d_dn = static_cast<uint8_t*>(dev_copy(h_dn_q8s.data(), h_dn_q8s.size()));
-    auto* d_up = static_cast<uint8_t*>(dev_copy(h_up_q8s.data(), h_up_q8s.size()));
-    auto* d_iw_f32 = static_cast<uint8_t*>(dev_copy(h_inj_f32.data(), h_inj_f32.size() * 4));
-    auto* d_iw_q8 = static_cast<uint8_t*>(dev_copy(h_inj_q8.data(), h_inj_q8.size()));
-    auto* d_hyp = static_cast<float*>(dev_copy(h_hyp.data(), h_hyp.size() * sizeof(float)));
-    auto* d_nw = static_cast<float*>(dev_copy(h_nw.data(), h_nw.size() * sizeof(float)));
-    float *d_hyp4s = nullptr, *d_t320 = nullptr, *d_inj = nullptr, *d_mix = nullptr;
-    VX_CK(cudaMalloc(&d_hyp4s, K_hc * 4));
-    VX_CK(cudaMalloc(&d_t320, M_hc * 4));
-    VX_CK(cudaMalloc(&d_inj, 16));
-    VX_CK(cudaMalloc(&d_mix, H_hc * 4));
-    int cur_dev_hc = 0;
-    VX_CK(cudaGetDevice(&cur_dev_hc));
-    cudaStream_t st_hc_a = nullptr, st_hc_b = nullptr;
-    VX_CK(cudaStreamCreateWithFlags(&st_hc_a, cudaStreamNonBlocking));
-    VX_CK(cudaStreamCreateWithFlags(&st_hc_b, cudaStreamNonBlocking));
-    (void)dense::tc2_slot(st_hc_a);
-    const int slot_hc_b = dense::tc2_slot(st_hc_b);
-    for (int inj_t : {static_cast<int>(T_F32), static_cast<int>(T_Q8_0)}) {
-      const uint8_t* d_iw = (inj_t == T_Q8_0) ? d_iw_q8 : d_iw_f32;
-      const int64_t irb = (inj_t == T_Q8_0) ? dn_rb : static_cast<int64_t>(K_hc) * 4;
-      for (int pre : {0, 1, 2}) {
-        cudaStream_t run_st = (pre == 2) ? st_hc_b : nullptr;
-        const bool use_ffn = (pre == 2);
-        VX_CK(cudaMemsetAsync(d_t320, 0, M_hc * 4, run_st));
-        VX_CK(cudaMemsetAsync(d_inj, 0, 16, run_st));
-        VX_CK(cudaMemsetAsync(d_mix, 0, H_hc * 4, run_st));
-        if (pre == 1) {
-          const int slot_hc = dense::tc2_slot(nullptr);
-          if (H_hc == 2048) dense::p15::hc_ss4_hyp4s_kernel<2048><<<dim3(8, 1), 256>>>(nullptr, 0, 1, slot_hc, d_hyp, d_nw, d_hyp4s);
-          else dense::p15::hc_ss4_hyp4s_kernel<2560><<<dim3(10, 1), 256>>>(nullptr, 0, 1, slot_hc, d_hyp, d_nw, d_hyp4s);
-        } else if (pre == 2) {
-          if (H_hc == 2048) dense::p15::hc_ss4_hyp4s_kernel<2048><<<dim3(8, 1), 256, 0, run_st>>>(nullptr, 0, 1, slot_hc_b, d_hyp, d_nw, d_hyp4s);
-          else dense::p15::hc_ss4_hyp4s_kernel<2560><<<dim3(10, 1), 256, 0, run_st>>>(nullptr, 0, 1, slot_hc_b, d_hyp, d_nw, d_hyp4s);
-          float* dst_ffn = dense::p15::hc_q8s_ffn_ss4_ptr(slot_hc_b);
-          const float* src_ss0 = dense::p15::hc_q8s_ss4_ptr(slot_hc_b);
-          if (!(slot_hc_b >= 1 && dst_ffn != nullptr && src_ss0 != nullptr))
-            fail("hc_q8s_ffn_ss4_ptr/hc_q8s_ss4_ptr must resolve non-null on multi-stream slot >= 1");
-          VX_CK(cudaMemcpyAsync(dst_ffn, src_ss0, static_cast<size_t>(4 * (H_hc / 256)) * sizeof(float),
-                                cudaMemcpyDeviceToDevice, run_st));
-        }
-        dense::p15::launch_hc_q8s(nullptr, 1, d_dn, d_up, d_iw, inj_t, irb, true,
-                                  d_nw, eps_hc, d_hyp, K_hc, d_hyp4s, d_t320, M_hc, d_inj, d_mix,
-                                  pre != 0, run_st, H_hc, true, use_ffn);
-        if (run_st) VX_CK(cudaStreamSynchronize(run_st));
-        VX_CK(cudaGetLastError());
-        std::vector<float> got_t(M_hc), got_i(4), got_m(H_hc);
-        VX_CK(cudaMemcpy(got_t.data(), d_t320, M_hc * 4, cudaMemcpyDeviceToHost));
-        VX_CK(cudaMemcpy(got_i.data(), d_inj, 16, cudaMemcpyDeviceToHost));
-        VX_CK(cudaMemcpy(got_m.data(), d_mix, H_hc * 4, cudaMemcpyDeviceToHost));
-        double em_t = 0.0, em_i = 0.0, em_m = 0.0;
-        bool fin_ok = true;
-        for (int o = 0; o < M_hc; ++o) { fin_ok &= std::isfinite(got_t[o]); em_t = std::max(em_t, std::fabs(got_t[o] - t320_ref[o])); }
-        for (int r = 0; r < 4; ++r) { fin_ok &= std::isfinite(got_i[r]); em_i = std::max(em_i, std::fabs(got_i[r] - inj_ref[r])); }
-        for (int i = 0; i < H_hc; ++i) { fin_ok &= std::isfinite(got_m[i]); em_m = std::max(em_m, std::fabs(got_m[i] - mix_ref[i])); }
-        line(fin_ok && em_t <= 1e-4 && em_i <= 1e-4 && em_m <= 1e-4,
-             std::format("hc_q8s_r1 H={} inj={} pre_ss={}: max_t {:.2e}, max_inj {:.2e}, max_mix {:.2e}",
-                         H_hc, inj_t == T_Q8_0 ? "Q8_0" : "F32", pre, em_t, em_i, em_m));
-      }
-    }
-    dense::tc2_release_slot(cur_dev_hc, st_hc_b);
-    dense::tc2_release_slot(cur_dev_hc, st_hc_a);
-    (void)cudaStreamDestroy(st_hc_b);
-    (void)cudaStreamDestroy(st_hc_a);
-    cudaFree(d_dn), cudaFree(d_up), cudaFree(d_iw_f32), cudaFree(d_iw_q8), cudaFree(d_hyp), cudaFree(d_nw);
-    cudaFree(d_hyp4s), cudaFree(d_t320), cudaFree(d_inj), cudaFree(d_mix);
-  }
+void engine_kcheck_pack_hc_q8s(const uint8_t* dn_q8, uint8_t* dn_q8s, const uint8_t* up_q8, uint8_t* up_q8s, int H) {
+  const int K = 4 * H;
+  const int M = H / 8;
+  kern::dense::p15::pack_q8_to_q8s_down(dn_q8, dn_q8s, M, K);
+  kern::dense::p15::pack_q8_to_q8s_up(up_q8, up_q8s, K, M);
+}
+
+bool engine_kcheck_launch_hc_q8s(
+    const exec::WindowHeader* hdr, int R, int H,
+    const uint8_t* wdn_q8s, const uint8_t* wup_q8s,
+    const uint8_t* winj, int inj_type, int64_t inj_rb, bool has_inject,
+    const float* norm, float eps, const float* hyper,
+    float* hyp4s, float* t320, float* inj, float* mixed, cudaStream_t st) {
+  const int K = 4 * H;
+  const int M = H / 8;
+  if (!kern::dense::p15::hc_q8s_supported(K, M, M, K, H, 4, has_inject, inj_type, K, 4)) return false;
+  kern::dense::p15::launch_hc_q8s(hdr, R, wdn_q8s, wup_q8s, winj, inj_type, inj_rb, has_inject,
+                                  norm, eps, hyper, K, hyp4s, t320, M, inj, mixed, false, st, H);
+  return true;
+}
+
+bool engine_kcheck_r5_hc_mega(
+    const exec::WindowHeader* hdr, int H,
+    const uint8_t* wdn_q8s, const uint8_t* wup_q8s,
+    const uint8_t* winj, int inj_type, int64_t inj_rb, bool has_inject,
+    const float* norm, float eps, const float* hyper,
+    float* hyp4s, float* t320, float* inj, float* mixed, cudaStream_t st) {
+#if defined(CX_ARCH_PACK_AMPERE)
+  vx::arch::ampere::r5::R5HcDesc hc{};
+  hc.wdn_q8s = wdn_q8s;
+  hc.wup_q8s = wup_q8s;
+  hc.winj = winj;
+  hc.norm = norm;
+  hc.inj_rb = inj_rb;
+  hc.inj_type = inj_type;
+  hc.has_inject = has_inject ? 1 : 0;
+  return vx::arch::ampere::r5::try_launch_hc_q8s_r1_mega(
+      hdr, H, 0, eps, false, nullptr, hc, hyper, hyp4s, t320, inj, mixed, st);
 #else
-  (void)fails;
+  (void)hdr; (void)H; (void)wdn_q8s; (void)wup_q8s; (void)winj; (void)inj_type; (void)inj_rb;
+  (void)has_inject; (void)norm; (void)eps; (void)hyper; (void)hyp4s; (void)t320; (void)inj; (void)mixed; (void)st;
+  return false;
+#endif
+}
+
+bool engine_kcheck_r5_gdn_mega(
+    const exec::WindowHeader* hdr, const exec::Row* rows, const exec::RequestSlot* slots,
+    kern::Pools P, kern::Dims D, int ab_type,
+    const float* mixed,
+    const uint8_t* w_qkv, int64_t rb_qkv, const uint8_t* w_z, int64_t rb_z,
+    const uint8_t* w_alpha, int64_t rb_alpha, const uint8_t* w_beta, int64_t rb_beta,
+    const float* conv_w, const float* A, const float* dt_bias, const float* ssm_norm,
+    const uint8_t* w_out, int64_t rb_out,
+    float* qkvb, float* zb, float* ab_a, float* ab_b, float* conv_out, float* ob, float* ob2,
+    const float* inj, float* hyper, const float* ffn_nw, float* hyp4s, cudaStream_t st) {
+#if defined(CX_ARCH_PACK_AMPERE)
+  vx::arch::ampere::r5::R5GdnParams gp{};
+  gp.hdr = hdr; gp.rows = rows; gp.slots = slots; gp.P = P; gp.D = D; gp.gl = 0; gp.slot = 0;
+  gp.mixed = mixed;
+  gp.w_qkv = w_qkv; gp.rb_qkv = rb_qkv; gp.w_z = w_z; gp.rb_z = rb_z;
+  gp.w_alpha = w_alpha; gp.rb_alpha = rb_alpha; gp.w_beta = w_beta; gp.rb_beta = rb_beta;
+  gp.conv_w = conv_w; gp.A = A; gp.dt_bias = dt_bias; gp.ssm_norm = ssm_norm;
+  gp.w_out = w_out; gp.rb_out = rb_out;
+  gp.qkvb = qkvb; gp.zb = zb; gp.ab_a = ab_a; gp.ab_b = ab_b;
+  gp.conv_out = conv_out; gp.ob = ob; gp.ob2 = ob2;
+  gp.inj = inj; gp.hyper = hyper; gp.ffn_nw = ffn_nw; gp.hyp4s = hyp4s;
+  return vx::arch::ampere::r5::try_launch_gdn_r1_mega(ab_type, gp, st);
+#else
+  (void)hdr; (void)rows; (void)slots; (void)P; (void)D; (void)ab_type; (void)mixed;
+  (void)w_qkv; (void)rb_qkv; (void)w_z; (void)rb_z; (void)w_alpha; (void)rb_alpha; (void)w_beta; (void)rb_beta;
+  (void)conv_w; (void)A; (void)dt_bias; (void)ssm_norm; (void)w_out; (void)rb_out;
+  (void)qkvb; (void)zb; (void)ab_a; (void)ab_b; (void)conv_out; (void)ob; (void)ob2;
+  (void)inj; (void)hyper; (void)ffn_nw; (void)hyp4s; (void)st;
+  return false;
+#endif
+}
+
+bool engine_kcheck_r5_qsa_mega(
+    const exec::WindowHeader* hdr, const exec::Row* rows, const exec::RequestSlot* slots,
+    kern::Pools P, kern::Dims D, int sel_stride, int max_chunks, int iq_type, int ik_type,
+    const float* mixed,
+    const uint8_t* w_q, int64_t rb_q, const uint8_t* w_k, int64_t rb_k, const uint8_t* w_v, int64_t rb_v,
+    const uint8_t* w_iq, int64_t rb_iq, const uint8_t* w_ik, int64_t rb_ik,
+    const float* q_norm, const float* k_norm, const float* iq_norm, const float* ik_norm,
+    const float* inv_freq, const uint8_t* w_o, int64_t rb_o,
+    float* qg, float* kb, float* vb, float* iqb, float* rkb, float* q_out, float* iq_out,
+    float* scores, int32_t* sel, int32_t* n_sel, float* part_o, float* part_ml, float* att,
+    const float* inj, float* hyper, const float* ffn_nw, float* hyp4s, cudaStream_t st) {
+#if defined(CX_ARCH_PACK_AMPERE)
+  vx::arch::ampere::r5::R5QsaParams qp{};
+  qp.hdr = hdr; qp.rows = rows; qp.slots = slots; qp.P = P; qp.D = D; qp.ql = 0; qp.slot = 0;
+  qp.fast_fp32 = 0; qp.sel_stride = sel_stride; qp.max_chunks = max_chunks;
+  qp.iq_type = iq_type; qp.ik_type = ik_type;
+  qp.mixed = mixed;
+  qp.w_q = w_q; qp.rb_q = rb_q; qp.w_k = w_k; qp.rb_k = rb_k; qp.w_v = w_v; qp.rb_v = rb_v;
+  qp.w_iq = w_iq; qp.rb_iq = rb_iq; qp.w_ik = w_ik; qp.rb_ik = rb_ik;
+  qp.q_norm = q_norm; qp.k_norm = k_norm; qp.iq_norm = iq_norm; qp.ik_norm = ik_norm;
+  qp.inv_freq = inv_freq; qp.w_o = w_o; qp.rb_o = rb_o;
+  qp.qg = qg; qp.kb = kb; qp.vb = vb; qp.iqb = iqb; qp.rkb = rkb;
+  qp.q_out = q_out; qp.iq_out = iq_out; qp.scores = scores; qp.sel = sel; qp.n_sel = n_sel;
+  qp.part_o = part_o; qp.part_ml = part_ml; qp.att = att;
+  qp.inj = inj; qp.hyper = hyper; qp.ffn_nw = ffn_nw; qp.hyp4s = hyp4s;
+  return vx::arch::ampere::r5::try_launch_qsa_r1_mega(qp, st);
+#else
+  (void)hdr; (void)rows; (void)slots; (void)P; (void)D; (void)sel_stride; (void)max_chunks;
+  (void)iq_type; (void)ik_type; (void)mixed; (void)w_q; (void)rb_q; (void)w_k; (void)rb_k;
+  (void)w_v; (void)rb_v; (void)w_iq; (void)rb_iq; (void)w_ik; (void)rb_ik; (void)q_norm; (void)k_norm;
+  (void)iq_norm; (void)ik_norm; (void)inv_freq; (void)w_o; (void)rb_o; (void)qg; (void)kb; (void)vb;
+  (void)iqb; (void)rkb; (void)q_out; (void)iq_out; (void)scores; (void)sel; (void)n_sel;
+  (void)part_o; (void)part_ml; (void)att; (void)inj; (void)hyper; (void)ffn_nw; (void)hyp4s; (void)st;
+  return false;
+#endif
+}
+
+bool engine_kcheck_r5_moe_mega(
+    const exec::WindowHeader* hdr, kern::Dims D, int gu_type, int dn_type, int fs,
+    const uint8_t* ffn_dn, const uint8_t* ffn_up, const uint8_t* ffn_inj, int inj_type, int64_t inj_rb, const float* ffn_norm,
+    const uint8_t* nxt_dn, const uint8_t* nxt_up, const uint8_t* nxt_inj, const float* nxt_norm,
+    const uint8_t* w_router, int64_t rb_router, const float* w_shg,
+    const uint8_t* w_gsh, const uint8_t* w_ush, int64_t rb_sh_gu,
+    const uint8_t* w_dsh, int64_t rb_sh_dn,
+    const uint64_t* d_vram_ptr, int64_t up_off, int64_t down_off, int64_t gu_row, int64_t down_row,
+    float* hyper, float* hyp4s, float* t320, float* inj, float* mixed,
+    float* rlog, float* shl, int32_t* chosen, float* wts, float* sg, uint64_t* cell_ptr,
+    void* xq, float* hbuf_entries, void* hq, float* dbuf, float* hs, float* ds, cudaStream_t st) {
+#if defined(CX_ARCH_PACK_AMPERE)
+  vx::arch::ampere::r5::R5MoeMegaParams mp{};
+  mp.hdr = hdr; mp.D = D; mp.layer = 0; mp.slot = 0;
+  mp.pre_ss = 0; mp.run_next_hc = 1; mp.has_next_nw = 1; mp.bump_windows = 0;
+  mp.hc_ffn = {ffn_dn, ffn_up, ffn_inj, ffn_norm, inj_rb, inj_type, 1};
+  mp.hc_next = {nxt_dn, nxt_up, nxt_inj, nxt_norm, inj_rb, inj_type, 1};
+  mp.w_router = w_router; mp.rb_router = rb_router; mp.w_shg = w_shg;
+  mp.w_gate_sh = w_gsh; mp.w_up_sh = w_ush; mp.rb_sh_gu = rb_sh_gu;
+  mp.w_down_sh = w_dsh; mp.rb_sh_dn = rb_sh_dn; mp.fs = fs;
+  mp.d_vram_ptr = d_vram_ptr; mp.up_off = up_off; mp.down_off = down_off; mp.gu_row = gu_row; mp.down_row = down_row;
+  mp.hyper = hyper; mp.hyp4s = hyp4s; mp.t320 = t320; mp.inj = inj; mp.mixed = mixed;
+  mp.rlog = rlog; mp.shl = shl; mp.chosen = chosen; mp.wts = wts; mp.sg = sg; mp.cell_ptr = cell_ptr;
+  mp.xq = reinterpret_cast<kern::fitq_k::FitqAct128*>(xq);
+  mp.hbuf_entries = hbuf_entries;
+  mp.hq = reinterpret_cast<kern::fitq_k::FitqAct128*>(hq);
+  mp.dbuf = dbuf; mp.hs = hs; mp.ds = ds;
+  return vx::arch::ampere::r5::try_launch_moe_nexthc_r1_mega(gu_type, dn_type, mp, st);
+#else
+  (void)hdr; (void)D; (void)gu_type; (void)dn_type; (void)fs;
+  (void)ffn_dn; (void)ffn_up; (void)ffn_inj; (void)inj_type; (void)inj_rb; (void)ffn_norm;
+  (void)nxt_dn; (void)nxt_up; (void)nxt_inj; (void)nxt_norm;
+  (void)w_router; (void)rb_router; (void)w_shg; (void)w_gsh; (void)w_ush; (void)rb_sh_gu;
+  (void)w_dsh; (void)rb_sh_dn; (void)d_vram_ptr; (void)up_off; (void)down_off; (void)gu_row; (void)down_row;
+  (void)hyper; (void)hyp4s; (void)t320; (void)inj; (void)mixed; (void)rlog; (void)shl;
+  (void)chosen; (void)wts; (void)sg; (void)cell_ptr; (void)xq; (void)hbuf_entries; (void)hq;
+  (void)dbuf; (void)hs; (void)ds; (void)st;
+  return false;
 #endif
 }
 

@@ -102,15 +102,13 @@ void apply_mode_preset(Selection& sel, const ModePreset& preset) {
 namespace {
 int vram_class_gb(uint64_t vram) {
   const uint64_t gb = (vram + (512ull << 20)) >> 30;
-  if (gb >= 120) return 128;
-  if (gb >= 90) return 96;
+  if (gb >= 112) return 128;
+  if (gb >= 88) return 96;
   if (gb >= 72) return 80;
   if (gb >= 56) return 64;
   if (gb >= 44) return 48;
   if (gb >= 36) return 40;
-  if (gb >= 24) return 32;
-  if (gb >= 14) return 16;
-  return static_cast<int>(gb);
+  return gb >= 24 ? 32 : (gb >= 14 ? 16 : static_cast<int>(gb));
 }
 std::string fmt_name(uint32_t f) {
   if (f == kAnyFormat) return "any";
@@ -292,7 +290,7 @@ bool Entry::compat_allowed(const Selection& s, int rows) const {
 namespace {
 bool card_allowed_for_selection(const CardMatch& cm, const CardKey& card, const Selection& sel) {
   if (!cm.matches(card)) return false;
-  if (sel.mode == Mode::Exact && !sel.verify) {
+  if (sel.mode == Mode::Exact && !sel.verify && !sel.lossless_preset) {
     static const bool allow_cross = [] {
       const char* e = std::getenv("VX_ALLOW_CROSS_ARCH_EXACT");
       return e && e[0] == '1';
@@ -964,8 +962,7 @@ void register_s4_prefill_entries(Registry& reg, int pf_rmax, bool pf_far_default
     Entry e;
     e.op = op;
     if (*feature) {
-      const bool is_pf_hi = (std::string_view(feature) == "pf_hi");
-      e.lossy = (is_pf_hi && pf_hi_default) ? Lossy::DefaultOn : Lossy::OptIn;
+      e.lossy = Lossy::OptIn;
       e.feature = feature;
       e.default_mode_only = true;
     }
@@ -1101,7 +1098,7 @@ void register_s4_prefill_entries(Registry& reg, int pf_rmax, bool pf_far_default
                         "sm_70 fp16-KV TC vs SIMT direct check",
                         "28-seg eval 6,392 fp16-KV TC vs SIMT attention (hc_q8 off) + 4-prompt argmax", 7.85e-3};
   const Verdict hi{Precision::Lossy, 1, pf_rmax, 9.87e-3, 3.48, false,
-                   "28-seg eval 6,392 fp32-KV arm mean 9.87e-3 p99 0.105 (fp16-KV clean 0.02612 vs 0.02784); unlocks 1-pass FP16 TC & cuBLAS MoE prefill -> DefaultOn in Default mode"};
+                   "28-seg eval 6,392 fp32-KV arm mean 9.87e-3 p99 0.105 (fp16-KV clean 0.02612 vs 0.02784); 4Kx3 TTFT +0.18 %, 32K +0.84 % slower -> OptIn"};
   // pf_gemm_hilo/tc22 (T_F32) remains Unverified (and off by default unless VX_PF_F32_TC=1 with --verify)
   // until dedicated 28-segment KL evaluation is recorded directly on tc22.
   reg.set_verdict("pf_gemm_hilo", "s1", T_F32, exact);
@@ -1187,7 +1184,7 @@ const Registry& validation_registry() {
     }
     offload::apply_verdicts(r, offload::cpu::Isa::Avx2);
     register_s2_spec_entries(r, 40, 8, 40, true, true, true, true);
-    register_s4_prefill_entries(r, 1 << 24, false, true);
+    register_s4_prefill_entries(r, 1 << 24, false, false);
     vx::arch::register_arch_pack_entries(r);
     return r;
   }();
@@ -1352,9 +1349,6 @@ void validate_lossy_env_gates(const Selection& sel, bool prefill_allowed) {
         if (d.size() == impl.size() + 2 && d.substr(0, 2) == "*/" && d.substr(2) == impl) return true;
         if (d.size() == op.size() + 1 + impl.size() && d.substr(0, op.size()) == op &&
             d[op.size()] == '/' && d.substr(op.size() + 1) == impl) return true;
-        const size_t oi = op.size() + 1 + impl.size();
-        if (d.size() > oi + 1 && d.substr(0, op.size()) == op && d[op.size()] == '/' &&
-            d.substr(op.size() + 1, impl.size()) == impl && d[oi] == '@') return true;
       }
     }
     return false;
@@ -1374,9 +1368,8 @@ void validate_lossy_env_gates(const Selection& sel, bool prefill_allowed) {
     const bool req_hi = (s_hi && *s_hi && std::atoi(s_hi) != 0) ||
                         (s_hilo && *s_hilo && std::atoi(s_hilo) == 0) ||
                         (s_def && *s_def && std::atoi(s_def) > 0);
-    if (req_hi && (sel.mode != Mode::Default || sel.require_batch_invariance ||
-                   is_disabled("pf_hi", "pf_gemm_hi", "s4"))) {
-      fail("prefill: VX_PF_HI / VX_PF_HILO=0 / VX_PF_HI_DEFAULT requires Default mode (non-reproducible) without disabling pf_hi");
+    if (req_hi && !is_opted("pf_hi", "pf_gemm_hi", "s4")) {
+      fail("prefill: VX_PF_HI / VX_PF_HILO=0 / VX_PF_HI_DEFAULT requires Default mode (non-reproducible) and --opt-in pf_hi");
     }
     if (const char* s_far = std::getenv("VX_PF_FAR"); s_far && *s_far && std::atoi(s_far) > 0) {
       if (!is_opted("pf_far", "pf_moe_far", "s4")) {
@@ -1434,24 +1427,6 @@ void validate_lossy_env_gates(const Selection& sel, bool prefill_allowed) {
     }
     if (tau > 0.0 && (sel.mode != Mode::Default || sel.require_batch_invariance || is_disabled("route-tau"))) {
       fail("VX_ROUTE_TAU={} is lossy and requires Default/fast mode (non-reproducible) without disabling route-tau", s);
-    }
-  }
-  auto is_off_token = [](const char* s) {
-    if (!s || !*s) return true;
-    std::string lo;
-    for (const char* p = s; *p; ++p) {
-      if (*p != ' ' && *p != '\t') lo.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
-    }
-    return lo.empty() || lo == "0" || lo == "off" || lo == "none" || lo == "false" || lo == "auto";
-  };
-  if (const char* s = std::getenv("VX_DENSE_RQ"); !is_off_token(s)) {
-    if (sel.mode != Mode::Default || sel.require_batch_invariance) {
-      fail("VX_DENSE_RQ={} is lossy and requires Default/fast mode (rejected in exact/lossless/reproducible)", s);
-    }
-  }
-  if (const char* s = std::getenv("VX_HEAD_RQ"); !is_off_token(s)) {
-    if (sel.mode != Mode::Default || sel.require_batch_invariance) {
-      fail("VX_HEAD_RQ={} is lossy and requires Default/fast mode (rejected in exact/lossless/reproducible)", s);
     }
   }
 }

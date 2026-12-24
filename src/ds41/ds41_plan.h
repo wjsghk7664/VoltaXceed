@@ -154,6 +154,22 @@ inline bool ds41_find_native_atomic_clique_4(int n_cards,
   return true;
 }
 
+// Exact terminal-GPU VRAM reserve for lm_head + 3L DSpark (384 routed experts + 3L dense + markov + runtime).
+// Prevents legacy 8.5 GiB MXFP4/FP16 reserve from starving compact VTQ-T2 terminal GPUs and pushing 5 layers
+// onto 16 GiB worker cards (e.g., epyc2 16+16+32G -> exact 4+4+7 for L25..39 or 4+4+8 for L24..39).
+inline constexpr uint64_t ds41_est_dspark_terminal_reserve_bytes(DType expert_dtype, bool exact_head = true) {
+  const uint64_t head_b = exact_head ? (1280ULL << 20) : (640ULL << 20);
+  switch (expert_dtype) {
+    case DType::VTQ_T2:
+      return head_b + (4500ULL << 20);
+    case DType::VTQ_T3:
+    case DType::NVFP3_BLK32:
+      return head_b + (6100ULL << 20);
+    default:
+      return 8500ULL << 20;
+  }
+}
+
 // Shared VRAM-weighted PP layer split used identically by `vx plan` (`ds41_select_host_topology`)
 // and `Ds41StagePipeline::init()` (Codex R4 P1-03).
 inline std::vector<int> ds41_compute_weighted_pp_layer_counts(
@@ -162,7 +178,8 @@ inline std::vector<int> ds41_compute_weighted_pp_layer_counts(
     int l_begin,
     int l_end,
     bool has_dspark,
-    bool has_vision) {
+    bool has_vision,
+    uint64_t dspark_terminal_reserve_bytes = 0ULL) {
   const int total_layers = std::max(0, l_end - l_begin);
   if (n_cards <= 0 || total_layers <= 0) return {};
   const int active_n = std::min(n_cards, total_layers);
@@ -174,11 +191,14 @@ inline std::vector<int> ds41_compute_weighted_pp_layer_counts(
   std::vector<uint64_t> weight(static_cast<size_t>(active_n), 0ULL);
   double total_weight = 0.0;
   const bool has_vram = (static_cast<int>(avail_vram_bytes.size()) >= active_n);
+  const uint64_t eff_dspark_res = (dspark_terminal_reserve_bytes > 0ULL)
+                                      ? dspark_terminal_reserve_bytes
+                                      : (8500ULL << 20);
   for (int i = 0; i < active_n; ++i) {
     const uint64_t f = has_vram ? avail_vram_bytes[static_cast<size_t>(i)] : (16ULL << 30);
     uint64_t reserve = 1600ULL << 20;
     if (i + 1 == active_n && l_end == Config::kNumLayers) {
-      reserve += has_dspark ? (8500ULL << 20) : (1800ULL << 20);
+      reserve += has_dspark ? eff_dspark_res : (1800ULL << 20);
     }
     if (i == 0 && has_vision) {
       reserve += (1200ULL << 20) + Config::kVisionRuntimeWorkspaceReserveBytes;
@@ -903,8 +923,8 @@ inline uint64_t ds41_stage_scratch_bytes(int l_begin, int l_end, int ctx, int ma
     b += mc * static_cast<uint64_t>(Config::kDim) * sizeof(float);
   }
   if (is_terminal) {
-    const uint64_t hidden_rows = std::max<uint64_t>(mc, static_cast<uint64_t>(Config::kSlidingWindow));
-    b += hidden_rows * 3ULL * static_cast<uint64_t>(Config::kDim) * sizeof(uint16_t);  // d_main_hiddens
+    const uint64_t hidden_rows = static_cast<uint64_t>(Config::kSlidingWindow);
+    b += hidden_rows * 3ULL * static_cast<uint64_t>(Config::kDim) * sizeof(uint16_t);  // d_main_hiddens (128 rows)
     const uint64_t vocab_rows = static_cast<uint64_t>(Config::kVocabSize) / ((tp == 4) ? 4ULL : 1ULL);
     b += static_cast<uint64_t>(Config::kMaxSpecWindow) * vocab_rows * sizeof(float);   // d_logits
   }

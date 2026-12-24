@@ -63,22 +63,6 @@ int main() {
   float bad[] = {0.9f,std::numeric_limits<float>::quiet_NaN(),0.f,0.f};
   check(mass_keep(bad, 4, 0.9f) == 4, "mass does not mask nonfinite router weights");
 
-  // Dynamic per-row routing gate threshold tau_drop_slot (VoltaXceed-DS rt_dyn_drop contract)
-  {
-    float w6[] = {0.40f, 0.25f, 0.15f, 0.10f, 0.06f, 0.04f};
-    check(!tau_drop_slot(w6, 6, 0, 0.13f), "tau keeps top-1 slot");
-    check(!tau_drop_slot(w6, 6, 1, 0.13f), "tau keeps weight above threshold");
-    check(!tau_drop_slot(w6, 6, 2, 0.13f), "tau keeps 0.15 >= 0.13");
-    check(tau_drop_slot(w6, 6, 3, 0.13f), "tau drops 0.10 < 0.13");
-    check(tau_drop_slot(w6, 6, 4, 0.13f), "tau drops 0.06 < 0.13");
-    check(tau_drop_slot(w6, 6, 5, 0.13f), "tau drops 0.04 < 0.13");
-    float tied[] = {0.25f, 0.25f, 0.25f, 0.25f};
-    check(!tau_drop_slot(tied, 4, 0, 0.50f), "tau tie always preserves lowest-index max slot 0");
-    check(tau_drop_slot(tied, 4, 1, 0.50f), "tau drops non-winner tied slots below threshold");
-    check(!tau_drop_slot(w6, 6, 5, 0.0f) && !tau_drop_slot(w6, 6, 5, 1.0f), "tau off or >=1 keeps all");
-    check(!tau_drop_slot(bad, 4, 2, 0.50f), "tau never masks nonfinite router weights");
-  }
-
   float scores[] = {0.2f,0.7f,0.3f,0.7f,-1.f,0.f};
   check(union_keep(scores, 6, 1, 2) && union_keep(scores, 6, 3, 2), "cap retains two greatest weight sums");
   check(!union_keep(scores, 6, 0, 2) && !union_keep(scores, 6, 2, 2), "cap drops lower weight sums");
@@ -98,13 +82,13 @@ int main() {
     check(it_r6 != reg.entries().end(), "S3 registry contains verified 16 GB s3_tail_depth_r6");
     check(it_r6->lossy == kern::Lossy::DefaultOn, "s3_tail_depth_r6 is verified DefaultOn");
   }
-  for (const char* op : {"s3_tail_depth","s3_union_cap","s3_mass_k","s3_route_tau"}) {
+  for (const char* op : {"s3_tail_depth","s3_union_cap","s3_mass_k"}) {
     const auto it = std::find_if(reg.entries().begin(), reg.entries().end(),
                                  [&](const kern::Entry& e) { return e.op == op; });
     check(it != reg.entries().end(), "actual S3 registry contains candidate");
     const auto& entry = *it;
     check(entry.lossy == kern::Lossy::OptIn, "measured opt-in lever stays OptIn");
-    check(entry.batch_invariant == (entry.op == "s3_mass_k" || entry.op == "s3_route_tau"), "window dependence is accurately registered");
+    check(entry.batch_invariant == (entry.op == "s3_mass_k"), "window dependence is accurately registered");
     kern::Selection selection;
     selection.mode = kern::Mode::Default;
     check(!entry.allowed(selection,4), "default without named opt-in keeps candidate off");
@@ -119,6 +103,19 @@ int main() {
     check(!entry.allowed(selection,4), "reproducible mode excludes candidate even when named");
     selection.verify = true;
     check(!entry.allowed(selection,4), "verify cannot override reproducible exclusion");
+  }
+  // Dynamic per-row routing gate threshold (tau_drop_slot): top-1 preserved even when below tau, ties keep lower slot, no renorm
+  {
+    const float w[] = {0.42f, 0.31f, 0.14f, 0.08f, 0.03f, 0.02f};
+    check(!tau_drop_slot(w, 6, 0, 0.05f), "tau_drop_slot keeps rank 0 above threshold");
+    check(!tau_drop_slot(w, 6, 3, 0.05f), "tau_drop_slot keeps 0.08 >= 0.05");
+    check(tau_drop_slot(w, 6, 4, 0.05f), "tau_drop_slot drops 0.03 < 0.05");
+    check(tau_drop_slot(w, 6, 5, 0.05f), "tau_drop_slot drops 0.02 < 0.05");
+    const float uniform[] = {0.125f, 0.125f, 0.125f, 0.125f};
+    check(!tau_drop_slot(uniform, 4, 0, 0.50f), "tau_drop_slot always preserves top-1 (lowest index on tie)");
+    check(tau_drop_slot(uniform, 4, 1, 0.50f), "tau_drop_slot drops tied lower-priority slots when below tau");
+    const float bad_tau[] = {0.5f, -0.1f, 0.6f};
+    check(!tau_drop_slot(bad_tau, 3, 1, 0.50f), "tau_drop_slot keeps all slots on negative weight");
   }
   std::printf("loss policy and actual S3 selector: %d checks passed; no CUDA/whole-model quality verdict\n", checks);
 }

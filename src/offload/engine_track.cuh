@@ -181,7 +181,27 @@ namespace s3track {
 
 // The track's options: `--track-opt s3:key=value;...` (S1's channel, Config::track_opts), else the VX_S3 environment.
 std::map<std::string, std::string> parse_opts(const Engine::Impl& eng) {
-  return cli::resolve_s3_opts_map(eng.cfg.track_opts);
+  std::map<std::string, std::string> m;
+  const auto it = eng.cfg.track_opts.find("s3");
+  const char* env = std::getenv("VX_S3");
+  std::string src;
+  if (it != eng.cfg.track_opts.end()) {
+    if (!it->second.empty() && it->second[0] == '+')
+      src = (env && *env ? std::string(env) + ";" : std::string()) + it->second.substr(1);
+    else
+      src = it->second;
+  } else if (env) {
+    src = std::string(env);
+  }
+  if (src.empty()) return m;
+  std::stringstream ss(src);
+  std::string kv;
+  while (std::getline(ss, kv, ';')) {
+    const size_t q = kv.find('=');
+    if (q == std::string::npos) m[kv] = "1";
+    else m[kv.substr(0, q)] = kv.substr(q + 1);
+  }
+  return m;
 }
 
 // offload::note_pinned: experts other tracks keep resident (S2 MTP), for the load report
@@ -934,12 +954,21 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
   s.dflash2_reserve_bytes = e.cfg.dflash2_reserve_bytes;
   if (s.dflash2_reserve_bytes > 0)
     note += std::format("DFlash2/DMTP co-resident reserve {:.0f} MB. ", static_cast<double>(s.dflash2_reserve_bytes) / 1e6);
+  s.vision_reserve_bytes = e.cfg.vision_reserve_bytes;
+  if (s.vision_reserve_bytes > 0)
+    note += std::format("Vision encoder transient reserve {:.0f} MB. ", static_cast<double>(s.vision_reserve_bytes) / 1e6);
   s.vram_reserve_extra_mb = s3_parse_d(get("reserve_extra_mb", "256"));
   if (!std::isfinite(s.vram_reserve_extra_mb) || s.vram_reserve_extra_mb < 0 || s.vram_reserve_extra_mb > 16384)
     fail("VX_S3 reserve_extra_mb={}: 0 .. 16384 (MB kept free beside a deferred reserve)", s.vram_reserve_extra_mb);
   if ((s.vram_reserve_gb > 0 || s.dflash2_reserve_bytes > 0) && s.vram_reserve_extra_mb > 0)
     note += std::format("+ {:.0f} MB kept free for what is allocated after placement (s3:reserve_extra_mb). ", s.vram_reserve_extra_mb);
-  s.grow_margin_mb = s3_parse_d(get("grow", "-1"));  // Post-capture VRAM pool expansion margin in MB (s3:grow): expands dynamic VRAM expert slots into remaining free HBM after CUDA Graph capture (-1 = off)
+  const char* env_ag_opt = std::getenv("VX_S3_AUTO_GROW");
+  const bool auto_grow_env_on = (!env_ag_opt || !*env_ag_opt || std::atoi(env_ag_opt) != 0);
+  if (o.count("grow")) {
+    s.grow_margin_mb = s3_parse_d(get("grow", "-1"));
+  } else {
+    s.grow_margin_mb = (auto_grow_env_on && !s.reproducible && e.cfg.sel.mode == kern::Mode::Default && !e.cfg.sel.verify) ? 64.0 : -1.0;
+  }
   if (!std::isfinite(s.grow_margin_mb) || (s.grow_margin_mb != -1 && (s.grow_margin_mb < 0 || s.grow_margin_mb > 4096)))
     fail("VX_S3 grow={}: -1 (off) or 0 .. 4096 (MB kept free beside the deferred reserve once graphs are captured)", s.grow_margin_mb);
   if ((!e.first_stage || !e.last_stage) && s.grow_margin_mb >= 0 && s.grow_margin_mb < 32)
@@ -1030,7 +1059,7 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
         s.layer_topk.push_back(static_cast<uint8_t>(gl >= start_l ? cap_k : e.D.n_used));
       }
     } else if (!lt_val.empty() && lt_val != "0") {
-      std::ifstream f(platform::utf8_path(lt_val));
+      std::ifstream f(lt_val);
       if (!f) fail("VX_S3 topk={}: cannot read", lt_val);
       std::vector<int> k(static_cast<size_t>(e.L.size()), -1);
       std::string line;
@@ -1103,6 +1132,7 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
     else if (nw == 7 || (nw >= 11 && nw <= 16)) s.cpu_nc = -1;
   }
   if (o.count("load_threads")) s.load_threads = std::max(0, s3_parse_i(o.at("load_threads")));
+  else if (e.cfg.load_threads_explicit && e.cfg.load_threads > 0) s.load_threads = e.cfg.load_threads;
   s.host_pin = get("host_pin", "auto") != "0";  // keep host window control thread off CPU lane worker cores
   // pool_node=card (the card's NUMA node) | N | off (default: first touch by the workers + the process policy)
   const char* env_xnuma_pool = std::getenv("VX_S3_CROSS_NUMA");
@@ -1407,7 +1437,7 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
   // otherwise default to online runtime measurement.
   s.sched.tcpu_model = get("tcpu_model", "1") == "1";
   if (o.count("tcpu_table")) {
-    std::ifstream tf(platform::utf8_path(o.at("tcpu_table")));
+    std::ifstream tf(o.at("tcpu_table"));
     if (!tf) fail("VX_S3 tcpu_table={}: cannot be read", o.at("tcpu_table"));
     for (std::string k; tf >> k;) {
       double v = 0;
@@ -1480,15 +1510,15 @@ std::string stage_model_pop_cache_path(const Engine::Impl& e) {
                                        e.cfg.layer_begin, e.L.size(), e.n_model_layers,
                                        e.D.n_expert, e.D.n_used, e.D.H, e.D.ff, exp_total, fmt_mix);
   const std::string fp = serve::sha256_hex(seed.data(), seed.size()).substr(0, 16);
-  const auto env_cd = platform::env_utf8("VX_PROBE_CACHE_DIR");
-  const std::filesystem::path dir = (env_cd && !env_cd->empty()) ? platform::utf8_path(*env_cd) : platform::cache_dir();
-  return platform::path_to_utf8(dir / ("pop-" + fp + ".txt"));
+  const char* env_cd = std::getenv("VX_PROBE_CACHE_DIR");
+  const std::filesystem::path dir = (env_cd && *env_cd) ? std::filesystem::path(env_cd) : platform::cache_dir();
+  return (dir / ("pop-" + fp + ".txt")).string();
 }
 
 std::vector<double> load_auto_popularity_cache(const Engine::Impl& e, const std::string& cache_path) {
   std::vector<double> cnt;
   if (cache_path.empty() || e.L.empty() || e.D.n_expert <= 0) return cnt;
-  std::ifstream f(platform::utf8_path(cache_path));
+  std::ifstream f(cache_path);
   if (!f) return cnt;
   const int NL = static_cast<int>(e.L.size()), E = e.D.n_expert;
   int64_t ttl_sec = 30ll * 24ll * 3600ll;
@@ -1551,7 +1581,7 @@ std::vector<double> popularity(const Engine::Impl& e, const std::string& auto_po
   }
   const int NL = static_cast<int>(e.L.size()), E = e.D.n_expert;
   cnt.assign(static_cast<size_t>(NL) * E, 0.0);
-  std::ifstream f(platform::utf8_path(e.cfg.popularity));
+  std::ifstream f(e.cfg.popularity);
   if (!f) fail("s3: cannot read popularity file {}", e.cfg.popularity);
   std::string line;
   while (std::getline(f, line)) {
@@ -1569,12 +1599,9 @@ std::vector<double> popularity(const Engine::Impl& e, const std::string& auto_po
 double empirical_hit_rate(const Engine::Impl& e, double pop_window, double fv, const std::string& auto_pop_path = {}) {
   if (fv <= 0.0) return 0.0;
   if (fv >= 1.0) return 1.0;
-  const char* no_pop = std::getenv("VX_NO_POP_CACHE");
-  const bool pop_disabled = (no_pop && *no_pop && std::atoi(no_pop) != 0);
   const bool has_embedded_qwen4_pop =
-      (!pop_disabled && e.n_model_layers == offload::kQwen4DefaultPopLayers &&
-       e.D.n_expert == offload::kQwen4DefaultPopExperts && !e.cfg.sel.require_batch_invariance &&
-       e.cfg.sel.mode == kern::Mode::Default && !e.cfg.sel.verify);
+      (e.n_model_layers == offload::kQwen4DefaultPopLayers && e.D.n_expert == offload::kQwen4DefaultPopExperts &&
+       !e.cfg.sel.require_batch_invariance && e.cfg.sel.mode == kern::Mode::Default && !e.cfg.sel.verify);
   if ((!e.cfg.popularity.empty() || !auto_pop_path.empty() || has_embedded_qwen4_pop) && !e.L.empty() && e.D.n_expert > 0 && e.D.n_used > 0) {
     const std::vector<double> pop = popularity(e, auto_pop_path);
     const int NL = static_cast<int>(e.L.size()), E = e.D.n_expert, NU = e.D.n_used;
@@ -1919,11 +1946,15 @@ void unload(Engine::Impl& e) {
   e.kv_pool.clear_lent_tail();
   std::printf("s3 (engine unloaded):\n");
   report_and_stop(state.get());
+  e.ram_pool = nullptr;
+  e.ram_pool_dev = nullptr;
+  e.ram_pool_size = 0;
+  e.ram_registered = false;
 }
 
 std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
   const auto o = parse_opts(e);
-  if (cli::s3_opts_is_off(o)) return {};
+  if (o.count("off") && o.at("off") != "0" && o.at("off") != "false") return {};
   if (state_of(e)) fail("s3: engine already has a placed state (unload before placing again)");
   auto owned_state = std::make_unique<State>();
   State& s = *owned_state;
@@ -2026,14 +2057,14 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
     if (!o.count("a6")) s.cfg.a6 = 63;
     if (!o.count("band_order")) s.cfg.a6 |= 64;
     if (!will_tier) {
+      const char* env_ag_ap = std::getenv("VX_S3_AUTO_GROW");
+      const bool auto_grow_ap_on = (!env_ag_ap || !*env_ag_ap || std::atoi(env_ag_ap) != 0);
       const char* env_grow_multi = std::getenv("VX_AUTO_GROW_MULTI");
       const bool auto_grow_multi = !env_grow_multi || !*env_grow_multi || std::atoi(env_grow_multi) != 0;
-      const char* env_ag = std::getenv("VX_S3_AUTO_GROW");
-      const bool auto_grow_on = (!env_ag || !*env_ag || std::atoi(env_ag) != 0);
-      if (s.cfg.uma_zerocopy || !auto_grow_on) {
+      if (s.cfg.uma_zerocopy || !auto_grow_ap_on) {
         if (!o.count("grow")) s.cfg.grow_margin_mb = -1.0;
       } else {
-        if (!o.count("grow")) s.cfg.grow_margin_mb = !single_stage ? (auto_grow_multi ? 192.0 : 128.0) : ((total_vram <= (18ULL << 30)) ? 64.0 : 32.0);
+        if (!o.count("grow")) s.cfg.grow_margin_mb = !single_stage ? (auto_grow_multi ? 192.0 : 128.0) : ((total_vram <= (18ULL << 30)) ? 192.0 : 32.0);
       }
       if (!o.count("pf_victims")) s.cfg.sched.pf_on = s.cfg.sched.pf_max > 0 && s.cfg.pred != offload::PredMode::Off;
       if (!o.count("defer_after") && single_stage && !s.cfg.uma_zerocopy) s.cfg.defer_after = true;
@@ -2594,7 +2625,7 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
                                               exp_total >> 20, fv, will_tier ? 1 : 0);
       const std::string trial_fp = serve::sha256_hex(fp_seed.data(), fp_seed.size()).substr(0, 16);
       const std::filesystem::path trial_path = probe::default_cache_path(trial_fp).parent_path() / ("trial_" + trial_fp + ".txt");
-      s.cfg.sched.trial_cache_path = platform::path_to_utf8(trial_path);
+      s.cfg.sched.trial_cache_path = trial_path.string();
       const char* env_st = std::getenv("VX_STARTUP_TRIAL");
       const std::string trial_mode = o.count("startup_trial") ? o.at("startup_trial")
                                    : (env_st && *env_st) ? std::string(env_st)
@@ -3208,7 +3239,7 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
       if (fv_m < 0.98) {
         const std::string fp_seed_m = std::format("v2|dev{}|{}|{}", e.cfg.device, e.L.size(), exp_tot_m);
         const std::string fp_m = serve::sha256_hex(fp_seed_m.data(), fp_seed_m.size()).substr(0, 16);
-        s.cfg.sched.trial_cache_path = platform::path_to_utf8(probe::default_cache_path(fp_m).parent_path() / ("trial_" + fp_m + ".txt"));
+        s.cfg.sched.trial_cache_path = (probe::default_cache_path(fp_m).parent_path() / ("trial_" + fp_m + ".txt")).string();
         s.cfg.sched.trial_candidates[0] = {s.cfg.sched.g2_max, s.cfg.sched.policy, s.cfg.sched.land_credit_us};
         const int alt_g2 = (s.tier && s.cfg.excl == 0) ? 0 : std::clamp(std::max(2, s.cfg.sched.g2_max / 2), 2, 16);
         const offload::SplitPolicy alt_sp = (alt_g2 == s.cfg.sched.g2_max && s.cfg.sched.policy == offload::SplitPolicy::WaterFill)
@@ -3219,10 +3250,8 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
       }
     }
   }
-  s.cfg.fitq_sp_allowed = (e.cfg.sel.mode != kern::Mode::Exact) && kern::fitq_k::fitq_sp_enabled() &&
-                          !e.cfg.sel.has_disable("fitq_sp");
   s.stage = std::make_unique<offload::MoeStage>(s.cfg, std::move(lb), e.cfg.device);
-  s.builtin_moe = cli::s3_opts_is_builtin_moe(o);
+  s.builtin_moe = o.count("builtin_moe") != 0;
   s.preparation_note = std::move(cpu_note);
   return owned_state;
 }
@@ -3386,12 +3415,9 @@ bool finish_placement(Engine::Impl& e, State& s) {
     e.ram_pool = pl.pool;
     e.ram_pool_dev = pl.pool_dev;
     e.ram_expert_host = pl.host_blobs;
+    e.mmap_offload = pl.mmap_offload;
     e.ram_pool_size = 0;
     e.ram_registered = false;
-    for (size_t l = 0; l < e.L.size(); ++l) {
-      e.L[l].fitq_sp_gu = s.stage->layer_fitq_sp_gu(static_cast<int>(l));
-      e.L[l].fitq_sp_dn = s.stage->layer_fitq_sp_dn(static_cast<int>(l));
-    }
   }
   for (const auto& [b, w] : ext_pinned())
     s.preparation_note += std::format("S3: {:.2f} GB of experts kept resident outside the market ({}). ", b / 1e9, w);
@@ -3498,6 +3524,23 @@ bool step(Step st, StepCtx& c) {
     case Step::Output:
       sg.window_end(c.st);
       return false;
+    case Step::HcFfn:
+      if (gs->builtin_moe) return false;
+      if (c.kind == WindowKind::Tree && e.cfg.spec_stage) return false;
+#if defined(CX_ARCH_PACK_AMPERE)
+      {
+        const uint64_t* svp = (!gs->cfg.diag && gs->prune_test_row < 0 && c.kind == WindowKind::Decode &&
+                               !sg.pull_async() && c.st == e.st)
+                                  ? sg.static_vram_ptr_fast()
+                                  : nullptr;
+        if (svp && e.r5_moe_mega_eligible(c.layer, c.R, svp)) {
+          e.r5_hc_ffn_deferred = true;
+          return true;
+        }
+      }
+#endif
+      e.hc_mix(e.L[static_cast<size_t>(c.layer)].hc_ffn, c.R, e.tp_sync_ffn_hc(c.layer));
+      return true;
     case Step::Moe:
       if (gs->builtin_moe) return false;  // test: S1's built-in Moe reads the exported tables
       // S2 owns Tree activation/router buffers and invokes S3's plan/pull/join
@@ -3528,9 +3571,22 @@ bool step(Step st, StepCtx& c) {
   offload::DeviceView v = view(e);
   if (c.kind == WindowKind::Tree || gs->prune_test_row >= 0) v.prune = gs->prune;
   // the online mean gates read mw, which the fused dense-track / Q8S HC mix does not write
-  if (e.hc_q8s_will_run(w.hc_ffn, R) || e.hc_fused(w.hc_ffn, R)) v.mw = nullptr;
+  if (e.hc_q8s_will_run(w.hc_ffn) || e.hc_fused(w.hc_ffn, R)) v.mw = nullptr;
   sg.ffn_mixed(l, R, c.st, v);
   if (sg.pull_async()) v.cell_ptr_pull = e.cell_ptr_pull;
+#if defined(CX_ARCH_PACK_AMPERE)
+  {
+    const uint64_t* svp_r5 = (!gs->cfg.diag && !v.prune.n && !v.cell_ptr_pull && c.kind == WindowKind::Decode &&
+                              c.st == e.st)
+                                 ? sg.static_vram_ptr_fast()
+                                 : nullptr;
+    if (e.r5_hc_ffn_deferred && e.try_launch_r5_moe_mega(l, R, c.timed, svp_r5, c.st)) {
+      sg.layer_end(l, c.st);
+      e.stamp(c.timed, s0 + 5);
+      return true;
+    }
+  }
+#endif
   const int fs = w.gate_sh.nrows;
   const bool par_shared = e.can_par_shared(R) && !gs->cfg.diag && (c.st == e.st);
   if (par_shared) {
@@ -3541,21 +3597,18 @@ bool step(Step st, StepCtx& c) {
       VX_CK(cudaEventRecord(e.tp_ev1, e.tp_sh_st));
     });
   }
-  // Single-GPU all-VRAM 1-launch fused route + plan + Groups prep + xq (+ optional inline shg dot product)
+  // Single-GPU all-VRAM 1-launch fused route + plan + Groups prep + xq (+ optional F32/F16/BF16 shg dot product!)
   const uint64_t* svp = (!v.prune.n && !v.cell_ptr_pull) ? sg.static_vram_ptr_fast() : nullptr;
   const int rp_gum = (svp != nullptr) ? e.fused_route_prep_gum(w, l, R, svp) : 0;
   const bool s3_rp_ok = (rp_gum == 0) && sg.can_route_plan();
   const bool def_noninv = (e.cfg.sel.mode == kern::Mode::Default && !e.cfg.sel.require_batch_invariance);
-  const bool shg_inlinable = !w.shg.dense_q8s && w.shg.lora_slot < 0 && w.shg.ncols == e.D.H && w.shg.nrows == 1 &&
+  const bool shg_inlinable = w.shg.lora_slot < 0 && w.shg.ncols == e.D.H && w.shg.nrows == 1 &&
                              kern::hc3::can_inline_shg(w.shg.d, static_cast<int>(w.shg.type), e.D.H);
   const bool fuse_shg = (rp_gum > 0) && shg_inlinable;
   const bool s3_inline_shg = s3_rp_ok && def_noninv && shg_inlinable;
-  const bool gu_is_fitq = vx::quant::fitq::is_fitq(static_cast<int>(w.t_gu));
-  const bool gu_is_vtq = vx::quant::vtq::is_vtq(static_cast<int>(w.t_gu));
-  const int s3_xq_kind = (s3_rp_ok && def_noninv && e.hc3_sc[0].xq != nullptr && (e.D.H % 128) == 0 &&
-                          e.pick("hc3_expert", kern::kAnyFormat, R) != nullptr)
-                             ? (gu_is_fitq ? 1 : (gu_is_vtq ? 2 : 0))
-                             : 0;
+  const bool s3_inline_fqx = s3_rp_ok && def_noninv && e.hc3_sc[0].xq != nullptr &&
+                             vx::quant::fitq::is_fitq(static_cast<int>(w.t_gu)) &&
+                             (e.D.H % 128) == 0 && e.pick("hc3_expert", kern::kAnyFormat, R) != nullptr;
   if (fuse_shg || s3_inline_shg) {
     e.gemv({{&w.router, e.rlog, e.D.n_expert, EPI_NONE}}, e.mixed, e.D.H, R);
   } else {
@@ -3572,10 +3625,7 @@ bool step(Step st, StepCtx& c) {
       ra.shg_w = w.shg.d;
       ra.shg_type = static_cast<int>(w.shg.type);
     }
-    if (s3_xq_kind > 0) {
-      ra.fitq_xq = e.hc3_sc[0].xq;
-      ra.xq_kind = s3_xq_kind;
-    }
+    if (s3_inline_fqx) ra.fitq_xq = e.hc3_sc[0].xq;
     s3_rp_ran = sg.route_plan(l, R, c.st, v, ra);
     if (!s3_rp_ran) {
       moe_route_kernel<<<R, 512, 0, c.st>>>(e.d_hdr, e.rlog, e.shl, e.D, e.chosen, e.wts, e.sg);
@@ -3589,12 +3639,12 @@ bool step(Step st, StepCtx& c) {
       sg.plan(l, R, c.st, v);
     }
   }
-  const int xq_ready_kind = s3_rp_ran ? s3_xq_kind : 0;
+  const bool xq_ready = s3_rp_ran && s3_inline_fqx;
   e.stamp(c.timed, s0 + 2);
-  if (v.cell_ptr_pull) e.launch_experts(w, R, sg.pull_begin(l, c.st), v.cell_ptr_pull, false, xq_ready_kind);  // pulls + pulled cells, joined by sg.join
+  if (v.cell_ptr_pull) e.launch_experts(w, R, sg.pull_begin(l, c.st), v.cell_ptr_pull, false, xq_ready);  // pulls + pulled cells, joined by sg.join
   else sg.pull(l, c.st);
   e.stamp(c.timed, s0 + 3);
-  e.launch_experts(w, R, c.st, nullptr, fused_rp, xq_ready_kind);  // the registry's expert kernels (S1 or dense2) over the GPU cells (cell_ptr 0 = skipped)
+  e.launch_experts(w, R, c.st, nullptr, fused_rp, xq_ready);  // the registry's expert kernels (S1 or dense2) over the GPU cells (cell_ptr 0 = skipped)
   e.stamp(c.timed, s0 + 4);
   if (par_shared) {
     sg.join(l, R, c.st, v);  // exactly-once join, fallback, assemble: dbuf complete before the combine reads it

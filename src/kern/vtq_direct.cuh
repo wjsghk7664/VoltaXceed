@@ -260,7 +260,9 @@ template <int VTYPE, bool Down, bool Register, int H_T = 0, int FF_T = 0>
 __global__ void __launch_bounds__(128, 4) vtq_direct_kernel(
     const unsigned long long* __restrict__ ptr, const int* __restrict__ starts, const int* __restrict__ count,
     const int* __restrict__ index, const VtqAct128* __restrict__ x, int64_t offset,
-    int n_embd_rt, int n_ff_rt, float* __restrict__ y, float* __restrict__ up) {
+    int n_embd_rt, int n_ff_rt, float* __restrict__ y, float* __restrict__ up,
+    const int* __restrict__ ent_tok_opt = nullptr, const float* __restrict__ wts_opt = nullptr,
+    float* __restrict__ ybuf_accum_opt = nullptr) {
   using namespace vx::quant::vtq;
   constexpr int TB = Traits<VTYPE>::kTileBytes;
   const int ng = *count;
@@ -328,8 +330,22 @@ __global__ void __launch_bounds__(128, 4) vtq_direct_kernel(
           }
         }
         if (q == 0) {
-          out[static_cast<int64_t>(Down ? index[ec] : ec) * M + j] = acc0;
-          if (nc == 2) out[static_cast<int64_t>(Down ? index[ec + 1] : (ec + 1)) * M + j] = acc1;
+          if constexpr (Down) {
+            if (ybuf_accum_opt) {
+              const int c0 = index[ec];
+              atomicAdd(ybuf_accum_opt + static_cast<int64_t>(ent_tok_opt[ec]) * M + row + j, __ldg(wts_opt + c0) * acc0);
+              if (nc == 2) {
+                const int c1 = index[ec + 1];
+                atomicAdd(ybuf_accum_opt + static_cast<int64_t>(ent_tok_opt[ec + 1]) * M + row + j, __ldg(wts_opt + c1) * acc1);
+              }
+            } else {
+              out[static_cast<int64_t>(index[ec]) * M + j] = acc0;
+              if (nc == 2) out[static_cast<int64_t>(index[ec + 1]) * M + j] = acc1;
+            }
+          } else {
+            out[static_cast<int64_t>(ec) * M + j] = acc0;
+            if (nc == 2) out[static_cast<int64_t>(ec + 1) * M + j] = acc1;
+          }
         }
       } else if (nc <= 8) {
         const int src = ec + (j < nc ? j : 0);
@@ -370,7 +386,19 @@ __global__ void __launch_bounds__(128, 4) vtq_direct_kernel(
           acc[i] += __shfl_xor_sync(0xffffffffu, acc[i], 4);
           acc[i] += __shfl_xor_sync(0xffffffffu, acc[i], 8);
           const int c = (lane & 2) + (i & 1) + (i & 4);
-          if (q == 0 && c < nc) out[static_cast<int64_t>(Down ? index[ec + c] : (ec + c)) * M + ra + (i & 2)] = acc[i];
+          if (q == 0 && c < nc) {
+            if constexpr (Down) {
+              if (ybuf_accum_opt) {
+                const int cell = index[ec + c];
+                atomicAdd(ybuf_accum_opt + static_cast<int64_t>(ent_tok_opt[ec + c]) * M + row + ra + (i & 2),
+                          __ldg(wts_opt + cell) * acc[i]);
+              } else {
+                out[static_cast<int64_t>(index[ec + c]) * M + ra + (i & 2)] = acc[i];
+              }
+            } else {
+              out[static_cast<int64_t>(ec + c) * M + ra + (i & 2)] = acc[i];
+            }
+          }
         }
       } else {
         const int nc1 = nc - 8;
@@ -429,8 +457,24 @@ __global__ void __launch_bounds__(128, 4) vtq_direct_kernel(
           acc1[i] += __shfl_xor_sync(0xffffffffu, acc1[i], 8);
           const int c = (lane & 2) + (i & 1) + (i & 4);
           if (q == 0) {
-            out[static_cast<int64_t>(Down ? index[ec + c] : (ec + c)) * M + ra + (i & 2)] = acc0[i];
-            if (c < nc1) out[static_cast<int64_t>(Down ? index[ec + 8 + c] : (ec + 8 + c)) * M + ra + (i & 2)] = acc1[i];
+            if constexpr (Down) {
+              if (ybuf_accum_opt) {
+                const int c0 = index[ec + c];
+                atomicAdd(ybuf_accum_opt + static_cast<int64_t>(ent_tok_opt[ec + c]) * M + row + ra + (i & 2),
+                          __ldg(wts_opt + c0) * acc0[i]);
+                if (c < nc1) {
+                  const int c1 = index[ec + 8 + c];
+                  atomicAdd(ybuf_accum_opt + static_cast<int64_t>(ent_tok_opt[ec + 8 + c]) * M + row + ra + (i & 2),
+                            __ldg(wts_opt + c1) * acc1[i]);
+                }
+              } else {
+                out[static_cast<int64_t>(index[ec + c]) * M + ra + (i & 2)] = acc0[i];
+                if (c < nc1) out[static_cast<int64_t>(index[ec + 8 + c]) * M + ra + (i & 2)] = acc1[i];
+              }
+            } else {
+              out[static_cast<int64_t>(ec + c) * M + ra + (i & 2)] = acc0[i];
+              if (c < nc1) out[static_cast<int64_t>(ec + 8 + c) * M + ra + (i & 2)] = acc1[i];
+            }
           }
         }
       }
@@ -442,30 +486,33 @@ __global__ void __launch_bounds__(128, 4) vtq_direct_kernel(
 template <int VTYPE, bool Down>
 inline void launch_direct(int mode, int cells, int n_embd, int n_ff, cudaStream_t s,
                           const unsigned long long* ptr, const int* starts, const int* count,
-                          const int* index, const VtqAct128* x, int64_t offset, float* out, float* up) {
+                          const int* index, const VtqAct128* x, int64_t offset, float* out, float* up,
+                          const int* ent_tok_opt = nullptr, const float* wts_opt = nullptr,
+                          float* ybuf_accum_opt = nullptr, int gy_override = 0) {
   const int m_rows = Down ? n_embd : (2 * n_ff);
   const int total_tiles = m_rows >> 3;
   if (total_tiles <= 0) return;
   const int max_gy = (cells <= 160) ? 48 : ((cells <= 640) ? 64 : 128);
-  const dim3 grid(static_cast<unsigned>((total_tiles + 3) >> 2),
-                  static_cast<unsigned>(std::clamp(cells, 1, max_gy)));
+  const int eff_gy = (Down && gy_override > 0) ? std::clamp(gy_override, 1, std::max(1, cells))
+                                               : std::clamp(cells, 1, max_gy);
+  const dim3 grid(static_cast<unsigned>((total_tiles + 3) >> 2), static_cast<unsigned>(eff_gy));
   if (mode == 1) {
     vtq_direct_kernel<VTYPE, Down, false, 0, 0><<<grid, 128, 0, s>>>(
-        ptr, starts, count, index, x, offset, n_embd, n_ff, out, up);
+        ptr, starts, count, index, x, offset, n_embd, n_ff, out, up, ent_tok_opt, wts_opt, ybuf_accum_opt);
     return;
   }
   if (n_embd == 2048 && n_ff == 512) {
     vtq_direct_kernel<VTYPE, Down, true, 2048, 512><<<grid, 128, 0, s>>>(
-        ptr, starts, count, index, x, offset, 2048, 512, out, up);
+        ptr, starts, count, index, x, offset, 2048, 512, out, up, ent_tok_opt, wts_opt, ybuf_accum_opt);
   } else if (n_embd == 2560 && n_ff == 640) {
     vtq_direct_kernel<VTYPE, Down, true, 2560, 640><<<grid, 128, 0, s>>>(
-        ptr, starts, count, index, x, offset, 2560, 640, out, up);
+        ptr, starts, count, index, x, offset, 2560, 640, out, up, ent_tok_opt, wts_opt, ybuf_accum_opt);
   } else if (n_embd == 2048 && n_ff == 640) {
     vtq_direct_kernel<VTYPE, Down, true, 2048, 640><<<grid, 128, 0, s>>>(
-        ptr, starts, count, index, x, offset, 2048, 640, out, up);
+        ptr, starts, count, index, x, offset, 2048, 640, out, up, ent_tok_opt, wts_opt, ybuf_accum_opt);
   } else {
     vtq_direct_kernel<VTYPE, Down, true, 0, 0><<<grid, 128, 0, s>>>(
-        ptr, starts, count, index, x, offset, n_embd, n_ff, out, up);
+        ptr, starts, count, index, x, offset, n_embd, n_ff, out, up, ent_tok_opt, wts_opt, ybuf_accum_opt);
   }
 }
 

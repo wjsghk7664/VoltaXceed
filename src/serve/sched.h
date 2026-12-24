@@ -21,12 +21,12 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "prefill/prefill.h"
 #include "serve/backend.h"
 #include "serve/prefix_disk_cache.h"
-#include "serve/think_tracker.h"
 
 namespace vx::serve {
 
@@ -56,20 +56,18 @@ class Sink {
     (void)prompt_tokens;
     (void)reused_tokens;
   }
+  virtual void on_logprobs(const TokenLogprob* lp, size_t n) { (void)lp; (void)n; }
   virtual bool on_tokens(const int32_t* t, size_t n) = 0;  // false = finish now with Finish::Stop (stop string)
-  virtual bool on_tokens_ex(const int32_t* t, const TokenLogprob* lp, size_t n) {
-    (void)lp;
-    return on_tokens(t, n);
-  }
   virtual void on_done(Finish f, const Usage& u, const std::string& error) = 0;
   virtual bool cancelled() const = 0;                      // polled every tick (client gone, cancel call)
-  // True when on_tokens() never returns false (e.g., no custom stop strings) and can run on the
+  // v0.5.0 M4: true when on_tokens() never returns false (e.g., no custom stop strings) and can run on the
   // dedicated async CPU delivery worker overlapped with the next GPU decode window.
   virtual bool supports_async_delivery() const { return false; }
 };
 
 struct GenRequest {
   std::vector<int32_t> prompt;
+  std::vector<vision::VisionSpan> vision_spans;  // optional multimodal vision spans
   int max_tokens = -1;                 // -1: up to the context end
   spec::SamplerConfig sampler;         // incl. grammar
   uint64_t seed = 0;
@@ -79,20 +77,17 @@ struct GenRequest {
   bool reuse = true;                   // look up and leave conversation state
   int repeat_stop = -1;                // consecutive identical tokens before Finish::Length (-1 = scheduler default, 0 = off)
   int max_think_tokens = -1;           // max tokens inside <think>...</think> before forcing </think> (-1 = default, 0 = off)
-  int32_t think_start_id = -1;         // token id of <think>
-  int32_t think_end_id = -1;           // token id of </think>
+  int32_t think_start_id = -1;         // token id of <think> / [THINK] / <|channel>
+  int32_t think_header_id = -1;        // optional header token immediately following think_start_id (e.g. "thought" for Gemma 4)
+  int32_t think_end_id = -1;           // token id of </think> / [/THINK] / <channel|>
   bool start_in_think = false;         // true if prompt ends inside an open <think> block
   bool detect_think_start = false;     // true if model may emit leading <think> without prompt prefill
-  bool allow_mid_think = false;        // true if mid-response <think>/[THINK] re-entry is permitted (matches Router)
-  bool mistral_dialect = false;        // true for Mistral v15 ([THINK] / [TOOL_CALLS]) dialect
   bool has_tools = false;              // true if tool calling is enabled for this request (disables Korean-only soft EN penalty)
   float ko_en_penalty_override = -1.f; // < 0: server auto/default; 0: disable; > 0: per-request soft EN penalty override
   bool ko_en_penalty_force = false;    // true when request forces soft EN penalty regardless of prompt script
   std::shared_ptr<const std::vector<uint8_t>> ws_tokens;  // optional bitmap: 1 if token text is ASCII whitespace only
-  std::shared_ptr<const ThinkVocabInfo> think_vocab;      // optional per-token fence/newline classifier for mid-response <think>
+  int want_top_logprobs = -1;          // < 0: disabled; 0..20: collect chosen + top-K logprobs
   std::vector<int32_t> stop_tokens;    // besides the backend's EOS
-  int top_logprobs = -1;               // -1 = disabled, 0 = sampled token logprob only, 1..20 = sampled + top-K
-  std::shared_ptr<const std::vector<VisionEmbedSpan>> vision_spans;  // optional pre-encoded image spans
   std::shared_ptr<Sink> sink;
 };
 
@@ -131,10 +126,10 @@ struct SchedConfig {
   std::shared_ptr<const spec::ProseTable> prose;
   bool radix_cache = true;               // VX_RADIX_CACHE (default 1): block-level CoW Radix Tree prefix cache
   int max_radix_nodes = 128;             // max retained L1 VRAM checkpoints in the Radix tree (LRU leaf demotion/eviction)
-  int hicache_ram_mb = -1;               // HiCache L2 Host RAM cap in MB (-1 = auto, 0 = off)
-  std::string prefix_cache_dir;          // HiCache L3 NVMe persistent prefix cache dir (empty = off)
-  double prefix_cache_max_gb = 16.0;     // HiCache L3 NVMe max disk size in GB (LRU file eviction)
-  bool async_overlap = true;             // VX_ASYNC_OVERLAP (default 1): overlap CPU detok/SSE delivery with GPU decode
+  int hicache_ram_mb = -1;               // v0.5.0 M3 HiCache L2 Host RAM cap in MB (-1 = auto, 0 = off)
+  std::string prefix_cache_dir;          // v0.5.0 M3 HiCache L3 NVMe persistent prefix cache dir (empty = off)
+  double prefix_cache_max_gb = 16.0;     // v0.5.0 M3 HiCache L3 NVMe max disk size in GB (LRU file eviction)
+  bool async_overlap = true;             // v0.5.0 M4 VX_ASYNC_OVERLAP (default 1): overlap CPU detok/SSE delivery with GPU decode
   static spec::TreePolicy no_draft() {
     spec::TreePolicy p;
     p.max_nodes = 0;
@@ -158,20 +153,17 @@ struct SchedStats {
   uint64_t async_deliver_batches = 0;
   int radix_nodes = 0;
   int radix_l2_nodes = 0, radix_l3_nodes = 0;
+  static constexpr size_t kTtftBuckets = 10;  // 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, +Inf s
+  uint64_t ttft_bucket[kTtftBuckets] = {};
+  double ttft_sum_s = 0.0;
+  uint64_t ttft_count = 0;
+  static constexpr size_t kItlBuckets = 10;   // 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.25, 0.5, 1.0, +Inf s
+  uint64_t itl_bucket[kItlBuckets] = {};
+  double itl_sum_s = 0.0;
+  uint64_t itl_count = 0;
 };
 
-enum class LoraScaleStatus : uint8_t { Ok = 0, NotFound, Busy, Faulted };
-
-struct SlotSnapshotInfo {
-  int id = 0;
-  uint64_t request_id = 0;
-  bool is_processing = false;
-  int n_ctx = 0;
-  int n_past = 0;
-  int prompt_tokens = 0;
-  int decoded_tokens = 0;
-  std::string state;
-};
+enum class LoraScaleStatus : uint8_t { Ok = 0, NotFound, Busy, Faulted, Invalid };
 
 class Scheduler {
  public:
@@ -189,10 +181,9 @@ class Scheduler {
   void stop();                         // finish the loop (queued and active requests end with Finish::Cancel)
   SchedStats stats() const;
   BackendStats aggregate_backend_stats() const;
-  std::vector<SlotSnapshotInfo> slots_snapshot() const;
-  bool embed(const std::vector<int32_t>& tokens, std::vector<float>& out_vec, std::string& err,
-             const std::function<bool()>& is_closed = {});
   std::string status_json() const;
+  std::string slots_json(const std::string& model_id = {}) const;
+  bool embed(const std::vector<int32_t>& tokens, std::vector<float>& out, std::string& err, int* http_status_out = nullptr);
   bool backend_faulted() const;
   std::string backend_fault_message() const;
   bool all_sleeping() const;
@@ -202,11 +193,11 @@ class Scheduler {
                                         std::string* bad_key_out = nullptr);
   LoraScaleStatus set_lora_scale_status(const std::string& name_or_idx, float scale);
   bool set_lora_scale(const std::string& name_or_idx, float scale);
+  LoraScaleStatus load_lora_adapter(const std::string& path, float scale, std::string& err);
+  LoraScaleStatus unload_lora_adapter(const std::string& name_or_idx, std::string& err);
   bool reproducible() const { return c_.reproducible; }
   uint64_t prefix_compat_hash() const;
   const Backend& backend() const { return b_; }
-  Backend& backend_mut() { return b_; }
-  const SchedConfig& config() const { return c_; }
 
  private:
   struct Req;
@@ -214,15 +205,24 @@ class Scheduler {
   struct RadixNode;
   struct LoraScaleReq;
   struct EmbedReq;
-  enum class SubmitOutcome : uint8_t { Accepted = 0, RetryNext, Rejected };
-  SubmitOutcome submit_local_ex(GenRequest& r, bool allow_failover, uint64_t& out_id);
   uint64_t submit_local(GenRequest r);
-  bool embed_local(const std::vector<int32_t>& tokens, std::vector<float>& out_vec, std::string& err,
-                   const std::function<bool()>& is_closed);
-  void execute_embed_on_thread(EmbedReq& req);
-  std::vector<SlotSnapshotInfo> build_slots_snapshot_unlocked() const;
+  bool embed_local(const std::vector<int32_t>& tokens, std::vector<float>& out, std::string& err, int* http_status_out);
   LoraScaleStatus submit_lora_op_local(const std::shared_ptr<LoraScaleReq>& req);
   LoraScaleStatus execute_lora_op_on_thread(LoraScaleReq& req);
+  struct LoraAdmitPauseGuard {
+    std::vector<Scheduler*>& reps;
+    explicit LoraAdmitPauseGuard(std::vector<Scheduler*>& r);
+    ~LoraAdmitPauseGuard();
+    LoraAdmitPauseGuard(const LoraAdmitPauseGuard&) = delete;
+    LoraAdmitPauseGuard& operator=(const LoraAdmitPauseGuard&) = delete;
+  };
+  std::vector<Scheduler*> collect_replicas();
+  LoraScaleStatus quiesce_replicas_locked(const std::vector<Scheduler*>& reps);
+  LoraScaleStatus publish_replicas_lora_locked(const std::vector<Scheduler*>& reps);
+  bool rollback_replica_lora_list(Scheduler* rep, const std::vector<LoraAdapterState>& target, bool publish_on_success);
+  bool rollback_replicas_lora_list(const std::vector<Scheduler*>& reps,
+                                   const std::vector<std::vector<LoraAdapterState>>& prev_all,
+                                   size_t count, const char* fault_reason);
   void latch_fault(const std::string& msg);
   bool has_active_requests() const;
   bool any_replica_faulted() const;
@@ -230,8 +230,7 @@ class Scheduler {
   void admit();
   bool tick();
   void finish(Req& r, Finish f, const std::string& err = {}, int err_status = 0);
-  void deliver(Req& r, const std::vector<int32_t>& toks,
-               const std::vector<TokenLogprob>* logprobs = nullptr);
+  void deliver(Req& r, const std::vector<int32_t>& toks, const std::vector<TokenLogprob>* lps = nullptr);
   int take_slot();
   void lookup_reuse(Req& r);
   void after_prompt(Req& r, const std::vector<float>& logits);
@@ -242,8 +241,7 @@ class Scheduler {
   int pages_for_growth(size_t cur_len, size_t add_len) const;
   int ensure_free_kv_pages(int need_pages);
   bool can_save_snapshot(size_t n_tokens, size_t n_logits) const;
-  bool prefix_saves_directly_to_ram() const;
-  bool can_save_radix(size_t n_tokens, size_t n_logits) const;
+  bool can_save_radix(size_t n_logits) const;
   bool radix_insert(const std::vector<int32_t>& tokens, int slot, PrefillPath path,
                     const std::vector<float>& logits = {}, bool shared = false);
   RadixNode* radix_match(const std::vector<int32_t>& prompt, PrefillPath path, size_t* matched_tokens) const;
@@ -264,11 +262,7 @@ class Scheduler {
   void launch_lane(int lane, int n_decoding);
   void finish_lane(int lane);
   void drain_lanes();
-  bool drain_lanes_guarded();
   void drain_lanes_quietly();
-  void handle_tick_error(bool req_scoped, int target_slot, int err_status, const std::string& what);
-  void fail_on_latched_fault();
-  void fail_deferred_embeds_with_error(const std::string& msg);
   void decode_window_sync();
   void stagger_note_windows(int n, bool dual);
   DecodeItem item_for(Req& r, int need) const;
@@ -294,11 +288,17 @@ class Scheduler {
   std::condition_variable cv_;
   std::deque<std::unique_ptr<Req>> inbox_;
   std::vector<uint64_t> cancel_ids_;
-  enum class LoraOp : uint8_t { QuiesceCheck = 0, ApplyBatch, PublishState };
+  std::unordered_set<uint64_t> pending_cancel_ids_;
+  enum class LoraOp : uint8_t { QuiesceCheck = 0, ApplyBatch, PublishState, InspectState, LoadAdapter, UnloadAdapter };
   struct LoraScaleReq {
     LoraOp op = LoraOp::ApplyBatch;
     std::vector<std::pair<int, float>> resolved_updates;
+    std::vector<LoraAdapterState> inspected_adapters;
+    std::string path_or_key;
+    float scale = 1.0f;
+    std::string err;
     bool defer_publish = false;
+    bool mutated = false;
     bool done = false;
     LoraScaleStatus status = LoraScaleStatus::NotFound;
   };
@@ -308,14 +308,13 @@ class Scheduler {
   std::condition_variable lora_cv_;
   struct EmbedReq {
     std::vector<int32_t> tokens;
-    std::vector<float> out_vec;
+    std::vector<float> out;
     std::string err;
+    int http_status = 200;
     bool ok = false;
     bool done = false;
-    bool cancelled = false;
   };
   std::deque<std::shared_ptr<EmbedReq>> embed_reqs_;
-  std::deque<std::shared_ptr<EmbedReq>> deferred_embed_reqs_;  // scheduler-thread-only queue when all slots active
   std::condition_variable embed_cv_;
   bool stop_ = false, want_sleep_ = false, want_wake_ = false;
   bool sleep_pending_ = false;
@@ -360,7 +359,19 @@ class Scheduler {
   mutable std::mutex stat_mu_;
   SchedStats st_;
   std::string status_;  // last snapshot of the per-request table (status_json)
-  std::vector<SlotSnapshotInfo> slots_snap_;  // thread-safe cached snapshot of backend slots
+  struct SlotSnap {
+    int id = 0;
+    std::string state = "idle";
+    bool is_processing = false;
+    int64_t id_task = -1;
+    int n_ctx = 0;
+    int n_prompt = 0;
+    int n_fed = 0;
+    int n_decoded = 0;
+    int kv_used = 0;
+    bool parked = false;
+  };
+  std::vector<SlotSnap> slots_snap_;
   std::string lora_json_;  // thread-safe cached snapshot of backend lora_json()
   std::vector<LoraAdapterState> lora_adapters_;  // thread-safe typed adapter state snapshot
   std::atomic<int> inflight_{0};

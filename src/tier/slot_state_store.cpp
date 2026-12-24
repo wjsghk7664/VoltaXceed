@@ -12,6 +12,7 @@ SlotStateImage store_slot_snapshot(const spec::SpecEngine::SlotSnapshot& snapsho
     fail("tier: SlotSnapshot storage byte count differs from the opaque payload");
   SlotStateImage image;
   image.host.position = snapshot.position;
+  image.host.mrope_delta = snapshot.mrope_delta;
   image.host.history = snapshot.history;
   image.host.n_mtp = snapshot.n_mtp;
   image.host.pend = snapshot.pend;

@@ -77,10 +77,9 @@
     if (std::find(covered.begin(), covered.end(), false) != covered.end()) fail("spec: uncovered Tree rows");
     // fill uses E.epoch without increment. E.fill_inputs was the sole main-epoch owner.
     // Pass main=true so E->d_hdr is always updated (fill() guards PLE reads with E->ple_layer >= 0).
-    const bool late_ple = s7_late_ple_on() && E->ple_reader != nullptr;
+    const bool late_ple = s7_late_ple_on() && (E->ple_reader != nullptr || E->ple_tab != nullptr);
     const bool defer_ple = late_ple;
     fill(rows, requests, bucket_for(buckets, static_cast<int>(rows.size())), 4 * static_cast<int>(rows.size()), true, {}, {}, {}, 0.f, defer_ple);
-    controller_ple_rows = 0;
     const bool has_head_here = E && (E->last_stage || (E->tp_dense_active && E->le == E->n_model_layers));
     const bool need_lg = has_head_here && sc.lang_guard_standby && has_lang_guard_dev() && any_lang_guard_slot_active();
     E->graph_key_offset = (vx_s7_opt_on() ? (cur_short ? kShortKey : (cur_long ? kLongKey : 0)) : 0) +
@@ -90,9 +89,9 @@
         : (!late_ple
             ? (E->ple_layer < 0 && !E->first_stage
                    ? lay.embd
-                   : (E->ple_layer >= 0
-                          ? std::min(lay.total, lay.ple + (E->d_ple_tab != nullptr ? E->ple_id_stride : lay.ple_stride) * rows.size())
-                          : (E->first_stage ? std::min(lay.total, lay.embd + lay.embd_stride * rows.size()) : lay.embd)))
+                   : (E->d_ple_tab != nullptr
+                          ? std::min(lay.total, lay.ple + E->ple_id_stride * rows.size())
+                          : lay.total))
             : (E->first_stage ? (lay.embd + lay.embd_stride * rows.size()) : lay.embd));
     VX_CK(cudaMemcpyAsync(d_in, h_in, copy_bytes, cudaMemcpyHostToDevice, st));
     if (!vx_s7_opt_on()) VX_CK(cudaMemsetAsync(d_pruned, 0, sizeof(int32_t) * Rw, st));
@@ -136,11 +135,7 @@
         }
       } else {
         const bool is_multi = !dflash2_in_prefill && tree->requests.size() > 1;
-        if (is_multi && !d2_dmtp_bypass_next && dflash2_tap_buf && !w.rows.empty()) {
-          dflash2::on_window_begin_multi(dflash2_sess, dflash2_tap_buf, static_cast<int>(w.rows.size()));
-        } else {
-          dflash2::on_window_disarm(dflash2_sess, is_multi, is_multi && d2_dmtp_bypass_next);
-        }
+        dflash2::on_window_disarm(dflash2_sess, is_multi, is_multi && d2_dmtp_bypass_next);
       }
     }
   }
@@ -255,7 +250,7 @@
     if (!attached_window_live || !attached_window_done || paths.size() != attached_tree.requests.size())
       fail("spec: commit must follow a completed Tree window exactly once");
     int offset = 0;
-    const int eff_v = valid_vocab > 0 ? valid_vocab : D.vocab;
+    const int eff_v = target_valid_vocab > 0 ? target_valid_vocab : D.vocab;
     for (size_t i = 0; i < paths.size(); ++i) {
       const auto& p = paths[i]; const auto& tr = attached_tree.requests[i];
       if (p.base_req != tr.base_req || p.rows.size() < static_cast<size_t>(tr.certain) ||
@@ -448,6 +443,7 @@
         if (stage->mtp) {
           VX_CK(cudaMemsetAsync(stage->mp.raw_keys + static_cast<size_t>(s) * 4 * stage->D.ix_dim, 0,
                                 sizeof(float) * 4 * stage->D.ix_dim, stage->st));
+          stage->set_mtp_rope_delta(s, 0);
         }
         stage->lsa_state.invalidate(stage->st);
       }
@@ -460,6 +456,7 @@
     if (mtp) {
       VX_CK(cudaMemsetAsync(mp.raw_keys + static_cast<size_t>(s) * 4 * D.ix_dim, 0,
                             sizeof(float) * 4 * D.ix_dim, st));
+      set_mtp_rope_delta(s, 0);
     }
     lsa_state.invalidate(st);
     side_reset_req(s);
@@ -504,9 +501,8 @@
     if (pipeline->tp_ep_host_link() && !host_on) return false;
     for (size_t k = 0; k < pipeline->n_stages(); ++k) {
       auto& e = pipeline->stage(k).impl();
-      const bool tp_or_ep = e.tp_dense_active || e.cfg.ep_world > 1;
-      if (!e.cfg.prefill_allowed || !tp_or_ep || e.tp_shard_hc || e.tp_ep_hi <= e.tp_ep_lo ||
-          (e.tp_dense_active && ((e.D.vocab % 4) != 0 || (e.tp_head_off % 4) != 0 || (e.head.nrows % 4) != 0)) ||
+      if (!e.cfg.prefill_allowed || !e.tp_dense_active || e.tp_shard_hc || e.tp_ep_hi <= e.tp_ep_lo ||
+          (e.D.vocab % 4) != 0 || (e.tp_head_off % 4) != 0 || (e.head.nrows % 4) != 0 ||
           std::none_of(e.active.begin(), e.active.end(), [](const gpu::Track* t) { return std::string(t->name) == "s4"; }))
         return false;
       for (const auto& w : e.L) if (w.exp_tp) return false;
@@ -528,11 +524,10 @@
         if (pipeline->group_tp_ep_host_link(gi) && !host_on) return false;
         for (size_t k = grp.stage_begin; k < grp.stage_end; ++k) {
           auto& e = pipeline->stage(k).impl();
-          const bool tp_or_ep = e.tp_dense_active || e.cfg.ep_world > 1;
-          if (!e.cfg.prefill_allowed || !tp_or_ep || e.tp_shard_hc || e.tp_ep_hi <= e.tp_ep_lo ||
+          if (!e.cfg.prefill_allowed || !e.tp_dense_active || e.tp_shard_hc || e.tp_ep_hi <= e.tp_ep_lo ||
               std::none_of(e.active.begin(), e.active.end(), [](const gpu::Track* t) { return std::string(t->name) == "s4"; }))
             return false;
-          if (is_term && e.tp_dense_active && ((e.D.vocab % 4) != 0 || (e.tp_head_off % 4) != 0 || (e.head.nrows % 4) != 0))
+          if (is_term && ((e.D.vocab % 4) != 0 || (e.tp_head_off % 4) != 0 || (e.head.nrows % 4) != 0))
             return false;
           for (const auto& w : e.L) if (w.exp_tp) return false;
         }
@@ -550,6 +545,7 @@
 
   std::vector<float> prefill_hch(int req, const std::vector<int32_t>& tokens,
                                 std::vector<std::vector<float>>* all, bool allow_d2_taps = true,
+                                const std::vector<vision::VisionSpan>& vision_spans = {},
                                 size_t total_prompt_tokens = 0, size_t prompt_token_offset = 0) {
     require_open();
     SReq& q = rq(req);
@@ -562,7 +558,7 @@
     if (pp) VX_CK(cudaSetDevice(prepared_device));
     if (!pp && (!E->first_stage || !E->last_stage)) fail("spec: S4 prefill requires a whole target engine");
     if (tokens.size() > static_cast<size_t>(E->cfg.max_context - q.pos)) fail_request(req, "spec: prefill exceeds context");
-    const int eff_v = valid_vocab > 0 ? valid_vocab : D.vocab;
+    const int eff_v = target_valid_vocab > 0 ? target_valid_vocab : D.vocab;
     for (int32_t t : tokens) if (t < 0 || t >= eff_v) fail_request(req, "spec: prefill token {} outside vocabulary ({})", t, eff_v);
     if (q.base_req < 0 || q.base_req >= static_cast<int>(E->reqs.size()) || !E->reqs[q.base_req].used)
       fail("spec: prefill base request is closed");
@@ -600,7 +596,7 @@
     }
     std::vector<gpu::PfRequest> inputs(1);
     auto& input = inputs.front();
-    input.req = base_req; input.tokens = tokens; input.all_logits = all != nullptr;
+    input.req = base_req; input.tokens = tokens; input.vision_spans = vision_spans; input.all_logits = all != nullptr;
     input.total_prompt_tokens = static_cast<int>(total_prompt_tokens);
     input.prompt_token_offset = static_cast<int>(prompt_token_offset);
     size_t consumed = 0;
@@ -761,7 +757,7 @@
             break;
           }
           gpu::PfRequest r;
-          r.req = base_req, r.tokens = tokens, r.all_logits = (all != nullptr);
+          r.req = base_req, r.tokens = tokens, r.vision_spans = vision_spans, r.all_logits = (all != nullptr);
           r.total_prompt_tokens = input.total_prompt_tokens;
           r.prompt_token_offset = input.prompt_token_offset;
           r.hch.d2_taps_needed = input.hch.d2_taps_needed;
@@ -795,7 +791,7 @@
             break;
           }
           gpu::PfRequest r;
-          r.req = base_req, r.tokens = tokens;
+          r.req = base_req, r.tokens = tokens, r.vision_spans = vision_spans;
           r.total_prompt_tokens = input.total_prompt_tokens;
           r.prompt_token_offset = input.prompt_token_offset;
           const bool in_term_grp = (k >= pipeline->group(pipeline->n_groups() - 1).stage_begin);
@@ -837,7 +833,7 @@
             break;
           }
           gpu::PfRequest r;
-          r.req = base_req, r.tokens = tokens;
+          r.req = base_req, r.tokens = tokens, r.vision_spans = vision_spans;
           r.total_prompt_tokens = input.total_prompt_tokens;
           r.prompt_token_offset = input.prompt_token_offset;
           lead[k].push_back(std::move(r));
@@ -884,6 +880,15 @@
         std::fprintf(stderr, "prefill logits: %zu tokens, %s, argmax %d, fnv1a %016llx\n", tokens.size(),
                      tpep ? "tp_ep S4" : (hybrid ? "hybrid S4" : (pp ? "pipelined S4" : "S4")),
                      static_cast<int>(std::max_element(last.begin(), last.end()) - last.begin()), static_cast<unsigned long long>(h));
+      }
+      if (!vision_spans.empty()) {
+        const int32_t md = E->slot_rope_delta_of(base_req);
+        if (mtp) set_mtp_rope_delta(req, md);
+        if (pp) {
+          for (auto* stage : controller_stages) {
+            if (stage && stage != this && stage->mtp) stage->set_mtp_rope_delta(req, md);
+          }
+        }
       }
       if (pp) {
         for (size_t k = 0; k + 1 < pipeline->n_stages(); ++k) {
@@ -1001,6 +1006,7 @@
 
   std::vector<float> prefill(int req, const std::vector<int32_t>& tokens, std::vector<std::vector<float>>* all = nullptr,
                              PrefillRoute route = PrefillRoute::Existing,
+                             const std::vector<vision::VisionSpan>& vision_spans = {},
                              size_t total_prompt_tokens = 0, size_t prompt_token_offset = 0) {
     struct PrefillStageGuard {
       Impl& self;
@@ -1026,6 +1032,11 @@
     const bool d2_s4_ok = (!dflash2_sess) ||
                           (d2_s4_env && !dflash2::tap_dump_enabled() &&
                            (!pipeline || pipeline->n_stages() == 1 || pipeline->is_tp_ep()));
+    if (!vision_spans.empty()) {
+      if (!s4_available || !E->cfg.prefill_allowed)
+        fail_resource(req, "spec: multimodal vision prefill requires S4 prefill to be enabled");
+      return prefill_hch(req, tokens, all, d2_s4_ok, vision_spans, total_prompt_tokens, prompt_token_offset);
+    }
     switch (route) {
       case PrefillRoute::Existing:
         if (s4_available) {
@@ -1034,7 +1045,7 @@
             const int tp_short_max = (env_tp_short && *env_tp_short) ? std::max(0, std::atoi(env_tp_short)) : 256;
             const bool use_short_tp = !all && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance &&
                                       static_cast<int>(tokens.size()) <= tp_short_max;
-            if (!use_short_tp && d2_s4_ok) return prefill_hch(req, tokens, all, true, total_prompt_tokens, prompt_token_offset);
+            if (!use_short_tp && d2_s4_ok) return prefill_hch(req, tokens, all, true, {}, total_prompt_tokens, prompt_token_offset);
             break;
           }
           const bool s3_short_ok = s3 && (pf_short_keep_ws_on() ? (!s3->all_vram_static() || s3->ws_lend_enabled() || rq(req).pos > 0)
@@ -1060,20 +1071,20 @@
           const bool use_short_chain = !all && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance &&
                                        (s3_short_ok || pp_short_ok) &&
                                        static_cast<int>(tokens.size()) <= short_limit;
-          if (!use_short_chain && d2_s4_ok) return prefill_hch(req, tokens, all, true, total_prompt_tokens, prompt_token_offset);
+          if (!use_short_chain && d2_s4_ok) return prefill_hch(req, tokens, all, true, {}, total_prompt_tokens, prompt_token_offset);
         }
         break;
       case PrefillRoute::CertainChain: break;
       case PrefillRoute::S4:
         if (!s4_available || !E->cfg.prefill_allowed) fail_resource(req, "spec: explicit S4 prefill route is unavailable");
-        return prefill_hch(req, tokens, all, d2_s4_ok, total_prompt_tokens, prompt_token_offset);
+        return prefill_hch(req, tokens, all, d2_s4_ok, {}, total_prompt_tokens, prompt_token_offset);
       default: fail_request(req, "spec: invalid prefill route");
     }
     SReq& q = rq(req);
     // Check that the whole feed fits the context and the vocabulary (no chunk commits before a later one is refused)
     if (q.pos + tokens.size() > static_cast<size_t>(E->cfg.max_context))
       fail_request(req, "spec: prefill of {} tokens at {} passes the context ({})", tokens.size(), q.pos, E->cfg.max_context);
-    const int eff_v = valid_vocab > 0 ? valid_vocab : D.vocab;
+    const int eff_v = target_valid_vocab > 0 ? target_valid_vocab : D.vocab;
     for (int32_t t : tokens)
       if (t < 0 || t >= eff_v) fail_request(req, "spec: prefill token {} outside the vocabulary ({})", t, eff_v);
     if (!tokens.empty()) {
@@ -1115,15 +1126,13 @@
       if (all || final_chunk) ensure_main_logits();
       if (all)  // every position's logits (teacher-forced comparison)
         for (int j = 0; j < k; ++j) {
-          all->emplace_back(static_cast<size_t>(eff_v));
-          VX_CK(cudaMemcpy(all->back().data(), logits + static_cast<size_t>(j) * D.vocab,
-                           sizeof(float) * static_cast<size_t>(eff_v), cudaMemcpyDeviceToHost));
+          all->emplace_back(static_cast<size_t>(D.vocab));
+          VX_CK(cudaMemcpy(all->back().data(), logits + static_cast<size_t>(j) * D.vocab, sizeof(float) * D.vocab, cudaMemcpyDeviceToHost));
         }
       // MTP true steps for the chunk's positions whose next token is known; the last prompt position waits
       if (final_chunk) {  // before the MTP passes reuse the logits buffer
-        last.resize(static_cast<size_t>(eff_v));
-        VX_CK(cudaMemcpy(last.data(), logits + static_cast<size_t>(k - 1) * D.vocab,
-                         sizeof(float) * static_cast<size_t>(eff_v), cudaMemcpyDeviceToHost));
+        last.resize(static_cast<size_t>(D.vocab));
+        VX_CK(cudaMemcpy(last.data(), logits + static_cast<size_t>(k - 1) * D.vocab, sizeof(float) * D.vocab, cudaMemcpyDeviceToHost));
       }
       if (pipeline) {
         internal::AcceptedPath accepted;
@@ -1328,10 +1337,8 @@
         }
         if (i < want_z.size() && want_z[i]) {
           ensure_mtp_logits(true);
-          const int out_v = valid_vocab > 0 ? valid_vocab : D.vocab;
-          r.z.resize(static_cast<size_t>(out_v));
-          VX_CK(cudaMemcpy(r.z.data(), logits + static_cast<size_t>(row) * D.vocab,
-                           sizeof(float) * static_cast<size_t>(out_v), cudaMemcpyDeviceToHost));
+          r.z.resize(static_cast<size_t>(D.vocab));
+          VX_CK(cudaMemcpy(r.z.data(), logits + static_cast<size_t>(row) * D.vocab, sizeof(float) * D.vocab, cudaMemcpyDeviceToHost));
         }
         if (i < dev_slot.size() && dev_slot[i] >= 0) {  // device sampler: the root's drafter row stays on the device as q'
           ensure_mtp_logits();
@@ -1378,6 +1385,7 @@
   // pass 0 of the next window issued at commit time (Pass0 above). One pass only (rows <= Rmtp), else no.
   void issue_pass0(const std::vector<int>& rs, const std::vector<int32_t>& roots) {
     if (dflash2_sess && dflash2::mtp_hid_dump_enabled()) return;
+    if (standalone_dflash2_active()) return;
     std::vector<WRow> rows;
     std::vector<WReq> wr;
     Pass0 p;
@@ -1448,10 +1456,8 @@
       }
       if (i < want_z.size() && want_z[i]) {
         ensure_mtp_logits(true);
-        const int out_v = valid_vocab > 0 ? valid_vocab : D.vocab;
-        r.z.resize(static_cast<size_t>(out_v));
-        VX_CK(cudaMemcpy(r.z.data(), logits + static_cast<size_t>(row) * D.vocab,
-                         sizeof(float) * static_cast<size_t>(out_v), cudaMemcpyDeviceToHost));
+        r.z.resize(static_cast<size_t>(D.vocab));
+        VX_CK(cudaMemcpy(r.z.data(), logits + static_cast<size_t>(row) * D.vocab, sizeof(float) * D.vocab, cudaMemcpyDeviceToHost));
       }
       if (i < dev_slot.size() && dev_slot[i] >= 0) {
         ensure_mtp_logits();
@@ -1530,7 +1536,7 @@
     const size_t N = rs.size();
     if (roots.size() != N || pols.size() != N || cfgs.size() != N || sts.size() != N || decs.size() != N)
       fail("spec: draft() input vector size mismatch (reqs={})", N);
-    const int eff_v = valid_vocab > 0 ? valid_vocab : D.vocab;
+    const int eff_v = target_valid_vocab > 0 ? target_valid_vocab : D.vocab;
     for (size_t i = 0; i < N; ++i) {
       if (roots[i] < 0 || roots[i] >= eff_v)
         fail_request(rs[i], "spec: draft root token {} outside vocabulary ({})", roots[i], eff_v);
@@ -1539,8 +1545,10 @@
       rq(rs[i]).allow_cross_req_suffix = pols[i].allow_cross_req_suffix;
     }
     std::vector<DraftTree> out(N);
-    if (standalone_dflash2_active() && N >= 1 && !(pw_overlap() && pw_has_inflight())) {
-      if (pw_overlap()) pw_require_idle();
+    std::vector<uint8_t> d2_done(N, 0);
+    size_t d2_done_count = 0;
+    if (standalone_dflash2_active() && N >= 1) {
+      drop_pass0();
       std::vector<dflash2::DraftReq> dreqs;
       std::vector<size_t> dmap;
       dreqs.reserve(N);
@@ -1560,11 +1568,9 @@
           continue;
         auto& sq = rq(rs[i]);
         const int ctx_room = (E && E->cfg.max_context > 0) ? std::max<int>(0, E->cfg.max_context - 1 - sq.pos) : 15;
-        const int cap_base = clamp_draft_cap(std::min({static_cast<int>(pols[i].max_nodes), ctx_room, per_req_win}), pols[i]);
-        const int cap_burst = clamp_draft_cap(
-            std::min({std::max(cap_base, static_cast<int>(pols[i].burst_max_nodes)),
-                      (per_req_win >= 15 ? 15 : per_req_win), ctx_room}),
-            pols[i]);
+        const int cap_base = std::min({static_cast<int>(pols[i].max_nodes), ctx_room, per_req_win});
+        const int cap_burst = std::min({std::max(cap_base, static_cast<int>(pols[i].burst_max_nodes)),
+                                        (per_req_win >= 15 ? 15 : per_req_win), ctx_room});
         if (cap_base <= 0 && cap_burst <= 0) continue;
         dflash2::DraftReq dr{};
         dr.req = rs[i];
@@ -1577,14 +1583,16 @@
         dr.eos_token = E ? E->eos : -1;
         dr.allow_suffix = suffix_draft_active() && !has_gram;
         dr.prose_now = pols[i].prose_now;
-        dr.relax_on = (pols[i].relax_r > 0.0f) || (cfgs[i] != nullptr && cfgs[i]->relaxed());
         dr.greedy_unshaped = greedy_unshaped;
         dr.has_grammar = has_gram;
+        dr.draft_pinned = pols[i].draft_pinned || !sc.adaptive_draft_k;
+        dr.relaxed_now = (cfgs[i] != nullptr && cfgs[i]->relaxed()) &&
+                         (!cfgs[i]->relax_domain || pols[i].relax_r > 0.f);
         if (has_gram) any_grammar = true;
         dreqs.push_back(dr);
         dmap.push_back(i);
       }
-      if (!dreqs.empty() && dreqs.size() == N) {
+      if (!dreqs.empty()) {
         // Pre-DFlash2 ~5 us CPU Suffix Bypass (100% lossless via target verify):
         // Default mode (1) queries ONLY the current request's own history (cross_req=false) so repeated benchmark reps
         // never leak cross-request outputs while true intra-request spans (structured/code/JSON/RAG) bypass DFlash2.
@@ -1596,7 +1604,7 @@
           return v <= 0 ? 0 : (v >= 2 ? 2 : 1);
         }();
         bool bypassed_by_suffix = false;
-        if (pre_sfx_mode > 0 && N == 1 && dreqs[0].allow_suffix && !dreqs[0].has_grammar) {
+        if (pre_sfx_mode > 0 && N == 1 && dreqs.size() == 1 && dreqs[0].allow_suffix && !dreqs[0].has_grammar) {
           const size_t i0 = dmap[0];
           auto& sq0 = rq(rs[i0]);
           sq0.allow_cross_req_suffix = pols[i0].allow_cross_req_suffix;
@@ -1613,7 +1621,6 @@
                 /*my_shareable=*/sq0.allow_cross_req_suffix);
             if (sm.len >= std::min(cap_max, 12) && sm.len >= 4) {
               out[i0] = build_suffix_draft_tree(root_tok, sq0.pos, sm, 0.96);
-              clamp_tree_to_hard_cap(out[i0], pols[i0]);
               if (ple_ahead_on()) ple_ahead_nodes(sq0, out[i0], 0);
               bypassed_by_suffix = true;
             }
@@ -1626,226 +1633,219 @@
         std::vector<dflash2::DmtpFreeSlotBranch> d2_branches;
         std::vector<uint8_t> bhandled;
         double dms = 0.0;
-        const int max_br0 = (N == 1 && !any_grammar) ? std::max(0, sc.max_save) : 0;
+        const int max_br0 = (N == 1 && dreqs.size() == 1 && !any_grammar) ? std::max(0, sc.max_save) : 0;
         if (dflash2::propose_standalone_batch(dflash2_sess, dreqs, btoks, bq, bhandled, &dms,
                                               any_grammar ? &btopi : nullptr,
                                               max_br0 > 0 ? &d2_branches : nullptr,
                                               max_win_total, max_br0)) {
-          bool all_ok = true;
           for (size_t k = 0; k < dreqs.size(); ++k) {
-            if (!bhandled[k]) { all_ok = false; break; }
-          }
-          if (all_ok) {
-            draft_ms_sum += dms;
-            for (size_t k = 0; k < dreqs.size(); ++k) {
-              const size_t i = dmap[k];
-              auto& sq = rq(rs[i]);
-              std::vector<int32_t> chain = btoks[k];
-              std::vector<float> qvals = bq[k];
-              if (dreqs[k].has_grammar && cfgs[i] && cfgs[i]->grammar && sts[i]) {
-                static const std::vector<int32_t> kEmptyTopi;
-                static const bool gram_jump_on = [] {
-                  const char* s = std::getenv("VX_GRAMMAR_JUMP");
-                  return !s || !*s || std::atoi(s) != 0;
-                }();
-                const Grammar& gram = *cfgs[i]->grammar;
-                const auto& topi = (k < btopi.size()) ? btopi[k] : kEmptyTopi;
-                const int cap_max = std::max(dreqs[k].max_draft, dreqs[k].burst_max_draft);
-                const int d2_pos = static_cast<int>(std::min<size_t>(
-                    static_cast<size_t>(cap_max),
-                    std::max(chain.size(), topi.size() / 16)));
-                const int m_pos = gram_jump_on ? cap_max : d2_pos;
-                std::vector<int32_t> gchain;
-                std::vector<float> gq;
-                gchain.reserve(static_cast<size_t>(m_pos));
-                gq.reserve(static_cast<size_t>(m_pos));
-                with_req_slot(rs[i], [&] {
-                  const int32_t g_vs = gram.vocab_size();
-                  const int gv = (g_vs > 0) ? std::min<int>(eff_v, static_cast<int>(g_vs)) : eff_v;
-                  if (gv <= 0) return;
-                  uint64_t gs = advance(*sts[i], *cfgs[i], roots[i]).grammar_state;
-                  double running_pq = 1.0;
-                  for (int c = 0; c < m_pos; ) {
-                    if (c >= 7 && running_pq < 0.01) break;
-                    int32_t pick = -1;
-                    float pick_q = 0.99f;
-                    if (c < static_cast<int>(chain.size())) {
-                      const int32_t cand = chain[static_cast<size_t>(c)];
-                      if (cand >= 0 && cand < gv && gram.is_token_allowed(gs, cand, gv)) {
+            if (k >= bhandled.size() || !bhandled[k]) continue;
+            const size_t i = dmap[k];
+            auto& sq = rq(rs[i]);
+            std::vector<int32_t> chain = btoks[k];
+            std::vector<float> qvals = bq[k];
+            if (dreqs[k].has_grammar && cfgs[i] && cfgs[i]->grammar && sts[i]) {
+              static const std::vector<int32_t> kEmptyTopi;
+              static const bool gram_jump_on = [] {
+                const char* s = std::getenv("VX_GRAMMAR_JUMP");
+                return !s || !*s || std::atoi(s) != 0;
+              }();
+              const Grammar& gram = *cfgs[i]->grammar;
+              const auto& topi = (k < btopi.size()) ? btopi[k] : kEmptyTopi;
+              const int cap_max = std::max(dreqs[k].max_draft, dreqs[k].burst_max_draft);
+              const int d2_pos = static_cast<int>(std::min<size_t>(
+                  static_cast<size_t>(cap_max),
+                  std::max(chain.size(), topi.size() / 16)));
+              const int m_pos = gram_jump_on ? cap_max : d2_pos;
+              std::vector<int32_t> gchain;
+              std::vector<float> gq;
+              gchain.reserve(static_cast<size_t>(m_pos));
+              gq.reserve(static_cast<size_t>(m_pos));
+              with_req_slot(rs[i], [&] {
+                uint64_t gs = advance(*sts[i], *cfgs[i], roots[i]).grammar_state;
+                double running_pq = 1.0;
+                for (int c = 0; c < m_pos; ) {
+                  if (c >= 7 && running_pq < 0.01) break;
+                  int32_t pick = -1;
+                  float pick_q = 0.99f;
+                  if (c < static_cast<int>(chain.size())) {
+                    const int32_t cand = chain[static_cast<size_t>(c)];
+                    if (cand >= 0 && cand < eff_v && gram.is_allowed(gs, cand)) {
+                      pick = cand;
+                      pick_q = (c < static_cast<int>(qvals.size()) && qvals[static_cast<size_t>(c)] > 0.f)
+                                   ? qvals[static_cast<size_t>(c)]
+                                   : 0.99f;
+                    }
+                  }
+                  if (pick < 0 && static_cast<size_t>(c + 1) * 16 <= topi.size()) {
+                    const size_t base = static_cast<size_t>(c) * 16;
+                    for (size_t j = 0; j < 16; ++j) {
+                      const int32_t cand = topi[base + j];
+                      if (cand >= 0 && cand < eff_v && gram.is_allowed(gs, cand)) {
                         pick = cand;
-                        pick_q = (c < static_cast<int>(qvals.size()) && qvals[static_cast<size_t>(c)] > 0.f)
-                                     ? qvals[static_cast<size_t>(c)]
-                                     : 0.99f;
+                        pick_q = 0.75f;
+                        break;
                       }
                     }
-                    if (pick < 0 && static_cast<size_t>(c + 1) * 16 <= topi.size()) {
-                      const size_t base = static_cast<size_t>(c) * 16;
-                      for (size_t j = 0; j < 16; ++j) {
-                        const int32_t cand = topi[base + j];
-                        if (cand >= 0 && cand < gv && gram.is_token_allowed(gs, cand, gv)) {
-                          pick = cand;
-                          pick_q = 0.75f;
-                          break;
-                        }
-                      }
-                    }
-                    if (pick >= 0) {
-                      gchain.push_back(pick);
-                      gq.push_back(pick_q);
-                      running_pq *= static_cast<double>(std::clamp(pick_q, 1e-6f, 1.0f));
-                      ++c;
-                      if (dreqs[k].eos_token >= 0 && pick == dreqs[k].eos_token) break;
-                      gs = gram.advance(gs, pick);
-                      continue;
-                    }
-                    if (gram_jump_on) {
-                      // O(1) DFA Jump-Forward: emit entire mandatory literal span (e.g. JSON key / tool boilerplate) losslessly.
-                      const auto jf = gram.forced_tokens(gs, m_pos - c);
-                      if (jf.empty()) break;
-                      bool hit_eos = false;
-                      for (int32_t ft : jf) {
-                        if (ft < 0 || ft >= gv) { hit_eos = true; break; }
-                        gchain.push_back(ft);
-                        gq.push_back(0.995f);
-                        running_pq *= 0.995;
-                        ++c;
-                        if (dreqs[k].eos_token >= 0 && ft == dreqs[k].eos_token) { hit_eos = true; break; }
-                        gs = gram.advance(gs, ft);
-                      }
-                      if (hit_eos) break;
-                      continue;
-                    }
-                    const int32_t single = gram.single_allowed_token(gs, gv);
-                    if (single < 0 || single >= gv) break;
-                    gchain.push_back(single);
-                    gq.push_back(0.99f);
-                    running_pq *= 0.99;
+                  }
+                  if (pick >= 0) {
+                    gchain.push_back(pick);
+                    gq.push_back(pick_q);
+                    running_pq *= static_cast<double>(std::clamp(pick_q, 1e-6f, 1.0f));
                     ++c;
-                    if (dreqs[k].eos_token >= 0 && single == dreqs[k].eos_token) break;
-                    gs = gram.advance(gs, single);
+                    if (dreqs[k].eos_token >= 0 && pick == dreqs[k].eos_token) break;
+                    gs = gram.advance(gs, pick);
+                    continue;
                   }
-                });
-                if (N == 1 && !gchain.empty()) {
-                  const int g_keep = dflash2::select_grammar_cutoff(dflash2_sess, gq, false, 1.0f, m_pos);
-                  if (g_keep < static_cast<int>(gchain.size())) {
-                    gchain.resize(static_cast<size_t>(g_keep));
-                    gq.resize(static_cast<size_t>(g_keep));
+                  if (gram_jump_on) {
+                    // O(1) DFA Jump-Forward: emit entire mandatory literal span (e.g. JSON key / tool boilerplate) losslessly.
+                    const auto jf = gram.forced_tokens(gs, m_pos - c);
+                    if (jf.empty()) break;
+                    bool hit_eos = false;
+                    for (int32_t ft : jf) {
+                      if (ft < 0 || ft >= eff_v) { hit_eos = true; break; }
+                      gchain.push_back(ft);
+                      gq.push_back(0.995f);
+                      running_pq *= 0.995;
+                      ++c;
+                      if (dreqs[k].eos_token >= 0 && ft == dreqs[k].eos_token) { hit_eos = true; break; }
+                      gs = gram.advance(gs, ft);
+                    }
+                    if (hit_eos) break;
+                    continue;
                   }
+                  const int32_t single = gram.unique_allowed_token(gs);
+                  if (single < 0 || single >= eff_v) break;
+                  gchain.push_back(single);
+                  gq.push_back(0.99f);
+                  running_pq *= 0.99;
+                  ++c;
+                  if (dreqs[k].eos_token >= 0 && single == dreqs[k].eos_token) break;
+                  gs = gram.advance(gs, single);
                 }
-                chain = std::move(gchain);
-                qvals = std::move(gq);
-              } else if (dreqs[k].allow_suffix && !dreqs[k].has_grammar) {
-                // Suffix Decoding 2.0: O(1) 256K SharedSuffixPool extension (64K prompts + cross-request pool, T>=0 lossless).
-                sq.allow_cross_req_suffix = pols[i].allow_cross_req_suffix;
-                shared_suffix_pool_.sync_slot_history(rs[i], sq.generation, sq.hist, sq.allow_cross_req_suffix);
-                const int cap_max = std::max(dreqs[k].max_draft, dreqs[k].burst_max_draft);
-                const bool eos_tail = (!chain.empty() && dreqs[k].eos_token >= 0 && chain.back() == dreqs[k].eos_token);
-                if (!eos_tail && static_cast<int>(chain.size()) < cap_max) {
-                  std::vector<int32_t> tail_c;
-                  tail_c.reserve(1u + chain.size());
-                  tail_c.push_back(roots[i]);
-                  tail_c.insert(tail_c.end(), chain.begin(), chain.end());
-                  const bool is_greedy = (cfgs[i] == nullptr || cfgs[i]->greedy());
-                  const int min_m = is_greedy ? 4 : 5;
-                  const int rem = cap_max - static_cast<int>(chain.size());
-                  const bool allow_cross = sq.allow_cross_req_suffix && env_suffix_cross_req();
-                  const SuffixMatch sm = shared_suffix_pool_.query(
-                      rs[i], sq.generation, sq.hist, tail_c.data(), static_cast<int>(tail_c.size()),
-                      rem, eff_v, dreqs[k].eos_token, min_m, allow_cross, /*adaptive_len=*/true,
-                      /*my_shareable=*/sq.allow_cross_req_suffix);
-                  for (int j = 0; j < sm.len; ++j) {
-                    chain.push_back(sm.toks[static_cast<size_t>(j)]);
-                    qvals.push_back(0.90f);
-                  }
+              });
+              if (N == 1 && !gchain.empty()) {
+                const int g_keep = dflash2::select_grammar_cutoff(dflash2_sess, gq, false, 1.0f, m_pos);
+                if (g_keep < static_cast<int>(gchain.size())) {
+                  gchain.resize(static_cast<size_t>(g_keep));
+                  gq.resize(static_cast<size_t>(g_keep));
                 }
               }
-              DraftTree t;
-              t.root_pos = sq.pos;
-              DraftNode root;
-              root.token = roots[i];
-              root.parent = -1;
-              root.depth = 0;
-              root.id = 0;
-              root.path_q = 1.0;
-              root.kind = ProposalMode::Deterministic;
-              root.expanded = !chain.empty();
-              t.nodes.push_back(std::move(root));
-              double pq = 1.0;
-              for (size_t c = 0; c < chain.size(); ++c) {
-                const int32_t parent_idx = static_cast<int32_t>(c);
-                const int32_t node_idx = static_cast<int32_t>(c + 1);
-                const float qk = (c < qvals.size() && qvals[c] > 0.f) ? qvals[c] : 0.99f;
-                pq *= static_cast<double>(qk);
-                t.nodes[static_cast<size_t>(parent_idx)].children.push_back(node_idx);
-                t.nodes[static_cast<size_t>(parent_idx)].order.push_back(node_idx);
-                t.nodes[static_cast<size_t>(parent_idx)].expanded = true;
+              chain = std::move(gchain);
+              qvals = std::move(gq);
+            } else if (dreqs[k].allow_suffix && !dreqs[k].has_grammar) {
+              // v0.5.0 M1: O(1) 256K SharedSuffixPool extension (covers 64K prompts + cross-request pool, T>=0 lossless).
+              sq.allow_cross_req_suffix = pols[i].allow_cross_req_suffix;
+              shared_suffix_pool_.sync_slot_history(rs[i], sq.generation, sq.hist, sq.allow_cross_req_suffix);
+              const int cap_max = std::max(dreqs[k].max_draft, dreqs[k].burst_max_draft);
+              const bool eos_tail = (!chain.empty() && dreqs[k].eos_token >= 0 && chain.back() == dreqs[k].eos_token);
+              if (!eos_tail && static_cast<int>(chain.size()) < cap_max) {
+                std::vector<int32_t> tail_c;
+                tail_c.reserve(1u + chain.size());
+                tail_c.push_back(roots[i]);
+                tail_c.insert(tail_c.end(), chain.begin(), chain.end());
+                const bool is_greedy = (cfgs[i] == nullptr || cfgs[i]->greedy());
+                const int min_m = is_greedy ? 4 : 5;
+                const int rem = cap_max - static_cast<int>(chain.size());
+                const bool allow_cross = sq.allow_cross_req_suffix && env_suffix_cross_req();
+                const SuffixMatch sm = shared_suffix_pool_.query(
+                    rs[i], sq.generation, sq.hist, tail_c.data(), static_cast<int>(tail_c.size()),
+                    rem, eff_v, dreqs[k].eos_token, min_m, allow_cross, /*adaptive_len=*/true,
+                    /*my_shareable=*/sq.allow_cross_req_suffix);
+                for (int j = 0; j < sm.len; ++j) {
+                  chain.push_back(sm.toks[static_cast<size_t>(j)]);
+                  qvals.push_back(0.90f);
+                }
+              }
+            }
+            DraftTree t;
+            t.root_pos = sq.pos;
+            DraftNode root;
+            root.token = roots[i];
+            root.parent = -1;
+            root.depth = 0;
+            root.id = 0;
+            root.path_q = 1.0;
+            root.kind = ProposalMode::Deterministic;
+            root.expanded = !chain.empty();
+            t.nodes.push_back(std::move(root));
+            double pq = 1.0;
+            for (size_t c = 0; c < chain.size(); ++c) {
+              const int32_t parent_idx = static_cast<int32_t>(c);
+              const int32_t node_idx = static_cast<int32_t>(c + 1);
+              const float qk = (c < qvals.size() && qvals[c] > 0.f) ? qvals[c] : 0.99f;
+              pq *= static_cast<double>(qk);
+              t.nodes[static_cast<size_t>(parent_idx)].children.push_back(node_idx);
+              t.nodes[static_cast<size_t>(parent_idx)].order.push_back(node_idx);
+              t.nodes[static_cast<size_t>(parent_idx)].expanded = true;
+              DraftNode nd;
+              nd.token = chain[c];
+              nd.parent = parent_idx;
+              nd.depth = node_idx;
+              nd.id = node_idx;
+              nd.path_q = pq;
+              nd.kind = ProposalMode::Deterministic;
+              nd.pruned = false;
+              nd.expanded = false;
+              t.nodes.push_back(std::move(nd));
+              t.inclusion.push_back(node_idx);
+            }
+            if (N == 1 && k == 0 && !d2_branches.empty() && !chain.empty()) {
+              const size_t chain_len = chain.size();
+              for (const auto& br : d2_branches) {
+                if (static_cast<int>(t.nodes.size()) >= max_win_total) break;
+                if (br.chain_ext_idx < 0 || static_cast<size_t>(br.chain_ext_idx) >= chain_len) continue;
+                if (br.token < 0 || br.token >= eff_v) continue;
+                const int32_t par_idx = br.chain_ext_idx;  // 0 = root (alt to T1), 1 = T1 (alt to T2), ...
+                bool dup = false;
+                for (int32_t c : t.nodes[static_cast<size_t>(par_idx)].children) {
+                  if (c >= 0 && static_cast<size_t>(c) < t.nodes.size() &&
+                      t.nodes[static_cast<size_t>(c)].token == br.token) {
+                    dup = true;
+                    break;
+                  }
+                }
+                if (dup) continue;
+                const int32_t new_idx = static_cast<int32_t>(t.nodes.size());
+                const int32_t par_depth = t.nodes[static_cast<size_t>(par_idx)].depth;
+                t.nodes[static_cast<size_t>(par_idx)].expanded = true;
+                t.nodes[static_cast<size_t>(par_idx)].kind = ProposalMode::Deterministic;
+                t.nodes[static_cast<size_t>(par_idx)].children.push_back(new_idx);
+                t.nodes[static_cast<size_t>(par_idx)].order.push_back(new_idx);
                 DraftNode nd;
-                nd.token = chain[c];
-                nd.parent = parent_idx;
-                nd.depth = node_idx;
-                nd.id = node_idx;
-                nd.path_q = pq;
+                nd.token = br.token;
+                nd.parent = par_idx;
+                nd.depth = par_depth + 1;
+                nd.id = new_idx;
+                nd.path_q = static_cast<double>(br.path_q);
                 nd.kind = ProposalMode::Deterministic;
                 nd.pruned = false;
                 nd.expanded = false;
                 t.nodes.push_back(std::move(nd));
-                t.inclusion.push_back(node_idx);
+                t.inclusion.push_back(new_idx);
               }
-              if (N == 1 && k == 0 && !d2_branches.empty() && !chain.empty()) {
-                const size_t chain_len = chain.size();
-                for (const auto& br : d2_branches) {
-                  if (static_cast<int>(t.nodes.size()) >= max_win_total) break;
-                  if (br.chain_ext_idx < 0 || static_cast<size_t>(br.chain_ext_idx) >= chain_len) continue;
-                  if (br.token < 0 || br.token >= eff_v) continue;
-                  const int32_t par_idx = br.chain_ext_idx;  // 0 = root (alt to T1), 1 = T1 (alt to T2), ...
-                  bool dup = false;
-                  for (int32_t c : t.nodes[static_cast<size_t>(par_idx)].children) {
-                    if (c >= 0 && static_cast<size_t>(c) < t.nodes.size() &&
-                        t.nodes[static_cast<size_t>(c)].token == br.token) {
-                      dup = true;
-                      break;
-                    }
-                  }
-                  if (dup) continue;
-                  const int32_t new_idx = static_cast<int32_t>(t.nodes.size());
-                  const int32_t par_depth = t.nodes[static_cast<size_t>(par_idx)].depth;
-                  t.nodes[static_cast<size_t>(par_idx)].expanded = true;
-                  t.nodes[static_cast<size_t>(par_idx)].kind = ProposalMode::Deterministic;
-                  t.nodes[static_cast<size_t>(par_idx)].children.push_back(new_idx);
-                  t.nodes[static_cast<size_t>(par_idx)].order.push_back(new_idx);
-                  DraftNode nd;
-                  nd.token = br.token;
-                  nd.parent = par_idx;
-                  nd.depth = par_depth + 1;
-                  nd.id = new_idx;
-                  nd.path_q = static_cast<double>(br.path_q);
-                  nd.kind = ProposalMode::Deterministic;
-                  nd.pruned = false;
-                  nd.expanded = false;
-                  t.nodes.push_back(std::move(nd));
-                  t.inclusion.push_back(new_idx);
-                }
-              }
-              clamp_tree_to_hard_cap(t, pols[i]);
-              out[i] = std::move(t);
-              if (ple_ahead_on()) ple_ahead_nodes(sq, out[i], 0);
             }
-            return out;
+            out[i] = std::move(t);
+            if (ple_ahead_on()) ple_ahead_nodes(sq, out[i], 0);
+            d2_done[i] = 1;
+            ++d2_done_count;
           }
+          if (d2_done_count > 0) draft_ms_sum += dms;
+          if (d2_done_count == N) return out;
         }
       }
     }
-    if (!mtp) {
+    if (!mtp || d2_done_count > 0) {
       static const bool gram_jump_on = [] {
         const char* s = std::getenv("VX_GRAMMAR_JUMP");
         return !s || !*s || std::atoi(s) != 0;
       }();
-      const int eff_v = valid_vocab > 0 ? valid_vocab : D.vocab;
       const bool allow_no_draft_jf =
           gram_jump_on && E && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance;
       const int max_win_total = std::max(0, std::min(Rm, Rw));
       const int per_req_win = (N > 0) ? std::max(0, (max_win_total / static_cast<int>(N)) - 1) : 0;
       for (size_t i = 0; i < N; ++i) {
+        if (d2_done[i]) continue;
         auto& sq = rq(rs[i]);
         out[i].root_pos = sq.pos;
         DraftNode root;
@@ -1862,15 +1862,12 @@
           if (max_jf > 0) {
             const Grammar& gram = *cfgs[i]->grammar;
             with_req_slot(rs[i], [&] {
-              const int32_t g_vs = gram.vocab_size();
-              const int gv = (g_vs > 0) ? std::min<int>(eff_v, static_cast<int>(g_vs)) : eff_v;
-              if (gv <= 0) return;
               const uint64_t gs = advance(*sts[i], *cfgs[i], roots[i]).grammar_state;
               const auto jf = gram.forced_tokens(gs, max_jf);
               double pq = 1.0;
               for (size_t c = 0; c < jf.size(); ++c) {
                 const int32_t ft = jf[c];
-                if (ft < 0 || ft >= gv) break;
+                if (ft < 0 || ft >= eff_v) break;
                 const int32_t parent_idx = static_cast<int32_t>(c);
                 const int32_t node_idx = static_cast<int32_t>(c + 1);
                 pq *= 0.995;
@@ -1891,7 +1888,7 @@
             });
           }
         } else if (suffix_draft_active() && (!cfgs[i] || !cfgs[i]->grammar) && pols[i].max_nodes > 0 && per_req_win > 0) {
-          // Zero-VRAM Suffix Decoding 2.0 on --no-drafter (O(1) 256K SharedSuffixPool, T>=0 lossless).
+          // v0.5.0 M1: Zero-VRAM Suffix Decoding 2.0 on --no-drafter (O(1) 256K SharedSuffixPool, T>=0 lossless).
           sq.allow_cross_req_suffix = pols[i].allow_cross_req_suffix;
           shared_suffix_pool_.sync_slot_history(rs[i], sq.generation, sq.hist, sq.allow_cross_req_suffix);
           const int ctx_room = (E && E->cfg.max_context > 0) ? std::max<int>(0, E->cfg.max_context - 1 - sq.pos) : 15;
@@ -2061,9 +2058,10 @@
       static const int tpep_b16_nodes = [] { const char* s = std::getenv("VX_TPEP_BURST16_NODES"); return (s && *s) ? std::atoi(s) : 15; }();
       static const double tpep_b16_pq = [] { const char* s = std::getenv("VX_TPEP_BURST16_PQ"); return (s && *s) ? std::atof(s) : 0.65; }();
       static const float tpep_b16_qc = [] { const char* s = std::getenv("VX_TPEP_BURST16_QC"); return (s && *s) ? static_cast<float>(std::atof(s)) : 0.65f; }();
-      const bool all_vram_fast = !any_stage_tier && ((pipeline && pipeline->has_tp_ep() && (pipe_all_vram || stage_fv >= 0.95)) ||
-                                                     (!pipeline && stage_fv >= 0.95));
-      if (!batch_inv && tpep_b16_nodes > 7 && all_vram_fast && N == 1 && ep.chain() && !ep.prose_now &&
+      if (!batch_inv && tpep_b16_nodes > 7 && !any_stage_tier &&
+          ((pipeline && pipeline->has_tp_ep() && (pipe_all_vram || stage_fv >= 0.95)) ||
+           (!pipeline && stage_fv >= 0.95)) &&
+          N == 1 && ep.chain() && !ep.prose_now &&
           max_cap_rows >= 16 && ep.max_depth == 7 && ep.max_nodes == 7) {
         ep.burst_max_nodes = std::min<int32_t>(max_cap_rows - 1, tpep_b16_nodes);
         ep.burst_path_q = tpep_b16_pq;
@@ -2077,9 +2075,9 @@
                  N == 1 && ep.chain() && !any_stage_tier &&
                  max_cap_rows >= 6 && ep.max_depth == 3 && ep.max_nodes == 3 &&
                  (!ep.prose_now || stage_fv < 0.58 || pw_overlap())) {
-        // D-4a: Cost-Aware Confidence-Gated Chain Expansion (chain3 -> chain7 in R=8 verify bucket):
+        // Cost-Aware Confidence-Gated Chain Expansion (chain3 -> chain7 in R=8 verify bucket):
         // Keep base max_nodes=3 / max_depth=3 so low-confidence windows stay in R=4 (<= 3 drafts),
-        // and extend up to 7 drafts (clamped to max_cap_rows - 1) on S3 offload (C4), PP-2 offload (C5, l1_pw),
+        // and extend up to 7 drafts (clamped to max_cap_rows - 1) on S3 offload, PP-2 offload (l1_pw),
         // and mid-VRAM regimes whenever cumulative MTP draft probability stays high (cum_p >= 0.58, step p >= 0.75).
         const bool offload_regime = (stage_fv < 0.58) || pw_overlap();
         ep.burst_max_nodes = std::min<int32_t>(max_cap_rows - 1, std::abs(env_burst_nodes));
@@ -2124,7 +2122,7 @@
                                         (pipe_all_vram || (!any_stage_tier && stage_fv >= conc_fv_min)));
         const bool tpep_all_vram = !any_stage_tier &&
                                    ((pipeline && pipeline->has_tp_ep() && (pipe_all_vram || stage_fv >= 0.95)) ||
-                                    (!pipeline && stage_fv >= 0.95));
+                                    (!pipeline && stage_fv >= 0.999));
         if (!tpep_all_vram && (low_residency || n_active >= 3)) {
           if (low_residency) ep.row_scale *= static_cast<double>(n_active);
           const int32_t max_conc_spec = multi_spec_on ? 8 : 4;
@@ -2155,24 +2153,11 @@
         ep.max_nodes = std::min<int32_t>(ep.max_nodes, ctx_room);
         if (ep.burst_max_nodes > ctx_room) ep.burst_max_nodes = ctx_room <= 3 ? 0 : ctx_room;
       }
-      if (pols[i].hard_max_draft >= 0) {
-        const int32_t hd = pols[i].hard_max_draft;
-        ep.max_depth = std::min<int32_t>(ep.max_depth, hd);
-        ep.max_nodes = std::min<int32_t>(ep.max_nodes, hd);
-        if (ep.burst_max_nodes > hd) ep.burst_max_nodes = (hd <= ep.max_nodes) ? 0 : hd;
-      }
     }
-    bool any_gram_draft = false;
-    for (size_t i = 0; i < N; ++i)
-      if (cfgs[i] && cfgs[i]->grammar != nullptr) any_gram_draft = true;
     if (pw_overlap()) {  // L1: the accepted successor's chain is already in flight
-      if (N != 1 || any_gram_draft) pw_require_idle();
-      if (any_gram_draft) pw_suppress_window = true;
+      if (N != 1) pw_require_idle();
       std::vector<DraftTree> pt;
-      if (N == 1 && !any_gram_draft && pw_draft(rs[0], roots[0], eff_pols[0], decs[0], pt)) {
-        if (!pt.empty()) clamp_tree_to_hard_cap(pt[0], pols[0]);
-        return pt;
-      }
+      if (N == 1 && pw_draft(rs[0], roots[0], eff_pols[0], decs[0], pt)) return pt;
     }
     const int K = std::max(1, sc.draft_topk);
     if (sc.gap_ts) {  // a decode cycle starts here (the first one of a loop opens the timer)
@@ -2184,7 +2169,7 @@
       SReq& q = rq(rs[i]);
       if (q.pend.empty() || q.pend.back().token >= 0) fail("spec: request {} has no step waiting for its root", rs[i]);
       if (q.pend.back().pos != q.pos - 1) fail("spec: request {} waits at {} but has {} positions", rs[i], q.pend.back().pos, q.pos);
-      if (roots[i] < 0 || roots[i] >= eff_v) fail_request(rs[i], "spec: root token {} outside the vocabulary", roots[i]);
+      if (roots[i] < 0 || roots[i] >= D.vocab) fail_request(rs[i], "spec: root token {} outside the vocabulary", roots[i]);
     }
     // the drafter's q goes through the request's transforms on the host (exact q') for sampled trees, and whenever a
     // grammar or a penalty shapes the target (rule 4: the drafter uses the same mask and penalties); a plain greedy or
@@ -2253,11 +2238,10 @@
       side_last_pol_valid = greedy_unshaped && eff_pols[0].kind == ProposalMode::Deterministic;
       side_last_sfx_on = suffix_draft_active() && greedy_unshaped && eff_pols[0].chain();
       const int eff_lim0 = std::max<int>(eff_pols[0].max_nodes, eff_pols[0].burst_max_nodes);
-      side_last_sfx_cap_base = clamp_draft_cap(std::min<int>(eff_lim0, std::min(Rm, Rw) - 1), pols[0]);
+      side_last_sfx_cap_base = std::max(0, std::min<int>(eff_lim0, std::min(Rm, Rw) - 1));
       const bool allow_b16 = (env_suffix_burst16() > 0) && (pipe_all_vram || (!any_stage_tier && stage_fv >= 0.95)) &&
                              (std::min(Rm, Rw) >= 16) && (eff_pols[0].max_nodes >= 7);
-      side_last_sfx_cap_burst = clamp_draft_cap(
-          allow_b16 ? std::min(15, std::min(Rm, Rw) - 1) : side_last_sfx_cap_base, pols[0]);
+      side_last_sfx_cap_burst = allow_b16 ? std::min(15, std::min(Rm, Rw) - 1) : side_last_sfx_cap_base;
       auto& sq = rq(rs[0]);
       if (sq.side_ready_valid && sq.side_ready_root == roots[0] && sq.side_ready_pos == sq.pos &&
           side_last_pol_valid && !sq.side_ready_tree.nodes.empty()) {
@@ -2265,7 +2249,6 @@
         side_cur_from_side = true;
         ++side_streak;
         out[0] = std::move(sq.side_ready_tree);
-        clamp_tree_to_hard_cap(out[0], pols[0]);
         if (ple_ahead_on()) ple_ahead_nodes(sq, out[0], 0);
         gmark(G_TREE_HOST);
         return out;
@@ -2274,6 +2257,7 @@
       side_cur_from_side = false;
       side_streak = 0;
     }
+    for (size_t i = 0; i < N; ++i) rq(rs[i]).pend.back().token = roots[i];
     std::vector<TreeBuilder> bs;
     bs.reserve(N);
     bool all_done = true;
@@ -2281,7 +2265,6 @@
       with_req_slot(rs[i], [&] { bs.emplace_back(roots[i], rq(rs[i]).pos, eff_pols[i], *decs[i]); });
       if (!bs[i].done()) all_done = false;
     }
-    for (size_t i = 0; i < N; ++i) rq(rs[i]).pend.back().token = roots[i];
     // --ple-ahead 2: overlap host TreeBuilder init + root PLE prefetch with in-flight GPU pass 0 before synchronizing
     std::vector<size_t> ple_seen(N, 0);
     const auto ple_ahead_new = [&] {
@@ -2322,23 +2305,19 @@
     const int cap_dmtp = [&]() -> int {
       if (!d2_dmtp_on) return 0;
       const int ctx_room = (E && E->cfg.max_context > 0) ? std::max(0, E->cfg.max_context - 1 - rq(rs[0]).pos) : 7;
-      // Use pols[0] bounds so VX_PROSE_CAP3=1 (intended for sequential MTP) does not clip single-pass parallel DMTP.
-      const int pol_n = std::max<int>({pols[0].max_nodes, eff_pols[0].max_nodes, eff_pols[0].burst_max_nodes});
-      const int pol_d = std::max<int>({pols[0].max_depth, eff_pols[0].max_depth, eff_pols[0].burst_max_nodes});
-      return clamp_draft_cap(std::min<int>({pol_n, pol_d, std::min(Rm, Rw) - 1, ctx_room}), pols[0]);
+      // Use pols[0].max_nodes so VX_PROSE_CAP3=1 (intended for sequential MTP) does not clip single-pass parallel DMTP.
+      const int pol_max = std::max<int>({pols[0].max_nodes, eff_pols[0].max_nodes, eff_pols[0].burst_max_nodes});
+      return std::max(0, std::min<int>({pol_max, std::min(Rm, Rw) - 1, ctx_room}));
     }();
     if (d2_dmtp_on && eff_pols[0].chain() && !host_q[0] && !dev_q[0] && !dev_det[0] &&
         !rootq.empty() && rootq[0].ok && rootq[0].dmtp_hid_staged && !rootq[0].tok.empty() && cap_dmtp >= 2) {
-      int32_t k_tok = -1;
-      float k_p = -1.0f;
+      int32_t k_tok = rootq[0].tok[0];
+      float k_p = rootq[0].p.empty() ? 0.0f : rootq[0].p[0];
       const size_t nk = std::min(rootq[0].tok.size(), rootq[0].p.size());
-      for (size_t k = 0; k < nk; ++k) {
-        const int32_t tk = rootq[0].tok[k];
-        const float pv = rootq[0].p[k];
-        if (tk < 0 || tk >= D.vocab || !(pv > 0.0f)) continue;
-        if (pv > k_p || (pv == k_p && tk < k_tok)) {
-          k_p = pv;
-          k_tok = tk;
+      for (size_t k = 1; k < nk; ++k) {
+        if (rootq[0].p[k] > k_p || (rootq[0].p[k] == k_p && rootq[0].tok[k] < k_tok)) {
+          k_p = rootq[0].p[k];
+          k_tok = rootq[0].tok[k];
         }
       }
       const int32_t eos_tok0 = E ? E->eos : -1;
@@ -2353,17 +2332,16 @@
     // from the full logits row (sampled trees)
     const auto q_from = [&](size_t i, const int32_t* tk_, const float* p_, const std::vector<float>& z, const DraftTree& t, int node) {
       if (!host_q[i]) {
-        int32_t btk = -1;
-        float bp = -1.f;
-        for (int k = 0; k < K; ++k) {
-          if (tk_[k] < 0 || tk_[k] >= D.vocab || !(p_[k] > 0.f)) continue;
+        int32_t btk = K >= 1 ? tk_[0] : -1;
+        float bp = K >= 1 ? p_[0] : 0.f;
+        for (int k = 1; k < K; ++k) {
           if (p_[k] > bp || (p_[k] == bp && tk_[k] < btk)) {
             bp = p_[k];
             btk = tk_[k];
           }
         }
         TokenRecyclingCache::Proposal rec_prop{};
-        if (btk >= 0 && token_recycle_active() && node >= 0 && static_cast<size_t>(node) < t.nodes.size()) {
+        if (token_recycle_active() && node >= 0 && static_cast<size_t>(node) < t.nodes.size()) {
           const int32_t cur_tok = t.nodes[static_cast<size_t>(node)].token;
           const int par = t.nodes[static_cast<size_t>(node)].parent;
           const int32_t prev_tok = (node > 0 && par >= 0 && static_cast<size_t>(par) < t.nodes.size())
@@ -2376,7 +2354,6 @@
             bp = rec_prop.synthetic_q;
           }
         }
-        if (btk < 0) return Dist{};
         if (vx_mtp_fast_chain_on() && eff_pols[i].chain() && K >= 1) {
           Dist d;
           d.tok.push_back(btk);
@@ -2385,10 +2362,7 @@
         }
         Dist d;
         std::vector<std::pair<int32_t, float>> v;
-        for (int k = 0; k < K; ++k) {
-          if (tk_[k] < 0 || tk_[k] >= D.vocab || !(p_[k] > 0.f)) continue;
-          v.push_back({tk_[k], p_[k]});
-        }
+        for (int k = 0; k < K; ++k) v.push_back({tk_[k], p_[k]});
         if (rec_prop.source != TokenRecyclingCache::kNone && rec_prop.top1 >= 0 && rec_prop.top1 < D.vocab) {
           bool found = false;
           for (auto& kv : v) {
@@ -2411,9 +2385,7 @@
         s = advance(s, *cfgs[i], t.nodes[0].token);
         for (size_t k = path.size(); k-- > 0;) s = advance(s, *cfgs[i], path[k]);
         try {
-          SamplerConfig dc = cand_cfg(*cfgs[i]);
-          if (dc.grammar) dc.strict_grammar_on_premasked = true;
-          return make_dist(z.data(), static_cast<int32_t>(z.size()), dc, s);
+          return make_dist(z.data(), D.vocab, cand_cfg(*cfgs[i]), s);
         } catch (const RequestError& e) {
           if (std::string_view(e.what()).find("every token is masked") != std::string_view::npos) {
             return Dist{};
@@ -2426,10 +2398,8 @@
       std::vector<float> z;
       if (host_q[i]) {
         ensure_mtp_logits(true);
-        const int out_v = valid_vocab > 0 ? valid_vocab : D.vocab;
-        z.resize(static_cast<size_t>(out_v));
-        VX_CK(cudaMemcpy(z.data(), logits + static_cast<size_t>(row) * D.vocab,
-                         sizeof(float) * static_cast<size_t>(out_v), cudaMemcpyDeviceToHost));
+        z.resize(static_cast<size_t>(D.vocab));
+        VX_CK(cudaMemcpy(z.data(), logits + static_cast<size_t>(row) * D.vocab, sizeof(float) * D.vocab, cudaMemcpyDeviceToHost));
       }
       return q_from(i, h_topk_tok + row * K, h_topk_p + row * K, z, t, node);
     };
@@ -2521,7 +2491,7 @@
       if (allow_burst16 && sfx_burst16 && eff_pols[i].max_nodes >= 7) {
         cap = std::min<int>({15, std::min(Rm, Rw) - 1, ctx_room});
       }
-      return clamp_draft_cap(cap, pols[i]);
+      return std::max(0, cap);
     };
     // Synergy 1A/1B: Early 0-ms Suffix Takeover right after pass 0 (before sequential MTP passes)
     if (sfx_on) {
@@ -2598,11 +2568,9 @@
       int32_t t1_tok = have_t1 ? bt.nodes[1].token : -1;
       float t1_p = have_t1 ? static_cast<float>(bt.nodes[1].path_q) : 0.0f;
       bool forced_t1 = false;
-      if (!have_t1 && !dmtp_gram_ok && dmtp_force_t1 && !rootq[0].tok.empty() &&
-          rootq[0].tok[0] >= 0 && rootq[0].tok[0] < D.vocab &&
-          !rootq[0].p.empty() && rootq[0].p[0] > 0.0f) {
+      if (!have_t1 && !dmtp_gram_ok && dmtp_force_t1 && !rootq[0].tok.empty() && rootq[0].tok[0] >= 0) {
         t1_tok = rootq[0].tok[0];
-        t1_p = rootq[0].p[0];
+        t1_p = rootq[0].p.empty() ? 0.5f : rootq[0].p[0];
         have_t1 = true;
         forced_t1 = true;
       }
@@ -2630,7 +2598,6 @@
                 return !s || !*s || std::atoi(s) != 0;
               }();
               const Grammar& gram = *cfgs[0]->grammar;
-              const int eff_v = valid_vocab > 0 ? valid_vocab : D.vocab;
               const int cap_ext = std::max(0, cap_dmtp - 1);
               const int d2_pos = static_cast<int>(std::min<size_t>(
                   static_cast<size_t>(cap_ext),
@@ -2641,9 +2608,6 @@
               gchain.reserve(static_cast<size_t>(m_pos));
               gq.reserve(static_cast<size_t>(m_pos));
               with_req_slot(rs[0], [&] {
-                const int32_t g_vs = gram.vocab_size();
-                const int gv = (g_vs > 0) ? std::min<int>(eff_v, static_cast<int>(g_vs)) : eff_v;
-                if (gv <= 0) return;
                 uint64_t gs = advance(advance(*sts[0], *cfgs[0], roots[0]), *cfgs[0], t1_tok).grammar_state;
                 double running_pq = static_cast<double>(std::clamp(t1_p, 1e-6f, 1.0f));
                 for (int c = 0; c < m_pos; ) {
@@ -2652,7 +2616,7 @@
                   float pick_q = 0.99f;
                   if (c < static_cast<int>(ext_toks.size())) {
                     const int32_t cand = ext_toks[static_cast<size_t>(c)];
-                    if (cand >= 0 && cand < gv && gram.is_token_allowed(gs, cand, gv)) {
+                    if (cand >= 0 && cand < eff_v && gram.is_allowed(gs, cand)) {
                       pick = cand;
                       pick_q = (c < static_cast<int>(ext_q.size()) && ext_q[static_cast<size_t>(c)] > 0.f)
                                    ? ext_q[static_cast<size_t>(c)]
@@ -2663,7 +2627,7 @@
                     const size_t base = static_cast<size_t>(c) * 16;
                     for (size_t j = 0; j < 16; ++j) {
                       const int32_t cand = dmtp_topi[base + j];
-                      if (cand >= 0 && cand < gv && gram.is_token_allowed(gs, cand, gv)) {
+                      if (cand >= 0 && cand < eff_v && gram.is_allowed(gs, cand)) {
                         pick = cand;
                         pick_q = 0.75f;
                         break;
@@ -2684,7 +2648,7 @@
                     if (jf.empty()) break;
                     bool hit_eos = false;
                     for (int32_t ft : jf) {
-                      if (ft < 0 || ft >= gv) { hit_eos = true; break; }
+                      if (ft < 0 || ft >= eff_v) { hit_eos = true; break; }
                       gchain.push_back(ft);
                       gq.push_back(0.995f);
                       running_pq *= 0.995;
@@ -2695,8 +2659,8 @@
                     if (hit_eos) break;
                     continue;
                   }
-                  const int32_t single = gram.single_allowed_token(gs, gv);
-                  if (single < 0 || single >= gv) break;
+                  const int32_t single = gram.unique_allowed_token(gs);
+                  if (single < 0 || single >= eff_v) break;
                   gchain.push_back(single);
                   gq.push_back(0.99f);
                   running_pq *= 0.99;
@@ -2723,9 +2687,8 @@
               // Ensure any pending TreeBuilder leaf on bt (e.g. T1) is unpruned even when ext_toks is empty.
               append_chain_suffix(sfx_trees[0], nullptr, 0);
             }
-            if (!ext_toks.empty()) {
+            if (!ext_toks.empty())
               append_chain_suffix(sfx_trees[0], ext_toks.data(), static_cast<int>(ext_toks.size()));
-            }
             // Attach Free-Slot Top-2 sibling branches (0.00 ms extra verify cost inside the already-chosen bucket).
             if (!dmtp_branches.empty() && !ext_toks.empty()) {
               std::vector<int32_t> chain_nodes;
@@ -2745,12 +2708,11 @@
                 chain_nodes.push_back(nxt);
                 cur = nxt;
               }
-              const int eff_v = valid_vocab > 0 ? valid_vocab : D.vocab;
               for (const auto& br : dmtp_branches) {
                 if (static_cast<int>(sfx_trees[0].nodes.size()) >= max_ver_rows) break;
                 const size_t par_pos = static_cast<size_t>(1 + br.chain_ext_idx);
                 if (br.chain_ext_idx < 0 || par_pos >= chain_nodes.size()) continue;
-                if (br.token < 0 || br.token >= eff_v) continue;
+                if (br.token < 0 || br.token >= D.vocab) continue;
                 const int32_t par_idx = chain_nodes[par_pos];
                 bool dup = false;
                 for (int32_t c : sfx_trees[0].nodes[static_cast<size_t>(par_idx)].children) {
@@ -2792,21 +2754,15 @@
       // Multi-slot Batched DMTP (N = 2..8 concurrent requests or tail N = 1 on slot > 0 in ONE GPU pass):
       const int max_slots = dflash2::dmtp_max_batch_slots(dflash2_sess);
       const int min_batch_cap = (N > 1) ? dflash2::dmtp_batch_min_cap(dflash2_sess) : 2;
-      const auto dmtp_batch_cap = [&](size_t i) -> int {
-        const int ctx_room_i = (E && E->cfg.max_context > 0) ? std::max(0, E->cfg.max_context - 1 - rq(rs[i]).pos) : 7;
-        if (N == 1) {
-          const int pol_n = std::max<int>({pols[i].max_nodes, eff_pols[i].max_nodes, eff_pols[i].burst_max_nodes});
-          const int pol_d = std::max<int>({pols[i].max_depth, eff_pols[i].max_depth, eff_pols[i].burst_max_nodes});
-          return clamp_draft_cap(std::min<int>({pol_n, pol_d, std::min(Rm, Rw) - 1, ctx_room_i}), pols[i]);
-        }
-        return clamp_draft_cap(std::min<int>({eff_pols[i].max_nodes, eff_pols[i].max_depth,
-                                              (std::min(Rm, Rw) / static_cast<int>(N)) - 1, ctx_room_i}),
-                               pols[i]);
-      };
       bool any_cap_elig = false;
       for (size_t i = 0; i < N; ++i) {
         if (rs[i] < 0 || rs[i] >= max_slots || !eff_pols[i].chain() || host_q[i] || dev_q[i] || dev_det[i]) continue;
-        if (dmtp_batch_cap(i) >= min_batch_cap) {
+        const int ctx_room_i = (E && E->cfg.max_context > 0) ? std::max(0, E->cfg.max_context - 1 - rq(rs[i]).pos) : 7;
+        const int cap_chk = (N == 1)
+            ? std::max(0, std::min<int>({std::max<int>({pols[i].max_nodes, eff_pols[i].max_nodes, eff_pols[i].burst_max_nodes}),
+                                         std::min(Rm, Rw) - 1, ctx_room_i}))
+            : std::max(0, std::min<int>({eff_pols[i].max_nodes, (std::min(Rm, Rw) / static_cast<int>(N)) - 1, ctx_room_i}));
+        if (cap_chk >= min_batch_cap) {
           any_cap_elig = true;
           break;
         }
@@ -2825,18 +2781,20 @@
         if (sfx_done[i] || !eff_pols[i].chain() || host_q[i] || dev_q[i] || dev_det[i]) continue;
         if (i >= rootq.size() || !rootq[i].ok || !rootq[i].dmtp_hid_staged) continue;
         if (rs[i] < 0 || rs[i] >= max_slots) continue;
-        const int cap_i = dmtp_batch_cap(i);
+        const int ctx_room = (E && E->cfg.max_context > 0) ? std::max(0, E->cfg.max_context - 1 - rq(rs[i]).pos) : 7;
+        const int cap_i = (N == 1)
+            ? std::max(0, std::min<int>({std::max<int>({pols[i].max_nodes, eff_pols[i].max_nodes, eff_pols[i].burst_max_nodes}),
+                                         std::min(Rm, Rw) - 1, ctx_room}))
+            : std::max(0, std::min<int>({eff_pols[i].max_nodes, (std::min(Rm, Rw) / static_cast<int>(N)) - 1, ctx_room}));
         if (cap_i < min_batch_cap) continue;
         const DraftTree& bt = bs[i].tree();
         bool have_t1 = (bt.nodes.size() >= 2);
         int32_t t1_tok = have_t1 ? bt.nodes[1].token : -1;
         float t1_p = have_t1 ? static_cast<float>(bt.nodes[1].path_q) : 0.0f;
         uint8_t forced_t1 = 0;
-        if (!have_t1 && dmtp_force_t1 && !rootq[i].tok.empty() &&
-            rootq[i].tok[0] >= 0 && rootq[i].tok[0] < D.vocab &&
-            !rootq[i].p.empty() && rootq[i].p[0] > 0.0f) {
+        if (!have_t1 && dmtp_force_t1 && !rootq[i].tok.empty() && rootq[i].tok[0] >= 0) {
           t1_tok = rootq[i].tok[0];
-          t1_p = rootq[i].p[0];
+          t1_p = rootq[i].p.empty() ? 0.5f : rootq[i].p[0];
           have_t1 = true;
           forced_t1 = 1;
         }
@@ -2853,12 +2811,11 @@
         // Allow asymmetric joint knapsack reallocation across shared verify rows while keeping M_tot <= 8 (HALF_M MMA!)
         if (N > 1) {
           const int max_ver_tot = std::min(Rm, Rw);
-          const int ctx_room_i = (E && E->cfg.max_context > 0) ? std::max(0, E->cfg.max_context - 1 - rq(rs[i]).pos) : 7;
           const int asym_cap = std::max(cap_i, std::min({static_cast<int>(pols[i].max_nodes),
                                                          static_cast<int>(pols[i].max_depth),
                                                          max_ver_tot - 2 * static_cast<int>(N) + 1,
                                                          (8 / static_cast<int>(N)) + 1,
-                                                         ctx_room_i}));
+                                                         ctx_room}));
           br.cap = asym_cap;
         } else {
           br.cap = cap_i;
@@ -2885,7 +2842,6 @@
           if (sfx_eligible(i)) lim_i = std::max(lim_i, sfx_max_cap(i, true));
           return 1 + std::max(0, std::min<int>({lim_i, ctx_room_i, max_win_rows - 1}));
         };
-        // Reserve exact worst-case room for any non-batched active requests so total window rows <= min(Rm, Rw).
         int reserved_other = 0;
         for (size_t i = 0; i < N; ++i) {
           if (std::find(b_idx.begin(), b_idx.end(), i) == b_idx.end()) {
@@ -2896,8 +2852,6 @@
         if (batch_row_budget >= static_cast<int>(2 * breqs.size()) &&
             dflash2::propose_dmtp_batch(dflash2_sess, breqs, ext_toks_all, ext_q_all, handled, &dms, batch_row_budget)) {
           draft_ms_sum += dms;
-          // Belt-and-suspenders invariant: if any batched request was skipped and falls back to Native MTP,
-          // ensure total worst-case rows across all N requests never exceed max_win_rows.
           std::vector<int> breq_of(N, -1);
           for (size_t k = 0; k < breqs.size(); ++k) breq_of[b_idx[k]] = static_cast<int>(k);
           int total_est = 0;
@@ -2922,18 +2876,15 @@
             }
             if (best_k == breqs.size()) break;
             ext_toks_all[best_k].pop_back();
-            if (!ext_q_all[best_k].empty()) ext_q_all[best_k].pop_back();
+            if (ext_q_all[best_k].size() > ext_toks_all[best_k].size()) ext_q_all[best_k].pop_back();
             --total_est;
           }
           for (size_t k = 0; k < breqs.size(); ++k) {
             if (!handled[k]) continue;
             const size_t idx = b_idx[k];
             sfx_trees[idx] = bs[idx].tree();
-            if (b_forced[k]) {
-              append_chain_suffix(sfx_trees[idx], &breqs[k].t1_token, 1);
-            } else {
-              append_chain_suffix(sfx_trees[idx], nullptr, 0);
-            }
+            if (b_forced[k]) append_chain_suffix(sfx_trees[idx], &breqs[k].t1_token, 1);
+            else append_chain_suffix(sfx_trees[idx], nullptr, 0);
             if (!ext_toks_all[k].empty()) {
               append_chain_suffix(sfx_trees[idx], ext_toks_all[k].data(), static_cast<int>(ext_toks_all[k].size()));
             }
@@ -3087,10 +3038,7 @@
             const int clen = extract_chain_tokens(bt, cbuf, true);
             if (clen >= d2_handoff_d + 1) {
               const int ctx_room = (E && E->cfg.max_context > 0) ? std::max(0, E->cfg.max_context - 1 - rq(rs[0]).pos) : 15;
-              const int cap_burst = clamp_draft_cap(std::min<int>({15, std::min(Rm, Rw) - 1, ctx_room}), pols[0]);
-              if (cap_burst <= cur_d) {
-                d2_tried[0] = 1;
-              } else {
+              const int cap_burst = std::min<int>({15, std::min(Rm, Rw) - 1, ctx_room});
               const int32_t eos_tok = E ? E->eos : -1;
               const bool is_rel = (cfgs[0] != nullptr && cfgs[0]->relaxed());
               const double cur_pq = bt.nodes.empty() ? 1.0 : bt.nodes.back().path_q;
@@ -3104,16 +3052,13 @@
               if (hrc != 0) d2_tried[0] = 1;
               if (hrc == 2) {
                 sfx_trees[0] = bt;
-                const int max_add = std::max(0, cap_burst - cur_d);
-                const int add_n = std::min(static_cast<int>(ext_toks.size()), max_add);
-                if (add_n > 0)
-                  append_chain_suffix(sfx_trees[0], ext_toks.data(), add_n);
+                if (!ext_toks.empty())
+                  append_chain_suffix(sfx_trees[0], ext_toks.data(), static_cast<int>(ext_toks.size()));
                 sfx_done[0] = 1;
                 if (ple_ahead_on()) {
                   if (ple_seen[0] < sfx_trees[0].nodes.size()) ple_ahead_nodes(rq(rs[0]), sfx_trees[0], ple_seen[0]);
                   ple_seen[0] = sfx_trees[0].nodes.size();
                 }
-              }
               }
             } else {
               d2_tried[0] = 1;
@@ -3166,9 +3111,8 @@
           }
         }
       }
-      clamp_tree_to_hard_cap(out[i], pols[i]);
     }
-    if (pw_mode() && N == 1 && !any_gram_draft) pw_dt = out[0], pw_armed = true;  // L1
+    if (pw_mode() && N == 1) pw_dt = out[0], pw_armed = true;  // L1
     gmark(G_TREE_HOST);
     return out;
   }
@@ -3235,10 +3179,9 @@
       launch_mtp_all(false, R, &ms);
       draft_ms_sum += ms;
       ensure_mtp_logits(true);
-      const int out_v = valid_vocab > 0 ? valid_vocab : D.vocab;
       for (size_t k = 0; k < pass.size(); ++k) {
-        std::vector<float> z(static_cast<size_t>(out_v));
-        VX_CK(cudaMemcpy(z.data(), logits + k * D.vocab, sizeof(float) * static_cast<size_t>(out_v), cudaMemcpyDeviceToHost));
+        std::vector<float> z(static_cast<size_t>(D.vocab));
+        VX_CK(cudaMemcpy(z.data(), logits + k * D.vocab, sizeof(float) * D.vocab, cudaMemcpyDeviceToHost));
         got[pass[k]] = std::move(z);
         dl_done.push_back(pass[k]);
       }
@@ -3452,11 +3395,10 @@
         o.pruned = false;
         if (items[static_cast<size_t>(vr.item)].want_logits) {
           ensure_main_logits();
-          const int out_v = valid_vocab > 0 ? valid_vocab : D.vocab;
-          o.logits.resize(static_cast<size_t>(out_v));
-          VX_CK(cudaMemcpy(o.logits.data(), logits + static_cast<size_t>(r) * D.vocab, sizeof(float) * static_cast<size_t>(out_v),
+          o.logits.resize(static_cast<size_t>(D.vocab));
+          VX_CK(cudaMemcpy(o.logits.data(), logits + static_cast<size_t>(r) * D.vocab, sizeof(float) * D.vocab,
                            cudaMemcpyDeviceToHost));
-          vo.d2h_bytes += sizeof(float) * static_cast<size_t>(out_v);
+          vo.d2h_bytes += sizeof(float) * static_cast<size_t>(D.vocab);
         }
       }
       if (dsamp) device_walk(items, vo);
@@ -3488,9 +3430,8 @@
           fail("pp-lane: commit path of request {} invalid (node {})", items[it].req, v);
         prev = v;
       }
-      const int eff_v = valid_vocab > 0 ? valid_vocab : D.vocab;
-      if (finals[it] < 0 || finals[it] >= eff_v)
-        fail_request(items[it].req, "spec: final token {} outside the vocabulary ({})", finals[it], eff_v);
+      if (finals[it] < 0 || finals[it] >= D.vocab)
+        fail_request(items[it].req, "spec: final token {} outside the vocabulary", finals[it]);
       if (rq(items[it].req).pos + static_cast<int>(paths[it].size()) >= E->cfg.max_context)
         fail_request(items[it].req, "spec: commit of request {} would pass the context ({} + {} >= {})", items[it].req,
                      rq(items[it].req).pos, paths[it].size(), E->cfg.max_context);
@@ -3586,7 +3527,7 @@
     pw_suppress_window = pw_suppress_next;
     pw_suppress_next = false;
     for (const auto& vi : items)
-      if (vi.suppress_overlap || (vi.cfg && vi.cfg->grammar != nullptr)) pw_suppress_window = true;
+      if (vi.suppress_overlap) pw_suppress_window = true;
     VerifyOut vo;
     std::vector<WRow> rows;
     std::vector<WReq> wr;
@@ -3751,10 +3692,9 @@
       o.pruned = h_pruned[r] != 0;
       if (items[static_cast<size_t>(vr.item)].want_logits && !o.pruned) {
         ensure_main_logits();
-        const int out_v = valid_vocab > 0 ? valid_vocab : D.vocab;
-        o.logits.resize(static_cast<size_t>(out_v));
-        VX_CK(cudaMemcpy(o.logits.data(), logits + static_cast<size_t>(r) * D.vocab, sizeof(float) * static_cast<size_t>(out_v), cudaMemcpyDeviceToHost));
-        vo.d2h_bytes += sizeof(float) * static_cast<size_t>(out_v);
+        o.logits.resize(static_cast<size_t>(D.vocab));
+        VX_CK(cudaMemcpy(o.logits.data(), logits + static_cast<size_t>(r) * D.vocab, sizeof(float) * D.vocab, cudaMemcpyDeviceToHost));
+        vo.d2h_bytes += sizeof(float) * static_cast<size_t>(D.vocab);
       }
     }
     if (dsamp) device_walk(items, vo);
@@ -3791,75 +3731,73 @@
         RowOut& o = vo.nodes[it][v];
         if (r >= 0 && !o.pruned && o.logits.empty()) {
           ensure_main_logits();
-          const int out_v = valid_vocab > 0 ? valid_vocab : D.vocab;
-          o.logits.resize(static_cast<size_t>(out_v));
-          VX_CK(cudaMemcpy(o.logits.data(), logits + static_cast<size_t>(r) * D.vocab, sizeof(float) * static_cast<size_t>(out_v), cudaMemcpyDeviceToHost));
-          vo.d2h_bytes += sizeof(float) * static_cast<size_t>(out_v);
+          o.logits.resize(static_cast<size_t>(D.vocab));
+          VX_CK(cudaMemcpy(o.logits.data(), logits + static_cast<size_t>(r) * D.vocab, sizeof(float) * D.vocab, cudaMemcpyDeviceToHost));
+          vo.d2h_bytes += sizeof(float) * static_cast<size_t>(D.vocab);
         }
       }
     }
     if (dev.empty()) return;
     if (l3_pairs() && l3_walk(items, dev, vo)) return;  // greedy relax without the full device-sampler build
-    if (l3_mode() != 3) {
-      // Bit-exact T=0.0 greedy grammar fast-walk: when every visited row's unmasked global argmax `h_out[row]` is
-      // already allowed by the grammar state, it is mathematically guaranteed to equal the grammar-masked argmax
-      // without gathering 16x248K FP32 logits (`ensure_main_logits()`) or launching `ds_build` / `ds_walk`.
-      const int eff_v = valid_vocab > 0 ? valid_vocab : D.vocab;
-      bool can_fast_gram = true;
-      for (size_t di = 0; di < dev.size() && can_fast_gram; ++di) {
-        const VerifyItem& vi = items[dev[di]];
+    // Bit-exact lazy greedy grammar walk: when every dev item is unpenalized greedy + grammar-only with a
+    // deterministic tree and every accepted + bonus node's unconstrained GPU argmax `h_out[row]` is already
+    // allowed by the grammar, no full-vocab mask, H2D transfer, deferred logit materialization, or ds_build is needed.
+    {
+      bool all_gg_elig = true;
+      for (size_t it : dev) {
+        const VerifyItem& vi = items[it];
+        if (!vi.cfg || !vi.st || !vi.tree) {
+          all_gg_elig = false;
+          break;
+        }
         const SamplerConfig& c = *vi.cfg;
-        const bool pen = c.penalty_last_n != 0 &&
-                         (c.repeat_penalty != 1.f || c.presence_penalty != 0.f || c.frequency_penalty != 0.f);
-        if (!vi.st || !vi.tree || vi.tree->nodes.empty() || !c.greedy() || c.relaxed() || vi.relax_r > 0.f ||
-            !c.grammar || pen || c.dry_multiplier > 0.f || !c.logit_bias.empty() ||
+        const bool has_pen = c.penalty_last_n != 0 &&
+                             (c.repeat_penalty != 1.f || c.presence_penalty != 0.f || c.frequency_penalty != 0.f);
+        if (!c.greedy() || c.relaxed() || !c.grammar || has_pen || c.dry_multiplier > 0.f || !c.logit_bias.empty() ||
             static_cast<int>(vi.tree->nodes.size()) > ds_ncap) {
-          can_fast_gram = false;
+          all_gg_elig = false;
           break;
         }
-        const int32_t g_vs = c.grammar->vocab_size();
-        if (g_vs < eff_v || g_vs > D.vocab) {
-          can_fast_gram = false;
-          break;
-        }
-        for (const auto& nd : vi.tree->nodes) {
-          if (nd.kind == ProposalMode::Sampled || nd.order.size() > static_cast<size_t>(ds::kMaxCand)) {
-            can_fast_gram = false;
+        for (const auto& nv : vi.tree->nodes) {
+          if (nv.kind != ProposalMode::Deterministic) {
+            all_gg_elig = false;
             break;
           }
         }
+        if (!all_gg_elig) break;
       }
-      if (can_fast_gram) {
-        std::vector<WalkResult> tmp_w(dev.size());
-        bool all_hit = true;
-        for (size_t di = 0; di < dev.size() && all_hit; ++di) {
+      if (all_gg_elig) {
+        std::vector<WalkResult> fast_walks(dev.size());
+        bool all_fast_ok = true;
+        for (size_t di = 0; di < dev.size() && all_fast_ok; ++di) {
           const size_t it = dev[di];
           const VerifyItem& vi = items[it];
           const DraftTree& t = *vi.tree;
-          const SamplerConfig& c = *vi.cfg;
+          const Grammar& gram = *vi.cfg->grammar;
           with_req_slot(vi.req, [&] {
+            if (t.nodes.empty()) {
+              all_fast_ok = false;
+              return;
+            }
+            uint64_t gs = gram.advance(vi.st->grammar_state, t.nodes[0].token);
+            WalkResult wr{};
             int32_t v = 0;
-            SamplerState cur_st = advance(*vi.st, c, t.nodes[0].token);
             for (;;) {
               const int row = (v >= 0 && static_cast<size_t>(v) < last_row_of[it].size())
                                   ? last_row_of[it][static_cast<size_t>(v)]
                                   : -1;
-              if (row < 0 || t.nodes[static_cast<size_t>(v)].pruned || h_pruned[row]) {
-                all_hit = false;
-                break;
+              if (row < 0 || h_pruned[row]) {
+                all_fast_ok = false;
+                return;
               }
-              if (main_logits_deferred && h_maxv && !std::isfinite(h_maxv[row])) {
-                all_hit = false;
-                break;
-              }
-              const int32_t am = h_out[row];
-              if (am < 0 || am >= eff_v || !c.grammar->is_token_allowed(cur_st.grammar_state, am, eff_v)) {
-                all_hit = false;
-                break;
+              const int32_t am = vo.nodes[it][static_cast<size_t>(v)].argmax;
+              if (am < 0 || am >= D.vocab || !gram.is_allowed(gs, am)) {
+                all_fast_ok = false;
+                return;
               }
               int32_t acc = -1;
               for (int32_t ch : t.nodes[static_cast<size_t>(v)].order) {
-                if (ch < 0 || static_cast<size_t>(ch) >= last_row_of[it].size()) continue;
+                if (ch < 0 || static_cast<size_t>(ch) >= t.nodes.size()) continue;
                 const int ch_row = last_row_of[it][static_cast<size_t>(ch)];
                 if (!t.nodes[static_cast<size_t>(ch)].pruned && ch_row >= 0 && !h_pruned[ch_row] &&
                     t.nodes[static_cast<size_t>(ch)].token == am) {
@@ -3868,25 +3806,22 @@
                 }
               }
               if (acc >= 0) {
-                if (static_cast<int>(tmp_w[di].path.size()) >= ds::kWalkMaxPath) {
-                  all_hit = false;
-                  break;
-                }
-                tmp_w[di].path.push_back(acc);
-                cur_st = advance(cur_st, c, am);
+                wr.path.push_back(acc);
+                gs = gram.advance(gs, am);
                 v = acc;
               } else {
-                tmp_w[di].bonus = am;
-                tmp_w[di].done = true;
-                tmp_w[di].flags = 0;
+                wr.bonus = am;
+                wr.done = true;
+                wr.flags = 0;
                 break;
               }
             }
+            fast_walks[di] = std::move(wr);
           });
         }
-        if (all_hit) {
+        if (all_fast_ok) {
           for (size_t di = 0; di < dev.size(); ++di) {
-            vo.walk[dev[di]] = std::move(tmp_w[di]);
+            vo.walk[dev[di]] = std::move(fast_walks[di]);
           }
           return;
         }
@@ -3895,7 +3830,7 @@
     std::vector<ds::Params> params;
     std::vector<ds::BuildJob> jobs;
     std::vector<uint32_t> hm;
-    std::vector<DsMaskCacheEntry> mask_cache;
+    std::vector<DsMaskCacheEntry> hm_dedup;
     std::vector<int32_t> hpt, hpc;
     std::vector<ds::WNode> nodes;
     std::vector<int32_t> cand;
@@ -3946,7 +3881,7 @@
           nodes.push_back(w);
           if (!w.pruned) {
             ds::BuildJob b{};
-            ds_row_in(c, sts[v], row, hm, hpt, hpc, b, &mask_cache);
+            ds_row_in(c, sts[v], row, hm, hpt, hpc, b, &hm_dedup);
             b.row = row;
             b.param = static_cast<int32_t>(di);
             b.drafter = 0;
@@ -3969,9 +3904,15 @@
     VX_CK(cudaMemcpyAsync(ds_nodes, nodes.data(), sizeof(ds::WNode) * nodes.size(), cudaMemcpyHostToDevice, st));
     if (!cand.empty()) VX_CK(cudaMemcpyAsync(ds_cand, cand.data(), sizeof(int32_t) * cand.size(), cudaMemcpyHostToDevice, st));
     VX_CK(cudaMemcpyAsync(ds_wjobs, wj.data(), sizeof(ds::WalkJob) * wj.size(), cudaMemcpyHostToDevice, st));
-    ensure_main_logits();
+    bool tp_topk_done = false;
+    if (!jobs.empty() && main_logits_deferred) {
+      tp_topk_done = try_tp_topk_lse_build(jobs, params);
+    }
+    if (!tp_topk_done) {
+      ensure_main_logits();
+    }
     VX_CK(cudaEventRecord(ev2, st));
-    if (!jobs.empty()) {
+    if (!jobs.empty() && !tp_topk_done) {
       bool sliced_ok = false;
       if (E && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance &&
           E->cfg.card.cc_major >= 7) {
@@ -4052,11 +3993,10 @@
       if (!t.nodes[v].pruned && (row < 0 || h_pruned[row])) t.prune(static_cast<int32_t>(v));
     }
     const AcceptResult ar = verify_relaxed(t, [&](int32_t v) {
-      const int out_v = valid_vocab > 0 ? valid_vocab : D.vocab;
-      std::vector<float> z(static_cast<size_t>(out_v));
+      std::vector<float> z(static_cast<size_t>(D.vocab));
       const int row = last_row_of[it][static_cast<size_t>(v)];
       ensure_main_logits();
-      VX_CK(cudaMemcpy(z.data(), logits + static_cast<size_t>(row) * D.vocab, sizeof(float) * static_cast<size_t>(out_v), cudaMemcpyDeviceToHost));
+      VX_CK(cudaMemcpy(z.data(), logits + static_cast<size_t>(row) * D.vocab, sizeof(float) * D.vocab, cudaMemcpyDeviceToHost));
       return z;
     }, R, resolve_mtp3_runner_up());
     L3Stats& s = l3_stats();
@@ -4354,7 +4294,6 @@
         const int row = last_row_of[it][v];
         if (row < 0 || t.nodes[v].order.empty()) continue;
         const int32_t am = h_out[row];
-        if (am < 0 || am >= D.vocab) continue;
         bool am_child = false;
         for (int32_t ch : t.nodes[v].order)
           if (live(it, ch) && t.nodes[static_cast<size_t>(ch)].token == am) { am_child = true; break; }
@@ -4371,8 +4310,7 @@
         const PwWin& y = pw_win[pw_y];
         const int lv = x.last_node;
         const int lrow = (lv >= 0 && static_cast<size_t>(lv) < last_row_of[it].size()) ? last_row_of[it][static_cast<size_t>(lv)] : -1;
-        if (lrow >= 0 && !h_pruned[lrow] && h_out[lrow] >= 0 && h_out[lrow] < D.vocab &&
-            y.g >= 0 && y.g < D.vocab && y.g != h_out[lrow] && a.n < l3::kMaxTests) {
+        if (lrow >= 0 && !h_pruned[lrow] && y.g >= 0 && y.g < D.vocab && y.g != h_out[lrow] && a.n < l3::kMaxTests) {
           const double lnr_lo_g = std::log(std::min(rg_scale, mtp3_ru_walk ? 0.65 : 1.0) * R[di]) - 1e-9;
           a.t[a.n] = l3::Test{lrow, y.g, h_out[lrow], 0, lnr_lo_g};
           pw_g_pair = a.n++;
@@ -4404,18 +4342,12 @@
       const DraftTree& t = *items[it].tree;
       WalkResult& w = vo.walk[it];
       w = WalkResult{};
-      bool masked_all = false;
+      w.done = true;
       int32_t v = 0;
       for (;;) {
         const int row = last_row_of[it][static_cast<size_t>(v)];
         if (row < 0) fail("spec: L3 walk reached node {} of request {} without a window row", v, items[it].req);
         const int32_t am = h_out[row];
-        if (am < 0 || am >= D.vocab) {
-          w.done = false;
-          w.flags = exec::kVerifyGrammarEnd;
-          masked_all = true;
-          break;
-        }
         int32_t acc = -1;
         for (int32_t ch : t.nodes[static_cast<size_t>(v)].order)
           if (live(it, ch) && t.nodes[static_cast<size_t>(ch)].token == am) { acc = ch; break; }
@@ -4474,9 +4406,8 @@
         w.path.push_back(acc);
         v = acc;
       }
-      if (!masked_all) w.done = true;
       l3_stats().relaxed += static_cast<unsigned long long>(w.relaxed);
-      if (w.done && l3_mode() == 3) l3_check(items[it], it, R[di], w);
+      if (l3_mode() == 3) l3_check(items[it], it, R[di], w);
     }
     {
       L3Stats& s = l3_stats();
@@ -4587,8 +4518,7 @@
           fail("spec: commit path of request {} does not run from the root through the tree (node {})", items[it].req, v);
         prev = v;
       }
-      const int eff_v = valid_vocab > 0 ? valid_vocab : D.vocab;
-      if (finals[it] < 0 || finals[it] >= eff_v) fail_request(items[it].req, "spec: final token {} outside the vocabulary ({})", finals[it], eff_v);
+      if (finals[it] < 0 || finals[it] >= D.vocab) fail_request(items[it].req, "spec: final token {} outside the vocabulary", finals[it]);
       if (rq(items[it].req).pos + static_cast<int>(paths[it].size()) >= E->cfg.max_context)
         fail_request(items[it].req, "spec: commit of request {} would pass the context ({} + {} >= {})", items[it].req,
                      rq(items[it].req).pos, paths[it].size(), E->cfg.max_context);
@@ -4632,7 +4562,6 @@
     if (pipeline) {
       if (pw_mode() == 3) pw_diag(items, paths, finals, more);
       if (pw_overlap() && pw_commit(items, paths, finals, more)) { commit_guard.active = false; return; }
-      pw_suppress_window = false;
       std::vector<internal::AcceptedPath> accepted;
       for (size_t i = 0; i < items.size(); ++i) {
         internal::AcceptedPath p;
@@ -4685,82 +4614,52 @@
         side_d2h_guard.active = true;
       }
       if (dflash2_sess && dflash2_tap_buf) {
-        bool multi_handled = false;
-        if (accepted.size() >= 2 && !dflash2::is_dmtp(dflash2_sess) && !dflash2::tap_dump_enabled()) {
-          dflash2::MultiCommitReq mreqs[32]{};
-          std::vector<dflash2::MultiCommitReq> mreqs_vec;
-          dflash2::MultiCommitReq* mp = mreqs;
-          if (accepted.size() > 32) {
-            mreqs_vec.resize(accepted.size());
-            mp = mreqs_vec.data();
-          }
-          int n_m = 0;
+        if (accepted.size() >= 2) {
+          std::vector<std::vector<int>> dpos_all(accepted.size());
+          std::vector<std::vector<int32_t>> dtoks_all(accepted.size());
+          std::vector<dflash2::CommitItem> citems;
+          citems.reserve(accepted.size());
           for (size_t it = 0; it < accepted.size(); ++it) {
             const auto& ai = accepted[it];
             if (ai.rows.empty()) continue;
-            auto& mr = mp[n_m++];
-            mr.req = items[it].req;
-            mr.rows = ai.rows.data();
-            mr.count = static_cast<int>(ai.rows.size());
-            mr.base_pos = rq(items[it].req).pos;
-            mr.has_bonus = (it < finals.size());
-            mr.bonus_token = mr.has_bonus ? finals[it] : -1;
+            const int base_p = rq(items[it].req).pos;
+            auto& dpos = dpos_all[it];
+            auto& dtoks = dtoks_all[it];
+            dpos.resize(ai.rows.size());
+            dtoks.resize(ai.rows.size());
+            for (size_t j = 0; j < ai.rows.size(); ++j) {
+              dpos[j] = base_p + static_cast<int>(j);
+              dtoks[j] = attached_rows[static_cast<size_t>(ai.rows[j])].token;
+            }
+            citems.push_back({items[it].req, ai.rows.data(), dpos.data(), dtoks.data(),
+                              static_cast<int>(ai.rows.size())});
           }
-          if (n_m > 0) {
-            multi_handled = dflash2::on_multi_commit_and_kick(dflash2_sess, dflash2_tap_buf, mp, n_m,
-                                                              /*kick_predraft=*/more, st);
-          } else {
-            multi_handled = true;
+          if (!citems.empty()) {
+            dflash2::on_commit_batch(dflash2_sess, dflash2_tap_buf, citems.data(),
+                                     static_cast<int>(citems.size()), /*is_prefill=*/false, st);
           }
-        }
-        if (!multi_handled) {
-          if (accepted.size() >= 2) {
-            std::vector<std::vector<int>> dpos_all(accepted.size());
-            std::vector<std::vector<int32_t>> dtoks_all(accepted.size());
-            std::vector<dflash2::CommitItem> citems;
-            citems.reserve(accepted.size());
-            for (size_t it = 0; it < accepted.size(); ++it) {
-              const auto& ai = accepted[it];
-              if (ai.rows.empty()) continue;
-              const int base_p = rq(items[it].req).pos;
-              auto& dpos = dpos_all[it];
-              auto& dtoks = dtoks_all[it];
-              dpos.resize(ai.rows.size());
-              dtoks.resize(ai.rows.size());
-              for (size_t j = 0; j < ai.rows.size(); ++j) {
-                dpos[j] = base_p + static_cast<int>(j);
-                dtoks[j] = attached_rows[static_cast<size_t>(ai.rows[j])].token;
-              }
-              citems.push_back({items[it].req, ai.rows.data(), dpos.data(), dtoks.data(),
-                                static_cast<int>(ai.rows.size())});
+          for (size_t it = 0; it < accepted.size(); ++it) {
+            const auto& ai = accepted[it];
+            if (ai.rows.empty()) continue;
+            const int base_p = rq(items[it].req).pos;
+            if (it < finals.size())
+              dflash2::on_bonus_token(dflash2_sess, items[it].req, base_p + static_cast<int>(ai.rows.size()), finals[it]);
+          }
+        } else {
+          for (size_t it = 0; it < accepted.size(); ++it) {
+            const auto& ai = accepted[it];
+            if (ai.rows.empty()) continue;
+            const int base_p = rq(items[it].req).pos;
+            std::vector<int> dpos(ai.rows.size());
+            std::vector<int32_t> dtoks(ai.rows.size());
+            for (size_t j = 0; j < ai.rows.size(); ++j) {
+              dpos[j] = base_p + static_cast<int>(j);
+              dtoks[j] = attached_rows[static_cast<size_t>(ai.rows[j])].token;
             }
-            if (!citems.empty()) {
-              dflash2::on_commit_batch(dflash2_sess, dflash2_tap_buf, citems.data(),
-                                       static_cast<int>(citems.size()), /*is_prefill=*/false, st);
-            }
-            for (size_t it = 0; it < accepted.size(); ++it) {
-              const auto& ai = accepted[it];
-              if (ai.rows.empty()) continue;
-              const int base_p = rq(items[it].req).pos;
-              if (it < finals.size())
-                dflash2::on_bonus_token(dflash2_sess, items[it].req, base_p + static_cast<int>(ai.rows.size()), finals[it]);
-            }
-          } else {
-            for (size_t it = 0; it < accepted.size(); ++it) {
-              const auto& ai = accepted[it];
-              if (ai.rows.empty()) continue;
-              const int base_p = rq(items[it].req).pos;
-              std::vector<int> dpos(ai.rows.size());
-              std::vector<int32_t> dtoks(ai.rows.size());
-              for (size_t j = 0; j < ai.rows.size(); ++j) {
-                dpos[j] = base_p + static_cast<int>(j);
-                dtoks[j] = attached_rows[static_cast<size_t>(ai.rows[j])].token;
-              }
-              dflash2::on_commit(dflash2_sess, items[it].req, dflash2_tap_buf, ai.rows.data(),
-                                 dpos.data(), dtoks.data(), static_cast<int>(ai.rows.size()), /*is_prefill=*/false, st);
-              if (it < finals.size())
-                dflash2::on_bonus_token(dflash2_sess, items[it].req, base_p + static_cast<int>(ai.rows.size()), finals[it]);
-            }
+            dflash2::on_commit(dflash2_sess, items[it].req, dflash2_tap_buf, ai.rows.data(),
+                               dpos.data(), dtoks.data(), static_cast<int>(ai.rows.size()), /*is_prefill=*/false, st);
+            if (it < finals.size())
+              dflash2::on_bonus_token(dflash2_sess, items[it].req, base_p + static_cast<int>(ai.rows.size()), finals[it]);
           }
         }
       }
@@ -4959,11 +4858,10 @@
     if (!more) gts.live = false;
   }
 
-  std::vector<float> step_certain(int req, int32_t token) {
+  std::vector<float> step_certain(int req, int32_t token, std::vector<float>* out_hidden = nullptr) {
     if (pipeline && pw_overlap()) pw_require_idle();
     SReq& q = rq(req);
-    const int eff_v = valid_vocab > 0 ? valid_vocab : D.vocab;
-    if (token < 0 || token >= eff_v) fail_request(req, "spec: step_certain token {} outside vocabulary ({})", token, eff_v);
+    if (token < 0 || token >= D.vocab) fail_request(req, "spec: step_certain token {} outside vocabulary ({})", token, D.vocab);
     if (q.pos < 0 || q.pos >= E->cfg.max_context) fail_request(req, "spec: step_certain position {} outside context ({})", q.pos, E->cfg.max_context);
     drop_pass0();
     if (side_pool) side_reset_req(req);
@@ -4981,8 +4879,12 @@
     if (dflash2_sess) dflash2::on_window_disarm(dflash2_sess, false, false);
     launch_main(1, 1, nullptr);
     ensure_main_logits();
-    std::vector<float> z(static_cast<size_t>(eff_v));
-    VX_CK(cudaMemcpyAsync(z.data(), logits, sizeof(float) * static_cast<size_t>(eff_v), cudaMemcpyDeviceToHost, st));
+    std::vector<float> z(static_cast<size_t>(D.vocab));
+    VX_CK(cudaMemcpyAsync(z.data(), logits, sizeof(float) * D.vocab, cudaMemcpyDeviceToHost, st));
+    if (out_hidden) {
+      out_hidden->resize(static_cast<size_t>(D.H));
+      VX_CK(cudaMemcpyAsync(out_hidden->data(), mixed, sizeof(float) * D.H, cudaMemcpyDeviceToHost, st));
+    }
     VX_CK(cudaStreamSynchronize(st));
     if (dflash2_sess) {
       if (dflash2_tap_buf) {
@@ -5016,55 +4918,6 @@
     return z;
   }
 
-  std::vector<float> step_certain_hidden(int req, int32_t token) {
-    if (pipeline && pw_overlap()) pw_require_idle();
-    SReq& q = rq(req);
-    const int eff_v = valid_vocab > 0 ? valid_vocab : D.vocab;
-    if (token < 0 || token >= eff_v) fail_request(req, "spec: step_certain_hidden token {} outside vocabulary ({})", token, eff_v);
-    if (q.pos < 0 || q.pos >= E->cfg.max_context) fail_request(req, "spec: step_certain_hidden position {} outside context ({})", q.pos, E->cfg.max_context);
-    drop_pass0();
-    if (side_pool) side_reset_req(req);
-    WRow w;
-    w.req = req;
-    w.pos = q.pos;
-    w.token = token;
-    w.cert = true;
-    w.want = true;
-    w.base = q.pos;
-    w.anc = {0};
-    const auto tok = [&](int p) { return p < q.pos ? tok_at(q, p) : token; };
-    w.ngram = ngram_of(w.pos, tok);
-    fill_main({w}, {{0, 1, 1, req}}, 1, 4);
-    if (dflash2_sess) dflash2::on_window_disarm(dflash2_sess, false, false);
-    launch_main(1, 1, nullptr);
-    std::vector<float> h(static_cast<size_t>(D.H));
-    VX_CK(cudaMemcpyAsync(h.data(), mixed, sizeof(float) * static_cast<size_t>(D.H), cudaMemcpyDeviceToHost, st));
-    VX_CK(cudaStreamSynchronize(st));
-    if (dflash2_sess) dflash2::invalidate_req(dflash2_sess, req);
-    if (pipeline) {
-      if (mtp && !q.pend.empty()) {
-        for (auto& p : q.pend)
-          if (p.token < 0) p.token = token;
-        run_true_steps({req}, false, {});
-      }
-      commit_pipeline({internal::AcceptedPath{q.base_req, {0}, 0}}, false);
-      if (mtp) run_true_steps({req}, true, {});
-      return h;
-    }
-    if (mtp) {
-      for (auto& p : q.pend)
-        if (p.token < 0) p.token = token;
-      const int prow = static_cast<int>(q.pend.size());
-      if (prow >= pend_stride()) fail("spec: too many pending MTP steps in step_certain_hidden");
-      VX_CK(cudaMemcpyAsync(d_pend + (static_cast<size_t>(req) * static_cast<size_t>(pend_stride()) + prow) * D.HCH, hyper, sizeof(float) * D.HCH, cudaMemcpyDeviceToDevice, st));
-      q.pend.push_back({q.pos, -1, prow});
-      run_true_steps({req}, true, {});
-    }
-    q.hist.push_back(token);
-    q.pos += 1;
-    return h;
-  }
-
   // ---- state dumps (bit comparisons) -----------------------------------------------------------------------------------
   template <class T>
   void append(std::vector<uint8_t>& out, const T* dev, size_t n) const {
@@ -5082,13 +4935,15 @@
     const auto io = [&](void* dev, size_t bytes) { regions.push_back({dev, bytes}); };
     auto pages = [&](const Pools& p, const Dims& pd, int nq, int n) {
       if (!nq) return;
-      std::vector<int32_t> bt(static_cast<size_t>(nq) * D.max_pages);
-      VX_CK(cudaMemcpy(bt.data(), p.block_table + static_cast<size_t>(slot) * nq * D.max_pages, bt.size() * 4, cudaMemcpyDeviceToHost));
+      const int bt_layers = p.bt_layers(nq);
+      const int bt_stride = p.bt_stride(D.max_pages);
+      std::vector<int32_t> bt(static_cast<size_t>(bt_layers) * D.max_pages);
+      VX_CK(cudaMemcpy(bt.data(), p.block_table + static_cast<size_t>(slot) * bt_layers * D.max_pages, bt.size() * 4, cudaMemcpyDeviceToHost));
       const size_t pe = static_cast<size_t>(D.page) * pd.kv_heads * pd.hd;    // K or V elements per page
       const size_t pp = static_cast<size_t>(D.page / D.ix_ratio) * D.ix_dim;  // pooled floats per page
       for (int ql = 0; ql < nq; ++ql)
         for (int pg = 0; pg < (n + D.page - 1) / D.page; ++pg) {
-          const int pid = static_cast<int>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql) * D.max_pages + pg])));
+          const int pid = static_cast<int>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql) * bt_stride + pg])));
           const bool rm = p.is_ram_page(pid);
           const int64_t t_np = rm ? p.n_ram_pages : p.vram_pages_stride();
           const int64_t t_pid = rm ? (static_cast<int64_t>(pid) - p.vram_pages_stride()) : static_cast<int64_t>(pid);
@@ -5195,6 +5050,7 @@
     const SReq& q = reqs.at(static_cast<size_t>(slot));
     SpecEngine::SlotSnapshot s;
     s.position = q.pos;
+    s.mrope_delta = E->slot_rope_delta_of(q.base_req);
     s.history = q.hist;
     s.n_mtp = mtp ? q.n_mtp : 0;
     if (mtp)
@@ -5212,8 +5068,7 @@
     SReq& q = reqs.at(static_cast<size_t>(slot));
     if (!q.used) fail("spec: load_slot into request {} that is not open", slot);
     auto& r = E->reqs.at(static_cast<size_t>(q.base_req));
-    const int eff_v = valid_vocab > 0 ? valid_vocab : D.vocab;
-    detail::validate_slot_snapshot(s, E->cfg.max_context, eff_v, mtp, pend_stride() - 1);
+    detail::validate_slot_snapshot(s, E->cfg.max_context, D.vocab, mtp, pend_stride() - 1);
     const size_t expected = slot_expected_bytes(s.position, s.n_mtp, s.pend.size());
     if (expected != s.bytes.size()) fail("spec: slot snapshot holds {} B, this engine's slot state is {} B", s.bytes.size(), expected);
     if (E->kv_pool.enabled) E->ensure_kv_pages(q.base_req, std::max(1, s.position), 0);
@@ -5244,6 +5099,8 @@
     r.last_eos = last_eos;
     q.pos = s.position;  // publish both positions after device state and host histories
     r.pos = s.position;
+    E->set_slot_rope_delta(q.base_req, s.mrope_delta);
+    if (mtp) set_mtp_rope_delta(slot, s.mrope_delta);
     if (dflash2_sess) {
       if (s.position == 0) dflash2::reset_req(dflash2_sess, slot);
       else dflash2::invalidate_req(dflash2_sess, slot);
@@ -5289,10 +5146,9 @@
     for (auto* stage : controller_stages) {
       stage->rq(slot);
       SpecEngine::SlotSnapshot local;
-      local.position = snapshot.position; local.history = snapshot.history;
+      local.position = snapshot.position; local.mrope_delta = snapshot.mrope_delta; local.history = snapshot.history;
       if (stage == this || stage->m_tp_active) { local.n_mtp = snapshot.n_mtp; local.pend = snapshot.pend; }
-      const int eff_v = stage->valid_vocab > 0 ? stage->valid_vocab : stage->D.vocab;
-      detail::validate_slot_snapshot(local, stage->E->cfg.max_context, eff_v, stage->mtp, stage->pend_stride() - 1);
+      detail::validate_slot_snapshot(local, stage->E->cfg.max_context, stage->D.vocab, stage->mtp, stage->pend_stride() - 1);
       const size_t bytes = stage->slot_expected_bytes(local.position, local.n_mtp, local.pend.size());
       if (offset > snapshot.bytes.size() || bytes > snapshot.bytes.size() - offset)
         fail("spec: truncated pipeline snapshot");
@@ -5314,9 +5170,7 @@
     dev_restore.dev = -1;
   }
   void continue_slot(int slot, int32_t first_token) {
-    const int eff_v = valid_vocab > 0 ? valid_vocab : D.vocab;
-    if (first_token < 0 || first_token >= eff_v)
-      fail_request(slot, "spec: continuation token {} outside the vocabulary ({})", first_token, eff_v);
+    if (first_token < 0 || first_token >= D.vocab) fail("spec: continuation token {} outside the vocabulary", first_token);
     SReq& q = rq(slot);
     if (!q.pend.empty() && q.pend.back().token < 0 && q.pend.back().pos == q.pos - 1) q.pend.back().token = first_token;
   }
@@ -5334,13 +5188,15 @@
     if (ple) append(out, p.ple_hist + static_cast<size_t>(slot) * 9 * D.HCH, static_cast<size_t>(9) * D.HCH);
     if (!nq) return out;
     append(out, p.raw_keys + static_cast<size_t>(slot) * nq * 4 * D.ix_dim, static_cast<size_t>(nq) * 4 * D.ix_dim);
-    std::vector<int32_t> bt(static_cast<size_t>(nq) * D.max_pages);
-    VX_CK(cudaMemcpy(bt.data(), p.block_table + static_cast<size_t>(slot) * nq * D.max_pages, bt.size() * 4, cudaMemcpyDeviceToHost));
+    const int bt_layers = p.bt_layers(nq);
+    const int bt_stride = p.bt_stride(D.max_pages);
+    std::vector<int32_t> bt(static_cast<size_t>(bt_layers) * D.max_pages);
+    VX_CK(cudaMemcpy(bt.data(), p.block_table + static_cast<size_t>(slot) * bt_layers * D.max_pages, bt.size() * 4, cudaMemcpyDeviceToHost));
     const size_t row = static_cast<size_t>(kv_heads_override > 0 ? kv_heads_override : D.kv_heads) * D.hd;
     const int per_page = D.page / D.ix_ratio;
     for (int ql = 0; ql < nq; ++ql)
       for (int t = 0; t < n_ctx; ++t) {
-        const int pid = static_cast<int>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql * D.max_pages + t / D.page)])));
+        const int pid = static_cast<int>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql * bt_stride + t / D.page)])));
         const bool rm = p.is_ram_page(pid);
         const int64_t t_np = rm ? p.n_ram_pages : p.vram_pages_stride();
         const int64_t t_pid = rm ? (static_cast<int64_t>(pid) - p.vram_pages_stride()) : static_cast<int64_t>(pid);
@@ -5372,6 +5228,10 @@ inline void SpecEngine::Impl::dflash2_alloc_tap() {
   if (!sc.allow_dflash2 || !dflash2::enabled() || dflash2_tap_buf) return;
   if (E && ((E->cfg.sel.mode != kern::Mode::Default && !E->cfg.sel.lossless_preset) ||
             E->cfg.sel.require_batch_invariance || E->cfg.sel.verify)) return;
+  if (const std::string d2m = dflash2::active_model_dir();
+      !d2m.empty() && dflash2::checkpoint_is_dmtp(d2m) && sc.drafter.empty()) {
+    return;
+  }
   const int dev = prepared_device >= 0 ? prepared_device : (E ? E->cfg.device : 0);
   const int mr = std::max(max_rows_all, 64);
   const int hh = D.H > 0 ? D.H : 2560;
@@ -5380,18 +5240,19 @@ inline void SpecEngine::Impl::dflash2_alloc_tap() {
   dflash2_tap_dev = dev;
 }
 
-inline void SpecEngine::Impl::dflash2_init_session(const gguf::ModelFiles& mf, int max_ctx_hint,
-                                                   const std::vector<int>& peer_devs) {
+inline void SpecEngine::Impl::dflash2_init_session(const gguf::ModelFiles& mf, int max_ctx_hint) {
   if (!sc.allow_dflash2 || !dflash2::enabled() || dflash2_sess) return;
   if (E && ((E->cfg.sel.mode != kern::Mode::Default && !E->cfg.sel.lossless_preset) ||
             E->cfg.sel.require_batch_invariance || E->cfg.sel.verify)) return;
+  if (const std::string d2m = dflash2::active_model_dir();
+      !d2m.empty() && dflash2::checkpoint_is_dmtp(d2m) && sc.drafter.empty()) {
+    return;
+  }
   const int dev = prepared_device >= 0 ? prepared_device : (E ? E->cfg.device : 0);
   const int hh = D.H > 0 ? D.H : 2560;
-  const int vc = (valid_vocab > 0) ? valid_vocab : (D.vocab > 0 ? D.vocab : 248320);
+  const int vc = target_valid_vocab > 0 ? target_valid_vocab : (D.vocab > 0 ? D.vocab : 248320);
   const int mctx = max_ctx_hint > 0 ? max_ctx_hint : ((E && E->cfg.max_context > 0) ? E->cfg.max_context : 4096);
   const int n_body_layers = (E && E->n_model_layers > 0) ? E->n_model_layers : 0;
-  const bool target_offload = (s3 != nullptr && !s3->all_vram_static()) ||
-                              (E != nullptr && s3 == nullptr && E->n_ram > 0);
   const int ep_world = (sc.dflash2_ep_world > 1) ? sc.dflash2_ep_world
                                                 : ((E && E->cfg.ep_world > 0) ? E->cfg.ep_world : 1);
   dflash2::ModelFootprintHint model_hint = sc.dflash2_model_hint;
@@ -5408,7 +5269,7 @@ inline void SpecEngine::Impl::dflash2_init_session(const gguf::ModelFiles& mf, i
     model_hint.total_model_vram_bytes = model_hint.dense_bytes + model_hint.routed_expert_bytes;
   }
   dflash2_sess = dflash2::create_session(mf, dev, hh, vc, std::max(1, max_req_slots), mctx, n_body_layers,
-                                         target_offload, peer_devs, model_hint, ep_world, sc.dflash2_plan);
+                                         model_hint, ep_world, sc.dflash2_plan, sc.dflash2_tp_devices);
   if (dflash2_sess) {
     dflash2_tap_cfg = dflash2::session_tap_config(dflash2_sess);
     if (!sc.lang_guard_ban_bits.empty() || !sc.lang_guard_en_soft_bits.empty()) {
@@ -5420,26 +5281,20 @@ inline void SpecEngine::Impl::dflash2_init_session(const gguf::ModelFiles& mf, i
     }
     if (E) {
       const uint64_t exp_tot = model_hint.routed_expert_bytes;
-      const double cov = !target_offload
-                             ? 1.0
-                             : ((exp_tot > 0 && E->expert_vram_bytes > 0)
-                                    ? std::min(1.0, static_cast<double>(E->expert_vram_bytes) / static_cast<double>(exp_tot))
-                                    : 0.45);
-      dflash2::set_offload_coverage(dflash2_sess, cov);
+      const double cov = (exp_tot > 0 && E->expert_vram_bytes > 0)
+                             ? std::min(1.0, static_cast<double>(E->expert_vram_bytes) / static_cast<double>(exp_tot))
+                             : ((E->n_ram == 0) ? 1.0 : 0.45);
+      const double h2d_bw = (E->link_gbs > 0.0) ? E->link_gbs : E->cfg.cached_h2d_gbs;
+      dflash2::set_offload_coverage(dflash2_sess, cov, h2d_bw);
+      const bool hard_dis = E->cfg.sel.require_batch_invariance || E->cfg.sel.verify;
+      const bool preset_ok = (E->cfg.sel.mode == kern::Mode::Default || E->cfg.sel.lossless_preset) && !hard_dis;
+      const bool b5_avail = std::find(buckets.begin(), buckets.end(), 5) != buckets.end();
+      dflash2::set_adaptive_draft_k(dflash2_sess, sc.adaptive_draft_k && preset_ok, b5_avail, hard_dis);
     }
   }
 }
 
 inline void SpecEngine::Impl::dflash2_release() {
-  if (roofline_prof_on && sacc.windows > 0) {
-    std::fprintf(stderr, "\n[VX_ROOFLINE_PROF FINAL win=%llu] %s\n",
-                 static_cast<unsigned long long>(sacc.windows), gap_report().c_str());
-    if (dflash2_sess) {
-      const std::string d2r = dflash2::stats_report(dflash2_sess);
-      if (!d2r.empty()) std::fprintf(stderr, "[VX_ROOFLINE_PROF DFlash2] %s\n", d2r.c_str());
-    }
-    std::fflush(stderr);
-  }
   bool tap_safe = true;
   if (dflash2_sess) {
     tap_safe = dflash2::destroy_session(dflash2_sess);
@@ -5633,16 +5488,48 @@ struct PipelineCaller {
     if (std::find(cfg.tracks_off.begin(), cfg.tracks_off.end(), "s2") != cfg.tracks_off.end())
       fail("spec: pipeline Tree requires the S2 track");
     auto pc = multi::pipeline_from_options(options, cfg, mf, mb, &sc);
+    auto classify_pc = [](const multi::PipelineConfig& p) {
+      const auto gs = multi::derive_stage_groups(p.stages);
+      bool any_tp = false;
+      for (const auto& g : gs) if (g.is_tp_ep()) any_tp = true;
+      const bool tp_ep = (gs.size() == 1 && gs[0].is_tp_ep());
+      const bool hyb = (gs.size() > 1 && any_tp);
+      return std::make_tuple(gs, tp_ep, hyb);
+    };
+    auto [groups, is_tp_ep, is_hybrid] = classify_pc(pc);
+    {
+      bool replan = false;
+      const bool s3_off = std::find(cfg.tracks_off.begin(), cfg.tracks_off.end(), "s3") != cfg.tracks_off.end();
+      if (!is_tp_ep && !s3_off && sc.auto_max_rows && (cfg.max_rows > 64 || sc.max_rows > 64)) {
+        cfg.max_rows = std::min(cfg.max_rows, 64);
+        sc.max_rows = std::min(sc.max_rows, 64);
+        replan = true;
+      }
+      if (!dflash2::topology_allows_attach(true, pc.stages.size(), is_tp_ep)) {
+        if (sc.drafter.empty() && !sc.pp_fallback_drafter.empty()) {
+          sc.drafter = sc.pp_fallback_drafter;
+          if (sc.draft_vocab.empty() && !sc.pp_fallback_draft_vocab.empty()) {
+            sc.draft_vocab = sc.pp_fallback_draft_vocab;
+          }
+          std::printf("s2: final plan is %s (%zu stages; standalone DFlash2 cannot attach) -> restoring fallback MTP drafter %s\n",
+                      is_hybrid ? "hybrid" : "pp", pc.stages.size(), sc.drafter.c_str());
+          replan = true;
+        }
+        if (replan) {
+          // Monotonic convergence: once final topology fell back to PP/Hybrid, keep DFlash2 disabled for the replan.
+          sc.allow_dflash2 = false;
+        }
+      }
+      if (replan) {
+        pc = multi::pipeline_from_options(options, cfg, mf, mb, &sc);
+        std::tie(groups, is_tp_ep, is_hybrid) = classify_pc(pc);
+      }
+    }
     const int n_stages = static_cast<int>(pc.stages.size());
-    const auto groups = multi::derive_stage_groups(pc.stages);
     std::vector<size_t> group_of(static_cast<size_t>(n_stages), 0);
-    bool any_tp_group = false;
     for (size_t gi = 0; gi < groups.size(); ++gi) {
-      if (groups[gi].is_tp_ep()) any_tp_group = true;
       for (size_t k = groups[gi].stage_begin; k < groups[gi].stage_end; ++k) group_of[k] = gi;
     }
-    const bool is_tp_ep = (groups.size() == 1 && groups[0].is_tp_ep());
-    const bool is_hybrid = (groups.size() > 1 && any_tp_group);
     if (is_tp_ep) {
       sc.l1_pw = 0;
       sc.l1_pw_auto = false;
@@ -5710,7 +5597,7 @@ struct PipelineCaller {
         (cfg.sel.mode == kern::Mode::Default || cfg.sel.lossless_preset) &&
         !cfg.sel.require_batch_invariance && !cfg.sel.verify) {
       // Populate terminal TP+EP world, device set, and per-rank model footprint BEFORE MultiEngine attaches `E`
-      // so 2x/4x TP+EP ranks never fall back to unsharded ep_world=1 sizing.
+      // so 2x/4x TP+EP ranks (e.g. 2x CMP 170HX) never fall back to unsharded ep_world=1 sizing.
       const auto& term_grp = groups.back();
       const int term_ep_world = term_grp.is_tp_ep() ? static_cast<int>(term_grp.world()) : 1;
       auto& term_sc = result->impl_->sc;
@@ -5743,19 +5630,21 @@ struct PipelineCaller {
     result->pipeline_ = std::make_unique<multi::MultiEngine>(mf, mb, pc);
     auto& state = *result->impl_;
     state.pipeline = result->pipeline_.get();
-    if (state.dflash2_sess && pc.link != "host" && state.pipeline->has_terminal_tp_ep() &&
-        state.pipeline->n_groups() > 0 &&
-        !state.pipeline->group_tp_ep_host_link(state.pipeline->n_groups() - 1)) {
-      std::vector<int> peer_devs;
-      for (size_t si = state.pipeline->tp_begin(); si < pc.stages.size(); ++si) {
-        const int d = pc.stages[si].device;
-        if (std::find(peer_devs.begin(), peer_devs.end(), d) == peer_devs.end()) {
-          peer_devs.push_back(d);
-        }
-      }
-      if (peer_devs.size() >= 2) {
-        (void)dflash2::init_session_peer_tp(state.dflash2_sess, peer_devs);
-      }
+    if (state.dflash2_sess && state.E) {
+      const bool m_off = (state.s3 != nullptr && !state.s3->all_vram_static()) ||
+                         (state.s3 == nullptr && state.E->n_ram > 0);
+      const uint64_t m_exp_tot = state.sc.dflash2_model_hint.routed_expert_bytes;
+      const double m_cov = !m_off
+                               ? 1.0
+                               : ((m_exp_tot > 0 && state.E->expert_vram_bytes > 0)
+                                      ? std::min(1.0, static_cast<double>(state.E->expert_vram_bytes) / static_cast<double>(m_exp_tot))
+                                      : 0.45);
+      const double m_h2d = (state.E->link_gbs > 0.0) ? state.E->link_gbs : state.E->cfg.cached_h2d_gbs;
+      dflash2::set_offload_coverage(state.dflash2_sess, m_cov, m_h2d);
+      const bool m_hard_dis = state.E->cfg.sel.require_batch_invariance || state.E->cfg.sel.verify;
+      const bool m_preset_ok = (state.E->cfg.sel.mode == kern::Mode::Default || state.E->cfg.sel.lossless_preset) && !m_hard_dis;
+      const bool m_b5 = std::find(state.buckets.begin(), state.buckets.end(), 5) != state.buckets.end();
+      dflash2::set_adaptive_draft_k(state.dflash2_sess, state.sc.adaptive_draft_k && m_preset_ok, m_b5, m_hard_dis);
     }
     if (state.pipeline->has_terminal_tp_ep()) {
       multi::bind_tp_ep_logits(*state.pipeline, state.logits);
@@ -5947,13 +5836,31 @@ gpu::Engine& SpecEngine::base() { impl_->require_open();
   }
   return *impl_->eng;
 }
+bool SpecEngine::has_dflash2() const {
+  impl_->require_open();
+  return impl_->sc.allow_dflash2 && impl_->dflash2_sess && dflash2::live_enabled() &&
+         impl_->E && (impl_->E->cfg.sel.mode == kern::Mode::Default || impl_->E->cfg.sel.lossless_preset) &&
+         !impl_->E->cfg.sel.require_batch_invariance && !impl_->E->cfg.sel.verify;
+}
+bool SpecEngine::has_dflash2_session() const {
+  impl_->require_open();
+  return impl_->dflash2_sess != nullptr;
+}
+int SpecEngine::effective_max_rows() const {
+  impl_->require_open();
+  return impl_->Rw;
+}
+std::string SpecEngine::effective_drafter_path() const {
+  impl_->require_open();
+  return impl_->mtp ? impl_->sc.drafter : std::string{};
+}
+std::string SpecEngine::effective_draft_vocab_path() const {
+  impl_->require_open();
+  return impl_->mtp ? impl_->sc.draft_vocab : std::string{};
+}
 bool SpecEngine::has_drafter() const {
   impl_->require_open();
-  const bool d2_ok = impl_->sc.allow_dflash2 && impl_->dflash2_sess && dflash2::live_enabled() &&
-                     !dflash2::is_dmtp(impl_->dflash2_sess) &&
-                     impl_->E && (impl_->E->cfg.sel.mode == kern::Mode::Default || impl_->E->cfg.sel.lossless_preset) &&
-                     !impl_->E->cfg.sel.require_batch_invariance && !impl_->E->cfg.sel.verify;
-  return impl_->mtp || d2_ok;
+  return impl_->mtp || has_dflash2();
 }
 bool SpecEngine::has_native_mtp() const { impl_->require_open(); return impl_->mtp; }
 int SpecEngine::mtp_shard_count() const {
@@ -5991,14 +5898,6 @@ int SpecEngine::mtp_committed_tokens(int req) const {
   if (!I.mtp) return 0;
   return I.reqs.at(static_cast<size_t>(req)).n_mtp;
 }
-bool SpecEngine::req_ready_for_draft(int req) const {
-  impl_->require_open();
-  const auto& I = *impl_;
-  if (req < 0 || static_cast<size_t>(req) >= I.reqs.size()) return false;
-  if (!I.mtp) return true;
-  const auto& q = I.reqs[static_cast<size_t>(req)];
-  return !q.pend.empty() && q.pend.back().token < 0 && q.pend.back().pos == q.pos - 1;
-}
 std::string SpecEngine::report() const { impl_->require_open();
   const auto& I = *impl_;
   std::string s = pipeline_ ? pipeline_->load_report() : I.eng->load_report();
@@ -6018,7 +5917,9 @@ std::string SpecEngine::report() const { impl_->require_open();
                            : (I.mtp_res_note.empty() ? std::string() : "; " + I.mtp_res_note));
   else s += "  MTP drafter: none\n";
   if (I.mtp) {
-    const std::string fp_str = !I.sc.drafter_fingerprint.empty() ? I.sc.drafter_fingerprint : std::string("none");
+    const auto* fingerprint = (I.dmf && !I.dmf_embedded) ? I.dmf->kv("vx.drafter.fingerprint") : nullptr;
+    const std::string fp_str = fingerprint ? fingerprint->as_string()
+                                           : (!I.sc.drafter_fingerprint.empty() ? I.sc.drafter_fingerprint : std::string("none"));
     s += std::format("  MTP head rows {}/{}{}; VXD fingerprint {}; selection SHA256 {}\n", I.m_vocab_rows(), I.D.vocab,
                      I.m_tp_active ? std::format(" [TP-{} sharded: head {}x{}, exp {}, sh {}, hc_q8 {}]", I.m_tp_world, I.m_head.nrows, I.m_tp_world, I.m_exp_ep ? std::format("EP{}/{}", I.m_n_local_exp, I.D.n_expert) : std::format("TP-ff{}", I.m_exp_ff), I.m_sh_sharded ? 1 : 0, I.m_hc_q8_active ? 1 : 0) : std::string(),
                      fp_str,
@@ -6196,11 +6097,12 @@ void SpecEngine::close_request(int req) { impl_->require_open(); VX_CK(cudaSetDe
 int SpecEngine::position(int req) const { impl_->require_open(); return impl_->reqs.at(static_cast<size_t>(req)).pos; }
 const std::vector<int32_t>& SpecEngine::history(int req) const { impl_->require_open(); return impl_->reqs.at(static_cast<size_t>(req)).hist; }
 std::vector<float> SpecEngine::prefill(int req, const std::vector<int32_t>& tokens, PrefillRoute route,
+                                       const std::vector<vision::VisionSpan>& vision_spans,
                                        size_t total_prompt_tokens, size_t prompt_token_offset) {
   impl_->require_open();
   impl_->sync_inflight_tp_commit();
   VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device));
-  return impl_->prefill(req, tokens, nullptr, route, total_prompt_tokens, prompt_token_offset);
+  return impl_->prefill(req, tokens, nullptr, route, vision_spans, total_prompt_tokens, prompt_token_offset);
 }
 std::vector<std::vector<float>> SpecEngine::prefill_logits(int req, const std::vector<int32_t>& tokens, PrefillRoute route) { impl_->require_open();
   impl_->sync_inflight_tp_commit();
@@ -6248,8 +6150,7 @@ void SpecEngine::pp_commit_lane(int lane, const std::vector<VerifyItem>& items, 
 void SpecEngine::pp_abort_lanes() {
   if (impl_) impl_->pp_abort_lanes();
 }
-std::vector<float> SpecEngine::step_certain(int req, int32_t token) { impl_->require_open(); impl_->sync_inflight_tp_commit(); VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device)); return impl_->step_certain(req, token); }
-std::vector<float> SpecEngine::step_certain_hidden(int req, int32_t token) { impl_->require_open(); impl_->sync_inflight_tp_commit(); VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device)); return impl_->step_certain_hidden(req, token); }
+std::vector<float> SpecEngine::step_certain(int req, int32_t token, std::vector<float>* out_hidden) { impl_->require_open(); impl_->sync_inflight_tp_commit(); VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device)); return impl_->step_certain(req, token, out_hidden); }
 SpecEngine::SlotSnapshot SpecEngine::save_slot(int req) { impl_->require_open(); impl_->sync_inflight_tp_commit(); VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device)); return impl_->save_slot(req); }
 void SpecEngine::load_slot(int req, const SlotSnapshot& s) { impl_->require_open(); impl_->sync_inflight_tp_commit(); VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device)); impl_->load_slot(req, s); }
 void SpecEngine::continue_slot(int req, int32_t first_token) { impl_->require_open(); VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device)); impl_->continue_slot(req, first_token); }
@@ -6330,8 +6231,10 @@ std::vector<SpecEngine::StatePart> SpecEngine::state_parts(int slot, int n_ctx) 
     VX_CK(cudaMemcpy(sp.bytes.data(), dev, bytes, cudaMemcpyDeviceToHost));
     out.push_back(std::move(sp));
   };
-  std::vector<int32_t> bt(static_cast<size_t>(I.n_qsa) * D.max_pages);
-  if (I.n_qsa) VX_CK(cudaMemcpy(bt.data(), p.block_table + static_cast<size_t>(slot) * I.n_qsa * D.max_pages, bt.size() * 4, cudaMemcpyDeviceToHost));
+  const int bt_layers = p.bt_layers(I.n_qsa);
+  const int bt_stride = p.bt_stride(D.max_pages);
+  std::vector<int32_t> bt(static_cast<size_t>(bt_layers) * D.max_pages);
+  if (I.n_qsa) VX_CK(cudaMemcpy(bt.data(), p.block_table + static_cast<size_t>(slot) * bt_layers * D.max_pages, bt.size() * 4, cudaMemcpyDeviceToHost));
   const size_t row = static_cast<size_t>(D.kv_heads) * D.hd;
   const int per_page = D.page / D.ix_ratio;
   int gl = 0, ql = 0;
@@ -6354,7 +6257,7 @@ std::vector<SpecEngine::StatePart> SpecEngine::state_parts(int slot, int n_ctx) 
       k.elem_bytes = (p.kv_mode == KvMode::Q4) ? 1 : static_cast<int>(kb);
       v.elem_bytes = (p.kv_mode == KvMode::Q4 || p.kv_mode == KvMode::K8V4) ? 1 : static_cast<int>(vb);
       for (int t = 0; t < n_ctx; ++t) {
-        const int pid = static_cast<int>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql * D.max_pages + t / D.page)])));
+        const int pid = static_cast<int>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql * bt_stride + t / D.page)])));
         const bool rm = p.is_ram_page(pid);
         const int64_t t_np = rm ? p.n_ram_pages : p.vram_pages_stride();
         const int64_t t_pid = rm ? (static_cast<int64_t>(pid) - p.vram_pages_stride()) : static_cast<int64_t>(pid);
@@ -6383,7 +6286,7 @@ std::vector<SpecEngine::StatePart> SpecEngine::state_parts(int slot, int n_ctx) 
         sp.name = std::format("L{} qsa{} {} scale", l + I.E->lb, ql, part == 0 ? "K" : "V");
         sp.elem_bytes = ((part == 0 && p.kv_mode == KvMode::Q4) || (part == 1 && (p.kv_mode == KvMode::Q4 || p.kv_mode == KvMode::K8V4))) ? 1 : 2;
         for (int t = 0; t < n_ctx; ++t) {
-          const int pid = static_cast<int>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql * D.max_pages + t / D.page)])));
+          const int pid = static_cast<int>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql * bt_stride + t / D.page)])));
           const bool rm = p.is_ram_page(pid);
           const int64_t t_np = rm ? p.n_ram_pages : p.vram_pages_stride();
           const int64_t t_pid = rm ? (static_cast<int64_t>(pid) - p.vram_pages_stride()) : static_cast<int64_t>(pid);
@@ -6543,6 +6446,7 @@ SpecEngine::PrefixCheckpoint SpecEngine::save_prefix_checkpoint(int req) {
     fail("spec: invalid prefix checkpoint position {}", q.pos);
   PrefixCheckpoint cp;
   cp.position = q.pos;
+  cp.mrope_delta = I.E->slot_rope_delta_of(q.base_req);
   cp.history = q.hist;
   if (I.mtp) {
     cp.n_mtp = q.n_mtp;
@@ -6663,7 +6567,7 @@ void SpecEngine::restore_prefix_checkpoint(int req, const PrefixCheckpoint& cp) 
   if (cp.position < 0 || cp.position > I.E->cfg.max_context ||
       static_cast<int>(cp.history.size()) != cp.position)
     fail("spec: invalid prefix checkpoint position {}", cp.position);
-  const int eff_v = I.valid_vocab > 0 ? I.valid_vocab : I.D.vocab;
+  const int eff_v = I.target_valid_vocab > 0 ? I.target_valid_vocab : I.D.vocab;
   for (int32_t tok : cp.history) {
     if (tok < 0 || tok >= eff_v) fail("spec: prefix checkpoint token {} outside vocabulary ({})", tok, eff_v);
   }
@@ -6792,6 +6696,8 @@ void SpecEngine::restore_prefix_checkpoint(int req, const PrefixCheckpoint& cp) 
     br.hist = cp.history;
     br.last_eos = last_eos;
     br.pos = cp.position;
+    stg->E->set_slot_rope_delta(base_req, cp.mrope_delta);
+    if (stg->mtp) stg->set_mtp_rope_delta(req, cp.mrope_delta);
     stg->lsa_state.invalidate(stg->st);
   }
   if (I.mtp) {
@@ -6910,6 +6816,7 @@ uint64_t SpecEngine::prefix_compat_hash() const {
   mix_u64(static_cast<uint64_t>(I.mtp ? 1u : 0u));
   mix_u64(static_cast<uint64_t>(kern::fast_fp32_math_env_on() ? 1u : 0u));
   mix_u64(static_cast<uint64_t>(stgs.size()));
+  const bool pf_hi_dense64 = gpu::pf_hi_dense64_env_on();
   for (Impl* stg : stgs) {
     if (!stg || !stg->E) continue;
     const auto& E = *stg->E;
@@ -6928,7 +6835,6 @@ uint64_t SpecEngine::prefix_compat_hash() const {
     mix_u64(static_cast<uint64_t>(stg->mtp ? 1u : 0u));
     if (stg->mtp) {
       mix_u64(static_cast<uint64_t>(stg->dmf_embedded ? 1u : 0u));
-      mix_u64(static_cast<uint64_t>(static_cast<int64_t>(stg->loaded_mtp_layer)));
       mix_u64(static_cast<uint64_t>(stg->sc.mtp_joint_norm ? 1u : 0u));
       mix_u64(static_cast<uint64_t>(stg->sc.draft_with_main_head ? 1u : 0u));
       mix_u64(static_cast<uint64_t>(stg->sc.drafter_fingerprint.size()));
@@ -6949,8 +6855,9 @@ uint64_t SpecEngine::prefix_compat_hash() const {
     }
     // Compute-affecting runtime precision, requantization, GDN state, routing, TP/EP, and prefill/Dense-R/Far settings
     mix_u64(static_cast<uint64_t>(E.cfg.sel.mode));
-    const bool eff_pf_hilo = gpu::pf_resolve_hilo(E.cfg.sel, /*throw_on_invalid=*/false);
-    mix_u64(gpu::pf_compute_env_compat_hash(E.cfg.sel, E.pf_r_gemm_on, E.pf_r_max_rows, E.pf_hi_dense64_on));
+    const bool eff_pf_hilo = gpu::pf_resolve_hilo(E.cfg.sel, E.cfg.card.cc_major, E.cfg.card.cc_minor, /*throw_on_invalid=*/false);
+    mix_u64(gpu::pf_compute_env_compat_hash(E.cfg.sel, E.pf_r_gemm_on, E.pf_r_max_rows, pf_hi_dense64,
+                                            E.cfg.card.cc_major, E.cfg.card.cc_minor));
     const uint64_t flags =
         (E.cfg.sel.require_batch_invariance ? 1ULL : 0ULL) |
         (E.cfg.sel.lossless_preset ? 2ULL : 0ULL) |
@@ -6962,7 +6869,7 @@ uint64_t SpecEngine::prefix_compat_hash() const {
         (eff_pf_hilo ? 128ULL : 0ULL) |
         (E.cfg.prefill_allowed ? 256ULL : 0ULL) |
         (E.pf_r_gemm_on ? 512ULL : 0ULL) |
-        (E.pf_hi_dense64_on ? 1024ULL : 0ULL);
+        (pf_hi_dense64 ? 1024ULL : 0ULL);
     mix_u64(flags);
     mix_u64(static_cast<uint64_t>(E.applied_dense_rq_fmt));
     mix_u64(static_cast<uint64_t>(E.applied_head_rq_fmt));
@@ -7034,7 +6941,7 @@ std::vector<uint8_t> SpecEngine::serialize_prefix_checkpoint(const PrefixCheckpo
   wr_u32(0x56584350u);  // "VXCP"
   wr_u32(1u);
   wr_i32(cp.position);
-  wr_i32(0);            // reserved (mrope_delta compatibility slot)
+  wr_i32(cp.mrope_delta);
   wr_i32(cp.n_mtp);
   wr_u32(static_cast<uint32_t>(cp.history.size()));
   wr(cp.history.data(), cp.history.size() * sizeof(int32_t));
@@ -7097,7 +7004,7 @@ SpecEngine::PrefixCheckpoint SpecEngine::deserialize_prefix_checkpoint(const uin
   PrefixCheckpoint cp;
   cp.on_host = true;
   cp.position = rd_i32();
-  (void)rd_i32();  // reserved (mrope_delta compatibility slot)
+  cp.mrope_delta = rd_i32();
   cp.n_mtp = rd_i32();
   const uint32_t nh = rd_u32();
   if (nh > (1u << 22)) fail("spec: deserialize_prefix_checkpoint history too large");

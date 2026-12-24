@@ -39,6 +39,26 @@ enum class MsgType : uint32_t {
   AuxShutdown = 31,
   // Wave 3B 40GbE RoCEv2 RDMA control handshake
   RdmaHandshake = 32,
+  // Extreme Squeeze: pipelined activation slice preload during Phase-1 prefill (overlaps RDMA TX + worker H2D with Attention!)
+  AuxPreloadX = 33,
+  // 2-Node Pipeline Parallel (`--pp-peer` <-> `vx ds41-pp-worker`) over QsfpLink RoCEv2 (preserves MsgType 1..33 intact)
+  PpCapsReq = 40,
+  PpCapsResp = 41,
+  PpLoadBegin = 42,
+  PpLoadAck = 43,
+  PpLoadTensor = 44,
+  PpLoadEnd = 45,
+  PpForwardReq = 46,
+  PpForwardResp = 47,
+  PpPrefillMbReq = 48,
+  PpPrefillMbResp = 49,
+  PpResetKv = 50,
+  PpResetKvAck = 51,
+  PpCommitReq = 52,
+  PpCommitResp = 53,
+  PpDraftInitReq = 54,
+  PpDraftInitResp = 55,
+  PpShutdown = 56,
 };
 
 struct alignas(8) FrameHeader {

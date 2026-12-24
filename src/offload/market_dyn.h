@@ -149,11 +149,11 @@ class MovingMarket final : public mem::Market {
   void abort_window(bool victims_untouched = false);
   // Only between windows, after the copy stream is quiescent. ok=false releases a failed/canceled copy's slot.
   // Duplicate/stale/wrong-owner completion is rejected. A demand duplicate keeps the first Moving placement.
-  bool finish_refill(const RefillTicket& ticket, bool ok);
+  bool finish_refill(const RefillTicket& ticket, bool ok, bool count_promotion = true);
   std::vector<TablePatch> take_pending_patches();
   uint32_t last_epoch() const { return last_epoch_; }
 
-  // Scan-resistant S3-FIFO and recency-frequency LRFU eviction policies for VRAM L1 dynamic cache.
+  // v0.5.0 M5: Scan-resistant S3-FIFO and recency-frequency LRFU eviction policies for VRAM L1 dynamic cache.
   void set_evict_policy(EvictPolicy p, double lrfu_lambda = 0.02);
   EvictPolicy evict_policy() const { return evict_policy_; }
   void note_access(int layer, int expert, uint32_t epoch) noexcept;
@@ -193,6 +193,8 @@ class MovingMarket final : public mem::Market {
   // The fill: items in the given order into the free open lent slots of their class, Ready at once (the caller copies
   // the blobs and publishes the table before the next window). Placed or pinned items are skipped; at most max_bytes.
   std::vector<Landing> place_lent(const std::vector<std::pair<int, int>>& items, uint64_t max_bytes);
+  std::vector<RefillTicket> place_lent_async(const std::vector<std::pair<int, int>>& items, uint64_t max_bytes,
+                                             uint32_t completed_epoch, size_t* cursor = nullptr, uint32_t epoch = 0);
   bool lent_open() const { return lent_open_; }
   uint64_t lent_bytes() const;
   int lent_slots() const;
@@ -221,7 +223,7 @@ class MovingMarket final : public mem::Market {
   std::vector<double> val_;
   EvictPolicy evict_policy_ = EvictPolicy::Value;
   double lrfu_lambda_ = 0.02;
-  // Per-expert S3-FIFO (0=Out, 1=Small probation, 2=Main core, 3=Ghost) & LRFU CRF metadata
+  // v0.5.0 M5: per-expert S3-FIFO (0=Out, 1=Small probation, 2=Main core, 3=Ghost) & LRFU CRF metadata
   std::vector<uint8_t> s3_tag_;
   std::vector<uint8_t> s3_freq_;
   std::vector<float> lrfu_crf_;

@@ -10,7 +10,6 @@
 #include <sstream>
 
 #include "core/error.h"
-#include "platform/platform.h"
 
 namespace vx::spec {
 
@@ -92,7 +91,7 @@ std::string DepthRule::describe() const {
 }
 
 std::shared_ptr<const DepthRule> DepthRule::load(const std::string& path) {
-  std::ifstream in(platform::utf8_path(path));
+  std::ifstream in(path);
   if (!in) fail("spec: cannot read depth rule {}", path);
   auto r = std::make_shared<DepthRule>();
   std::string line;
@@ -227,10 +226,8 @@ TreeBuilder::TreeBuilder(int32_t root_token, int32_t root_pos, const TreePolicy&
 
 bool TreeBuilder::may_expand(const Pending& c) const {
   const int32_t depth = t_.nodes[static_cast<size_t>(c.parent)].depth + 1;
-  const int32_t raw_burst = (pol_.hard_max_draft >= 0) ? std::min(pol_.burst_max_nodes, pol_.hard_max_draft) : pol_.burst_max_nodes;
-  const bool in_burst = raw_burst > pol_.max_nodes && pol_.chain() && depth >= pol_.max_depth;
-  int32_t eff_max_depth = in_burst ? raw_burst : pol_.max_depth;
-  if (pol_.hard_max_draft >= 0) eff_max_depth = std::min(eff_max_depth, pol_.hard_max_draft);
+  const bool in_burst = pol_.burst_max_nodes > pol_.max_nodes && pol_.chain() && depth >= pol_.max_depth;
+  const int32_t eff_max_depth = in_burst ? pol_.burst_max_nodes : pol_.max_depth;
   if (depth >= eff_max_depth || c.pq < pol_.expand_min_path_q) return false;
   if (in_burst) {
     const double req_pq = depth == pol_.max_depth
@@ -321,9 +318,7 @@ void TreeBuilder::feed_deterministic(const std::vector<int32_t>& asked, const st
         if (c.node == v) c.kids = kids;
     }
   }
-  const int32_t raw_burst = (pol_.hard_max_draft >= 0) ? std::min(pol_.burst_max_nodes, pol_.hard_max_draft) : pol_.burst_max_nodes;
-  int32_t eff_max_nodes = (raw_burst > pol_.max_nodes && pol_.chain()) ? raw_burst : pol_.max_nodes;
-  if (pol_.hard_max_draft >= 0) eff_max_nodes = std::min(eff_max_nodes, pol_.hard_max_draft);
+  const int32_t eff_max_nodes = (pol_.burst_max_nodes > pol_.max_nodes && pol_.chain()) ? pol_.burst_max_nodes : pol_.max_nodes;
   const int32_t w = pol_.per_pass > 0 ? pol_.per_pass : eff_max_nodes;
   std::sort(pend_.begin(), pend_.end(), order);
   // pop while the best is ready: expanded, or a node that will never have children (or no budget left for them)

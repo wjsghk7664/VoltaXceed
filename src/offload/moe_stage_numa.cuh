@@ -193,7 +193,7 @@ void* st_pool_alloc(size_t bytes) {
 #endif
 }
 void st_pool_free(void* p, size_t bytes) {
-  if (!p || !bytes) return;
+  if (!p || bytes == 0) return;
 #if defined(__linux__)
   munmap(p, bytes);
 #else
@@ -228,6 +228,12 @@ struct MoeStage::Impl {
   bool pool_host_alloc = false;
   std::vector<void*> pool_fallback_chunks;
   bool static_excl_active = false;
+  bool mmap_offload_active = false;
+  gpu::PullJob* mmap_pulls_host = nullptr;
+  int32_t* mmap_npulls_host = nullptr;
+  uint8_t* mmap_bounce_host = nullptr;
+  uint64_t mmap_bounce_bytes = 0;
+  int mmap_bounce_slots = 0;
   int static_excl_mode_used = -1;
   uint64_t static_excl_usable_ram_b = 0;
   bool uniform_prior = false;
@@ -327,7 +333,7 @@ struct MoeStage::Impl {
   std::vector<int> ws_last_dropped;  // the items the last reclaim took out of the lent slots, in (class, slot) order
   std::vector<uint64_t> host_ptr;  // device-mapped addresses, 0 = not in RAM
   std::vector<HostExpert> hex;
-  std::vector<std::vector<uint8_t>> hobbit_shadows;  // HOBBIT Q4_0 shadow pool (owned)
+  std::vector<std::vector<uint8_t>> hobbit_shadows;  // v0.5.0 M6-A HOBBIT Q4_0 shadow pool (owned)
   std::unique_ptr<MovingMarket> mk;
   P1WindowLease p1_lease;
   uint64_t* p1_ready_host = nullptr;
@@ -385,6 +391,16 @@ struct MoeStage::Impl {
   std::vector<RefillTicket> refill_tickets;
   bool refill_in_flight = false;
   uint64_t refill_issued = 0, refill_published = 0, refill_pending_windows = 0;
+  // Async progressive multi-wave ws_lend background DMA (Wave 0 fast sync + Wave 1..k async)
+  cudaStream_t ws_bg_stream = nullptr;
+  cudaEvent_t ws_bg_ev = nullptr;
+  std::vector<RefillTicket> ws_bg_tickets;
+  std::vector<std::pair<int, int>> ws_bg_want;
+  size_t ws_bg_cursor = 0;
+  uint64_t ws_bg_rem_cap = 0;
+  uint64_t ws_bg_wave_bytes = 128ull << 20;
+  uint64_t ws_bg_waves = 0, ws_bg_items = 0, ws_bg_bytes = 0;
+  bool ws_bg_in_flight = false;
   StageReport acc;
   bool prefill_window = false;
   uint64_t tier_last_demand_bytes = 0, tier_last_demand_errors = 0, tier_last_gate_layers = 0, tier_last_meter_bytes = 0, tier_last_bg_bytes = 0;
@@ -533,10 +549,8 @@ struct MoeStage::Impl {
     // pre_launch is compatible with ws_lend: workspace reclaim and lend quiesce the helper thread and cancel its
     // pre-launched window (pre_quiesce / pre_cancel_window / pre_redo_window). A pre-launched window that holds a P1 lease
     // or opened layer-drain sources is not cancelled there, so those two stay refused with pre_launch.
-    if (const char* s_pt = std::getenv("VX_PF_SLOTS_TRANSIENT"))
-      if (*s_pt) pf_transient = std::max(0, std::atoi(s_pt));
     // M6.1: pf_slots with pf_transient > 0 (default = 1) keeps its prefetch ring completely outside MovingMarket
-    // (D.pf_no_promo = 1, zero slot exchange), so it safely coexists with ws_lend!
+    // (D.pf_no_promo = 1, zero slot exchange), so it safely coexists with ws_lend & M3 slot_lend!
     // Only promo slot-exchange mode (pf_transient == 0) remains disallowed alongside ws_lend.
     const bool pf_promo_clash = cfg.pf_slots && (pf_transient == 0);
     if (cfg.ws_lend && (cfg.tier || cfg.reproducible || pf_promo_clash || (cfg.pre_launch && (cfg.p1_rank >= 0 || cfg.layer_drain))))
@@ -577,10 +591,8 @@ struct MoeStage::Impl {
         const char* env_auto_pull = std::getenv("VX_AUTO_PULL_CTAS");
         const bool auto_pull_on = !(env_auto_pull && env_auto_pull[0] == '0');
         if (cfg.pull_ctas <= 0) {
-          cfg.pull_ctas = auto_pull_on
-                              ? (cfg.tier ? std::max(vx::gpu::recommended_pull_ctas(sm_count), 8)
-                                          : vx::gpu::recommended_pull_ctas(sm_count))
-                              : 8;
+          const int rec_ctas = vx::gpu::recommended_pull_ctas_for_cc(sm_count, arch_traits.cc);
+          cfg.pull_ctas = auto_pull_on ? (cfg.tier ? std::max(rec_ctas, 8) : rec_ctas) : 8;
         }
       }
     }
@@ -604,6 +616,8 @@ struct MoeStage::Impl {
       VX_CK(cudaEventCreateWithFlags(&ev_plan, cudaEventDisableTiming));
     }
     if (cfg.pull_async || cfg.pred_side) VX_CK(cudaEventCreateWithFlags(&ev_pulled, cudaEventDisableTiming));
+    if (const char* s_pt = std::getenv("VX_PF_SLOTS_TRANSIENT"))
+      if (*s_pt) pf_transient = std::max(0, std::atoi(s_pt));
     if (const char* s_pr = std::getenv("VX_PF_ROUTE_PLAN"))
       if (*s_pr) pf_route_plan = std::atoi(s_pr) > 0;
     if ((cfg.pred_side && (!cfg.pf_slots || pf_transient != 1)) || (cfg.ssd_pf > 0 && cfg.tier && cfg.tier->pf_dev()))
@@ -630,7 +644,7 @@ struct MoeStage::Impl {
       refill_tickets.reserve(gpu::kMaxG2);
     }
     if (!cfg.sched_log.empty()) {
-      if (!(slog = platform::fopen_utf8(cfg.sched_log, "wb"))) fail("s3: cannot write sched_log {}", cfg.sched_log);
+      if (!(slog = std::fopen(cfg.sched_log.c_str(), "wb"))) fail("s3: cannot write sched_log {}", cfg.sched_log);
       std::setvbuf(slog, nullptr, _IOFBF, 1 << 20);
       cpu_diag = std::make_unique<CpuPubDiag[]>(kDiagPubs);
       if (cfg.g2_async) {
@@ -689,6 +703,7 @@ struct MoeStage::Impl {
     // Synchronize all owned streams before freeing any pinned host or device memory.
     if (wb_st) (void)cudaStreamSynchronize(wb_st);
     if (refill) (void)cudaStreamSynchronize(refill);
+    if (ws_bg_stream) (void)cudaStreamSynchronize(ws_bg_stream);
     if (side) (void)cudaStreamSynchronize(side);
     if (pull_st) (void)cudaStreamSynchronize(pull_st);
     if (pred_st) (void)cudaStreamSynchronize(pred_st);
@@ -728,6 +743,11 @@ struct MoeStage::Impl {
     }
     if (ctl) { (void)cudaFreeHost(ctl); ctl = nullptr; }
     if (rep) { (void)cudaFreeHost(rep); rep = nullptr; }
+    if (mmap_pulls_host) { (void)cudaFreeHost(mmap_pulls_host); mmap_pulls_host = nullptr; }
+    if (mmap_npulls_host) { (void)cudaFreeHost(mmap_npulls_host); mmap_npulls_host = nullptr; }
+    if (mmap_bounce_host) { (void)cudaFreeHost(mmap_bounce_host); mmap_bounce_host = nullptr; }
+    mmap_bounce_bytes = 0;
+    mmap_bounce_slots = 0;
     if (p1_ready_host) { (void)cudaFreeHost(p1_ready_host); p1_ready_host = nullptr; }
     if (ev_main) { (void)cudaEventDestroy(ev_main); ev_main = nullptr; }
     if (ev_side) { (void)cudaEventDestroy(ev_side); ev_side = nullptr; }
@@ -752,6 +772,8 @@ struct MoeStage::Impl {
     if (dq_headh) { (void)cudaFreeHost(dq_headh); dq_headh = nullptr; }
     if (ev_refill) { (void)cudaEventDestroy(ev_refill); ev_refill = nullptr; }
     if (refill) { (void)cudaStreamDestroy(refill); refill = nullptr; }
+    if (ws_bg_stream) { (void)cudaStreamSynchronize(ws_bg_stream); (void)cudaStreamDestroy(ws_bg_stream); ws_bg_stream = nullptr; }
+    if (ws_bg_ev) { (void)cudaEventDestroy(ws_bg_ev); ws_bg_ev = nullptr; }
     if (wb_st) { (void)cudaStreamSynchronize(wb_st); (void)cudaStreamDestroy(wb_st); wb_st = nullptr; }  // copies into the tier's arena (it outlives us)
     for (auto& b : wb_q) if (b.ev) { (void)cudaEventDestroy(b.ev); b.ev = nullptr; }
     wb_q.clear();
@@ -763,7 +785,7 @@ struct MoeStage::Impl {
   // ---- learned predictor file: "VXLA0001", int32 n_layers, E, H, HC, then per target layer m: uint8 present, then
   // gbar[HC*H] f32, bias[E] f32, W'[E*H] bf16 (mean-subtracted ridge predictor weights folded into the router)
   bool load_learned(std::vector<const uint8_t*>& wtab, std::vector<const float*>& btab, std::vector<const float*>& gtab) {
-    std::ifstream f(platform::utf8_path(cfg.learned_file), std::ios::binary);
+    std::ifstream f(cfg.learned_file, std::ios::binary);
     if (!f) return false;
     char magic[8];
     int32_t hdr[4];
@@ -1085,6 +1107,11 @@ struct MoeStage::Impl {
         const size_t wddm_proc_cap = ::vx::gpu::wddm_proc_cap_bytes(total_b, false);
         const size_t cap_left = wddm_proc_cap > stage_used ? static_cast<size_t>(wddm_proc_cap - stage_used) : 0;
         f0 = std::min(f0, cap_left);
+        char pci_bus[32] = {};
+        if (cudaDeviceGetPCIBusId(pci_bus, sizeof(pci_bus), device) == cudaSuccess) {
+          const uint64_t nvml_free = ::vx::plan::nvml_phys_free_bytes_for_pci(pci_bus);
+          if (nvml_free > 0) f0 = std::min<size_t>(f0, static_cast<size_t>(nvml_free));
+        }
         if (raw_f0 > f0) wddm_clamped_off = static_cast<double>(raw_f0 - f0);
       }
     }
@@ -1120,7 +1147,8 @@ struct MoeStage::Impl {
     }
 #endif
     const uint64_t total_reserve_b =
-        prepared.deferred_reserve_bytes + (dflash2_allocated ? 0ULL : prepared.dflash2_reserve_bytes);
+        prepared.deferred_reserve_bytes + (dflash2_allocated ? 0ULL : prepared.dflash2_reserve_bytes) +
+        prepared.vision_reserve_bytes;
     const uint64_t keep = total_reserve_b + static_cast<uint64_t>(eff_margin_b);
     const uint64_t pad = static_cast<uint64_t>(cls_bytes.size()) * (2u << 20);  // allocation granularity per new arena
     uint64_t room = f0 > keep + pad ? f0 - keep - pad : 0;
@@ -1141,7 +1169,8 @@ struct MoeStage::Impl {
     std::vector<std::pair<int, int>> pick;  // the experts the new slots take, in value order
     for (size_t i : order) {
       const size_t c = static_cast<size_t>(cls_of_layer[i / E]);
-      if (cls_bytes[c] > room || !host_ptr[i]) continue;  // no RAM copy (static zone): never a dynamic slot
+      const bool has_host = (host_ptr[i] != 0) || (mmap_offload_active && i < hex.size() && hex[i].gate_slab != nullptr);
+      if (cls_bytes[c] > room || !has_host) continue;  // no RAM/mmap copy (static zone): never a dynamic slot
       room -= cls_bytes[c];
       ++more[c];
       pick.push_back({static_cast<int>(i / E), static_cast<int>(i % E)});
@@ -1186,33 +1215,32 @@ struct MoeStage::Impl {
     // the warm-up: the picked experts into their new slots from the pinned RAM pool, then the device table
     const std::vector<Landing> landed = added ? mk->seed_extension(granted_pick) : std::vector<Landing>{};
     if (!landed.empty()) {
-      struct DualStreamGuard {
-        cudaStream_t s[2] = {nullptr, nullptr};
-        ~DualStreamGuard() {
-          for (cudaStream_t& st : s) {
-            if (st) {
-              (void)cudaStreamSynchronize(st);
-              (void)cudaStreamDestroy(st);
-              st = nullptr;
-            }
+      struct StreamGuard {
+        cudaStream_t s = nullptr;
+        ~StreamGuard() {
+          if (s) {
+            (void)cudaStreamSynchronize(s);
+            (void)cudaStreamDestroy(s);
           }
         }
       } sg;
-      VX_CK(cudaStreamCreateWithFlags(&sg.s[0], cudaStreamNonBlocking));
-      VX_CK(cudaStreamCreateWithFlags(&sg.s[1], cudaStreamNonBlocking));
-      for (size_t idx = 0; idx < landed.size(); ++idx) {
-        const Landing& d = landed[idx];
+      VX_CK(cudaStreamCreateWithFlags(&sg.s, cudaStreamNonBlocking));
+      for (const Landing& d : landed) {
         const size_t i = static_cast<size_t>(d.layer) * E + d.expert;
+        uint8_t* dst = reinterpret_cast<uint8_t*>(mk->ptr(d.layer, d.expert));
         const uint8_t* src = hex[i].blob;
-        VX_CK(cudaMemcpyAsync(reinterpret_cast<void*>(mk->ptr(d.layer, d.expert)), src, static_cast<size_t>(L[d.layer].blob),
-                              cudaMemcpyHostToDevice, sg.s[idx & 1u]));
+        if (src) {
+          VX_CK(cudaMemcpyAsync(dst, src, static_cast<size_t>(L[d.layer].blob), cudaMemcpyHostToDevice, sg.s));
+        } else if (hex[i].gate_slab && hex[i].up_slab && hex[i].down_slab) {
+          const auto& lw = L[d.layer];
+          VX_CK(cudaMemcpyAsync(dst, hex[i].gate_slab, static_cast<size_t>(lw.slab_gu), cudaMemcpyHostToDevice, sg.s));
+          VX_CK(cudaMemcpyAsync(dst + lw.slab_gu, hex[i].up_slab, static_cast<size_t>(lw.slab_gu), cudaMemcpyHostToDevice, sg.s));
+          VX_CK(cudaMemcpyAsync(dst + 2 * lw.slab_gu, hex[i].down_slab, static_cast<size_t>(lw.slab_down), cudaMemcpyHostToDevice, sg.s));
+        }
       }
-      VX_CK(cudaStreamSynchronize(sg.s[0]));
-      VX_CK(cudaStreamSynchronize(sg.s[1]));
-      VX_CK(cudaStreamDestroy(sg.s[0]));
-      VX_CK(cudaStreamDestroy(sg.s[1]));
-      sg.s[0] = nullptr;
-      sg.s[1] = nullptr;
+      VX_CK(cudaStreamSynchronize(sg.s));
+      VX_CK(cudaStreamDestroy(sg.s));
+      sg.s = nullptr;
       upload_full_table();
       mk->take_pending_patches();  // already in it
       vram_expert_bytes += bytes;

@@ -77,7 +77,8 @@ inline void vtq_hc_reduce_launch(const WindowHeader* hdr, int row_off, int rc, i
 // - HI_ONLY=true : 1-pass 8-tokens-per-MMA FP16 HMMA (4.19 MB @ R=256 -> 100% V100 6 MB L2 resident, 2x HMMA!)
 // =================================================================================================
 inline constexpr int kQ8sMtSlots = 2;
-inline constexpr int kQ8sMtMaxRows = 512;
+inline constexpr int kQ8sMtMaxRows = vx::multi::kSs4MaxRows;
+static_assert(kQ8sMtMaxRows == 512, "kQ8sMtMaxRows must match kSs4MaxRows");
 inline constexpr int kQ8sMtMaxTiles = kQ8sMtMaxRows / 16;  // 32
 __device__ float g_q8s_ws_mt[kQ8sMtSlots][kQ8sMtMaxTiles * 16 * 16 * 256];
 __device__ float g_q8s_ws_inj_mt[kQ8sMtSlots][kQ8sMtMaxTiles * 16 * 16 * 4];

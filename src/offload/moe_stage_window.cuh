@@ -101,6 +101,7 @@
     }
     const double h0 = st_now_s();
     poll_refill();
+    poll_ws_bg(epoch);
     const double h1 = st_now_s();
     const int ncls = static_cast<int>(cls_bytes.size());
     std::vector<int> free_c(ncls, 0);
@@ -123,7 +124,7 @@
     const int g2b = (cfg.uma_zerocopy || (tier_fill_only && !any_free)) ? 0 : std::clamp(sc->g2_budget(), 0, gpu::kMaxG2);
     // fixed placement: the per-path checks, reproducible mode, and a prefill pass that holds the placement (hold())
     const bool fixed = held > 0 || cfg.reproducible || cfg.force == PathForce::Fallback || cfg.force == PathForce::Cpu;
-    if ((g2b > 0 || (sc->single() && (!tier_fill_only || any_free))) && !fixed && !refill_in_flight) {  // single mode: also the margin when the budget is 0
+    if ((g2b > 0 || (sc->single() && (!tier_fill_only || any_free))) && !fixed && !refill_in_flight && !ws_bg_in_flight) {  // single mode: also the margin when the budget is 0
       std::vector<double> rent(ncls, 1e300);
       for (int c = 0; c < ncls; ++c)
         if (free_c[static_cast<size_t>(c)] > 0) rent[static_cast<size_t>(c)] = 0.0;
@@ -252,7 +253,7 @@
     //   6) Reproducible/Exact Mode Guard: !cfg.reproducible && !fixed
     //   7) NUMA / Sub-Socket Bandwidth Cap: util_cpu < cfg.shadow_util_cap && util_link < cfg.shadow_util_cap
     if (cfg.shadow_tail && !cfg.tier && !all_vram_static_fast() &&
-        !refill_in_flight && g2c.empty() && !cfg.reproducible && !fixed && sc && NL > 0) {
+        !refill_in_flight && !ws_bg_in_flight && g2c.empty() && !cfg.reproducible && !fixed && sc && NL > 0) {
       const Scheduler::DiagGlobal g = sc->diag_global();
       const Scheduler::DiagLayer d0 = sc->diag_layer(0);
       const double margin_us = d0.ov_us - d0.chunk_us;
@@ -320,6 +321,7 @@
     }
     if (lane && sh_host)
       std::atomic_ref<uint32_t>(reinterpret_cast<GlobalWords*>(sh_host)->window_open).store(0, std::memory_order_release);
+    const bool had_patches = ctl && ctl->n_patch > 0;
     if (ctl) {
       ctl->armed = 0;
       ctl->n_patch = 0;
@@ -327,8 +329,9 @@
       std::fill(std::begin(ctl->n_vic), std::end(ctl->n_vic), 0);
       std::atomic_thread_fence(std::memory_order_seq_cst);
     }
+    const bool need_dev = !victims_untouched || (had_patches && D.vram_ptr != nullptr);
     int prev_dev = -1;
-    const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+    const bool have_prev = need_dev && (cudaGetDevice(&prev_dev) == cudaSuccess);
     struct RestoreDev {
       int prev;
       int cur;
@@ -336,11 +339,11 @@
       ~RestoreDev() {
         if (active && prev != cur) (void)cudaSetDevice(prev);
       }
-    } restore_dev{prev_dev, device, have_prev && !victims_untouched};
+    } restore_dev{prev_dev, device, have_prev};
+    if (need_dev && have_prev && prev_dev != device) (void)cudaSetDevice(device);
     if (!victims_untouched) {
-      if (have_prev && prev_dev != device) (void)cudaSetDevice(device);
       bool sync_ok = true;
-      for (cudaStream_t s : {main_st, side, pull_st, pred_st, def_st}) {
+      for (cudaStream_t s : {main_st, side, pull_st, pred_st, def_st, ws_bg_stream}) {
         if (s && cudaStreamSynchronize(s) != cudaSuccess) sync_ok = false;
       }
       if (!sync_ok) return;
@@ -349,7 +352,7 @@
     if (mk) {
       try {
         mk->abort_window(victims_untouched);
-        if (!victims_untouched && D.vram_ptr) {
+        if ((!victims_untouched || had_patches) && D.vram_ptr) {
           (void)mk->take_pending_patches();
           upload_full_table();
         }
@@ -420,6 +423,10 @@
       }
     }
     const bool win_failed = gate_err || win_demand_err || any_land_failed || invalid > 0 || cpu_fault;
+    if (mmap_offload_active && (invalid > 0 || cpu_fault)) {
+      fail("s3 mmap-offload: CPU lane fault or overflow staging exhaustion (policy_invalid={}, cpu_fault={})",
+           invalid, cpu_fault ? 1 : 0);
+    }
     std::vector<Landing> landed;
     for (int l = 0; l < NL; ++l) {
       const int ln = std::clamp(rep->land_n[l], 0, gpu::kMaxLand);
@@ -507,7 +514,7 @@
     if (cfg.auto_pop_cache_path.empty() || cfg.reproducible || p_use.size() != static_cast<size_t>(NL) * static_cast<size_t>(E))
       return;
     std::error_code ec;
-    const std::filesystem::path cp = platform::utf8_path(cfg.auto_pop_cache_path);
+    const std::filesystem::path cp(cfg.auto_pop_cache_path);
     if (cp.has_parent_path()) std::filesystem::create_directories(cp.parent_path(), ec);
     const auto now_sec = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
@@ -516,8 +523,8 @@
 #else
     const unsigned long pid = static_cast<unsigned long>(getpid());
 #endif
-    std::filesystem::path tmp = cp;
-    tmp += ".tmp." + std::to_string(pid) + "." + std::to_string(platform::now_ns());
+    const std::filesystem::path tmp =
+        cp.parent_path() / (cp.filename().string() + ".tmp." + std::to_string(pid) + "." + std::to_string(platform::now_ns()));
     {
       std::ofstream out(tmp, std::ios::out | std::ios::trunc);
       if (!out) return;
@@ -892,7 +899,7 @@
         const std::string cache_file = sc->config().trial_cache_path;
         if (!cache_file.empty()) {
           std::error_code ec;
-          const std::filesystem::path cp = platform::utf8_path(cache_file);
+          const std::filesystem::path cp(cache_file);
           if (cp.has_parent_path()) std::filesystem::create_directories(cp.parent_path(), ec);
           const auto now_sec = static_cast<uint64_t>(
               std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
@@ -901,8 +908,8 @@
 #else
           const unsigned long pid = static_cast<unsigned long>(getpid());
 #endif
-          std::filesystem::path tmp = cp;
-          tmp += ".tmp." + std::to_string(pid) + "." + std::to_string(platform::now_ns());
+          const std::filesystem::path tmp =
+              cp.parent_path() / (cp.filename().string() + ".tmp." + std::to_string(pid) + "." + std::to_string(platform::now_ns()));
           bool wrote_ok = false;
           {
             std::ofstream out(tmp, std::ios::out | std::ios::trunc);
@@ -987,7 +994,7 @@
     last_win_wait_us = NL > 0 ? win_wait_us / static_cast<double>(NL) : 0.0;
     acc.sum_violations = rep->cnt_bad;
     if (!cfg.win_log.empty()) {  // the windows in order (the bench line's counters mix prompt and generated windows)
-      if (!wlog && !(wlog = platform::fopen_utf8(cfg.win_log, "w"))) fail("s3: cannot write win_log {}", cfg.win_log);
+      if (!wlog && !(wlog = std::fopen(cfg.win_log.c_str(), "w"))) fail("s3: cannot write win_log {}", cfg.win_log);
       unsigned long long c = 0, m = 0, k = 0, j = 0;
       for (const LayerObs& o : obs) c += o.cells, m += o.misses, k += o.cpu_items, j += o.link_pulls;
       std::fprintf(wlog, "%llu %llu %llu %llu %llu %.0f %.0f\n", c / std::max<unsigned long long>(1, static_cast<unsigned long long>(NU) * NL), c, m, k,
@@ -1235,7 +1242,7 @@
   void freeze_q2() {
     if (cfg.q2_rank >= 0 || (cfg.tail_rank >= 0 && cfg.tail_where != 0)) {
       std::vector<size_t> ids;
-      std::ifstream f(platform::utf8_path(cfg.q2_mask));
+      std::ifstream f(cfg.q2_mask);
       if (!f) fail("s3: cannot read fixed Q2LossTargets '{}'", cfg.q2_mask);
       std::string line;
       while (std::getline(f, line)) {
@@ -1444,9 +1451,11 @@
                      ms.victims_returned, ms.rent_per_byte);
     if (cfg.ws_lend) {
       s += std::format("\n  ws_lend: {} lent slots ({:.2f} GB, {}), lends {} reclaims {} (dropped {} copies, {:.1f} ms each), "
-                       "fill {} experts {:.2f} GB in {:.2f} s each", ws_slots, ws_bytes_lent / 1e9, ws_open ? "open" : "closed",
+                       "fill {} experts {:.2f} GB in {:.2f} s sync", ws_slots, ws_bytes_lent / 1e9, ws_open ? "open" : "closed",
                        ws_lends, ws_reclaims, ws_dropped, ws_reclaims ? 1e3 * ws_reclaim_s / static_cast<double>(ws_reclaims) : 0.0,
                        ws_fill_items, ws_fill_bytes / 1e9, ws_lends ? ws_fill_s / static_cast<double>(ws_lends) : 0.0);
+      if (ws_bg_waves > 0)
+        s += std::format(" (async {} waves: {} experts {:.2f} GB)", ws_bg_waves, ws_bg_items, ws_bg_bytes / 1e9);
       if (ws_slot_bytes_peak > 0 || ws_slot_lends > 0 || ws_slot_reclaims > 0)
         s += std::format("\n  slot_lend: peak {:.2f} GB (now {:.2f} GB), lends {} reclaims {}",
                          ws_slot_bytes_peak / 1e9, ws_slot_bytes_now / 1e9, ws_slot_lends, ws_slot_reclaims);
@@ -1748,12 +1757,6 @@ const uint64_t* MoeStage::static_vram_ptr_fast() const {
     return nullptr;
   return im.D.vram_ptr;
 }
-bool MoeStage::layer_fitq_sp_gu(int l) const {
-  return l >= 0 && static_cast<size_t>(l) < impl_->L.size() && impl_->L[static_cast<size_t>(l)].fitq_sp_gu;
-}
-bool MoeStage::layer_fitq_sp_dn(int l) const {
-  return l >= 0 && static_cast<size_t>(l) < impl_->L.size() && impl_->L[static_cast<size_t>(l)].fitq_sp_dn;
-}
 bool MoeStage::register_graph_nodes(cudaGraph_t g, cudaGraphExec_t ge) { return impl_->register_graph_nodes(g, ge); }
 uint32_t* MoeStage::window_open_dev() const {
   return (impl_->lane && impl_->sh_dev) ? &reinterpret_cast<GlobalWords*>(impl_->sh_dev)->window_open : nullptr;
@@ -1783,6 +1786,7 @@ MoeStage::Placement MoeStage::placement() const {
     p.host_blobs.resize(impl_->hex.size(), nullptr);
     for (size_t i = 0; i < impl_->hex.size(); ++i) p.host_blobs[i] = impl_->hex[i].blob;
   }
+  p.mmap_offload = impl_->mmap_offload_active;
   return p;
 }
 void MoeStage::hold(bool on) {
@@ -1805,15 +1809,15 @@ void MoeStage::ws_lend(const std::vector<std::pair<void*, size_t>>& regions, con
   impl_->wait_async_after();
   impl_->ws_lend(regions, hints);
 }
+void MoeStage::warm_from_prefill(const std::vector<uint64_t>& route_counts) {
+  impl_->wait_async_after();
+  impl_->warm_from_prefill(route_counts);
+}
 void MoeStage::ws_set_slot_regions(const std::vector<std::pair<void*, size_t>>& regions, bool allow_open_now) {
   impl_->wait_async_after();
   impl_->ws_set_slot_regions(regions, allow_open_now);
 }
 uint64_t MoeStage::ws_slot_lent_bytes() const { return impl_->ws_slot_bytes_now; }
-void MoeStage::warm_from_prefill(const std::vector<uint64_t>& route_counts) {
-  impl_->wait_async_after();
-  impl_->warm_from_prefill(route_counts);
-}
 void MoeStage::ws_reclaim() {
   impl_->ws_reclaim();
 }
@@ -1874,7 +1878,7 @@ exec::DrainState MoeStage::poll_side() const {
   const cudaError_t result = cudaStreamQuery(impl_->side);
   if (result == cudaErrorNotReady) return exec::DrainState::Pending;
   VX_CK(result);
-  for (cudaStream_t st : {impl_->refill, impl_->pull_st, impl_->pred_st, impl_->def_st}) {
+  for (cudaStream_t st : {impl_->refill, impl_->ws_bg_stream, impl_->pull_st, impl_->pred_st, impl_->def_st}) {
     if (!st) continue;
     const cudaError_t q = cudaStreamQuery(st);
     if (q == cudaErrorNotReady) return exec::DrainState::Pending;

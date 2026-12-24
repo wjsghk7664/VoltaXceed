@@ -10,6 +10,16 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="许可证：MIT" /></a>
 </p>
 
+
+<!-- XCEED_V1_CONVERGENCE_START -->
+> [!NOTE]
+> **v1.0.0 生态统一收敛（`VoltaXceed` · `vx`, `vx-serve`, `vx-prefill`, `vx-spec`, `vx-tier`）** — 面向 NVIDIA Volta（`sm_70`: Tesla V100 16/32 GB、Titan V） 由 `CUDAXceed v1.0.0` SSOT 同步生成。
+> - 从 **CUDAXceed v1.0.0 SSOT** 通过 `fork/profile.cmake`（`volta;portable` 架构包，`VX_CUDA_ARCH=70-real`）1:1 同步导出。
+> - 完整合入 **DeepSeek-V4.1 Wave 6C.2 (`sm_70`)** 与 RoCEv2/TCP RemotePP/RemoteAux、**Mistral 5 双引擎**（Volta Wave 6C-2 `VTQ_NM`/RemoteAux + FITQ 1.0/Pixtral/Waves 1–6）与 **Gemma 4 SigLIP/Pixtral 视觉**。
+> - 合入 **Hyper Waves 1A–2**（`st.release.sys`/`ld.acquire.sys` LL8/LL16、zero-spill `audit_ptxas_spills.py`）、**#51 拓扑感知 `vx plan`**、**PR #63 sparse VTQ skip-cuBLAS**、**PR #58 `logprobs`**、`/v1/embeddings` 与 OpenAI/Ollama/Anthropic 多协议服务。
+> - 已通过 Linux GCC 13.3 `-Werror` **27/27 CTest PASS**（0 警告）；正式打标发布 `v1.0.0` 前将完成低显存/高显存 Vast.ai 实机基准测试。
+<!-- XCEED_V1_CONVERGENCE_END -->
+
 **VoltaXceed** 是一款专为 **NVIDIA Volta (`sm_70`: Tesla V100 16/32 GB、Titan V)** GPU 打造的独立 C++20/CUDA 推理引擎。
 
 - **支持模型**：以极限吞吐量运行 **Qwen4-35B-A3B**、**Qwen3.8-Flash-Next (120B)** 与 **Mistral 5 (95B)**。

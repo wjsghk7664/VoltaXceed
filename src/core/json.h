@@ -23,6 +23,7 @@ class JsonWriter {
   JsonWriter& value(int v) { return value(static_cast<int64_t>(v)); }
   JsonWriter& value(bool v);
   JsonWriter& null();
+  JsonWriter& raw(std::string_view raw_json);
   const std::string& str() const { return out_; }
 
  private:

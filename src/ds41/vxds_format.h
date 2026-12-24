@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace vx::ds41 {
@@ -61,6 +62,15 @@ inline constexpr bool is_vtq_dtype(DType dt) {
          static_cast<uint32_t>(dt) <= static_cast<uint32_t>(DType::VTQ_T5);
 }
 
+// Codex R4 P0-1: Determine whether deferred GPU-cold execution must re-prequantize `x_dev` into
+// `DevQ8Scratch::x_q8/x_sc` before running an expert of dtype `item_dt`.
+// All VTQ tiers (VTQ_T2..T5) share dedicated `DevVtqScratch` and never collide with MXFP4/NVFP3;
+// MXFP4_BLK32 ([0,1,2,3]) and NVFP3_BLK32 ([0,2,4,6]) share `DevQ8Scratch::x_q8` with incompatible
+// packing layouts, so each non-VTQ dtype group MUST re-prequantize whenever `active_q8_dt != item_dt`.
+inline constexpr bool ds41_deferred_cold_needs_q8_reprequant(DType active_q8_dt, DType item_dt) {
+  return !is_vtq_dtype(item_dt) && (active_q8_dt != item_dt);
+}
+
 inline constexpr size_t vtq_block_bytes_for(DType dt) {
   switch (dt) {
     case DType::VTQ_T2: return 34;
@@ -71,6 +81,34 @@ inline constexpr size_t vtq_block_bytes_for(DType dt) {
     case DType::VTQ_T5: return 82;
     default: return 0;
   }
+}
+
+// Codex R5 P0-1: Single-source exact expert slab byte-size calculator for all supported MoE expert formats.
+// Returns 0 if `dt` is not a valid expert slab format or `(dim, inter_dim)` violate block/tile alignment.
+//   - MXFP4_BLK32: 17 B / 32 weights -> w1[I, D/32] + w3[I, D/32] + w2[D, I/32] = 3 * I * (D/32) * 17
+//   - NVFP3_BLK32: 14 B / 32 weights -> 3 * I * (D/32) * 14
+//   - VTQ_T2..T5 : blk_b / 128 weights -> canonical & QP both = 3 * I * (D/128) * blk_b
+//                  (requires dim % 128 == 0 && inter_dim % 128 == 0 for [M=8 x K=128] quadpair tiles)
+inline constexpr size_t ds41_expected_expert_slab_bytes(DType dt, int dim, int inter_dim) {
+  if (dim <= 0 || inter_dim <= 0) return 0;
+  if (dt == DType::MXFP4_BLK32 || dt == DType::NVFP3_BLK32) {
+    if ((dim & 31) != 0 || (inter_dim & 31) != 0) return 0;
+    const size_t blk_b = (dt == DType::MXFP4_BLK32) ? 17ULL : 14ULL;
+    return 3ULL * static_cast<size_t>(inter_dim) * static_cast<size_t>(dim >> 5) * blk_b;
+  }
+  if (is_vtq_dtype(dt)) {
+    if ((dim & 127) != 0 || (inter_dim & 127) != 0) return 0;
+    const size_t blk_b = vtq_block_bytes_for(dt);
+    if (blk_b == 0) return 0;
+    return 3ULL * static_cast<size_t>(inter_dim) * static_cast<size_t>(dim >> 7) * blk_b;
+  }
+  return 0;
+}
+
+// Matches local GpuExpertPool loader (`ds41_expert_pool.cu`): `.packed` shards are valid ONLY for
+// pre-packed MXFP4_BLK32 / NVFP3_BLK32; canonical VTQ experts MUST come from `.w1/.w3/.w2.weight`.
+inline constexpr bool ds41_is_valid_packed_expert_dtype(DType dt) {
+  return dt == DType::MXFP4_BLK32 || dt == DType::NVFP3_BLK32;
 }
 
 struct alignas(8) FileHeader {
@@ -173,6 +211,18 @@ class VxdsShard {
                             const std::filesystem::path& engram_meta_bin_opt = {},
                             std::string* err = nullptr);
 
+  // In-memory streamed shard builder (used by 2-Node PP worker `vx ds41-pp-worker` for 0-disk 1-hop RDMA loading).
+  void open_memory_begin(SourceFormat fmt,
+                         ShardKind kind = ShardKind::Node1Decoder,
+                         const std::string& label = "<memory>");
+  bool add_memory_tensor(const std::string& name, DType dtype, uint32_t ndim,
+                         const int64_t shape[4], std::vector<uint8_t>&& data,
+                         bool allow_override = false);
+  void open_memory_finish();
+  // Release owned memory buffers after GPU VRAM upload, preserving any pointers in `keep_ptrs` (e.g. cold raw refs).
+  void release_memory_buffers(const std::unordered_set<const uint8_t*>* keep_ptrs = nullptr);
+  bool is_memory_backed() const { return memory_backed_ || !mem_bufs_.empty(); }
+
   // Evict OS page-cache pages backing routed expert tensors (`.experts.` / `_exps.`) after VRAM + NUMA packing.
   // Never touches `engram.embed` or dense tensors.
   void evict_expert_mmap_pages() const;
@@ -228,6 +278,8 @@ class VxdsShard {
   void* win_map_ = nullptr;
   std::vector<ExtraMapping> extras_;
   std::vector<uint8_t> meta_blob_;  // holds `deepseek_v41_engram_meta.bin` when opening raw Safetensors
+  std::vector<std::vector<uint8_t>> mem_bufs_;
+  bool memory_backed_ = false;
   uint32_t expected_split_count_ = 0;
   std::vector<uint8_t> seen_split_nos_;
 };

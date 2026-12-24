@@ -7,12 +7,6 @@
 #include "platform/platform_internal.h"
 
 #if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include <windows.h>
 #include <shellapi.h>
 #endif
@@ -287,53 +281,32 @@ bool set_env_utf8(std::string_view name, std::string_view value) {
 #endif
 }
 
-std::FILE* fopen_utf8(std::string_view path, const char* mode) {
-  if (path.empty() || !mode || !*mode) return nullptr;
+Utf8CliArgs init_cli_utf8(int& argc, char**& argv) {
+  Utf8CliArgs out;
 #if defined(_WIN32)
-  const std::filesystem::path p = utf8_path(path);
-  std::wstring wmode;
-  for (const char* m = mode; *m; ++m) wmode.push_back(static_cast<wchar_t>(static_cast<unsigned char>(*m)));
-  std::FILE* f = nullptr;
-  return _wfopen_s(&f, p.c_str(), wmode.c_str()) == 0 ? f : nullptr;
-#else
-  const std::string s(path);
-  return std::fopen(s.c_str(), mode);
-#endif
-}
-
-Utf8CliGuard::Utf8CliGuard(int& argc, char**& argv) {
-#if defined(_WIN32)
-  prev_in_cp_ = static_cast<uint32_t>(GetConsoleCP());
-  prev_out_cp_ = static_cast<uint32_t>(GetConsoleOutputCP());
-  if (prev_in_cp_ != 0 && prev_in_cp_ != CP_UTF8) SetConsoleCP(CP_UTF8);
-  if (prev_out_cp_ != 0 && prev_out_cp_ != CP_UTF8) SetConsoleOutputCP(CP_UTF8);
+  SetConsoleCP(CP_UTF8);
+  SetConsoleOutputCP(CP_UTF8);
   int wargc = 0;
   if (LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc)) {
-    args_.reserve(static_cast<size_t>(wargc));
-    argv_.reserve(static_cast<size_t>(wargc) + 1);
+    out.storage.reserve(static_cast<size_t>(wargc));
+    out.argv.reserve(static_cast<size_t>(wargc) + 1);
     for (int i = 0; i < wargc; ++i) {
       const int n = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr, 0, nullptr, nullptr);
-      std::string s(n > 1 ? static_cast<size_t>(n - 1) : 0, '\0');
+      std::string s(n > 0 ? static_cast<size_t>(n - 1) : 0, '\0');
       if (n > 1) WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, s.data(), n, nullptr, nullptr);
-      args_.push_back(std::move(s));
+      out.storage.push_back(std::move(s));
     }
     LocalFree(wargv);
-    for (auto& s : args_) argv_.push_back(s.data());
-    argv_.push_back(nullptr);
-    argc = static_cast<int>(args_.size());
-    argv = argv_.data();
+    for (auto& s : out.storage) out.argv.push_back(s.data());
+    out.argv.push_back(nullptr);
+    argc = static_cast<int>(out.storage.size());
+    argv = out.argv.data();
   }
 #else
   (void)argc;
   (void)argv;
 #endif
-}
-
-Utf8CliGuard::~Utf8CliGuard() {
-#if defined(_WIN32)
-  if (prev_in_cp_ != 0 && prev_in_cp_ != CP_UTF8) SetConsoleCP(static_cast<UINT>(prev_in_cp_));
-  if (prev_out_cp_ != 0 && prev_out_cp_ != CP_UTF8) SetConsoleOutputCP(static_cast<UINT>(prev_out_cp_));
-#endif
+  return out;
 }
 
 }  // namespace vx::platform

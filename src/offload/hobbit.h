@@ -1,5 +1,5 @@
 #pragma once
-// HOBBIT Mixed-Precision Expert Offloading (Tang et al.)
+// v0.5.0 M6-A: HOBBIT Mixed-Precision Expert Offloading (Tang et al.)
 // Dynamically serves high-weight routed experts at full model precision while allowing low-weight
 // tail misses to use a compact GGML Q4_0 (4.5 bpw, 18 B / 32 floats) shadow blob in host RAM,
 // cutting DRAM/PCIe bandwidth by 47% (vs Q8_0) to 72% (vs F16/BF16) with negligible KL impact.

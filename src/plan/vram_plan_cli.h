@@ -18,17 +18,20 @@
 #include "kern/registry.h"
 #include "plan/ledger.h"
 #include "plan/vram_budget.h"
+#include "platform/platform.h"
 #include "probe/probe.h"
+#include "spec/dmtp_policy.h"
+#include "spec/lang_guard.h"
 
 namespace vx::plan {
 
 // Single source of truth for per-card usable VRAM budget across vx plan, vx plan --notice, and gpu_backend:
-// applies VX_SIM_VRAM_GB, subtracts kPreCtxMargin (250 MB) from vram_free (unless the CUDA context was already
-// created before vram_free was measured), and applies Windows WDDM process cap.
+// applies VX_SIM_VRAM_GB, subtracts kPreCtxMargin (250 MB) from vram_free, and applies Windows WDDM process cap.
 inline uint64_t effective_card_vram_budget(uint64_t phys_vram, uint64_t vram_free,
                                            std::string_view driver_model, int dev_idx,
                                            bool* sim_applied_out = nullptr,
-                                           bool ctx_already_created = false) {
+                                           uint64_t* wddm_clamped_out = nullptr) {
+  if (wddm_clamped_out) *wddm_clamped_out = 0;
   const uint64_t sim_b = gpu::sim_vram_bytes_for_device(dev_idx, phys_vram);
   const bool sim_applied = (sim_b > 0 && sim_b != phys_vram);
   if (sim_applied_out) *sim_applied_out = sim_applied;
@@ -36,15 +39,15 @@ inline uint64_t effective_card_vram_budget(uint64_t phys_vram, uint64_t vram_fre
   constexpr uint64_t kPreCtxMargin = 250'000'000ULL;
   uint64_t budget = phys_vram;
   if (vram_free > 0) {
-    const uint64_t after_ctx =
-        ctx_already_created ? vram_free
-                            : (vram_free > kPreCtxMargin ? (vram_free - kPreCtxMargin) : vram_free);
+    const uint64_t after_ctx = vram_free > kPreCtxMargin ? (vram_free - kPreCtxMargin) : vram_free;
     budget = std::min(budget, after_ctx);
   }
 #if defined(_WIN32)
   if (driver_model != "TCC") {
+    const uint64_t before_wddm = budget;
     const uint64_t wddm_cap = static_cast<uint64_t>(gpu::wddm_proc_cap_bytes(static_cast<size_t>(phys_vram), false));
     budget = std::min(budget, wddm_cap);
+    if (wddm_clamped_out && before_wddm > budget) *wddm_clamped_out = before_wddm - budget;
   }
 #else
   (void)driver_model;
@@ -98,6 +101,23 @@ inline std::optional<int> parse_cli_draft_nodes(std::optional<std::string_view> 
 inline bool parse_cli_draft_allowed(bool no_drafter_flag, std::optional<std::string_view> draft_opt) {
   const std::optional<int> d = parse_cli_draft_nodes(draft_opt);
   return !no_drafter_flag && (!d.has_value() || *d != 0);
+}
+
+// Canonical tri-state --kv-ram / VX_KV_RAM resolver shared across Qwen, Mistral 5, and Gemma 4.
+// Explicit CLI flag always takes precedence over VX_KV_RAM (e.g. --kv-ram=0 overrides VX_KV_RAM=1,
+// --kv-ram=auto overrides VX_KV_RAM=0/1, and --kv-ram / --kv-ram=1 overrides VX_KV_RAM=0).
+inline KvRamPolicy resolve_cli_kv_ram(const std::map<std::string, std::string>& opt) {
+  auto parse_strict = [](std::string_view raw, const char* src) -> KvRamPolicy {
+    if (const auto parsed = try_parse_kv_ram_policy(raw)) return *parsed;
+    fail("{}: expected auto, 0/off/false, or 1/on/true (got '{}')", src, std::string(raw));
+  };
+  if (auto it = opt.find("kv-ram"); it != opt.end()) {
+    return parse_strict(it->second, "--kv-ram");
+  }
+  if (const auto env_v = platform::env_utf8("VX_KV_RAM"); env_v && !env_v->empty()) {
+    return parse_strict(*env_v, "VX_KV_RAM");
+  }
+  return KvRamPolicy::Auto;
 }
 
 // Normalize --parallel option to determine whether explicit TP+EP sharding applies for multi-card plans.
@@ -277,11 +297,38 @@ struct CliVramPlanInputs {
   std::optional<std::string_view> prefill_ws_mb_opt{};
   bool no_drafter = false;
   std::optional<std::string_view> draft_opt{};
+  bool has_drafter_opt = false;
+  std::string_view drafter_opt{};
+  bool allow_auto_drafter = true;
+  bool has_main_head_opt = false;
+  bool main_head_opt = false;
+  bool has_draft_vocab_opt = false;
+  std::string_view draft_vocab_opt{};
+  std::optional<std::string_view> mtp_resident_opt{};
+  std::optional<std::string_view> mtp_rows_opt{};
   std::string_view parallel_opt{};
-  int cc_major = 7;
+  int cc_major = 8;
   int cc_minor = 0;
   std::vector<int> card_devs{};
+  std::optional<bool> prefer_en_vocab{};
 };
+
+// Shared CLI + env language-profile resolution for `vx plan`, `vx plan --notice`, and `vx serve`
+// so EN-64K vs 128K DFlash2 vocab selection matches identically across all entry points.
+inline bool resolve_cli_prefer_en_vocab(std::optional<std::string_view> lang_guard_opt,
+                                        std::optional<std::string_view> lang_profile_opt) {
+  std::string lg_s;
+  if (lang_guard_opt.has_value()) lg_s.assign(*lang_guard_opt);
+  else if (const char* elg = std::getenv("VX_LANG_GUARD"); elg && *elg) lg_s = elg;
+  else lg_s = "off";
+  std::string lp_s;
+  if (lang_profile_opt.has_value()) lp_s.assign(*lang_profile_opt);
+  else if (const char* elp = std::getenv("VX_LANG_PROFILE"); elp && *elp) lp_s = elp;
+  spec::LangGuardMode lg_m = spec::LangGuardMode::Off;
+  spec::LangGuardProfile lg_p = spec::LangGuardProfile::KoEn;
+  spec::parse_lang_guard_spec(lg_s, lp_s, lg_m, lg_p);
+  return (lg_p == spec::LangGuardProfile::En || lg_p == spec::LangGuardProfile::Latin);
+}
 
 // Unified CLI entry point shared by both `vx plan` and `vx plan --notice`.
 // Validates --prefill-ws-mb and --draft identically to gpu_backend, forwards --parallel tp_ep,
@@ -294,17 +341,30 @@ inline ModelVramPlanResult evaluate_cli_vram_plan(const gguf::ModelFiles& mf,
   const int64_t pf_ws_bytes =
       cli_in.prefill_ws_mb_opt.has_value() ? parse_cli_prefill_ws_mb_bytes(*cli_in.prefill_ws_mb_opt) : -1;
   const bool draft_allowed = parse_cli_draft_allowed(cli_in.no_drafter, cli_in.draft_opt);
-  if (cards.empty()) return {};
+  const bool m5_mtp_active =
+      mb.hp.is_mistral5() &&
+      resolve_mistral5_mtp_active(mf, mb, draft_allowed, cli_in.has_drafter_opt, cli_in.drafter_opt,
+                                  cli_in.allow_auto_drafter);
+  if (cards.empty()) {
+    ModelVramPlanResult empty{};
+    empty.mistral5_mtp_active = m5_mtp_active;
+    return empty;
+  }
   uint64_t min_vram = 0, sum_vram = 0;
   for (const auto& card : cards) {
     if (card.vram == 0) continue;
     min_vram = (min_vram == 0) ? card.vram : std::min(min_vram, card.vram);
     sum_vram += card.vram;
   }
-  if (min_vram == 0) return {};
+  if (min_vram == 0) {
+    ModelVramPlanResult empty{};
+    empty.mistral5_mtp_active = m5_mtp_active;
+    return empty;
+  }
   const size_t n_cards = cards.size();
   const bool multi = n_cards > 1;
-  const bool is_tp_ep = resolve_cli_parallel_is_tp_ep(cli_in.parallel_opt, n_cards);
+  const bool is_tp_ep = resolve_cli_parallel_is_tp_ep(cli_in.parallel_opt, n_cards) ||
+                        ((mb.hp.is_mistral5() || mb.hp.is_gemma4()) && multi);
   const ResolvedCliKv rkv = resolve_cli_kv_policy(sel, cli_in.cli_kv, cli_in.cli_kv_was_set);
   ModelVramPlanOptions opts{};
   opts.avail_vram_bytes = min_vram;
@@ -323,9 +383,238 @@ inline ModelVramPlanResult evaluate_cli_vram_plan(const gguf::ModelFiles& mf,
   opts.cc_minor = cli_in.cc_minor;
   opts.explicit_kv_mode = rkv.mode;
   opts.kv_explicit = rkv.is_explicit;
-  opts.allow_dflash2 = draft_allowed && sel.mode == kern::Mode::Default && !sel.require_batch_invariance && !sel.verify;
+  opts.allow_dflash2 = draft_allowed && (sel.mode == kern::Mode::Default || sel.lossless_preset) &&
+                       !sel.require_batch_invariance && !sel.verify;
+  opts.mistral5_mtp_active = m5_mtp_active;
+  if (opts.allow_dflash2) {
+    if (const auto d2_env = platform::env_utf8("VX_DFLASH2_MODEL");
+        d2_env && !d2_env->empty() && spec::dflash2::checkpoint_has_dmtp_header(*d2_env)) {
+      const std::filesystem::path model_dir =
+          mf.shards().empty() ? std::filesystem::path() : mf.shards().front().path.parent_path();
+      const bool is_fn = (mb.hp.n_layer == 48 && mb.hp.n_expert == 512 && mb.hp.n_vocab == 248320);
+      const auto dr = spec::dflash2::resolve_dmtp_drafter(
+          model_dir, mb.has_embedded_mtp, is_fn,
+          cli_in.has_drafter_opt, cli_in.drafter_opt, cli_in.allow_auto_drafter);
+      if (!dr.usable()) {
+        opts.allow_dflash2 = false;
+      } else {
+        opts.mtp_drafter_kind = dr.kind;
+        if (dr.kind == spec::dflash2::MtpDrafterKind::External) {
+          opts.external_mtp_bytes = spec::dflash2::kExternalMtpBodyEstBytes;
+        }
+      }
+    }
+  }
+  opts.allow_auto_vocab = cli_in.allow_auto_drafter;
+  opts.has_explicit_main_head = cli_in.has_main_head_opt;
+  opts.explicit_main_head = cli_in.main_head_opt;
+  opts.has_explicit_draft_vocab = cli_in.has_draft_vocab_opt;
+  if (cli_in.has_draft_vocab_opt) opts.explicit_draft_vocab.assign(cli_in.draft_vocab_opt);
+  if (cli_in.mtp_resident_opt.has_value()) {
+    const int64_t r64 = parse_strict_i64_cli(*cli_in.mtp_resident_opt, "--mtp-resident");
+    if (r64 < static_cast<int64_t>(std::numeric_limits<int>::min()) ||
+        r64 > static_cast<int64_t>(std::numeric_limits<int>::max())) {
+      fail("--mtp-resident {}: out of range", std::string(*cli_in.mtp_resident_opt));
+    }
+    opts.has_explicit_mtp_resident = true;
+    opts.explicit_mtp_resident = static_cast<int>(r64);
+  }
+  if (cli_in.mtp_rows_opt.has_value()) {
+    const int64_t mr64 = parse_strict_i64_cli(*cli_in.mtp_rows_opt, "--mtp-rows");
+    if (mr64 < 1 || mr64 > 65536) {
+      fail("--mtp-rows {}: expected in [1, 65536]", std::string(*cli_in.mtp_rows_opt));
+    }
+    opts.explicit_mtp_rows = static_cast<int>(mr64);
+  }
+  opts.prefer_en_vocab = cli_in.prefer_en_vocab;
   opts.planned_stage_devs = cli_in.card_devs;
   return evaluate_model_vram_plan(mf, mb, sel, opts);
+}
+
+// Host-only, CUDA-independent Mistral 5 CLI/env option validator shared across `parse_mistral5_config`,
+// `vx serve` startup, and `/v1/models/swap` Phase 2 pre-validation (returning HTTP 400 before tearing down
+// an active runtime when inherited or requested options are unsupported on Mistral 5).
+inline void validate_mistral5_cli_opts(const std::map<std::string, std::string>& opts,
+                                       const kern::Selection& sel) {
+  auto trim_sv = [](std::string_view raw) -> std::string_view {
+    size_t b = 0, e = raw.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
+    return raw.substr(b, e - b);
+  };
+  auto to_lower_trim = [&](std::string_view raw) -> std::string {
+    std::string s(trim_sv(raw));
+    for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return s;
+  };
+  auto is_disabled_tok = [&](std::string_view raw) -> bool {
+    const std::string l = to_lower_trim(raw);
+    return l.empty() || l == "0" || l == "off" || l == "none" || l == "false";
+  };
+  auto find_opt = [&](const char* k) -> const std::string* {
+    auto it = opts.find(k);
+    return it == opts.end() ? nullptr : &it->second;
+  };
+
+  if (const auto* mm = find_opt("mmproj")) {
+    if (!is_disabled_tok(*mm)) {
+      fail("mistral5: --mmproj '{}' is not supported on mistral5 models (text-only architecture)", *mm);
+    }
+  } else if (const auto env_mm = platform::env_utf8("VX_MMPROJ"); env_mm && !is_disabled_tok(*env_mm)) {
+    fail("mistral5: VX_MMPROJ='{}' is not supported on mistral5 models (text-only architecture)", *env_mm);
+  }
+  if (const auto* lr = find_opt("lora")) {
+    if (!is_disabled_tok(*lr)) {
+      fail("mistral5: --lora '{}' is not yet supported by the mistral5 backend", *lr);
+    }
+  }
+  if (const auto* lg = find_opt("lang-guard")) {
+    spec::LangGuardMode m = spec::LangGuardMode::Off;
+    spec::LangGuardProfile p = spec::LangGuardProfile::KoEn;
+    spec::parse_lang_guard_spec(trim_sv(*lg), {}, m, p);
+    if (m != spec::LangGuardMode::Off) {
+      fail("mistral5: --lang-guard '{}' is not yet supported by the mistral5 backend", *lg);
+    }
+  } else if (const auto env_lg = platform::env_utf8("VX_LANG_GUARD"); env_lg && !trim_sv(*env_lg).empty()) {
+    spec::LangGuardMode m = spec::LangGuardMode::Off;
+    spec::LangGuardProfile p = spec::LangGuardProfile::KoEn;
+    spec::parse_lang_guard_spec(trim_sv(*env_lg), {}, m, p);
+    if (m != spec::LangGuardMode::Off) {
+      fail("mistral5: VX_LANG_GUARD='{}' is not yet supported by the mistral5 backend", *env_lg);
+    }
+  }
+  if (const auto* lp = find_opt("lang-profile")) {
+    if (!is_disabled_tok(*lp)) {
+      fail("mistral5: --lang-profile '{}' is not yet supported by the mistral5 backend", *lp);
+    }
+  } else if (const auto env_lp = platform::env_utf8("VX_LANG_PROFILE"); env_lp && !is_disabled_tok(*env_lp)) {
+    fail("mistral5: VX_LANG_PROFILE='{}' is not yet supported by the mistral5 backend", *env_lp);
+  }
+  if (const auto* bm = find_opt("ban-mask")) {
+    if (!is_disabled_tok(*bm)) {
+      fail("mistral5: --ban-mask '{}' is not yet supported by the mistral5 backend", *bm);
+    }
+  } else if (const auto env_bm = platform::env_utf8("VX_BAN_MASK"); env_bm && !is_disabled_tok(*env_bm)) {
+    fail("mistral5: VX_BAN_MASK='{}' is not yet supported by the mistral5 backend", *env_bm);
+  }
+  if (const auto* kp = find_opt("ko-en-penalty")) {
+    const spec::KoEnPenaltyConfig parsed = spec::parse_ko_en_penalty_opt(trim_sv(*kp), /*auto_default_on=*/false);
+    if (parsed.enabled) {
+      fail("mistral5: --ko-en-penalty '{}' is not yet supported by the mistral5 backend", *kp);
+    }
+  } else if (const auto env_kp = platform::env_utf8("VX_KO_EN_PENALTY"); env_kp && !trim_sv(*env_kp).empty()) {
+    const spec::KoEnPenaltyConfig parsed = spec::parse_ko_en_penalty_opt(trim_sv(*env_kp), /*auto_default_on=*/false);
+    if (parsed.enabled) {
+      fail("mistral5: VX_KO_EN_PENALTY='{}' is not yet supported by the mistral5 backend", *env_kp);
+    }
+  }
+
+  // Validate --draft / --draft-depth and --kv precision policy consistently with Mistral5Engine.
+  if (const auto* dr = find_opt("draft")) (void)parse_cli_draft_nodes(*dr);
+  else if (const auto* drd = find_opt("draft-depth")) (void)parse_cli_draft_nodes(*drd);
+
+  std::optional<KvMode> cli_kv;
+  bool cli_kv_was_set = false;
+  if (const auto* kv = find_opt("kv")) {
+    const std::string kv_low = to_lower_trim(*kv);
+    if (!kv_low.empty() && kv_low != "auto") {
+      cli_kv = parse_kv_mode(kv_low);
+      if (!cli_kv.has_value()) {
+        fail("mistral5: unknown --kv mode '{}' (supported: f16, k32, f32, k16v8, i8, k8v4, q4, auto)", *kv);
+      }
+      validate_arch_kv_mode(model::ArchKind::Mistral5, *cli_kv, "mistral5");
+      cli_kv_was_set = true;
+    }
+  }
+  const ResolvedCliKv rkv = resolve_cli_kv_policy(sel, cli_kv, cli_kv_was_set);
+  validate_arch_kv_mode(model::ArchKind::Mistral5, rkv.mode, "mistral5");
+}
+
+inline void validate_gemma4_cli_opts(const std::map<std::string, std::string>& opts,
+                                     const kern::Selection& sel) {
+  auto trim_sv = [](std::string_view raw) -> std::string_view {
+    size_t b = 0, e = raw.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
+    return raw.substr(b, e - b);
+  };
+  auto to_lower_trim = [&](std::string_view raw) -> std::string {
+    std::string s(trim_sv(raw));
+    for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return s;
+  };
+  auto is_disabled_tok = [&](std::string_view raw) -> bool {
+    const std::string l = to_lower_trim(raw);
+    return l.empty() || l == "0" || l == "off" || l == "none" || l == "false";
+  };
+  auto find_opt = [&](const char* k) -> const std::string* {
+    auto it = opts.find(k);
+    return it == opts.end() ? nullptr : &it->second;
+  };
+  // Remove mmproj block on Gemma 4: Gemma 4 27L SigLIP Vision (--mmproj / VX_MMPROJ / embedded v.*) is natively supported!
+  if (const auto* lr = find_opt("lora")) {
+    if (!is_disabled_tok(*lr)) {
+      fail("gemma4: --lora '{}' is not yet supported by the gemma4 backend", *lr);
+    }
+  }
+  if (const auto* lg = find_opt("lang-guard")) {
+    spec::LangGuardMode m = spec::LangGuardMode::Off;
+    spec::LangGuardProfile p = spec::LangGuardProfile::KoEn;
+    spec::parse_lang_guard_spec(trim_sv(*lg), {}, m, p);
+    if (m != spec::LangGuardMode::Off) {
+      fail("gemma4: --lang-guard '{}' is not yet supported by the gemma4 backend", *lg);
+    }
+  } else if (const auto env_lg = platform::env_utf8("VX_LANG_GUARD"); env_lg && !trim_sv(*env_lg).empty()) {
+    spec::LangGuardMode m = spec::LangGuardMode::Off;
+    spec::LangGuardProfile p = spec::LangGuardProfile::KoEn;
+    spec::parse_lang_guard_spec(trim_sv(*env_lg), {}, m, p);
+    if (m != spec::LangGuardMode::Off) {
+      fail("gemma4: VX_LANG_GUARD='{}' is not yet supported by the gemma4 backend", *env_lg);
+    }
+  }
+  if (const auto* lp = find_opt("lang-profile")) {
+    if (!is_disabled_tok(*lp)) {
+      fail("gemma4: --lang-profile '{}' is not yet supported by the gemma4 backend", *lp);
+    }
+  } else if (const auto env_lp = platform::env_utf8("VX_LANG_PROFILE"); env_lp && !is_disabled_tok(*env_lp)) {
+    fail("gemma4: VX_LANG_PROFILE='{}' is not yet supported by the gemma4 backend", *env_lp);
+  }
+  if (const auto* bm = find_opt("ban-mask")) {
+    if (!is_disabled_tok(*bm)) {
+      fail("gemma4: --ban-mask '{}' is not yet supported by the gemma4 backend", *bm);
+    }
+  } else if (const auto env_bm = platform::env_utf8("VX_BAN_MASK"); env_bm && !is_disabled_tok(*env_bm)) {
+    fail("gemma4: VX_BAN_MASK='{}' is not yet supported by the gemma4 backend", *env_bm);
+  }
+  if (const auto* kp = find_opt("ko-en-penalty")) {
+    const spec::KoEnPenaltyConfig parsed = spec::parse_ko_en_penalty_opt(trim_sv(*kp), /*auto_default_on=*/false);
+    if (parsed.enabled) {
+      fail("gemma4: --ko-en-penalty '{}' is not yet supported by the gemma4 backend", *kp);
+    }
+  } else if (const auto env_kp = platform::env_utf8("VX_KO_EN_PENALTY"); env_kp && !trim_sv(*env_kp).empty()) {
+    const spec::KoEnPenaltyConfig parsed = spec::parse_ko_en_penalty_opt(trim_sv(*env_kp), /*auto_default_on=*/false);
+    if (parsed.enabled) {
+      fail("gemma4: VX_KO_EN_PENALTY='{}' is not yet supported by the gemma4 backend", *env_kp);
+    }
+  }
+  if (const auto* dr = find_opt("draft")) (void)parse_cli_draft_nodes(*dr);
+  else if (const auto* drd = find_opt("draft-depth")) (void)parse_cli_draft_nodes(*drd);
+
+  std::optional<KvMode> cli_kv;
+  bool cli_kv_was_set = false;
+  if (const auto* kv = find_opt("kv")) {
+    const std::string kv_low = to_lower_trim(*kv);
+    if (!kv_low.empty() && kv_low != "auto") {
+      cli_kv = parse_kv_mode(kv_low);
+      if (!cli_kv.has_value()) {
+        fail("gemma4: unknown --kv mode '{}' (supported: f16, k32, f32, k16v8, i8, k8v4, q4, auto)", *kv);
+      }
+      validate_arch_kv_mode(model::ArchKind::Gemma4, *cli_kv, "gemma4");
+      cli_kv_was_set = true;
+    }
+  }
+  const ResolvedCliKv rkv = resolve_cli_kv_policy(sel, cli_kv, cli_kv_was_set);
+  validate_arch_kv_mode(model::ArchKind::Gemma4, rkv.mode, "gemma4");
 }
 
 }  // namespace vx::plan

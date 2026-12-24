@@ -1,7 +1,8 @@
 #pragma once
-// Model bindings for VoltaXceed architectures:
+// Model bindings for AmpereXceed architectures:
 //   - Qwen3.8-Flash-Next / Qwen4 (GGUF arch "qwen4exp")
 //   - Mistral 5 / NemoChonk (GGUF arch "mistral5")
+//   - Gemma 4 MoE 26B-A4B (GGUF arch "gemma4")
 // Hyperparameters from GGUF metadata, per-layer mixer/FFN kinds, and tensor roles feed the memory ledger
 // (plan/ledger.h), planners, GPU engines, and serving stack.
 #include <array>
@@ -14,7 +15,7 @@
 
 namespace vx::model {
 
-enum class ArchKind : uint8_t { Qwen4Exp = 0, Mistral5 = 1 };
+enum class ArchKind : uint8_t { Qwen4Exp = 0, Mistral5 = 1, Gemma4 = 2 };
 
 enum class FfnKind : uint8_t { MoE = 0, DenseReLU2 = 1, None = 2 };
 
@@ -22,6 +23,7 @@ struct HParams {
   std::string arch;
   ArchKind arch_kind = ArchKind::Qwen4Exp;
   bool is_mistral5() const { return arch_kind == ArchKind::Mistral5; }
+  bool is_gemma4() const { return arch_kind == ArchKind::Gemma4; }
   int n_layer = 0, n_layer_all = 0, n_layer_nextn = 0;
   int n_moe_layer = 0, n_dense_ffn_layer = 0, n_mixer_only_layer = 0;
   int n_embd = 0, n_vocab = 0, active_vocab = 0, ctx_train = 0;
@@ -34,7 +36,6 @@ struct HParams {
   int gdp_householder = 1;       // Mistral 5 GDP Householder updates per token (3; 1 for Qwen4 GDN)
   int full_attention_interval = 0;
   std::vector<int> compress_ratios;
-  int nextn_compress_ratio = 0;  // preserved trailing nextn attention.compress_ratios entry (0 = unset)
   std::vector<int> head_count_kv_arr;  // per-layer KV heads (Mistral 5: 0 = GDP, 1 = Sparse MQA)
   std::vector<int> ff_lengths;         // per-layer dense FFN dim (0 = none/MoE)
   std::vector<int> exp_ff_lengths;     // per-layer MoE expert FFN dim (0 = none/dense)
@@ -54,6 +55,18 @@ struct HParams {
   double ssm_decay_min = 0.0;          // < 0 when GDP decay lower_bound is active (Flash)
   int mtp_depth = 0;                   // Mistral 5 MTP depth (e.g. 3)
   std::string mtp_file;                // optional sidecar MTP GGUF filename from metadata
+  std::array<int, 3> mrope_section = {11, 11, 10};
+  // Gemma 4 MoE (26B-A4B) sliding-window + global K==V + proportional RoPE parameters
+  int sliding_window = 0;              // SWA window (1024 on Gemma 4 26B-A4B)
+  int key_length_swa = 0;              // SWA head_dim (256; global key_length = 512)
+  int value_length_swa = 0;            // SWA value head_dim (256)
+  int rope_dim_global = 0;             // Global rotated dims (128 = 0.25 * 512 proportional RoPE)
+  int rope_dim_swa = 0;                // SWA rotated dims (256 = full RoPE)
+  double rope_base_swa = 10000.0;      // SWA RoPE freq base (10000.0 vs 1000000.0 global)
+  double final_logit_softcap = 0.0;    // Final logit softcapping (30.0 on Gemma 4)
+  bool attention_k_eq_v = false;       // Global layers reuse K_raw for V_raw (before k_norm/RoPE)
+  bool tied_embeddings = false;        // output.weight absent -> tied to token_embd.weight
+  std::vector<uint8_t> layer_is_swa;   // [n_layer]: 1 = SWA, 0 = Global
 };
 
 enum class LayerKind { GDN, QSA };
@@ -101,6 +114,7 @@ struct ModelBinding {
 
 ModelBinding bind_qwen4exp(const gguf::ModelFiles& mf);
 ModelBinding bind_mistral5(const gguf::ModelFiles& mf);
+ModelBinding bind_gemma4(const gguf::ModelFiles& mf);
 ModelBinding bind_model(const gguf::ModelFiles& mf);
 
 const char* layer_kind_name(LayerKind k);

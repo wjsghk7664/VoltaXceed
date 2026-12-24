@@ -3,11 +3,14 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <regex>
 #include <utility>
 
 #include "core/error.h"
 #include "core/ggml_types.h"
-#include "platform/platform.h"
+#include "fitq/fitq_file.h"
+
+#include <nlohmann/json.hpp>
 
 namespace fs = std::filesystem;
 
@@ -39,8 +42,7 @@ class Cursor {
 
  private:
   void need(uint64_t k) {
-    if (k > n_ || off_ > n_ - k)
-      fail("{}: header runs past the end of the file (offset {}, need {})", platform::path_to_utf8(path_), off_, k);
+    if (k > n_ || off_ > n_ - k) fail("{}: header runs past the end of the file (offset {}, need {})", platform::path_to_utf8(path_), off_, k);
   }
   const uint8_t* p_;
   uint64_t n_, off_ = 0;
@@ -275,79 +277,111 @@ Shard read_shard(const fs::path& p, int shard_index) {
   return sh;
 }
 
-struct SplitGgufName {
-  std::string prefix;
-  std::string idx_str;
-  std::string of_sep;
-  std::string cnt_str;
-  std::string ext;
-};
-
-bool parse_split_gguf_name(std::string_view name, SplitGgufName& out) {
-  auto is_digit = [](char c) { return c >= '0' && c <= '9'; };
-  auto ieq_ch = [](char a, char b) {
-    if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
-    if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
-    return a == b;
-  };
-  if (name.size() < 18) return false;  // shortest: "a-0001-of-0001.gguf" (19) or "-0001-of-0001.gguf" (18)
-  const size_t ext_pos = name.size() - 5;
-  if (name[ext_pos] != '.' || !ieq_ch(name[ext_pos + 1], 'g') || !ieq_ch(name[ext_pos + 2], 'g') ||
-      !ieq_ch(name[ext_pos + 3], 'u') || !ieq_ch(name[ext_pos + 4], 'f')) {
-    return false;
-  }
-  size_t cnt_start = ext_pos;
-  while (cnt_start > 0 && is_digit(name[cnt_start - 1])) --cnt_start;
-  const size_t cnt_len = ext_pos - cnt_start;
-  if (cnt_len < 4 || cnt_len > 6 || cnt_start < 4) return false;
-  const size_t of_start = cnt_start - 4;
-  if (name[of_start] != '-' || !ieq_ch(name[of_start + 1], 'o') || !ieq_ch(name[of_start + 2], 'f') ||
-      name[of_start + 3] != '-') {
-    return false;
-  }
-  size_t idx_start = of_start;
-  while (idx_start > 0 && is_digit(name[idx_start - 1])) --idx_start;
-  const size_t idx_len = of_start - idx_start;
-  if (idx_len < 4 || idx_len > 6 || idx_start < 1 || name[idx_start - 1] != '-') return false;
-  out.prefix = std::string(name.substr(0, idx_start - 1));
-  out.idx_str = std::string(name.substr(idx_start, idx_len));
-  out.of_sep = std::string(name.substr(of_start, 4));
-  out.cnt_str = std::string(name.substr(cnt_start, cnt_len));
-  out.ext = std::string(name.substr(ext_pos, 5));
-  return true;
-}
-
 ModelFiles ModelFiles::open(const fs::path& path) {
   ModelFiles mf;
-  const std::string name = platform::path_to_utf8(path.filename());
-  std::vector<fs::path> files;
-  SplitGgufName sp;
-  if (parse_split_gguf_name(name, sp)) {
-    const std::string& prefix = sp.prefix;
-    const std::string& idx_str = sp.idx_str;
-    const std::string& of_sep = sp.of_sep;
-    const std::string& cnt_str = sp.cnt_str;
-    const std::string& ext = sp.ext;
-    const int idx = std::stoi(idx_str);
-    const int count = std::stoi(cnt_str);
-    if (count <= 0 || count > 999999) fail("invalid GGUF shard count {} in {}", count, name);
-    if (idx < 1 || idx > count) fail("invalid GGUF shard index {} of {} in {}", idx, count, name);
-    auto zero_pad = [](int v, size_t w) {
-      std::string s = std::to_string(v);
-      if (s.size() < w) s.insert(0, w - s.size(), '0');
-      return s;
+  if (fitq::FitqFile::is_fitq_path(path)) {
+    auto ff = std::make_shared<fitq::FitqFile>(fitq::FitqFile::open(path));
+    Shard sh;
+    sh.path = ff->path();
+    sh.file_size = ff->file_size();
+    sh.version = 1;
+    sh.alignment = 64;
+    sh.data_start = ff->payload_offset();
+
+    auto put_str = [&](const char* k, std::string val) {
+      Value v;
+      v.type = ValueType::STRING;
+      v.s = std::move(val);
+      sh.kv.emplace_back(k, std::move(v));
     };
-    const std::string cnt_fmt = zero_pad(count, cnt_str.size());
-    for (int k = 1; k <= count; ++k) {
-      const std::string idx_fmt = zero_pad(k, idx_str.size());
-      fs::path cand = path.parent_path() / platform::utf8_path(prefix + "-" + idx_fmt + of_sep + cnt_fmt + ext);
-      if (!fs::exists(cand)) {
-        const fs::path lower = path.parent_path() / platform::utf8_path(prefix + "-" + idx_fmt + "-of-" + cnt_fmt + ".gguf");
-        const fs::path upper = path.parent_path() / platform::utf8_path(prefix + "-" + idx_fmt + "-OF-" + cnt_fmt + ".GGUF");
-        if (fs::exists(lower)) cand = lower;
-        else if (fs::exists(upper)) cand = upper;
+
+    std::string model_type = ff->model_type();
+    if (model_type.empty()) {
+      const fs::path cfg_p = ff->folder() / "config.json";
+      std::error_code ec;
+      if (fs::is_regular_file(cfg_p, ec)) {
+        ff->verify_used_source_file("config.json");
+        std::ifstream cf(cfg_p, std::ios::binary);
+        if (cf) {
+          try {
+            const auto j = nlohmann::json::parse(cf);
+            if (j.is_object() && j.contains("model_type") && j["model_type"].is_string()) {
+              model_type = j["model_type"].get<std::string>();
+            }
+          } catch (...) {}
+        }
       }
-      files.push_back(std::move(cand));
+    }
+    if (model_type == "nemochonk" || model_type == "nemochonk_text") {
+      put_str("general.architecture", "mistral5");
+    } else if (model_type == "gemma4" || model_type == "gemma4_text") {
+      put_str("general.architecture", "gemma4");
+    } else if (!model_type.empty()) {
+      put_str("general.architecture", model_type);
+    }
+    put_str("fitq.signature", ff->signature());
+    put_str("fitq.weights_sha256", ff->weights_sha256());
+    put_str("fitq.snapshot", ff->snapshot());
+
+    sh.tensors.reserve(ff->records().size());
+    for (const auto& rec : ff->records()) {
+      TensorInfo ti;
+      ti.name = rec.name;
+      ti.shard = 0;
+      ti.nbytes = rec.total_part_bytes;
+      ti.n_elems = 1;
+      // GGUF stores shape innermost-first; reverse from FITQ row-major [N, K] -> [K, N].
+      for (auto it = rec.shape.rbegin(); it != rec.shape.rend(); ++it) {
+        ti.shape.push_back(static_cast<uint64_t>(*it));
+        ti.n_elems *= static_cast<uint64_t>(*it);
+      }
+      if (!rec.parts.empty()) {
+        ti.offset = rec.parts.begin()->second.offset;
+        ti.abs_offset = ff->payload_offset() + ti.offset;
+      }
+      if (rec.kind == fitq::StorageKind::Exact) {
+        switch (rec.dtype) {
+          case fitq::ExactDtype::F32: ti.type = static_cast<uint32_t>(GgmlType::F32); break;
+          case fitq::ExactDtype::F16: ti.type = static_cast<uint32_t>(GgmlType::F16); break;
+          case fitq::ExactDtype::BF16: ti.type = static_cast<uint32_t>(GgmlType::BF16); break;
+          default: ti.type = static_cast<uint32_t>(GgmlType::F32); break;
+        }
+      } else if (rec.kind == fitq::StorageKind::Packed) {
+        switch (rec.code) {
+          case fitq::CodeType::T2: ti.type = static_cast<uint32_t>(GgmlType::FITQ_T2); break;
+          case fitq::CodeType::T2P5: ti.type = static_cast<uint32_t>(GgmlType::FITQ_T2P5); break;
+          case fitq::CodeType::T3: ti.type = static_cast<uint32_t>(GgmlType::FITQ_T3); break;
+          case fitq::CodeType::T3P5: ti.type = static_cast<uint32_t>(GgmlType::FITQ_T3P5); break;
+          case fitq::CodeType::T4: ti.type = static_cast<uint32_t>(GgmlType::FITQ_T4); break;
+          case fitq::CodeType::T5: ti.type = static_cast<uint32_t>(GgmlType::FITQ_T5); break;
+          default: ti.type = static_cast<uint32_t>(GgmlType::FITQ_T5); break;
+        }
+      } else {
+        ti.type = static_cast<uint32_t>(GgmlType::Q8_0);
+      }
+      sh.tensors.push_back(std::move(ti));
+    }
+    mf.fitq_ = std::move(ff);
+    mf.shards_.push_back(std::move(sh));
+    for (size_t k = 0; k < mf.shards_[0].tensors.size(); ++k) {
+      mf.by_name_.emplace(mf.shards_[0].tensors[k].name, std::make_pair(0, k));
+    }
+    return mf;
+  }
+
+  static const std::regex split(R"((.*)-(\d{5})-of-(\d{5})\.gguf)");
+  std::smatch m;
+  const auto u8name = path.filename().u8string();
+  const std::string name(reinterpret_cast<const char*>(u8name.data()), u8name.size());
+  std::vector<fs::path> files;
+  if (std::regex_match(name, m, split)) {
+    const int count = std::stoi(m[3].str());
+    if (count <= 0) fail("invalid GGUF shard count {} in {}", count, name);
+    for (int k = 1; k <= count; ++k) {
+      char tail[32];
+      std::snprintf(tail, sizeof tail, "-%05d-of-%05d.gguf", k, count);
+      const std::string shard_u8 = m[1].str() + tail;
+      files.push_back(path.parent_path() / fs::path(std::u8string(reinterpret_cast<const char8_t*>(shard_u8.data()), shard_u8.size())));
     }
   } else {
     files.push_back(path);
@@ -355,30 +389,6 @@ ModelFiles ModelFiles::open(const fs::path& path) {
   for (size_t k = 0; k < files.size(); ++k) {
     if (!fs::exists(files[k])) fail("missing shard {}", platform::path_to_utf8(files[k]));
     mf.shards_.push_back(read_shard(files[k], static_cast<int>(k)));
-  }
-  // Cross-check GGUF split.no / split.count metadata when present.
-  for (size_t s = 0; s < mf.shards_.size(); ++s) {
-    const auto& sh = mf.shards_[s];
-    const Value* v_no = nullptr;
-    const Value* v_cnt = nullptr;
-    for (const auto& [k, v] : sh.kv) {
-      if (k == "split.no") v_no = &v;
-      else if (k == "split.count") v_cnt = &v;
-    }
-    if (v_cnt) {
-      if (!v_cnt->is_int()) fail("{}: split.count metadata is not an integer", platform::path_to_utf8(sh.path));
-      const int64_t sc = v_cnt->as_int();
-      if (sc <= 0 || sc != static_cast<int64_t>(mf.shards_.size())) {
-        fail("{}: split.count metadata is {} but loaded {} shard(s)", platform::path_to_utf8(sh.path), sc, mf.shards_.size());
-      }
-    }
-    if (v_no) {
-      if (!v_no->is_int()) fail("{}: split.no metadata is not an integer", platform::path_to_utf8(sh.path));
-      const int64_t sn = v_no->as_int();
-      if (sn != static_cast<int64_t>(s)) {
-        fail("{}: split.no metadata is {} but expected shard index {}", platform::path_to_utf8(sh.path), sn, s);
-      }
-    }
   }
   for (size_t s = 0; s < mf.shards_.size(); ++s)
     for (size_t k = 0; k < mf.shards_[s].tensors.size(); ++k) {
@@ -409,32 +419,43 @@ std::vector<const TensorInfo*> ModelFiles::tensors() const {
   return out;
 }
 
-const uint8_t* ModelFiles::tensor_data(const TensorInfo& t) const { return shards_[t.shard].map.data() + t.abs_offset; }
+const uint8_t* ModelFiles::tensor_data(const TensorInfo& t) const {
+  if (fitq_) {
+    fail("tensor_data: FITQ 1.0 tensor '{}' uses multi-part storage and cannot be read as a flat GGUF blob", t.name);
+  }
+  if (t.shard < 0 || static_cast<size_t>(t.shard) >= shards_.size() || !shards_[t.shard].map.data()) {
+    fail("tensor_data: tensor '{}' references invalid shard {} or unmapped payload", t.name, t.shard);
+  }
+  return shards_[t.shard].map.data() + t.abs_offset;
+}
 
 std::vector<std::string> ModelFiles::validate() const {
+  if (fitq_) {
+    return fitq_->validate_all(false);
+  }
   std::vector<std::string> problems;
   for (const auto& sh : shards_) {
     std::vector<const TensorInfo*> ts;
     for (const auto& t : sh.tensors) ts.push_back(&t);
     std::sort(ts.begin(), ts.end(), [](auto a, auto b) { return a->offset < b->offset; });
     uint64_t end = 0;
-    const std::string fname = platform::path_to_utf8(sh.path.filename());
+    const std::string sh_name = platform::path_to_utf8(sh.path.filename());
     for (size_t r = 0; r < ts.size(); ++r) {
       const auto* t = ts[r];
-      if (t->offset < end) problems.push_back(std::format("{}: {} overlaps the tensor before it", fname, t->name));
+      if (t->offset < end) problems.push_back(std::format("{}: {} overlaps the tensor before it", sh_name, t->name));
       const uint64_t slot_end = (r + 1 < ts.size()) ? ts[r + 1]->offset : sh.file_size - sh.data_start;
       if (t->offset + t->nbytes > slot_end)
-        problems.push_back(std::format("{}: {} ({} bytes) does not fit its slot", fname, t->name, t->nbytes));
+        problems.push_back(std::format("{}: {} ({} bytes) does not fit its slot", sh_name, t->name, t->nbytes));
       else if (!t->size_from_gap && slot_end - (t->offset + t->nbytes) >= sh.alignment)
-        problems.push_back(std::format("{}: {} leaves {} unexplained bytes", fname, t->name,
+        problems.push_back(std::format("{}: {} leaves {} unexplained bytes", sh_name, t->name,
                                        slot_end - (t->offset + t->nbytes)));
       end = t->offset + t->nbytes;
     }
     const uint64_t expect_end = sh.data_start + (ts.empty() ? 0 : align_up(end, 1));
     if (!ts.empty() && expect_end > sh.file_size)
-      problems.push_back(std::format("{}: tensors run past the end of the file", fname));
+      problems.push_back(std::format("{}: tensors run past the end of the file", sh_name));
     if (!ts.empty() && sh.file_size - expect_end >= sh.alignment)
-      problems.push_back(std::format("{}: {} trailing bytes after the last tensor", fname,
+      problems.push_back(std::format("{}: {} trailing bytes after the last tensor", sh_name,
                                      sh.file_size - expect_end));
   }
   return problems;

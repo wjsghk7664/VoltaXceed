@@ -10,6 +10,7 @@
 // for reports only. An entry's precision grade is determined by its reference-check measurement (Verdict), not how the
 // kernel was built; an entry nobody has checked is Unverified and stays out of every selection but a verification run.
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -79,18 +80,12 @@ struct CardMatch {
 //                  paths may round differently; each path is verified against the reference independently
 enum class Mode : uint8_t { Exact = 0, Reproducible = 1, Default = 2 };
 
-// Precision grade, filled from an end-to-end reference check against src/ref (`vx ref` vs `vx run --mode exact --verify`):
-//   Exact      : mean teacher-forced KL <= 0.001 over a committed, SHA256SUMS.txt-verified public prompt set in
-//                `benchmarks/prompts/` (e.g. `qwen4_35b/bench12/p00..p11.tok` + `calib4/p00..p03.tok`, or
-//                `qwen38_flash_next/` 12-prompt + 4-domain suites), greedy token-ID match (`--gen 32` on both
-//                `vx ref` and `vx run`) across the 4-prompt check set, and 0 bitwise batch-invariance diffs across
-//                the covered R buckets (`--max-requests 8 --max-rows 8 --check-invariance`). A tie flipped at the
-//                routing top-k boundary is allowed (it shows as isolated large-KL positions, not drift).
-//   Lossy      : checked and outside that bound; quality-gate evaluation decides how it may run (Entry::lossy).
-//   Unverified : not checked (every new or borrowed entry starts here); left out of every selection except Selection::verify.
-// Historical pre-release verdicts in `registry.cpp` that cite "28-segment evaluation (6,392 positions)" were measured on
-// an internal pre-release corpus not bundled in the public repository; they are kept as historical records and do not need
-// to be reproduced for new or contributor-submitted Exact certifications.
+// Precision grade, filled from the reference check against src/ref: Exact = mean teacher-forced KL over
+// the whole 28-segment evaluation set (28 segments) <= 0.001 and greedy decoding identical on the 4 standard check prompts (structured / ko / en /
+// code); a tie flipped at the routing top-k boundary is allowed (it shows as a few large-KL positions, not as drift).
+//   Exact      : meets the mean TF KL <= 0.001 and 4-prompt greedy match criteria above
+//   Lossy      : checked and outside that bound; quality-gate evaluation decides how it may run (Entry::lossy)
+//   Unverified : not checked (every new or borrowed entry starts here); left out of every selection but Selection::verify
 // A grade holds for one (op, format) and the R buckets its verdict names: a bucket counts as checked when it was run
 // directly or when the bitwise batch-invariance test shows its rows equal to those of a checked bucket.
 enum class Precision : uint8_t { Unverified = 0, Exact = 1, Lossy = 2 };
@@ -98,23 +93,19 @@ enum class Precision : uint8_t { Unverified = 0, Exact = 1, Lossy = 2 };
 // default-mode run that names its feature in Selection::opt_in, may use it.
 enum class Lossy : uint8_t { Pending = 0, DefaultOn = 1, OptIn = 2, Rejected = 3 };
 
-// Reference verification record:
-//   New and contributor-submitted Exact certifications use committed public prompt sets from `benchmarks/prompts/`
-//   (verified by `benchmarks/prompts/SHA256SUMS.txt`), requiring mean teacher-forced KL <= 0.001 vs `src/ref`,
-//   100% greedy token-ID match (`--gen 32`) on the 4-prompt check set, and 0 bitwise diffs under `--check-invariance`
-//   across the named `r_lo..r_hi` buckets. Always name the exact public prompt set(s) in `check_set`.
-//   Tie flips at the routing top-k boundary (rounding-level discrete splits) are allowed: a segment above 0.001 is no
-//   failure when a tie flip caused it. Lossy entries carry their quality-gate numbers. `kl_p99` and `flips_per_1k` are
-//   diagnostic report metrics, not pass/fail criteria.
-//   (Older entries in `registry.cpp` citing "28-segment evaluation (6,392 positions)" are historical pre-release records.)
+// Reference verification record: Exact requires mean TF KL over the 28-segment evaluation set (28 segments, 6,392 positions with a next
+// token) against src/ref <= 0.001, plus greedy decoding equal on the 4 standard check prompts (structured / ko / en / code). Tie flips
+// at the routing top-k boundary (rounding-level discrete splits) are allowed: a segment above 0.001 is no failure when
+// a flip caused it. Lossy entries carry their quality-gate numbers. kl_p99 and flips_per_1k are diagnostic report metrics, not
+// pass/fail criteria.
 struct Verdict {
   Precision grade = Precision::Unverified;
   int r_lo = 1, r_hi = 1;          // R buckets the check covers (directly or through the invariance test)
-  double kl_mean = 0;              // TF KL mean over check_set (the judged value; Exact requires <= 0.001)
+  double kl_mean = 0;              // TF KL mean over check_set (the 28-segment evaluation whole-set mean, the judged value)
   double kl_max = 0;               // largest per-position TF KL over check_set
-  bool greedy = false;             // greedy decoding identical on every check prompt (4 prompts, --gen 32)
-  std::string source;              // verification source summary (GPU/CUDA/build, positions, invariance, tie-flip notes)
-  std::string check_set{};         // exact committed prompt set(s) & reference, e.g. "qwen4_35b/bench12 (12 prompts) + calib4 (4x32 greedy) vs src/ref"
+  bool greedy = false;             // greedy decoding identical on every check prompt (4 prompts)
+  std::string source;              // verification source summary (evaluation set, positions, tie-flip notes)
+  std::string check_set{};         // what kl_mean is over and against what, e.g. "28-segment evaluation (6,392 positions) vs src/ref + 4-prompt greedy"
   double kl_p99 = -1;              // p99 of the per-position TF KL over check_set (-1 = not measured)
   // tie flips at the routing top-10 boundary per 1,000 tokens, counted as steps (a segment's KL at rounding level up to
   // a position and above 1e-6 there). Only a segment's first flip shows: a lower bound.
@@ -124,7 +115,7 @@ struct Verdict {
 struct ModePreset {
   Mode mode = Mode::Default;
   bool fast_preset = false;     // --mode fast (bundles pf_hi, pf_far, pf_lastdead, relax; individually overridable)
-  bool lossless_alias = false;  // --mode lossless (alias for Mode::Exact)
+  bool lossless_alias = false;  // --mode lossless (Mode::Exact + kcheck_compat lossless formats on Ampere/sm_80+)
 };
 
 // Parse mode string ("exact" | "lossless" | "reproducible" | "default" | "fast").
@@ -142,7 +133,7 @@ struct Selection {
   std::vector<std::string> disable;
   bool require_batch_invariance = false;  // Default with s3:repro=1 keeps Default lossy policy, but requires batch-invariant R arithmetic
   bool fast_preset = false;               // --mode fast bundle enabled (individually overridable via --disable / --no-relax / --pf-*)
-  bool lossless_preset = false;           // --mode lossless: Mode::Exact with kcheck-verified lossless format-completeness fallback (VTQ/FITQ/etc.)
+  bool lossless_preset = false;           // --mode lossless: Mode::Exact with kcheck-verified lossless format-completeness fallback (FITQ/NL4/etc.)
   float route_tau = 0.0f;                 // --route-tau F / VX_ROUTE_TAU (0 = off; dynamic gate drop w_k < tau * sum(w))
   int pf_far_topk = -1;                   // --pf-far-topk N (-1 = env/default, 0 = force off, >0 = explicit far top-k)
   int pf_far_near = -1;                   // --pf-far-near N (-1 = env/default, >=0 = explicit protected tail tokens)
@@ -151,7 +142,42 @@ struct Selection {
   bool has_disable(std::string_view feat, bool include_wildcards = true) const;
 };
 
-// Apply parsed ModePreset to Selection (sets mode / fast_preset and injects un-disabled fast bundle opt-ins).
+// Shared eligibility for explicit load-time dense / lm_head requantization (VX_DENSE_RQ / VX_HEAD_RQ),
+// used uniformly by both VRAM budget planning (vram_budget.cpp) and weight loading (engine_impl.cuh).
+inline bool explicit_rq_mode_allowed(const Selection& sel) {
+  return sel.mode == Mode::Default && !sel.require_batch_invariance;
+}
+inline bool explicit_dense_rq_allowed(const Selection& sel) {
+  return explicit_rq_mode_allowed(sel) && !sel.has_disable("dense_rq");
+}
+inline bool explicit_head_rq_allowed(const Selection& sel) {
+  return explicit_rq_mode_allowed(sel) && !sel.has_disable("head_rq");
+}
+
+inline constexpr bool pf_arch_pack_is_ampere() {
+#if defined(CX_ARCH_PACK_AMPERE)
+  return true;
+#else
+  return false;
+#endif
+}
+
+// Automatic pf_hi (single-limb FP16 / INT8 IMMA) promotion in Mode::Default on Ampere+ (sm_80+: A100, CMP 170HX,
+// RTX 30xx/40xx/50xx, H100, B200). Strictly preserves 2-limb hilo prefill in Mode::Exact, Mode::Reproducible,
+// require_batch_invariance, --verify, --disable pf_hi, VX_PF_HILO=1, VX_PF_HI=0, and on sm_70 / pre-Ampere GPUs.
+inline bool pf_hi_auto_default(int cc_major, int cc_minor, const Selection& sel) {
+  if constexpr (!pf_arch_pack_is_ampere()) {
+    (void)cc_major; (void)cc_minor; (void)sel;
+    return false;
+  }
+  if (sel.mode != Mode::Default || sel.require_batch_invariance || sel.verify) return false;
+  if (sel.has_disable("pf_hi") || sel.has_disable("all") || sel.has_disable("*")) return false;
+  if (const char* eh = std::getenv("VX_PF_HILO"); eh && *eh && std::atoi(eh) != 0) return false;
+  if (const char* ei = std::getenv("VX_PF_HI"); ei && *ei && std::atoi(ei) == 0) return false;
+  return (cc_major * 10 + cc_minor) >= 80;
+}
+
+// Apply parsed ModePreset to Selection (sets mode / fast_preset / lossless_preset and injects un-disabled fast bundle opt-ins).
 void apply_mode_preset(Selection& sel, const ModePreset& preset);
 
 inline constexpr uint32_t kAnyFormat = 0xffffffffu;
@@ -283,7 +309,7 @@ Entry make_mtp_resident_entry(int max_window_rows = 40);
 void register_s2_spec_entries(Registry& reg, int max_rows_all = 40, int max_gemv_rows = 8, int max_window_rows = 40,
                               bool h6_u_on = false, bool kv_f16 = false, bool h8_m6_on = false, bool h8_all_t_on = false);
 void register_s4_prefill_entries(Registry& reg, int pf_rmax = (1 << 24), bool pf_far_default = false,
-                                 bool pf_hi_default = true);
+                                 bool pf_hi_default = false);
 
 // Complete metadata registry covering S1, dense2, expert4, tc2, S2 spec, S3 offload (all CPU ISAs), and S4 prefill.
 const Registry& validation_registry();

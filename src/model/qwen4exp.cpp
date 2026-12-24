@@ -101,6 +101,7 @@ const char* layer_kind_name(LayerKind k) { return k == LayerKind::GDN ? "GDN" : 
 
 const char* layer_kind_name(LayerKind k, ArchKind arch) {
   if (arch == ArchKind::Mistral5) return k == LayerKind::GDN ? "GDP" : "DSA";
+  if (arch == ArchKind::Gemma4) return k == LayerKind::GDN ? "SWA" : "Global";
   return layer_kind_name(k);
 }
 
@@ -119,7 +120,8 @@ ModelBinding bind_model(const gguf::ModelFiles& mf) {
   const std::string& a = arch->as_string();
   if (a == "qwen4exp") return bind_qwen4exp(mf);
   if (a == "mistral5") return bind_mistral5(mf);
-  fail("unsupported model architecture '{}' (supported: qwen4exp, mistral5)", a);
+  if (a == "gemma4" || a == "gemma4_text") return bind_gemma4(mf);
+  fail("unsupported model architecture '{}' (supported: qwen4exp, mistral5, gemma4)", a);
 }
 
 const char* category_name(Category c) {
@@ -197,7 +199,6 @@ ModelBinding bind_qwen4exp(const gguf::ModelFiles& mf) {
     fail("model metadata key '{}attention.compress_ratios' has {} entries, expected {} or {}",
          a, hp.compress_ratios.size(), hp.n_layer, hp.n_layer_all);
   int body_ix_ratio = 0;
-  hp.nextn_compress_ratio = 0;
   const int body_cr_n = std::min(hp.n_layer, static_cast<int>(hp.compress_ratios.size()));
   for (int i = 0; i < static_cast<int>(hp.compress_ratios.size()); ++i) {
     const int r = hp.compress_ratios[static_cast<size_t>(i)];
@@ -210,11 +211,6 @@ ModelBinding bind_qwen4exp(const gguf::ModelFiles& mf) {
           fail("model metadata key '{}attention.compress_ratios' has mixed body ratios ({} vs {}), unsupported",
                a, body_ix_ratio, r);
         body_ix_ratio = r;
-      } else {
-        if (hp.nextn_compress_ratio > 0 && r != hp.nextn_compress_ratio)
-          fail("model metadata key '{}attention.compress_ratios' has mixed nextn ratios ({} vs {}), unsupported",
-               a, hp.nextn_compress_ratio, r);
-        hp.nextn_compress_ratio = r;
       }
     }
   }
@@ -239,6 +235,22 @@ ModelBinding bind_qwen4exp(const gguf::ModelFiles& mf) {
   }
   hp.rms_eps = optional_pos_float(mf, a + "attention.layer_norm_rms_epsilon", 1e-6);
   hp.rope_base = optional_pos_float(mf, a + "rope.freq_base", 1e7);
+  {
+    const int half = rope_dims / 2;
+    hp.mrope_section = {half / 3 + (half % 3 > 0 ? 1 : 0),
+                        half / 3 + (half % 3 > 1 ? 1 : 0),
+                        half / 3};
+    const auto* ms = mf.kv(a + "rope.dimension_sections");
+    if (!ms) ms = mf.kv(a + "rope.mrope_section");
+    if (ms && ms->ints.size() >= 3) {
+      const int s0 = static_cast<int>(ms->ints[0]);
+      const int s1 = static_cast<int>(ms->ints[1]);
+      const int s2 = static_cast<int>(ms->ints[2]);
+      if (s0 > 0 && s1 > 0 && s2 > 0 && s0 + s1 + s2 == half) {
+        hp.mrope_section = {s0, s1, s2};
+      }
+    }
+  }
   if (const auto* tok = mf.kv("tokenizer.ggml.tokens")) {
     if (tok->type != gguf::ValueType::ARRAY || tok->count < 1 || tok->count > 4194304)
       fail("model metadata key 'tokenizer.ggml.tokens' count={} is out of valid range [1..4194304]", tok->count);
@@ -258,7 +270,6 @@ ModelBinding bind_qwen4exp(const gguf::ModelFiles& mf) {
   // Bind every tensor to a role.
   static const std::regex blk(R"(blk\.(\d+)\.(.+))");
   std::vector<std::set<std::string>> roles(hp.n_layer);
-  std::set<std::pair<int, std::string>> seen_role;
   for (const auto* t : mf.tensors()) {
     BoundTensor bt;
     bt.info = t;
@@ -272,7 +283,7 @@ ModelBinding bind_qwen4exp(const gguf::ModelFiles& mf) {
       bt.role = m[2].str();
       if (bt.layer >= hp.n_layer) {
         mb.has_mtp = true;  // blocks past body n_layer are the embedded MTP (nextn) head
-        if (bt.role == "nextn.eh_proj") mb.has_embedded_mtp = true;
+        if (bt.layer == hp.n_layer && bt.role == "nextn.eh_proj") mb.has_embedded_mtp = true;
         bt.role = "mtp." + bt.role;
         bt.category = Category::Mtp;
       } else {
@@ -293,10 +304,6 @@ ModelBinding bind_qwen4exp(const gguf::ModelFiles& mf) {
           mb.unknown.push_back(t->name);
         }
       }
-    }
-    if (bt.category != Category::Ignored) {
-      if (!seen_role.emplace(bt.layer, bt.role).second)
-        fail("model: duplicate tensor aliases for '{}' (layer {})", bt.role, bt.layer);
     }
     if (bt.category != Category::Mtp && bt.category != Category::Ignored) {
       if (bt.role == "ffn_gate_exps" || bt.role == "ffn_up_exps" || bt.role == "ffn_down_exps") bt.category = Category::RoutedExpert;
@@ -344,37 +351,35 @@ ModelBinding bind_qwen4exp(const gguf::ModelFiles& mf) {
     if (g == "per_layer_token_embd" && hp.ple_layers.empty()) continue;
     if (!mf.tensor(g + ".weight") && !mf.tensor(g)) mb.missing.push_back(g);
   }
-  auto check_global_2d_width = [&](const char* base) {
-    const auto* t = mf.tensor(std::string(base) + ".weight");
-    if (!t) t = mf.tensor(base);
-    if (!t) return;
-    if (t->shape.size() != 2 || t->shape[0] != static_cast<uint64_t>(hp.n_embd) || t->shape[1] == 0) {
-      fail("model: {} shape [{}, {}] (rank {}) invalid (expected 2D [n_embd={}, >0])",
-           t->name, t->shape.empty() ? 0ull : t->shape[0],
-           t->shape.size() > 1 ? t->shape[1] : 0ull, t->shape.size(), hp.n_embd);
-    }
-    const auto rb = ggml_tensor_bytes(t->type, static_cast<uint64_t>(hp.n_embd));
-    if (!rb || *rb == 0 || t->shape[1] > t->nbytes / *rb) {
-      fail("model: {} byte size {} invalid for {} rows x width {} ({})",
-           t->name, t->nbytes, t->shape[1], hp.n_embd, ggml_type_name(t->type));
-    }
-  };
-  check_global_2d_width("token_embd");
-  check_global_2d_width("output");
-  {
-    int eff_v = hp.n_vocab;
-    auto clamp_rows = [&](const char* base) {
-      const auto* t = mf.tensor(std::string(base) + ".weight");
-      if (!t) t = mf.tensor(base);
-      if (t && t->shape.size() == 2 && t->shape[1] > 0 &&
-          t->shape[1] <= static_cast<uint64_t>(std::numeric_limits<int>::max())) {
-        const int rows = static_cast<int>(t->shape[1]);
-        eff_v = (eff_v > 0) ? std::min(eff_v, rows) : rows;
+
+  // Cross-layer shape sanity checks so corrupt/truncated GGUFs fail cleanly at bind time instead of reading OOB in CUDA.
+  uint64_t expected_hc_attn_lr = 0;
+  uint64_t expected_hc_ffn_lr = 0;
+  for (const auto& bt : mb.tensors) {
+    if (!bt.info || bt.category == Category::Ignored || bt.category == Category::Mtp || bt.layer < 0) continue;
+    const auto& sh = bt.info->shape;
+    if (bt.role == "ffn_gate_exps" || bt.role == "ffn_up_exps" || bt.role == "ffn_down_exps") {
+      if (sh.size() != 3 || static_cast<int>(sh[2]) != hp.n_expert) {
+        fail("model: tensor '{}' has invalid routed expert shape (expected 3D with n_expert={})",
+             bt.info->name, hp.n_expert);
       }
-    };
-    clamp_rows("token_embd");
-    clamp_rows("output");
-    hp.active_vocab = eff_v;
+      const int exp_in = (bt.role == "ffn_down_exps") ? hp.expert_ff : hp.n_embd;
+      const int exp_out = (bt.role == "ffn_down_exps") ? hp.n_embd : hp.expert_ff;
+      if (static_cast<int>(sh[0]) != exp_in || static_cast<int>(sh[1]) != exp_out) {
+        fail("model: tensor '{}' shape [{}x{}x{}] mismatches hyperparameters [{}x{}x{}]",
+             bt.info->name, sh[0], sh[1], sh[2], exp_in, exp_out, hp.n_expert);
+      }
+    } else if (bt.role == "hc_attn_down" || bt.role == "hc_ffn_down") {
+      if (sh.size() < 2 || static_cast<int>(sh[0]) != hp.n_embd * hp.hc_count || sh[1] == 0) {
+        fail("model: tensor '{}' shape mismatches n_embd={} / hc_count={}",
+             bt.info->name, hp.n_embd, hp.hc_count);
+      }
+      uint64_t& exp_lr = (bt.role == "hc_attn_down") ? expected_hc_attn_lr : expected_hc_ffn_lr;
+      if (exp_lr == 0) exp_lr = sh[1];
+      else if (sh[1] != exp_lr) {
+        fail("model: tensor '{}' low-rank dim {} mismatches earlier layer ({})", bt.info->name, sh[1], exp_lr);
+      }
+    }
   }
 
   // Byte summary.

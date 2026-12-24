@@ -16,11 +16,14 @@
 #include <utility>
 #include <vector>
 
+#include "arch/rank_route.h"
 #include "gguf/gguf.h"
 #include "gpu/engine.h"
 #include "core/kv_mode.h"
 #include "model/qwen4exp.h"
+#include "multi/asym_expert_map.h"
 #include "multi/multi_engine.h"
+#include "multi/peer_link_policy.h"
 #include "plan/ledger.h"
 #include "probe/probe.h"
 
@@ -31,7 +34,7 @@ namespace vx::multi {
 struct CardIn {
   int device = 0;
   std::string label;
-  uint64_t vram = 0;            // total bytes
+  uint64_t vram = 0;            // usable budget bytes
   double link_gbs = 6.4;        // solo host -> card H2D bandwidth (GB/s)
   double speed = 1.0;           // dense speed relative to a V100-SXM2 at 1530 MHz (SM clock / HBM ratio)
   int numa_node = -1;
@@ -83,7 +86,6 @@ struct PlanIn {
   uint64_t indexer_ring_per_qsa_layer = 0, ple_history_bytes = 0;
   uint64_t per_card_workspace = 0;  // explicit caller reservation, separate from the original fixed assumption
   std::vector<double> expert_vram_caps_gb;  // one per input card; <0 = original automatic budget
-  std::vector<double> tp_ep_expert_vram_caps_gb;  // TP+EP per-card expert VRAM caps (excludes S3-only s3:vram_gb)
   std::vector<double> expert_ram_caps_gb;   // same input-card indices; explicit caps are not a total-process RAM bound
   std::optional<StartupBudgetIn> startup_budget;
   uint64_t state_per_gdn_layer = 0;   // GDN recurrent state + conv history of one layer for all slots
@@ -117,6 +119,7 @@ struct PlanIn {
   std::vector<probe::PairTopologyInfo> topo_pairs;
   int rows = 1;
   ParallelMode parallel_mode = ParallelMode::Auto;
+  std::vector<double> gpu_share;       // Optional explicit --gpu-share relative workload weights per input card
   bool prefer_tp_for_dflash2 = false;  // true when standalone DFlash2 / DMTP is active (requires single-card or TP+EP; PP cannot attach)
   uint64_t dflash2_bytes = 0;          // estimated DFlash2 weights + KV + workspace VRAM on draft rank (0 = compute default when prefer_tp_for_dflash2)
   uint64_t dflash2_bytes_128k = 0;        // cached primary DFlash2 VRAM when draft device VRAM > 13.5 GB (cc >= 7, VRAM emb)
@@ -127,9 +130,8 @@ struct PlanIn {
   uint64_t dflash2_bytes_64k_noq4 = 0;    // cached primary DFlash2 VRAM on cc < 7 (Pascal, Q4 disabled) for < 10 GiB
   uint64_t dflash2_dev1_phys_vram = 0;    // effective VRAM of explicit dflash2_device when not present in cards
   int dflash2_dev1_cc_major = 0;          // compute capability major of explicit dflash2_device when not in cards
-  int dflash2_device = -1;                // explicit VX_DFLASH2_DEVICE index, or -1 for target_device (terminal rank)
-  std::vector<int> dflash2_devices;       // optional comma-separated VX_DFLASH2_DEVICE pool
-  std::vector<int> dflash2_pool_devices;  // original un-pinned VX_DFLASH2_DEVICE pool (for secondary collision check)
+  int dflash2_device = -1;
+  std::vector<int> dflash2_devices;       // optional comma-separated VX_DFLASH2_DEVICE pool                // explicit VX_DFLASH2_DEVICE index, or -1 for target_device (terminal rank)
   uint64_t dflash2_bytes2 = 0;            // estimated 2nd DFlash2 engine VRAM on dflash2_device2 (0 = inactive)
   uint64_t dflash2_bytes2_128k = 0;       // cached secondary engine2 VRAM matching primary prefer_128k=true (cc >= 7)
   uint64_t dflash2_bytes2_64k = 0;        // cached secondary engine2 VRAM matching primary prefer_128k=false (cc >= 7)
@@ -150,6 +152,8 @@ struct StagePlan {
   // state (KV of its QSA layers + GDN state of its GDN layers, all slots at the planned context), expert cache = the rest
   uint64_t fixed = 0, dense = 0, state = 0, expert_vram = 0, expert_total = 0;
   uint64_t tree = 0, mtp = 0, workspace = 0;  // disjoint additional capacity before expert cache sizing
+  double expert_share = 0.0;                  // fraction of layer experts owned in TpEp/Peer (0 = Pipeline)
+  bool is_peer_tier = false;                  // true for secondary expert-only peer GPUs in ParallelMode::Peer
 };
 struct PlanOut {
   std::vector<StagePlan> stages;
@@ -158,6 +162,7 @@ struct PlanOut {
   bool fits = false;
   std::string why;            // when it does not fit
   std::optional<plan::StartupCandidate> startup;  // calculated whole-budget/property, never actual admission
+  arch::ClusterRouteSummary route_summary;        // independent per-stage optimal arch-pack routes & wire dtype
   std::string describe(const PlanIn& in) const;
 };
 
@@ -166,18 +171,16 @@ PlanIn plan_input(const gguf::ModelFiles& mf, const model::ModelBinding& mb, con
 // Existing host/CLI budgets -> existing classify/evaluate inputs. No subset enumeration or ranking here.
 void configure_startup_budget(PlanIn&, const gguf::ModelFiles&, const model::ModelBinding&,
                               const std::map<std::string, std::string>& options, const gpu::Config* base = nullptr);
-// Applies `/`-separated `--stage-expert-vram-gb` overrides (`>= 0` overrides per card; `< 0` inherits global cap).
-void apply_stage_expert_vram_caps(PlanIn& in, const std::string& stage_vram_slash_list);
 // The best split over the cards in this order (each card one stage, every card at least one layer; caps at NL stages if K > NL).
 PlanOut plan_split(const PlanIn& in, const std::vector<int>& order);
 // Replicated-dense + sharded-routed-expert TP+EP plan across `order` over layers [layer_begin, layer_end).
 PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int layer_begin, int layer_end,
                          bool is_first = true, bool is_last = true);
-// Replicated-dense + sharded-routed-expert TP+EP plan across `order` (all model layers per card, 1/K experts per card).
+// Replicated-dense + sharded-routed-expert TP+EP plan across `order` (all model layers per card, symmetric or asymmetric experts).
 PlanOut plan_tp_ep(const PlanIn& in, const std::vector<int>& order);
-
-// Return a per-rank TP+EP VRAM ledger for expert shortfalls and spare capacity.
-std::string describe_tp_ep_shortfall(const PlanIn& in, const PlanOut& p);
+// Basalt-inspired Primary + Peer Expert Tier plan across `order`: fastest/largest GPU holds Dense+KV+Head+DFlash2+hot experts;
+// secondary GPUs act as dedicated VRAM Expert Tiers with zero Dense/KV/Head duplication and zero-hit bypass.
+PlanOut plan_peer_expert_tier(const PlanIn& in, const std::vector<int>& order);
 // Extract disjoint NVLink islands (pairwise >= 50 GB/s bidirectional P2P cliques) from `pool`, sorted by size/VRAM desc.
 std::vector<std::vector<int>> find_nvlink_islands(const PlanIn& in, const std::vector<int>& pool);
 // Unified clique-aware auto planner comparing Single-Clique TP+EP, Multi-Island Dual-TP+EP, Clique-Aware Hybrid
@@ -192,30 +195,6 @@ std::vector<PlanOut> plan_candidates(const PlanIn& in, int keep);
 // Automatic stage subset and card order selection over candidate subsets (1-card full-residency, 2-card, ..., N-card).
 PlanOut select_auto_stage_plan(const PlanIn& in);
 std::vector<int> select_auto_stages(const PlanIn& in);
-
-// Merge CLI --opt-in / --disable overrides into a pipeline base selection without clobbering
-// pre-populated opt-ins (e.g. fast_preset or vx-prefill --single's pf_hi).
-inline void apply_pipeline_selection_opts(kern::Selection& sel, const std::map<std::string, std::string>& o) {
-  auto get = [&](const char* k, const std::string& d) {
-    const auto it = o.find(k);
-    return it == o.end() ? d : it->second;
-  };
-  if (o.count("opt-in") || o.count("disable")) {
-    kern::validate_selection_csv(get("opt-in", ""), o.count("opt-in") != 0,
-                                 get("disable", ""), o.count("disable") != 0);
-    if (o.count("opt-in")) {
-      const auto extra = kern::split_selection_csv(get("opt-in", ""), "--opt-in");
-      for (const auto& f : extra) {
-        if (!sel.has_opt_in(f)) sel.opt_in.push_back(f);
-      }
-    }
-    if (o.count("disable")) {
-      const std::string dis = get("disable", "");
-      sel.disable = (dis == "none") ? std::vector<std::string>{} : kern::split_selection_csv(dis, "--disable");
-    }
-  }
-  kern::validate_selection_options(sel);
-}
 
 // The CLI's pipeline options (src/cli/vx_gpu_cmd.cpp --stages ...) -> a pipeline configuration.
 // The S2 controller supplies its actual SpecConfig for MTP/Tree auto splitting. This only measures; preparation of

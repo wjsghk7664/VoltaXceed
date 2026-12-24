@@ -15,7 +15,7 @@ const GpuHooks* gpu_hooks();  // gpu_backend.cpp
 #endif
 
 int main(int argc, char** argv) {
-  vx::platform::Utf8CliGuard utf8_cli(argc, argv);
+  const auto utf8_cli = vx::platform::init_cli_utf8(argc, argv);
   if (argc < 2) {
     vx::serve::usage();
     return 1;

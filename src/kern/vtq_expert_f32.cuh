@@ -13,6 +13,7 @@ __global__ void __launch_bounds__(256, 3)
 vtq_expert_gate_up2_kernel(const exec::WindowHeader* hdr, const uint64_t* cell_ptr, int64_t slab_bytes,
                            const float* x, Dims d, float* hbuf) {
   constexpr int BB = quant::vtq::Traits<VTYPE>::kBlockBytes;
+  __shared__ quant::vtq::VtqSmemLut<VTYPE> sm_lut;
   __shared__ float sm_x[4][128];
   __shared__ uint8_t sm_w[8][4 * BB + 16];
 
@@ -21,6 +22,8 @@ vtq_expert_gate_up2_kernel(const exec::WindowHeader* hdr, const uint64_t* cell_p
   if (r >= hdr->n_rows || cell_ptr[cell] == 0) return;
 
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  quant::vtq::init_vtq_smem_lut<VTYPE>(sm_lut, tid, 256);
+  __syncthreads();
   const int bi = lane >> 2, q_sl = lane & 3;
   const int j = static_cast<int>(blockIdx.x) * 8 + warp;
   const bool valid = j < d.ff;
@@ -57,7 +60,7 @@ vtq_expert_gate_up2_kernel(const exec::WindowHeader* hdr, const uint64_t* cell_p
         const uint8_t* blk = sm_w[warp] + bi * BB;
         const float sc = quant::vtq::f16_to_f32(quant::vtq::rd_u16_le(blk));
         uint32_t mw[8];
-        quant::vtq::decode_slice_canonical<VTYPE>(blk + 2, q_sl, mw);
+        quant::vtq::decode_slice_canonical_smem<VTYPE>(blk + 2, q_sl, lane, sm_lut, mw);
 #pragma unroll
         for (int st = 0; st < 4; ++st) {
           const int col = (st < 2) ? (16 * q_sl + 8 * st) : (64 + 16 * q_sl + 8 * (st - 2));
@@ -89,6 +92,7 @@ __global__ void __launch_bounds__(256, 3)
 vtq_expert_down2_kernel(const exec::WindowHeader* hdr, const uint64_t* cell_ptr, int64_t gu_slab,
                         int64_t down_row, const float* h, Dims d, float* out) {
   constexpr int BB = quant::vtq::Traits<VTYPE>::kBlockBytes;
+  __shared__ quant::vtq::VtqSmemLut<VTYPE> sm_lut;
   __shared__ float sm_h[4][128];
   __shared__ uint8_t sm_w[8][4 * BB + 16];
 
@@ -97,6 +101,8 @@ vtq_expert_down2_kernel(const exec::WindowHeader* hdr, const uint64_t* cell_ptr,
   if (r >= hdr->n_rows || cell_ptr[cell] == 0) return;
 
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  quant::vtq::init_vtq_smem_lut<VTYPE>(sm_lut, tid, 256);
+  __syncthreads();
   const int bi = lane >> 2, q_sl = lane & 3;
   const int o = static_cast<int>(blockIdx.x) * 8 + warp;
   const bool valid = o < d.H;
@@ -128,7 +134,7 @@ vtq_expert_down2_kernel(const exec::WindowHeader* hdr, const uint64_t* cell_ptr,
       const uint8_t* blk = sm_w[warp] + bi * BB;
       const float sc = quant::vtq::f16_to_f32(quant::vtq::rd_u16_le(blk));
       uint32_t mw[8];
-      quant::vtq::decode_slice_canonical<VTYPE>(blk + 2, q_sl, mw);
+      quant::vtq::decode_slice_canonical_smem<VTYPE>(blk + 2, q_sl, lane, sm_lut, mw);
 #pragma unroll
       for (int st = 0; st < 4; ++st) {
         const int col = (st < 2) ? (16 * q_sl + 8 * st) : (64 + 16 * q_sl + 8 * (st - 2));

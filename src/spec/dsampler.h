@@ -737,8 +737,11 @@ VX_DS_HD void walk(X& x, int V, const WNode* nodes, const int32_t* cand, const V
         x.sync();
         cur.keep = keep;
         if (!(keep > 0)) {
-          out.flags |= kWalkError;
-          return;
+          // FP64 rounding when nc.token carried 100% of the remaining probability mass:
+          // accept c deterministically instead of failing the walk with kWalkError.
+          --cur.n_excl;
+          accepted = c;
+          break;
         }
       } else {
         if (cur.n_res >= kMaxRes) {

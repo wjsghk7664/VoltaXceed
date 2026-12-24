@@ -31,10 +31,9 @@ void launch_expert_down4_fused(int type, const exec::WindowHeader* hdr, const ui
 
 void launch_expert_gate_up2(int type, const exec::WindowHeader* hdr, const uint64_t* cell_ptr, int64_t slab,
                             const float* x, const Dims& d, float* h, int cells, cudaStream_t s,
-                            const lane::CanonBuf* canon = nullptr, bool fitq_sp = false);
+                            const lane::CanonBuf* canon = nullptr);
 void launch_expert_down2(int type, const exec::WindowHeader* hdr, const uint64_t* cell_ptr, int64_t gu_slab,
-                         int64_t down_row, const float* h, const Dims& d, float* out, int cells, cudaStream_t s,
-                         bool fitq_sp = false);
+                         int64_t down_row, const float* h, const Dims& d, float* out, int cells, cudaStream_t s);
 void launch_expert_gate_up_r4(int src_type, const exec::WindowHeader* hdr, const uint64_t* cell_ptr, int64_t mat_bytes,
                               int64_t codes_bytes, const float* x, const Dims& d, float* h, int cells, cudaStream_t s);
 

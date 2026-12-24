@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pull VoltaXceed quantized models and DMTP drafters from Hugging Face.
+"""Pull AmpereXceed quantized models and DMTP drafters from Hugging Face.
 
 Zero third-party dependencies (Python 3.8+ stdlib only). Supports curated presets
 (`vx pull --list`), arbitrary `owner/repo` Hugging Face repositories, parallel
@@ -13,6 +13,8 @@ import http.client
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -28,23 +30,23 @@ DEFAULT_REV = "main"
 PRESETS: Dict[str, Tuple[str, str]] = {
     "qwen4-4.2bpw": (
         "karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw",
-        "Qwen4-35B-A3B KO-tuned FITQ 4.2bpw (recommended 1x16G AVX2 offload / multi-V100)",
+        "Qwen4-35B-A3B KO-tuned FITQ 4.2bpw (recommended 12-40GB Ampere / multi-GPU)",
     ),
     "qwen4-4.5bpw": (
         "karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-4.5bpw",
-        "Qwen4-35B-A3B KO-tuned FITQ 4.5bpw (recommended 4x16G / 1x32G V100)",
+        "Qwen4-35B-A3B KO-tuned FITQ 4.5bpw (balanced 24-40GB / multi-GPU)",
     ),
     "qwen4-5.1bpw": (
         "karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-5.1bpw",
-        "Qwen4-35B-A3B KO-tuned FITQ 5.1bpw (high precision)",
+        "Qwen4-35B-A3B KO-tuned FITQ 5.1bpw (high precision 40-80GB A100 / multi-GPU)",
     ),
     "qwen4-3.4bpw": (
         "karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-3.4bpw",
-        "Qwen4-35B-A3B KO-tuned FITQ 3.4bpw (fast 2x16G / 4x16G V100)",
+        "Qwen4-35B-A3B KO-tuned FITQ 3.4bpw (fast 1x24GB / 2x12-16GB)",
     ),
     "qwen4-2.2bpw": (
         "karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-2.2bpw",
-        "Qwen4-35B-A3B KO-tuned FITQ 2.2bpw (fits single 16GB V100)",
+        "Qwen4-35B-A3B KO-tuned FITQ 2.2bpw (fits single 16GB GPU or 8-12GB offload)",
     ),
     "qwen4-vtq-5.1bpw": (
         "karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw",
@@ -88,15 +90,15 @@ PRESETS: Dict[str, Tuple[str, str]] = {
     ),
     "qwen4-dmtp-v4": (
         "karwin7664/Qwen4-35B-A3B-KO-DMTP-v4",
-        "Qwen4-35B-A3B KO-tuned Block-8 DMTP-v4 speculative drafter (770 MiB)",
+        "Qwen4-35B-A3B KO-tuned Block-8 DMTP-v4 speculative drafter (807 MB)",
     ),
     "flash-3.4bpw": (
         "karwin7664/VX-P6-Uncensored-FITQ-3.4bpw",
-        "Qwen3.8-Flash-Next FITQ 3.4bpw (recommended 4x16G / 64GB V100)",
+        "Qwen3.8-Flash-Next FITQ 3.4bpw (recommended 64GB CMP 170HX / 3x24GB)",
     ),
     "flash-4.2bpw": (
         "karwin7664/VX-P6-Uncensored-FITQ-4.2bpw",
-        "Qwen3.8-Flash-Next FITQ 4.2bpw (5x16G 80GB V100 Hybrid flagship)",
+        "Qwen3.8-Flash-Next FITQ 4.2bpw (80GB A100 / CMP 170HX flagship)",
     ),
     "flash-4.5bpw": (
         "karwin7664/VX-P6-Uncensored-FITQ-4.5bpw",
@@ -104,35 +106,35 @@ PRESETS: Dict[str, Tuple[str, str]] = {
     ),
     "flash-5.1bpw": (
         "karwin7664/VX-P6-Uncensored-FITQ-5.1bpw",
-        "Qwen3.8-Flash-Next FITQ 5.1bpw (flagship precision 6x16G / 3x32G V100)",
+        "Qwen3.8-Flash-Next FITQ 5.1bpw (flagship precision 2x80GB / 2x64GB)",
     ),
     "flash-vtq-5.1bpw": (
         "karwin7664/VX-P6-Uncensored-VTQ-5.1bpw",
-        "Qwen3.8-Flash-Next VTQ 5.1bpw (Volta Tensor Quant flagship, 6x16G / 3x32G V100)",
+        "Qwen3.8-Flash-Next VTQ 5.1bpw (Volta/Blackwell Tensor Quant flagship precision)",
     ),
     "flash-vtq-4.5bpw": (
         "karwin7664/VX-P6-Uncensored-VTQ-4.5bpw",
-        "Qwen3.8-Flash-Next VTQ 4.5bpw (high precision 80-96GB, 5-6x16G / 3x32G V100)",
+        "Qwen3.8-Flash-Next VTQ 4.5bpw (high precision 80-96GB)",
     ),
     "flash-vtq-4.2bpw": (
         "karwin7664/VX-P6-Uncensored-VTQ-4.2bpw",
-        "Qwen3.8-Flash-Next VTQ 4.2bpw (80GB Hybrid flagship, 5x16G / 3x32G V100)",
+        "Qwen3.8-Flash-Next VTQ 4.2bpw (4-bit Tensor Quant flagship)",
     ),
     "flash-vtq-3.7bpw": (
         "karwin7664/VX-P6-Uncensored-VTQ-3.7bpw",
-        "Qwen3.8-Flash-Next VTQ 3.7bpw (balanced 64-80GB, 4-5x16G / 3x32G V100)",
+        "Qwen3.8-Flash-Next VTQ 3.7bpw (balanced quality/VRAM)",
     ),
     "flash-vtq-3.4bpw": (
         "karwin7664/VX-P6-Uncensored-VTQ-3.4bpw",
-        "Qwen3.8-Flash-Next VTQ 3.4bpw (recommended 64GB flagship, 4x16G / 2x32G V100)",
+        "Qwen3.8-Flash-Next VTQ 3.4bpw (recommended 4x16G / 2x32G)",
     ),
     "flash-vtq-2.8bpw": (
         "karwin7664/VX-P6-Uncensored-VTQ-2.8bpw",
-        "Qwen3.8-Flash-Next VTQ 2.8bpw (compact 64GB, 4x16G / 2x32G V100)",
+        "Qwen3.8-Flash-Next VTQ 2.8bpw (compact multi-GPU)",
     ),
     "flash-vtq-2.2bpw": (
         "karwin7664/VX-P6-Uncensored-VTQ-2.2bpw",
-        "Qwen3.8-Flash-Next VTQ 2.2bpw (48GB all-VRAM 3x16G / 2x16G+RAM offload)",
+        "Qwen3.8-Flash-Next VTQ 2.2bpw (ultra-compact)",
     ),
     "flash-nl3": (
         "karwin7664/VX-P6-Uncensored-NL3-CNY256",
@@ -149,6 +151,10 @@ PRESETS: Dict[str, Tuple[str, str]] = {
     "flash-dmtp": (
         "karwin7664/vx-p6-ko-dmtp",
         "Qwen3.8-Flash-Next Block-8 T1-conditioned DMTP drafter (1.23 GB)",
+    ),
+    "gemma4-26b-dflash": (
+        "z-lab/gemma-4-26B-A4B-it-DFlash",
+        "Gemma 4 26B-A4B Block-16 DFlash drafter (5L, shares target emb/lm_head)",
     ),
 }
 
@@ -358,7 +364,7 @@ def resolve_token(base_url: str, no_hf_token: bool) -> Tuple[Optional[str], bool
 def http_open(url: str, token: Optional[str], allow_mirror_token: bool,
               start_byte: Optional[int] = None, retries: int = 6):
     validate_url(url, "request URL")
-    headers = {"User-Agent": "voltaxceed-pull/1.0"}
+    headers = {"User-Agent": "amperexceed-pull/1.0"}
     if token and (is_official_hf_origin(url) or allow_mirror_token):
         headers["Authorization"] = f"Bearer {token}"
     if start_byte is not None and start_byte > 0:
@@ -656,14 +662,71 @@ def verify_local_dir(out_dir: Path) -> int:
     return 0 if bad == 0 else 1
 
 
+def detect_local_gpus() -> List[Tuple[str, float]]:
+    """Best-effort zero-dependency GPU VRAM probe via nvidia-smi."""
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return []
+    try:
+        r = subprocess.run(
+            [smi, "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if r.returncode != 0:
+            return []
+        out: List[Tuple[str, float]] = []
+        for line in r.stdout.splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) >= 2:
+                try:
+                    mib = float(parts[1])
+                    out.append((parts[0], mib / 1024.0))
+                except ValueError:
+                    pass
+        return out
+    except Exception:
+        return []
+
+
+def print_gpu_recommendations() -> None:
+    gpus = detect_local_gpus()
+    if gpus:
+        n = len(gpus)
+        total_gb = sum(v for _, v in gpus)
+        min_gb = min(v for _, v in gpus)
+        names = ", ".join(f"{nm} ({gb:.0f} GB)" for nm, gb in gpus)
+        print(f"Detected GPU(s): {names}")
+        if total_gb >= 60.0:
+            rec = "flash-4.2bpw + flash-dflash2  OR  qwen4-5.1bpw + qwen4-dflash2-b16"
+        elif total_gb >= 36.0:
+            rec = "qwen4-5.1bpw + qwen4-dflash2-b16  OR  flash-3.4bpw + flash-dflash2"
+        elif n >= 2 and total_gb >= 20.0:
+            rec = "qwen4-4.2bpw (auto dual-GPU TP+EP) + qwen4-dflash2-b16  (or Gemma 4 26B-A4B Q4 + gemma4-26b-dflash)"
+        elif min_gb >= 20.0:
+            rec = "qwen4-4.2bpw (or qwen4-3.4bpw for 100% VRAM) + qwen4-dflash2-b16  (or Gemma 4 26B-A4B Q4 + gemma4-26b-dflash)"
+        elif min_gb >= 14.0:
+            rec = "qwen4-2.2bpw (100% VRAM) or qwen4-4.2bpw (offload) + qwen4-dflash2-b16"
+        elif min_gb >= 10.0:
+            rec = "qwen4-4.2bpw (Native MTP built-in; add qwen4-dflash2-b16 for code/structured)  OR  Gemma 4 26B-A4B Q4 + gemma4-26b-dflash"
+        else:
+            rec = "Gemma 4 26B-A4B Q4/IQ4_XS (low dense footprint) + gemma4-26b-dflash  OR  qwen4-2.2bpw / qwen4-4.2bpw (8 GB offload, 1x8K OOB)"
+        print(f"Recommended for your GPU: {rec}\n")
+
+
 def print_presets() -> None:
-    print("Curated VoltaXceed presets (use `vx pull <preset>` or `vx pull <owner/repo>`):")
+    print_gpu_recommendations()
+    print("Curated AmpereXceed presets (use `vx pull <preset>` or `vx pull <owner/repo>`):")
     for key, (repo, desc) in PRESETS.items():
-        print(f"  {key:<17} -> {repo:<45}  {desc}")
+        print(f"  {key:<18} -> {repo:<45}  {desc}")
+    print("\nNote: For standard Gemma 4 26B-A4B GGUFs (e.g., unsloth/gemma-4-26B-A4B-it-GGUF),")
+    print("      download a single quant file (IQ4_XS / Q4_K_M / Q8_0) and pair with `vx pull gemma4-26b-dflash`.")
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="Pull VoltaXceed GGUF models and DMTP drafters from Hugging Face.")
+    ap = argparse.ArgumentParser(description="Pull AmpereXceed GGUF models and DMTP drafters from Hugging Face.")
     ap.add_argument("target", nargs="?", help="Preset name (see --list) or Hugging Face owner/repo")
     ap.add_argument("--list", action="store_true", help="List curated model and drafter presets")
     ap.add_argument("--dir", dest="out_dir", default=None, help="Output directory (default: ./models/<repo-name>)")
@@ -745,7 +808,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     if ggufs:
         print(f"Next: vx serve {ggufs[0]}")
     elif (out_dir / "config.json").is_file():
-        print(f"Next: VX_DFLASH2_MODEL={out_dir} vx serve <model.gguf>")
+        is_g4_df = ("gemma-4" in repo.lower()) or ("gemma4" in repo.lower())
+        if not is_g4_df:
+            try:
+                cfg_j = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
+                is_g4_df = (cfg_j.get("num_target_layers") == 30 and cfg_j.get("hidden_size") == 2816)
+            except Exception:
+                pass
+        if is_g4_df:
+            print(f"Next: vx serve <gemma4-26b-a4b.gguf> --drafter {out_dir}")
+            print(f"  (or set VX_G4_DFLASH={out_dir})")
+        else:
+            print(f"Next: VX_DFLASH2_MODEL={out_dir} vx serve <model.gguf>")
     return 0
 
 

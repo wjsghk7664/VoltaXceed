@@ -1,5 +1,5 @@
 #pragma once
-// Volta sm_70 CUDA kernel launchers for Mistral 5 / NemoChonk (src/mistral5/mistral5_kernels.cu).
+// Ampere sm_80/sm_86 native CUDA kernel launchers for Mistral 5 / NemoChonk (src/mistral5/mistral5_kernels.cu).
 // Compiled in its own translation unit to keep mistral5_engine.cu fast to compile and clean.
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -7,12 +7,11 @@
 #include <cstdint>
 
 #include "core/kv_mode.h"
-#include "kern/vtq_common.cuh"
-#include "prefill/tpep_cublas_policy.h"
+#include "kern/fitq_common.cuh"
 
 namespace vx::mistral5::kern {
 
-using VtqAct128 = vx::kern::vtq_k::VtqAct128;
+using FitqAct128 = vx::kern::fitq_k::FitqAct128;
 
 // Per-device dynamic cuBLAS state (loaded via vx::gpu::dlopen_cublas, zero link-time dependency).
 struct CublasCtx {
@@ -20,24 +19,23 @@ struct CublasCtx {
   bool tried = false;
   bool usable = false;
   void* handle = nullptr;
-  vx::gpu::CublasStreamBindState<cudaStream_t> ws_bind;
+  void* ws = nullptr;
   __half* w_f16 = nullptr;
-  size_t w_cap = 0;  // in __half elements
+  size_t w_cap = 0;  // in 16-bit elements
   __half* x_f16 = nullptr;
-  size_t x_cap = 0;  // in __half elements
+  size_t x_cap = 0;  // in 16-bit elements (reused as __half or __nv_bfloat16)
 };
 
 void cublas_init(CublasCtx& ctx, int dev, cudaStream_t s);
 void cublas_destroy(CublasCtx& ctx);
 
-// Internal runtime-only 16B-aligned coalesced split-Q8_0 layout (0 B extra VRAM, bit-exact weights):
-// 272-byte super-blocks of 256 elements = [256B int8 qs][16B 8xfp16 d].
-constexpr uint32_t kM5TypeQ8S = 1008u;
+// ---- Dense Linear Projections (Q8_0, BF16, F16, F32 + all universal GGML quants) ----
+// Single source of truth for all GGML weight types natively supported by Mistral 5 CUDA linear & MoE kernels.
+bool is_supported_m5_ggml_type(uint32_t w_type);
 
-// ---- Dense Linear Projections (Q8S, Q8_0, BF16, F16, F32) ----
 // Computes Y [R, M] = X [R, K] @ W^T [K, M] (optional + Y if add_to_y).
-// Uses Volta 892 GB/s coalesced Q8S FP32-act GEMV (R < 16), M-tiled dequant-to-FP16 + cuBLAS HMMA
-// Tensor Core GEMM (R >= 16), and exact FP32 dequant GEMV when exact_mode == true.
+// Uses Ampere dp4a Q8_0 / vectorized Split-K float GEMV (R < 16), native cuBLAS FP16 / BF16 / F32 Tensor Core GEMM
+// (R >= 16), and exact FP32 dequant GEMV when exact_mode == true.
 // When det_mode == true (reproducible/exact), cuBLAS and R-dependent Split-K are bypassed so per-row
 // FP32 accumulation order is bit-identical across all batch sizes R.
 // `q8_x_scratch` must hold at least R * (K / 32) * 36 bytes when type == Q8_0 && !exact_mode && (det_mode || R < 16).
@@ -46,35 +44,21 @@ void launch_m5_linear(CublasCtx* cb, uint32_t w_type, const void* W, const float
                       bool det_mode, void* q8_x_scratch, cudaStream_t s);
 
 // Dual-output linear projection: writes rows [0, split_m) -> Y1 (stride ld_y1) and [split_m, M) -> Y2 (stride ld_y2).
-// Used to fuse GDP (qkv + attn_gate) and (ssm_alpha + ssm_beta) into single HBM passes!
+// Fuses GDP (qkv + attn_gate) and (ssm_alpha + ssm_beta) into a single HBM pass for Q8_0 / BF16 / F16 / F32!
 void launch_m5_linear_split2(CublasCtx* cb, uint32_t w_type, const void* W, const float* X,
                              float* Y1, int ld_y1, float* Y2, int ld_y2,
                              int R, int split_m, int M, int K, int ld_x,
                              bool exact_mode, bool det_mode, void* q8_x_scratch, cudaStream_t s);
 
-// Runtime LoRA GPU delta (`y += (alpha_scale * d_scales[adapter_idx]) * B @ (A @ x)`), CUDA-Graph safe.
-struct M5LoraBinding {
-  const float* a = nullptr;  // [rank, in_dim] row-major on GPU
-  const float* b = nullptr;  // [out_dim, rank] row-major on GPU
-  int rank = 0;
-  int in_dim = 0;
-  int out_dim = 0;
-  int adapter_idx = 0;
-  float alpha_scale = 1.0f;
-};
-void launch_m5_lora_add(const M5LoraBinding& bind, const float* x, int ldx,
-                        float* y, int ldy, int R, float* tmp_buf,
-                        const float* d_scales, cudaStream_t s);
-
-// Fused vocab-sharded Q8S LM head + 2-stage Argmax (ZERO global d_logits write/read when !want_logits!).
+// Fused vocab-sharded Q8_0 LM head + 2-stage Argmax (ZERO global d_logits write/read when !want_logits!).
 // Optional `mask_words` ([R, mask_stride_words], bit (v0+row) == 1 => allowed) skips masked weight rows completely!
 // `blk_val_scratch` and `blk_idx_scratch` hold at least R * 1024 floats / int32s (used for block reduction).
-// Returns true if handled natively (w_type == kM5TypeQ8S && R <= 16); caller falls back to linear+argmax otherwise.
-bool launch_m5_lm_head_q8s_argmax(const void* W, const float* X, int R, int V_local, int v0, int K,
-                                  float* blk_val_scratch, int32_t* blk_idx_scratch,
-                                  float* max_val_out, int32_t* argmax_out, cudaStream_t s,
-                                  const uint32_t* mask_words = nullptr, int mask_stride_words = 0,
-                                  float* blk_zsum_scratch = nullptr, float* zsum_out = nullptr);
+// Returns true if handled natively (w_type == Q8_0 && R <= 16 && (K & 31) == 0); caller falls back otherwise.
+bool launch_m5_lm_head_q8_0_argmax(const void* W, const float* X, int R, int V_local, int v0, int K,
+                                   bool exact_mode, void* q8_x_scratch,
+                                   float* blk_val_scratch, int32_t* blk_idx_scratch,
+                                   float* max_val_out, int32_t* argmax_out, cudaStream_t s,
+                                   const uint32_t* mask_words = nullptr, int mask_stride_words = 0);
 
 // ---- Wide Residual & Normalization ----
 void launch_m5_init_streams(const float* emb, float* streams, int R, int D, cudaStream_t s);
@@ -111,41 +95,45 @@ void launch_m5_rmsnorm_concat2(const float* a, const float* nw_a, const float* b
 void launch_m5_layernorm(const float* x, const float* w, const float* b, float eps, float* out,
                          int R, int D, cudaStream_t s);
 void launch_m5_clamped_relu2_inplace(float* x, int64_t n, float clamp_c, cudaStream_t s);
+void launch_m5_clamped_relu2_counted(float* h, int n_cells_max, int K, float clamp_c, cudaStream_t s,
+                                     const int* d_counts = nullptr);
 void launch_m5_add2(float* dst, const float* a, const float* b, const float* c_opt, int64_t n,
                     cudaStream_t s);
+void launch_m5_add_inplace(float* dst, const float* src, int64_t n, cudaStream_t s, bool src_coherent = false);
 
 // ---- GDP (Gated Delta Product, H_l local heads, P=3, Dk=128, Dv=64, conv_K=4) ----
-// Single-token batched decode conv1d+SiLU: updates conv_state[slot] in place.
+// Compact verify state-replay record per (chain, step, gdp_l, head): k_norm[3*128] + v[3*64] + dec + beta[3] = 580 floats.
+constexpr int kGdpReplayFloats = 580;
+
 void launch_m5_gdp_conv_decode(const float* qkv_in, const float* conv_w, float* conv_state_pool,
                                const int32_t* slot_ids, int n_gdp_layers, int gdp_l,
                                int R, int conv_C, float* qkv_out, cudaStream_t s);
-// Speculative chain verify conv1d+SiLU: reads committed conv_state[slot], writes conv_ver[ci, t]
-// without modifying conv_state[slot].
 void launch_m5_gdp_conv_verify(const float* qkv_in, const float* conv_w,
-                               const float* conv_state_pool, float* conv_ver_pool,
+                               const float* conv_state_pool, float* qkv_ver_pool,
                                const int32_t* chain_slots, const int32_t* chain_offs,
                                const int32_t* chain_lens, int n_chains, int max_chain_len,
                                int n_gdp_layers, int gdp_l, int conv_C, float* qkv_out,
                                cudaStream_t s);
-// Prefill conv1d+SiLU for one slot of T tokens: updates conv_state[slot] to end of T tokens.
+void launch_m5_gdp_conv_commit(float* conv_state_pool, const float* qkv_ver_pool,
+                               int slot, int ci, int n_acc, int max_chain_len,
+                               int n_gdp_layers, int conv_C, cudaStream_t s);
 void launch_m5_gdp_conv_prefill(const float* qkv_in, const float* conv_w, float* conv_state_slot,
                                 int T, int conv_C, float* qkv_out, cudaStream_t s);
 
-// Fused register-resident GDP recurrence + Mamba2 gated per-head RMSNorm (gate BEFORE norm):
-// Handles normal decode (chain_len=1, write_live=true), speculative chain verify (chain_len=1..4,
-// write_live=false, S_ver_pool != nullptr), and exact-mode sequential prefill (1 chain of length T).
 void launch_m5_gdp_chain_fused(const float* qkv_conv, const float* z_in,
                                const float* a_in, const float* b_in,
                                const float* ssm_a, const float* dt_bias, const float* ssm_norm,
                                float rms_eps, float decay_min, int H_l,
-                               float* S_live_pool, float* S_ver_pool,
+                               float* S_live_pool, float* ver_replay_pool,
                                const int32_t* chain_slots, const int32_t* chain_offs,
                                const int32_t* chain_lens, int n_chains, int max_chain_len,
                                int n_gdp_layers, int gdp_l, bool write_live,
                                float* u_out, cudaStream_t s, int R_total = 0);
+void launch_m5_gdp_commit_replay(float* S_live_pool, const float* ver_replay_pool,
+                                 int slot, int ci, int n_acc, int max_chain_len,
+                                 int n_gdp_layers, int H_l, cudaStream_t s);
 
-// Fast Volta chunked parallel WY prefill for GDP (M=16 tokens, C=48 substeps, exact FP32 state S).
-// Workspace needs at least ceil(T/16) * H_l * 18208 floats.
+// Native Ampere sm_80+ mma.m16n8k16.f32.f16 chunked parallel WY prefill for GDP (M=16, C=48, exact FP32 S).
 size_t m5_gdp_wy_workspace_floats(int T, int H_l);
 void launch_m5_gdp_prefill_wy(const float* qkv_conv, const float* z_in,
                               const float* a_in, const float* b_in,
@@ -154,16 +142,15 @@ void launch_m5_gdp_prefill_wy(const float* qkv_conv, const float* z_in,
                               float* S_live_slot, float* workspace, float* u_out, cudaStream_t s);
 
 // ---- Sparse MQA (16Q / 1KV, D=256, NoPE) + DSA Indexer (4H x 128D, topk=2048) ----
-// Supports KvMode::F16, KvMode::F32, KvMode::Int8 (per-64-elem FP16 scale), and KvMode::K16V8.
+// Supports all 7 AmpereXceed KvModes (F16, K32V16, F32, Int8, Q4, K16V8, K8V4);
+// `kv_k_scale_pool`/`kv_v_scale_pool` hold per-64 FP16 (Int8) or per-16 E4M3 (Q4) scales (nullptr when unused).
 void launch_m5_kv_append(const float* k_in, const float* v_in, const float* k_idx_in,
                          void* kv_k_pool, void* kv_v_pool, void* idx_k_pool,
-                         __half* kv_k_scale_pool, __half* kv_v_scale_pool,
                          const int32_t* slot_ids, const int32_t* pos_ids,
                          int R, int max_ctx, int n_kv_layers, int kv_l,
-                         KvMode kv_mode, cudaStream_t s);
+                         KvMode kv_mode, cudaStream_t s,
+                         void* kv_k_scale_pool = nullptr, void* kv_v_scale_pool = nullptr);
 
-// Computes DSA scores and selects exact top-k positions for rows with pos + 1 > topk.
-// `scores_scratch` holds R * max_ctx floats; `idx_out` holds R * topk int32s.
 void launch_m5_dsa_topk(const float* q_idx, const float* w_idx, const void* idx_k_pool,
                         const int32_t* slot_ids, const int32_t* pos_ids,
                         int R, int max_ctx, int n_kv_layers, int kv_l,
@@ -171,35 +158,38 @@ void launch_m5_dsa_topk(const float* q_idx, const float* w_idx, const void* idx_
                         float* scores_scratch, int32_t* idx_out, cudaStream_t s,
                         bool det_mode = false, bool single_slot_prefill = false, int max_kv_len = 0);
 
-// Split-KV FlashDecoding for MQA (decode/verify, R <= 64).
-// `split_scratch` holds R * max_splits * Q_l * (256 + 2) floats.
-// `fixed_splits > 0` forces a fixed split count (for CUDA-Graph capture!).
 void launch_m5_mqa_decode(const float* q_in, const void* kv_k_pool, const void* kv_v_pool,
-                          const __half* kv_k_scale_pool, const __half* kv_v_scale_pool,
                           const int32_t* slot_ids, const int32_t* pos_ids,
                           const int32_t* sparse_idx, int topk,
                           int R, int Q_l, int max_ctx, int n_kv_layers, int kv_l,
                           int max_kv_len, KvMode kv_mode,
                           float* split_scratch, float* attn_out, cudaStream_t s,
-                          int fixed_splits = 0);
+                          int fixed_splits = 0,
+                          const void* kv_k_scale_pool = nullptr, const void* kv_v_scale_pool = nullptr,
+                          size_t split_scratch_slots = 0);
 
-// Prefill MQA FlashAttention for 1 slot of T tokens starting at pos0.
 void launch_m5_mqa_prefill(const float* q_in, const void* kv_k_slot, const void* kv_v_slot,
-                           const __half* kv_k_scale_slot, const __half* kv_v_scale_slot,
                            const int32_t* sparse_idx, int topk,
                            int T, int pos0, int Q_l, KvMode kv_mode,
-                           float* attn_out, cudaStream_t s);
+                           float* attn_out, cudaStream_t s,
+                           const void* kv_k_scale_slot = nullptr, const void* kv_v_scale_slot = nullptr);
 
-// ---- MoE Routing, VTQ Grouped Projection Wrappers, and Combine ----
+// ---- MoE Routing, FITQ-128 & Standard GGUF Grouped Projection Wrappers, and Combine ----
 void launch_m5_router_topk(const float* router_logits, const float* exp_bias,
                            int R, int n_exp, int K_top, bool bias_in_logits,
                            bool weights_norm, float routed_scale,
                            int32_t* top_ids, float* top_w, cudaStream_t s);
 
-// 100% GPU-side resident expert bucketing (ZERO host sync, ZERO H2D copies, CUDA-Graph safe!).
-// Writes d_counts[0] = ng, d_counts[1] = n_cells, plus ptrs_up/down, starts, cell_row, cell_w.
-// Optional ragged tables (`d_exp_ff_loc`, `d_vram_up_off`, `d_vram_dn_off`) skip dead experts (ff <= 0)
-// and populate `d_g_ff` / `d_cell_nb` on-device.
+// Zero-copy mapped pinned GPU->CPU handoff kernels (CUDA-Graph capturable via monotonic device seq counter).
+void launch_m5_publish_router_mapped(const int32_t* d_top_ids, const float* d_top_w,
+                                     int32_t* dst_mapped_ids, float* dst_mapped_w,
+                                     uint32_t* d_seq_counter, uint32_t* dst_mapped_flag,
+                                     int count, cudaStream_t s);
+void launch_m5_publish_z_a8_mapped(const int8_t* d_z_i8, const float* d_z_scale, const int32_t* d_z_sum,
+                                   int8_t* dst_mapped_i8, float* dst_mapped_scale, int32_t* dst_mapped_sum,
+                                   uint32_t* d_seq_counter, uint32_t* dst_mapped_flag,
+                                   int R, int D_lat, cudaStream_t s);
+
 void launch_m5_moe_bucket_resident(const int32_t* top_ids, const float* top_w,
                                    int R, int K_top, int e0, int E_l,
                                    const uint8_t* d_up_slab, size_t up_exp_bytes,
@@ -207,14 +197,11 @@ void launch_m5_moe_bucket_resident(const int32_t* top_ids, const float* top_w,
                                    uint64_t* d_ptrs_up, uint64_t* d_ptrs_down,
                                    int32_t* d_starts, int32_t* d_cell_row, float* d_cell_w,
                                    int32_t* d_counts, cudaStream_t s,
+                                   const uint64_t* d_up_off_loc = nullptr,
+                                   const uint64_t* d_dn_off_loc = nullptr,
                                    const int32_t* d_exp_ff_loc = nullptr,
-                                   const uint64_t* d_vram_up_off = nullptr,
-                                   const uint64_t* d_vram_dn_off = nullptr,
-                                   int32_t* d_g_ff = nullptr,
-                                   int32_t* d_cell_nb = nullptr);
+                                   int32_t* d_exp_ff_active = nullptr);
 
-// Fused Router Top-K + 100% GPU-side resident expert bucketing + zeroing d_ar_buf[0..R*D_lat)!
-// Eliminates 28 bucket launches + 28 cudaMemsetAsync + keeps 512 router scores in registers!
 void launch_m5_router_topk_bucket_resident(const float* router_logits, const float* exp_bias,
                                            int R, int n_exp, int K_top, bool bias_in_logits,
                                            bool weights_norm, float routed_scale,
@@ -225,62 +212,47 @@ void launch_m5_router_topk_bucket_resident(const float* router_logits, const flo
                                            uint64_t* d_ptrs_up, uint64_t* d_ptrs_down,
                                            int32_t* d_starts, int32_t* d_cell_row, float* d_cell_w,
                                            int32_t* d_counts, float* d_ar_buf_zero, cudaStream_t s,
+                                           const uint64_t* d_up_off_loc = nullptr,
+                                           const uint64_t* d_dn_off_loc = nullptr,
                                            const int32_t* d_exp_ff_loc = nullptr,
-                                           const uint64_t* d_vram_up_off = nullptr,
-                                           const uint64_t* d_vram_dn_off = nullptr,
-                                           int32_t* d_g_ff = nullptr,
-                                           int32_t* d_cell_nb = nullptr);
+                                           int32_t* d_exp_ff_active = nullptr);
 
-void launch_m5_moe_vtq_quant_act(const float* x, VtqAct128* dst, int n_rows, int K, cudaStream_t s);
-void launch_m5_moe_vtq_relu2_quant_act(const float* h, VtqAct128* dst, int n_cells, int K,
-                                       float clamp_c, cudaStream_t s, const int* d_counts = nullptr,
-                                       const int32_t* cell_nb = nullptr);
-void launch_m5_moe_vtq_rot_f32(const float* x, float* dst_qp, int n_rows, int K,
-                               bool apply_relu2, float clamp_c, cudaStream_t s,
-                               const int* d_counts = nullptr, const int32_t* cell_nb = nullptr);
-void launch_m5_moe_vtq_rot_f16(const float* x, __half* dst_qp_f16, int n_rows, int K,
-                               bool apply_relu2, float clamp_c, cudaStream_t s,
-                               const int* d_counts = nullptr, const int32_t* cell_nb = nullptr);
-void launch_m5_moe_vtq_up(int vtype, int ng_max, int K, int M, bool exact_mode,
+void launch_m5_moe_fitq_quant_act(const float* x, FitqAct128* dst, int n_rows, int K, cudaStream_t s);
+void launch_m5_moe_fitq_relu2_quant_act(const float* h, FitqAct128* dst, int n_cells, int K,
+                                        float clamp_c, cudaStream_t s, const int* d_counts = nullptr);
+void launch_m5_moe_fitq_rot_f32(const float* x, float* dst_rot, int n_rows, int K,
+                                bool apply_relu2, float clamp_c, cudaStream_t s,
+                                const int* d_counts = nullptr);
+void launch_m5_moe_fitq_up(int ftype, int ng_max, int K, int M, bool exact_mode,
+                           const uint64_t* ptr_up, const int* starts, const int* cell_row,
+                           const void* act_in, float* h_out, cudaStream_t s,
+                           const int* d_counts = nullptr, bool decode_fast = false);
+void launch_m5_moe_fitq_down(int ftype, int ng_max, int K, int M, bool exact_mode, bool atomic_out,
+                             const uint64_t* ptr_down, const int* starts,
+                             const int* cell_row, const float* cell_w,
+                             const void* act_in, float* z_out, cudaStream_t s,
+                             const int* d_counts = nullptr, bool decode_fast = false);
+
+// Standard GGUF (Q8_0, BF16, F16, F32) grouped routed-expert kernels (no FWHT rotation).
+void launch_m5_moe_q8_quant_act(const float* x, void* dst_q8, int n_rows_max, int K,
+                                bool apply_relu2, float clamp_c, cudaStream_t s,
+                                const int* d_counts = nullptr);
+void launch_m5_moe_std_up(uint32_t w_type, int ng_max, int K, int M, bool exact_mode,
                           const uint64_t* ptr_up, const int* starts, const int* cell_row,
-                          const void* act_in, float* h_out, cudaStream_t s,
-                          const int* d_counts = nullptr, bool decode_fast = false,
-                          const int32_t* g_ff = nullptr);
-void launch_m5_moe_vtq_down(int vtype, int ng_max, int K, int M, bool exact_mode, bool atomic_out,
+                          const float* x_f32, const void* x_q8, float* h_out, cudaStream_t s,
+                          const int* d_counts = nullptr,
+                          const int* exp_ff_opt = nullptr, int h_stride = 0, int R_hint = 1);
+void launch_m5_moe_std_down(uint32_t w_type, int ng_max, int K, int M, bool exact_mode, bool atomic_out,
                             const uint64_t* ptr_down, const int* starts,
                             const int* cell_row, const float* cell_w,
-                            const void* act_in, float* z_out, cudaStream_t s,
-                            const int* d_counts = nullptr, bool decode_fast = false,
-                            const int32_t* g_ff = nullptr);
-void launch_m5_moe_vtq_up_f16(int vtype, int ng_max, int K, int M,
-                              const uint64_t* ptr_up, const int* starts, const int* cell_row,
-                              const __half* act_f16, float* h_out, cudaStream_t s,
-                              const int* d_counts = nullptr, const int32_t* g_ff = nullptr);
-void launch_m5_moe_vtq_down_f16(int vtype, int ng_max, int K, int M, bool atomic_out,
-                                const uint64_t* ptr_down, const int* starts,
-                                const int* cell_row, const float* cell_w,
-                                const __half* act_f16, float* z_out, cudaStream_t s,
-                                const int* d_counts = nullptr, const int32_t* g_ff = nullptr);
+                            const float* h_f32, const void* h_q8, float* z_out, cudaStream_t s,
+                            const int* d_counts = nullptr,
+                            const int* exp_ff_opt = nullptr, int h_stride = 0, int R_hint = 1);
+
 void launch_m5_moe_reduce_cells(const float* cell_out, const int* cell_row, int n_cells,
                                 int R, int D_lat, float* z_out, cudaStream_t s,
-                                const int* d_counts = nullptr);
-void launch_m5_moe_vtq_swizzle_raw_to_qp(int vtype, const uint8_t* d_raw, uint8_t* d_qp,
-                                         int M, int K, cudaStream_t s);
-void launch_m5_add_inplace(float* dst, const float* src, int64_t n, cudaStream_t s);
-void launch_m5_add_f16_inplace(float* dst, const __half* src, int64_t n, cudaStream_t s);
-
-// Zero-fence CUDA-Graph Direct-PUSH ring for Asymmetric TP4-NVLink + EP5-Asym (PCIe GPU 0 MoE Co-Processor):
-// Pushes [top_ids | top_w | VtqAct128] from NVLink lead -> PCIe aux (~7.5 KB for R=4) and returns z_out (~24 KB FP32 / 12 KB BF16)!
-void launch_m5_ep_aux_push_in(uint2* dst_ring, const uint32_t* d_epoch, int sync_id, size_t slot_stride,
-                              const int32_t* top_ids, const float* top_w, const void* z_xq,
-                              int n_cells, int n_xq_u32, cudaStream_t s);
-void launch_m5_ep_aux_recv_in(const uint2* src_ring, bool is_host_ring, const uint32_t* d_epoch, int sync_id,
-                              size_t slot_stride, int32_t* top_ids, float* top_w, void* z_xq,
-                              int n_cells, int n_xq_u32, float* ar_buf_zero, int n_ar_zero, cudaStream_t s);
-void launch_m5_ep_aux_push_out(uint2* dst_ring, const uint32_t* d_epoch, int sync_id, size_t slot_stride,
-                               const float* z_out, int n_elems, bool pack_bf16, cudaStream_t s);
-void launch_m5_ep_aux_recv_add(const uint2* src_ring, bool is_host_ring, const uint32_t* d_epoch, int sync_id,
-                               size_t slot_stride, float* dst_ar_buf, int n_elems, bool pack_bf16, cudaStream_t s);
+                                const int* d_counts = nullptr, const int* cell_order = nullptr,
+                                const float* host_cell_out = nullptr, int host_cell_base = 0);
 
 // ---- Multi-GPU Zero-Fence LL8 Direct-PUSH & P2P AllReduce + Row Gather/Scatter ----
 struct PeerPtrs8 {
@@ -289,52 +261,69 @@ struct PeerPtrs8 {
 
 struct Ll8Peers8 {
   uint2* ptr[8] = {};
-  int n_bridge = 0;         // > 0 => Warp-striped Hierarchical NVLink-Bridge LL8 (4x-8x less PCIe traffic!)
-  uint8_t bridges[8] = {};  // Rank indices forming the NVLink bridge clique
 };
 
-// Increments *d_epoch by 1 (CUDA-Graph-safe monotonic LL8 barrier epoch).
 void launch_m5_bump_epoch(uint32_t* d_epoch, cudaStream_t s);
 
-// Zero-fence LL8 Direct-PUSH AllReduce (NVLink P2P, Striped Hierarchical NVLink+PCIe, or Mapped Host-RAM ring).
-// pack_mode: 0 = exact FP32, 1 = FP16 pair, 2 = warp-scaled INT16 Q16, 3 = BF16 pair (FP32 exponent, zero overflow!).
 void launch_m5_ll8_allreduce(Ll8Peers8 peers, int rank, int world, bool is_host_ring,
                              const uint32_t* d_epoch, int sync_id, size_t ll8_stride,
-                             float* ar_buf, int64_t n, cudaStream_t s, int pack_mode = 0);
+                             float* ar_buf, int64_t n, cudaStream_t s, bool use_f16 = false);
 
-// Fused LL8 AllReduce + Wide Residual Write (eliminates 44 kernel launches + 44 d_ar_buf round-trips!).
 void launch_m5_ll8_allreduce_wide_res_write(Ll8Peers8 peers, int rank, int world, bool is_host_ring,
                                             const uint32_t* d_epoch, int sync_id, size_t ll8_stride,
                                             const float* ar_buf, float* streams,
                                             float ret0, float ret1, float ret2,
                                             float wr0, float wr1, float wr2,
-                                            int R, int D, cudaStream_t s, int pack_mode = 0);
+                                            int R, int D, cudaStream_t s, bool use_f16 = false);
 
-// Fused 1-block GPU inter-step MTP bridge (100% CUDA-Graph safe, ZERO CPU sync between MTP steps!):
-// Exchanges B * 24 bytes (max_val, argmax_idx, zsum for B = 1..8 concurrent slots) across all ranks via LL8,
-// writes global winning (tok, prob) to d_chain_toks[b * depth + step_s] / d_chain_probs[b * depth + step_s],
-// optionally advances d_mtp_pos[0..B-1] += 1, and cooperatively dequants winning token rows from mapped-pinned
-// d_tok_embd into d_emb_next[b * D] and/or d_emb_ver_base[(b * (depth + 1) + step_s + 1) * D].
-void launch_m5_ll8_mtp_step_bridge(Ll8Peers8 peers, int rank, int world, bool is_host_ring,
-                                   const uint32_t* d_epoch, int sync_id, size_t ll8_stride,
-                                   const float* d_argmax_val, const int32_t* d_argmax_idx,
-                                   const float* d_argmax_zsum,
-                                   int B, int depth, int step_s, bool advance_pos,
-                                   int32_t* d_chain_toks, float* d_chain_probs,
-                                   int32_t* d_mtp_pos,
-                                   const uint8_t* d_tok_embd, uint32_t tok_embd_type,
-                                   size_t tok_embd_row_bytes, int V, int D,
-                                   float* d_emb_next, float* d_emb_ver_base,
-                                   cudaStream_t s);
+// Self-resetting deterministic multi-CTA row reduction barrier (0 cudaMemset, CUDA-Graph safe, bit-exact across ranks).
+struct alignas(16) M5RowBar {
+  float partial_a[16];
+  float partial_b[16];
+  uint32_t cnt;
+  uint32_t seq;
+  float inv_a;
+  float inv_b;
+};
 
-// Slot-indexed row gather/scatter for CUDA-Graph-safe d_slot_h_final / d_slot_h_mtp updates.
+// Pillar 2C: Full Fused LL16-BF16 (NVLink 16B uint4 = 6xBF16+seq) / Tear-Free LL8-BF16 (PCIe P2P 8B uint2)
+// AllReduce + WideResWrite + [Dual]ReadRMSNorm using deterministic self-resetting M5RowBar.
+void launch_m5_ll16_bf16_ar_wide_res_rmsnorm(
+    Ll8Peers8 peers, int rank, int world, bool use_ll16,
+    const uint32_t* d_epoch, int sync_id, size_t ll8_stride,
+    M5RowBar* d_row_bars, int ctas_per_row,
+    const float* ar_buf, float* streams,
+    float ret0, float ret1, float ret2,
+    float wr0, float wr1, float wr2,
+    float r0a, float r1a, float r2a, const float* nwa, float* out_a,
+    float r0b, float r1b, float r2b, const float* nwb, float* out_b,
+    float eps, int R, int D, cudaStream_t s);
+
+// Pillar 2C: Fused MoE AllReduce([z_out (R*D_lat) | u_sh (R*D)]) + routed_norm(z_out -> d_z_norm).
+// Eliminates per-layer m5_rmsnorm_kernel launches + d_ar_buf[0..R*D_lat) HBM round-trip!
+void launch_m5_ll16_bf16_ar_moe_routed_norm(
+    Ll8Peers8 peers, int rank, int world, bool use_ll16,
+    const uint32_t* d_epoch, int sync_id, size_t ll8_stride,
+    int u_ctas_per_row,
+    float* ar_buf, const float* routed_norm_w, float eps, float* z_norm_out,
+    int R, int D_lat, int D, cudaStream_t s);
+
+// Pillar 2C: Fused MTP AllReduce(d_ar_buf) + add2(d_mtp_x -> d_mtp_res) + RMSNorm(ffn_norm -> d_x_ffn, sc_norm -> d_x_sc).
+// Collapses 4 launches into 1 per MTP step!
+void launch_m5_ll16_bf16_ar_add2_rmsnorm(
+    Ll8Peers8 peers, int rank, int world, bool use_ll16,
+    const uint32_t* d_epoch, int sync_id, size_t ll8_stride,
+    M5RowBar* d_row_bars, int ctas_per_row,
+    const float* ar_buf, const float* mtp_x, float* mtp_res,
+    const float* ffn_norm_w, float* x_ffn_out,
+    const float* sc_norm_w, float* x_sc_out,
+    float eps, int R, int D, cudaStream_t s);
+
 void launch_m5_gather_rows(const float* pool, const int32_t* slot_ids, float* dst, int R, int D, cudaStream_t s);
 void launch_m5_scatter_rows(const float* src, const int32_t* slot_ids, float* pool, int R, int D, cudaStream_t s);
 
 void launch_m5_f32_to_f16(const float* src, __half* dst, int64_t n, cudaStream_t s);
 void launch_m5_p2p_allreduce_f16(PeerPtrs8 peers, int rank, int world, float* dst, int64_t n, cudaStream_t s);
-// 1-Root FP16 P2P reduce + round-back: writes FP16 broadcast into `bcast_f16` and the exact
-// FP16-rounded FP32 values into `dst_f32` so Root and all non-root ranks stay bit-exact identical.
 void launch_m5_p2p_allreduce_f16_root(PeerPtrs8 peers, int world, float* dst_f32, __half* bcast_f16,
                                       int64_t n, cudaStream_t s);
 void launch_m5_p2p_allreduce_f32(PeerPtrs8 peers, int rank, int world, float* dst, int64_t n, cudaStream_t s);
@@ -353,27 +342,23 @@ struct M5PenaltyDesc {
 void launch_m5_apply_logit_penalties(float* logits, int R, int V_local, int v0,
                                      const M5PenaltyDesc* pen_descs, cudaStream_t s);
 
-// Computes per-row (max_val, global_argmax[, softmax_zsum]) over local vocab shard [v0, v0 + V_local) with optional bitmask.
+// Computes per-row (max_val, global_argmax) over local vocab shard [v0, v0 + V_local) with optional bitmask.
 void launch_m5_argmax(const float* logits, int R, int V_local, int v0,
                       float* max_val_out, int32_t* argmax_out, cudaStream_t s,
-                      const uint32_t* mask_words = nullptr, int mask_stride_words = 0,
-                      float* zsum_out = nullptr);
+                      const uint32_t* mask_words = nullptr, int mask_stride_words = 0);
 
 // Extracts exact local Top-K (1 <= K_req <= 128) finite allowed (val, global_id) pairs per row
 // using 3-pass 11-11-10 radix histogram (deterministic lowest-id tie-break, zero full-vocab D2H).
+// When `id_map` is non-null (ascending global IDs), entry `i` maps to global token ID `id_map[i]` instead of `v0 + i`.
 void launch_m5_logits_topk(const float* logits, int R, int V_local, int v0, int K_req,
                            const uint32_t* mask_words, int mask_stride_words,
                            float* topk_vals_out, int32_t* topk_ids_out, int32_t* topk_cnt_out,
-                           cudaStream_t s);
+                           cudaStream_t s, const int32_t* id_map = nullptr);
 
-// Trace helper: computes L2 norm of 3 streams + copies s0[0..3] for row 0.
 void launch_m5_stream_trace(const float* streams, int D, float* out7, cudaStream_t s);
 
-// DFlash2 / D2TAP02 Wide-Residual readout tap (CUDA-Graph safe):
-// Computes v = r0*s0 + r1*s1 + r2*s2 and writes FP16 into tap_buf[(r * row_layers + tap_slot) * D + d].
-void launch_m5_tap_readout_f16(const float* streams, float r0, float r1, float r2,
-                               void* tap_buf_f16, int tap_slot, int row_layers, int R, int D, cudaStream_t s);
-void launch_m5_tap_copy_f16(const float* h_final, void* tap_buf_f16, int tap_slot, int row_layers,
-                            int R, int D, cudaStream_t s);
+// Synthetic GPU kernel self-check for Ampere Mistral 5 kernels (FITQ-128 T2..T5 exact/dp4a/IMMA,
+// Q8_0/BF16 routed experts, Ampere mma.m16n8k16 WY GDP prefill vs FP32 chain, Q8_0 LM head argmax, DSA top-k).
+int run_synthetic_kcheck(int dev);
 
 }  // namespace vx::mistral5::kern

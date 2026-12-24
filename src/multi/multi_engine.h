@@ -24,18 +24,20 @@ namespace vx::multi {
 
 enum class ParallelMode {
   Auto = 0,
-  Pipeline = 1,  // PP: contiguous layer ranges across cards (default on PCIe Gen3 / narrow links / offloading)
-  TpEp = 2,      // TP+EP: replicated dense/KV + disjoint [ep_lo, ep_hi) experts + P2P MoE all-reduce (NVLink / >=50 GB/s P2P + full VRAM)
-  Hybrid = 3     // Hybrid PP + terminal TP+EP: asymmetric prefix PP stages feeding a terminal NVLink TP+EP group
+  Pipeline = 1,  // PP: contiguous layer ranges across cards (default on PCIe Gen3 / narrow links / offloading; alias: split)
+  TpEp = 2,      // TP+EP: replicated/sharded dense/KV + symmetric or asymmetric disjoint experts + all-reduce
+  Hybrid = 3,    // Hybrid PP + terminal TP+EP: asymmetric prefix PP stages feeding a terminal NVLink TP+EP group
+  Peer = 4       // Primary + Peer Expert Tier (Basalt-inspired): Primary holds Dense+KV+Head+DFlash2+hot experts, Peers hold warm experts
 };
 
 inline std::optional<ParallelMode> try_parse_parallel_mode(std::string_view sv) {
   std::string s(sv);
   for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
   if (s == "auto") return ParallelMode::Auto;
-  if (s == "pp" || s == "pipeline") return ParallelMode::Pipeline;
-  if (s == "tp_ep" || s == "tpep" || s == "tp-ep") return ParallelMode::TpEp;
+  if (s == "pp" || s == "pipeline" || s == "split") return ParallelMode::Pipeline;
+  if (s == "tp_ep" || s == "tpep" || s == "tp-ep" || s == "tensor") return ParallelMode::TpEp;
   if (s == "hybrid" || s == "pp_tpep" || s == "pp-tpep" || s == "hybrid_tpep") return ParallelMode::Hybrid;
+  if (s == "peer" || s == "peer_tier" || s == "peer-tier" || s == "pool") return ParallelMode::Peer;
   return std::nullopt;
 }
 
@@ -61,6 +63,7 @@ inline const char* parallel_mode_name(ParallelMode m) {
     case ParallelMode::Pipeline: return "pp";
     case ParallelMode::TpEp: return "tp_ep";
     case ParallelMode::Hybrid: return "hybrid";
+    case ParallelMode::Peer: return "peer";
   }
   return "pp";
 }
@@ -68,8 +71,11 @@ inline const char* parallel_mode_name(ParallelMode m) {
 struct StageSpec {
   int device = 0;                 // CUDA runtime index
   int layer_begin = 0, layer_end = 0;
-  int ep_rank = 0;                // TP+EP rank [0, ep_world)
-  int ep_world = 1;               // TP+EP world size (1 = PP / single-stage)
+  int ep_rank = 0;                // TP+EP / Peer rank [0, ep_world)
+  int ep_world = 1;               // TP+EP / Peer world size (1 = PP / single-stage)
+  int ep_expert_begin = -1;       // Optional explicit asymmetric EP slice start (-1 = default uniform)
+  int ep_expert_end = -1;         // Optional explicit asymmetric EP slice end (-1 = default uniform)
+  bool is_peer_tier = false;      // True for secondary expert-tier GPUs in ParallelMode::Peer
   std::string s3_cpus;            // the stage's S3 CPU lane ("" = S3's default: the card's NUMA node)
   std::vector<int> load_cpus;     // load threads (empty = Config::load_cpus)
   double expert_vram_gb = -1;     // expert cache of the stage (< 0 = what is left on its card)

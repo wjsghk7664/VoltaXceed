@@ -10,6 +10,16 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" /></a>
 </p>
 
+
+<!-- XCEED_V1_CONVERGENCE_START -->
+> [!NOTE]
+> **v1.0.0 생태계 통합 수렴 (`VoltaXceed` · `vx`, `vx-serve`, `vx-prefill`, `vx-spec`, `vx-tier`)** — NVIDIA Volta (`sm_70`: Tesla V100 16/32 GB, Titan V) 전용으로 `CUDAXceed v1.0.0` SSOT에서 동기화되었습니다.
+> - **CUDAXceed v1.0.0 SSOT**에서 `fork/profile.cmake`(`volta;portable` 팩, `VX_CUDA_ARCH=70-real`)로 1:1 동기화했습니다.
+> - **DeepSeek-V4.1 Wave 6C.2 (`sm_70`)** + RoCEv2/TCP RemotePP/RemoteAux + fail-closed `ds41_sidecar_select.h`, **Mistral 5 듀얼 엔진**(Volta Wave 6C-2 `VTQ_NM`/RemoteAux + Ampere FITQ 1.0/AVX-VNNI/Pixtral/Waves 1–6), **Gemma 4 SigLIP/Pixtral Vision**을 모두 통합했습니다.
+> - **Hyper Waves 1A–2**(`st.release.sys`/`ld.acquire.sys` LL8/LL16, `ExecTopologyDesc`, zero-spill `audit_ptxas_spills.py`), **#51 토폴로지 인지 `vx plan` 어드바이저**, **PR #63 sparse VTQ skip-cuBLAS**, **PR #58 `logprobs`**, `/v1/embeddings`, OpenAI/Ollama/Anthropic 멀티 프로토콜 + Router 모드, 통합 `vx dense`를 포함합니다.
+> - Linux GCC 13.3 `-Werror` **27/27 CTest PASS**(경고 0건)를 통과했으며, 정식 `v1.0.0` 태그·배포 전 저용량/고용량 Vast.ai 실측 벤치마크를 진행할 예정입니다.
+<!-- XCEED_V1_CONVERGENCE_END -->
+
 **VoltaXceed**는 **NVIDIA Volta (`sm_70`: Tesla V100 16/32 GB, Titan V)** GPU 전용으로 설계된 독립형 C++20/CUDA 추론 엔진입니다.
 
 - **지원 모델**: **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next (120B)**, **Mistral 5 (95B)**를 최고 속도로 구동합니다.

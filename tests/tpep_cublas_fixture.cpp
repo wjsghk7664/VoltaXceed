@@ -388,10 +388,32 @@ void test_v044_gguf_cublas_moe_and_wcache_cap() {
   check(vx::gpu::pf_cublas_moe_align_ok(u(GgmlType::MXFP4), 0, 17 * 20));
 }
 
+void test_sparse_vtq_defaults() {
+  struct Dims { int n_expert, n_used, H, ff, vocab; };
+  const Dims flash{512, 10, 2560, 640, 248320}, small{256, 8, 2048, 512, 248320};
+  check(vx::gpu::pf_vtq_threshold(48, flash, -1) == 56);
+  check(vx::gpu::pf_vtq_threshold(40, small, -1) == 0);
+  check(vx::gpu::pf_vtq_threshold(40, small, 56) == 56);
+  check(vx::gpu::pf_vtq_threshold(48, flash, 0) == 0);
+  check(vx::gpu::pf_vtq_threshold(48, flash, 32) == 32);
+  check(vx::gpu::pf_vtq_threshold(16, flash, -1) == 0);
+  const Dims wrong{512, 10, 2048, 640, 248320};
+  check(vx::gpu::pf_vtq_threshold(48, wrong, -1) == 0);
+}
+
 }  // namespace
 
 int main() {
   try {
+    test_sparse_vtq_defaults();
+    check(vx::gpu::pf_skip_sparse_vtq(56 * 512 - 1, 512, false, true, true, 56));
+    check(!vx::gpu::pf_skip_sparse_vtq(56 * 512, 512, false, true, true, 56));
+    check(!vx::gpu::pf_skip_sparse_vtq(56 * 512 + 1, 512, false, true, true, 56));
+    check(!vx::gpu::pf_skip_sparse_vtq(56 * 512 - 1, 512, false, true, true, 0));
+    check(!vx::gpu::pf_skip_sparse_vtq(56 * 512 - 1, 512, true, true, true, 56));
+    check(!vx::gpu::pf_skip_sparse_vtq(56 * 512 - 1, 512, false, false, true, 56));
+    check(!vx::gpu::pf_skip_sparse_vtq(56 * 512 - 1, 512, false, true, false, 56));
+    check(!vx::gpu::pf_skip_sparse_vtq(4096 * 10, 512, false, true, true, 56));
     test_cublas_once_loader_concurrent_success();
     test_cublas_once_loader_concurrent_failure();
     test_stream_bind_state_reattaches_workspace();

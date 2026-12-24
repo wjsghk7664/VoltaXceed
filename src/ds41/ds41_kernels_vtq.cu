@@ -433,13 +433,13 @@ struct Ds41CublasSlot {
 };
 
 struct Ds41CublasDev {
-  static constexpr int kMaxStreamSlots = 4;
+  static constexpr int kMaxStreamSlots = 8;
   static constexpr size_t kScratchElems = 12ULL * 1024ULL * 1024ULL;       // 24 MiB FP16 / 6M FP32
   static constexpr size_t kSmallScratchElems = 4ULL * 1024ULL * 1024ULL;   //  8 MiB OOM fallback
   static constexpr size_t kWsBytes = 4ULL * 1024ULL * 1024ULL;             //  4 MiB cuBLAS workspace
   std::mutex alloc_mu;  // ONLY locked once on first-time slot registration per stream
   Ds41CublasSlot slots[kMaxStreamSlots];
-  // Fallback overflow slot if > 4 distinct streams are used on one device
+  // Fallback overflow slot if > 8 distinct streams are used on one device
   bool overflow_tried = false;
   bool overflow_usable = false;
   Ds41CublasSlot overflow;
@@ -497,13 +497,18 @@ static bool init_cublas_slot_handle(Ds41CublasSlot& S, cudaStream_t stream) {
   return true;
 }
 
-static bool ensure_cublas_slot_scratch_locked(Ds41CublasSlot& S) {
+static bool ensure_cublas_slot_scratch_locked(Ds41CublasSlot& S, bool gate_active,
+                                              bool small_w_scratch = false) {
   if (S.w_f16 != nullptr) return true;
-  if (cudaMalloc(&S.w_f16, Ds41CublasDev::kScratchElems * sizeof(__half)) == cudaSuccess) {
-    S.w_f16_elems = Ds41CublasDev::kScratchElems;
-    return true;
+  // Codex R9 P0-2: Never call cudaMalloc() for lazy cuBLAS weight scratch under an uncommitted TP4 collective gate!
+  if (!ds41_cublas_alloc_allowed(true, gate_active)) return false;
+  if (!small_w_scratch) {
+    if (cudaMalloc(&S.w_f16, Ds41CublasDev::kScratchElems * sizeof(__half)) == cudaSuccess) {
+      S.w_f16_elems = Ds41CublasDev::kScratchElems;
+      return true;
+    }
+    cudaGetLastError();
   }
-  cudaGetLastError();
   if (cudaMalloc(&S.w_f16, Ds41CublasDev::kSmallScratchElems * sizeof(__half)) == cudaSuccess) {
     S.w_f16_elems = Ds41CublasDev::kSmallScratchElems;
     return true;
@@ -529,8 +534,11 @@ struct Ds41CublasLease {
   }
 };
 
-static bool acquire_ds41_cublas_lease(int dev, cudaStream_t stream, bool need_w_scratch, Ds41CublasLease& out) {
+static bool acquire_ds41_cublas_lease(int dev, cudaStream_t stream, bool need_w_scratch, Ds41CublasLease& out,
+                                      bool small_w_scratch = false) {
   if (dev < 0 || dev >= 16) return false;
+  const bool gate_active = ds41_coll_gate_is_active_on_dev(dev);
+  if (gate_active && g_ds41_cublas_api.state.load(std::memory_order_acquire) != 1) return false;
   if (!g_ds41_cublas_api.load()) return false;
   auto& D = g_ds41_cublas_dev[dev];
   const uintptr_t skey = (stream == nullptr) ? static_cast<uintptr_t>(1u) : reinterpret_cast<uintptr_t>(stream);
@@ -541,7 +549,7 @@ static bool acquire_ds41_cublas_lease(int dev, cudaStream_t stream, bool need_w_
         D.slots[i].ready.load(std::memory_order_acquire)) {
       auto& S = D.slots[i];
       out.lk = std::unique_lock<std::mutex>(S.slot_mu);
-      if (need_w_scratch && !ensure_cublas_slot_scratch_locked(S)) return false;
+      if (need_w_scratch && !ensure_cublas_slot_scratch_locked(S, gate_active, small_w_scratch)) return false;
       if (!bind_cublas_slot_stream_locked(S, stream)) return false;
       out.dev = &D;
       out.slot = &S;
@@ -564,18 +572,27 @@ static bool acquire_ds41_cublas_lease(int dev, cudaStream_t stream, bool need_w_
       }
     }
     if (chosen == nullptr) {
-      for (int i = 0; i < Ds41CublasDev::kMaxStreamSlots; ++i) {
-        if (D.slots[i].stream_key.load(std::memory_order_relaxed) == 0u) {
-          if (!init_cublas_slot_handle(D.slots[i], stream)) return false;
-          D.slots[i].stream_key.store(skey, std::memory_order_release);
-          D.slots[i].ready.store(true, std::memory_order_release);
-          chosen = &D.slots[i];
-          break;
+      // Codex R9 P0-2: Under an active uncommitted TP4 collective gate, NEVER call cublasCreate(),
+      // cublasDestroy(), cudaMalloc(), or cudaEventCreate() — only reuse already-initialized slots!
+      if (!ds41_cublas_alloc_allowed(true, gate_active)) {
+        if (!D.overflow_usable) return false;
+        chosen = &D.overflow;
+        use_overflow = true;
+      } else {
+        for (int i = 0; i < Ds41CublasDev::kMaxStreamSlots; ++i) {
+          if (D.slots[i].stream_key.load(std::memory_order_relaxed) == 0u) {
+            if (!init_cublas_slot_handle(D.slots[i], stream)) return false;
+            D.slots[i].stream_key.store(skey, std::memory_order_release);
+            D.slots[i].ready.store(true, std::memory_order_release);
+            chosen = &D.slots[i];
+            break;
+          }
         }
       }
     }
     if (chosen == nullptr) {
       if (!D.overflow_tried) {
+        if (!ds41_cublas_alloc_allowed(true, gate_active)) return false;
         D.overflow_tried = true;
         if (init_cublas_slot_handle(D.overflow, stream)) {
           cudaEventCreateWithFlags(&D.overflow_ev, cudaEventDisableTiming);
@@ -589,7 +606,7 @@ static bool acquire_ds41_cublas_lease(int dev, cudaStream_t stream, bool need_w_
   }
 
   out.lk = std::unique_lock<std::mutex>(chosen->slot_mu);
-  if (need_w_scratch && !ensure_cublas_slot_scratch_locked(*chosen)) return false;
+  if (need_w_scratch && !ensure_cublas_slot_scratch_locked(*chosen, gate_active, small_w_scratch)) return false;
   if (use_overflow) {
     if (D.overflow_last_stream != nullptr && D.overflow_last_stream != stream && D.overflow_ev != nullptr) {
       cudaStreamWaitEvent(stream, D.overflow_ev, 0);
@@ -805,10 +822,15 @@ static bool try_cublas_linear_fp8_impl(const __half* A, const uint8_t* W, const 
 
 template <bool OUT_F32>
 void dispatch_linear_q8p_sm70(const __half* A, const int8_t* W, const __half* S,
-                              void* C, int M, int N, int K, cudaStream_t stream) {
+                              void* C, int M, int N, int K, cudaStream_t stream,
+                              bool allow_cublas = true, bool* cublas_failed_out = nullptr) {
   if (M <= 0 || N <= 0 || K <= 0) return;
-  if (M >= 64 && try_cublas_linear_q8p<OUT_F32>(A, W, S, C, M, N, K, stream)) {
-    return;
+  if (allow_cublas && ds41_cublas_available() && M >= 64) {
+    if (try_cublas_linear_q8p<OUT_F32>(A, W, S, C, M, N, K, stream)) return;
+    if (cublas_failed_out != nullptr) {
+      *cublas_failed_out = true;
+      return;
+    }
   }
   if (M == 1) {
     if (N <= 1536) {
@@ -856,6 +878,315 @@ void dispatch_linear_q8p_sm70(const __half* A, const int8_t* W, const __half* S,
   }
 }
 
+// ---- Wave 6C Lever 3: Native Q8P_BLK32 Block-Diagonal `attn.wo_a` (100% Lossless on GGUF Q8_0!) ----
+// o: [M, n_groups, grp_in] FP16, W: [n_groups * o_lora_rank, grp_in] int8, S: [n_groups * o_lora_rank, grp_in/32] FP16
+// out: [M, n_groups, o_lora_rank] FP16. Exact 0-spill sm_70 mirror of k_linear_q8p_{m1,tc,tc_splitk}_sm70!
+
+template <int WARPS>
+__global__ void __launch_bounds__(WARPS * 32, 8)
+k_blockdiag_woa_q8p_m1_sm70(const __half* __restrict__ o,
+                            const int8_t* __restrict__ W,
+                            const __half* __restrict__ S,
+                            __half* __restrict__ out,
+                            int n_groups, int o_lora_rank, int grp_in) {
+  const int wid = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int N_tot = n_groups * o_lora_rank;
+  const int row = static_cast<int>(blockIdx.x) * WARPS + wid;
+  if (row >= N_tot) return;
+
+  const int g = row / o_lora_rank;
+  const int k_blks = grp_in >> 5;
+  const int k16_cnt = grp_in >> 4;
+  const uint4* w16 = reinterpret_cast<const uint4*>(W + static_cast<size_t>(row) * static_cast<size_t>(grp_in));
+  const uint4* a8 = reinterpret_cast<const uint4*>(o + static_cast<size_t>(g) * static_cast<size_t>(grp_in));
+  const __half* srow = S + static_cast<size_t>(row) * static_cast<size_t>(k_blks);
+
+  float acc = 0.0f;
+  for (int c16 = lane; c16 < k16_cnt; c16 += 32) {
+    const uint4 wv = __ldg(w16 + c16);
+    const uint4 a0 = __ldg(a8 + c16 * 2 + 0);
+    const uint4 a1 = __ldg(a8 + c16 * 2 + 1);
+    const float sc = __half2float(__ldg(srow + (c16 >> 1)));
+    acc = fmaf(dot_s8x16_f16x16_div256_f32(wv, a0, a1), sc, acc);
+  }
+  acc = warp_sum_v(acc) * 256.0f;
+  if (lane == 0) {
+    out[row] = __float2half(acc);
+  }
+}
+
+template <int WARPS, int NP>
+__global__ void __launch_bounds__(WARPS * 32, (NP == 1) ? ((WARPS >= 4) ? 6 : 8) : 4)
+k_blockdiag_woa_q8p_tc_sm70(const __half* __restrict__ o,
+                            const int8_t* __restrict__ W,
+                            const __half* __restrict__ S,
+                            __half* __restrict__ out,
+                            int M_total, int m_base,
+                            int n_groups, int o_lora_rank, int grp_in) {
+  const int wid = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int qp = (lane & 15) >> 2;
+  const int t4 = lane & 3;
+  const int h = lane >> 4;
+  const int N_tot = n_groups * o_lora_rank;
+  const int row0 = (static_cast<int>(blockIdx.x) * WARPS + wid) * 8;
+  if (row0 >= N_tot) return;
+
+  const int g = row0 / o_lora_rank;
+  const int my_row = (row0 + t4 + 4 * h < N_tot) ? (row0 + t4 + 4 * h) : (N_tot - 1);
+  const int my_tok = t4 + 4 * h;
+  const int rr = 4 * qp + (lane & 1) + (lane & 16);
+  const int k_blks = grp_in >> 5;
+  const int k_blks_round = (k_blks + 3) & ~3;
+  const uint4* w16 = reinterpret_cast<const uint4*>(W + static_cast<size_t>(my_row) * static_cast<size_t>(grp_in));
+  const __half* srow = S + static_cast<size_t>(my_row) * static_cast<size_t>(k_blks);
+  const size_t o_stride = static_cast<size_t>(n_groups) * static_cast<size_t>(grp_in);
+  const size_t g_off = static_cast<size_t>(g) * static_cast<size_t>(grp_in);
+
+  float acc[NP][8];
+#pragma unroll
+  for (int p = 0; p < NP; ++p) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc[p][i] = 0.0f;
+  }
+
+  for (int kb0 = 0; kb0 < k_blks_round; kb0 += 4) {
+    const int kb = kb0 + qp;
+    const bool valid = (kb < k_blks);
+    const uint4 wlo = valid ? __ldg(w16 + kb * 2 + 0) : make_uint4(0u, 0u, 0u, 0u);
+    const uint4 whi = valid ? __ldg(w16 + kb * 2 + 1) : make_uint4(0u, 0u, 0u, 0u);
+    const float d_my = valid ? __half2float(__ldg(srow + kb)) : 0.0f;
+    const float sa = __shfl_sync(0xffffffffu, d_my, rr);
+    const float sb = __shfl_sync(0xffffffffu, d_my, rr + 2);
+
+    float cs[NP][8];
+#pragma unroll
+    for (int p = 0; p < NP; ++p) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) cs[p][i] = 0.0f;
+    }
+    auto mma_pair = [&](uint32_t wa, uint32_t wb, int c) {
+      uint32_t a0, a1, a2, a3;
+      vx::kern::vtq_k::s8x4_to_half2x2(static_cast<int32_t>(wa), a0, a1);
+      vx::kern::vtq_k::s8x4_to_half2x2(static_cast<int32_t>(wb), a2, a3);
+#pragma unroll
+      for (int p = 0; p < NP; ++p) {
+        const int t = m_base + 8 * p + my_tok;
+        const uint4 bv = (valid && t < M_total)
+                             ? __ldg(reinterpret_cast<const uint4*>(o + static_cast<size_t>(t) * o_stride + g_off) +
+                                     kb * 4 + c)
+                             : make_uint4(0u, 0u, 0u, 0u);
+        hmma884_q8p(cs[p], a0, a1, bv.x, bv.y);
+        hmma884_q8p(cs[p], a2, a3, bv.z, bv.w);
+      }
+    };
+    mma_pair(wlo.x, wlo.y, 0);
+    mma_pair(wlo.z, wlo.w, 1);
+    mma_pair(whi.x, whi.y, 2);
+    mma_pair(whi.z, whi.w, 3);
+
+#pragma unroll
+    for (int p = 0; p < NP; ++p) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        acc[p][i] = fmaf(cs[p][i], ((i & 2) == 0) ? sa : sb, acc[p][i]);
+      }
+    }
+  }
+
+#pragma unroll
+  for (int p = 0; p < NP; ++p) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      acc[p][i] += __shfl_xor_sync(0xffffffffu, acc[p][i], 4);
+      acc[p][i] += __shfl_xor_sync(0xffffffffu, acc[p][i], 8);
+    }
+  }
+
+  if (qp == 0) {
+#pragma unroll
+    for (int p = 0; p < NP; ++p) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int r = row0 + (lane & 1) + (i & 2) + 4 * h;
+        const int t = m_base + 8 * p + (i & 4) + (lane & 2) + (i & 1);
+        if (t < M_total && r < N_tot) {
+          out[static_cast<size_t>(t) * static_cast<size_t>(N_tot) + r] = __float2half(acc[p][i]);
+        }
+      }
+    }
+  }
+}
+
+template <int SPLIT_K>
+__global__ void __launch_bounds__(SPLIT_K * 32, (SPLIT_K <= 4) ? 8 : 4)
+k_blockdiag_woa_q8p_tc_splitk_sm70(const __half* __restrict__ o,
+                                   const int8_t* __restrict__ W,
+                                   const __half* __restrict__ S,
+                                   __half* __restrict__ out,
+                                   int M_total, int m_base,
+                                   int n_groups, int o_lora_rank, int grp_in) {
+  static_assert(SPLIT_K == 4 || SPLIT_K == 8, "SPLIT_K must be 4 or 8");
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wid = tid >> 5;
+  const int lane = tid & 31;
+  const int qp = (lane & 15) >> 2;
+  const int t4 = lane & 3;
+  const int h = lane >> 4;
+  const int N_tot = n_groups * o_lora_rank;
+  const int row0 = static_cast<int>(blockIdx.x) * 8;
+  if (row0 >= N_tot) return;
+
+  const int g = row0 / o_lora_rank;
+  const int my_row = (row0 + t4 + 4 * h < N_tot) ? (row0 + t4 + 4 * h) : (N_tot - 1);
+  const int my_tok = t4 + 4 * h;
+  const int rr = 4 * qp + (lane & 1) + (lane & 16);
+  const int k_blks = grp_in >> 5;
+  const int k_blks_round = (k_blks + 3) & ~3;
+  const uint4* w16 = reinterpret_cast<const uint4*>(W + static_cast<size_t>(my_row) * static_cast<size_t>(grp_in));
+  const __half* srow = S + static_cast<size_t>(my_row) * static_cast<size_t>(k_blks);
+  const int t_act = m_base + my_tok;
+  const size_t o_stride = static_cast<size_t>(n_groups) * static_cast<size_t>(grp_in);
+  const size_t g_off = static_cast<size_t>(g) * static_cast<size_t>(grp_in);
+  const uint4* a16 =
+      (t_act < M_total) ? reinterpret_cast<const uint4*>(o + static_cast<size_t>(t_act) * o_stride + g_off) : nullptr;
+
+  float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  for (int kb0 = wid * 4; kb0 < k_blks_round; kb0 += SPLIT_K * 4) {
+    const int kb = kb0 + qp;
+    const bool valid = (kb < k_blks);
+    const uint4 wlo = valid ? __ldg(w16 + kb * 2 + 0) : make_uint4(0u, 0u, 0u, 0u);
+    const uint4 whi = valid ? __ldg(w16 + kb * 2 + 1) : make_uint4(0u, 0u, 0u, 0u);
+    const float d_my = valid ? __half2float(__ldg(srow + kb)) : 0.0f;
+    const float sa = __shfl_sync(0xffffffffu, d_my, rr);
+    const float sb = __shfl_sync(0xffffffffu, d_my, rr + 2);
+
+    float cs[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    q8p_hmma_chunk_m8(cs, wlo.x, wlo.y, a16, kb, 0, valid);
+    q8p_hmma_chunk_m8(cs, wlo.z, wlo.w, a16, kb, 1, valid);
+    q8p_hmma_chunk_m8(cs, whi.x, whi.y, a16, kb, 2, valid);
+    q8p_hmma_chunk_m8(cs, whi.z, whi.w, a16, kb, 3, valid);
+
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      acc[i] = fmaf(cs[i], ((i & 2) == 0) ? sa : sb, acc[i]);
+    }
+  }
+
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    acc[i] += __shfl_xor_sync(0xffffffffu, acc[i], 4);
+    acc[i] += __shfl_xor_sync(0xffffffffu, acc[i], 8);
+  }
+
+  __shared__ float smem[SPLIT_K][65];
+  if (qp == 0) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int r_loc = (lane & 1) + (i & 2) + 4 * h;
+      const int t_loc = (i & 4) + (lane & 2) + (i & 1);
+      smem[wid][t_loc * 8 + r_loc] = acc[i];
+    }
+  }
+  __syncthreads();
+
+  if (tid < 64) {
+    const int t_loc = tid >> 3;
+    const int r_loc = tid & 7;
+    const int t = m_base + t_loc;
+    const int r = row0 + r_loc;
+    if (t < M_total && r < N_tot) {
+      float s = smem[0][tid];
+#pragma unroll
+      for (int w = 1; w < SPLIT_K; ++w) s += smem[w][tid];
+      out[static_cast<size_t>(t) * static_cast<size_t>(N_tot) + r] = __float2half(s);
+    }
+  }
+}
+
+static bool try_cublas_blockdiag_woa_q8p(const __half* o, const int8_t* wo_a_i8, const __half* wo_a_s,
+                                         __half* out, int M, int n_groups, int o_lora_rank, int grp_in,
+                                         cudaStream_t stream) {
+  if (M < 64 || n_groups <= 0 || o_lora_rank <= 0 || grp_in <= 0 || (grp_in & 31) != 0) return false;
+  if ((reinterpret_cast<uintptr_t>(wo_a_i8) & 15u) != 0u) return false;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) return false;
+  Ds41CublasLease lease;
+  if (!acquire_ds41_cublas_lease(dev, stream, true, lease)) return false;
+
+  const int max_n_tile = static_cast<int>(lease.slot->w_f16_elems / static_cast<size_t>(grp_in)) & ~7;
+  if (max_n_tile < 8) return false;
+
+  const float alpha = 1.0f;
+  const float beta = 0.0f;
+  const int k_blks = grp_in >> 5;
+  const int ldb = n_groups * grp_in;
+  const int ldc = n_groups * o_lora_rank;
+  const dim3 blk(32, 4);
+  const unsigned grd_y = static_cast<unsigned>(((grp_in >> 4) + 31) / 32);
+
+  // Wave 6C.2: Batch Q8P->FP16 dequant across up to `max_g_tile` contiguous groups in ONE kernel launch
+  // (`w_f16` holds up to 3 groups = 24 MiB on TP1, all 2 groups = 16 MiB on TP4), then dispatch standard
+  // non-overlapping per-group `cublasGemmEx`. Avoids `cublasGemmStridedBatchedEx`'s interleaved `strideC < ldc`
+  // overlap contract hazard AND saves +30-80 MiB of separate CUDA 12 lazy-loaded batched cubin VRAM!
+  const int max_g_tile = ds41_woa_q8p_group_tile(max_n_tile, n_groups, o_lora_rank);
+  if (max_g_tile >= 2) {
+    const size_t grp_elems = static_cast<size_t>(o_lora_rank) * static_cast<size_t>(grp_in);
+    for (int g = 0; g < n_groups; g += max_g_tile) {
+      const int bg = std::min(max_g_tile, n_groups - g);
+      const int nc_tot = bg * o_lora_rank;
+      const size_t r_off = static_cast<size_t>(g) * static_cast<size_t>(o_lora_rank);
+      const dim3 grd(static_cast<unsigned>((nc_tot + 3) / 4), grd_y);
+      k_dequant_q8p_to_f16_sm70<<<grd, blk, 0, stream>>>(
+          wo_a_i8 + r_off * static_cast<size_t>(grp_in),
+          wo_a_s + r_off * static_cast<size_t>(k_blks),
+          lease.slot->w_f16, nc_tot, grp_in);
+      for (int bi = 0; bi < bg; ++bi) {
+        const int gg = g + bi;
+        const __half* w_bi = lease.slot->w_f16 + static_cast<size_t>(bi) * grp_elems;
+        const __half* o_g = o + static_cast<size_t>(gg) * static_cast<size_t>(grp_in);
+        __half* out_g = out + static_cast<size_t>(gg) * static_cast<size_t>(o_lora_rank);
+        const int rc = g_ds41_cublas_api.gemm_ex_fn(
+            lease.slot->handle, Ds41CublasApi::kOpT, Ds41CublasApi::kOpN,
+            o_lora_rank, M, grp_in, &alpha,
+            w_bi, Ds41CublasApi::kR16F, grp_in,
+            o_g, Ds41CublasApi::kR16F, ldb,
+            &beta,
+            out_g, Ds41CublasApi::kR16F, ldc,
+            Ds41CublasApi::kCompute32F, Ds41CublasApi::kGemmDefaultTC);
+        if (rc != 0) return false;
+      }
+    }
+    return true;
+  }
+
+  for (int g = 0; g < n_groups; ++g) {
+    const int row_base = g * o_lora_rank;
+    const __half* o_g = o + static_cast<size_t>(g) * static_cast<size_t>(grp_in);
+    for (int n0 = 0; n0 < o_lora_rank; n0 += max_n_tile) {
+      const int nc = std::min(max_n_tile, o_lora_rank - n0);
+      const size_t r_off = static_cast<size_t>(row_base + n0);
+      const dim3 grd(static_cast<unsigned>((nc + 3) / 4), grd_y);
+      k_dequant_q8p_to_f16_sm70<<<grd, blk, 0, stream>>>(
+          wo_a_i8 + r_off * static_cast<size_t>(grp_in),
+          wo_a_s + r_off * static_cast<size_t>(k_blks),
+          lease.slot->w_f16, nc, grp_in);
+      __half* out_ptr = out + r_off;
+      const int rc = g_ds41_cublas_api.gemm_ex_fn(
+          lease.slot->handle, Ds41CublasApi::kOpT, Ds41CublasApi::kOpN,
+          nc, M, grp_in, &alpha,
+          lease.slot->w_f16, Ds41CublasApi::kR16F, grp_in,
+          o_g, Ds41CublasApi::kR16F, ldb,
+          &beta,
+          out_ptr, Ds41CublasApi::kR16F, ldc,
+          Ds41CublasApi::kCompute32F, Ds41CublasApi::kGemmDefaultTC);
+      if (rc != 0) return false;
+    }
+  }
+  return true;
+}
+
 __global__ void __launch_bounds__(128, 8)
 k_fused_gate_up_swiglu_q8p_m1_sm70(const __half* __restrict__ A,
                                    const int8_t* __restrict__ Wg, const __half* __restrict__ Sg,
@@ -897,7 +1228,7 @@ k_fused_gate_up_swiglu_q8p_m1_sm70(const __half* __restrict__ A,
 }
 
 template <int WARPS, int NP>
-__global__ void __launch_bounds__(WARPS * 32, (NP == 1) ? 8 : 4)
+__global__ void __launch_bounds__(WARPS * 32, (NP == 1) ? ((WARPS >= 4) ? 6 : 8) : 4)
 k_fused_gate_up_swiglu_q8p_tc_sm70(const __half* __restrict__ A,
                                    const int8_t* __restrict__ Wg, const __half* __restrict__ Sg,
                                    const int8_t* __restrict__ Wu, const __half* __restrict__ Su,
@@ -1393,7 +1724,7 @@ __device__ __forceinline__ bool topk_better_q8p(float va, int32_t ia, float vb, 
   return (va > vb) || (va == vb && ia < ib);
 }
 
-__global__ void __launch_bounds__(256, 6)
+__global__ void __launch_bounds__(256, 4)
 k_dspark_markov_top4z_q8p_k256_stage1(const GpuTreeSparkState* __restrict__ st,
                                       const __half* __restrict__ markov_embed,
                                       const int8_t* __restrict__ W,
@@ -1609,7 +1940,7 @@ __global__ void k_q8p_top4z_stage2(const float* __restrict__ blk_val6, const int
   }
 }
 
-__global__ void __launch_bounds__(256, 6)
+__global__ void __launch_bounds__(256, 4)
 k_dspark_markov_top32_q8p_k256_stage1(const int32_t* __restrict__ d_prev_tok,
                                       const __half* __restrict__ markov_embed,
                                       const int8_t* __restrict__ W,
@@ -1776,11 +2107,20 @@ struct DevVtqScratch {
   bool x_f16_valid = false;
 };
 
+static std::atomic<uint64_t> g_vtq_scratch_gen[16] = {};
+
 static bool ensure_dev_vtq_cublas_tmp(DevVtqScratch& s, int dim, int inter_dim) {
   const int max_d = std::max(dim, inter_dim);
   if (s.cublas_x_gather != nullptr && s.cublas_tmp_f32 != nullptr &&
       s.cublas_tok_cap >= 128 && s.cublas_dim_cap >= max_d) {
     return true;
+  }
+  int dev = 0;
+  const int dev_slot = (cudaGetDevice(&dev) == cudaSuccess) ? (dev & 15) : 0;
+  if (!ds41_scratch_alloc_allowed(true, ds41_coll_gate_is_active_on_dev(dev))) return false;
+  if (s.cublas_x_gather || s.cublas_tmp_f32) {
+    (void)cudaDeviceSynchronize();
+    g_vtq_scratch_gen[dev_slot].fetch_add(1, std::memory_order_release);
   }
   if (s.cublas_x_gather) { cudaFree(s.cublas_x_gather); s.cublas_x_gather = nullptr; }
   if (s.cublas_tmp_f32) { cudaFree(s.cublas_tmp_f32); s.cublas_tmp_f32 = nullptr; }
@@ -1797,6 +2137,7 @@ static bool ensure_dev_vtq_cublas_tmp(DevVtqScratch& s, int dim, int inter_dim) 
       s.cublas_tmp_f32 = tf;
       s.cublas_tok_cap = cap;
       s.cublas_dim_cap = max_d;
+      g_vtq_scratch_gen[dev_slot].fetch_add(1, std::memory_order_release);
       return true;
     }
     if (xg) cudaFree(xg);
@@ -1808,18 +2149,26 @@ static bool ensure_dev_vtq_cublas_tmp(DevVtqScratch& s, int dim, int inter_dim) 
 
 bool ensure_dev_vtq_scratch(size_t need_x_blks, size_t need_mid_blks,
                             size_t need_x_f16_blks, size_t need_mid_f16_blks,
-                            bool need_top2, DevVtqScratch** out_scr) {
+                            bool need_top2, DevVtqScratch** out_scr,
+                            bool strict_f16_required = false) {
   static DevVtqScratch g_vtq_scr[16];
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess) {
     if (out_scr) *out_scr = nullptr;
     return false;
   }
-  auto& s = g_vtq_scr[dev & 15];
+  const int dev_slot = dev & 15;
+  const bool gate_active = ds41_coll_gate_is_active_on_dev(dev);
+  auto& s = g_vtq_scr[dev_slot];
   if (out_scr) *out_scr = &s;
+  bool any_reallocated = false;
 
   if (need_x_blks > s.x_cap_blks || (need_x_blks > 0 && s.x_vtq == nullptr)) {
+    if (!ds41_scratch_alloc_allowed(true, gate_active)) return false;
     if (s.x_vtq) {
+      (void)cudaDeviceSynchronize();
+      g_vtq_scratch_gen[dev_slot].fetch_add(1, std::memory_order_release);
+      any_reallocated = true;
       cudaFree(s.x_vtq);
       s.x_vtq = nullptr;
       s.x_cap_blks = 0;
@@ -1829,12 +2178,14 @@ bool ensure_dev_vtq_scratch(size_t need_x_blks, size_t need_mid_blks,
     if (cudaMalloc(&p, want * sizeof(vx::kern::vtq_k::VtqAct128)) == cudaSuccess && p != nullptr) {
       s.x_vtq = p;
       s.x_cap_blks = want;
+      any_reallocated = true;
     } else {
       (void)cudaGetLastError();
       p = nullptr;
       if (cudaMalloc(&p, need_x_blks * sizeof(vx::kern::vtq_k::VtqAct128)) == cudaSuccess && p != nullptr) {
         s.x_vtq = p;
         s.x_cap_blks = need_x_blks;
+        any_reallocated = true;
       } else {
         // Preserve cudaErrorMemoryAllocation for upstream CUDA error checks and fail cleanly.
         s.x_vtq = nullptr;
@@ -1847,7 +2198,11 @@ bool ensure_dev_vtq_scratch(size_t need_x_blks, size_t need_mid_blks,
     }
   }
   if (need_mid_blks > s.mid_cap_blks || (need_mid_blks > 0 && s.mid_vtq == nullptr)) {
+    if (!ds41_scratch_alloc_allowed(true, gate_active)) return false;
     if (s.mid_vtq) {
+      (void)cudaDeviceSynchronize();
+      g_vtq_scratch_gen[dev_slot].fetch_add(1, std::memory_order_release);
+      any_reallocated = true;
       cudaFree(s.mid_vtq);
       s.mid_vtq = nullptr;
       s.mid_cap_blks = 0;
@@ -1857,12 +2212,14 @@ bool ensure_dev_vtq_scratch(size_t need_x_blks, size_t need_mid_blks,
     if (cudaMalloc(&p, want * sizeof(vx::kern::vtq_k::VtqAct128)) == cudaSuccess && p != nullptr) {
       s.mid_vtq = p;
       s.mid_cap_blks = want;
+      any_reallocated = true;
     } else {
       (void)cudaGetLastError();
       p = nullptr;
       if (cudaMalloc(&p, need_mid_blks * sizeof(vx::kern::vtq_k::VtqAct128)) == cudaSuccess && p != nullptr) {
         s.mid_vtq = p;
         s.mid_cap_blks = need_mid_blks;
+        any_reallocated = true;
       } else {
         s.mid_vtq = nullptr;
         s.mid_cap_blks = 0;
@@ -1871,6 +2228,12 @@ bool ensure_dev_vtq_scratch(size_t need_x_blks, size_t need_mid_blks,
     }
   }
   if (need_top2 && (!s.top2_val || !s.top2_idx)) {
+    if (!ds41_scratch_alloc_allowed(true, gate_active)) return false;
+    if (s.top2_val || s.top2_idx) {
+      (void)cudaDeviceSynchronize();
+      g_vtq_scratch_gen[dev_slot].fetch_add(1, std::memory_order_release);
+      any_reallocated = true;
+    }
     if (s.top2_val) { cudaFree(s.top2_val); s.top2_val = nullptr; }
     if (s.top2_idx) { cudaFree(s.top2_idx); s.top2_idx = nullptr; }
     float* tv = nullptr;
@@ -1879,6 +2242,7 @@ bool ensure_dev_vtq_scratch(size_t need_x_blks, size_t need_mid_blks,
         cudaMalloc(&ti, 8192 * sizeof(int32_t)) == cudaSuccess && ti != nullptr) {
       s.top2_val = tv;
       s.top2_idx = ti;
+      any_reallocated = true;
     } else {
       if (tv) cudaFree(tv);
       if (ti) cudaFree(ti);
@@ -1887,57 +2251,89 @@ bool ensure_dev_vtq_scratch(size_t need_x_blks, size_t need_mid_blks,
       return false;
     }
   }
-  // Optional HMMA FP16 prefill rotated buffers: failure cleanly falls back to non-FP16 dp4a path.
-  if (need_x_f16_blks > s.x_f16_cap_blks) {
-    if (s.x_rot_f16) {
-      cudaFree(s.x_rot_f16);
-      s.x_rot_f16 = nullptr;
-      s.x_f16_cap_blks = 0;
+  // HMMA FP16 prefill rotated buffers: non-strict cleanly falls back to dp4a VtqAct128;
+  // Codex R6 P0-2: when `strict_f16_required` is true (`strict_lossless`), OOM MUST fail instead of degrading precision!
+  if (need_x_f16_blks > s.x_f16_cap_blks || (need_x_f16_blks > 0 && s.x_rot_f16 == nullptr)) {
+    if (!ds41_scratch_alloc_allowed(true, gate_active)) {
       s.x_f16_valid = false;
-      s.x_f16_rows = 0;
-      s.x_f16_nb = 0;
-    }
-    const size_t want = std::max<size_t>(16384ULL, need_x_f16_blks + (need_x_f16_blks >> 2));
-    __half* p = nullptr;
-    if (cudaMalloc(&p, want * 128ULL * sizeof(__half)) == cudaSuccess && p != nullptr) {
-      s.x_rot_f16 = p;
-      s.x_f16_cap_blks = want;
+      if (strict_f16_required) return false;
     } else {
-      (void)cudaGetLastError();
-      p = nullptr;
-      if (cudaMalloc(&p, need_x_f16_blks * 128ULL * sizeof(__half)) == cudaSuccess && p != nullptr) {
-        s.x_rot_f16 = p;
-        s.x_f16_cap_blks = need_x_f16_blks;
-      } else {
-        (void)cudaGetLastError();
+      if (s.x_rot_f16) {
+        (void)cudaDeviceSynchronize();
+        g_vtq_scratch_gen[dev_slot].fetch_add(1, std::memory_order_release);
+        any_reallocated = true;
+        cudaFree(s.x_rot_f16);
         s.x_rot_f16 = nullptr;
         s.x_f16_cap_blks = 0;
+        s.x_f16_valid = false;
+        s.x_f16_rows = 0;
+        s.x_f16_nb = 0;
+      }
+      const size_t want = std::max<size_t>(16384ULL, need_x_f16_blks + (need_x_f16_blks >> 2));
+      __half* p = nullptr;
+      if (cudaMalloc(&p, want * 128ULL * sizeof(__half)) == cudaSuccess && p != nullptr) {
+        s.x_rot_f16 = p;
+        s.x_f16_cap_blks = want;
+        any_reallocated = true;
+      } else {
+        (void)cudaGetLastError();
+        p = nullptr;
+        if (cudaMalloc(&p, need_x_f16_blks * 128ULL * sizeof(__half)) == cudaSuccess && p != nullptr) {
+          s.x_rot_f16 = p;
+          s.x_f16_cap_blks = need_x_f16_blks;
+          any_reallocated = true;
+        } else {
+          s.x_rot_f16 = nullptr;
+          s.x_f16_cap_blks = 0;
+          s.x_f16_valid = false;
+          s.x_f16_rows = 0;
+          s.x_f16_nb = 0;
+          if (strict_f16_required) {
+            return false;  // Preserve cudaErrorMemoryAllocation for caller!
+          }
+          (void)cudaGetLastError();
+        }
       }
     }
   }
-  if (need_mid_f16_blks > s.mid_f16_cap_blks) {
-    if (s.mid_rot_f16) {
-      cudaFree(s.mid_rot_f16);
-      s.mid_rot_f16 = nullptr;
-      s.mid_f16_cap_blks = 0;
-    }
-    const size_t want = std::max<size_t>(16384ULL, need_mid_f16_blks + (need_mid_f16_blks >> 2));
-    __half* p = nullptr;
-    if (cudaMalloc(&p, want * 128ULL * sizeof(__half)) == cudaSuccess && p != nullptr) {
-      s.mid_rot_f16 = p;
-      s.mid_f16_cap_blks = want;
+  if (need_mid_f16_blks > s.mid_f16_cap_blks || (need_mid_f16_blks > 0 && s.mid_rot_f16 == nullptr)) {
+    if (!ds41_scratch_alloc_allowed(true, gate_active)) {
+      if (strict_f16_required) return false;
     } else {
-      (void)cudaGetLastError();
-      p = nullptr;
-      if (cudaMalloc(&p, need_mid_f16_blks * 128ULL * sizeof(__half)) == cudaSuccess && p != nullptr) {
-        s.mid_rot_f16 = p;
-        s.mid_f16_cap_blks = need_mid_f16_blks;
-      } else {
-        (void)cudaGetLastError();
+      if (s.mid_rot_f16) {
+        (void)cudaDeviceSynchronize();
+        g_vtq_scratch_gen[dev_slot].fetch_add(1, std::memory_order_release);
+        any_reallocated = true;
+        cudaFree(s.mid_rot_f16);
         s.mid_rot_f16 = nullptr;
         s.mid_f16_cap_blks = 0;
       }
+      const size_t want = std::max<size_t>(16384ULL, need_mid_f16_blks + (need_mid_f16_blks >> 2));
+      __half* p = nullptr;
+      if (cudaMalloc(&p, want * 128ULL * sizeof(__half)) == cudaSuccess && p != nullptr) {
+        s.mid_rot_f16 = p;
+        s.mid_f16_cap_blks = want;
+        any_reallocated = true;
+      } else {
+        (void)cudaGetLastError();
+        p = nullptr;
+        if (cudaMalloc(&p, need_mid_f16_blks * 128ULL * sizeof(__half)) == cudaSuccess && p != nullptr) {
+          s.mid_rot_f16 = p;
+          s.mid_f16_cap_blks = need_mid_f16_blks;
+          any_reallocated = true;
+        } else {
+          s.mid_rot_f16 = nullptr;
+          s.mid_f16_cap_blks = 0;
+          if (strict_f16_required) {
+            return false;  // Preserve cudaErrorMemoryAllocation for caller!
+          }
+          (void)cudaGetLastError();
+        }
+      }
     }
+  }
+  if (any_reallocated) {
+    g_vtq_scratch_gen[dev_slot].fetch_add(1, std::memory_order_release);
   }
   return true;
 }
@@ -2044,6 +2440,37 @@ k_quantize_rows_to_vtq_act128(const InT* __restrict__ src, int n_rows, int nb_12
                               vx::kern::vtq_k::VtqAct128* __restrict__ dst) {
   const int wid = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int g_blk = static_cast<int>(blockIdx.x) * 4 + wid;
+  if (g_blk >= n_rows * nb_128) return;
+
+  float v0, v1, v2, v3;
+  if constexpr (sizeof(InT) == 2) {
+    const uint2 raw = __ldg(reinterpret_cast<const uint2*>(src) + static_cast<size_t>(g_blk) * 32 + lane);
+    const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+    const float2 f23 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+    v0 = f01.x;
+    v1 = f01.y;
+    v2 = f23.x;
+    v3 = f23.y;
+  } else {
+    const float4 raw = __ldg(reinterpret_cast<const float4*>(src) + static_cast<size_t>(g_blk) * 32 + lane);
+    v0 = raw.x;
+    v1 = raw.y;
+    v2 = raw.z;
+    v3 = raw.w;
+  }
+  vx::kern::vtq_k::quant_vtq_act128_in_reg(v0, v1, v2, v3, lane, dst + g_blk);
+}
+
+// Wave 6B P0-1: Device-count VtqAct128 row quantizer reading `*d_n_rows` so single-pass unified MoE
+// quantizes ONLY the exact active `total_inter` rows inside CUDA Graphs!
+template <typename InT>
+__global__ void __launch_bounds__(128, 8)
+k_quantize_rows_to_vtq_act128_dev(const InT* __restrict__ src, const int32_t* __restrict__ d_n_rows, int nb_128,
+                                  vx::kern::vtq_k::VtqAct128* __restrict__ dst) {
+  const int wid = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int n_rows = *d_n_rows;
   const int g_blk = static_cast<int>(blockIdx.x) * 4 + wid;
   if (g_blk >= n_rows * nb_128) return;
 
@@ -2449,12 +2876,13 @@ __device__ __forceinline__ void run_vtq_expert_gu_tile(
 //   MAX_NC == 2: Lean 1..2-token dp4a (~44-50 regs -> 8-10 CTAs/SM on V100!)
 //   MAX_NC == 8: 1..2-token dp4a + 3..8-token 1-tile HMMA (~60 regs, 24 fewer regs than 2-tile!)
 //   MAX_NC == 16: Sequential Half-0 / Half-1 reuse of sub[8] & pk[8] (saves 16 regs, STACK:0 OOM fallback!)
-template <int VTYPE, int MAX_NC, bool SPLIT_K4 = false>
+template <int VTYPE, int MAX_NC, bool SPLIT_K4 = false, bool DIRECT_STORE = false>
 __device__ __forceinline__ void run_vtq_expert_down_tile(
     const vx::kern::vtq_k::VtqAct128* __restrict__ mid_vtq,
     const int32_t* __restrict__ tok_ids, HotExpertTask tk,
     float* __restrict__ y_accum, int dim, int inter_dim,
     size_t off_w2, int m_tile, int lane, int ks = 0) {
+  static_assert(!(DIRECT_STORE && SPLIT_K4), "DIRECT_STORE cannot combine with SPLIT_K4");
   using namespace vx::quant::vtq;
   using namespace vx::kern::vtq_k;
   constexpr int TB = Traits<VTYPE>::kTileBytes;
@@ -2493,7 +2921,9 @@ __device__ __forceinline__ void run_vtq_expert_down_tile(
         acc0 = fmaf(static_cast<float>(diff0), 0.5f * d * __ldg(&a0->scale), acc0);
       }
       if (q == 0) {
-        atomicAdd(&y_accum[static_cast<size_t>(__ldg(tids + ec)) * dim + row0 + j], acc0);
+        const size_t y_idx = static_cast<size_t>(__ldg(tids + ec)) * dim + row0 + j;
+        if constexpr (DIRECT_STORE) y_accum[y_idx] = acc0;
+        else atomicAdd(&y_accum[y_idx], acc0);
       }
     }
   } else {
@@ -2528,9 +2958,13 @@ __device__ __forceinline__ void run_vtq_expert_down_tile(
           }
         }
         if (q == 0) {
-          atomicAdd(&y_accum[static_cast<size_t>(__ldg(tids + ec)) * dim + row0 + j], acc0);
+          const size_t y0 = static_cast<size_t>(__ldg(tids + ec)) * dim + row0 + j;
+          if constexpr (DIRECT_STORE) y_accum[y0] = acc0;
+          else atomicAdd(&y_accum[y0], acc0);
           if (nc == 2) {
-            atomicAdd(&y_accum[static_cast<size_t>(__ldg(tids + ec + 1)) * dim + row0 + j], acc1);
+            const size_t y1 = static_cast<size_t>(__ldg(tids + ec + 1)) * dim + row0 + j;
+            if constexpr (DIRECT_STORE) y_accum[y1] = acc1;
+            else atomicAdd(&y_accum[y1], acc1);
           }
         }
       } else if constexpr (MAX_NC >= 8) {
@@ -2575,7 +3009,9 @@ __device__ __forceinline__ void run_vtq_expert_down_tile(
             acc[i] += __shfl_xor_sync(0xffffffffu, acc[i], 8);
             const int c = (lane & 2) + (i & 1) + (i & 4);
             if (q == 0 && c < nc) {
-              atomicAdd(&y_accum[static_cast<size_t>(__ldg(tids + ec + c)) * dim + row0 + ra + (i & 2)], acc[i]);
+              const size_t y_idx = static_cast<size_t>(__ldg(tids + ec + c)) * dim + row0 + ra + (i & 2);
+              if constexpr (DIRECT_STORE) y_accum[y_idx] = acc[i];
+              else atomicAdd(&y_accum[y_idx], acc[i]);
             }
           }
         } else if constexpr (MAX_NC >= 16) {
@@ -2646,9 +3082,13 @@ __device__ __forceinline__ void run_vtq_expert_down_tile(
             acc1[i] += __shfl_xor_sync(0xffffffffu, acc1[i], 8);
             const int c = (lane & 2) + (i & 1) + (i & 4);
             if (q == 0) {
-              atomicAdd(&y_accum[static_cast<size_t>(__ldg(tids + ec + c)) * dim + row0 + ra + (i & 2)], acc0[i]);
+              const size_t y0 = static_cast<size_t>(__ldg(tids + ec + c)) * dim + row0 + ra + (i & 2);
+              if constexpr (DIRECT_STORE) y_accum[y0] = acc0[i];
+              else atomicAdd(&y_accum[y0], acc0[i]);
               if (c < nc1) {
-                atomicAdd(&y_accum[static_cast<size_t>(__ldg(tids + ec + 8 + c)) * dim + row0 + ra + (i & 2)], acc1[i]);
+                const size_t y1 = static_cast<size_t>(__ldg(tids + ec + 8 + c)) * dim + row0 + ra + (i & 2);
+                if constexpr (DIRECT_STORE) y_accum[y1] = acc1[i];
+                else atomicAdd(&y_accum[y1], acc1[i]);
               }
             }
           }
@@ -2672,7 +3112,7 @@ k_moe_experts_batched_vtq_gu(const vx::kern::vtq_k::VtqAct128* __restrict__ x_vt
                                         dim, inter_dim, limit, sz_w1, m_tile, lane);
 }
 
-template <int VTYPE, int MAX_NC, bool SPLIT_K4 = false>
+template <int VTYPE, int MAX_NC, bool SPLIT_K4 = false, bool DIRECT_STORE = false>
 __global__ void __launch_bounds__(128, (MAX_NC == 1) ? 8 : ((MAX_NC == 2) ? 6 : 4))
 k_moe_experts_batched_vtq_down(const vx::kern::vtq_k::VtqAct128* __restrict__ mid_vtq,
                                const int32_t* __restrict__ tok_ids, const HotExpertTask* __restrict__ tasks,
@@ -2680,9 +3120,9 @@ k_moe_experts_batched_vtq_down(const vx::kern::vtq_k::VtqAct128* __restrict__ mi
   const HotExpertTask tk = tasks[blockIdx.y];
   const int m_tile = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
   const int lane = static_cast<int>(threadIdx.x) & 31;
-  run_vtq_expert_down_tile<VTYPE, MAX_NC, SPLIT_K4>(mid_vtq, tok_ids, tk, y_accum,
-                                                    dim, inter_dim, off_w2, m_tile, lane,
-                                                    SPLIT_K4 ? static_cast<int>(blockIdx.z) : 0);
+  run_vtq_expert_down_tile<VTYPE, MAX_NC, SPLIT_K4, DIRECT_STORE>(mid_vtq, tok_ids, tk, y_accum,
+                                                                  dim, inter_dim, off_w2, m_tile, lane,
+                                                                  SPLIT_K4 ? static_cast<int>(blockIdx.z) : 0);
 }
 
 template <int VTYPE, int MAX_NC>
@@ -2697,15 +3137,157 @@ k_moe_expert_single_vtq_gu(const vx::kern::vtq_k::VtqAct128* __restrict__ x_vtq,
                                         dim, inter_dim, limit, sz_w1, m_tile, lane);
 }
 
-template <int VTYPE, int MAX_NC, bool SPLIT_K4 = false>
+template <int VTYPE, int MAX_NC, bool SPLIT_K4 = false, bool DIRECT_STORE = false>
 __global__ void __launch_bounds__(128, (MAX_NC == 1) ? 8 : ((MAX_NC == 2) ? 6 : 4))
 k_moe_expert_single_vtq_down(const vx::kern::vtq_k::VtqAct128* __restrict__ mid_vtq,
                              const int32_t* __restrict__ tok_ids, HotExpertTask tk,
                              float* __restrict__ y_accum, int dim, int inter_dim, size_t off_w2) {
   const int m_tile = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
   const int lane = static_cast<int>(threadIdx.x) & 31;
-  run_vtq_expert_down_tile<VTYPE, MAX_NC, SPLIT_K4>(mid_vtq, tok_ids, tk, y_accum, dim, inter_dim, off_w2, m_tile, lane,
-                                                    SPLIT_K4 ? static_cast<int>(blockIdx.z) : 0);
+  run_vtq_expert_down_tile<VTYPE, MAX_NC, SPLIT_K4, DIRECT_STORE>(mid_vtq, tok_ids, tk, y_accum, dim, inter_dim, off_w2, m_tile, lane,
+                                                                  SPLIT_K4 ? static_cast<int>(blockIdx.z) : 0);
+}
+
+// ============================================================================================================
+// Wave 6B P0-1: Zero-Spill Persistent Single-Pass Mixed-Tier VTQ Decode Kernels
+//   - Eliminates 2-pass mixed-tier launch & 21,504 empty CTA grid explosion inside CUDA Graphs!
+//   - Dynamic `nt <= 2` (`dp4a`, 6 CTAs/SM) vs `nt >= 3` (`HMMA.884`, 4 CTAs/SM) specialization!
+//   - Optional `DIRECT_STORE` writes non-atomically into `det_y_slots_dev` (zero memset + det=True)!
+// ============================================================================================================
+template <int VTYPE0, int VTYPE1>
+__global__ void __launch_bounds__(128, (VTYPE0 == VTYPE1 && VTYPE0 != 65 && VTYPE0 != 67) ? 6 : ((VTYPE0 == VTYPE1) ? 5 : 4))
+k_moe_vtq_persist_small_gu(const vx::kern::vtq_k::VtqAct128* __restrict__ x_vtq,
+                           const int32_t* __restrict__ tok_ids, const float* __restrict__ tok_weights,
+                           const HotExpertTask* __restrict__ tasks, const uint8_t* __restrict__ task_tiers,
+                           const int32_t* __restrict__ counts, float* __restrict__ scratch_inter,
+                           int dim, int inter_dim, float limit, size_t sz_w1_0, size_t sz_w1_1) {
+  const int n_small = counts[0];
+  if (n_small <= 0) return;
+  const int tiles_per_exp = ((inter_dim >> 3) + 3) >> 2;
+  const int total_work = n_small * tiles_per_exp;
+  const int wid = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  for (int w = static_cast<int>(blockIdx.x); w < total_work; w += static_cast<int>(gridDim.x)) {
+    const int ti = w / tiles_per_exp;
+    const int blk_x = w - ti * tiles_per_exp;
+    const HotExpertTask tk = tasks[ti];
+    const int m_tile = blk_x * 4 + wid;
+    if constexpr (VTYPE0 == VTYPE1) {
+      run_vtq_expert_gu_tile<VTYPE0, 2>(x_vtq, tok_ids, tok_weights, tk, scratch_inter,
+                                        dim, inter_dim, limit, sz_w1_0, m_tile, lane);
+    } else {
+      if (task_tiers[ti] == 0u) {
+        run_vtq_expert_gu_tile<VTYPE0, 2>(x_vtq, tok_ids, tok_weights, tk, scratch_inter,
+                                          dim, inter_dim, limit, sz_w1_0, m_tile, lane);
+      } else {
+        run_vtq_expert_gu_tile<VTYPE1, 2>(x_vtq, tok_ids, tok_weights, tk, scratch_inter,
+                                          dim, inter_dim, limit, sz_w1_1, m_tile, lane);
+      }
+    }
+  }
+}
+
+template <int VTYPE0, int VTYPE1>
+__global__ void __launch_bounds__(128, 4)
+k_moe_vtq_persist_large_gu(const vx::kern::vtq_k::VtqAct128* __restrict__ x_vtq,
+                           const int32_t* __restrict__ tok_ids, const float* __restrict__ tok_weights,
+                           const HotExpertTask* __restrict__ tasks, const uint8_t* __restrict__ task_tiers,
+                           const int32_t* __restrict__ counts, float* __restrict__ scratch_inter,
+                           int dim, int inter_dim, float limit, size_t sz_w1_0, size_t sz_w1_1) {
+  const int n_large = counts[1];
+  if (n_large <= 0) return;
+  const int n_small = counts[0];
+  const int tiles_per_exp = ((inter_dim >> 3) + 3) >> 2;
+  const int total_work = n_large * tiles_per_exp;
+  const int wid = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  for (int w = static_cast<int>(blockIdx.x); w < total_work; w += static_cast<int>(gridDim.x)) {
+    const int li = w / tiles_per_exp;
+    const int blk_x = w - li * tiles_per_exp;
+    const int ti = n_small + li;
+    const HotExpertTask tk = tasks[ti];
+    const int m_tile = blk_x * 4 + wid;
+    if constexpr (VTYPE0 == VTYPE1) {
+      run_vtq_expert_gu_tile<VTYPE0, 8>(x_vtq, tok_ids, tok_weights, tk, scratch_inter,
+                                        dim, inter_dim, limit, sz_w1_0, m_tile, lane);
+    } else {
+      if (task_tiers[ti] == 0u) {
+        run_vtq_expert_gu_tile<VTYPE0, 8>(x_vtq, tok_ids, tok_weights, tk, scratch_inter,
+                                          dim, inter_dim, limit, sz_w1_0, m_tile, lane);
+      } else {
+        run_vtq_expert_gu_tile<VTYPE1, 8>(x_vtq, tok_ids, tok_weights, tk, scratch_inter,
+                                          dim, inter_dim, limit, sz_w1_1, m_tile, lane);
+      }
+    }
+  }
+}
+
+template <int VTYPE0, int VTYPE1, bool DIRECT_STORE>
+__global__ void __launch_bounds__(128, (VTYPE0 == VTYPE1) ? 6 : 4)
+k_moe_vtq_persist_small_down(const vx::kern::vtq_k::VtqAct128* __restrict__ mid_vtq,
+                             const int32_t* __restrict__ tok_ids, const HotExpertTask* __restrict__ tasks,
+                             const uint8_t* __restrict__ task_tiers, const int32_t* __restrict__ counts,
+                             float* __restrict__ y_accum, int dim, int inter_dim,
+                             size_t off_w2_0, size_t off_w2_1) {
+  const int n_small = counts[0];
+  if (n_small <= 0) return;
+  const int tiles_per_exp = ((dim >> 3) + 3) >> 2;
+  const int total_work = n_small * tiles_per_exp;
+  const int wid = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  for (int w = static_cast<int>(blockIdx.x); w < total_work; w += static_cast<int>(gridDim.x)) {
+    const int ti = w / tiles_per_exp;
+    const int blk_x = w - ti * tiles_per_exp;
+    const HotExpertTask tk = tasks[ti];
+    const int m_tile = blk_x * 4 + wid;
+    if constexpr (VTYPE0 == VTYPE1) {
+      run_vtq_expert_down_tile<VTYPE0, 2, false, DIRECT_STORE>(
+          mid_vtq, tok_ids, tk, y_accum, dim, inter_dim, off_w2_0, m_tile, lane, 0);
+    } else {
+      if (task_tiers[ti] == 0u) {
+        run_vtq_expert_down_tile<VTYPE0, 2, false, DIRECT_STORE>(
+            mid_vtq, tok_ids, tk, y_accum, dim, inter_dim, off_w2_0, m_tile, lane, 0);
+      } else {
+        run_vtq_expert_down_tile<VTYPE1, 2, false, DIRECT_STORE>(
+            mid_vtq, tok_ids, tk, y_accum, dim, inter_dim, off_w2_1, m_tile, lane, 0);
+      }
+    }
+  }
+}
+
+template <int VTYPE0, int VTYPE1, bool DIRECT_STORE>
+__global__ void __launch_bounds__(128, 4)
+k_moe_vtq_persist_large_down(const vx::kern::vtq_k::VtqAct128* __restrict__ mid_vtq,
+                             const int32_t* __restrict__ tok_ids, const HotExpertTask* __restrict__ tasks,
+                             const uint8_t* __restrict__ task_tiers, const int32_t* __restrict__ counts,
+                             float* __restrict__ y_accum, int dim, int inter_dim,
+                             size_t off_w2_0, size_t off_w2_1) {
+  const int n_large = counts[1];
+  if (n_large <= 0) return;
+  const int n_small = counts[0];
+  const int tiles_per_exp = ((dim >> 3) + 3) >> 2;
+  const int total_work = n_large * tiles_per_exp;
+  const int wid = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  for (int w = static_cast<int>(blockIdx.x); w < total_work; w += static_cast<int>(gridDim.x)) {
+    const int li = w / tiles_per_exp;
+    const int blk_x = w - li * tiles_per_exp;
+    const int ti = n_small + li;
+    const HotExpertTask tk = tasks[ti];
+    const int m_tile = blk_x * 4 + wid;
+    if constexpr (VTYPE0 == VTYPE1) {
+      run_vtq_expert_down_tile<VTYPE0, 8, false, DIRECT_STORE>(
+          mid_vtq, tok_ids, tk, y_accum, dim, inter_dim, off_w2_0, m_tile, lane, 0);
+    } else {
+      if (task_tiers[ti] == 0u) {
+        run_vtq_expert_down_tile<VTYPE0, 8, false, DIRECT_STORE>(
+            mid_vtq, tok_ids, tk, y_accum, dim, inter_dim, off_w2_0, m_tile, lane, 0);
+      } else {
+        run_vtq_expert_down_tile<VTYPE1, 8, false, DIRECT_STORE>(
+            mid_vtq, tok_ids, tk, y_accum, dim, inter_dim, off_w2_1, m_tile, lane, 0);
+      }
+    }
+  }
 }
 
 // ============================================================================================================
@@ -2861,7 +3443,7 @@ __device__ __forceinline__ void ds_vtq_f16_gu_pass(
   }
 }
 
-template <int VTYPE, int NTILES, int MAX_CELLS>
+template <int VTYPE, int NTILES, int MAX_CELLS, bool DIRECT_STORE = false>
 __device__ __forceinline__ void ds_vtq_f16_down_pass(
     const uint8_t* __restrict__ w2, bool valid_tile,
     const vx::kern::vtq_k::DirectRegBook<VTYPE>& rbook,
@@ -2960,8 +3542,10 @@ __device__ __forceinline__ void ds_vtq_f16_down_pass(
         acc[t][i] += __shfl_xor_sync(0xffffffffu, acc[t][i], 8);
         const int c = (lane & 2) + (i & 1) + (i & 4);
         if (q == 0 && c < rem_t) {
-          atomicAdd(&y_accum[static_cast<size_t>(sh_tids[t * 8 + c]) * dim + row0 + ra + (i & 2)],
-                    acc[t][i] * 0.125f);
+          const size_t y_idx = static_cast<size_t>(sh_tids[t * 8 + c]) * dim + row0 + ra + (i & 2);
+          const float out_v = acc[t][i] * 0.125f;
+          if constexpr (DIRECT_STORE) y_accum[y_idx] = out_v;
+          else atomicAdd(&y_accum[y_idx], out_v);
         }
       }
     }
@@ -3011,38 +3595,49 @@ __device__ __forceinline__ void run_vtq_prefill_f16_gu_task(
   float* out_base = scratch_inter + static_cast<size_t>(tk.inter_off) * inter_dim;
 
   for (int ec = 0; ec < tk.n_tok;) {
-    const int nc = min(kMaxCells, tk.n_tok - ec);
+    const int rem = tk.n_tok - ec;
+    const int nc = (MAX_NTILES == 4 && rem > kMaxCells && rem <= 2 * kMaxCells)
+                       ? ((rem + 1) >> 1)
+                       : min(kMaxCells, rem);
     if constexpr (MAX_NTILES == 1) {
       ds_vtq_f16_gu_pass<VTYPE, 1, kMaxCells>(
           w_my, valid_tile, rbook, tids, twts, x_qp_u4, x_sm, sh_ids, sh_twts,
           ec, nc, NB, inter_dim, row0, limit, tid, pair_id, is_up, lane, q, j, ra, out_base);
-    } else if (nc <= 8) {
-      ds_vtq_f16_gu_pass<VTYPE, 1, kMaxCells>(
-          w_my, valid_tile, rbook, tids, twts, x_qp_u4, x_sm, sh_ids, sh_twts,
-          ec, nc, NB, inter_dim, row0, limit, tid, pair_id, is_up, lane, q, j, ra, out_base);
     } else if constexpr (MAX_NTILES == 2) {
-      ds_vtq_f16_gu_pass<VTYPE, 2, kMaxCells>(
-          w_my, valid_tile, rbook, tids, twts, x_qp_u4, x_sm, sh_ids, sh_twts,
-          ec, nc, NB, inter_dim, row0, limit, tid, pair_id, is_up, lane, q, j, ra, out_base);
-    } else if (nc <= 16) {
-      ds_vtq_f16_gu_pass<VTYPE, 2, kMaxCells>(
-          w_my, valid_tile, rbook, tids, twts, x_qp_u4, x_sm, sh_ids, sh_twts,
-          ec, nc, NB, inter_dim, row0, limit, tid, pair_id, is_up, lane, q, j, ra, out_base);
-    } else if (nc <= 24) {
-      ds_vtq_f16_gu_pass<VTYPE, 3, kMaxCells>(
-          w_my, valid_tile, rbook, tids, twts, x_qp_u4, x_sm, sh_ids, sh_twts,
-          ec, nc, NB, inter_dim, row0, limit, tid, pair_id, is_up, lane, q, j, ra, out_base);
+      if (nc <= 8) {
+        ds_vtq_f16_gu_pass<VTYPE, 1, kMaxCells>(
+            w_my, valid_tile, rbook, tids, twts, x_qp_u4, x_sm, sh_ids, sh_twts,
+            ec, nc, NB, inter_dim, row0, limit, tid, pair_id, is_up, lane, q, j, ra, out_base);
+      } else {
+        ds_vtq_f16_gu_pass<VTYPE, 2, kMaxCells>(
+            w_my, valid_tile, rbook, tids, twts, x_qp_u4, x_sm, sh_ids, sh_twts,
+            ec, nc, NB, inter_dim, row0, limit, tid, pair_id, is_up, lane, q, j, ra, out_base);
+      }
     } else {
-      ds_vtq_f16_gu_pass<VTYPE, 4, kMaxCells>(
-          w_my, valid_tile, rbook, tids, twts, x_qp_u4, x_sm, sh_ids, sh_twts,
-          ec, nc, NB, inter_dim, row0, limit, tid, pair_id, is_up, lane, q, j, ra, out_base);
+      if (nc <= 8) {
+        ds_vtq_f16_gu_pass<VTYPE, 1, kMaxCells>(
+            w_my, valid_tile, rbook, tids, twts, x_qp_u4, x_sm, sh_ids, sh_twts,
+            ec, nc, NB, inter_dim, row0, limit, tid, pair_id, is_up, lane, q, j, ra, out_base);
+      } else if (nc <= 16) {
+        ds_vtq_f16_gu_pass<VTYPE, 2, kMaxCells>(
+            w_my, valid_tile, rbook, tids, twts, x_qp_u4, x_sm, sh_ids, sh_twts,
+            ec, nc, NB, inter_dim, row0, limit, tid, pair_id, is_up, lane, q, j, ra, out_base);
+      } else if (nc <= 24) {
+        ds_vtq_f16_gu_pass<VTYPE, 3, kMaxCells>(
+            w_my, valid_tile, rbook, tids, twts, x_qp_u4, x_sm, sh_ids, sh_twts,
+            ec, nc, NB, inter_dim, row0, limit, tid, pair_id, is_up, lane, q, j, ra, out_base);
+      } else {
+        ds_vtq_f16_gu_pass<VTYPE, 4, kMaxCells>(
+            w_my, valid_tile, rbook, tids, twts, x_qp_u4, x_sm, sh_ids, sh_twts,
+            ec, nc, NB, inter_dim, row0, limit, tid, pair_id, is_up, lane, q, j, ra, out_base);
+      }
     }
     ec += nc;
     if (ec < tk.n_tok) __syncthreads();
   }
 }
 
-template <int VTYPE, int MAX_NTILES>
+template <int VTYPE, int MAX_NTILES, bool DIRECT_STORE = false>
 __device__ __forceinline__ void run_vtq_prefill_f16_down_task(
     const __half* __restrict__ mid_rot_f16,
     const int32_t* __restrict__ tok_ids, HotExpertTask tk,
@@ -3079,31 +3674,42 @@ __device__ __forceinline__ void run_vtq_prefill_f16_down_task(
   const uint4* mid_qp_u4 = reinterpret_cast<const uint4*>(mid_rot_f16);
 
   for (int ec = 0; ec < tk.n_tok;) {
-    const int nc = min(kMaxCells, tk.n_tok - ec);
+    const int rem = tk.n_tok - ec;
+    const int nc = (MAX_NTILES == 4 && rem > kMaxCells && rem <= 2 * kMaxCells)
+                       ? ((rem + 1) >> 1)
+                       : min(kMaxCells, rem);
     if constexpr (MAX_NTILES == 1) {
-      ds_vtq_f16_down_pass<VTYPE, 1, kMaxCells>(
-          w2, valid_tile, rbook, tids, mid_qp_u4, x_sm, sh_tids,
-          tk.inter_off, ec, nc, NB, dim, row0, tid, lane, q, j, ra, y_accum);
-    } else if (nc <= 8) {
-      ds_vtq_f16_down_pass<VTYPE, 1, kMaxCells>(
+      ds_vtq_f16_down_pass<VTYPE, 1, kMaxCells, DIRECT_STORE>(
           w2, valid_tile, rbook, tids, mid_qp_u4, x_sm, sh_tids,
           tk.inter_off, ec, nc, NB, dim, row0, tid, lane, q, j, ra, y_accum);
     } else if constexpr (MAX_NTILES == 2) {
-      ds_vtq_f16_down_pass<VTYPE, 2, kMaxCells>(
-          w2, valid_tile, rbook, tids, mid_qp_u4, x_sm, sh_tids,
-          tk.inter_off, ec, nc, NB, dim, row0, tid, lane, q, j, ra, y_accum);
-    } else if (nc <= 16) {
-      ds_vtq_f16_down_pass<VTYPE, 2, kMaxCells>(
-          w2, valid_tile, rbook, tids, mid_qp_u4, x_sm, sh_tids,
-          tk.inter_off, ec, nc, NB, dim, row0, tid, lane, q, j, ra, y_accum);
-    } else if (nc <= 24) {
-      ds_vtq_f16_down_pass<VTYPE, 3, kMaxCells>(
-          w2, valid_tile, rbook, tids, mid_qp_u4, x_sm, sh_tids,
-          tk.inter_off, ec, nc, NB, dim, row0, tid, lane, q, j, ra, y_accum);
+      if (nc <= 8) {
+        ds_vtq_f16_down_pass<VTYPE, 1, kMaxCells, DIRECT_STORE>(
+            w2, valid_tile, rbook, tids, mid_qp_u4, x_sm, sh_tids,
+            tk.inter_off, ec, nc, NB, dim, row0, tid, lane, q, j, ra, y_accum);
+      } else {
+        ds_vtq_f16_down_pass<VTYPE, 2, kMaxCells, DIRECT_STORE>(
+            w2, valid_tile, rbook, tids, mid_qp_u4, x_sm, sh_tids,
+            tk.inter_off, ec, nc, NB, dim, row0, tid, lane, q, j, ra, y_accum);
+      }
     } else {
-      ds_vtq_f16_down_pass<VTYPE, 4, kMaxCells>(
-          w2, valid_tile, rbook, tids, mid_qp_u4, x_sm, sh_tids,
-          tk.inter_off, ec, nc, NB, dim, row0, tid, lane, q, j, ra, y_accum);
+      if (nc <= 8) {
+        ds_vtq_f16_down_pass<VTYPE, 1, kMaxCells, DIRECT_STORE>(
+            w2, valid_tile, rbook, tids, mid_qp_u4, x_sm, sh_tids,
+            tk.inter_off, ec, nc, NB, dim, row0, tid, lane, q, j, ra, y_accum);
+      } else if (nc <= 16) {
+        ds_vtq_f16_down_pass<VTYPE, 2, kMaxCells, DIRECT_STORE>(
+            w2, valid_tile, rbook, tids, mid_qp_u4, x_sm, sh_tids,
+            tk.inter_off, ec, nc, NB, dim, row0, tid, lane, q, j, ra, y_accum);
+      } else if (nc <= 24) {
+        ds_vtq_f16_down_pass<VTYPE, 3, kMaxCells, DIRECT_STORE>(
+            w2, valid_tile, rbook, tids, mid_qp_u4, x_sm, sh_tids,
+            tk.inter_off, ec, nc, NB, dim, row0, tid, lane, q, j, ra, y_accum);
+      } else {
+        ds_vtq_f16_down_pass<VTYPE, 4, kMaxCells, DIRECT_STORE>(
+            w2, valid_tile, rbook, tids, mid_qp_u4, x_sm, sh_tids,
+            tk.inter_off, ec, nc, NB, dim, row0, tid, lane, q, j, ra, y_accum);
+      }
     }
     ec += nc;
     if (ec < tk.n_tok) __syncthreads();
@@ -3111,7 +3717,7 @@ __device__ __forceinline__ void run_vtq_prefill_f16_down_task(
 }
 
 template <int VTYPE, int MAX_NTILES>
-__global__ void __launch_bounds__(256, (MAX_NTILES == 1) ? 4 : ((MAX_NTILES <= 2) ? 4 : 2))
+__global__ void __launch_bounds__(256, (MAX_NTILES == 1) ? 4 : ((MAX_NTILES <= 2) ? 3 : 2))
 k_moe_vtq_prefill_f16_batched_gu(const __half* __restrict__ x_rot_f16,
                                  const int32_t* __restrict__ tok_ids, const float* __restrict__ tok_weights,
                                  const HotExpertTask* __restrict__ tasks, float* __restrict__ scratch_inter,
@@ -3121,17 +3727,17 @@ k_moe_vtq_prefill_f16_batched_gu(const __half* __restrict__ x_rot_f16,
                                                  dim, inter_dim, limit, sz_w1);
 }
 
-template <int VTYPE, int MAX_NTILES>
-__global__ void __launch_bounds__(256, (MAX_NTILES == 1) ? 4 : ((MAX_NTILES <= 2) ? 4 : 2))
+template <int VTYPE, int MAX_NTILES, bool DIRECT_STORE = false>
+__global__ void __launch_bounds__(256, (MAX_NTILES == 1) ? 4 : ((MAX_NTILES <= 2) ? 3 : 2))
 k_moe_vtq_prefill_f16_batched_down(const __half* __restrict__ mid_rot_f16,
                                    const int32_t* __restrict__ tok_ids, const HotExpertTask* __restrict__ tasks,
                                    float* __restrict__ y_accum, int dim, int inter_dim, size_t off_w2) {
   const HotExpertTask tk = tasks[blockIdx.y];
-  run_vtq_prefill_f16_down_task<VTYPE, MAX_NTILES>(mid_rot_f16, tok_ids, tk, y_accum, dim, inter_dim, off_w2);
+  run_vtq_prefill_f16_down_task<VTYPE, MAX_NTILES, DIRECT_STORE>(mid_rot_f16, tok_ids, tk, y_accum, dim, inter_dim, off_w2);
 }
 
 template <int VTYPE, int MAX_NTILES>
-__global__ void __launch_bounds__(256, (MAX_NTILES == 1) ? 4 : ((MAX_NTILES <= 2) ? 4 : 2))
+__global__ void __launch_bounds__(256, (MAX_NTILES == 1) ? 4 : ((MAX_NTILES <= 2) ? 3 : 2))
 k_moe_vtq_prefill_f16_single_gu(const __half* __restrict__ x_rot_f16,
                                 const int32_t* __restrict__ tok_ids, const float* __restrict__ tok_weights,
                                 HotExpertTask tk, float* __restrict__ scratch_inter,
@@ -3140,12 +3746,12 @@ k_moe_vtq_prefill_f16_single_gu(const __half* __restrict__ x_rot_f16,
                                                  dim, inter_dim, limit, sz_w1);
 }
 
-template <int VTYPE, int MAX_NTILES>
-__global__ void __launch_bounds__(256, (MAX_NTILES == 1) ? 4 : ((MAX_NTILES <= 2) ? 4 : 2))
+template <int VTYPE, int MAX_NTILES, bool DIRECT_STORE = false>
+__global__ void __launch_bounds__(256, (MAX_NTILES == 1) ? 4 : ((MAX_NTILES <= 2) ? 3 : 2))
 k_moe_vtq_prefill_f16_single_down(const __half* __restrict__ mid_rot_f16,
                                   const int32_t* __restrict__ tok_ids, HotExpertTask tk,
                                   float* __restrict__ y_accum, int dim, int inter_dim, size_t off_w2) {
-  run_vtq_prefill_f16_down_task<VTYPE, MAX_NTILES>(mid_rot_f16, tok_ids, tk, y_accum, dim, inter_dim, off_w2);
+  run_vtq_prefill_f16_down_task<VTYPE, MAX_NTILES, DIRECT_STORE>(mid_rot_f16, tok_ids, tk, y_accum, dim, inter_dim, off_w2);
 }
 
 // ============================================================================================================
@@ -3232,12 +3838,25 @@ k_scatter_add_f32_rows(const float* __restrict__ src_f32, const int32_t* __restr
   atomicAdd(&y_accum[static_cast<size_t>(id) * static_cast<size_t>(dim) + static_cast<size_t>(c)], v);
 }
 
+__global__ void __launch_bounds__(256, 4)
+k_scatter_store_f32_rows(const float* __restrict__ src_f32, const int32_t* __restrict__ tok_ids,
+                         float* __restrict__ y_accum, int nc, int dim) {
+  const int row = static_cast<int>(blockIdx.y);
+  if (row >= nc) return;
+  const int id = __ldg(tok_ids + row);
+  const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+  if (c >= dim) return;
+  y_accum[static_cast<size_t>(id) * static_cast<size_t>(dim) + static_cast<size_t>(c)] =
+      src_f32[static_cast<size_t>(row) * static_cast<size_t>(dim) + static_cast<size_t>(c)];
+}
+
 template <int VTYPE>
 static VtqCublasStatus try_vtq_cublas_single(DevVtqScratch& scr,
                                              const int32_t* tok_ids, const float* tok_weights,
                                              int n_tok, const uint8_t* packed_slab,
                                              float* y_accum, float* scratch_inter,
-                                             int dim, int inter_dim, float swiglu_limit, cudaStream_t stream) {
+                                             int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
+                                             const int32_t* down_tok_ids = nullptr) {
   using namespace vx::quant::vtq;
   constexpr int TB = Traits<VTYPE>::kTileBytes;
   if (n_tok <= 0 || (dim & 127) != 0 || (inter_dim & 127) != 0) return VtqCublasStatus::Unavailable;
@@ -3335,8 +3954,13 @@ static VtqCublasStatus try_vtq_cublas_single(DevVtqScratch& scr,
     }
 
     const dim3 grd_scat(static_cast<unsigned>((dim + 255) / 256), static_cast<unsigned>(nc));
-    k_scatter_add_f32_rows<<<grd_scat, 256, 0, stream>>>(
-        scr.cublas_tmp_f32, tok_ids + c0, y_accum, nc, dim);
+    if (down_tok_ids != nullptr) {
+      k_scatter_store_f32_rows<<<grd_scat, 256, 0, stream>>>(
+          scr.cublas_tmp_f32, down_tok_ids + c0, y_accum, nc, dim);
+    } else {
+      k_scatter_add_f32_rows<<<grd_scat, 256, 0, stream>>>(
+          scr.cublas_tmp_f32, tok_ids + c0, y_accum, nc, dim);
+    }
   }
   return VtqCublasStatus::Success;
 }
@@ -3424,85 +4048,93 @@ void dispatch_vtq_batched(const DevVtqScratch& scr, bool use_f16_prefill,
                           const int32_t* tok_ids, const float* tok_weights,
                           const HotExpertTask* tasks_dev, int n_tasks, int max_n_tok, int n_inter,
                           float* y_accum, float* scratch_inter,
-                          int dim, int inter_dim, float swiglu_limit, cudaStream_t stream) {
+                          int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
+                          int layer_M = 0, const int32_t* down_tok_ids = nullptr) {
   const int nb_gu = dim >> 7;
   const int nb_dn = inter_dim >> 7;
   if (nb_gu <= 0 || nb_dn <= 0) return;
+  const int32_t* const dn_ids = (down_tok_ids != nullptr) ? down_tok_ids : tok_ids;
   const size_t sz_w1 = static_cast<size_t>(inter_dim >> 3) * nb_gu * vx::quant::vtq::Traits<VTYPE>::kTileBytes;
   const size_t off_w2 = 2 * sz_w1;
   const int qm_grd = (n_inter * nb_dn + 3) / 4;
 
+  const bool direct_store = (down_tok_ids != nullptr);
   if (use_f16_prefill) {
     const dim3 grd_gu(static_cast<unsigned>((inter_dim + 31) / 32), static_cast<unsigned>(n_tasks));
     const dim3 grd_dn(static_cast<unsigned>((dim + 63) / 64), static_cast<unsigned>(n_tasks));
+    auto launch_f16_dn = [&]<int NT>() {
+      if (direct_store) {
+        k_moe_vtq_prefill_f16_batched_down<VTYPE, NT, true><<<grd_dn, 256, 0, stream>>>(
+            scr.mid_rot_f16, dn_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
+      } else {
+        k_moe_vtq_prefill_f16_batched_down<VTYPE, NT, false><<<grd_dn, 256, 0, stream>>>(
+            scr.mid_rot_f16, dn_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
+      }
+    };
     if (max_n_tok <= 8) {
       k_moe_vtq_prefill_f16_batched_gu<VTYPE, 1><<<grd_gu, 256, 0, stream>>>(
           scr.x_rot_f16, tok_ids, tok_weights, tasks_dev, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
       k_rot_f32_to_f16_qp<<<qm_grd, 128, 0, stream>>>(scratch_inter, n_inter, nb_dn, scr.mid_rot_f16);
-      k_moe_vtq_prefill_f16_batched_down<VTYPE, 1><<<grd_dn, 256, 0, stream>>>(
-          scr.mid_rot_f16, tok_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
+      launch_f16_dn.template operator()<1>();
     } else if (max_n_tok <= 16) {
       k_moe_vtq_prefill_f16_batched_gu<VTYPE, 2><<<grd_gu, 256, 0, stream>>>(
           scr.x_rot_f16, tok_ids, tok_weights, tasks_dev, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
       k_rot_f32_to_f16_qp<<<qm_grd, 128, 0, stream>>>(scratch_inter, n_inter, nb_dn, scr.mid_rot_f16);
-      k_moe_vtq_prefill_f16_batched_down<VTYPE, 2><<<grd_dn, 256, 0, stream>>>(
-          scr.mid_rot_f16, tok_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
+      launch_f16_dn.template operator()<2>();
     } else {
       k_moe_vtq_prefill_f16_batched_gu<VTYPE, 4><<<grd_gu, 256, 0, stream>>>(
           scr.x_rot_f16, tok_ids, tok_weights, tasks_dev, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
       k_rot_f32_to_f16_qp<<<qm_grd, 128, 0, stream>>>(scratch_inter, n_inter, nb_dn, scr.mid_rot_f16);
-      k_moe_vtq_prefill_f16_batched_down<VTYPE, 4><<<grd_dn, 256, 0, stream>>>(
-          scr.mid_rot_f16, tok_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
+      launch_f16_dn.template operator()<4>();
     }
     return;
   }
 
   const dim3 grd_gu(static_cast<unsigned>(((inter_dim >> 3) + 3) >> 2), static_cast<unsigned>(n_tasks));
-  const bool use_split_k = (n_tasks <= 4 && max_n_tok <= 2 && nb_dn >= 4);
+  const bool use_split_k = !direct_store && ds41_vtq_w2_use_split_k(n_tasks, max_n_tok, nb_dn, layer_M);
+  auto launch_dec_dn = [&]<int NC>() {
+    if (direct_store) {
+      const dim3 grd_dn(static_cast<unsigned>(((dim >> 3) + 3) >> 2), static_cast<unsigned>(n_tasks));
+      k_moe_experts_batched_vtq_down<VTYPE, NC, false, true><<<grd_dn, 128, 0, stream>>>(
+          scr.mid_vtq, dn_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
+      return;
+    }
+    if constexpr (NC <= 2) {
+      if (use_split_k) {
+        const dim3 grd_dn(static_cast<unsigned>(((dim >> 3) + 3) >> 2), static_cast<unsigned>(n_tasks), 4u);
+        k_moe_experts_batched_vtq_down<VTYPE, NC, true, false><<<grd_dn, 128, 0, stream>>>(
+            scr.mid_vtq, dn_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
+        return;
+      }
+    }
+    const dim3 grd_dn(static_cast<unsigned>(((dim >> 3) + 3) >> 2), static_cast<unsigned>(n_tasks));
+    k_moe_experts_batched_vtq_down<VTYPE, NC, false, false><<<grd_dn, 128, 0, stream>>>(
+        scr.mid_vtq, dn_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
+  };
   if (max_n_tok <= 1) {
     k_moe_experts_batched_vtq_gu<VTYPE, 1><<<grd_gu, 128, 0, stream>>>(
         scr.x_vtq, tok_ids, tok_weights, tasks_dev, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
     k_quantize_rows_to_vtq_act128<float><<<qm_grd, 128, 0, stream>>>(
         scratch_inter, n_inter, nb_dn, scr.mid_vtq);
-    if (use_split_k) {
-      const dim3 grd_dn(static_cast<unsigned>(((dim >> 3) + 3) >> 2), static_cast<unsigned>(n_tasks), 4u);
-      k_moe_experts_batched_vtq_down<VTYPE, 1, true><<<grd_dn, 128, 0, stream>>>(
-          scr.mid_vtq, tok_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
-    } else {
-      const dim3 grd_dn(static_cast<unsigned>(((dim >> 3) + 3) >> 2), static_cast<unsigned>(n_tasks));
-      k_moe_experts_batched_vtq_down<VTYPE, 1, false><<<grd_dn, 128, 0, stream>>>(
-          scr.mid_vtq, tok_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
-    }
+    launch_dec_dn.template operator()<1>();
   } else if (max_n_tok == 2) {
     k_moe_experts_batched_vtq_gu<VTYPE, 2><<<grd_gu, 128, 0, stream>>>(
         scr.x_vtq, tok_ids, tok_weights, tasks_dev, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
     k_quantize_rows_to_vtq_act128<float><<<qm_grd, 128, 0, stream>>>(
         scratch_inter, n_inter, nb_dn, scr.mid_vtq);
-    if (use_split_k) {
-      const dim3 grd_dn(static_cast<unsigned>(((dim >> 3) + 3) >> 2), static_cast<unsigned>(n_tasks), 4u);
-      k_moe_experts_batched_vtq_down<VTYPE, 2, true><<<grd_dn, 128, 0, stream>>>(
-          scr.mid_vtq, tok_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
-    } else {
-      const dim3 grd_dn(static_cast<unsigned>(((dim >> 3) + 3) >> 2), static_cast<unsigned>(n_tasks));
-      k_moe_experts_batched_vtq_down<VTYPE, 2, false><<<grd_dn, 128, 0, stream>>>(
-          scr.mid_vtq, tok_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
-    }
+    launch_dec_dn.template operator()<2>();
   } else if (max_n_tok <= 8) {
     k_moe_experts_batched_vtq_gu<VTYPE, 8><<<grd_gu, 128, 0, stream>>>(
         scr.x_vtq, tok_ids, tok_weights, tasks_dev, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
     k_quantize_rows_to_vtq_act128<float><<<qm_grd, 128, 0, stream>>>(
         scratch_inter, n_inter, nb_dn, scr.mid_vtq);
-    const dim3 grd_dn(static_cast<unsigned>(((dim >> 3) + 3) >> 2), static_cast<unsigned>(n_tasks));
-    k_moe_experts_batched_vtq_down<VTYPE, 8, false><<<grd_dn, 128, 0, stream>>>(
-        scr.mid_vtq, tok_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
+    launch_dec_dn.template operator()<8>();
   } else {
     k_moe_experts_batched_vtq_gu<VTYPE, 16><<<grd_gu, 128, 0, stream>>>(
         scr.x_vtq, tok_ids, tok_weights, tasks_dev, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
     k_quantize_rows_to_vtq_act128<float><<<qm_grd, 128, 0, stream>>>(
         scratch_inter, n_inter, nb_dn, scr.mid_vtq);
-    const dim3 grd_dn(static_cast<unsigned>(((dim >> 3) + 3) >> 2), static_cast<unsigned>(n_tasks));
-    k_moe_experts_batched_vtq_down<VTYPE, 16, false><<<grd_dn, 128, 0, stream>>>(
-        scr.mid_vtq, tok_ids, tasks_dev, y_accum, dim, inter_dim, off_w2);
+    launch_dec_dn.template operator()<16>();
   }
 }
 
@@ -3511,21 +4143,25 @@ bool dispatch_vtq_single(DevVtqScratch& scr, bool use_f16_prefill,
                          const int32_t* tok_ids, const float* tok_weights,
                          int n_tok, const uint8_t* packed_slab,
                          float* y_accum, float* scratch_inter,
-                         int dim, int inter_dim, float swiglu_limit, cudaStream_t stream) {
+                         int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
+                         int layer_M = 0, int vtq_cublas_min_override = -1,
+                         const int32_t* down_tok_ids = nullptr) {
   const int nb_gu = dim >> 7;
   const int nb_dn = inter_dim >> 7;
   if (nb_gu <= 0 || nb_dn <= 0) return true;
+  const bool direct_store = (down_tok_ids != nullptr);
+  const int32_t* const dn_ids = direct_store ? down_tok_ids : tok_ids;
   const size_t sz_w1 = static_cast<size_t>(inter_dim >> 3) * nb_gu * vx::quant::vtq::Traits<VTYPE>::kTileBytes;
   const size_t off_w2 = 2 * sz_w1;
   const HotExpertTask tk{packed_slab, 0, n_tok, 0};
   const int qm_grd = (n_tok * nb_dn + 3) / 4;
 
   if (use_f16_prefill) {
-    const int min_cublas_nt = vtq_cublas_min_nt();
+    const int min_cublas_nt = (vtq_cublas_min_override >= 0) ? vtq_cublas_min_override : vtq_cublas_min_nt();
     if (min_cublas_nt > 0 && n_tok >= min_cublas_nt) {
       const VtqCublasStatus cst = try_vtq_cublas_single<VTYPE>(
           scr, tok_ids, tok_weights, n_tok, packed_slab,
-          y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream);
+          y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream, down_tok_ids);
       bool fallback_hmma = false;
       if (!ds41_vtq_cublas_should_continue(cst, &fallback_hmma)) {
         return false;
@@ -3534,76 +4170,143 @@ bool dispatch_vtq_single(DevVtqScratch& scr, bool use_f16_prefill,
     }
     const unsigned grd_gu = static_cast<unsigned>((inter_dim + 31) / 32);
     const unsigned grd_dn = static_cast<unsigned>((dim + 63) / 64);
+    auto launch_s_f16_dn = [&]<int NT>() {
+      if (direct_store) {
+        k_moe_vtq_prefill_f16_single_down<VTYPE, NT, true><<<grd_dn, 256, 0, stream>>>(
+            scr.mid_rot_f16, dn_ids, tk, y_accum, dim, inter_dim, off_w2);
+      } else {
+        k_moe_vtq_prefill_f16_single_down<VTYPE, NT, false><<<grd_dn, 256, 0, stream>>>(
+            scr.mid_rot_f16, dn_ids, tk, y_accum, dim, inter_dim, off_w2);
+      }
+    };
     if (n_tok <= 8) {
       k_moe_vtq_prefill_f16_single_gu<VTYPE, 1><<<grd_gu, 256, 0, stream>>>(
           scr.x_rot_f16, tok_ids, tok_weights, tk, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
       k_rot_f32_to_f16_qp<<<qm_grd, 128, 0, stream>>>(scratch_inter, n_tok, nb_dn, scr.mid_rot_f16);
-      k_moe_vtq_prefill_f16_single_down<VTYPE, 1><<<grd_dn, 256, 0, stream>>>(
-          scr.mid_rot_f16, tok_ids, tk, y_accum, dim, inter_dim, off_w2);
+      launch_s_f16_dn.template operator()<1>();
     } else if (n_tok <= 16) {
       k_moe_vtq_prefill_f16_single_gu<VTYPE, 2><<<grd_gu, 256, 0, stream>>>(
           scr.x_rot_f16, tok_ids, tok_weights, tk, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
       k_rot_f32_to_f16_qp<<<qm_grd, 128, 0, stream>>>(scratch_inter, n_tok, nb_dn, scr.mid_rot_f16);
-      k_moe_vtq_prefill_f16_single_down<VTYPE, 2><<<grd_dn, 256, 0, stream>>>(
-          scr.mid_rot_f16, tok_ids, tk, y_accum, dim, inter_dim, off_w2);
+      launch_s_f16_dn.template operator()<2>();
     } else {
       k_moe_vtq_prefill_f16_single_gu<VTYPE, 4><<<grd_gu, 256, 0, stream>>>(
           scr.x_rot_f16, tok_ids, tok_weights, tk, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
       k_rot_f32_to_f16_qp<<<qm_grd, 128, 0, stream>>>(scratch_inter, n_tok, nb_dn, scr.mid_rot_f16);
-      k_moe_vtq_prefill_f16_single_down<VTYPE, 4><<<grd_dn, 256, 0, stream>>>(
-          scr.mid_rot_f16, tok_ids, tk, y_accum, dim, inter_dim, off_w2);
+      launch_s_f16_dn.template operator()<4>();
     }
     return true;
   }
 
   const unsigned grd_gu = static_cast<unsigned>(((inter_dim >> 3) + 3) >> 2);
-  const bool use_split_k = (n_tok <= 2 && nb_dn >= 4);
+  const bool use_split_k = !direct_store && ds41_vtq_w2_use_split_k(/*n_tasks=*/1, n_tok, nb_dn, layer_M);
+  auto launch_s_dec_dn = [&]<int NC>() {
+    if (direct_store) {
+      const unsigned grd_dn = static_cast<unsigned>(((dim >> 3) + 3) >> 2);
+      k_moe_expert_single_vtq_down<VTYPE, NC, false, true><<<grd_dn, 128, 0, stream>>>(
+          scr.mid_vtq, dn_ids, tk, y_accum, dim, inter_dim, off_w2);
+      return;
+    }
+    if constexpr (NC <= 2) {
+      if (use_split_k) {
+        const dim3 grd_dn(static_cast<unsigned>(((dim >> 3) + 3) >> 2), 1u, 4u);
+        k_moe_expert_single_vtq_down<VTYPE, NC, true, false><<<grd_dn, 128, 0, stream>>>(
+            scr.mid_vtq, dn_ids, tk, y_accum, dim, inter_dim, off_w2);
+        return;
+      }
+    }
+    const unsigned grd_dn = static_cast<unsigned>(((dim >> 3) + 3) >> 2);
+    k_moe_expert_single_vtq_down<VTYPE, NC, false, false><<<grd_dn, 128, 0, stream>>>(
+        scr.mid_vtq, dn_ids, tk, y_accum, dim, inter_dim, off_w2);
+  };
   if (n_tok == 1) {
     k_moe_expert_single_vtq_gu<VTYPE, 1><<<grd_gu, 128, 0, stream>>>(
         scr.x_vtq, tok_ids, tok_weights, tk, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
     k_quantize_rows_to_vtq_act128<float><<<qm_grd, 128, 0, stream>>>(
         scratch_inter, n_tok, nb_dn, scr.mid_vtq);
-    if (use_split_k) {
-      const dim3 grd_dn(static_cast<unsigned>(((dim >> 3) + 3) >> 2), 1u, 4u);
-      k_moe_expert_single_vtq_down<VTYPE, 1, true><<<grd_dn, 128, 0, stream>>>(
-          scr.mid_vtq, tok_ids, tk, y_accum, dim, inter_dim, off_w2);
-    } else {
-      const unsigned grd_dn = static_cast<unsigned>(((dim >> 3) + 3) >> 2);
-      k_moe_expert_single_vtq_down<VTYPE, 1, false><<<grd_dn, 128, 0, stream>>>(
-          scr.mid_vtq, tok_ids, tk, y_accum, dim, inter_dim, off_w2);
-    }
+    launch_s_dec_dn.template operator()<1>();
   } else if (n_tok == 2) {
     k_moe_expert_single_vtq_gu<VTYPE, 2><<<grd_gu, 128, 0, stream>>>(
         scr.x_vtq, tok_ids, tok_weights, tk, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
     k_quantize_rows_to_vtq_act128<float><<<qm_grd, 128, 0, stream>>>(
         scratch_inter, n_tok, nb_dn, scr.mid_vtq);
-    if (use_split_k) {
-      const dim3 grd_dn(static_cast<unsigned>(((dim >> 3) + 3) >> 2), 1u, 4u);
-      k_moe_expert_single_vtq_down<VTYPE, 2, true><<<grd_dn, 128, 0, stream>>>(
-          scr.mid_vtq, tok_ids, tk, y_accum, dim, inter_dim, off_w2);
-    } else {
-      const unsigned grd_dn = static_cast<unsigned>(((dim >> 3) + 3) >> 2);
-      k_moe_expert_single_vtq_down<VTYPE, 2, false><<<grd_dn, 128, 0, stream>>>(
-          scr.mid_vtq, tok_ids, tk, y_accum, dim, inter_dim, off_w2);
-    }
+    launch_s_dec_dn.template operator()<2>();
   } else if (n_tok <= 8) {
     k_moe_expert_single_vtq_gu<VTYPE, 8><<<grd_gu, 128, 0, stream>>>(
         scr.x_vtq, tok_ids, tok_weights, tk, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
     k_quantize_rows_to_vtq_act128<float><<<qm_grd, 128, 0, stream>>>(
         scratch_inter, n_tok, nb_dn, scr.mid_vtq);
-    const unsigned grd_dn = static_cast<unsigned>(((dim >> 3) + 3) >> 2);
-    k_moe_expert_single_vtq_down<VTYPE, 8, false><<<grd_dn, 128, 0, stream>>>(
-        scr.mid_vtq, tok_ids, tk, y_accum, dim, inter_dim, off_w2);
+    launch_s_dec_dn.template operator()<8>();
   } else {
     k_moe_expert_single_vtq_gu<VTYPE, 16><<<grd_gu, 128, 0, stream>>>(
         scr.x_vtq, tok_ids, tok_weights, tk, scratch_inter, dim, inter_dim, swiglu_limit, sz_w1);
     k_quantize_rows_to_vtq_act128<float><<<qm_grd, 128, 0, stream>>>(
         scratch_inter, n_tok, nb_dn, scr.mid_vtq);
-    const unsigned grd_dn = static_cast<unsigned>(((dim >> 3) + 3) >> 2);
-    k_moe_expert_single_vtq_down<VTYPE, 16, false><<<grd_dn, 128, 0, stream>>>(
-        scr.mid_vtq, tok_ids, tk, y_accum, dim, inter_dim, off_w2);
+    launch_s_dec_dn.template operator()<16>();
   }
   return true;
+}
+
+template <int VTYPE0, int VTYPE1>
+void dispatch_vtq_unified_pair(const DevVtqScratch& scr,
+                               const int32_t* tok_ids, const float* tok_weights,
+                               const HotExpertTask* tasks_dev, const uint8_t* task_tiers_dev,
+                               const int32_t* moe_counts_dev,
+                               int B, int K,
+                               float* y_accum, float* scratch_inter,
+                               int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
+                               float* det_y_slots_dev,
+                               const int32_t* tok_slots_dev,
+                               const uint8_t* slot_mask_dev) {
+  const int total = B * K;
+  const int nb_gu = dim >> 7;
+  const int nb_dn = inter_dim >> 7;
+  const int tiles_gu = ((inter_dim >> 3) + 3) >> 2;
+  const int tiles_dn = ((dim >> 3) + 3) >> 2;
+  const size_t sz_w1_0 = static_cast<size_t>(inter_dim >> 3) * nb_gu * vx::quant::vtq::Traits<VTYPE0>::kTileBytes;
+  const size_t sz_w1_1 = static_cast<size_t>(inter_dim >> 3) * nb_gu * vx::quant::vtq::Traits<VTYPE1>::kTileBytes;
+  const size_t off_w2_0 = 2 * sz_w1_0;
+  const size_t off_w2_1 = 2 * sz_w1_1;
+
+  const unsigned g_s_gu = static_cast<unsigned>(std::min(480, total * tiles_gu));
+  k_moe_vtq_persist_small_gu<VTYPE0, VTYPE1><<<g_s_gu, 128, 0, stream>>>(
+      scr.x_vtq, tok_ids, tok_weights, tasks_dev, task_tiers_dev, moe_counts_dev,
+      scratch_inter, dim, inter_dim, swiglu_limit, sz_w1_0, sz_w1_1);
+  if (B >= 3) {
+    const unsigned g_l_gu = static_cast<unsigned>(std::min(320, std::max(1, total / 3) * tiles_gu));
+    k_moe_vtq_persist_large_gu<VTYPE0, VTYPE1><<<g_l_gu, 128, 0, stream>>>(
+        scr.x_vtq, tok_ids, tok_weights, tasks_dev, task_tiers_dev, moe_counts_dev,
+        scratch_inter, dim, inter_dim, swiglu_limit, sz_w1_0, sz_w1_1);
+  }
+
+  const unsigned qm_grd = static_cast<unsigned>((total * nb_dn + 3) / 4);
+  k_quantize_rows_to_vtq_act128_dev<float><<<qm_grd, 128, 0, stream>>>(
+      scratch_inter, moe_counts_dev + 2, nb_dn, scr.mid_vtq);
+
+  const bool use_direct = (det_y_slots_dev != nullptr && tok_slots_dev != nullptr && slot_mask_dev != nullptr);
+  const unsigned g_s_dn = static_cast<unsigned>(std::min(480, total * tiles_dn));
+  if (use_direct) {
+    k_moe_vtq_persist_small_down<VTYPE0, VTYPE1, true><<<g_s_dn, 128, 0, stream>>>(
+        scr.mid_vtq, tok_slots_dev, tasks_dev, task_tiers_dev, moe_counts_dev,
+        det_y_slots_dev, dim, inter_dim, off_w2_0, off_w2_1);
+    if (B >= 3) {
+      const unsigned g_l_dn = static_cast<unsigned>(std::min(320, std::max(1, total / 3) * tiles_dn));
+      k_moe_vtq_persist_large_down<VTYPE0, VTYPE1, true><<<g_l_dn, 128, 0, stream>>>(
+          scr.mid_vtq, tok_slots_dev, tasks_dev, task_tiers_dev, moe_counts_dev,
+          det_y_slots_dev, dim, inter_dim, off_w2_0, off_w2_1);
+    }
+    launch_reduce_moe_slots_masked_f32(det_y_slots_dev, slot_mask_dev, y_accum, B, K, dim, stream);
+  } else {
+    k_moe_vtq_persist_small_down<VTYPE0, VTYPE1, false><<<g_s_dn, 128, 0, stream>>>(
+        scr.mid_vtq, tok_ids, tasks_dev, task_tiers_dev, moe_counts_dev,
+        y_accum, dim, inter_dim, off_w2_0, off_w2_1);
+    if (B >= 3) {
+      const unsigned g_l_dn = static_cast<unsigned>(std::min(320, std::max(1, total / 3) * tiles_dn));
+      k_moe_vtq_persist_large_down<VTYPE0, VTYPE1, false><<<g_l_dn, 128, 0, stream>>>(
+          scr.mid_vtq, tok_ids, tasks_dev, task_tiers_dev, moe_counts_dev,
+          y_accum, dim, inter_dim, off_w2_0, off_w2_1);
+    }
+  }
 }
 
 }  // namespace
@@ -3613,13 +4316,83 @@ bool dispatch_vtq_single(DevVtqScratch& scr, bool use_f16_prefill,
 // ============================================================================================================
 
 void launch_linear_q8p_sm70(const __half* A, const int8_t* W_i8, const __half* S_f16,
-                            __half* C, int M, int N, int K, cudaStream_t stream) {
-  dispatch_linear_q8p_sm70<false>(A, W_i8, S_f16, C, M, N, K, stream);
+                            __half* C, int M, int N, int K, cudaStream_t stream,
+                            bool allow_cublas, bool* cublas_failed_out) {
+  dispatch_linear_q8p_sm70<false>(A, W_i8, S_f16, C, M, N, K, stream, allow_cublas, cublas_failed_out);
 }
 
 void launch_linear_q8p_to_f32_sm70(const __half* A, const int8_t* W_i8, const __half* S_f16,
-                                   float* C, int M, int N, int K, cudaStream_t stream) {
-  dispatch_linear_q8p_sm70<true>(A, W_i8, S_f16, C, M, N, K, stream);
+                                   float* C, int M, int N, int K, cudaStream_t stream,
+                                   bool allow_cublas, bool* cublas_failed_out) {
+  dispatch_linear_q8p_sm70<true>(A, W_i8, S_f16, C, M, N, K, stream, allow_cublas, cublas_failed_out);
+}
+
+void launch_blockdiag_woa_q8p_sm70(const __half* o, const int8_t* wo_a_i8, const __half* wo_a_s, __half* out,
+                                   int M, int n_groups, int o_lora_rank, int grp_in, cudaStream_t stream,
+                                   bool allow_cublas, bool* cublas_failed_out) {
+  if (M <= 0 || n_groups <= 0 || o_lora_rank <= 0 || grp_in <= 0 || !o || !wo_a_i8 || !wo_a_s || !out) return;
+  if (allow_cublas && ds41_cublas_available() && M >= 64) {
+    if (try_cublas_blockdiag_woa_q8p(o, wo_a_i8, wo_a_s, out, M, n_groups, o_lora_rank, grp_in, stream)) return;
+    if (cublas_failed_out != nullptr) {
+      *cublas_failed_out = true;
+      return;
+    }
+  }
+  const int N_tot = n_groups * o_lora_rank;
+  if (M == 1 && (grp_in & 31) == 0) {
+    if (N_tot <= 2048) {
+      const int grd = (N_tot + 3) / 4;
+      k_blockdiag_woa_q8p_m1_sm70<4><<<grd, 128, 0, stream>>>(o, wo_a_i8, wo_a_s, out, n_groups, o_lora_rank, grp_in);
+    } else {
+      const int grd = (N_tot + 7) / 8;
+      k_blockdiag_woa_q8p_m1_sm70<8><<<grd, 256, 0, stream>>>(o, wo_a_i8, wo_a_s, out, n_groups, o_lora_rank, grp_in);
+    }
+    return;
+  }
+  if ((o_lora_rank & 7) == 0 && (grp_in & 31) == 0) {
+    if (M >= 2 && M <= 16 && N_tot <= 2048 && grp_in >= 1024) {
+      const int grd = (N_tot + 7) / 8;
+      for (int mb = 0; mb < M; mb += 8) {
+        k_blockdiag_woa_q8p_tc_splitk_sm70<4><<<grd, 128, 0, stream>>>(
+            o, wo_a_i8, wo_a_s, out, M, mb, n_groups, o_lora_rank, grp_in);
+      }
+      return;
+    }
+    auto launch_w = [&]<int kWarps>() {
+      const int grd = (N_tot + kWarps * 8 - 1) / (kWarps * 8);
+      if (M <= 8) {
+        k_blockdiag_woa_q8p_tc_sm70<kWarps, 1><<<grd, kWarps * 32, 0, stream>>>(
+            o, wo_a_i8, wo_a_s, out, M, 0, n_groups, o_lora_rank, grp_in);
+      } else {
+        for (int mb = 0; mb < M; mb += 16) {
+          if (M - mb <= 8) {
+            k_blockdiag_woa_q8p_tc_sm70<kWarps, 1><<<grd, kWarps * 32, 0, stream>>>(
+                o, wo_a_i8, wo_a_s, out, M, mb, n_groups, o_lora_rank, grp_in);
+          } else {
+            k_blockdiag_woa_q8p_tc_sm70<kWarps, 2><<<grd, kWarps * 32, 0, stream>>>(
+                o, wo_a_i8, wo_a_s, out, M, mb, n_groups, o_lora_rank, grp_in);
+          }
+        }
+      }
+    };
+    if (N_tot >= 8192) {
+      launch_w.template operator()<4>();
+    } else if (N_tot >= 4096) {
+      launch_w.template operator()<2>();
+    } else {
+      launch_w.template operator()<1>();
+    }
+    return;
+  }
+  // Generic fallback for non-multiple-of-8 o_lora_rank (unused by DS4.1 where o_lora_rank=1024, grp_in=4096).
+  for (int m = 0; m < M; ++m) {
+    const int grd = (N_tot + 3) / 4;
+    k_blockdiag_woa_q8p_m1_sm70<4><<<grd, 128, 0, stream>>>(
+        o + static_cast<size_t>(m) * static_cast<size_t>(n_groups) * static_cast<size_t>(grp_in),
+        wo_a_i8, wo_a_s,
+        out + static_cast<size_t>(m) * static_cast<size_t>(N_tot),
+        n_groups, o_lora_rank, grp_in);
+  }
 }
 
 bool ds41_try_cublas_blockdiag_woa_f16(const __half* o, const __half* wo_a, __half* out,
@@ -3723,7 +4496,8 @@ void launch_fused_gate_up_swiglu_q8p_sm70(const __half* A,
                                           const int8_t* W_gate, const __half* S_gate,
                                           const int8_t* W_up, const __half* S_up,
                                           __half* out, __half* tmp_g, __half* tmp_u,
-                                          int M, int N, int K, float limit, cudaStream_t stream) {
+                                          int M, int N, int K, float limit, cudaStream_t stream,
+                                          bool allow_cublas, bool* cublas_failed_out) {
   if (M <= 0 || N <= 0 || K <= 0) return;
   if (M == 1) {
     const int grd = (N + 3) / 4;
@@ -3777,8 +4551,10 @@ void launch_fused_gate_up_swiglu_q8p_sm70(const __half* A,
     }
     return;
   }
-  launch_linear_q8p_sm70(A, W_gate, S_gate, tmp_g, M, N, K, stream);
-  launch_linear_q8p_sm70(A, W_up, S_up, tmp_u, M, N, K, stream);
+  launch_linear_q8p_sm70(A, W_gate, S_gate, tmp_g, M, N, K, stream, allow_cublas, cublas_failed_out);
+  if (cublas_failed_out && *cublas_failed_out) return;
+  launch_linear_q8p_sm70(A, W_up, S_up, tmp_u, M, N, K, stream, allow_cublas, cublas_failed_out);
+  if (cublas_failed_out && *cublas_failed_out) return;
   launch_swiglu_clamp_f16(tmp_g, tmp_u, out, M, N, limit, stream);
 }
 
@@ -3804,9 +4580,97 @@ int vtq_cublas_min_nt() {
       const int x = std::atoi(e);
       return (x <= 0) ? 0 : x;
     }
-    return 48;
+    // Extreme Squeeze Wave 1: Raised 24 -> 64 (paired with MAX_NTILES=8 / kMaxCells=64 fused batched HMMA)
+    // so M=2048 super-chunk prefill experts (avg nt=32, 95% in 10..63) stay fused with zero 103 MB HBM2 dequant!
+    return kDs41DefaultVtqCublasMinNt;
   }();
   return v;
+}
+
+bool vtq_prefill_f16_enabled() {
+  return use_vtq_prefill_f16();
+}
+
+uint64_t dev_vtq_scratch_generation(int dev) {
+  return g_vtq_scratch_gen[dev & 15].load(std::memory_order_acquire);
+}
+
+bool preallocate_dev_vtq_scratch_for_step(int dev, size_t need_x_blks, size_t need_mid_blks,
+                                          size_t need_x_f16_blks, size_t need_mid_f16_blks,
+                                          bool need_top2, bool strict_f16_required) {
+  if (need_x_blks == 0 && need_mid_blks == 0 && need_x_f16_blks == 0 && need_mid_f16_blks == 0 && !need_top2) {
+    return true;
+  }
+  if (cudaSetDevice(dev) != cudaSuccess) return false;
+  DevVtqScratch* scr = nullptr;
+  return ensure_dev_vtq_scratch(need_x_blks, need_mid_blks, need_x_f16_blks, need_mid_f16_blks,
+                                need_top2, &scr, strict_f16_required) && (scr != nullptr);
+}
+
+bool preallocate_ds41_cublas_lease(int dev, cudaStream_t stream, bool need_w_scratch,
+                                   bool small_w_scratch) {
+  if (dev < 0 || dev >= 16) return false;
+  if (cudaSetDevice(dev) != cudaSuccess) return false;
+  Ds41CublasLease lease;
+  if (!acquire_ds41_cublas_lease(dev, stream, need_w_scratch, lease, small_w_scratch)) return false;
+  // Wave 6C.2: Under CUDA 12 default `CUDA_MODULE_LOADING=LAZY`, `cublasCreate_v2()` does NOT load
+  // `libcublas` / `libcublasLt` GEMM cubins into VRAM until the first GEMM call! Execute 3 tiny 64x64x64
+  // warmup GEMMs (FP16->FP16 TC, FP16->FP32 TC, FP32 SGEMM) ONCE per device inside the already-allocated
+  // `w_f16` scratch (0 extra cudaMalloc, <0.1 ms) BEFORE `cudaMemGetInfo()` expert pool budgeting so lazy
+  // cubin loading can NEVER blindside `NVLink4 GPU 2` mid-serving on the first `M >= 64` prompt!
+  static std::atomic<bool> g_cublas_gemm_warmed[16] = {};
+  if (need_w_scratch && !g_cublas_gemm_warmed[dev].load(std::memory_order_acquire) &&
+      !ds41_coll_gate_is_active_on_dev(dev) &&
+      lease.slot != nullptr && lease.slot->handle != nullptr &&
+      lease.slot->w_f16 != nullptr && lease.slot->w_f16_elems >= 65536ULL &&
+      !g_cublas_gemm_warmed[dev].exchange(true, std::memory_order_acq_rel)) {
+    constexpr int kWm = 64;
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    __half* const base_h = lease.slot->w_f16;
+    if (cudaMemsetAsync(base_h, 0, 65536ULL * sizeof(__half), stream) == cudaSuccess) {
+      const __half* const a16 = base_h + 0;
+      const __half* const b16 = base_h + 4096;
+      __half* const c16 = base_h + 8192;
+      float* const c32 = reinterpret_cast<float*>(base_h + 16384);
+      const float* const a32 = reinterpret_cast<const float*>(base_h + 24576);
+      const float* const b32 = reinterpret_cast<const float*>(base_h + 32768);
+      if (g_ds41_cublas_api.gemm_ex_fn != nullptr) {
+        (void)g_ds41_cublas_api.gemm_ex_fn(
+            lease.slot->handle, Ds41CublasApi::kOpT, Ds41CublasApi::kOpN,
+            kWm, kWm, kWm, &alpha,
+            a16, Ds41CublasApi::kR16F, kWm,
+            b16, Ds41CublasApi::kR16F, kWm,
+            &beta,
+            c16, Ds41CublasApi::kR16F, kWm,
+            Ds41CublasApi::kCompute32F, Ds41CublasApi::kGemmDefaultTC);
+        (void)g_ds41_cublas_api.gemm_ex_fn(
+            lease.slot->handle, Ds41CublasApi::kOpT, Ds41CublasApi::kOpN,
+            kWm, kWm, kWm, &alpha,
+            a16, Ds41CublasApi::kR16F, kWm,
+            b16, Ds41CublasApi::kR16F, kWm,
+            &beta,
+            c32, Ds41CublasApi::kR32F, kWm,
+            Ds41CublasApi::kCompute32F, Ds41CublasApi::kGemmDefaultTC);
+      }
+      if (g_ds41_cublas_api.sgemm_fn != nullptr) {
+        (void)g_ds41_cublas_api.sgemm_fn(
+            lease.slot->handle, Ds41CublasApi::kOpT, Ds41CublasApi::kOpN,
+            kWm, kWm, kWm, &alpha,
+            a32, kWm,
+            b32, kWm,
+            &beta,
+            c32, kWm);
+      }
+      (void)cudaStreamSynchronize(stream);
+    }
+    (void)cudaGetLastError();
+  }
+  return true;
+}
+
+bool ds41_cublas_available() {
+  return g_ds41_cublas_api.load();
 }
 
 bool launch_dspark_markov_argmax_q8p_sm70(const int32_t* d_prev_tok, const __half* markov_embed,
@@ -3887,18 +4751,28 @@ bool launch_dspark_markov_top32_q8p_sm70(const int32_t* d_prev_tok, const __half
   return true;
 }
 
-bool launch_moe_prequant_x_vtq_sm70(const __half* x_all, int M, int dim, cudaStream_t stream) {
+bool launch_moe_prequant_x_vtq_sm70(const __half* x_all, int M, int dim, cudaStream_t stream,
+                                    int vtq_prefill_f16_override, bool strict_lossless,
+                                    bool need_f16_scratch) {
   if (M <= 0 || dim <= 0) return true;
   const int nb_gu = dim >> 7;
-  const bool want_f16 = use_vtq_prefill_f16() && (M >= 8);
+  const bool allow_f16 = (vtq_prefill_f16_override >= 0) ? (vtq_prefill_f16_override != 0) : use_vtq_prefill_f16();
+  // Codex R7 P1-2: Allocate/require FP16 rotated activation scratch ONLY when at least one scheduled
+  // VTQ expert on this GPU actually selects the FP16 rotated-activation path (`need_f16_scratch == true`).
+  const bool want_f16 = allow_f16 && need_f16_scratch;
   const size_t n_blks = static_cast<size_t>(M) * nb_gu;
   DevVtqScratch* scr = nullptr;
-  if (!ensure_dev_vtq_scratch(n_blks, 0ULL, want_f16 ? n_blks : 0ULL, 0ULL, false, &scr) ||
+  if (!ensure_dev_vtq_scratch(n_blks, 0ULL, want_f16 ? n_blks : 0ULL, 0ULL, false, &scr,
+                              /*strict_f16_required=*/strict_lossless && want_f16) ||
       !scr || !scr->x_vtq) {
     return false;
   }
+  const bool x_f16_ok = (scr->x_rot_f16 != nullptr) && (scr->x_f16_cap_blks >= n_blks);
+  if (!ds41_vtq_f16_scratch_fallback_allowed(strict_lossless, want_f16, x_f16_ok)) {
+    return false;
+  }
   const int grd = (M * nb_gu + 3) / 4;
-  if (want_f16 && scr->x_rot_f16 != nullptr) {
+  if (want_f16 && x_f16_ok) {
     k_prequant_x_vtq_and_rot_f16<true, true><<<grd, 128, 0, stream>>>(x_all, M, nb_gu, scr->x_vtq, scr->x_rot_f16);
     scr->x_f16_valid = true;
     scr->x_f16_rows = M;
@@ -3915,18 +4789,33 @@ bool launch_moe_prequant_x_vtq_sm70(const __half* x_all, int M, int dim, cudaStr
 bool launch_moe_expert_prequant_vtq_sm70(const int32_t* tok_ids, const float* tok_weights,
                                          int n_tok, const uint8_t* packed_slab, DType expert_dtype,
                                          float* y_accum, float* scratch_inter,
-                                         int dim, int inter_dim, float swiglu_limit, cudaStream_t stream) {
+                                         int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
+                                         int layer_M, int vtq_cublas_min_override,
+                                         int vtq_prefill_f16_override, bool strict_lossless,
+                                         const int32_t* down_tok_ids) {
   if (n_tok <= 0) return true;
   const int nb_gu = dim >> 7;
   const int nb_dn = inter_dim >> 7;
   const size_t mid_blks = static_cast<size_t>(n_tok) * nb_dn;
+  const bool allow_f16 = (vtq_prefill_f16_override >= 0) ? (vtq_prefill_f16_override != 0) : use_vtq_prefill_f16();
+  const bool want_mid_f16 = (layer_M > 0) ? ds41_vtq_single_uses_f16(allow_f16, layer_M, n_tok)
+                                          : (allow_f16 && (n_tok >= 4));
+  const bool strict_need_mid = strict_lossless && (layer_M > 0) && want_mid_f16;
   DevVtqScratch* scr = nullptr;
-  if (!ensure_dev_vtq_scratch(0ULL, 0ULL, 0ULL, (use_vtq_prefill_f16() && n_tok >= 4) ? mid_blks : 0ULL, false, &scr) ||
+  if (!ensure_dev_vtq_scratch(0ULL, 0ULL, 0ULL, want_mid_f16 ? mid_blks : 0ULL, false, &scr,
+                              /*strict_f16_required=*/strict_need_mid) ||
       !scr) {
     return false;
   }
-  const bool use_f16 = use_vtq_prefill_f16() && scr->x_f16_valid && scr->x_rot_f16 != nullptr &&
-                       scr->mid_rot_f16 != nullptr && scr->x_f16_nb == nb_gu && n_tok >= 4;
+  const int eff_M = (layer_M > 0) ? layer_M : scr->x_f16_rows;
+  const bool should_use_f16 = ds41_vtq_single_uses_f16(allow_f16, eff_M, n_tok);
+  const bool f16_ready = scr->x_f16_valid && scr->x_rot_f16 != nullptr &&
+                         scr->mid_rot_f16 != nullptr && scr->mid_f16_cap_blks >= mid_blks &&
+                         scr->x_f16_nb == nb_gu;
+  if (!ds41_vtq_f16_scratch_fallback_allowed(strict_lossless, should_use_f16, f16_ready)) {
+    return false;
+  }
+  const bool use_f16 = should_use_f16 && f16_ready;
   if (!use_f16) {
     if (!scr->x_vtq ||
         !ensure_dev_vtq_scratch(0ULL, mid_blks, 0ULL, 0ULL, false, &scr) ||
@@ -3936,12 +4825,12 @@ bool launch_moe_expert_prequant_vtq_sm70(const int32_t* tok_ids, const float* to
   }
   using namespace vx::quant::vtq;
   switch (expert_dtype) {
-    case DType::VTQ_T2:   return dispatch_vtq_single<kVTQ_T2>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream);
-    case DType::VTQ_T25:  return dispatch_vtq_single<kVTQ_T2P5>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream);
-    case DType::VTQ_T3:   return dispatch_vtq_single<kVTQ_T3>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream);
-    case DType::VTQ_T35:  return dispatch_vtq_single<kVTQ_T3P5>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream);
-    case DType::VTQ_T4:   return dispatch_vtq_single<kVTQ_T4>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream);
-    case DType::VTQ_T5:   return dispatch_vtq_single<kVTQ_T5>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream);
+    case DType::VTQ_T2:   return dispatch_vtq_single<kVTQ_T2>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream, layer_M, vtq_cublas_min_override, down_tok_ids);
+    case DType::VTQ_T25:  return dispatch_vtq_single<kVTQ_T2P5>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream, layer_M, vtq_cublas_min_override, down_tok_ids);
+    case DType::VTQ_T3:   return dispatch_vtq_single<kVTQ_T3>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream, layer_M, vtq_cublas_min_override, down_tok_ids);
+    case DType::VTQ_T35:  return dispatch_vtq_single<kVTQ_T3P5>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream, layer_M, vtq_cublas_min_override, down_tok_ids);
+    case DType::VTQ_T4:   return dispatch_vtq_single<kVTQ_T4>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream, layer_M, vtq_cublas_min_override, down_tok_ids);
+    case DType::VTQ_T5:   return dispatch_vtq_single<kVTQ_T5>(*scr, use_f16, tok_ids, tok_weights, n_tok, packed_slab, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream, layer_M, vtq_cublas_min_override, down_tok_ids);
     default: return false;
   }
 }
@@ -3949,30 +4838,41 @@ bool launch_moe_expert_prequant_vtq_sm70(const int32_t* tok_ids, const float* to
 bool launch_moe_expert_vtq_sm70(const __half* x_all, const int32_t* tok_ids, const float* tok_weights,
                                 int n_tok, const uint8_t* packed_slab, DType expert_dtype,
                                 float* y_accum, float* scratch_inter,
-                                int dim, int inter_dim, float swiglu_limit, cudaStream_t stream) {
+                                int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
+                                int layer_M, int vtq_cublas_min_override,
+                                int vtq_prefill_f16_override, bool strict_lossless) {
   if (n_tok <= 0) return true;
   // Caution: tok_ids may index rows up to max(tok_ids) in x_all; prequant caller should prefer prequant_x_vtq_sm70(x_all, M).
   // When called standalone with x_all[0..n_tok-1] & identity tok_ids, prequantize n_tok rows.
-  if (!launch_moe_prequant_x_vtq_sm70(x_all, n_tok, dim, stream)) return false;
+  const bool allow_f16 = (vtq_prefill_f16_override >= 0) ? (vtq_prefill_f16_override != 0) : use_vtq_prefill_f16();
+  const int eff_M = (layer_M > 0) ? layer_M : n_tok;
+  const bool need_f16 = ds41_vtq_single_uses_f16(allow_f16, eff_M, n_tok);
+  if (!launch_moe_prequant_x_vtq_sm70(x_all, n_tok, dim, stream, vtq_prefill_f16_override, strict_lossless, need_f16)) return false;
   return launch_moe_expert_prequant_vtq_sm70(tok_ids, tok_weights, n_tok, packed_slab, expert_dtype,
-                                             y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream);
+                                             y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream,
+                                             layer_M, vtq_cublas_min_override, vtq_prefill_f16_override, strict_lossless);
 }
 
 bool launch_moe_experts_batched_vtq_sm70(const __half* x_all, const int32_t* tok_ids, const float* tok_weights,
                                          const HotExpertTask* tasks_dev, int n_tasks, int max_n_tok,
                                          DType expert_dtype, float* y_accum, float* scratch_inter,
                                          int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
-                                         int total_inter_rows, int M_prequant) {
+                                         int total_inter_rows, int M_prequant, int layer_M,
+                                         int vtq_prefill_f16_override, bool strict_lossless,
+                                         const int32_t* down_tok_ids) {
   if (n_tasks <= 0) return true;
   const int nb_gu = dim >> 7;
   const int nb_dn = inter_dim >> 7;
   const int n_inter = (total_inter_rows > 0) ? total_inter_rows : (n_tasks * std::max(1, max_n_tok));
   const size_t mid_blks = static_cast<size_t>(std::max(1, n_inter)) * nb_dn;
   const bool do_prequant = (M_prequant > 0 && x_all != nullptr);
-  const bool want_x_f16 = do_prequant && use_vtq_prefill_f16() &&
-                          ((M_prequant >= 8 && max_n_tok > 8) || (M_prequant >= 32 && max_n_tok >= 2));
-  const bool maybe_f16_mid = use_vtq_prefill_f16() &&
-                             (max_n_tok > 8 || (max_n_tok >= 2 && (M_prequant == 0 || M_prequant >= 32)));
+  const bool allow_f16 = (vtq_prefill_f16_override >= 0) ? (vtq_prefill_f16_override != 0) : use_vtq_prefill_f16();
+  const int known_M = do_prequant ? M_prequant : layer_M;
+  const bool want_x_f16 = do_prequant && ds41_vtq_batched_uses_f16(allow_f16, M_prequant, max_n_tok);
+  const bool maybe_f16_mid = (known_M > 0)
+                                 ? ds41_vtq_batched_uses_f16(allow_f16, known_M, max_n_tok)
+                                 : (allow_f16 && (max_n_tok > 8 || (max_n_tok >= 2 && (M_prequant == 0 || M_prequant >= 32))));
+  const bool strict_f16_req = strict_lossless && (want_x_f16 || ((known_M > 0) && maybe_f16_mid));
 
   DevVtqScratch* scr = nullptr;
   if (!ensure_dev_vtq_scratch(
@@ -3980,15 +4880,20 @@ bool launch_moe_experts_batched_vtq_sm70(const __half* x_all, const int32_t* tok
           0ULL,
           want_x_f16 ? static_cast<size_t>(M_prequant) * nb_gu : 0ULL,
           maybe_f16_mid ? mid_blks : 0ULL,
-          false, &scr) ||
+          false, &scr, strict_f16_req) ||
       !scr) {
     return false;
   }
 
   if (do_prequant) {
     if (!scr->x_vtq) return false;
+    const size_t x_need_blks = static_cast<size_t>(M_prequant) * nb_gu;
+    const bool x_f16_ok = (scr->x_rot_f16 != nullptr) && (scr->x_f16_cap_blks >= x_need_blks);
+    if (!ds41_vtq_f16_scratch_fallback_allowed(strict_lossless, want_x_f16, x_f16_ok)) {
+      return false;
+    }
     const int qx_grd = (M_prequant * nb_gu + 3) / 4;
-    if (want_x_f16 && scr->x_rot_f16 != nullptr) {
+    if (want_x_f16 && x_f16_ok) {
       k_prequant_x_vtq_and_rot_f16<true, true><<<qx_grd, 128, 0, stream>>>(
           x_all, M_prequant, nb_gu, scr->x_vtq, scr->x_rot_f16);
       scr->x_f16_valid = true;
@@ -4003,9 +4908,15 @@ bool launch_moe_experts_batched_vtq_sm70(const __half* x_all, const int32_t* tok
     }
   }
 
-  const bool use_f16 = use_vtq_prefill_f16() && scr->x_f16_valid && scr->x_rot_f16 != nullptr &&
-                       scr->mid_rot_f16 != nullptr && scr->x_f16_nb == nb_gu &&
-                       (max_n_tok > 8 || (max_n_tok >= 2 && scr->x_f16_rows >= 32));
+  const int eff_rows = (known_M > 0) ? known_M : scr->x_f16_rows;
+  const bool should_use_f16 = ds41_vtq_batched_uses_f16(allow_f16, eff_rows, max_n_tok);
+  const bool f16_ready = scr->x_f16_valid && scr->x_rot_f16 != nullptr &&
+                         scr->mid_rot_f16 != nullptr && scr->mid_f16_cap_blks >= mid_blks &&
+                         scr->x_f16_nb == nb_gu;
+  if (!ds41_vtq_f16_scratch_fallback_allowed(strict_lossless, should_use_f16, f16_ready)) {
+    return false;
+  }
+  const bool use_f16 = should_use_f16 && f16_ready;
   if (!use_f16) {
     if (!scr->x_vtq ||
         !ensure_dev_vtq_scratch(0ULL, mid_blks, 0ULL, 0ULL, false, &scr) ||
@@ -4015,15 +4926,76 @@ bool launch_moe_experts_batched_vtq_sm70(const __half* x_all, const int32_t* tok
   }
   using namespace vx::quant::vtq;
   switch (expert_dtype) {
-    case DType::VTQ_T2:   dispatch_vtq_batched<kVTQ_T2>(*scr, use_f16, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok, n_inter, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
-    case DType::VTQ_T25:  dispatch_vtq_batched<kVTQ_T2P5>(*scr, use_f16, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok, n_inter, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
-    case DType::VTQ_T3:   dispatch_vtq_batched<kVTQ_T3>(*scr, use_f16, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok, n_inter, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
-    case DType::VTQ_T35:  dispatch_vtq_batched<kVTQ_T3P5>(*scr, use_f16, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok, n_inter, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
-    case DType::VTQ_T4:   dispatch_vtq_batched<kVTQ_T4>(*scr, use_f16, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok, n_inter, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
-    case DType::VTQ_T5:   dispatch_vtq_batched<kVTQ_T5>(*scr, use_f16, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok, n_inter, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream); break;
+    case DType::VTQ_T2:   dispatch_vtq_batched<kVTQ_T2>(*scr, use_f16, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok, n_inter, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream, layer_M, down_tok_ids); break;
+    case DType::VTQ_T25:  dispatch_vtq_batched<kVTQ_T2P5>(*scr, use_f16, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok, n_inter, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream, layer_M, down_tok_ids); break;
+    case DType::VTQ_T3:   dispatch_vtq_batched<kVTQ_T3>(*scr, use_f16, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok, n_inter, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream, layer_M, down_tok_ids); break;
+    case DType::VTQ_T35:  dispatch_vtq_batched<kVTQ_T3P5>(*scr, use_f16, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok, n_inter, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream, layer_M, down_tok_ids); break;
+    case DType::VTQ_T4:   dispatch_vtq_batched<kVTQ_T4>(*scr, use_f16, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok, n_inter, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream, layer_M, down_tok_ids); break;
+    case DType::VTQ_T5:   dispatch_vtq_batched<kVTQ_T5>(*scr, use_f16, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok, n_inter, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream, layer_M, down_tok_ids); break;
     default: break;
   }
   return true;
+}
+
+bool launch_dspark_moe_gpu_unified_vtq_sm70(
+    const __half* x_dev, const int32_t* tok_ids_dev, const float* tok_wts_dev,
+    const HotExpertTask* tasks_dev, const uint8_t* task_tiers_dev,
+    const int32_t* moe_counts_dev,
+    int B, int K, DType dtype_tier0, DType dtype_tier1,
+    float* y_accum, float* scratch_inter,
+    int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
+    bool strict_lossless,
+    float* det_y_slots_dev,
+    const int32_t* tok_slots_dev,
+    const uint8_t* slot_mask_dev) {
+  (void)strict_lossless;
+  const int total = B * K;
+  if (total <= 0) return true;
+  const int nb_gu = dim >> 7;
+  const int nb_dn = inter_dim >> 7;
+  if (nb_gu <= 0 || nb_dn <= 0 || !x_dev || !tasks_dev || !task_tiers_dev || !moe_counts_dev) return false;
+  const size_t x_blks = static_cast<size_t>(B) * static_cast<size_t>(nb_gu);
+  const size_t mid_blks = static_cast<size_t>(total) * static_cast<size_t>(nb_dn);
+  DevVtqScratch* scr = nullptr;
+  if (!ensure_dev_vtq_scratch(x_blks, mid_blks, 0ULL, 0ULL, false, &scr, false) ||
+      !scr || !scr->x_vtq || !scr->mid_vtq) {
+    return false;
+  }
+  const int qx_grd = (B * nb_gu + 3) / 4;
+  k_prequant_x_vtq_and_rot_f16<true, false><<<qx_grd, 128, 0, stream>>>(x_dev, B, nb_gu, scr->x_vtq, nullptr);
+  scr->x_f16_valid = false;
+  scr->x_f16_rows = 0;
+  scr->x_f16_nb = 0;
+
+  using namespace vx::quant::vtq;
+  auto go = [&]<int VT0, int VT1>() {
+    dispatch_vtq_unified_pair<VT0, VT1>(
+        *scr, tok_ids_dev, tok_wts_dev, tasks_dev, task_tiers_dev, moe_counts_dev,
+        B, K, y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream,
+        det_y_slots_dev, tok_slots_dev, slot_mask_dev);
+  };
+  if (dtype_tier0 == dtype_tier1) {
+    switch (dtype_tier0) {
+      case DType::VTQ_T2:  go.template operator()<kVTQ_T2, kVTQ_T2>(); return true;
+      case DType::VTQ_T25: go.template operator()<kVTQ_T2P5, kVTQ_T2P5>(); return true;
+      case DType::VTQ_T3:  go.template operator()<kVTQ_T3, kVTQ_T3>(); return true;
+      case DType::VTQ_T35: go.template operator()<kVTQ_T3P5, kVTQ_T3P5>(); return true;
+      case DType::VTQ_T4:  go.template operator()<kVTQ_T4, kVTQ_T4>(); return true;
+      case DType::VTQ_T5:  go.template operator()<kVTQ_T5, kVTQ_T5>(); return true;
+      default: return false;
+    }
+  }
+  if (dtype_tier0 == DType::VTQ_T3 && dtype_tier1 == DType::VTQ_T2) { go.template operator()<kVTQ_T3, kVTQ_T2>(); return true; }
+  if (dtype_tier0 == DType::VTQ_T2 && dtype_tier1 == DType::VTQ_T3) { go.template operator()<kVTQ_T2, kVTQ_T3>(); return true; }
+  if (dtype_tier0 == DType::VTQ_T4 && dtype_tier1 == DType::VTQ_T2) { go.template operator()<kVTQ_T4, kVTQ_T2>(); return true; }
+  if (dtype_tier0 == DType::VTQ_T2 && dtype_tier1 == DType::VTQ_T4) { go.template operator()<kVTQ_T2, kVTQ_T4>(); return true; }
+  if (dtype_tier0 == DType::VTQ_T4 && dtype_tier1 == DType::VTQ_T3) { go.template operator()<kVTQ_T4, kVTQ_T3>(); return true; }
+  if (dtype_tier0 == DType::VTQ_T3 && dtype_tier1 == DType::VTQ_T4) { go.template operator()<kVTQ_T3, kVTQ_T4>(); return true; }
+  if (dtype_tier0 == DType::VTQ_T35 && dtype_tier1 == DType::VTQ_T2) { go.template operator()<kVTQ_T3P5, kVTQ_T2>(); return true; }
+  if (dtype_tier0 == DType::VTQ_T2 && dtype_tier1 == DType::VTQ_T35) { go.template operator()<kVTQ_T2, kVTQ_T3P5>(); return true; }
+  if (dtype_tier0 == DType::VTQ_T25 && dtype_tier1 == DType::VTQ_T2) { go.template operator()<kVTQ_T2P5, kVTQ_T2>(); return true; }
+  if (dtype_tier0 == DType::VTQ_T2 && dtype_tier1 == DType::VTQ_T25) { go.template operator()<kVTQ_T2, kVTQ_T2P5>(); return true; }
+  return false;
 }
 
 void launch_vtq_canon_to_qp_expert_sm70(DType expert_dtype, const uint8_t* src_canon, uint8_t* dst_qp,

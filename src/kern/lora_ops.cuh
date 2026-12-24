@@ -1,7 +1,7 @@
 #pragma once
-// Runtime LoRA GPU delta kernels (`y += (scale * alpha/r) * B @ (A @ x)`).
+// v0.5.0 M6-B: Runtime LoRA GPU delta kernels (`y += (scale * alpha/r) * B @ (A @ x)`).
 // Reads `d_adapter_scales[adapter_idx]` from device memory so `POST /v1/lora` hot-scales
-// adapters instantaneously even across captured CUDA Graphs. Portable across sm_61 / sm_70+.
+// adapters instantaneously even across captured CUDA Graphs.
 #include <cuda_runtime.h>
 #include <cstdint>
 

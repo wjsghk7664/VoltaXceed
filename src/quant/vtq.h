@@ -1283,6 +1283,137 @@ __device__ __forceinline__ void vtq_load_decode_lane_qp_lut(
     }
   }
 }
+
+// Zero-bank-conflict SMEM-LUT canonical-layout slice decoder (identical math to decode_slice_canonical,
+// using 32-bank-replicated VtqSmemLut<TYPE> indexed by `lane` -> eliminates 32-way constant-cache stalls!).
+template <int TYPE>
+__device__ __forceinline__ void decode_slice_canonical_smem(
+    const uint8_t* __restrict__ pay, int q, int lane,
+    const VtqSmemLut<TYPE>& sm, uint32_t (&mw)[8]) {
+  int state = 0;
+  if constexpr (TYPE == kVTQ_T2) {
+    const uint8_t* sp = pay + q * 8;
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      const uint32_t r = static_cast<uint32_t>(rd_u16_le(sp + 2 * s));
+      const bool c = (r & 1u) != 0u;
+      const int next_st = static_cast<int>(((r >> 1) & 1u) | (((r >> 3) & 1u) << 1));
+      const uint32_t w = c ? ~r : r;
+      const uint32_t u0 = (w >> 1) & 3u, u1 = (w >> 3) & 3u, u2 = (w >> 5) & 3u, u3 = (w >> 7) & 3u;
+      const uint32_t u4 = (w >> 9) & 3u, u5 = (w >> 11) & 3u, u6 = (w >> 13) & 3u;
+      const uint32_t u7 = (((w >> 15) & 1u) << 1) | ((u0 ^ u1 ^ u2 ^ u3 ^ u4 ^ u5 ^ u6) & 1u);
+      const uint32_t sp_sel = (s == 0) ? 0x4040u : (0x4040u + static_cast<uint32_t>(state) * 0x1111u);
+      uint32_t lo = lut4_smem_pk(sm.b2, lane, sp_sel, u0, u1, u2, u3);
+      uint32_t hi = lut4_smem_pk(sm.b2, lane, sp_sel, u4, u5, u6, u7);
+      if (c) { lo = (~lo) + 0x01010101u; hi = (~hi) + 0x01010101u; }
+      mw[2 * s] = lo; mw[2 * s + 1] = hi; state = next_st;
+    }
+  } else if constexpr (TYPE == kVTQ_T2P5) {
+    const uint8_t* sp = pay + q * 8;
+    const uint32_t hi16 = static_cast<uint32_t>(rd_u16_le(pay + 32 + q * 2));
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      const uint32_t r = static_cast<uint32_t>(rd_u16_le(sp + 2 * s));
+      const uint32_t h4 = (hi16 >> (4 * s)) & 0xFu;
+      const bool c = (r & 1u) != 0u;
+      const int next_st = static_cast<int>(((r >> 1) & 1u) | (((r >> 3) & 1u) << 1));
+      const uint32_t b = c ? ~r : r, h = c ? ~h4 : h4;
+      const uint32_t u0 = ((b >> 1) & 3u) | ((h & 1u) << 2);
+      const uint32_t u1 = ((b >> 3) & 3u) | (((h >> 1) & 1u) << 2);
+      const uint32_t u2 = ((b >> 5) & 3u) | (((h >> 2) & 1u) << 2);
+      const uint32_t u3 = ((b >> 7) & 3u) | (((h >> 3) & 1u) << 2);
+      const uint32_t u4 = (b >> 9) & 3u, u5 = (b >> 11) & 3u, u6 = (b >> 13) & 3u;
+      const uint32_t u7 = (((b >> 15) & 1u) << 1) | ((u0 ^ u1 ^ u2 ^ u3 ^ u4 ^ u5 ^ u6) & 1u);
+      const uint32_t sp_sel = (s == 0) ? 0x4040u : (0x4040u + static_cast<uint32_t>(state) * 0x1111u);
+      uint32_t lo = lut4_smem_pk(sm.b3, lane, sp_sel, u0, u1, u2, u3);
+      uint32_t hi = lut4_smem_pk(sm.b2, lane, sp_sel, u4, u5, u6, u7);
+      if (c) { lo = (~lo) + 0x01010101u; hi = (~hi) + 0x01010101u; }
+      mw[2 * s] = lo; mw[2 * s + 1] = hi; state = next_st;
+    }
+  } else if constexpr (TYPE == kVTQ_T3) {
+    const uint8_t* sp = pay + q * 8;
+    const uint32_t hi32 = rd_u32_le(pay + 32 + q * 4);
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      const uint32_t r = static_cast<uint32_t>(rd_u16_le(sp + 2 * s)) | (((hi32 >> (8 * s)) & 0xFFu) << 16);
+      const bool c = (r & 1u) != 0u;
+      const int next_st = static_cast<int>(((r >> 1) & 1u) | (((r >> 4) & 1u) << 1));
+      const uint32_t w = c ? ~r : r;
+      const uint32_t u0 = (w >> 1) & 7u,  u1 = (w >> 4) & 7u,  u2 = (w >> 7) & 7u,  u3 = (w >> 10) & 7u;
+      const uint32_t u4 = (w >> 13) & 7u, u5 = (w >> 16) & 7u, u6 = (w >> 19) & 7u;
+      const uint32_t u7 = (((w >> 22) & 3u) << 1) | ((u0 ^ u1 ^ u2 ^ u3 ^ u4 ^ u5 ^ u6) & 1u);
+      const uint32_t sp_sel = (s == 0) ? 0x4040u : (0x4040u + static_cast<uint32_t>(state) * 0x1111u);
+      uint32_t lo = lut4_smem_pk(sm.b3, lane, sp_sel, u0, u1, u2, u3);
+      uint32_t hi = lut4_smem_pk(sm.b3, lane, sp_sel, u4, u5, u6, u7);
+      if (c) { lo = (~lo) + 0x01010101u; hi = (~hi) + 0x01010101u; }
+      mw[2 * s] = lo; mw[2 * s + 1] = hi; state = next_st;
+    }
+  } else if constexpr (TYPE == kVTQ_T3P5) {
+    const uint8_t* sp = pay + q * 8;
+    const uint32_t mid32 = rd_u32_le(pay + 32 + q * 4);
+    const uint32_t hi16  = static_cast<uint32_t>(rd_u16_le(pay + 48 + q * 2));
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      const uint32_t r = static_cast<uint32_t>(rd_u16_le(sp + 2 * s)) | (((mid32 >> (8 * s)) & 0xFFu) << 16);
+      const uint32_t h4 = (hi16 >> (4 * s)) & 0xFu;
+      const bool c = (r & 1u) != 0u;
+      const int next_st = static_cast<int>(((r >> 1) & 1u) | (((r >> 4) & 1u) << 1));
+      const uint32_t b = c ? ~r : r, h = c ? ~h4 : h4;
+      const uint32_t u0 = ((b >> 1) & 7u)  | ((h & 1u) << 3);
+      const uint32_t u1 = ((b >> 4) & 7u)  | (((h >> 1) & 1u) << 3);
+      const uint32_t u2 = ((b >> 7) & 7u)  | (((h >> 2) & 1u) << 3);
+      const uint32_t u3 = ((b >> 10) & 7u) | (((h >> 3) & 1u) << 3);
+      const uint32_t u4 = (b >> 13) & 7u, u5 = (b >> 16) & 7u, u6 = (b >> 19) & 7u;
+      const uint32_t u7 = (((b >> 22) & 3u) << 1) | ((u0 ^ u1 ^ u2 ^ u3 ^ u4 ^ u5 ^ u6) & 1u);
+      const uint32_t sp_sel = (s == 0) ? 0x4040u : (0x4040u + static_cast<uint32_t>(state) * 0x1111u);
+      uint32_t lo = lut4_smem_pk(sm.b4, lane, sp_sel, u0, u1, u2, u3);
+      uint32_t hi = lut4_smem_pk(sm.b3, lane, sp_sel, u4, u5, u6, u7);
+      if (c) { lo = (~lo) + 0x01010101u; hi = (~hi) + 0x01010101u; }
+      mw[2 * s] = lo; mw[2 * s + 1] = hi; state = next_st;
+    }
+  } else if constexpr (TYPE == kVTQ_T4) {
+    const uint8_t* sp = pay + q * 16;
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      const uint32_t r = rd_u32_le(sp + 4 * s);
+      const bool c = (r & 1u) != 0u;
+      const int next_st = static_cast<int>(((r >> 1) & 1u) | (((r >> 5) & 1u) << 1));
+      const uint32_t w = c ? ~r : r;
+      const uint32_t u0 = (w >> 1) & 15u,  u1 = (w >> 5) & 15u,  u2 = (w >> 9) & 15u,  u3 = (w >> 13) & 15u;
+      const uint32_t u4 = (w >> 17) & 15u, u5 = (w >> 21) & 15u, u6 = (w >> 25) & 15u;
+      const uint32_t u7 = (((w >> 29) & 7u) << 1) | ((u0 ^ u1 ^ u2 ^ u3 ^ u4 ^ u5 ^ u6) & 1u);
+      const uint32_t sp_sel = (s == 0) ? 0x4040u : (0x4040u + static_cast<uint32_t>(state) * 0x1111u);
+      uint32_t lo = lut4_smem_pk(sm.b4, lane, sp_sel, u0, u1, u2, u3);
+      uint32_t hi = lut4_smem_pk(sm.b4, lane, sp_sel, u4, u5, u6, u7);
+      if (c) { lo = (~lo) + 0x01010101u; hi = (~hi) + 0x01010101u; }
+      mw[2 * s] = lo; mw[2 * s + 1] = hi; state = next_st;
+    }
+  } else {
+    const uint8_t* sp = pay + q * 16;
+    const uint32_t hi32 = rd_u32_le(pay + 64 + q * 4);
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      const uint32_t r = rd_u32_le(sp + 4 * s);
+      const uint32_t h8 = (hi32 >> (8 * s)) & 0xFFu;
+      const bool c = (r & 1u) != 0u;
+      const int next_st = static_cast<int>(((r >> 1) & 1u) | (((r >> 6) & 1u) << 1));
+      const uint32_t lw = c ? ~r : r, hw = c ? ~h8 : h8;
+      const uint32_t u0 = (lw >> 1)  & 31u;
+      const uint32_t u1 = (lw >> 6)  & 31u;
+      const uint32_t u2 = (lw >> 11) & 31u;
+      const uint32_t u3 = (lw >> 16) & 31u;
+      const uint32_t u4 = (lw >> 21) & 31u;
+      const uint32_t u5 = (lw >> 26) & 31u;
+      const uint32_t u6 = ((lw >> 31) | (hw << 1)) & 31u;
+      const uint32_t u7 = (((hw >> 4) & 15u) << 1) | ((u0 ^ u1 ^ u2 ^ u3 ^ u4 ^ u5 ^ u6) & 1u);
+      const uint32_t sp_sel = (s == 0) ? 0x4040u : (0x4040u + static_cast<uint32_t>(state) * 0x1111u);
+      uint32_t lo = lut4_smem_pk(sm.b5, lane, sp_sel, u0, u1, u2, u3);
+      uint32_t hi = lut4_smem_pk(sm.b5, lane, sp_sel, u4, u5, u6, u7);
+      if (c) { lo = (~lo) + 0x01010101u; hi = (~hi) + 0x01010101u; }
+      mw[2 * s] = lo; mw[2 * s + 1] = hi; state = next_st;
+    }
+  }
+}
 #endif
 
 }  // namespace vx::quant::vtq

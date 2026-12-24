@@ -14,7 +14,6 @@
 #include <vector>
 
 #include "core/error.h"
-#include "core/parse_util.h"
 #include "gguf/gguf.h"
 #include "kern/registry.h"
 #include "platform/platform.h"
@@ -29,7 +28,10 @@ int run_host_convert(const std::map<std::string, std::string>& o) {
     const auto it = o.find(k);
     return it == o.end() ? std::string(def) : it->second;
   };
-  auto u8p = [](const std::string& s) { return vx::platform::utf8_path(s); };
+  auto u8p = [](const std::string& s) {
+    return std::filesystem::path(reinterpret_cast<const char8_t*>(s.data()),
+                                 reinterpret_cast<const char8_t*>(s.data() + s.size()));
+  };
   if (!has_opt("mtp") || !has_opt("model") || !has_opt("out"))
     vx::fail("usage: vx-spec convert --mtp DIR --model M.gguf --out F.vxd [options]");
   const auto mf = vx::gguf::ModelFiles::open(u8p(get_opt("model")));
@@ -41,8 +43,14 @@ int run_host_convert(const std::map<std::string, std::string>& o) {
   r.dense = de == "bf16" ? 30 : 8;
   r.head = (hd == "none" || (has_opt("no-head") && get_opt("no-head") != "0")) ? 0 : 12;
   const std::string th_s = get_opt("threads", "8");
-  const int th = vx::cli::parse_strict_int(th_s, "convert: --threads");
-  if (th < 1 || th > 1024)
+  size_t th_pos = 0;
+  int th = 0;
+  try {
+    th = std::stoi(th_s, &th_pos);
+  } catch (const std::exception&) {
+    vx::fail("convert: invalid --threads '{}'", th_s);
+  }
+  if (th_pos != th_s.size() || th < 1 || th > 1024)
     vx::fail("convert: --threads must be in 1..1024, got '{}'", th_s);
   std::printf("convert %s (+ head of %s) -> %s, recipe %s, %d threads\n",
               get_opt("mtp").c_str(), get_opt("model").c_str(), get_opt("out").c_str(),
@@ -80,8 +88,15 @@ void apply_spec_flag_token(const std::vector<std::string>& args, size_t& i,
       "qsa-short", "qsa-long", "topk-mapped", "mtp-attn-c16", "mtp-in-fuse",
       "mtp-miss-skip", "stage-ts", "gap-ts", "after-late", "commit-sync", "s3-prune",
       "commit-pass0", "pf-lastdead"};
+  auto norm_bool01 = [](std::string_view sv) -> std::optional<std::string> {
+    std::string lv(sv);
+    for (char& ch : lv) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (lv == "1" || lv == "true" || lv == "on") return std::string("1");
+    if (lv == "0" || lv == "false" || lv == "off") return std::string("0");
+    return std::nullopt;
+  };
   auto norm_dsampler = [&](std::string_view sv) -> std::optional<std::string> {
-    if (auto nb = vx::cli::norm_bool01(sv)) return nb;
+    if (auto nb = norm_bool01(sv)) return nb;
     std::string lv(sv);
     for (char& ch : lv) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     if (lv == "both") return std::string("both");
@@ -109,10 +124,10 @@ void apply_spec_flag_token(const std::vector<std::string>& args, size_t& i,
   } else if (kBool01Flags.count(key)) {
     if (eq != std::string::npos) {
       const std::string val = rest.substr(eq + 1);
-      if (auto nb = vx::cli::norm_bool01(val)) opt[key] = *nb;
+      if (auto nb = norm_bool01(val)) opt[key] = *nb;
       else vx::fail("{}--{}: invalid boolean value '{}' (expected 1|0|true|false|on|off)", ctx_prefix, key, val);
     } else if (i + 1 < args.size()) {
-      if (auto nb = vx::cli::norm_bool01(args[i + 1])) {
+      if (auto nb = norm_bool01(args[i + 1])) {
         opt[key] = *nb;
         ++i;
       } else {
@@ -126,7 +141,7 @@ void apply_spec_flag_token(const std::vector<std::string>& args, size_t& i,
       opt[key] = "1";
     } else {
       const std::string val = rest.substr(eq + 1);
-      if (auto nb = vx::cli::norm_bool01(val)) {
+      if (auto nb = norm_bool01(val)) {
         if (*nb == "1") opt[key] = "1";
         else opt.erase(key);
       } else {
@@ -144,7 +159,7 @@ void apply_spec_flag_token(const std::vector<std::string>& args, size_t& i,
 }  // namespace vx::spec
 
 int main(int argc, char** argv) {
-  vx::platform::Utf8CliGuard utf8_cli(argc, argv);
+  const auto utf8_cli = vx::platform::init_cli_utf8(argc, argv);
   vx::platform::ensure_cuda_runtime_env();
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::setvbuf(stderr, nullptr, _IONBF, 0);
@@ -237,6 +252,7 @@ int main(int argc, char** argv) {
       const vx::kern::ModePreset mp = vx::kern::parse_mode_preset(m, "--mode");
       sel.mode = mp.mode;
       sel.fast_preset = mp.fast_preset;
+      sel.lossless_preset = mp.lossless_alias;
       if (it_oi != opt.end()) sel.opt_in = vx::kern::split_selection_csv(it_oi->second, "--opt-in");
       if (it_dis != opt.end()) sel.disable = vx::kern::split_selection_csv(it_dis->second, "--disable");
       if (const auto it_to = opt.find("track-opt");

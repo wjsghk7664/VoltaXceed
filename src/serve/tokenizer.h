@@ -1,13 +1,13 @@
 #pragma once
-// Serving tokenizer: byte-level BPE over the model's GGUF metadata or raw HuggingFace tokenizer.json
-// (tokenizer.ggml.model = gpt2, pre = qwen35 | qwen4 | tekken | tekken-num3 | deepseek-v3), so the daemon turns text into token ids and back.
-//   pre-tokenizer : qwen35/qwen4 (LLAMA_VOCAB_PRE_TYPE_QWEN35), Mistral Tekken v15 (tekken/tekken-num3), and deepseek-v3
-//                   (3-stage Isolated Split sequence over \p{N}{1..3}, CJK/Kana, and Punct/Letter/Space), written as hand
-//                   state machines over code points with Unicode categories from llama.cpp's unicode-data.cpp (MIT, third_party/llama)
-//   specials      : USER_DEFINED tokens (type 4: <think>, <tool_call>, <｜User｜>, ...) always match as one token;
-//                   CONTROL tokens (type 3: <|im_start|>, <｜begin▁of▁sentence｜>, ...) only with parse_special
+// Serving tokenizer: byte-level BPE over the model's GGUF metadata (tokenizer.ggml.model = gpt2,
+// pre = qwen35), so the daemon turns text into the token ids the engine reads and back.
+//   pre-tokenizer : the qwen35 pattern (llama.cpp src/llama-vocab.cpp LLAMA_VOCAB_PRE_TYPE_QWEN35; Strata
+//                   tools/strata_tokenizer.py QWEN35_PATTERN), written as a hand state machine over code points with
+//                   Unicode categories from llama.cpp's unicode-data.cpp (MIT, third_party/llama)
+//   specials      : USER_DEFINED tokens (type 4: <think>, <tool_call>, ...) always match as one token; CONTROL tokens
+//                   (type 3: <|im_start|>, <|im_end|>, ...) only with parse_special (llama.cpp / Strata behaviour)
 //   BPE           : merges by rank over the GPT-2 byte -> unicode mapping
-// Validated for exact token-level parity against Strata's Python tokenizer and HuggingFace tokenizers.
+// Validated for exact token-level parity against Strata's Python tokenizer on the same vocabulary files.
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -24,6 +24,8 @@ class ModelFiles;
 
 namespace vx::serve {
 
+class ChatTemplate;
+
 // Token types of GGUF tokenizer.ggml.token_type (llama.cpp llama_token_type).
 enum TokenType : int32_t { kTokUndefined = 0, kTokNormal = 1, kTokUnknown = 2, kTokControl = 3, kTokUserDefined = 4, kTokUnused = 5, kTokByte = 6 };
 
@@ -33,16 +35,25 @@ enum TokenType : int32_t { kTokUndefined = 0, kTokNormal = 1, kTokUnknown = 2, k
 struct VocabData {
   std::string model = "gpt2";
   std::string pre = "qwen35";
-  std::vector<std::string> tokens;  // token strings in the byte-level alphabet
+  std::vector<std::string> tokens;  // token strings in the byte-level alphabet (or SentencePiece pieces)
+  std::vector<float> scores;        // SentencePiece piece scores (used when merges is empty)
   std::vector<int32_t> types;       // TokenType per token
   std::vector<std::string> merges;  // "left right", rank = index
-  int32_t bos = -1, eos = -1, pad = -1;
+  int32_t bos = -1, eos = -1, pad = -1, unk = -1;
   bool add_bos = false;
+  bool add_space_prefix = false;
   bool ignore_merges = false;
   std::string chat_template;        // Jinja source ("" = none)
 };
 VocabData load_vocab_gguf(const gguf::ModelFiles& mf);
 VocabData load_vocab_dir(const std::filesystem::path& dir);
+VocabData load_vocab_tekken_json(const std::filesystem::path& tekken_path, const std::filesystem::path& folder_dir = {});
+VocabData load_vocab_hf_tokenizer_json(const std::filesystem::path& tok_json_path, const std::filesystem::path& folder_dir = {});
+
+// Undoes GPT-2 byte-level alphabet encoding on a single vocab token string into raw UTF-8/bytes
+// (control and user-defined specials are returned verbatim). Matches Tokenizer::token_bytes().
+std::string decode_token_bytes(std::string_view token, int32_t token_type = kTokNormal);
+std::string decode_spm_token_bytes(std::string_view token, int32_t token_type = kTokNormal);
 
 class Tokenizer {
  public:
@@ -96,5 +107,24 @@ class StreamDecoder {
 
 // Length of the longest prefix of s that does not end inside a UTF-8 sequence (complete or invalid bytes count).
 size_t utf8_complete_prefix(std::string_view s);
+
+// Built-in fallback chat template for models whose GGUF metadata omits `tokenizer.chat_template`.
+std::unique_ptr<ChatTemplate> make_fallback_chat_template(
+    const Tokenizer& tok, bool is_mistral5 = false, bool is_gemma4 = false);
+
+struct CliPromptSeq {
+  std::string name;
+  std::vector<int32_t> tokens;
+};
+
+// Loads one or more tokenized prompts from a CLI `--prompts` file:
+//   - Plain text (.tok / comma- or whitespace-separated token IDs): returns 1 sequence.
+//   - JSON (.json): supports `{"items":[...]}`, `{"prompts":[...]}`, `[...]`:
+//       * int array `[t0, t1, ...]` -> 1 sequence
+//       * array of int arrays / strings / objects `{id?, file? | tokens? | p? | prompt?}` -> N sequences
+//         (string prompts are rendered via the GGUF chat template unless `raw=true`, then tokenized via `mf`).
+std::vector<CliPromptSeq> load_cli_prompt_file(
+    const std::string& path, const gguf::ModelFiles* mf = nullptr, bool raw = false, bool think = false,
+    int32_t max_vocab = 0, bool is_mistral5 = false, bool is_gemma4 = false);
 
 }  // namespace vx::serve

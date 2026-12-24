@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cuda_runtime.h>
 #include "kern/fitq_smem_dec.cuh"
+#include "kern/fitq_sp.cuh"
 #include "kern/pf_gemm.cuh"
 
 namespace vx::gpu {
@@ -14,7 +15,7 @@ bool pf_tpep_is_bucketed_ntiles(const int32_t* n_tiles);
 bool pf_tpep_is_t64_ntiles(const int32_t* n_tiles);
 }  // namespace vx::gpu
 
-namespace vx::arch {
+namespace vx::arch::volta_pf {
 using namespace vx::kern;
 
 namespace volta_pf_detail {
@@ -2380,4 +2381,4 @@ inline bool try_launch_pf_vtq_gu_silu(const vx::kern::PfGemmArgs& a, int64_t sla
   return false;
 }
 
-}  // namespace vx::arch
+}  // namespace vx::arch::volta_pf

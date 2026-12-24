@@ -69,10 +69,6 @@ TapConfig resolve_tap_config_from_inputs(const TapConfigInputs& in) {
   } else if (in.hidden_size == 2048) {
     layers = attn_mix ? std::array<int, kNumTapLayers>{20, 24, 28, 32, 36}
                       : std::array<int, kNumTapLayers>{19, 23, 27, 31, 35};
-  } else if (in.hidden_size == 3072) {
-    // Mistral 5 / NemoChonk-Nano-95B (40 layers, H=3072) default wide_res_readout taps (all < 39).
-    layers = attn_mix ? std::array<int, kNumTapLayers>{5, 13, 21, 29, 37}
-                      : std::array<int, kNumTapLayers>{4, 12, 20, 28, 36};
   }
 
   if (in.target_body_layers > 0) {
@@ -184,6 +180,8 @@ void DmtpBucketEwma::configure_offload(double exp_cov, bool force_enable, bool f
   offload_mode = enable;
   if (!enable) return;
   // Blend all-VRAM flat bucket prior toward calibrated S3 PCIe+CPU-lane MoE offload curve.
+  // With hybrid CPU AVX2 lane + tail_skip absorbing a large share of misses, real R=16/R=4 ratio
+  // is ~2.3-2.5x (not 4-5x), so overly steep priors would prematurely truncate structured chains.
   const double f_miss = std::clamp(1.0 - cov, 0.15, 1.0);
   const float off_ref[kNumBuckets] = {16.0f, 18.5f, 21.0f, 31.0f, 41.0f, 50.0f};
   for (int i = 0; i < kNumBuckets; ++i) {
@@ -212,8 +210,9 @@ void DmtpBucketEwma::observe(int r_bucket, double verify_ms, int live_rows) {
   if (env_locked[idx]) return;
   const uint32_t n = count[idx];
   if (!offload_mode) {
-    // CRITICAL All-VRAM guard (8c1eeb3): smooth spike-winsorized EWMA with ZERO 2-sample hard snapping
-    // and ZERO unobserved-bucket rescaling so 4x/6x V100 and VX_VTQ_EWMA_INIT stay 100% untouched.
+    // All-VRAM / high-residency fast GPU path (exact v0.3.2 smooth spike-winsorized EWMA):
+    // avoids 2-sample hard snapping and unobserved-bucket rescaling so cold warmup/capture spikes
+    // or a single R=4/R=8 sample cannot distort the R=4..16 bucket cost ratios on RTX 3090 / A100.
     float x_eff = x;
     float a = (n == 0) ? 0.20f : ((n < 4) ? 0.15f : alpha);
     if (n < 2 && x > 1.75f * r_ms[idx]) {
@@ -259,7 +258,7 @@ void DmtpBucketEwma::observe(int r_bucket, double verify_ms, int live_rows) {
   }
 
   // Proportionally rescale unobserved buckets from confirmed buckets under S3 offload so fill_params() never
-  // flat-clamps an unobserved R=8/R=16 down to an observed R=4.
+  // flat-clamps an unobserved R=8/R=16 down to an observed R=4 (which tricks the optimizer into always picking R=16).
   double ratio_sum = 0.0;
   int ratio_cnt = 0;
   for (int i = 0; i < kNumBuckets; ++i) {

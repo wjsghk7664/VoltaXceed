@@ -1,4 +1,4 @@
-// Separate No-RDC CUDA translation unit for fused GDN input GEMV.
+// Separate No-RDC CUDA translation unit for fused GDN input GEMV (~1,480 kernel instantiations).
 #include "gpu/engine_tu_tables.cuh"
 #include "kern/dense_gdn_input.cuh"
 
@@ -16,7 +16,7 @@ void dense_gdn_input_init_device_tables() { copy_deq_device_tables_tu(); }
 namespace vx::kern::dense {
 namespace gdn_input {
 template<int F, int T, int RW, int KS>
-__device__ __forceinline__ void wide_piece(const GemvArgs a, int virtual_block, int virtual_grid) {
+__device__ __forceinline__ void wide_piece(const GemvArgs a, int virtual_block, int virtual_grid, int fast_q8) {
   const EpStore ep{};
   using D = Dec<F>;
   constexpr int RG = 8 / KS;
@@ -46,44 +46,6 @@ __device__ __forceinline__ void wide_piece(const GemvArgs a, int virtual_block, 
     for (int i = 0; i < RW; ++i)
 #pragma unroll
       for (int t = 0; t < T; ++t) acc[i][t] = 0.f;
-    if constexpr (F == T_Q8S) {
-      for (int st = ks; st < nsteps; st += KS) {
-        typename D::Raw raw[RW];
-#pragma unroll
-        for (int i = 0; i < RW; ++i) D::load(wrow[i] + st * D::STEP_BYTES, L, raw[i]);
-        const int col = st * D::SC + L.col[0];
-        float4 x0[T], x1[T];
-#pragma unroll
-        for (int t = 0; t < T; ++t) {
-          x0[t] = __ldg(reinterpret_cast<const float4*>(xr[t] + col));
-          x1[t] = __ldg(reinterpret_cast<const float4*>(xr[t] + col + 4));
-        }
-#pragma unroll
-        for (int i = 0; i < RW; ++i) {
-          typename D::Sc sc;
-          D::scales(raw[i], L, sc);
-          const uint32_t v0 = raw[i].q.x ^ 0x80808080u;
-          const uint32_t v1 = raw[i].q.y ^ 0x80808080u;
-          const float w0 = u8f_minus<128>(v0, 0), w1 = u8f_minus<128>(v0, 1);
-          const float w2 = u8f_minus<128>(v0, 2), w3 = u8f_minus<128>(v0, 3);
-          const float w4 = u8f_minus<128>(v1, 0), w5 = u8f_minus<128>(v1, 1);
-          const float w6 = u8f_minus<128>(v1, 2), w7 = u8f_minus<128>(v1, 3);
-#pragma unroll
-          for (int t = 0; t < T; ++t) {
-            float dot = 0.f;
-            dot = fmaf(w0, x0[t].x, dot);
-            dot = fmaf(w1, x0[t].y, dot);
-            dot = fmaf(w2, x0[t].z, dot);
-            dot = fmaf(w3, x0[t].w, dot);
-            dot = fmaf(w4, x1[t].x, dot);
-            dot = fmaf(w5, x1[t].y, dot);
-            dot = fmaf(w6, x1[t].z, dot);
-            dot = fmaf(w7, x1[t].w, dot);
-            acc[i][t] = fmaf(sc.d, dot, acc[i][t]);
-          }
-        }
-      }
-    } else {
     for (int st = ks; st < nsteps; st += KS) {
       typename D::Raw raw[RW];
 #pragma unroll
@@ -91,6 +53,43 @@ __device__ __forceinline__ void wide_piece(const GemvArgs a, int virtual_block, 
       typename D::Sc sc[RW];
 #pragma unroll
       for (int i = 0; i < RW; ++i) D::scales(raw[i], L, sc[i]);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+      if constexpr (F == T_Q8_0) {
+        if (fast_q8 != 0) {
+          float4 xv0[T], xv1[T];
+#pragma unroll
+          for (int t = 0; t < T; ++t) {
+            xv0[t] = __ldg(reinterpret_cast<const float4*>(xr[t] + st * D::SC + L.col[0]));
+            xv1[t] = __ldg(reinterpret_cast<const float4*>(xr[t] + st * D::SC + L.col[1]));
+          }
+#pragma unroll
+          for (int i = 0; i < RW; ++i) {
+            const uint32_t v0 = raw[i].q.x ^ 0x80808080u;
+            const uint32_t v1 = raw[i].q.y ^ 0x80808080u;
+            const float w0 = u8f_minus<128>(v0, 0), w1 = u8f_minus<128>(v0, 1);
+            const float w2 = u8f_minus<128>(v0, 2), w3 = u8f_minus<128>(v0, 3);
+            const float w4 = u8f_minus<128>(v1, 0), w5 = u8f_minus<128>(v1, 1);
+            const float w6 = u8f_minus<128>(v1, 2), w7 = u8f_minus<128>(v1, 3);
+            const float sd = sc[i].d;
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+              float p = fmaf(w0, xv0[t].x, 0.f);
+              p = fmaf(w1, xv0[t].y, p);
+              p = fmaf(w2, xv0[t].z, p);
+              p = fmaf(w3, xv0[t].w, p);
+              p = fmaf(w4, xv1[t].x, p);
+              p = fmaf(w5, xv1[t].y, p);
+              p = fmaf(w6, xv1[t].z, p);
+              p = fmaf(w7, xv1[t].w, p);
+              acc[i][t] = fmaf(p, sd, acc[i][t]);
+            }
+          }
+          continue;
+        }
+      }
+#else
+      (void)fast_q8;
+#endif
 #pragma unroll
       for (int g = 0; g < D::G; ++g) {
         float4 xv[T];
@@ -111,7 +110,6 @@ __device__ __forceinline__ void wide_piece(const GemvArgs a, int virtual_block, 
           }
         }
       }
-    }
     }
 #pragma unroll
     for (int i = 0; i < RW; ++i)
@@ -157,45 +155,139 @@ __device__ __forceinline__ void wide_piece(const GemvArgs a, int virtual_block, 
   }
 }
 
-template<int FQ, int FZ, int FAB, int T, int ABRW>
+template<int FQ, int FZ, int FAB, int T, int QRW, int ZRW, int ZKS, int ABRW, int ABKS>
 __global__ void __launch_bounds__(256) kernel(GemvArgs q, GemvArgs z, GemvArgs ab,
-                                             int bq, int bz, int ba) {
+                                             int bq, int bz, int ba, int fast_q8) {
   const int block = blockIdx.x;
-  if (block < bq) wide_piece<FQ, T, 2, 1>(q, block, bq);
-  else if (block < bq + bz) wide_piece<FZ, T, 2, 1>(z, block - bq, bz);
-  else wide_piece<FAB, T, ABRW, 8>(ab, block - bq - bz, ba);
+  if (block < bq) wide_piece<FQ, T, QRW, 1>(q, block, bq, fast_q8);
+  else if (block < bq + bz) wide_piece<FZ, T, ZRW, ZKS>(z, block - bq, bz, fast_q8);
+  else wide_piece<FAB, T, ABRW, ABKS>(ab, block - bq - bz, ba, fast_q8);
+}
+
+template<int FQ, int FZ, int FAB, int T, int QRW, int ZRW, int ABRW>
+inline void dispatch_ks(const GemvArgs& q, const GemvArgs& z, const GemvArgs& ab,
+                        int bq, int bz, int ba, int zks, int abks, int grid, cudaStream_t stream, int fast_q8) {
+  if (zks == 1) {
+    if (abks == 8) kernel<FQ, FZ, FAB, T, QRW, ZRW, 1, ABRW, 8><<<grid, 256, 0, stream>>>(q, z, ab, bq, bz, ba, fast_q8);
+    else           kernel<FQ, FZ, FAB, T, QRW, ZRW, 1, ABRW, 4><<<grid, 256, 0, stream>>>(q, z, ab, bq, bz, ba, fast_q8);
+  } else {
+    if (abks == 8) kernel<FQ, FZ, FAB, T, QRW, ZRW, 2, ABRW, 8><<<grid, 256, 0, stream>>>(q, z, ab, bq, bz, ba, fast_q8);
+    else           kernel<FQ, FZ, FAB, T, QRW, ZRW, 2, ABRW, 4><<<grid, 256, 0, stream>>>(q, z, ab, bq, bz, ba, fast_q8);
+  }
 }
 
 template<int FQ, int FZ, int FAB, int T, int ABRW>
 inline bool launch(const GemvArgs& q, const GemvArgs& z, const GemvArgs& ab, int rows,
-                   cudaStream_t stream) {
+                   cudaStream_t stream, int fast_q8) {
   const Shape sq = gemv2_shape<FQ>(q.ncols, q.total_rows, rows);
   const Shape sz = gemv2_shape<FZ>(z.ncols, z.total_rows, rows);
   const Shape sa = gemv2_shape<FAB>(ab.ncols, ab.total_rows, rows);
-  if (!sq.wide || sq.rw != 2 || sq.ks != 1 || !sz.wide || sz.rw != 2 || sz.ks != 1 ||
-      !sa.wide || sa.rw != ABRW || sa.ks != 8) return false;
-  kernel<FQ, FZ, FAB, T, ABRW><<<sq.blocks + sz.blocks + sa.blocks, 256, 0, stream>>>(
-      q, z, ab, sq.blocks, sz.blocks, sa.blocks);
-  return true;
+  if (!sq.wide || sq.ks != 1 || (sq.rw != 1 && sq.rw != 2) ||
+      !sz.wide || (sz.ks != 1 && sz.ks != 2) || (sz.rw != 1 && sz.rw != 2) ||
+      !sa.wide || sa.rw != ABRW || (sa.ks != 8 && sa.ks != 4)) return false;
+  const int grid = sq.blocks + sz.blocks + sa.blocks;
+  if (sq.rw == 1 && sz.rw == 1) {
+    dispatch_ks<FQ, FZ, FAB, T, 1, 1, ABRW>(q, z, ab, sq.blocks, sz.blocks, sa.blocks, sz.ks, sa.ks, grid, stream, fast_q8);
+    return true;
+  }
+  if (sq.rw == 2 && sz.rw == 2) {
+    dispatch_ks<FQ, FZ, FAB, T, 2, 2, ABRW>(q, z, ab, sq.blocks, sz.blocks, sa.blocks, sz.ks, sa.ks, grid, stream, fast_q8);
+    return true;
+  }
+  if (sq.rw == 2 && sz.rw == 1) {
+    dispatch_ks<FQ, FZ, FAB, T, 2, 1, ABRW>(q, z, ab, sq.blocks, sz.blocks, sa.blocks, sz.ks, sa.ks, grid, stream, fast_q8);
+    return true;
+  }
+  return false;
 }
 
+#if defined(CX_ARCH_PACK_AMPERE)
+template <int FAB>
+__device__ __forceinline__ void ab_r1_piece_128t(const GemvArgs& a, int virtual_block, int virtual_grid) {
+  const EpStore ep{};
+  using D = Dec<FAB>;
+  __shared__ float part[4];
+  const int n = active_rows(a.hdr, a.rows, 1);
+  if (n <= 0) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31, warp = tid >> 5;
+  const typename D::Lane L = D::lane_init(lane);
+  const int nsteps = a.ncols / D::SC;
+  for (int row = virtual_block; row < a.total_rows; row += virtual_grid) {
+    int s, lo;
+    seg_of(a, row, s, lo);
+    const uint8_t* wrow = a.seg[s].w + static_cast<int64_t>(lo) * a.seg[s].row_bytes;
+    float acc = 0.f;
+    for (int st = warp; st < nsteps; st += 4) {
+      typename D::Raw raw;
+      D::load(wrow + st * D::STEP_BYTES, L, raw);
+      typename D::Sc sc;
+      D::scales(raw, L, sc);
+#pragma unroll
+      for (int g = 0; g < D::G; ++g) {
+        const float4 xv = __ldg(reinterpret_cast<const float4*>(a.x + st * D::SC + L.col[g]));
+        float w[4];
+        D::dec4(raw, sc, L, g, w);
+        acc = fmaf(w[0], xv.x, fmaf(w[1], xv.y, fmaf(w[2], xv.z, fmaf(w[3], xv.w, acc))));
+      }
+    }
+    acc = group_sum<32>(acc);
+    if (lane == 0) part[warp] = acc;
+    __syncthreads();
+    if (tid == 0) {
+      const float v = (part[0] + part[1]) + (part[2] + part[3]);
+      ep.store(a, s, lo, 0, v);
+    }
+    __syncthreads();
+  }
+}
+
+template <int FAB>
+__global__ void __launch_bounds__(128, 8) kernel_q8_r1_dp4a(
+    GemvArgs q, GemvArgs z, GemvArgs ab, int bq, int bz, int ba) {
+  const int block = static_cast<int>(blockIdx.x);
+  if (block < bq) q8_r1_dp4a_body<4, 2, EpStore>(q, EpStore{}, block, bq);
+  else if (block < bq + bz) q8_r1_dp4a_body<4, 2, EpStore>(z, EpStore{}, block - bq, bz);
+  else ab_r1_piece_128t<FAB>(ab, block - bq - bz, ba);
+}
+
+template <int FAB>
+inline bool try_launch_q8_r1_dp4a(const GemvArgs& q, const GemvArgs& z, const GemvArgs& ab, cudaStream_t stream) {
+  if (!ampere_q8_r1_dp4a_on() || !compiled_ampere_q8_r1_sm80()) return false;
+  if (q.ncols < 1024 || (q.ncols & 255) != 0) return false;
+  if ((reinterpret_cast<uintptr_t>(q.x) & 15) != 0) return false;
+  if ((reinterpret_cast<uintptr_t>(q.seg[0].w) & 15) != 0 || (q.seg[0].row_bytes & 15) != 0) return false;
+  if ((reinterpret_cast<uintptr_t>(z.seg[0].w) & 15) != 0 || (z.seg[0].row_bytes & 15) != 0) return false;
+  const int bq = (q.total_rows + 7) / 8;
+  const int bz = (z.total_rows + 7) / 8;
+  const int ba = ab.total_rows;
+  kernel_q8_r1_dp4a<FAB><<<static_cast<unsigned>(bq + bz + ba), 128, 0, stream>>>(q, z, ab, bq, bz, ba);
+  return true;
+}
+#endif
+
 template<int FQ, int FZ, int FAB>
-inline bool bucket(const GemvArgs& q, const GemvArgs& z, const GemvArgs& ab, int rows, cudaStream_t s) {
+inline bool bucket(const GemvArgs& q, const GemvArgs& z, const GemvArgs& ab, int rows, cudaStream_t s, int fast_q8) {
+#if defined(CX_ARCH_PACK_AMPERE)
+  if constexpr (FQ == T_Q8_0 && FZ == T_Q8_0) {
+    if (rows == 1 && fast_q8 != 0 && try_launch_q8_r1_dp4a<FAB>(q, z, ab, s)) return true;
+  }
+#endif
   switch (rows) {
-    case 1: return launch<FQ, FZ, FAB, 1, 1>(q, z, ab, rows, s);
-    case 2: return launch<FQ, FZ, FAB, 2, 1>(q, z, ab, rows, s);
+    case 1: return launch<FQ, FZ, FAB, 1, 1>(q, z, ab, rows, s, fast_q8);
+    case 2: return launch<FQ, FZ, FAB, 2, 1>(q, z, ab, rows, s, fast_q8);
     // Original launch_gemv2 maps rows=3 to T=8 but retains shape(rows=3), including ABRW=1.
-    case 3: return launch<FQ, FZ, FAB, 8, 1>(q, z, ab, rows, s);
-    case 4: return launch<FQ, FZ, FAB, 4, 2>(q, z, ab, rows, s);
-    default: return launch<FQ, FZ, FAB, 8, 2>(q, z, ab, rows, s);
+    case 3: return launch<FQ, FZ, FAB, 8, 1>(q, z, ab, rows, s, fast_q8);
+    case 4: return launch<FQ, FZ, FAB, 4, 2>(q, z, ab, rows, s, fast_q8);
+    default: return launch<FQ, FZ, FAB, 8, 2>(q, z, ab, rows, s, fast_q8);
   }
 }
 }  // namespace gdn_input
 
 // Return false without launching when the original shape/format family is outside this candidate.
 bool try_launch_gdn_inputs(int tq, int tz, int tab, const GemvArgs& q, const GemvArgs& z,
-                                  const GemvArgs& ab, int rows, cudaStream_t stream) {
-  if (rows < 1 || rows > 8 || (tab != T_BF16 && tab != T_Q8_0 && tab != T_Q8S && tab != T_F32) ||
+                                  const GemvArgs& ab, int rows, cudaStream_t stream, int fast_q8) {
+  if (rows < 1 || rows > 8 || (tab != T_BF16 && tab != T_Q8_0 && tab != T_F32) ||
       q.nseg != 1 || z.nseg != 1 || ab.nseg != 2 ||
       q.ncols != z.ncols || q.ncols != ab.ncols || q.x != z.x || q.x != ab.x ||
       q.hdr != z.hdr || q.hdr != ab.hdr || q.rows != z.rows || q.rows != ab.rows ||
@@ -203,25 +295,21 @@ bool try_launch_gdn_inputs(int tq, int tz, int tab, const GemvArgs& q, const Gem
   for (int i = 0; i < ab.nseg; ++i) if (ab.seg[i].epi != EPI_NONE) return false;
   if (q.seg[0].epi != EPI_NONE || z.seg[0].epi != EPI_NONE) return false;
   if (tab == T_Q8_0) {
-    if (tq == T_Q8_0 && tz == T_Q8_0) return gdn_input::bucket<T_Q8_0, T_Q8_0, T_Q8_0>(q, z, ab, rows, stream);
-    if (tq == T_Q8S && tz == T_Q8S) return gdn_input::bucket<T_Q8S, T_Q8S, T_Q8_0>(q, z, ab, rows, stream);
-    return false;
-  }
-  if (tab == T_Q8S) {
-    if (tq == T_Q8S && tz == T_Q8S) return gdn_input::bucket<T_Q8S, T_Q8S, T_Q8S>(q, z, ab, rows, stream);
-    if (tq == T_Q8_0 && tz == T_Q8_0) return gdn_input::bucket<T_Q8_0, T_Q8_0, T_Q8S>(q, z, ab, rows, stream);
+    if (tq == T_Q8_0 && tz == T_Q8_0) return gdn_input::bucket<T_Q8_0, T_Q8_0, T_Q8_0>(q, z, ab, rows, stream, fast_q8);
+    if (tq == T_Q6_K && tz == T_Q6_K) return gdn_input::bucket<T_Q6_K, T_Q6_K, T_Q8_0>(q, z, ab, rows, stream, fast_q8);
+    if (tq == T_Q5_K && tz == T_Q5_K) return gdn_input::bucket<T_Q5_K, T_Q5_K, T_Q8_0>(q, z, ab, rows, stream, fast_q8);
+    if (tq == T_Q4_K && tz == T_Q4_K) return gdn_input::bucket<T_Q4_K, T_Q4_K, T_Q8_0>(q, z, ab, rows, stream, fast_q8);
     return false;
   }
   if (tab == T_F32) {
-    if (tq == T_Q8S && tz == T_Q8S) return gdn_input::bucket<T_Q8S, T_Q8S, T_F32>(q, z, ab, rows, stream);
-    if (tq == T_Q8_0 && tz == T_Q8_0) return gdn_input::bucket<T_Q8_0, T_Q8_0, T_F32>(q, z, ab, rows, stream);
-    if (tq == T_Q6_K && tz == T_Q6_K) return gdn_input::bucket<T_Q6_K, T_Q6_K, T_F32>(q, z, ab, rows, stream);
-    if (tq == T_Q5_K && tz == T_Q5_K) return gdn_input::bucket<T_Q5_K, T_Q5_K, T_F32>(q, z, ab, rows, stream);
-    if (tq == T_Q4_K && tz == T_Q4_K) return gdn_input::bucket<T_Q4_K, T_Q4_K, T_F32>(q, z, ab, rows, stream);
+    if (tq == T_Q8_0 && tz == T_Q8_0) return gdn_input::bucket<T_Q8_0, T_Q8_0, T_F32>(q, z, ab, rows, stream, fast_q8);
+    if (tq == T_Q6_K && tz == T_Q6_K) return gdn_input::bucket<T_Q6_K, T_Q6_K, T_F32>(q, z, ab, rows, stream, fast_q8);
+    if (tq == T_Q5_K && tz == T_Q5_K) return gdn_input::bucket<T_Q5_K, T_Q5_K, T_F32>(q, z, ab, rows, stream, fast_q8);
+    if (tq == T_Q4_K && tz == T_Q4_K) return gdn_input::bucket<T_Q4_K, T_Q4_K, T_F32>(q, z, ab, rows, stream, fast_q8);
     return false;
   }
-#define GDN_PAIR(Q, Z) if (tq == Q && tz == Z) return gdn_input::bucket<Q, Z, T_BF16>(q, z, ab, rows, stream);
-  // Existing IQ3S / Q8 / K-quant qkv/z format pairs; other model paths keep their original calls.
+#define GDN_PAIR(Q, Z) if (tq == Q && tz == Z) return gdn_input::bucket<Q, Z, T_BF16>(q, z, ab, rows, stream, fast_q8);
+  GDN_PAIR(T_Q8_0, T_Q8_0)
   GDN_PAIR(T_Q6_K, T_Q4_K)
   GDN_PAIR(T_Q5_K, T_Q6_K)
   GDN_PAIR(T_Q6_K, T_IQ4_XS)
@@ -237,8 +325,6 @@ bool try_launch_gdn_inputs(int tq, int tz, int tab, const GemvArgs& q, const Gem
   GDN_PAIR(T_Q4_K, T_IQ3_S)
   GDN_PAIR(T_IQ4_XS, T_IQ3_S)
   GDN_PAIR(T_IQ3_S, T_IQ3_S)
-  GDN_PAIR(T_Q8_0, T_Q8_0)
-  GDN_PAIR(T_Q8S, T_Q8S)
 #undef GDN_PAIR
   return false;
 }

@@ -1,4 +1,4 @@
-// Separate No-RDC CUDA translation unit for dense GEMV v2 (EpCombine + T16 EpCombine + FITQ/VTQ EpCombine).
+// Separate No-RDC CUDA translation unit for dense GEMV v2 (EpCombine + FITQ EpCombine).
 #include "gpu/engine_tu_tables.cuh"
 #include "kern/dense_gemv.cuh"
 #include "kern/dense_gemv_impl.cuh"

@@ -272,7 +272,12 @@ void run_up_chunk_scalar(const CpuMoeTask& task,
           if (v != 0.0f) nz = true;
         }
         const size_t slot = static_cast<size_t>(c0 + r);
-        if (!nz) {
+        if (task.w_dn_neuron_major) {
+          float* dst_h = h_rot_task + slot * exp_ff + static_cast<size_t>(b) * 128;
+          std::memcpy(dst_h, h_blk[r], 128 * sizeof(float));
+          h_d_task[slot * nb_ff + b] = nz ? 1.0f : 0.0f;
+          if (nz) blk_any_nz = 1;
+        } else if (!nz) {
           h_d_task[slot * nb_ff + b] = 0.0f;
         } else if (use_i8) {
           if (vtq_prepare_block_i8_scalar(h_blk[r], h_q_task + slot * exp_ff + static_cast<size_t>(b) * 128,
@@ -390,6 +395,82 @@ void run_down_chunk_scalar(const CpuMoeTask& task, int cell_base,
           }
         }
         for (int r = 0; r < tn; ++r) out_p[r][i] = w_c[r] * static_cast<float>(acc[r]);
+      }
+    }
+  }
+}
+
+// Wave 6C-2: Neuron-Major VTQ_NM CPU sparse Down pass (skips every ReLU^2 zero neuron row across active cells,
+// accumulates in R_64 rotated domain, and applies ONE rot128_2x64_inv per 128-dim output block!).
+template <int VTYPE>
+void run_down_chunk_nm_scalar(const CpuMoeTask& task, int cell_base,
+                              int d0, int d1, int D_lat, int exp_ff,
+                              const float* cell_w,
+                              const float* h_d_task, const float* h_act_task,
+                              const uint8_t* nz_task, float* cell_out) noexcept {
+  constexpr int BB = vx::quant::vtq::Traits<VTYPE>::kBlockBytes;
+  const int nb_ff = exp_ff / 128;
+  const int nb_out = D_lat / 128;
+  const size_t nm_row_bytes = static_cast<size_t>(nb_out) * BB;
+  const int nc = task.cell_end - task.cell_start;
+  const int b_out0 = d0 / 128;
+  const int b_out1 = d1 / 128;
+
+  for (int c0 = 0; c0 < nc; c0 += 4) {
+    const int tn = std::min(4, nc - c0);
+    float w_c[4] = {};
+    float* out_p[4] = {};
+    for (int r = 0; r < tn; ++r) {
+      w_c[r] = cell_w[task.cell_start + c0 + r];
+      out_p[r] = cell_out + static_cast<size_t>(cell_base + c0 + r) * D_lat;
+    }
+
+    for (int bo = b_out0; bo < b_out1; ++bo) {
+      float y_rot[4][128];
+      for (int r = 0; r < tn; ++r) std::memset(y_rot[r], 0, 128 * sizeof(float));
+
+      for (int b = 0; b < nb_ff; ++b) {
+        if (!nz_task[b]) continue;
+        uint8_t rm = 0;
+        for (int r = 0; r < tn; ++r) {
+          if (h_d_task[static_cast<size_t>(c0 + r) * nb_ff + b] > 0.0f) {
+            rm |= static_cast<uint8_t>(1u << r);
+          }
+        }
+        if (rm == 0) continue;
+
+        const int n_base = b * 128;
+        for (int m = 0; m < 128; ++m) {
+          const int n = n_base + m;
+          float a[4] = {};
+          bool any_a = false;
+          for (int r = 0; r < tn; ++r) {
+            if (rm & (1u << r)) {
+              const float v = h_act_task[static_cast<size_t>(c0 + r) * exp_ff + n];
+              a[r] = v;
+              if (v > 0.0f) any_a = true;
+            }
+          }
+          if (!any_a) continue;
+
+          float w_rot[128];
+          const uint8_t* blk = task.down_raw + static_cast<size_t>(n) * nm_row_bytes + static_cast<size_t>(bo) * BB;
+          vx::quant::vtq::decode_block_rot<VTYPE>(blk, w_rot);
+          for (int r = 0; r < tn; ++r) {
+            const float ar = a[r];
+            if (ar > 0.0f) {
+              float* yr = y_rot[r];
+              for (int k = 0; k < 128; ++k) yr[k] += ar * w_rot[k];
+            }
+          }
+        }
+      }
+
+      for (int r = 0; r < tn; ++r) {
+        vx::quant::vtq::rot128_2x64_inv(y_rot[r]);
+        const float wc = w_c[r];
+        float* dst = out_p[r] + static_cast<size_t>(bo) * 128;
+        for (int k = 0; k < 128; ++k) dst[k] = wc * y_rot[r][k];
       }
     }
   }
@@ -1190,7 +1271,12 @@ void run_up_chunk_avx2(const CpuMoeTask& task,
         }
         for (int r = 0; r < tn; ++r) {
           const size_t slot = static_cast<size_t>(c0 + r);
-          if (!clamped_relu2_128_avx2(h_blk[r], clamp_c)) {
+          const bool nz = clamped_relu2_128_avx2(h_blk[r], clamp_c);
+          if (task.w_dn_neuron_major) {
+            std::memcpy(h_rot_task + slot * exp_ff + static_cast<size_t>(b) * 128, h_blk[r], 128 * sizeof(float));
+            h_d_task[slot * nb_ff + b] = nz ? 1.0f : 0.0f;
+            if (nz) blk_any_nz = 1;
+          } else if (!nz) {
             // Exact ReLU^2 zero-block skip: skip rot128 + quant completely!
             h_d_task[slot * nb_ff + b] = 0.0f;
           } else if (vtq_prepare_block_i8_avx2(h_blk[r], h_q_task + slot * exp_ff + static_cast<size_t>(b) * 128,
@@ -1222,7 +1308,11 @@ void run_up_chunk_avx2(const CpuMoeTask& task,
             if (v != 0.0f) nz = true;
           }
           const size_t slot = static_cast<size_t>(c0 + r);
-          if (!nz) {
+          if (task.w_dn_neuron_major) {
+            std::memcpy(h_rot_task + slot * exp_ff + static_cast<size_t>(b) * 128, h_blk[r], 128 * sizeof(float));
+            h_d_task[slot * nb_ff + b] = nz ? 1.0f : 0.0f;
+            if (nz) blk_any_nz = 1;
+          } else if (!nz) {
             h_d_task[slot * nb_ff + b] = 0.0f;
           } else if (vtq_prepare_block_f32_avx2(h_blk[r], h_rot_task + slot * exp_ff + static_cast<size_t>(b) * 128,
                                                 false)) {
@@ -1836,6 +1926,36 @@ void dispatch_down_chunk(bool use_avx2, const CpuMoeTask& task, int cell_base,
                          const float* cell_w,
                          const int8_t* h_q_task, const float* h_d_task, const float* h_rot_task,
                          const uint8_t* nz_task, float* cell_out) noexcept {
+  if (task.w_dn_neuron_major) {
+    switch (task.vtype_down) {
+      case vx::quant::vtq::kVTQ_T2:
+        run_down_chunk_nm_scalar<vx::quant::vtq::kVTQ_T2>(task, cell_base, d0, d1, D_lat, exp_ff,
+                                                          cell_w, h_d_task, h_rot_task, nz_task, cell_out);
+        return;
+      case vx::quant::vtq::kVTQ_T2P5:
+        run_down_chunk_nm_scalar<vx::quant::vtq::kVTQ_T2P5>(task, cell_base, d0, d1, D_lat, exp_ff,
+                                                            cell_w, h_d_task, h_rot_task, nz_task, cell_out);
+        return;
+      case vx::quant::vtq::kVTQ_T3:
+        run_down_chunk_nm_scalar<vx::quant::vtq::kVTQ_T3>(task, cell_base, d0, d1, D_lat, exp_ff,
+                                                          cell_w, h_d_task, h_rot_task, nz_task, cell_out);
+        return;
+      case vx::quant::vtq::kVTQ_T3P5:
+        run_down_chunk_nm_scalar<vx::quant::vtq::kVTQ_T3P5>(task, cell_base, d0, d1, D_lat, exp_ff,
+                                                            cell_w, h_d_task, h_rot_task, nz_task, cell_out);
+        return;
+      case vx::quant::vtq::kVTQ_T4:
+        run_down_chunk_nm_scalar<vx::quant::vtq::kVTQ_T4>(task, cell_base, d0, d1, D_lat, exp_ff,
+                                                          cell_w, h_d_task, h_rot_task, nz_task, cell_out);
+        return;
+      case vx::quant::vtq::kVTQ_T5:
+        run_down_chunk_nm_scalar<vx::quant::vtq::kVTQ_T5>(task, cell_base, d0, d1, D_lat, exp_ff,
+                                                          cell_w, h_d_task, h_rot_task, nz_task, cell_out);
+        return;
+      default:
+        return;
+    }
+  }
 #if defined(VX_M5_X86)
   if (use_avx2) {
     const int nb_ff = exp_ff / 128;
@@ -2410,24 +2530,26 @@ struct M5CpuMoePool::Impl {
       const UpJob& job = up_jobs[static_cast<size_t>(item_idx)];
       const size_t t = static_cast<size_t>(job.task_id);
       const size_t h_off = task_h_off[t];
+      const bool need_h_rot = !ctx.use_i8 || ctx.tasks[t].w_dn_neuron_major;
       dispatch_up_chunk(has_avx2, ctx.tasks[t],
                         job.b_start, job.b_end, ctx.D_lat, task_ff[t], ctx.clamp_c, ctx.use_i8, ctx.cell_rows,
                         x_q.data(), x_d.data(), x_rot.data(),
-                        ctx.use_i8 ? (h_q.data() + h_off) : nullptr,
+                        (ctx.use_i8 && !ctx.tasks[t].w_dn_neuron_major) ? (h_q.data() + h_off) : nullptr,
                         h_d.data() + (h_off >> 7),
-                        ctx.use_i8 ? nullptr : (h_rot.data() + h_off),
+                        need_h_rot ? (h_rot.data() + h_off) : nullptr,
                         nz_blk.data() + task_blk_off[t]);
     } else if (phase_kind == 2) {
       const DownJob& job = down_jobs[static_cast<size_t>(item_idx)];
       const size_t t = static_cast<size_t>(job.task_id);
       const size_t h_off = task_h_off[t];
+      const bool need_h_rot = !ctx.use_i8 || ctx.tasks[t].w_dn_neuron_major;
       dispatch_down_chunk(has_avx2, ctx.tasks[t],
                           task_cell_off[t],
                           job.d_start, job.d_end, ctx.D_lat, task_ff[t], ctx.use_i8,
                           ctx.cell_w,
-                          ctx.use_i8 ? (h_q.data() + h_off) : nullptr,
+                          (ctx.use_i8 && !ctx.tasks[t].w_dn_neuron_major) ? (h_q.data() + h_off) : nullptr,
                           h_d.data() + (h_off >> 7),
-                          ctx.use_i8 ? nullptr : (h_rot.data() + h_off),
+                          need_h_rot ? (h_rot.data() + h_off) : nullptr,
                           nz_blk.data() + task_blk_off[t], cell_out.data());
     } else {
       const int d0 = item_idx * ctx.reduce_strip;
@@ -2608,10 +2730,18 @@ struct M5CpuMoePool::Impl {
     const int nb_lat = D_lat / 128;
 
     // Ensure reusable 64B-aligned scratch capacity (zero allocs in steady state)
+    bool any_w_dn_nm = false;
+    for (int t = 0; t < n_tasks; ++t) {
+      if (task_ff[static_cast<size_t>(t)] > 0 && tasks[t].w_dn_neuron_major) {
+        any_w_dn_nm = true;
+        break;
+      }
+    }
     if (use_i8) {
       x_q.ensure(static_cast<size_t>(R) * static_cast<size_t>(D_lat));
       x_d.ensure(static_cast<size_t>(R) * static_cast<size_t>(nb_lat));
       h_q.ensure(total_h_elems);
+      if (any_w_dn_nm) h_rot.ensure(total_h_elems);
     } else {
       x_rot.ensure(static_cast<size_t>(R) * static_cast<size_t>(D_lat));
       h_rot.ensure(total_h_elems);
@@ -2663,8 +2793,10 @@ struct M5CpuMoePool::Impl {
     down_jobs.clear();
     for (int t = 0; t < n_tasks; ++t) {
       if (task_ff[static_cast<size_t>(t)] <= 0) continue;
-      for (int d0 = 0; d0 < D_lat; d0 += down_chunk) {
-        down_jobs.push_back({t, d0, std::min(D_lat, d0 + down_chunk)});
+      // Neuron-Major VTQ_NM requires 128-element aligned output blocks for inverse R_64 transform.
+      const int eff_chunk = tasks[t].w_dn_neuron_major ? 128 : down_chunk;
+      for (int d0 = 0; d0 < D_lat; d0 += eff_chunk) {
+        down_jobs.push_back({t, d0, std::min(D_lat, d0 + eff_chunk)});
       }
     }
     dispatch_phase(2, static_cast<int>(down_jobs.size()));

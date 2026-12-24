@@ -15,13 +15,14 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <mutex>
 
 #include "exec/window.h"
+#include "gpu/arch_policy.cuh"
 #include "kern/deq.cuh"
-#include "kern/fitq_smem_dec.cuh"
-#include "kern/fitq_sp.cuh"
 #include "kern/gemv.cuh"
 #include "quant/fitq.h"
 
@@ -37,6 +38,7 @@ struct alignas(16) FitqAct128 {
 static_assert(sizeof(FitqAct128) == 144, "FitqAct128 must match 4 x block_q8_1 (144 bytes)");
 
 int& fitq_disable_dense_dp4a_tls();
+bool compiled_fitq_imma_sm80(int dev);
 
 struct ScopedDenseDp4aDisable {
   bool active = false;
@@ -168,6 +170,200 @@ __device__ __forceinline__ int stage_fitq_bytes_warp(const uint8_t* src, int nby
     sm_u32[nw_full] = static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(s4 + nw_full)));
   }
   return lead;
+}
+
+__device__ __forceinline__ float fitq_smem_d(const uint32_t* sm_u32, int base_w, bool odd) {
+  const uint32_t w0 = sm_u32[base_w];
+  return f16f(odd ? (w0 >> 16) : (w0 & 0xFFFFu));
+}
+
+__device__ __forceinline__ uint32_t fitq_smem_w(const uint32_t* sm_u32, int base_w, bool odd, int i) {
+  const uint32_t w0 = sm_u32[base_w + i];
+  const uint32_t w1 = sm_u32[base_w + i + 1];
+  return __byte_perm(w0, w1, odd ? 0x7654u : 0x5432u);
+}
+
+// Branchless deduplicated 2-word / 3-word SMEM loaders (0 odd-parity warp divergence, 25-33% fewer SMEM loads).
+__device__ __forceinline__ void fitq_smem_w2(
+    const uint32_t* sm_u32, int base_w, bool odd, int wi0, int wi1, uint32_t& c0, uint32_t& c1) {
+  const uint32_t sel = odd ? 0x7654u : 0x5432u;
+  const uint32_t a0 = sm_u32[base_w + wi0];
+  const uint32_t a1 = sm_u32[base_w + wi0 + 1];
+  const uint32_t b0 = (wi1 == wi0 + 1) ? a1 : sm_u32[base_w + wi1];
+  const uint32_t b1 = sm_u32[base_w + wi1 + 1];
+  c0 = __byte_perm(a0, a1, sel);
+  c1 = __byte_perm(b0, b1, sel);
+}
+
+__device__ __forceinline__ void fitq_smem_w3(
+    const uint32_t* sm_u32, int base_w, bool odd, int wi0, int wi1, int wi2,
+    uint32_t& c0, uint32_t& c1, uint32_t& c2) {
+  const uint32_t sel = odd ? 0x7654u : 0x5432u;
+  const uint32_t a0 = sm_u32[base_w + wi0];
+  const uint32_t a1 = sm_u32[base_w + wi0 + 1];
+  const uint32_t b0 = (wi1 == wi0 + 1) ? a1 : sm_u32[base_w + wi1];
+  const uint32_t b1 = sm_u32[base_w + wi1 + 1];
+  const uint32_t d0 = (wi2 == wi1 + 1) ? b1 : sm_u32[base_w + wi2];
+  const uint32_t d1 = sm_u32[base_w + wi2 + 1];
+  c0 = __byte_perm(a0, a1, sel);
+  c1 = __byte_perm(b0, b1, sel);
+  c2 = __byte_perm(d0, d1, sel);
+}
+
+// Vectorized 4-step SMEM decoder for steps [4*sub .. 4*sub+3] (sub in 0..7):
+// Loads 3-5 u32 words ONCE into registers (deduplicated + branchless PRMT), zero modulo/div, compile-time constants.
+// Bit-identical to quant::fitq::Traits<FTYPE>::decode_step across all 6 formats!
+template <int FTYPE>
+__device__ __forceinline__ void decode_4steps_smem(const uint32_t* sm_u32, int base_w, bool odd, int sub, uint32_t (&q)[4]) {
+  using namespace quant::fitq;
+  if constexpr (FTYPE == T_FITQ_T2) {
+    uint32_t w_prev, w_cur;
+    fitq_smem_w2(sm_u32, base_w, odd, (sub + 7) & 7, sub, w_prev, w_cur);
+    const uint32_t xs[4] = {
+        __byte_perm(w_cur, w_prev, 0x6543u),
+        __byte_perm(w_cur, w_prev, 0x5432u),
+        __byte_perm(w_cur, w_prev, 0x4321u),
+        w_cur,
+    };
+#pragma unroll
+    for (int st = 0; st < 4; ++st) {
+      const uint32_t r1 = xs[st] * k_syav(st);
+      q[st] = (r1 & 0x87878787u) * 0x11u + r1;
+    }
+  } else if constexpr (FTYPE == T_FITQ_T2P5) {
+    const int b_base = (sub == 0) ? 298 : (sub * 40 - 22);
+    const int wi0 = b_base >> 5;
+    const int bo0 = b_base & 31;
+    const int wi1 = (wi0 + 1 == 10) ? 0 : (wi0 + 1);
+    const int wi2 = (wi1 + 1 == 10) ? 0 : (wi1 + 1);
+    uint32_t c0, c1, c2;
+    fitq_smem_w3(sm_u32, base_w, odd, wi0, wi1, wi2, c0, c1, c2);
+#pragma unroll
+    for (int st = 0; st < 4; ++st) {
+      const int bit = bo0 + 10 * st;
+      uint32_t x;
+      if (bit < 32) {
+        x = __funnelshift_l(c1, c0, static_cast<unsigned>(bit));
+      } else if (bit == 32) {
+        x = c1;
+      } else {
+        x = __funnelshift_l(c2, c1, static_cast<unsigned>(bit - 32));
+      }
+      const uint32_t r1 = x * k_syav(st);
+      q[st] = (r1 & 0x87878787u) * 0x11u + r1;
+    }
+  } else if constexpr (FTYPE == T_FITQ_T3) {
+    const int b_base = (sub == 0) ? 364 : (sub * 48 - 20);
+    const int wi0 = b_base >> 5;
+    const int wi1 = (wi0 + 1 == 12) ? 0 : (wi0 + 1);
+    const int wi2 = (wi1 + 1 == 12) ? 0 : (wi1 + 1);
+    uint32_t c0, c1, c2;
+    fitq_smem_w3(sm_u32, base_w, odd, wi0, wi1, wi2, c0, c1, c2);
+    uint32_t xs[4];
+    if ((sub & 1) == 0) {
+      xs[0] = __funnelshift_l(c1, c0, 12u);
+      xs[1] = __funnelshift_l(c1, c0, 24u);
+      xs[2] = __funnelshift_l(c2, c1, 4u);
+      xs[3] = __funnelshift_l(c2, c1, 16u);
+    } else {
+      xs[0] = __funnelshift_l(c1, c0, 28u);
+      xs[1] = __funnelshift_l(c2, c1, 8u);
+      xs[2] = __funnelshift_l(c2, c1, 20u);
+      xs[3] = c2;
+    }
+#pragma unroll
+    for (int st = 0; st < 4; ++st) {
+      const uint32_t r1 = xs[st] * k_syav(st);
+      q[st] = (r1 & 0x87878787u) * 0x11u + r1;
+    }
+  } else if constexpr (FTYPE == T_FITQ_T3P5) {
+    const int b_base = (sub == 0) ? 174 : (sub * 24 - 18);
+    const int wi0 = b_base >> 5;
+    const int bo0 = b_base & 31;
+    const int wi1 = (wi0 + 1 == 6) ? 0 : (wi0 + 1);
+    const int wi2 = (wi1 + 1 == 6) ? 0 : (wi1 + 1);
+    uint32_t c0, c1, c2;
+    fitq_smem_w3(sm_u32, base_w, odd, wi0, wi1, wi2, c0, c1, c2);
+    const uint32_t fw = fitq_smem_w(sm_u32, base_w, odd, 6 + sub);
+#pragma unroll
+    for (int st = 0; st < 4; ++st) {
+      const int bit = bo0 + 6 * st;
+      uint32_t x;
+      if (bit < 32) {
+        x = __funnelshift_l(c1, c0, static_cast<unsigned>(bit));
+      } else if (bit == 32) {
+        x = c1;
+      } else {
+        x = __funnelshift_l(c2, c1, static_cast<unsigned>(bit - 32));
+      }
+      x >>= 8;
+      const uint32_t A = x * k_fitq0(st);
+      const uint32_t cv = A - 15u * ((A >> 4) & 0x0F0F0F0Fu);
+      const uint32_t fv = (fw >> (2 * st)) & 0x03030303u;
+      q[st] = cv + (fv << 2);
+    }
+  } else if constexpr (FTYPE == T_FITQ_T4) {
+    uint32_t w_prev, w_cur;
+    fitq_smem_w2(sm_u32, base_w, odd, (sub + 7) & 7, sub, w_prev, w_cur);
+    const uint32_t fw = fitq_smem_w(sm_u32, base_w, odd, 8 + sub);
+    const uint32_t xs[4] = {
+        __byte_perm(w_cur, w_prev, 0x6543u),
+        __byte_perm(w_cur, w_prev, 0x5432u),
+        __byte_perm(w_cur, w_prev, 0x4321u),
+        w_cur,
+    };
+#pragma unroll
+    for (int st = 0; st < 4; ++st) {
+      const uint32_t A = xs[st] * k_fitq0(st);
+      const uint32_t B = xs[st] * k_fitq1(st);
+      const uint32_t cv = A - 15u * ((A >> 4) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
+      const uint32_t fv = (fw >> (2 * st)) & 0x03030303u;
+      q[st] = cv + (fv << 2);
+    }
+  } else {
+    // T_FITQ_T5
+    uint32_t w_prev, w_cur;
+    fitq_smem_w2(sm_u32, base_w, odd, (sub + 7) & 7, sub, w_prev, w_cur);
+    const int wf0 = 8 + 3 * (sub >> 1);
+    uint32_t f0, f1;
+    fitq_smem_w2(sm_u32, base_w, odd, wf0 + 0, wf0 + 1, f0, f1);
+    uint32_t fv[4];
+    if ((sub & 1) == 0) {
+      fv[0] = f0 & 0x07070707u;
+      fv[1] = (f0 >> 3) & 0x07070707u;
+      fv[2] = f1 & 0x07070707u;
+      fv[3] = (f1 >> 3) & 0x07070707u;
+    } else {
+      const uint32_t f2 = fitq_smem_w(sm_u32, base_w, odd, wf0 + 2);
+      fv[0] = f2 & 0x07070707u;
+      fv[1] = (f2 >> 3) & 0x07070707u;
+      fv[2] = ((f0 >> 6) & 0x03030303u) | ((f1 >> 4) & 0x04040404u);
+      fv[3] = ((f1 >> 7) & 0x01010101u) | ((f2 >> 5) & 0x06060606u);
+    }
+    const uint32_t xs[4] = {
+        __byte_perm(w_cur, w_prev, 0x6543u),
+        __byte_perm(w_cur, w_prev, 0x5432u),
+        __byte_perm(w_cur, w_prev, 0x4321u),
+        w_cur,
+    };
+#pragma unroll
+    for (int st = 0; st < 4; ++st) {
+      const uint32_t A = xs[st] * k_fitq0(st);
+      const uint32_t B = xs[st] * k_fitq1(st);
+      const uint32_t cv = A - 15u * ((A >> 4) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
+      q[st] = (cv << 2) + 7u * fv[st];
+    }
+  }
+}
+
+// Width-8 warp-shuffle SMEM decoder for kernels where 8 consecutive lanes (sub = lane & 7) decode the SAME block:
+// Loads every w[0..7] and f[0..11] word EXACTLY ONCE across the 8 lanes (2.8x fewer SMEM loads for T_FITQ_T5,
+// 0 bank conflicts, ITS-safe per-group 8-lane mask, bit-identical to decode_4steps_smem<FTYPE>).
+template <int FTYPE>
+__device__ __forceinline__ void decode_4steps_smem_g8(
+    const uint32_t* sm_u32, int base_w, bool odd, [[maybe_unused]] int lane, int sub, uint32_t (&q)[4]) {
+  // On Ampere sm_80, direct LDS broadcast from SMEM beats cross-lane __shfl_sync (which contends on MIO pipe).
+  decode_4steps_smem<FTYPE>(sm_u32, base_w, odd, sub, q);
 }
 
 

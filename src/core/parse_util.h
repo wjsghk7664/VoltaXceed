@@ -33,6 +33,17 @@ inline std::optional<std::string> norm_bool01(std::string_view sv) {
   return std::nullopt;
 }
 
+// Normalizes a case-insensitive tri-state flag token ("auto" -> "auto", "1"/"true"/"on"/"yes"/"force"/"2" -> "1",
+// "0"/"false"/"off"/"no" -> "0").
+inline std::optional<std::string> norm_tri_auto01(std::string_view sv) {
+  std::string lv(trim_ascii(sv));
+  for (char& ch : lv) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  if (lv == "auto") return std::string("auto");
+  if (lv == "1" || lv == "2" || lv == "true" || lv == "on" || lv == "yes" || lv == "force") return std::string("1");
+  if (lv == "0" || lv == "false" || lv == "off" || lv == "no") return std::string("0");
+  return std::nullopt;
+}
+
 inline int parse_strict_int(std::string_view raw, std::string_view label) {
   const std::string s(trim_ascii(raw));
   if (s.empty()) fail("{}: expected integer, got '{}'", label, raw);

@@ -147,7 +147,7 @@ __global__ void __launch_bounds__(256) tree_qsa_scores_share3_kernel(const TreeH
   const int my_j = (lane >> JSH) & (S - 1);
   const bool writer = (lane & ((4 << HSH) - 1)) == 0;  // head bits and the lower bits all 0
   auto key = [&](int b) {
-    const int page_id = kern::page_of(p.block_table[rs.kv_table + ql * d.max_pages + (b * d.ix_ratio) / d.page]);
+    const int page_id = kern::page_of(p.bt_row(rs.kv_table, ql, d.max_pages)[(b * d.ix_ratio) / d.page]);
     return *reinterpret_cast<const float4*>(p.pooled + ((static_cast<int64_t>(ql) * p.n_pages_total + page_id) * per_page + b % per_page) * d.ix_dim + 4 * lane);
   };
   auto cells = [&](const float4 (&kk)[S], int b, bool all) {
@@ -249,11 +249,11 @@ struct LsaDevState {
       dev = -1;
     };
     try {
-      VX_CK(cudaMalloc(&mu, static_cast<size_t>(kLsaMaxLayers) * kLsaMaxSb * 128 * sizeof(float)));
-      VX_CK(cudaMalloc(&rad, static_cast<size_t>(kLsaMaxLayers) * kLsaMaxSb * sizeof(float)));
-      VX_CK(cudaMalloc(&built_nc, static_cast<size_t>(kLsaMaxLayers) * 2 * sizeof(int32_t)));
-      VX_CK(cudaMalloc(&keep_mask, static_cast<size_t>(kLsaMaxGroups) * kLsaMaxSb * sizeof(uint8_t)));
-      VX_CK(cudaMalloc(&stats, 4 * sizeof(unsigned long long)));
+      VX_CK_ALLOC(cudaMalloc(&mu, static_cast<size_t>(kLsaMaxLayers) * kLsaMaxSb * 128 * sizeof(float)));
+      VX_CK_ALLOC(cudaMalloc(&rad, static_cast<size_t>(kLsaMaxLayers) * kLsaMaxSb * sizeof(float)));
+      VX_CK_ALLOC(cudaMalloc(&built_nc, static_cast<size_t>(kLsaMaxLayers) * 2 * sizeof(int32_t)));
+      VX_CK_ALLOC(cudaMalloc(&keep_mask, static_cast<size_t>(kLsaMaxGroups) * kLsaMaxSb * sizeof(uint8_t)));
+      VX_CK_ALLOC(cudaMalloc(&stats, 4 * sizeof(unsigned long long)));
       VX_CK(cudaMemset(built_nc, 0, static_cast<size_t>(kLsaMaxLayers) * 2 * sizeof(int32_t)));
       VX_CK(cudaMemset(keep_mask, 1, static_cast<size_t>(kLsaMaxGroups) * kLsaMaxSb * sizeof(uint8_t)));
       VX_CK(cudaMemset(stats, 0, 4 * sizeof(unsigned long long)));
@@ -385,13 +385,13 @@ __global__ void __launch_bounds__(256) qsa_lsa_build_sb_kernel(const TreeHdr* th
   if (per_page != 16) return;
   const int nc = min(P >> 4, kLsaMaxSb);
   const RequestSlot rs = slots[rows[r0].req];
-  const int32_t req_sig = (rows[r0].req << 20) ^ (nc > 0 ? kern::page_of(p.block_table[rs.kv_table + ql * d.max_pages]) : 0);
+  const int32_t req_sig = (rows[r0].req << 20) ^ (nc > 0 ? kern::page_of(p.bt_row(rs.kv_table, ql, d.max_pages)[0]) : 0);
   int old_nc = (built_nc[kLsaMaxLayers + cache_ql] == req_sig) ? built_nc[cache_ql] : 0;
   if (nc < old_nc) old_nc = 0;
   if (nc <= old_nc) return;
   const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
   for (int c = old_nc + w; c < nc; c += 8) {
-    const int page_id = kern::page_of(p.block_table[rs.kv_table + ql * d.max_pages + c]);
+    const int page_id = kern::page_of(p.bt_row(rs.kv_table, ql, d.max_pages)[c]);
     const float* pk = p.pooled + ((static_cast<int64_t>(ql) * p.n_pages_total + page_id) * 16) * d.ix_dim;
     float4 sum4 = make_float4(0.f, 0.f, 0.f, 0.f);
 #pragma unroll
@@ -517,7 +517,7 @@ __global__ void __launch_bounds__(256) qsa_lsa_stage1_kernel(const TreeHdr* th, 
   const int n_fine = ns * 16;
   for (int fb = w; fb < n_fine; fb += 8) {
     const int c = s_seed[fb >> 4], m = fb & 15;
-    const int page_id = kern::page_of(p.block_table[rs.kv_table + ql * d.max_pages + c]);
+    const int page_id = kern::page_of(p.bt_row(rs.kv_table, ql, d.max_pages)[c]);
     const float4 k4 = *reinterpret_cast<const float4*>(p.pooled + ((static_cast<int64_t>(ql) * p.n_pages_total + page_id) * 16 + m) * 128 + 4 * lane);
     float s_min = 1e30f;
 #pragma unroll
@@ -617,7 +617,7 @@ __global__ void __launch_bounds__(256) tree_qsa_scores_share3_lsa_kernel(const T
   const int my_j = (lane >> JSH) & (S - 1);
   const bool writer = (lane & ((4 << HSH) - 1)) == 0;
   auto key = [&](int b) {
-    const int page_id = kern::page_of(p.block_table[rs.kv_table + ql * d.max_pages + (b * d.ix_ratio) / d.page]);
+    const int page_id = kern::page_of(p.bt_row(rs.kv_table, ql, d.max_pages)[(b * d.ix_ratio) / d.page]);
     return *reinterpret_cast<const float4*>(p.pooled + ((static_cast<int64_t>(ql) * p.n_pages_total + page_id) * per_page + b % per_page) * d.ix_dim + 4 * lane);
   };
   auto cells = [&](const float4 (&kk)[S], int b, bool all) {
