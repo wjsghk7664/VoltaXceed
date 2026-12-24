@@ -26,6 +26,8 @@ class Grammar {
   // allowed[t] = 1 if token t may follow in `state` (size = vocabulary)
   virtual void allowed(uint64_t state, std::vector<uint8_t>& allowed) const = 0;
   virtual uint64_t advance(uint64_t state, int32_t token) const = 0;
+  // Vocabulary size bound to this grammar (0 if unknown / dynamic).
+  virtual int32_t vocab_size() const { return 0; }
   // Single-token membership query; implementations may avoid full-vocabulary trie walks.
   virtual bool is_allowed(uint64_t state, int32_t token) const {
     if (token < 0) return false;

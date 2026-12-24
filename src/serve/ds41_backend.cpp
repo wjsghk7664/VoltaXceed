@@ -1446,7 +1446,7 @@ class Ds41Backend final : public Backend {
           prompt_end_pos = std::max(chunk_end_pos, total_end);
         }
         int done = 0;
-        const bool has_vision = (it.vision_spans != nullptr && !it.vision_spans->empty());
+        const bool has_vision = (it.ds41_vision_spans != nullptr && !it.ds41_vision_spans->empty());
         std::vector<uint8_t> chunk_img_mask;
         std::vector<uint16_t> chunk_vis_override;
         while (done < n) {
@@ -1458,7 +1458,7 @@ class Ds41Backend final : public Backend {
             const size_t chunk_abs_beg = it.chunk_start_pos + static_cast<size_t>(done);
             const size_t chunk_abs_end = chunk_abs_beg + static_cast<size_t>(chunk);
             bool overlaps = false;
-            for (const auto& sp : *it.vision_spans) {
+            for (const auto& sp : *it.ds41_vision_spans) {
               if (sp.len > 0 && sp.start < chunk_abs_end && (sp.start + sp.len) > chunk_abs_beg) {
                 overlaps = true;
                 break;
@@ -1468,7 +1468,7 @@ class Ds41Backend final : public Backend {
               constexpr size_t kDim = static_cast<size_t>(ds41::Config::kDim);
               chunk_img_mask.assign(static_cast<size_t>(chunk), 0u);
               chunk_vis_override.assign(static_cast<size_t>(chunk) * kDim, 0u);
-              for (const auto& sp : *it.vision_spans) {
+              for (const auto& sp : *it.ds41_vision_spans) {
                 if (sp.len == 0 || sp.start >= chunk_abs_end || (sp.start + sp.len) <= chunk_abs_beg) continue;
                 const size_t ov_beg = std::max(chunk_abs_beg, sp.start);
                 const size_t ov_end = std::min(chunk_abs_end, sp.start + sp.len);
@@ -1910,8 +1910,8 @@ class Ds41Backend final : public Backend {
                     }
                     // Guard against advancing the grammar DFA on an unreachable illegal draft token.
                     if (cfg.grammar != nullptr &&
-                        !cfg.grammar->is_token_allowed(node_st[static_cast<size_t>(p)]->grammar_state,
-                                                       vp.node_tok[u], V)) {
+                        (vp.node_tok[u] < 0 || vp.node_tok[u] >= V ||
+                         !cfg.grammar->is_allowed(node_st[static_cast<size_t>(p)]->grammar_state, vp.node_tok[u]))) {
                       vp.row_valid[u] = 0u;
                       continue;
                     }
@@ -2647,7 +2647,7 @@ class Ds41Backend final : public Backend {
         if (out_is_stop[new_p]) continue;
         const int32_t cand = tree.tok[u];
         if (cand < 0 || cand >= gv || (hard_lg && lg_mask_.is_banned(cand)) ||
-            !gram.is_token_allowed(out_gs[new_p], cand, gv)) {
+            !gram.is_allowed(out_gs[new_p], cand)) {
           continue;
         }
         uint64_t next_gs = 0;
@@ -2680,7 +2680,7 @@ class Ds41Backend final : public Backend {
           for (int32_t ft : jf) {
             if (out_m >= eff_cap) { stop = true; break; }
             if (ft < 0 || ft >= gv || (hard_lg && lg_mask_.is_banned(ft)) ||
-                !gram.is_token_allowed(cur_gs, ft, gv)) {
+                !gram.is_allowed(cur_gs, ft)) {
               stop = true;
               break;
             }
@@ -2704,7 +2704,7 @@ class Ds41Backend final : public Backend {
           if (stop || added == 0) break;
           continue;
         }
-        const int32_t single = gram.single_allowed_token(cur_gs, gv);
+        const int32_t single = gram.unique_allowed_token(cur_gs);
         if (single >= 0 && single < gv && !(hard_lg && lg_mask_.is_banned(single))) {
           uint64_t ngs = 0;
           try {
@@ -2763,7 +2763,7 @@ class Ds41Backend final : public Backend {
       if (dspark_chain_valid && g_len < tree.M) {
         const int32_t cand = tree.tok[g_len];
         if (cand >= 0 && cand < gv && !(hard_lg && lg_mask_.is_banned(cand)) &&
-            gram.is_token_allowed(gs, cand, gv)) {
+            gram.is_allowed(gs, cand)) {
           g_ids[g_len++] = cand;
           if (is_stop(cand)) break;
           try {
@@ -2784,7 +2784,7 @@ class Ds41Backend final : public Backend {
         for (int32_t ft : jf) {
           if (g_len >= eff_cap) { stop = true; break; }
           if (ft < 0 || ft >= gv || (hard_lg && lg_mask_.is_banned(ft)) ||
-              !gram.is_token_allowed(gs, ft, gv)) {
+              !gram.is_allowed(gs, ft)) {
             stop = true;
             break;
           }
@@ -2803,7 +2803,7 @@ class Ds41Backend final : public Backend {
       }
 
       // Single-allowed-token probe (populates grammar mask cache reused immediately by GPU verify).
-      const int32_t single = gram.single_allowed_token(gs, gv);
+      const int32_t single = gram.unique_allowed_token(gs);
       if (single >= 0 && single < gv && !(hard_lg && lg_mask_.is_banned(single))) {
         g_ids[g_len++] = single;
         if (is_stop(single)) break;
@@ -2870,7 +2870,7 @@ class Ds41Backend final : public Backend {
     if (cfg.grammar != nullptr) {
       // O(1) forced-token shortcut when the grammar allows exactly 1 token (common on JSON keys/punctuation).
       if (cfg.grammar->vocab_size() == V) {
-        const int32_t single = cfg.grammar->single_allowed_token(st.grammar_state, V);
+        const int32_t single = cfg.grammar->unique_allowed_token(st.grammar_state);
         if (single >= 0 && single < V && std::isfinite(row[single]) && !(hard_lg && lg_mask_.is_banned(single))) {
           return spec::point_mass(single);
         }

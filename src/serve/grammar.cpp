@@ -314,6 +314,7 @@ class GbnfGrammar final : public spec::Grammar {
     expand(it->second, n, allowed);
   }
 
+  int32_t vocab_size() const override { return v_ ? v_->n_vocab : 0; }
   bool is_allowed(uint64_t state, int32_t token) const override {
     if (token < 0 || token >= v_->n_vocab) return false;
     if (is_waiting(state)) return true;

@@ -894,11 +894,15 @@ def export_moe_target(cx_root: Path, spec: TargetSpec, dest: Path, sync_existing
     copied += 1
 
     # Copy & render upstream CI workflow with target fork brand slug for install layout checks.
+    # Use regex over all known MoE slugs so re-exporting from a fork remains idempotent.
     ci_src = cx_root / ".github" / "workflows" / "ci.yml"
     if ci_src.is_file():
         ci_txt = ci_src.read_text(encoding="utf-8")
-        ci_txt = ci_txt.replace("share/cudaxceed", f"share/{spec.slug}")
-        ci_txt = ci_txt.replace("licenses/cudaxceed", f"licenses/{spec.slug}")
+        ci_txt = re.sub(
+            r"\b(share|licenses)/(?:cudaxceed|voltaxceed|amperexceed|adaxceed|blackwellxceed)\b",
+            rf"\1/{spec.slug}",
+            ci_txt,
+        )
         write_text_lf(dest / ".github" / "workflows" / "ci.yml", ci_txt)
         copied += 1
 

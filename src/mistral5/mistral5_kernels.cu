@@ -5703,19 +5703,6 @@ __device__ __forceinline__ uint32_t m5_ld_ll8_payload(const uint2* p) {
   asm volatile("ld.global.cv.u32 %0, [%1];" : "=r"(val) : "l"(u) : "memory");
   return val;
 }
-__device__ __forceinline__ void m5_st_u32_vol(uint32_t* p, uint32_t v) {
-  asm volatile("st.volatile.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
-}
-__device__ __forceinline__ uint32_t m5_ld_u32_vol(const uint32_t* p) {
-  uint32_t v;
-  asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
-  return v;
-}
-__device__ __forceinline__ float m5_ld_f32_vol(const float* p) {
-  float v;
-  asm volatile("ld.volatile.global.f32 %0, [%1];" : "=f"(v) : "l"(p) : "memory");
-  return v;
-}
 __device__ __forceinline__ uint32_t m5_f32x2_to_bf16x2(float a, float b) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
   const __nv_bfloat162 h = __floats2bfloat162_rn(a, b);

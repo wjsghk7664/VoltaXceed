@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -45,6 +46,10 @@ struct ProseTable {
   std::vector<int8_t> br;                                 // [V] net {/[ minus }/] count
   std::vector<uint8_t> think_tag;                         // [V] 0=none, 1=<think>/[THINK] open, 2=</think>/[/THINK] close
   static std::shared_ptr<const ProseTable> from_model(const gguf::ModelFiles& mf);
+  // Builder from a GPT-2 byte-level BPE vocabulary vector (e.g., tokenizer.json / DeepSeek-V4.1).
+  static std::shared_ptr<const ProseTable> from_vocab(
+      const std::vector<std::string>& tokens,
+      const std::vector<int32_t>* types = nullptr);
   // Generic builder for non-GGUF tokenizers (e.g., FITQ 1.0 / Mistral Tekken v15 where vocab comes from tekken.json).
   static std::shared_ptr<const ProseTable> from_tokens(
       size_t n_vocab,

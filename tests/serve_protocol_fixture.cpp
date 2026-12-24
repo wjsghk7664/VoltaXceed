@@ -6406,7 +6406,12 @@ void test_v080_codex_r1_regressions() {
       g.sink = *skp;
       (void)sched.submit(std::move(g));
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    // Wait for the scheduler to actively enter decode (avoids 15ms startup race under heavy parallel CTest load).
+    const auto wait_start = std::chrono::steady_clock::now();
+    while (be->stats().windows < 1 &&
+           std::chrono::steady_clock::now() - wait_start < std::chrono::milliseconds(2000)) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
     arm_fault.store(true, std::memory_order_release);
 
     std::vector<float> emb;

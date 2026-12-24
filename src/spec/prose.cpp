@@ -125,10 +125,10 @@ void fill_prose_entry(ProseTable& t, size_t i, std::string_view raw, bool is_ctr
 }
 }  // namespace
 
-std::shared_ptr<const ProseTable> ProseTable::from_model(const gguf::ModelFiles& mf) {
-  const auto* tok = mf.kv("tokenizer.ggml.tokens");
-  if (!tok) return nullptr;
-  const auto* tt = mf.kv("tokenizer.ggml.token_type");
+std::shared_ptr<const ProseTable> ProseTable::from_vocab(
+    const std::vector<std::string>& tokens,
+    const std::vector<int32_t>* types) {
+  if (tokens.empty()) return nullptr;
   std::vector<int> cp_of(256), byte_of(512, -1);
   int m = 0;
   for (int b = 0; b < 256; ++b) {
@@ -137,18 +137,28 @@ std::shared_ptr<const ProseTable> ProseTable::from_model(const gguf::ModelFiles&
   }
   for (int b = 0; b < 256; ++b) byte_of[static_cast<size_t>(cp_of[static_cast<size_t>(b)])] = b;
   auto t = std::make_shared<ProseTable>();
-  const size_t V = tok->strings.size();
+  const size_t V = tokens.size();
   t->v.assign(5 * V, 0);
   t->f.assign(4 * V, 0);
   t->br.assign(V, 0);
   t->think_tag.assign(V, 0);
   for (size_t i = 0; i < V; ++i) {
-    const std::string& raw = tok->strings[i];
-    const bool is_ctrl = (tt && i < tt->ints.size() && tt->ints[i] == 3);
+    const std::string& raw = tokens[i];
+    const bool is_ctrl = (types && i < types->size() && (*types)[i] == 3);
     const std::string b = is_ctrl ? std::string() : token_bytes(raw, byte_of);
     fill_prose_entry(*t, i, raw, is_ctrl, b);
   }
   return t;
+}
+
+std::shared_ptr<const ProseTable> ProseTable::from_model(const gguf::ModelFiles& mf) {
+  const auto* tok = mf.kv("tokenizer.ggml.tokens");
+  if (!tok) return nullptr;
+  const auto* tt = mf.kv("tokenizer.ggml.token_type");
+  if (!tt) return from_vocab(tok->strings, nullptr);
+  std::vector<int32_t> types(tt->ints.size());
+  for (size_t i = 0; i < tt->ints.size(); ++i) types[i] = static_cast<int32_t>(tt->ints[i]);
+  return from_vocab(tok->strings, &types);
 }
 
 std::shared_ptr<const ProseTable> ProseTable::from_tokens(
