@@ -6,14 +6,14 @@ namespace vx::mistral5 {
 
 void Mistral5Engine::Impl::prof_begin() {
   if (!prof_on) return;
-  const int pr = s1_beg();
+  const int pr = prof_rank();
   VX_CK(cudaSetDevice(ranks[static_cast<size_t>(pr)].dev));
   VX_CK(cudaEventRecord(prof_e0, ranks[static_cast<size_t>(pr)].stream));
 }
 
 void Mistral5Engine::Impl::prof_end(double& dst_ms) {
   if (!prof_on) return;
-  const int pr = s1_beg();
+  const int pr = prof_rank();
   VX_CK(cudaSetDevice(ranks[static_cast<size_t>(pr)].dev));
   VX_CK(cudaEventRecord(prof_e1, ranks[static_cast<size_t>(pr)].stream));
   VX_CK(cudaEventSynchronize(prof_e1));
@@ -25,15 +25,18 @@ void Mistral5Engine::Impl::prof_end(double& dst_ms) {
 void Mistral5Engine::Impl::prof_print(const char* tag) {
   if (!prof_on || prof.calls <= 0) return;
   const double d = static_cast<double>(prof.calls);
+  const double vtq_tot = prof.moe_vtq + prof.moe_vtq_up + prof.moe_vtq_dn;
   const double tot = (prof.wide_res + prof.gdp_proj + prof.gdp_ssm + prof.mqa_proj + prof.mqa_attn +
-                      prof.dense_ffn + prof.moe_route + prof.moe_shared + prof.moe_vtq + prof.allreduce + prof.lm_head) / d;
-  std::printf("[m5-prof %-8s n=%d] tot=%.3fms | wide=%.3f gdp_p=%.3f gdp_s=%.3f mqa_p=%.3f mqa_a=%.3f "
-              "dense=%.3f moe_r=%.3f moe_sh=%.3f moe_vtq=%.3f ar=%.3f lm=%.3f\n",
-              tag, prof.calls, tot,
-              prof.wide_res / d, prof.gdp_proj / d, prof.gdp_ssm / d, prof.mqa_proj / d, prof.mqa_attn / d,
-              prof.dense_ffn / d, prof.moe_route / d, prof.moe_shared / d, prof.moe_vtq / d,
-              prof.allreduce / d, prof.lm_head / d);
-  std::fflush(stdout);
+                      prof.dense_ffn + prof.moe_route + prof.moe_shared + vtq_tot + prof.allreduce + prof.lm_head) / d;
+  std::fprintf(stderr,
+               "[m5-prof %-8s n=%d] tot=%.3fms | wide=%.3f gdp_p=%.3f gdp_s=%.3f mqa_p=%.3f mqa_a=%.3f "
+               "dense=%.3f moe_r=%.3f moe_sh=%.3f moe_vtq=%.3f(up=%.3f dn=%.3f) ar=%.3f lm=%.3f\n",
+               tag, prof.calls, tot,
+               prof.wide_res / d, prof.gdp_proj / d, prof.gdp_ssm / d, prof.mqa_proj / d, prof.mqa_attn / d,
+               prof.dense_ffn / d, prof.moe_route / d, prof.moe_shared / d, vtq_tot / d,
+               prof.moe_vtq_up / d, prof.moe_vtq_dn / d,
+               prof.allreduce / d, prof.lm_head / d);
+  std::fflush(stderr);
   prof.reset();
 }
 
@@ -352,27 +355,52 @@ bool Mistral5Engine::Impl::det_mode() const { return cfg.exact_mode || cfg.repro
 
 
 // ---- Unified LL8 Eligibility & Pass-Boundary Epoch Management (P1-06) ----
-bool Mistral5Engine::Impl::can_use_ll8(int64_t n_elems) const {
+bool Mistral5Engine::Impl::can_use_ll8(int64_t n_elems, int stage_id) const {
+  if (pp_multi && stage_id >= 0 && static_cast<size_t>(stage_id) < stages.size()) {
+    const auto& st = *stages[static_cast<size_t>(stage_id)];
+    return st.ll8_enabled && n_elems > 0 && static_cast<size_t>(n_elems) <= st.ll8_stride;
+  }
   return ll8_enabled && n_elems > 0 && static_cast<size_t>(n_elems) <= ll8_stride;
 }
 
-M5CollectivePlan Mistral5Engine::Impl::plan_fused_ar(M5CollectiveOp op, int R) const {
+M5CollectivePlan Mistral5Engine::Impl::plan_fused_ar(M5CollectiveOp op, int R, int stage_id) const {
   const int64_t need = (op == M5CollectiveOp::MoeRoutedNorm)
                            ? (static_cast<int64_t>(R) * (D_lat + D))
                            : (static_cast<int64_t>(R) * D);
-  if (!can_use_ll8(need) || (ll8_stride & 3ULL) != 0ULL) {
+  const bool use_st = pp_multi && stage_id >= 0 && static_cast<size_t>(stage_id) < stages.size();
+  const auto& topo = use_st ? stages[static_cast<size_t>(stage_id)]->topo : tp_topo;
+  const bool st_ll8_en = use_st ? stages[static_cast<size_t>(stage_id)]->ll8_enabled : ll8_enabled;
+  const bool st_ll8_host = use_st ? stages[static_cast<size_t>(stage_id)]->ll8_is_host : ll8_is_host;
+  const int st_ll8_pm = use_st ? stages[static_cast<size_t>(stage_id)]->ll8_pack_mode : ll8_pack_mode;
+  const size_t st_ll8_stride = use_st ? stages[static_cast<size_t>(stage_id)]->ll8_stride : ll8_stride;
+  const int st_n_bridge = use_st ? stages[static_cast<size_t>(stage_id)]->ll8_peers.n_bridge : ll8_peers.n_bridge;
+  if (!can_use_ll8(need, stage_id) || (st_ll8_stride & 3ULL) != 0ULL) {
     M5CollectivePlan fb{};
-    fb.mode = (tp_topo.world <= 1) ? M5FusedArMode::BypassSingleGpu : M5FusedArMode::FallbackUnfused;
+    fb.mode = (topo.world <= 1) ? M5FusedArMode::BypassSingleGpu : M5FusedArMode::FallbackUnfused;
     return fb;
   }
-  const bool has_hier = (ll8_peers.n_bridge > 0);
-  return plan_m5_fused_collective(tp_topo, op, R, D, D_lat, ll8_enabled, ll8_is_host,
-                                  ll8_pack_mode, det_mode(), has_hier, /*env_fused_on=*/fused_ar_enabled,
+  const bool has_hier = (st_n_bridge > 0);
+  return plan_m5_fused_collective(topo, op, R, D, D_lat, st_ll8_en, st_ll8_host,
+                                  st_ll8_pm, det_mode(), has_hier, /*env_fused_on=*/fused_ar_enabled,
                                   /*force_ll8=*/ll128_force_ll8, /*allow_tail_ll16=*/tail_ll16_enabled);
 }
 
 
-void Mistral5Engine::Impl::begin_ll8_pass() {
+void Mistral5Engine::Impl::begin_ll8_pass(int stage_id) {
+  if (pp_multi) {
+    if (stage_id >= 0 && static_cast<size_t>(stage_id) < stages.size()) {
+      PpStageDesc& st = *stages[static_cast<size_t>(stage_id)];
+      if (!st.ll8_enabled) return;
+      st.cur_sync_id = st.ll8_next_slot;
+      for (int r = st.r_beg; r < st.r_end; ++r) {
+        RankCtx& Rk = ranks[static_cast<size_t>(r)];
+        VX_CK(cudaSetDevice(Rk.dev));
+        kern::launch_m5_bump_ll8_epoch(st.ll8_peers, Rk.s_rank, Rk.s_world, st.ll8_is_host,
+                                       Rk.d_ll8_epoch, st.ll8_stride, Rk.stream);
+      }
+    }
+    return;
+  }
   if (!ll8_enabled) return;
   cur_sync_id = ll8_next_slot;
   const int r_end = tp_end();
@@ -388,30 +416,36 @@ bool Mistral5Engine::Impl::try_eager_fused_ar_wide_res_to_ffn(int r_beg, int r_e
   if (pp_hybrid && stage_id == 0) return false;
   const int sw = r_end - r_beg;
   if (sw <= 1 || R <= 0 || R > kLl8MaxRows) return false;
-  const M5CollectivePlan plan = plan_fused_ar(M5CollectiveOp::WideResSingleNorm, R);
+  const M5CollectivePlan plan = plan_fused_ar(M5CollectiveOp::WideResSingleNorm, R, stage_id);
   if (!plan.is_fused()) return false;
-  const bool vxp_rec = (vx_profile_on && vxp.in_step && l >= 0 && l < vxp.max_layers);
+  const bool use_st = pp_multi && stage_id >= 0 && static_cast<size_t>(stage_id) < stages.size();
+  int& st_sync_id = use_st ? stages[static_cast<size_t>(stage_id)]->cur_sync_id : cur_sync_id;
+  int& st_next_slot = use_st ? stages[static_cast<size_t>(stage_id)]->ll8_next_slot : ll8_next_slot;
+  bool& st_eager_pend = use_st ? stages[static_cast<size_t>(stage_id)]->ll8_eager_pending : ll8_eager_pending;
+  const kern::Ll8Peers8& st_peers = use_st ? stages[static_cast<size_t>(stage_id)]->ll8_peers : ll8_peers;
+  const size_t st_stride = use_st ? stages[static_cast<size_t>(stage_id)]->ll8_stride : ll8_stride;
+  const bool vxp_rec = (!pp_multi && vx_profile_on && vxp.in_step && l >= 0 && l < vxp.max_layers);
   if (vxp_rec) vxp_rec_beg(l, VxpGpuSlot::ArMix);
-  prof_begin();
-  if (cur_sync_id >= 256) begin_ll8_pass();
-  const int sid = cur_sync_id++;
-  ll8_next_slot = (sid + 1) & 3;
-  ll8_eager_pending = true;
+  if (!pp_multi) prof_begin();
+  if (st_sync_id >= 256) begin_ll8_pass(stage_id);
+  const int sid = st_sync_id++;
+  st_next_slot = (sid + 1) & 3;
+  st_eager_pend = true;
   for (int r = r_beg; r < r_end; ++r) {
     RankCtx& Rk = ranks[static_cast<size_t>(r)];
     VX_CK(cudaSetDevice(Rk.dev));
     const LayerWeights& lw = Rk.layers[static_cast<size_t>(l)];
     const float* fnw = (lw.ffn_kind == model::FfnKind::DenseReLU2) ? lw.dense.ffn_norm : lw.moe.ffn_norm;
     kern::launch_m5_ll16_bf16_ar_wide_res_rmsnorm(
-        ll8_peers, Rk.s_rank, sw, plan.use_ll16_bf16,
-        Rk.d_ll8_epoch, sid, ll8_stride, Rk.d_row_bars, plan.ctas_per_row,
+        st_peers, Rk.s_rank, sw, plan.use_ll16_bf16,
+        Rk.d_ll8_epoch, sid, st_stride, Rk.d_row_bars, plan.ctas_per_row,
         Rk.d_ar_buf, Rk.d_streams,
         lw.attn_wr.ret_w[0], lw.attn_wr.ret_w[1], lw.attn_wr.ret_w[2],
         lw.attn_wr.write_w[0], lw.attn_wr.write_w[1], lw.attn_wr.write_w[2],
         lw.ffn_wr.read_w[0], lw.ffn_wr.read_w[1], lw.ffn_wr.read_w[2], fnw, Rk.d_x_ffn,
         0.0f, 0.0f, 0.0f, nullptr, nullptr, rms_eps, R, D, Rk.stream);
   }
-  prof_end(prof.allreduce);
+  if (!pp_multi) prof_end(prof.allreduce);
   if (vxp_rec) vxp_rec_end(l, VxpGpuSlot::ArMix);
   return true;
 }
@@ -423,22 +457,28 @@ bool Mistral5Engine::Impl::try_eager_fused_ar_wide_res_to_next(int r_beg, int r_
   if (sw <= 1 || R <= 0 || R > kLl8MaxRows) return false;
   const int next_l = l + 1;
   const int l_end = ranks[static_cast<size_t>(r_beg)].layer_end;
-  if (next_l >= l_end && next_l < hp.n_layer) return false;  // Stage 0 boundary (always sw==1 anyway)
+  if (next_l >= l_end && next_l < hp.n_layer) return false;  // Intermediate stage boundary
   const bool next_is_moe =
       (next_l < l_end) && (ffn_kinds[static_cast<size_t>(next_l)] == model::FfnKind::MoE) &&
       ranks[static_cast<size_t>(r_beg)].layers[static_cast<size_t>(next_l)].moe.shortcut_moe &&
       (ranks[static_cast<size_t>(r_beg)].layers[static_cast<size_t>(next_l)].moe.sc_norm != nullptr);
   const M5CollectivePlan plan = plan_fused_ar(
-      next_is_moe ? M5CollectiveOp::WideResDualNorm : M5CollectiveOp::WideResSingleNorm, R);
+      next_is_moe ? M5CollectiveOp::WideResDualNorm : M5CollectiveOp::WideResSingleNorm, R, stage_id);
   if (!plan.is_fused()) return false;
-  const bool vxp_rec = (vx_profile_on && vxp.in_step && l >= 0 && l < vxp.max_layers);
+  const bool use_st = pp_multi && stage_id >= 0 && static_cast<size_t>(stage_id) < stages.size();
+  int& st_sync_id = use_st ? stages[static_cast<size_t>(stage_id)]->cur_sync_id : cur_sync_id;
+  int& st_next_slot = use_st ? stages[static_cast<size_t>(stage_id)]->ll8_next_slot : ll8_next_slot;
+  bool& st_eager_pend = use_st ? stages[static_cast<size_t>(stage_id)]->ll8_eager_pending : ll8_eager_pending;
+  const kern::Ll8Peers8& st_peers = use_st ? stages[static_cast<size_t>(stage_id)]->ll8_peers : ll8_peers;
+  const size_t st_stride = use_st ? stages[static_cast<size_t>(stage_id)]->ll8_stride : ll8_stride;
+  const bool vxp_rec = (!pp_multi && vx_profile_on && vxp.in_step && l >= 0 && l < vxp.max_layers);
   const VxpGpuSlot vxp_slot = is_ffn_wr ? VxpGpuSlot::ArFfn : VxpGpuSlot::ArMix;
   if (vxp_rec) vxp_rec_beg(l, vxp_slot);
-  prof_begin();
-  if (cur_sync_id >= 256) begin_ll8_pass();
-  const int sid = cur_sync_id++;
-  ll8_next_slot = (sid + 1) & 3;
-  ll8_eager_pending = true;
+  if (!pp_multi) prof_begin();
+  if (st_sync_id >= 256) begin_ll8_pass(stage_id);
+  const int sid = st_sync_id++;
+  st_next_slot = (sid + 1) & 3;
+  st_eager_pend = true;
   for (int r = r_beg; r < r_end; ++r) {
     RankCtx& Rk = ranks[static_cast<size_t>(r)];
     VX_CK(cudaSetDevice(Rk.dev));
@@ -449,8 +489,8 @@ bool Mistral5Engine::Impl::try_eager_fused_ar_wide_res_to_next(int r_beg, int r_
       const float* next_anorm = nlw.is_gdp ? nlw.gdp.attn_norm : nlw.mqa.attn_norm;
       if (next_is_moe) {
         kern::launch_m5_ll16_bf16_ar_wide_res_rmsnorm(
-            ll8_peers, Rk.s_rank, sw, plan.use_ll16_bf16,
-            Rk.d_ll8_epoch, sid, ll8_stride, Rk.d_row_bars, plan.ctas_per_row,
+            st_peers, Rk.s_rank, sw, plan.use_ll16_bf16,
+            Rk.d_ll8_epoch, sid, st_stride, Rk.d_row_bars, plan.ctas_per_row,
             Rk.d_ar_buf, Rk.d_streams,
             wr.ret_w[0], wr.ret_w[1], wr.ret_w[2],
             wr.write_w[0], wr.write_w[1], wr.write_w[2],
@@ -459,8 +499,8 @@ bool Mistral5Engine::Impl::try_eager_fused_ar_wide_res_to_next(int r_beg, int r_
             rms_eps, R, D, Rk.stream);
       } else {
         kern::launch_m5_ll16_bf16_ar_wide_res_rmsnorm(
-            ll8_peers, Rk.s_rank, sw, plan.use_ll16_bf16,
-            Rk.d_ll8_epoch, sid, ll8_stride, Rk.d_row_bars, plan.ctas_per_row,
+            st_peers, Rk.s_rank, sw, plan.use_ll16_bf16,
+            Rk.d_ll8_epoch, sid, st_stride, Rk.d_row_bars, plan.ctas_per_row,
             Rk.d_ar_buf, Rk.d_streams,
             wr.ret_w[0], wr.ret_w[1], wr.ret_w[2],
             wr.write_w[0], wr.write_w[1], wr.write_w[2],
@@ -469,8 +509,8 @@ bool Mistral5Engine::Impl::try_eager_fused_ar_wide_res_to_next(int r_beg, int r_
       }
     } else {
       kern::launch_m5_ll16_bf16_ar_wide_res_rmsnorm(
-          ll8_peers, Rk.s_rank, sw, plan.use_ll16_bf16,
-          Rk.d_ll8_epoch, sid, ll8_stride, Rk.d_row_bars, plan.ctas_per_row,
+          st_peers, Rk.s_rank, sw, plan.use_ll16_bf16,
+          Rk.d_ll8_epoch, sid, st_stride, Rk.d_row_bars, plan.ctas_per_row,
           Rk.d_ar_buf, Rk.d_streams,
           wr.ret_w[0], wr.ret_w[1], wr.ret_w[2],
           wr.write_w[0], wr.write_w[1], wr.write_w[2],
@@ -478,7 +518,7 @@ bool Mistral5Engine::Impl::try_eager_fused_ar_wide_res_to_next(int r_beg, int r_
           0.0f, 0.0f, 0.0f, nullptr, nullptr, rms_eps, R, D, Rk.stream);
     }
   }
-  prof_end(prof.allreduce);
+  if (!pp_multi) prof_end(prof.allreduce);
   if (vxp_rec) vxp_rec_end(l, vxp_slot);
   return true;
 }
@@ -488,25 +528,31 @@ bool Mistral5Engine::Impl::try_eager_fused_ar_moe_routed_norm(int r_beg, int r_e
   if (pp_hybrid && stage_id == 0) return false;
   const int sw = r_end - r_beg;
   if (sw <= 1 || R <= 0 || R > kLl8MaxRows) return false;
-  const M5CollectivePlan plan = plan_fused_ar(M5CollectiveOp::MoeRoutedNorm, R);
+  const M5CollectivePlan plan = plan_fused_ar(M5CollectiveOp::MoeRoutedNorm, R, stage_id);
   if (!plan.is_fused()) return false;
-  const bool vxp_rec = (!is_mtp && vx_profile_on && vxp.in_step && layer_idx >= 0 && layer_idx < vxp.max_layers);
+  const bool use_st = pp_multi && stage_id >= 0 && static_cast<size_t>(stage_id) < stages.size();
+  int& st_sync_id = use_st ? stages[static_cast<size_t>(stage_id)]->cur_sync_id : cur_sync_id;
+  int& st_next_slot = use_st ? stages[static_cast<size_t>(stage_id)]->ll8_next_slot : ll8_next_slot;
+  bool& st_eager_pend = use_st ? stages[static_cast<size_t>(stage_id)]->ll8_eager_pending : ll8_eager_pending;
+  const kern::Ll8Peers8& st_peers = use_st ? stages[static_cast<size_t>(stage_id)]->ll8_peers : ll8_peers;
+  const size_t st_stride = use_st ? stages[static_cast<size_t>(stage_id)]->ll8_stride : ll8_stride;
+  const bool vxp_rec = (!pp_multi && !is_mtp && vx_profile_on && vxp.in_step && layer_idx >= 0 && layer_idx < vxp.max_layers);
   if (vxp_rec) vxp_rec_beg(layer_idx, VxpGpuSlot::ArFfn);
-  prof_begin();
-  if (cur_sync_id >= 256) begin_ll8_pass();
-  const int sid = cur_sync_id++;
-  ll8_next_slot = (sid + 1) & 3;
-  ll8_eager_pending = true;
+  if (!pp_multi) prof_begin();
+  if (st_sync_id >= 256) begin_ll8_pass(stage_id);
+  const int sid = st_sync_id++;
+  st_next_slot = (sid + 1) & 3;
+  st_eager_pend = true;
   for (int r = r_beg; r < r_end; ++r) {
     RankCtx& Rk = ranks[static_cast<size_t>(r)];
     VX_CK(cudaSetDevice(Rk.dev));
     const MoeLayerWeights& m = is_mtp ? Rk.mtp.moe : Rk.layers[static_cast<size_t>(layer_idx)].moe;
     kern::launch_m5_ll16_bf16_ar_moe_routed_norm(
-        ll8_peers, Rk.s_rank, sw, plan.use_ll16_bf16,
-        Rk.d_ll8_epoch, sid, ll8_stride, plan.ctas_per_row,
+        st_peers, Rk.s_rank, sw, plan.use_ll16_bf16,
+        Rk.d_ll8_epoch, sid, st_stride, plan.ctas_per_row,
         Rk.d_ar_buf, m.routed_norm, rms_eps, Rk.d_z_norm, R, D_lat, D, Rk.stream);
   }
-  prof_end(prof.allreduce);
+  if (!pp_multi) prof_end(prof.allreduce);
   if (vxp_rec) vxp_rec_end(layer_idx, VxpGpuSlot::ArFfn);
   return true;
 }
@@ -519,24 +565,30 @@ bool Mistral5Engine::Impl::try_eager_fused_ar_mtp_add2_norm(int r_beg, int r_end
       ranks[static_cast<size_t>(r_beg)].mtp.moe.sc_norm == nullptr) {
     return false;
   }
-  const M5CollectivePlan plan = plan_fused_ar(M5CollectiveOp::MtpAdd2RmsNorm, R);
+  const M5CollectivePlan plan = plan_fused_ar(M5CollectiveOp::MtpAdd2RmsNorm, R, stage_id);
   if (!plan.is_fused()) return false;
-  prof_begin();
-  if (cur_sync_id >= 256) begin_ll8_pass();
-  const int sid = cur_sync_id++;
-  ll8_next_slot = (sid + 1) & 3;
-  ll8_eager_pending = true;
+  const bool use_st = pp_multi && stage_id >= 0 && static_cast<size_t>(stage_id) < stages.size();
+  int& st_sync_id = use_st ? stages[static_cast<size_t>(stage_id)]->cur_sync_id : cur_sync_id;
+  int& st_next_slot = use_st ? stages[static_cast<size_t>(stage_id)]->ll8_next_slot : ll8_next_slot;
+  bool& st_eager_pend = use_st ? stages[static_cast<size_t>(stage_id)]->ll8_eager_pending : ll8_eager_pending;
+  const kern::Ll8Peers8& st_peers = use_st ? stages[static_cast<size_t>(stage_id)]->ll8_peers : ll8_peers;
+  const size_t st_stride = use_st ? stages[static_cast<size_t>(stage_id)]->ll8_stride : ll8_stride;
+  if (!pp_multi) prof_begin();
+  if (st_sync_id >= 256) begin_ll8_pass(stage_id);
+  const int sid = st_sync_id++;
+  st_next_slot = (sid + 1) & 3;
+  st_eager_pend = true;
   for (int r = r_beg; r < r_end; ++r) {
     RankCtx& Rk = ranks[static_cast<size_t>(r)];
     VX_CK(cudaSetDevice(Rk.dev));
     kern::launch_m5_ll16_bf16_ar_add2_rmsnorm(
-        ll8_peers, Rk.s_rank, sw, plan.use_ll16_bf16,
-        Rk.d_ll8_epoch, sid, ll8_stride, Rk.d_row_bars, plan.ctas_per_row,
+        st_peers, Rk.s_rank, sw, plan.use_ll16_bf16,
+        Rk.d_ll8_epoch, sid, st_stride, Rk.d_row_bars, plan.ctas_per_row,
         Rk.d_ar_buf, Rk.d_mtp_x, Rk.d_mtp_res,
         Rk.mtp.moe.ffn_norm, Rk.d_x_ffn,
         Rk.mtp.moe.sc_norm, Rk.d_x_sc, rms_eps, R, D, Rk.stream);
   }
-  prof_end(prof.allreduce);
+  if (!pp_multi) prof_end(prof.allreduce);
   return true;
 }
 
@@ -544,22 +596,28 @@ bool Mistral5Engine::Impl::try_eager_fused_ar_mtp_copy_norm(int r_beg, int r_end
   if (pp_hybrid && stage_id == 0) return false;
   const int sw = r_end - r_beg;
   if (sw <= 1 || R <= 0 || R > kLl8MaxRows) return false;
-  const M5CollectivePlan plan = plan_fused_ar(M5CollectiveOp::WideResSingleNorm, R);
+  const M5CollectivePlan plan = plan_fused_ar(M5CollectiveOp::WideResSingleNorm, R, stage_id);
   if (!plan.is_fused()) return false;
-  prof_begin();
-  if (cur_sync_id >= 256) begin_ll8_pass();
-  const int sid = cur_sync_id++;
-  ll8_next_slot = (sid + 1) & 3;
-  ll8_eager_pending = true;
+  const bool use_st = pp_multi && stage_id >= 0 && static_cast<size_t>(stage_id) < stages.size();
+  int& st_sync_id = use_st ? stages[static_cast<size_t>(stage_id)]->cur_sync_id : cur_sync_id;
+  int& st_next_slot = use_st ? stages[static_cast<size_t>(stage_id)]->ll8_next_slot : ll8_next_slot;
+  bool& st_eager_pend = use_st ? stages[static_cast<size_t>(stage_id)]->ll8_eager_pending : ll8_eager_pending;
+  const kern::Ll8Peers8& st_peers = use_st ? stages[static_cast<size_t>(stage_id)]->ll8_peers : ll8_peers;
+  const size_t st_stride = use_st ? stages[static_cast<size_t>(stage_id)]->ll8_stride : ll8_stride;
+  if (!pp_multi) prof_begin();
+  if (st_sync_id >= 256) begin_ll8_pass(stage_id);
+  const int sid = st_sync_id++;
+  st_next_slot = (sid + 1) & 3;
+  st_eager_pend = true;
   for (int r = r_beg; r < r_end; ++r) {
     RankCtx& Rk = ranks[static_cast<size_t>(r)];
     VX_CK(cudaSetDevice(Rk.dev));
     kern::launch_m5_ll16_bf16_ar_copy_rmsnorm(
-        ll8_peers, Rk.s_rank, sw, plan.use_ll16_bf16,
-        Rk.d_ll8_epoch, sid, ll8_stride, Rk.d_row_bars, plan.ctas_per_row,
+        st_peers, Rk.s_rank, sw, plan.use_ll16_bf16,
+        Rk.d_ll8_epoch, sid, st_stride, Rk.d_row_bars, plan.ctas_per_row,
         Rk.d_ar_buf, Rk.d_mtp_x, Rk.mtp.mqa.attn_norm, Rk.d_x_mix, rms_eps, R, D, Rk.stream);
   }
-  prof_end(prof.allreduce);
+  if (!pp_multi) prof_end(prof.allreduce);
   return true;
 }
 
@@ -602,31 +660,40 @@ void Mistral5Engine::Impl::enqueue_seg_route_shard_rank(
   }
 }
 
-void Mistral5Engine::Impl::allgather_seg_route(int r_beg, int r_end, int R) {
+void Mistral5Engine::Impl::allgather_seg_route(int r_beg, int r_end, int R, int stage_id) {
   const int sw = r_end - r_beg;
   if (sw <= 1 || R <= 0) return;
+  const bool use_st = pp_multi && stage_id >= 0 && static_cast<size_t>(stage_id) < stages.size();
+  int& st_sync_id = use_st ? stages[static_cast<size_t>(stage_id)]->cur_sync_id : cur_sync_id;
+  int& st_next_slot = use_st ? stages[static_cast<size_t>(stage_id)]->ll8_next_slot : ll8_next_slot;
+  bool& st_eager_pend = use_st ? stages[static_cast<size_t>(stage_id)]->ll8_eager_pending : ll8_eager_pending;
+  const kern::Ll8Peers8& st_peers = use_st ? stages[static_cast<size_t>(stage_id)]->ll8_peers : ll8_peers;
+  const bool st_is_host = use_st ? stages[static_cast<size_t>(stage_id)]->ll8_is_host : ll8_is_host;
+  const size_t st_stride = use_st ? stages[static_cast<size_t>(stage_id)]->ll8_stride : ll8_stride;
+  int& st_ar_par = use_st ? stages[static_cast<size_t>(stage_id)]->ar_parity : ar_parity;
+  bool* st_ar_in_use = use_st ? stages[static_cast<size_t>(stage_id)]->ar_buf_in_use : ar_buf_in_use;
   const int64_t per_rank_elems = static_cast<int64_t>(R) * (E / sw + D_lat / sw);
-  if (can_use_ll8(per_rank_elems)) {
-    if (cur_sync_id >= 256) begin_ll8_pass();
-    const int sid = cur_sync_id++;
-    ll8_next_slot = (sid + 1) & 3;
-    ll8_eager_pending = true;
+  if (can_use_ll8(per_rank_elems, stage_id)) {
+    if (st_sync_id >= 256) begin_ll8_pass(stage_id);
+    const int sid = st_sync_id++;
+    st_next_slot = (sid + 1) & 3;
+    st_eager_pend = true;
     for (int r = r_beg; r < r_end; ++r) {
       RankCtx& Rk = ranks[static_cast<size_t>(r)];
       VX_CK(cudaSetDevice(Rk.dev));
       kern::launch_m5_ll8_allgather_route_f32(
-          ll8_peers, Rk.s_rank, sw, ll8_is_host, Rk.d_ll8_epoch, sid, ll8_stride,
+          st_peers, Rk.s_rank, sw, st_is_host, Rk.d_ll8_epoch, sid, st_stride,
           Rk.d_router_logits, E, Rk.d_z_in, D_lat, R, Rk.stream);
     }
     return;
   }
-  const int p = ar_parity;
-  ar_parity ^= 1;
+  const int p = st_ar_par;
+  st_ar_par ^= 1;
   kern::PeerPtrs8 peer_rl{}, peer_z{};
   for (int r = r_beg; r < r_end; ++r) {
     RankCtx& Rk = ranks[static_cast<size_t>(r)];
     VX_CK(cudaSetDevice(Rk.dev));
-    if (ar_buf_in_use[p]) {
+    if (st_ar_in_use[p]) {
       for (int o = r_beg; o < r_end; ++o) {
         if (o != r) VX_CK(cudaStreamWaitEvent(Rk.stream, ranks[static_cast<size_t>(o)].ar_done[p], 0));
       }
@@ -645,20 +712,35 @@ void Mistral5Engine::Impl::allgather_seg_route(int r_beg, int r_end, int R) {
                                             Rk.d_router_logits, E, Rk.d_z_in, D_lat, R, Rk.stream);
     VX_CK(cudaEventRecord(Rk.ar_done[p], Rk.stream));
   }
-  ar_buf_in_use[p] = true;
+  st_ar_in_use[p] = true;
 }
 
 
 // ---- Multi-GPU AllReduce on RankCtx::d_ar_buf (n_elems contiguous floats) ----
+// In pp_multi mode: runs strictly over stages[stage_id] using its own per-stage collective state!
 // In pp_hybrid mode: stage_id == 0 is single-GPU (0 AllReduce!); stage_id == 1 runs over [s1_beg()..tp_end()).
 // In ep_aux mode: runs strictly over the NVLink TP clique [0..tp_end()), excluding the PCIe MoE aux rank!
 void Mistral5Engine::Impl::allreduce_ar_buf(int64_t n_elems, bool force_f32, int stage_id) {
   if (pp_hybrid && stage_id == 0) return;
-  const int r_beg = s1_beg();
-  const int r_end = tp_end();
-  const int sw = s1_world();
+  const bool use_st = pp_multi && stage_id >= 0 && static_cast<size_t>(stage_id) < stages.size();
+  const int r_beg = use_st ? stages[static_cast<size_t>(stage_id)]->r_beg : s1_beg();
+  const int r_end = use_st ? stages[static_cast<size_t>(stage_id)]->r_end : tp_end();
+  const int sw = use_st ? stages[static_cast<size_t>(stage_id)]->s_world : s1_world();
   if (sw <= 1 || n_elems <= 0) return;
-  const int vxp_l = (vx_profile_on && vxp.in_step) ? vxp.cur_layer : -1;
+  int& st_sync_id = use_st ? stages[static_cast<size_t>(stage_id)]->cur_sync_id : cur_sync_id;
+  int& st_next_slot = use_st ? stages[static_cast<size_t>(stage_id)]->ll8_next_slot : ll8_next_slot;
+  bool& st_eager_pend = use_st ? stages[static_cast<size_t>(stage_id)]->ll8_eager_pending : ll8_eager_pending;
+  const kern::Ll8Peers8& st_peers = use_st ? stages[static_cast<size_t>(stage_id)]->ll8_peers : ll8_peers;
+  const bool st_is_host = use_st ? stages[static_cast<size_t>(stage_id)]->ll8_is_host : ll8_is_host;
+  const int st_pack_mode = use_st ? stages[static_cast<size_t>(stage_id)]->ll8_pack_mode : ll8_pack_mode;
+  const size_t st_stride = use_st ? stages[static_cast<size_t>(stage_id)]->ll8_stride : ll8_stride;
+  const bool st_p2p_all = use_st ? stages[static_cast<size_t>(stage_id)]->p2p_all : p2p_all;
+  const bool st_p2p_nv = use_st ? stages[static_cast<size_t>(stage_id)]->p2p_nvlink : p2p_nvlink;
+  const int st_p2p_root = use_st ? stages[static_cast<size_t>(stage_id)]->p2p_root : p2p_root;
+  int& st_ar_par = use_st ? stages[static_cast<size_t>(stage_id)]->ar_parity : ar_parity;
+  bool* st_ar_in_use = use_st ? stages[static_cast<size_t>(stage_id)]->ar_buf_in_use : ar_buf_in_use;
+  bool& st_host_inflight = use_st ? stages[static_cast<size_t>(stage_id)]->host_ar_h2d_inflight : host_ar_h2d_inflight;
+  const int vxp_l = (!pp_multi && vx_profile_on && vxp.in_step) ? vxp.cur_layer : -1;
   VxpGpuSlot vxp_ar_slot = VxpGpuSlot::ArMix;
   if (vxp_l >= 0 && vxp_l < vxp.max_layers) {
     const size_t mix_idx = static_cast<size_t>(vxp_l) * static_cast<size_t>(VxpGpuSlot::Count) +
@@ -684,37 +766,37 @@ void Mistral5Engine::Impl::allreduce_ar_buf(int64_t n_elems, bool force_f32, int
       }
     }
   } vxp_ar_guard{this, vxp_l, vxp_ar_slot, vxp_l >= 0};
-  prof_begin();
-  if (can_use_ll8(n_elems)) {
-    if (cur_sync_id >= 256) {
-      begin_ll8_pass();
+  if (!pp_multi) prof_begin();
+  if (can_use_ll8(n_elems, stage_id)) {
+    if (st_sync_id >= 256) {
+      begin_ll8_pass(stage_id);
     }
-    const int sid = cur_sync_id++;
-    ll8_next_slot = (sid + 1) & 3;
-    ll8_eager_pending = true;
+    const int sid = st_sync_id++;
+    st_next_slot = (sid + 1) & 3;
+    st_eager_pend = true;
     for (int r = r_beg; r < r_end; ++r) {
       RankCtx& Rk = ranks[static_cast<size_t>(r)];
       VX_CK(cudaSetDevice(Rk.dev));
-      kern::launch_m5_ll8_allreduce(ll8_peers, Rk.s_rank, sw, ll8_is_host, Rk.d_ll8_epoch, sid, ll8_stride,
-                                    Rk.d_ar_buf, n_elems, Rk.stream, force_f32 ? 0 : ll8_pack_mode);
+      kern::launch_m5_ll8_allreduce(st_peers, Rk.s_rank, sw, st_is_host, Rk.d_ll8_epoch, sid, st_stride,
+                                    Rk.d_ar_buf, n_elems, Rk.stream, force_f32 ? 0 : st_pack_mode);
     }
-    prof_end(prof.allreduce);
+    if (!pp_multi) prof_end(prof.allreduce);
     vxp_ar_guard.finish();
     return;
   }
   const bool use_f32 = force_f32 || cfg.exact_mode || cfg.reproducible;
-  const int p = ar_parity;
-  ar_parity ^= 1;
+  const int p = st_ar_par;
+  st_ar_par ^= 1;
 
-  if (p2p_all) {
-    const bool use_1root = (!p2p_nvlink && sw >= 4);
+  if (st_p2p_all) {
+    const bool use_1root = (!st_p2p_nv && sw >= 4);
     kern::PeerPtrs8 peers{};
     for (int r = r_beg; r < r_end; ++r) {
       RankCtx& Rk = ranks[static_cast<size_t>(r)];
       VX_CK(cudaSetDevice(Rk.dev));
-      if (ar_buf_in_use[p]) {
-        if (use_1root && r != p2p_root) {
-          VX_CK(cudaStreamWaitEvent(Rk.stream, ranks[static_cast<size_t>(p2p_root)].ar_done[p], 0));
+      if (st_ar_in_use[p]) {
+        if (use_1root && r != st_p2p_root) {
+          VX_CK(cudaStreamWaitEvent(Rk.stream, ranks[static_cast<size_t>(st_p2p_root)].ar_done[p], 0));
         } else {
           for (int o = r_beg; o < r_end; ++o) {
             if (o != r) VX_CK(cudaStreamWaitEvent(Rk.stream, ranks[static_cast<size_t>(o)].ar_done[p], 0));
@@ -736,10 +818,10 @@ void Mistral5Engine::Impl::allreduce_ar_buf(int64_t n_elems, bool force_f32, int
       VX_CK(cudaEventRecord(Rk.ar_ready[p], Rk.stream));
     }
     if (use_1root) {
-      RankCtx& Root = ranks[static_cast<size_t>(p2p_root)];
+      RankCtx& Root = ranks[static_cast<size_t>(st_p2p_root)];
       VX_CK(cudaSetDevice(Root.dev));
       for (int o = r_beg; o < r_end; ++o) {
-        if (o != p2p_root) VX_CK(cudaStreamWaitEvent(Root.stream, ranks[static_cast<size_t>(o)].ar_ready[p], 0));
+        if (o != st_p2p_root) VX_CK(cudaStreamWaitEvent(Root.stream, ranks[static_cast<size_t>(o)].ar_ready[p], 0));
       }
       if (use_f32) {
         kern::launch_m5_p2p_allreduce_f32(peers, Root.s_rank, sw, Root.d_ar_buf, n_elems, Root.stream);
@@ -754,7 +836,7 @@ void Mistral5Engine::Impl::allreduce_ar_buf(int64_t n_elems, bool force_f32, int
       bcast_peer.ptr[0] = use_f32 ? static_cast<const void*>(Root.d_ar_f32[p])
                                   : static_cast<const void*>(Root.d_ar_f16[p]);
       for (int r = r_beg; r < r_end; ++r) {
-        if (r == p2p_root) continue;
+        if (r == st_p2p_root) continue;
         RankCtx& Rk = ranks[static_cast<size_t>(r)];
         VX_CK(cudaSetDevice(Rk.dev));
         VX_CK(cudaStreamWaitEvent(Rk.stream, Root.ar_done[p], 0));
@@ -765,14 +847,14 @@ void Mistral5Engine::Impl::allreduce_ar_buf(int64_t n_elems, bool force_f32, int
         }
         VX_CK(cudaEventRecord(Rk.ar_done[p], Rk.stream));
       }
-      ar_buf_in_use[p] = true;
-      prof_end(prof.allreduce);
+      st_ar_in_use[p] = true;
+      if (!pp_multi) prof_end(prof.allreduce);
       vxp_ar_guard.finish();
       return;
     }
 
     // Wave 6B Rank #9: 2-Stage NVLink Reduce-Scatter + AllGather FP16 AllReduce (2x less NVLink traffic in prefill!).
-    if (p2p_nvlink && !use_f32 && rs_ag_ar_enabled && sw == 4 && n_elems >= 65536 && (n_elems & 31) == 0 &&
+    if (st_p2p_nv && !use_f32 && rs_ag_ar_enabled && sw == 4 && n_elems >= 65536 && (n_elems & 31) == 0 &&
         ranks[static_cast<size_t>(r_beg)].d_ar_rs_f16[p] != nullptr) {
       kern::PeerPtrs8 rs_peers{};
       for (int r = r_beg; r < r_end; ++r) {
@@ -794,8 +876,8 @@ void Mistral5Engine::Impl::allreduce_ar_buf(int64_t n_elems, bool force_f32, int
         kern::launch_m5_p2p_ag_f16(rs_peers, Rk.s_rank, sw, Rk.d_ar_buf, n_elems, Rk.stream);
         VX_CK(cudaEventRecord(Rk.ar_done[p], Rk.stream));
       }
-      ar_buf_in_use[p] = true;
-      prof_end(prof.allreduce);
+      st_ar_in_use[p] = true;
+      if (!pp_multi) prof_end(prof.allreduce);
       vxp_ar_guard.finish();
       return;
     }
@@ -813,19 +895,19 @@ void Mistral5Engine::Impl::allreduce_ar_buf(int64_t n_elems, bool force_f32, int
       }
       VX_CK(cudaEventRecord(Rk.ar_done[p], Rk.stream));
     }
-    ar_buf_in_use[p] = true;
-    prof_end(prof.allreduce);
+    st_ar_in_use[p] = true;
+    if (!pp_multi) prof_end(prof.allreduce);
     vxp_ar_guard.finish();
     return;
   }
 
   // IOMMU-safe Host-pinned AllReduce (PCIe-only / mixed topologies)
-  if (host_ar_h2d_inflight) {
+  if (st_host_inflight) {
     for (int r = r_beg; r < r_end; ++r) {
       VX_CK(cudaSetDevice(ranks[static_cast<size_t>(r)].dev));
       VX_CK(cudaEventSynchronize(ranks[static_cast<size_t>(r)].host_ar_h2d_done));
     }
-    host_ar_h2d_inflight = false;
+    st_host_inflight = false;
   }
 
   if (!use_f32) {
@@ -838,17 +920,17 @@ void Mistral5Engine::Impl::allreduce_ar_buf(int64_t n_elems, bool force_f32, int
       VX_CK(cudaMemcpyAsync(Rk.h_ar_buf, Rk.d_ar_f16[0], bytes16, cudaMemcpyDeviceToHost, Rk.stream));
       bufs16[Rk.s_rank] = reinterpret_cast<uint16_t*>(Rk.h_ar_buf);
     }
-    const auto hs_t0 = vx_profile_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const auto hs_t0 = (!pp_multi && vx_profile_on) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     for (int r = r_beg; r < r_end; ++r) {
       VX_CK(cudaSetDevice(ranks[static_cast<size_t>(r)].dev));
       VX_CK(cudaStreamSynchronize(ranks[static_cast<size_t>(r)].stream));
     }
     m5_host_allreduce_f16(bufs16, sw, n_elems, load_threads);
-    if (vx_profile_on && vxp.in_step) {
+    if (!pp_multi && vx_profile_on && vxp.in_step) {
       vxp.cur_host_sync_us +=
           std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - hs_t0).count();
     }
-    host_ar_h2d_inflight = true;
+    st_host_inflight = true;
     for (int r = r_beg; r < r_end; ++r) {
       RankCtx& Rk = ranks[static_cast<size_t>(r)];
       VX_CK(cudaSetDevice(Rk.dev));
@@ -858,7 +940,7 @@ void Mistral5Engine::Impl::allreduce_ar_buf(int64_t n_elems, bool force_f32, int
       bp.ptr[0] = Rk.d_ar_f16[0];
       kern::launch_m5_p2p_allreduce_f16(bp, 0, 1, Rk.d_ar_buf, n_elems, Rk.stream);
     }
-    prof_end(prof.allreduce);
+    if (!pp_multi) prof_end(prof.allreduce);
     vxp_ar_guard.finish();
     return;
   }
@@ -876,15 +958,272 @@ void Mistral5Engine::Impl::allreduce_ar_buf(int64_t n_elems, bool force_f32, int
     VX_CK(cudaStreamSynchronize(ranks[static_cast<size_t>(r)].stream));
   }
   m5_host_allreduce_f32(bufs32, sw, n_elems, load_threads);
-  host_ar_h2d_inflight = true;
+  st_host_inflight = true;
   for (int r = r_beg; r < r_end; ++r) {
     RankCtx& Rk = ranks[static_cast<size_t>(r)];
     VX_CK(cudaSetDevice(Rk.dev));
     VX_CK(cudaMemcpyAsync(Rk.d_ar_buf, bufs32[0], bytes, cudaMemcpyHostToDevice, Rk.stream));
     VX_CK(cudaEventRecord(Rk.host_ar_h2d_done, Rk.stream));
   }
-  prof_end(prof.allreduce);
+  if (!pp_multi) prof_end(prof.allreduce);
   vxp_ar_guard.finish();
+}
+
+void Mistral5Engine::Impl::sp_prefill_ar_wide_res_to_ffn(int r_beg, int r_end, int l, int R, int stage_id) {
+  const int sw = r_end - r_beg;
+  const bool use_st = pp_multi && stage_id >= 0 && static_cast<size_t>(stage_id) < stages.size();
+  int& st_ar_par = use_st ? stages[static_cast<size_t>(stage_id)]->ar_parity : ar_parity;
+  bool* st_ar_in_use = use_st ? stages[static_cast<size_t>(stage_id)]->ar_buf_in_use : ar_buf_in_use;
+  const int p = st_ar_par;
+  st_ar_par ^= 1;
+  const bool vxp_rec = (!pp_multi && vx_profile_on && vxp.in_step && l >= 0 && l < vxp.max_layers);
+  if (vxp_rec) vxp_rec_beg(l, VxpGpuSlot::ArMix);
+  if (!pp_multi) prof_begin();
+  const int64_t n_elems = static_cast<int64_t>(R) * D;
+  kern::PeerPtrs8 in_peers{}, rs_peers{};
+  for (int r = r_beg; r < r_end; ++r) {
+    RankCtx& Rk = ranks[static_cast<size_t>(r)];
+    VX_CK(cudaSetDevice(Rk.dev));
+    if (st_ar_in_use[p]) {
+      for (int o = r_beg; o < r_end; ++o) {
+        if (o != r) VX_CK(cudaStreamWaitEvent(Rk.stream, ranks[static_cast<size_t>(o)].ar_done[p], 0));
+      }
+    }
+    kern::launch_m5_f32_to_f16(Rk.d_ar_buf, Rk.d_ar_f16[p], n_elems, Rk.stream);
+    in_peers.ptr[Rk.s_rank] = Rk.d_ar_f16[p];
+    rs_peers.ptr[Rk.s_rank] = Rk.d_ar_rs_f16[p];
+    VX_CK(cudaEventRecord(Rk.ar_ready[p], Rk.stream));
+  }
+  for (int r = r_beg; r < r_end; ++r) {
+    RankCtx& Rk = ranks[static_cast<size_t>(r)];
+    VX_CK(cudaSetDevice(Rk.dev));
+    for (int o = r_beg; o < r_end; ++o) {
+      if (o != r) VX_CK(cudaStreamWaitEvent(Rk.stream, ranks[static_cast<size_t>(o)].ar_ready[p], 0));
+    }
+    const LayerWeights& lw = Rk.layers[static_cast<size_t>(l)];
+    const float* fnw = (lw.ffn_kind == model::FfnKind::DenseReLU2) ? lw.dense.ffn_norm : lw.moe.ffn_norm;
+    kern::launch_m5_p2p_rs_wide_res_rmsnorm_f16(
+        true, in_peers, Rk.s_rank, sw, nullptr, nullptr, Rk.d_streams,
+        lw.attn_wr.ret_w[0], lw.attn_wr.ret_w[1], lw.attn_wr.ret_w[2],
+        lw.attn_wr.write_w[0], lw.attn_wr.write_w[1], lw.attn_wr.write_w[2],
+        lw.ffn_wr.read_w[0], lw.ffn_wr.read_w[1], lw.ffn_wr.read_w[2], fnw, Rk.d_x_ffn, Rk.d_ar_rs_f16[p],
+        0.0f, 0.0f, 0.0f, nullptr, nullptr, nullptr, rms_eps, R, D, Rk.stream);
+    VX_CK(cudaEventRecord(Rk.ar_rs_done[p], Rk.stream));
+  }
+  for (int r = r_beg; r < r_end; ++r) {
+    RankCtx& Rk = ranks[static_cast<size_t>(r)];
+    VX_CK(cudaSetDevice(Rk.dev));
+    for (int o = r_beg; o < r_end; ++o) {
+      if (o != r) VX_CK(cudaStreamWaitEvent(Rk.stream, ranks[static_cast<size_t>(o)].ar_rs_done[p], 0));
+    }
+    kern::launch_m5_p2p_ag_f16(rs_peers, Rk.s_rank, sw, Rk.d_x_ffn, n_elems, Rk.stream);
+    VX_CK(cudaEventRecord(Rk.ar_done[p], Rk.stream));
+  }
+  st_ar_in_use[p] = true;
+  if (!pp_multi) prof_end(prof.allreduce);
+  if (vxp_rec) vxp_rec_end(l, VxpGpuSlot::ArMix);
+}
+
+void Mistral5Engine::Impl::sp_prefill_ar_wide_res_to_next(int r_beg, int r_end, int l, bool is_ffn_wr, int R, int stage_id) {
+  const int sw = r_end - r_beg;
+  const bool use_st = pp_multi && stage_id >= 0 && static_cast<size_t>(stage_id) < stages.size();
+  int& st_ar_par = use_st ? stages[static_cast<size_t>(stage_id)]->ar_parity : ar_parity;
+  bool* st_ar_in_use = use_st ? stages[static_cast<size_t>(stage_id)]->ar_buf_in_use : ar_buf_in_use;
+  const int p = st_ar_par;
+  st_ar_par ^= 1;
+  const int next_l = l + 1;
+  const int l_end = ranks[static_cast<size_t>(r_beg)].layer_end;
+  const bool next_is_moe =
+      (next_l < l_end) && (ffn_kinds[static_cast<size_t>(next_l)] == model::FfnKind::MoE) &&
+      ranks[static_cast<size_t>(r_beg)].layers[static_cast<size_t>(next_l)].moe.shortcut_moe &&
+      (ranks[static_cast<size_t>(r_beg)].layers[static_cast<size_t>(next_l)].moe.sc_norm != nullptr);
+  const bool vxp_rec = (!pp_multi && vx_profile_on && vxp.in_step && l >= 0 && l < vxp.max_layers);
+  const VxpGpuSlot vxp_slot = is_ffn_wr ? VxpGpuSlot::ArFfn : VxpGpuSlot::ArMix;
+  if (vxp_rec) vxp_rec_beg(l, vxp_slot);
+  if (!pp_multi) prof_begin();
+  const int64_t n_elems = static_cast<int64_t>(R) * D;
+  const size_t slice_elems = static_cast<size_t>(R / sw) * static_cast<size_t>(D);
+  kern::PeerPtrs8 in_peers{}, rs_peers_a{}, rs_peers_b{};
+  for (int r = r_beg; r < r_end; ++r) {
+    RankCtx& Rk = ranks[static_cast<size_t>(r)];
+    VX_CK(cudaSetDevice(Rk.dev));
+    if (st_ar_in_use[p]) {
+      for (int o = r_beg; o < r_end; ++o) {
+        if (o != r) VX_CK(cudaStreamWaitEvent(Rk.stream, ranks[static_cast<size_t>(o)].ar_done[p], 0));
+      }
+    }
+    kern::launch_m5_f32_to_f16(Rk.d_ar_buf, Rk.d_ar_f16[p], n_elems, Rk.stream);
+    in_peers.ptr[Rk.s_rank] = Rk.d_ar_f16[p];
+    rs_peers_a.ptr[Rk.s_rank] = Rk.d_ar_rs_f16[p];
+    rs_peers_b.ptr[Rk.s_rank] = Rk.d_ar_rs_f16[p] + slice_elems;
+    VX_CK(cudaEventRecord(Rk.ar_ready[p], Rk.stream));
+  }
+  for (int r = r_beg; r < r_end; ++r) {
+    RankCtx& Rk = ranks[static_cast<size_t>(r)];
+    VX_CK(cudaSetDevice(Rk.dev));
+    for (int o = r_beg; o < r_end; ++o) {
+      if (o != r) VX_CK(cudaStreamWaitEvent(Rk.stream, ranks[static_cast<size_t>(o)].ar_ready[p], 0));
+    }
+    const LayerWeights& lw = Rk.layers[static_cast<size_t>(l)];
+    const WideResWeights& wr = is_ffn_wr ? lw.ffn_wr : lw.attn_wr;
+    if (next_l < l_end) {
+      const LayerWeights& nlw = Rk.layers[static_cast<size_t>(next_l)];
+      const float* next_anorm = nlw.is_gdp ? nlw.gdp.attn_norm : nlw.mqa.attn_norm;
+      if (next_is_moe) {
+        kern::launch_m5_p2p_rs_wide_res_rmsnorm_f16(
+            true, in_peers, Rk.s_rank, sw, nullptr, nullptr, Rk.d_streams,
+            wr.ret_w[0], wr.ret_w[1], wr.ret_w[2], wr.write_w[0], wr.write_w[1], wr.write_w[2],
+            nlw.attn_wr.read_w[0], nlw.attn_wr.read_w[1], nlw.attn_wr.read_w[2], next_anorm, Rk.d_x_mix, Rk.d_ar_rs_f16[p],
+            nlw.sc_read_w[0], nlw.sc_read_w[1], nlw.sc_read_w[2], nlw.moe.sc_norm, Rk.d_x_sc, Rk.d_ar_rs_f16[p] + slice_elems,
+            rms_eps, R, D, Rk.stream);
+      } else {
+        kern::launch_m5_p2p_rs_wide_res_rmsnorm_f16(
+            true, in_peers, Rk.s_rank, sw, nullptr, nullptr, Rk.d_streams,
+            wr.ret_w[0], wr.ret_w[1], wr.ret_w[2], wr.write_w[0], wr.write_w[1], wr.write_w[2],
+            nlw.attn_wr.read_w[0], nlw.attn_wr.read_w[1], nlw.attn_wr.read_w[2], next_anorm, Rk.d_x_mix, Rk.d_ar_rs_f16[p],
+            0.0f, 0.0f, 0.0f, nullptr, nullptr, nullptr, rms_eps, R, D, Rk.stream);
+      }
+    } else {
+      kern::launch_m5_p2p_rs_wide_res_rmsnorm_f16(
+          true, in_peers, Rk.s_rank, sw, nullptr, nullptr, Rk.d_streams,
+          wr.ret_w[0], wr.ret_w[1], wr.ret_w[2], wr.write_w[0], wr.write_w[1], wr.write_w[2],
+          Rk.readout_w[0], Rk.readout_w[1], Rk.readout_w[2], Rk.output_norm, Rk.d_h_final, Rk.d_ar_rs_f16[p],
+          0.0f, 0.0f, 0.0f, nullptr, nullptr, nullptr, rms_eps, R, D, Rk.stream);
+    }
+    VX_CK(cudaEventRecord(Rk.ar_rs_done[p], Rk.stream));
+  }
+  for (int r = r_beg; r < r_end; ++r) {
+    RankCtx& Rk = ranks[static_cast<size_t>(r)];
+    VX_CK(cudaSetDevice(Rk.dev));
+    for (int o = r_beg; o < r_end; ++o) {
+      if (o != r) VX_CK(cudaStreamWaitEvent(Rk.stream, ranks[static_cast<size_t>(o)].ar_rs_done[p], 0));
+    }
+    float* dst_a = (next_l < l_end) ? Rk.d_x_mix : Rk.d_h_final;
+    kern::launch_m5_p2p_ag_f16(rs_peers_a, Rk.s_rank, sw, dst_a, n_elems, Rk.stream);
+    if (next_is_moe) {
+      kern::launch_m5_p2p_ag_f16(rs_peers_b, Rk.s_rank, sw, Rk.d_x_sc, n_elems, Rk.stream);
+    }
+    VX_CK(cudaEventRecord(Rk.ar_done[p], Rk.stream));
+  }
+  st_ar_in_use[p] = true;
+  if (!pp_multi) prof_end(prof.allreduce);
+  if (vxp_rec) vxp_rec_end(l, vxp_slot);
+}
+
+void Mistral5Engine::Impl::sp_prefill_rs_moe_buf(int r_beg, int r_end, int l, int R, int stage_id) {
+  const int sw = r_end - r_beg;
+  const bool use_st = pp_multi && stage_id >= 0 && static_cast<size_t>(stage_id) < stages.size();
+  int& st_ar_par = use_st ? stages[static_cast<size_t>(stage_id)]->ar_parity : ar_parity;
+  bool* st_ar_in_use = use_st ? stages[static_cast<size_t>(stage_id)]->ar_buf_in_use : ar_buf_in_use;
+  const int p = st_ar_par;
+  st_ar_par ^= 1;
+  const bool vxp_rec = (!pp_multi && vx_profile_on && vxp.in_step && l >= 0 && l < vxp.max_layers);
+  if (vxp_rec) vxp_rec_beg(l, VxpGpuSlot::ArFfn);
+  if (!pp_multi) prof_begin();
+  const int64_t n_z = static_cast<int64_t>(R) * D_lat;
+  const int64_t n_u = static_cast<int64_t>(R) * D;
+  const int64_t n_tot = n_z + n_u;
+  kern::PeerPtrs8 peers_z{}, peers_u{};
+  for (int r = r_beg; r < r_end; ++r) {
+    RankCtx& Rk = ranks[static_cast<size_t>(r)];
+    VX_CK(cudaSetDevice(Rk.dev));
+    if (st_ar_in_use[p]) {
+      for (int o = r_beg; o < r_end; ++o) {
+        if (o != r) VX_CK(cudaStreamWaitEvent(Rk.stream, ranks[static_cast<size_t>(o)].ar_done[p], 0));
+      }
+    }
+    kern::launch_m5_f32_to_f16(Rk.d_ar_buf, Rk.d_ar_f16[p], n_tot, Rk.stream);
+    peers_z.ptr[Rk.s_rank] = Rk.d_ar_f16[p];
+    peers_u.ptr[Rk.s_rank] = Rk.d_ar_f16[p] + n_z;
+    VX_CK(cudaEventRecord(Rk.ar_ready[p], Rk.stream));
+  }
+  for (int r = r_beg; r < r_end; ++r) {
+    RankCtx& Rk = ranks[static_cast<size_t>(r)];
+    VX_CK(cudaSetDevice(Rk.dev));
+    for (int o = r_beg; o < r_end; ++o) {
+      if (o != r) VX_CK(cudaStreamWaitEvent(Rk.stream, ranks[static_cast<size_t>(o)].ar_ready[p], 0));
+    }
+    // Reduce-Scatter ONLY (no AllGather!): writes each rank's 1/sw row slice of z_routed & u_sh in place!
+    kern::launch_m5_p2p_rs_f16(peers_z, Rk.s_rank, sw, Rk.d_ar_buf, Rk.d_ar_rs_f16[p], n_z, Rk.stream);
+    kern::launch_m5_p2p_rs_f16(peers_u, Rk.s_rank, sw, Rk.d_ar_buf + n_z, Rk.d_ar_rs_f16[p], n_u, Rk.stream);
+    VX_CK(cudaEventRecord(Rk.ar_done[p], Rk.stream));
+  }
+  st_ar_in_use[p] = true;
+  if (!pp_multi) prof_end(prof.allreduce);
+  if (vxp_rec) vxp_rec_end(l, VxpGpuSlot::ArFfn);
+}
+
+void Mistral5Engine::Impl::sp_prefill_local_wide_res_to_next(int r_beg, int r_end, int l, int R, int stage_id) {
+  const int sw = r_end - r_beg;
+  const bool use_st = pp_multi && stage_id >= 0 && static_cast<size_t>(stage_id) < stages.size();
+  int& st_ar_par = use_st ? stages[static_cast<size_t>(stage_id)]->ar_parity : ar_parity;
+  bool* st_ar_in_use = use_st ? stages[static_cast<size_t>(stage_id)]->ar_buf_in_use : ar_buf_in_use;
+  const int p = st_ar_par;
+  st_ar_par ^= 1;
+  const int next_l = l + 1;
+  const int l_end = ranks[static_cast<size_t>(r_beg)].layer_end;
+  const bool next_is_moe =
+      (next_l < l_end) && (ffn_kinds[static_cast<size_t>(next_l)] == model::FfnKind::MoE) &&
+      ranks[static_cast<size_t>(r_beg)].layers[static_cast<size_t>(next_l)].moe.shortcut_moe &&
+      (ranks[static_cast<size_t>(r_beg)].layers[static_cast<size_t>(next_l)].moe.sc_norm != nullptr);
+  if (!pp_multi) prof_begin();
+  const int64_t n_elems = static_cast<int64_t>(R) * D;
+  const size_t slice_elems = static_cast<size_t>(R / sw) * static_cast<size_t>(D);
+  kern::PeerPtrs8 empty_peers{}, rs_peers_a{}, rs_peers_b{};
+  for (int r = r_beg; r < r_end; ++r) {
+    RankCtx& Rk = ranks[static_cast<size_t>(r)];
+    VX_CK(cudaSetDevice(Rk.dev));
+    if (st_ar_in_use[p]) {
+      for (int o = r_beg; o < r_end; ++o) {
+        if (o != r) VX_CK(cudaStreamWaitEvent(Rk.stream, ranks[static_cast<size_t>(o)].ar_done[p], 0));
+      }
+    }
+    rs_peers_a.ptr[Rk.s_rank] = Rk.d_ar_rs_f16[p];
+    rs_peers_b.ptr[Rk.s_rank] = Rk.d_ar_rs_f16[p] + slice_elems;
+    const LayerWeights& lw = Rk.layers[static_cast<size_t>(l)];
+    const WideResWeights& wr = lw.ffn_wr;
+    const float* u_sh = Rk.d_ar_buf + static_cast<size_t>(R) * D_lat;
+    if (next_l < l_end) {
+      const LayerWeights& nlw = Rk.layers[static_cast<size_t>(next_l)];
+      const float* next_anorm = nlw.is_gdp ? nlw.gdp.attn_norm : nlw.mqa.attn_norm;
+      if (next_is_moe) {
+        kern::launch_m5_p2p_rs_wide_res_rmsnorm_f16(
+            false, empty_peers, Rk.s_rank, sw, Rk.d_u_routed, u_sh, Rk.d_streams,
+            wr.ret_w[0], wr.ret_w[1], wr.ret_w[2], wr.write_w[0], wr.write_w[1], wr.write_w[2],
+            nlw.attn_wr.read_w[0], nlw.attn_wr.read_w[1], nlw.attn_wr.read_w[2], next_anorm, Rk.d_x_mix, Rk.d_ar_rs_f16[p],
+            nlw.sc_read_w[0], nlw.sc_read_w[1], nlw.sc_read_w[2], nlw.moe.sc_norm, Rk.d_x_sc, Rk.d_ar_rs_f16[p] + slice_elems,
+            rms_eps, R, D, Rk.stream);
+      } else {
+        kern::launch_m5_p2p_rs_wide_res_rmsnorm_f16(
+            false, empty_peers, Rk.s_rank, sw, Rk.d_u_routed, u_sh, Rk.d_streams,
+            wr.ret_w[0], wr.ret_w[1], wr.ret_w[2], wr.write_w[0], wr.write_w[1], wr.write_w[2],
+            nlw.attn_wr.read_w[0], nlw.attn_wr.read_w[1], nlw.attn_wr.read_w[2], next_anorm, Rk.d_x_mix, Rk.d_ar_rs_f16[p],
+            0.0f, 0.0f, 0.0f, nullptr, nullptr, nullptr, rms_eps, R, D, Rk.stream);
+      }
+    } else {
+      kern::launch_m5_p2p_rs_wide_res_rmsnorm_f16(
+          false, empty_peers, Rk.s_rank, sw, Rk.d_u_routed, u_sh, Rk.d_streams,
+          wr.ret_w[0], wr.ret_w[1], wr.ret_w[2], wr.write_w[0], wr.write_w[1], wr.write_w[2],
+          Rk.readout_w[0], Rk.readout_w[1], Rk.readout_w[2], Rk.output_norm, Rk.d_h_final, Rk.d_ar_rs_f16[p],
+          0.0f, 0.0f, 0.0f, nullptr, nullptr, nullptr, rms_eps, R, D, Rk.stream);
+    }
+    VX_CK(cudaEventRecord(Rk.ar_rs_done[p], Rk.stream));
+  }
+  for (int r = r_beg; r < r_end; ++r) {
+    RankCtx& Rk = ranks[static_cast<size_t>(r)];
+    VX_CK(cudaSetDevice(Rk.dev));
+    for (int o = r_beg; o < r_end; ++o) {
+      if (o != r) VX_CK(cudaStreamWaitEvent(Rk.stream, ranks[static_cast<size_t>(o)].ar_rs_done[p], 0));
+    }
+    float* dst_a = (next_l < l_end) ? Rk.d_x_mix : Rk.d_h_final;
+    kern::launch_m5_p2p_ag_f16(rs_peers_a, Rk.s_rank, sw, dst_a, n_elems, Rk.stream);
+    if (next_is_moe) {
+      kern::launch_m5_p2p_ag_f16(rs_peers_b, Rk.s_rank, sw, Rk.d_x_sc, n_elems, Rk.stream);
+    }
+    VX_CK(cudaEventRecord(Rk.ar_done[p], Rk.stream));
+  }
+  st_ar_in_use[p] = true;
+  if (!pp_multi) prof_end(prof.wide_res);
 }
 
 
@@ -894,8 +1233,8 @@ void Mistral5Engine::Impl::gather_embeddings_to_gpus(const std::vector<int32_t>&
   const bool s1_buf = use_s1_buf && (h_emb_pinned_s1 != nullptr);
   float* emb_host = s1_buf ? h_emb_pinned_s1 : h_emb_pinned;
   // Wait ONLY on ranks that previously read this host buffer!
-  const int sync_beg = s1_buf ? s1_beg() : 0;
-  const int sync_end = (pp_hybrid && !s1_buf) ? s0_end() : tp_end();
+  const int sync_beg = s1_buf ? head_beg() : 0;
+  const int sync_end = s1_buf ? head_end() : ((pp_hybrid || pp_multi) ? s0_end() : tp_end());
   for (int r = sync_beg; r < sync_end; ++r) {
     RankCtx& Rk = ranks[static_cast<size_t>(r)];
     if (Rk.emb_inflight) {
@@ -1134,8 +1473,8 @@ void Mistral5Engine::Impl::merge_global_topk_rows(int R, int K_fetch, int K_out,
                             std::vector<TopKRow>& topk_out, std::vector<int32_t>& argmax_out,
                             bool has_stats) {
   static_assert(sizeof(kern::M5TopKStats) == sizeof(M5TopKShardStats), "M5TopKStats layout mismatch");
-  const int r_beg = s1_beg();
-  const int r_end = tp_end();
+  const int r_beg = head_beg();
+  const int r_end = head_end();
   const int sw = r_end - r_beg;
   const float* vals_ptrs[kMaxWorld] = {};
   const int32_t* ids_ptrs[kMaxWorld] = {};
@@ -1163,10 +1502,14 @@ void Mistral5Engine::Impl::merge_global_topk_rows(int R, int K_fetch, int K_out,
 }
 
 bool Mistral5Engine::Impl::fetch_last_lm_logits_row(int row_idx, std::vector<float>& out_logits) {
+  if (remote_pp_active && !remote_pp_is_head && pp_client) {
+    std::string err;
+    return pp_client->fetch_last_lm_logits_row(row_idx, V, out_logits, &err);
+  }
   if (row_idx < last_logits_r0 || row_idx >= last_logits_r1) return false;
   const int loc_i = row_idx - last_logits_r0;
-  const int r_beg = s1_beg();
-  const int r_end = tp_end();
+  const int r_beg = head_beg();
+  const int r_end = head_end();
   for (int r = r_beg; r < r_end; ++r) {
     const RankCtx& Rk = ranks[static_cast<size_t>(r)];
     if (!Rk.d_logits || !Rk.h_logits_pinned || loc_i < 0 || loc_i >= Rk.logits_rows_cap) return false;
@@ -1208,8 +1551,8 @@ void Mistral5Engine::Impl::run_lm_head(const float* const* h_in_per_rank, int n_
   const int eff_topk = (!want_logits && top_k > 0 && topk_out != nullptr) ? std::min(top_k, kMaxGpuTopK) : 0;
   if (eff_topk > 0) topk_out->resize(static_cast<size_t>(n_rows));
 
-  const int r_beg = s1_beg();
-  const int r_end = tp_end();
+  const int r_beg = head_beg();
+  const int r_end = head_end();
   const bool det = det_mode();
   const int chunk_cap = std::min(ranks[static_cast<size_t>(r_beg)].logits_rows_cap, kLl8MaxRows);
   for (int r0 = 0; r0 < n_rows; r0 += chunk_cap) {
@@ -1233,7 +1576,7 @@ void Mistral5Engine::Impl::run_lm_head(const float* const* h_in_per_rank, int n_
                               static_cast<size_t>(rb) * sizeof(float),
                               cudaMemcpyHostToDevice, Rk.stream));
       }
-      if (prof_on && r == r_beg) prof_begin();
+      if (!pp_multi && prof_on && r == r_beg) prof_begin();
       const float* h_ptr = h_in_per_rank[r] + static_cast<size_t>(r0) * D;
       const uint32_t* mw = any_mask ? Rk.d_mask_words : nullptr;
       const int ms = any_mask ? mask_stride_words : 0;
@@ -1263,7 +1606,7 @@ void Mistral5Engine::Impl::run_lm_head(const float* const* h_in_per_rank, int n_
                                  Rk.stream, mw, ms, want_zsum ? Rk.d_argmax_zsum : nullptr);
         }
       }
-      if (prof_on && r == r_beg) prof_end(prof.lm_head);
+      if (!pp_multi && prof_on && r == r_beg) prof_end(prof.lm_head);
       if (eff_topk > 0) {
         VX_CK(cudaMemcpyAsync(Rk.h_topk_vals, Rk.d_topk_vals,
                               static_cast<size_t>(rb) * static_cast<size_t>(eff_topk) * sizeof(float),
@@ -1322,7 +1665,11 @@ void Mistral5Engine::Impl::run_lm_head(const float* const* h_in_per_rank, int n_
       last_logits_r0 = 0;
       last_logits_r1 = 0;
     }
-    ll8_eager_pending = false;
+    if (pp_multi && !stages.empty()) {
+      stages.back()->ll8_eager_pending = false;
+    } else {
+      ll8_eager_pending = false;
+    }
     if (eff_topk > 0) {
       merge_global_topk_rows(rb, eff_topk, eff_topk, r0, *topk_out, argmax_out, /*has_stats=*/true);
     } else {

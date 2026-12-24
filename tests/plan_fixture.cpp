@@ -31,6 +31,7 @@
 #include "mistral5/mistral5_collective_plan.h"
 #include "mistral5/mistral5_cpu_moe.h"
 #include "mistral5/mistral5_ep_aux.h"
+#include "mistral5/mistral5_pp_plan.h"
 #include "mistral5/mistral5_remote_aux.h"
 #include "mistral5/mistral5_topk_sampler.h"
 #include "mistral5/mistral5_vtq_cublas_plan.h"
@@ -9534,14 +9535,35 @@ int main(int argc, char** argv) {
                            static_cast<double>(std::max<uint64_t>(1, part.bytes_per_gpu[0]));
         const double r21 = static_cast<double>(part.bytes_per_gpu[2]) /
                            static_cast<double>(std::max<uint64_t>(1, part.bytes_per_gpu[1]));
-        check(r20 > 1.85 && r20 < 2.15 && r21 > 1.85 && r21 < 2.15,
-              "PASS 68: 32G worker GPU gets ~2x bytes of each 16G GPU globally");
+        check(r20 > 0.90 && r20 < 1.10 && r21 > 0.90 && r21 < 1.10,
+              "PASS 68: HBM-bandwidth water-filling balances 16G+16G+32G to ~1:1:1 globally when total <= 3*16G");
         for (int l = 0; l < 4; ++l) {
           const double lr = static_cast<double>(per_layer_gpu[l][2]) /
                             static_cast<double>(std::max<uint64_t>(1, per_layer_gpu[l][0]));
-          check(lr > 1.75 && lr < 2.25,
-                "PASS 68: 32G worker GPU also gets ~2x bytes per layer for parallel fan-out");
+          check(lr > 0.85 && lr < 1.15,
+                "PASS 68: HBM-bandwidth water-filling balances per layer to ~1:1:1 for equal-bandwidth parallel fan-out");
         }
+        // Regime B: Overflow above 3*min_budget (42 GiB on 12G+12G+24G -> 12G, 12G, 18G with 0 unfit!)
+        const std::vector<uint64_t> tight_b = {12ULL * GiB, 12ULL * GiB, 24ULL * GiB};
+        std::vector<M5PlacementExpert> big_items;
+        for (int l = 0; l < 4; ++l) {
+          for (int e = 0; e < 21; ++e) {
+            M5PlacementExpert it{};
+            it.layer = l;
+            it.global_exp = e;
+            it.exp_ff = 2048;
+            it.up_bytes = 256ULL << 20;
+            it.dn_bytes = 256ULL << 20;  // 512 MiB pair -> 84 * 0.5 GiB = 42 GiB total
+            big_items.push_back(it);
+          }
+        }
+        const auto part_ov = plan_m5_worker_gpu_partition(big_items, tight_b);
+        check(part_ov.unfit_count == 0 &&
+                  part_ov.bytes_per_gpu[0] <= tight_b[0] &&
+                  part_ov.bytes_per_gpu[1] <= tight_b[1] &&
+                  part_ov.bytes_per_gpu[2] <= tight_b[2] &&
+                  part_ov.bytes_per_gpu[2] > part_ov.bytes_per_gpu[0],
+              "PASS 68: water-filling saturates 12G GPUs cleanly and spills overflow onto 24G GPU with 0 unfit");
       }
 
       // 4. 3-tier global popularity-per-byte placement (Scenario A: 100% 2-server All-VRAM; Scenario B: overflow)
@@ -14126,21 +14148,25 @@ int main(int argc, char** argv) {
                   m5_q8s_hmma_eligible(4, 4608, 5632, false) &&
                   m5_q8s_hmma_eligible(6, 1536, 5632, false) &&
                   m5_q8s_hmma_eligible(16, 384, 5632, false) &&
-                  !m5_q8s_hmma_eligible(17, 5632, 5632, false) &&
+                  m5_q8s_hmma_eligible(32, 5632, 5632, false) &&
+                  !m5_q8s_hmma_eligible(33, 5632, 5632, false) &&
                   !m5_q8s_hmma_eligible(4, 5632, 5632, true) &&
                   !m5_q8s_hmma_eligible(4, 32, 5632, false) &&
                   !m5_q8s_hmma_eligible(4, 5632, 96, false) &&
                   !m5_q8s_hmma_eligible(4, 5632, 192, false),
-              "PASS 74A: m5_q8s_hmma_eligible enforces !det, R in [3..16], M>=64, K>=128, K%128==0");
-        // Flash-422B TP-4 shapes at R=4..7 (gy=1):
+              "PASS 74A: m5_q8s_hmma_eligible enforces !det, R in [3..32], M>=64, K>=128, K%128==0");
+        // Flash-422B TP-4 shapes at R=4..7 (N_TILES=1), R=16 (N_TILES=2, KS<=4), R=32 (N_TILES=4, KS<=2):
         check(m5_q8s_hmma_choose_ks(4, 384, 5632) == 8 &&     // routed_down (48 CTAs, 0 K-syncs)
                   m5_q8s_hmma_choose_ks(4, 1536, 5632) == 8 &&  // routed_up / MQA qkv (192 CTAs, 0 K-syncs)
                   m5_q8s_hmma_choose_ks(4, 4608, 5632) == 4 &&  // GDP qkv_gate (288 CTAs)
                   m5_q8s_hmma_choose_ks(4, 5632, 5632) == 4 &&  // Dense up/down (352 CTAs)
                   m5_q8s_hmma_choose_ks(4, 5632, 1024) == 4 &&  // MQA o_proj / Shared down (352 CTAs)
                   m5_q8s_hmma_choose_ks(4, 5632, 384) == 2 &&   // GDP o_proj K=384 (176 CTAs!)
-                  m5_q8s_hmma_choose_ks(4, 65536, 5632) == 1,   // LM head (1024 CTAs)
-              "PASS 74A: m5_q8s_hmma_choose_ks saturates 80 V100 SMs across all Flash-422B projections");
+                  m5_q8s_hmma_choose_ks(4, 65536, 5632) == 1 && // LM head (1024 CTAs)
+                  m5_q8s_hmma_ntiles(4) == 1 && m5_q8s_hmma_ntiles(16) == 2 && m5_q8s_hmma_ntiles(32) == 4 &&
+                  m5_q8s_hmma_choose_ks(16, 1536, 5632) == 4 && // N_TILES=2 caps KS<=4 (SMEM<=22.5 KB)
+                  m5_q8s_hmma_choose_ks(32, 1536, 5632) == 2,   // N_TILES=4 caps KS<=2 (SMEM<=25.5 KB)
+              "PASS 74A: m5_q8s_hmma_choose_ks saturates 80 V100 SMs across all Mistral 5 projections & N_TILES");
 
         // Verify host model of per-128-tile scaled HMMA dot product on normal + extreme (1e4, 1e-4, zero tile) activations!
         constexpr int kCols = 1536;
@@ -14297,7 +14323,10 @@ int main(int argc, char** argv) {
                   m5_vtq_nm_choose_ks(4096, 64, true, false) == 2 &&
                   m5_vtq_nm_choose_ks(3584, 8, true, false) == 10 &&
                   m5_vtq_nm_choose_ks(3584, 16, true, false) == 5 &&
-                  m5_vtq_nm_choose_ks(3584, 32, true, false) == 2,
+                  m5_vtq_nm_choose_ks(3584, 32, true, false) == 2 &&
+                  m5_vtq_nm_choose_ks(7168, 512, true, false, true) == 8 &&
+                  m5_vtq_nm_choose_ks(7168, 256, true, false, true) == 8 &&
+                  m5_vtq_nm_choose_ks(7168, 128, true, false, true) == 8,
               "PASS 75A: VTQ_NM byte-size guards and NM_QP Split-N KS policy (incl. Wave 6C-2.3 ks=56/48 & HMMA hot/cold) verified");
 
         // 75D: Load-time NM_QP SoA-per-row layout exact 0 B overhead + bit-exact host pack/unpack round-trip
@@ -14516,6 +14545,228 @@ int main(int argc, char** argv) {
       }
 
       std::puts("PASS 75 Mistral 5 Flash Wave 6C-2 Neuron-Major VTQ_NM W_dn layout, WHT linearity & CPU MoE verified");
+    }
+    // PASS 76: Mistral 5 General Topology-Adaptive Multi-Stage Hybrid TP x PP & 2-Node RoCEv2 PP Planner
+    {
+      using namespace vx::mistral5;
+
+      // 76A: Spec parsers (peer, stages, cuts) & error rejection
+      {
+        std::string host;
+        uint16_t port = 0;
+        check(parse_m5_pp_peer_spec("10.254.42.2:19810", &host, &port) && host == "10.254.42.2" && port == 19810,
+              "PASS 76A: parse_m5_pp_peer_spec parses host:port");
+        check(parse_m5_pp_peer_spec("10.254.42.2", &host, &port) && host == "10.254.42.2" && port == kM5PpDefaultPort,
+              "PASS 76A: parse_m5_pp_peer_spec applies default port 19810");
+        check(!parse_m5_pp_peer_spec("10.254.42.2:99999", &host, &port) && !parse_m5_pp_peer_spec("", &host, &port),
+              "PASS 76A: parse_m5_pp_peer_spec rejects invalid port / empty");
+
+        check(resolve_m5_pp_peer_spec("10.254.42.2:19810", std::string("1.2.3.4:19810")) == "10.254.42.2:19810" &&
+                  resolve_m5_pp_peer_spec("off", std::string("10.254.42.2:19810")).empty() &&
+                  resolve_m5_pp_peer_spec("", std::string("10.254.42.2:19810")) == "10.254.42.2:19810" &&
+                  resolve_m5_pp_peer_spec("", std::string("none")).empty(),
+              "PASS 76A: resolve_m5_pp_peer_spec CLI precedence & disable tokens");
+
+        std::vector<std::vector<int>> stg;
+        check(parse_m5_pp_stages_spec("0,5 | 1,2,3,4", stg) && stg.size() == 2 &&
+                  stg[0] == std::vector<int>({0, 5}) && stg[1] == std::vector<int>({1, 2, 3, 4}),
+              "PASS 76A: parse_m5_pp_stages_spec parses hybrid stage spec");
+        check(!parse_m5_pp_stages_spec("0,5|", stg) && !parse_m5_pp_stages_spec("|0", stg) &&
+                  !parse_m5_pp_stages_spec("0,,1", stg) && !parse_m5_pp_stages_spec("0,a", stg),
+              "PASS 76A: parse_m5_pp_stages_spec rejects malformed specs");
+
+        std::vector<int> cuts;
+        check(parse_m5_pp_cuts_spec("10, 30, 42", cuts) && cuts == std::vector<int>({10, 30, 42}),
+              "PASS 76A: parse_m5_pp_cuts_spec parses ascending cuts");
+        check(!parse_m5_pp_cuts_spec("10,10,30", cuts) && !parse_m5_pp_cuts_spec("0,10", cuts) &&
+                  !parse_m5_pp_cuts_spec("30,10", cuts) && !parse_m5_pp_cuts_spec("10,", cuts),
+              "PASS 76A: parse_m5_pp_cuts_spec rejects non-ascending / zero / trailing comma");
+      }
+
+      // 76B: Topology-adaptive stage grouping (epyc-server 6x [TP2 | NV4] + epyc2 3x [TP2-16G | 1x32G] + pure PP-4)
+      constexpr uint64_t kGiB = 1ULL << 30;
+      M5PpNodeTopology n0{};
+      n0.node_id = 0;
+      n0.strict_iommu = false;
+      n0.gpus = {
+          {0, 70, 16 * kGiB, 15500ULL << 20},
+          {1, 70, 16 * kGiB, 15500ULL << 20},
+          {2, 70, 16 * kGiB, 15500ULL << 20},
+          {3, 70, 16 * kGiB, 15500ULL << 20},
+          {4, 70, 16 * kGiB, 15500ULL << 20},
+          {5, 70, 16 * kGiB, 15500ULL << 20},
+      };
+      n0.nvlink_adj.assign(6, std::vector<uint8_t>(6, 0u));
+      n0.p2p_adj.assign(6, std::vector<uint8_t>(6, 1u));
+      for (int i = 1; i <= 4; ++i) {
+        for (int j = 1; j <= 4; ++j) {
+          if (i != j) n0.nvlink_adj[static_cast<size_t>(i)][static_cast<size_t>(j)] = 1u;
+        }
+      }
+
+      const auto loc_hyb = group_m5_node_stages(n0, false, "", false);
+      check(loc_hyb.size() == 2 &&
+                loc_hyb[0].gpu_ids == std::vector<int>({0, 5}) && !loc_hyb[0].has_nvlink && loc_hyb[0].has_p2p &&
+                loc_hyb[1].gpu_ids == std::vector<int>({1, 2, 3, 4}) && loc_hyb[1].has_nvlink && loc_hyb[1].has_p2p,
+            "PASS 76B: 6x epyc-server auto-groups into [TP2-PCIe(0,5) | NVLink4(1,2,3,4)]");
+
+      const auto loc_pure = group_m5_node_stages(n0, true, "", false);
+      check(loc_pure.size() == 6 && loc_pure[0].gpu_ids.size() == 1 && loc_pure[5].gpu_ids.size() == 1,
+            "PASS 76B: pure_pp_1gpu=true creates 6x 1-GPU stages");
+
+      M5PpNodeTopology n1{};
+      n1.node_id = 1;
+      n1.strict_iommu = true;  // epyc2 AMD-Vi strict IOMMU!
+      n1.gpus = {
+          {0, 70, 16 * kGiB, 15500ULL << 20},
+          {1, 70, 16 * kGiB, 15500ULL << 20},
+          {2, 70, 32 * kGiB, 31500ULL << 20},
+      };
+      n1.nvlink_adj.assign(3, std::vector<uint8_t>(3, 0u));
+      n1.p2p_adj.assign(3, std::vector<uint8_t>(3, 1u));
+
+      const auto rem_hyb = group_m5_node_stages(n1, false, "", true);
+      check(rem_hyb.size() == 2 &&
+                rem_hyb[0].gpu_ids == std::vector<int>({0, 1}) && !rem_hyb[0].has_nvlink && !rem_hyb[0].has_p2p &&
+                rem_hyb[1].gpu_ids == std::vector<int>({2}) && rem_hyb[1].min_gpu_total_bytes == 32 * kGiB,
+            "PASS 76B: 3x strict-IOMMU epyc2 auto-groups into [TP2-16G(0,1) zero-P2P | 1x32G(2) tail]");
+
+      // 76C: Exact DP layer cut planner on realistic 40-layer Flash-422B VTQ-NM (~134 GiB GPU weights) across 9x V100 (160 GiB VRAM)!
+      {
+        std::vector<M5PpStageSpec> all_st;
+        for (const auto& s : loc_hyb) all_st.push_back(s);
+        for (const auto& s : rem_hyb) all_st.push_back(s);
+
+        // Build synthetic 40-layer Flash-422B profile: 4 dense layers + 36 ragged MoE layers (~128 GiB weights + 1.5 GiB lm_head)
+        std::vector<M5PpLayerDesc> layers(40);
+        for (int l = 0; l < 40; ++l) {
+          layers[static_cast<size_t>(l)].layer_idx = l;
+          layers[static_cast<size_t>(l)].is_gdp = ((l % 4) != 3);
+          layers[static_cast<size_t>(l)].is_dense = (l < 4);
+          layers[static_cast<size_t>(l)].is_moe = (l >= 4);
+          layers[static_cast<size_t>(l)].sharded_dense_bytes = layers[static_cast<size_t>(l)].is_dense ? (260ULL << 20) : (140ULL << 20);
+          layers[static_cast<size_t>(l)].replicated_dense_bytes = layers[static_cast<size_t>(l)].is_moe ? (32ULL << 20) : (8ULL << 20);
+          layers[static_cast<size_t>(l)].seg_route_bytes = layers[static_cast<size_t>(l)].is_moe ? (12ULL << 20) : 0ULL;
+          // Early MoE layers are more pruned (~2.6 GiB), deeper layers ~3.6 GiB -> total ~114 GiB routed experts
+          layers[static_cast<size_t>(l)].exp_bytes =
+              layers[static_cast<size_t>(l)].is_moe ? ((2650ULL + static_cast<uint64_t>(l - 4) * 30ULL) << 20) : 0ULL;
+        }
+        M5PpPlanParams pp{};
+        pp.n_slots = 2;
+        pp.max_context = 32768;
+        pp.mb_rows = 512;
+        pp.lm_head_bytes = 1560ULL << 20;
+        pp.kv_bytes_per_mqa_tok = 1536ULL;
+        pp.vram_margin_bytes = 350ULL << 20;
+        pp.has_remote_peer = true;
+
+        const M5PpPlanResult plan = plan_m5_pp_layer_cuts(all_st, layers, pp);
+        check(plan.feasible && plan.stages.size() == 4,
+              "PASS 76C: Exact DP solver fits 40-layer Flash-422B 100% All-VRAM across 4 hybrid stages on 9x V100");
+        check(plan.stages[0].layer_beg == 0 && plan.stages[3].layer_end == 40,
+              "PASS 76C: DP layer cuts cover [0, 40) contiguously");
+        for (size_t s = 0; s < plan.stages.size(); ++s) {
+          check(plan.stages[s].layer_end > plan.stages[s].layer_beg,
+                "PASS 76C: every PP stage owns >= 1 layer");
+          if (s + 1 < plan.stages.size()) {
+            check(plan.stages[s].layer_end == plan.stages[s + 1].layer_beg,
+                  "PASS 76C: adjacent PP stages are contiguous");
+          }
+          check(plan.stages[s].est_total_vram_bytes <= plan.stages[s].min_gpu_free_bytes,
+                "PASS 76C: every PP stage fits within min_gpu_free_bytes");
+        }
+        // NVLink4 stage (4x16G = 64 GiB) should get the largest share of layers!
+        const int nv4_layers = plan.stages[1].layer_end - plan.stages[1].layer_beg;
+        const int tp2_layers = plan.stages[0].layer_end - plan.stages[0].layer_beg;
+        check(nv4_layers > tp2_layers,
+              "PASS 76C: NVLink-4 stage receives more layers than TP-2 PCIe stage under bottleneck-min DP");
+
+        // Explicit cuts override check
+        const M5PpPlanResult expl = plan_m5_pp_layer_cuts(all_st, layers, pp, {8, 24, 32});
+        check(expl.feasible && expl.stages[0].layer_end == 8 &&
+                  expl.stages[1].layer_end == 24 && expl.stages[2].layer_end == 32 &&
+                  expl.stages[3].layer_end == 40,
+              "PASS 76C: explicit VX_M5_PP_CUTS override honored verbatim");
+
+        // PASS 76D: Real 52-layer Flash-422B VTQ-NM profile (40 GDP + 12 MQA, 36 MoE + 4 Dense + 12 None, 144.4 GB)
+        // on 9x V100 (6x 16 GiB + 16+16+32 GiB) auto-plans 100% All-VRAM without manual VX_M5_PP_CUTS!
+        std::vector<M5PpLayerDesc> f52(52);
+        const double exp_gb_52[52] = {
+            0.00, 0.00, 0.00, 2.02, 3.25, 3.83, 0.00, 1.47, 3.56, 1.38, 0.00, 2.88, 2.12, 2.73, 0.00,
+            2.54, 2.52, 2.83, 0.00, 4.07, 4.09, 3.76, 0.00, 3.94, 4.02, 4.00, 0.00, 3.69, 3.68, 3.69,
+            4.04, 0.00, 4.04, 4.04, 4.05, 0.00, 4.05, 4.05, 4.05, 0.00, 4.04, 4.05, 4.05, 0.00, 4.05,
+            4.40, 4.40, 0.00, 4.40, 4.40, 0.00, 0.00};
+        for (int l = 0; l < 52; ++l) {
+          auto& d = f52[static_cast<size_t>(l)];
+          d.layer_idx = l;
+          d.is_gdp = !(l == 3 || l == 7 || l == 11 || l == 15 || l == 19 || l == 23 ||
+                       l == 27 || l == 32 || l == 36 || l == 40 || l == 44 || l == 48);
+          d.is_dense = (l == 0 || l == 1 || l == 50 || l == 51);
+          d.is_moe = (exp_gb_52[l] > 0.0);
+          d.exp_bytes = static_cast<uint64_t>(exp_gb_52[l] * 1e9);
+          d.sharded_dense_bytes = d.is_dense ? 468000000ULL : (d.is_moe ? (d.is_gdp ? 287000000ULL : 195000000ULL) : 201000000ULL);
+          d.replicated_dense_bytes = d.is_moe ? 35000000ULL : 4000000ULL;
+          d.seg_route_bytes = d.is_moe ? 15000000ULL : 0ULL;
+        }
+        M5PpPlanParams pp52 = pp;
+        pp52.max_exp_ff = 7168;
+        pp52.is_vtq_nm = true;
+        pp52.kv_bytes_per_mqa_tok = 1280ULL;
+        // Real Linux V100 cudaMemGetInfo() free bytes after context init: ~15,830 MiB (16 GiB) / ~32,150 MiB (32 GiB).
+        std::vector<M5PpStageSpec> all_st52 = all_st;
+        for (auto& st : all_st52) {
+          st.min_gpu_free_bytes = (st.min_gpu_total_bytes >= 30 * kGiB) ? (32150ULL << 20) : (15830ULL << 20);
+        }
+        const M5PpPlanResult plan52 = plan_m5_pp_layer_cuts(all_st52, f52, pp52);
+        check(plan52.feasible && plan52.stages.size() == 4,
+              "PASS 76D: Real 52-layer 144.4 GB Flash-422B VTQ-NM auto-plans 100% All-VRAM on 9x V100");
+        check(plan52.stages[0].layer_beg == 0 && plan52.stages[3].layer_end == 52 &&
+                  plan52.stages[3].layer_beg >= 42 && plan52.stages[3].layer_beg <= 45,
+              "PASS 76D: Real 52-layer DP balances tail stage R1 around L42..L45");
+
+        // PASS 76E: Real 52-layer 144.4 GB Flash-422B VTQ-NM + 4.8 GB mistral5_mtp + speculative verify snapshots
+        // auto-plans 100% All-VRAM on 9x V100 at BOTH (--ctx 32768 --slots 2) AND (--ctx 4096 --slots 8)!
+        {
+          M5PpPlanParams pp52_mtp_32k = pp52;
+          pp52_mtp_32k.mtp_bytes = 4800000000ULL;
+          pp52_mtp_32k.max_ver_rows = 14;  // 2 slots * 7 rows
+          const M5PpPlanResult p_mtp_32k = plan_m5_pp_layer_cuts(all_st52, f52, pp52_mtp_32k);
+          check(p_mtp_32k.feasible && p_mtp_32k.stages.size() == 4,
+                "PASS 76E: Real 52-layer Flash-422B + 4.8 GB MTP fits 100% All-VRAM on 9x V100 at 32K x 2 slots");
+
+          M5PpPlanParams pp52_mtp_4k = pp52_mtp_32k;
+          pp52_mtp_4k.max_context = 4096;
+          pp52_mtp_4k.n_slots = 8;
+          pp52_mtp_4k.max_ver_rows = 32;  // 8 slots * 4 rows (kLl8MaxRows)
+          const M5PpPlanResult p_mtp_4k = plan_m5_pp_layer_cuts(all_st52, f52, pp52_mtp_4k);
+          check(p_mtp_4k.feasible && p_mtp_4k.stages.size() == 4,
+                "PASS 76E: Real 52-layer Flash-422B + 4.8 GB MTP fits 100% All-VRAM on 9x V100 at 4K x 8 slots");
+
+          // PASS 76F: Topology-Adaptive Remote-Head ([N1:TP2-host, N1:1x32G] -> [N0:TP2-p2p, N0:NVLink4])
+          // with 5.05 GB MTP + replicated MTP bytes + Q4S drafter lm_head slack fits 100% All-VRAM on NV4!
+          std::vector<M5PpStageSpec> rh_st52;
+          rh_st52.push_back(all_st52[2]);  // N1:TP2-host
+          rh_st52.push_back(all_st52[3]);  // N1:1x32G
+          rh_st52.push_back(all_st52[0]);  // N0:TP2-p2p
+          rh_st52.push_back(all_st52[1]);  // N0:NVLink4 (owns lm_head + MTP + Q4S!)
+          M5PpPlanParams pp52_rh = pp52_mtp_32k;
+          pp52_rh.mtp_bytes = 5051000000ULL;
+          pp52_rh.mtp_replicated_bytes = 102000000ULL;
+          pp52_rh.max_context = 4096;
+          pp52_rh.n_slots = 2;
+          pp52_rh.max_ver_rows = 14;
+          const M5PpPlanResult p_rh_4k = plan_m5_pp_layer_cuts(rh_st52, f52, pp52_rh);
+          check(p_rh_4k.feasible && p_rh_4k.stages.size() == 4 && p_rh_4k.stages[3].layer_beg >= 35,
+                "PASS 76F: Remote-Head Flash-422B + 5.05 GB MTP + Q4S reserves NV4 cleanly (>=L35, 0 spill)");
+          std::vector<M5PpStageSpec> rh_rev52 = rh_st52;
+          std::swap(rh_rev52[0], rh_rev52[1]);
+          const M5PpPlanResult p_rh_rev = plan_m5_pp_layer_cuts(rh_rev52, f52, pp52_rh);
+          check(!p_rh_rev.feasible || p_rh_4k.decode_sum_ms < p_rh_rev.decode_sum_ms,
+                "PASS 76F: Natural [TP2-host, 1x32G] Remote-Head beats reversed [1x32G, TP2-host] in decode latency");
+        }
+      }
+
+      std::puts("PASS 76 Mistral 5 General Topology-Adaptive Multi-Stage Hybrid TP x PP & 2-Node RoCEv2 PP Planner verified");
     }
     std::puts("ALL_PLAN_FIXTURE_PASS: host ledger, planner, registry, and configuration checks verified");
     return 0;

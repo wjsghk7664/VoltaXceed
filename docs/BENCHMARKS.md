@@ -223,10 +223,10 @@ diff -u /tmp/m5_f1.0.tok /tmp/m5_f0.0.tok
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
 | **`1× V100-16GB` PCIe** (`4.2bpw`) | `S3` Offload (`21.1–23.2%` VRAM + AVX2 `i8` + LFU/LRU + MTP Graph) | `74.81` / `63.31` | **`101.85`** (`Code 78.15`, `E[τ] 2.91`) | **`98.12`** (`Code 66.77`, `E[τ] 3.31`) | **`117.27`** (`Code 90.29`, `E[τ] 3.53`) | **`1,639.4` / `1,542.2` / `1,449.9`** |
 | **`2× V100-16GB` Pure PCIe** (`4.2bpw`) | `TP-EP-2` `S3` (`52.4–55.8%` VRAM + AVX2 `i8` + LFU/LRU + `LL8_BF16`) | `105.93` / `94.92` | **`163.86`** (`Code 144.57`, `E[τ] 2.97`) | **`134.64`** (`Code 119.96`, `E[τ] 3.11`) | **`164.23`** (`Code 155.65`, `E[τ] 3.42`) | **`2,181.7` / `1,969.3` / `1,847.2`** |
-| **`4× V100-16GB` NVLink 2.0** (`4.2bpw`) | `TP-EP-4` (`100%` VRAM, `LL128_BF16`, 1-Graph MTP) | `156.67` / `156.16` | **`263.95`** (`Code 263.95`, `E[τ] 3.01`) | **`215.67`** (`Code 215.31`, `E[τ] 2.98`) | **`305.79`** (`Code 278.74`, `E[τ] 3.49`) | **`5,069.0` / `4,695.6` / `4,412.1`** |
+| **`4× V100-16GB` NVLink 2.0** (`4.2bpw`) | `TP-EP-4` (`100%` VRAM, `LL128_BF16`, 1-Graph MTP `d=3..6`) | `161.67` / `161.11` | **`417.94`** (`KO Code 259.91` · `EN 237.37`, `E[τ] 5.88`) | **`382.25`** (`Code 238.52`, `E[τ] 5.75`) | **`305.79`** (`Code 278.74`, `E[τ] 3.49`) | **`6,464.4` / `6,425.0` / `6,303.1`** *(c4096: `7,313.7` / `6,615.8` / `6,837.0`)* |
 | **`5× V100-16GB` Hybrid** (`5.1bpw`, `1×PCIe+4×NVLink`) | `TP4-NVLink + EP5-Asym` (`100%` VRAM, `LL128_BF16` + 1× Direct-PUSH Aux `112E`) | `152.99` / `152.46` | **`260.94`** (`Code 256.39`, `E[τ] 2.98`) | **`223.02`** (`Code 211.83`, `E[τ] 3.01`) | **`312.96`** (`Code 282.91`, `E[τ] 3.66`) | **`5,031.1` / `4,679.3` / `4,464.4`** |
 | **`6× V100-16GB` Hybrid** (`5.1bpw`, `2×PCIe+4×NVLink`) | `TP4-NVLink + EP6-Asym` (`100%` VRAM, `LL128_BF16` + 2× Direct-PUSH Aux `192E`) | `144.36` / `143.61` | **`267.79`** (`Code 247.55`, `E[τ] 3.04`) | **`216.04`** (`Code 188.34`, `E[τ] 3.02`) | **`302.80`** (`Code 281.01`, `E[τ] 3.64`) | **`5,200.1` / `4,794.9` / `4,567.1`** |
-| **`6× V100-16GB` Hybrid** (`4.2bpw`, `2×PCIe+4×NVLink`) | `TP4-NVLink + EP6-Asym` (`100%` VRAM, `LL128_BF16` + 2× Direct-PUSH Aux `192E`) | — | **`259.96`** (`Code 259.96`, `E[τ] 2.99`) | — | **`301.44`** (`Code 278.97`, `E[τ] 3.48`) | **`5,242.3` / `4,827.3` / `4,602.9`** |
+| **`6× V100-16GB` Hybrid** (`4.2bpw`, `2×PCIe+4×NVLink`) | `TP4-NVLink + EP6-Asym` (`100%` VRAM, `LL128_BF16` + 2× Direct-PUSH Aux `192E`) | — | **`428.74`** (`KO Code 264.31` · `EN 256.44`, `E[τ] 5.84`) | **`378.70`** (`Code 245.38`, `E[τ] 5.46`) | **`301.44`** (`Code 278.97`, `E[τ] 3.48`) | **`5,850.7` / `5,505.6` / `5,315.9`** *(c4096: `5,950.9` / `5,653.9` / `5,331.0`)* |
 
 ##### Multi-Slot & A/B Highlights
 
@@ -243,6 +243,18 @@ diff -u /tmp/m5_f1.0.tok /tmp/m5_f0.0.tok
   - **`4× NVLink 4.2bpw`**:
     - `C=2` Lossless (`code_c16`): **`313.22 / 316.75`** · `C=4` Lossless (`code_c16`): **`396.91 / 388.88`**.
     - `C=4` `VX_ADAPTIVE_RELAX=1`: **`432.99 / 431.77 tok/s`** (`code_c16`, `tok/win=11.38`) and **`445.20 / 445.21 tok/s`** (`+37.5%` vs lossless `323.89`, `tok/win=11.64`) on `prose_c16`.
+- **Silicon-Floor Multi-Slot (`--slots 16`, `C = 1..16`) 1-Graph Fused Batching (`Nano-95B 4.2bpw`, 100% Lossless `T=0.0`, `--no-relax --no-reuse`, `--reps 4` Best-of-3, `100.0%` All-VRAM + `graph=on` + `fused=on`)**:
+  - Flat-row 32-slot verify pool (`-176 MB/GPU` at `--slots 16`), multi-tile `Q8S HMMA` (`N_TILES ∈ {1,2,4}` up to `R=32`), and HMMA LM-head keep all 16 concurrent slots inside a **single 32-row fused CUDA Graph**:
+
+| Topology (`Nano-95B 4.2bpw`, Lossless `T=0.0`) | Domain | `C=1` (`steady`) | `C=4` (`steady / overlap-dec`) | `C=8` (`steady / overlap-dec`) | `C=16` (`steady / overlap-dec`) |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| **`4× V100-16GB` NVLink 2.0** | `structured_c16` | **`417.19`** | **`805.45` / `873.91`** | **`888.01` / `987.47`** | **`1,162.05` / `1,353.09`** |
+| **`4× V100-16GB` NVLink 2.0** | `code_c16` | **`215.37`** | **`440.39` / `455.00`** | **`681.08` / `737.53`** | **`882.06` / `996.91`** |
+| **`4× V100-16GB` NVLink 2.0** | `prose_c16` | **`199.03`** | **`513.34` / `520.80`** | **`761.54` / `795.43`** | **`1,026.96` / `1,125.91`** |
+| **`6× V100-16GB` Hybrid `4+2`** | `structured_c16` | **`420.31`** | **`802.89` / `876.55`** | **`873.43` / `978.45`** | **`1,148.60` / `1,350.41`** |
+| **`6× V100-16GB` Hybrid `4+2`** | `code_c16` | **`216.19`** | **`468.94` / `485.01`** | **`710.50` / `759.89`** | **`922.90` / `1,033.20`** |
+| **`6× V100-16GB` Hybrid `4+2`** | `prose_c16` | **`201.28`** | **`518.80` / `511.46`** | **`767.23` / `811.00`** | **`1,024.14` / `1,139.01`** |
+
 - **Back-to-Back `5×` vs `6×` A/B (Same Host State)**:
   - `6×` RAW (`144.85 tok/s`) matched `5×` (`145.09 tok/s`, `-0.17%`), while `6×` per-round MTP verify latency (`11.76 ms/round`) was faster than `5×` (`11.82 ms/round`).
 
@@ -266,14 +278,14 @@ diff -u /tmp/m5_f1.0.tok /tmp/m5_f0.0.tok
 | **100% Lossless MTP `d=3` (`T=0.7`, `top_k=40`, `top_p=0.95`)** | **`134.64`** (`3.11`) | **`119.96`** (`2.84`) | **`89.75`** (`2.10`) | **`111.50`** (`2.60`) | **`114.61`** (`2.66`) | **`88.44`** (`2.14`) |
 | **Default Relaxed MTP `d=3` (`T=0.0`, `--relax 0.30 --relax-prose 0.10`)** | **`162.51`** (`3.27`) | **`155.65`** (`3.36`) | **`125.43`** (`2.75`) | **`164.23`** (`3.42`) | **`138.22`** (`2.98`) | **`123.83`** (`2.71`) |
 
-**3) `4× V100-16GB NVLink 2.0 [2,3,4,5]` (`4.2bpw`, `100%` All-VRAM `48.17 GB`, `LL128_BF16` + 1-Graph Fused MTP):**
+**3) `4× V100-16GB NVLink 2.0 [2,3,4,5]` (`4.2bpw`, `100%` All-VRAM `48.17 GB`, `LL128_BF16` + 1-Graph Fused Adaptive MTP `d=3..6`, Silicon-Floor Wave 1–3B):**
 
 | Mode | EN Struct | EN Code | EN Prose | KO Struct | KO Code | KO Prose |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **RAW (`--draft 0`, `T=0.0`)** | `156.67` | `156.16` | `156.67` | `156.51` | `155.48` | `156.21` |
-| **100% Lossless MTP `d=3` (`T=0.0`, `--no-relax`)** | **`257.00`** (`2.94`) | **`263.95`** (`3.01`) | **`171.55`** (`1.98`) | **`253.25`** (`2.68`) | **`211.92`** (`2.49`) | **`185.51`** (`2.15`) |
-| **100% Lossless MTP `d=3` (`T=0.7`, `top_k=40`, `top_p=0.95`)** | **`215.67`** (`2.98`) | **`215.31`** (`2.69`) | **`155.21`** (`2.11`) | **`195.05`** (`2.67`) | **`204.68`** (`2.78`) | **`150.02`** (`2.04`) |
-| **Default Relaxed MTP `d=3` (`T=0.0`, `--relax 0.30 --relax-prose 0.10`)** | **`305.79`** (`3.49`) | **`278.74`** (`3.36`) | **`231.99`** (`2.70`) | **`288.25`** (`3.33`) | **`266.30`** (`3.06`) | **`235.76`** (`2.69`) |
+| **RAW (`--draft 0`, `T=0.0`)** | `161.67` | `161.11` | `161.65` | — | — | — |
+| **100% Lossless MTP `d=3..6` (`T=0.0`, `--no-relax`)** | **`417.94`** (`5.88`) | **`237.37`** (`2.55`) | **`178.77`** (`1.96`) | **`403.94`** (`5.71`) | **`259.91`** (`2.81`) | **`189.99`** (`2.09`) |
+| **100% Lossless MTP `d=3..6` (`T=0.7`, `--no-relax`)** | **`382.25`** (`5.75`) | **`238.52`** (`2.84`) | **`181.65`** (`2.08`) | **`378.42`** (`5.24`) | **`232.30`** (`2.90`) | **`162.17`** (`1.91`) |
+| **Historical Relaxed MTP `d=3` (`T=0.0`, `--relax 0.30 --relax-prose 0.10`)** | **`305.79`** (`3.49`) | **`278.74`** (`3.36`) | **`231.99`** (`2.70`) | **`288.25`** (`3.33`) | **`266.30`** (`3.06`) | **`235.76`** (`2.69`) |
 
 **4) `5× V100-16GB Hybrid [0,2,3,4,5]` (`5.1bpw`, `100%` All-VRAM `59.84 GB`, Asymmetric `TP4-NVLink + EP5-Asym` [`ep_aux=4+1`, `112` PCIe aux experts] + `LL128_BF16` + 1-Graph Fused MTP):**
 
@@ -293,12 +305,13 @@ diff -u /tmp/m5_f1.0.tok /tmp/m5_f0.0.tok
 | **100% Lossless MTP `d=3` (`T=0.7`, `top_k=40`, `top_p=0.95`)** | **`216.04`** (`3.02`) | **`188.34`** (`2.49`) | **`152.19`** (`2.09`) | **`210.83`** (`2.84`) | **`209.56`** (`2.84`) | **`158.64`** (`2.15`) |
 | **Default Relaxed MTP `d=3` (`T=0.0`, `--relax 0.30 --relax-prose 0.10`)** | **`302.80`** (`3.64`) | **`281.01`** (`3.40`) | **`230.51`** (`2.80`) | **`290.73`** (`3.42`) | **`261.90`** (`2.98`) | **`232.44`** (`2.74`) |
 
-**6) `6× V100-16GB Hybrid [0,1,2,3,4,5]` (`4.2bpw`, `100%` All-VRAM `48.17 GB`, Asymmetric `TP4-NVLink + EP6-Asym` [`ep_aux=4+2`, `192` PCIe aux experts] + `LL128_BF16` + 1-Graph Fused MTP):**
+**6) `6× V100-16GB Hybrid [0,1,2,3,4,5]` (`4.2bpw`, `100%` All-VRAM `48.17 GB`, Asymmetric `TP4-NVLink + EP6-Asym` [`ep_aux=4+2`, `192` PCIe aux experts] + `LL128_BF16` + 1-Graph Fused Adaptive MTP `d=3..6`, Silicon-Floor Wave 1–3B):**
 
 | Mode | EN Struct | EN Code | EN Prose | KO Struct | KO Code | KO Prose |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **100% Lossless MTP `d=3` (`T=0.0`, `--no-relax`)** | **`251.00`** (`2.89`) | **`259.96`** (`2.99`) | **`173.94`** (`1.98`) | **`256.05`** (`2.80`) | **`252.98`** (`2.64`) | **`196.03`** (`2.20`) |
-| **Default Relaxed MTP `d=3` (`T=0.0`, `--relax 0.30 --relax-prose 0.10`)** | **`301.44`** (`3.48`) | **`278.97`** (`3.36`) | **`234.69`** (`2.72`) | **`288.60`** (`3.43`) | **`270.67`** (`3.06`) | **`232.04`** (`2.69`) |
+| **100% Lossless MTP `d=3..6` (`T=0.0`, `--no-relax --no-think`)** | **`428.74`** (`5.84`) | **`256.44`** (`2.84`) | **`183.90`** (`1.99`) | **`413.86`** (`5.71`) | **`264.31`** (`3.01`) | **`195.83`** (`2.11`) |
+| **100% Lossless MTP `d=3..6` (`T=0.7`, `--no-relax --no-think`)** | **`378.70`** (`5.46`) | **`245.38`** (`2.91`) | **`168.80`** (`2.00`) | **`357.80`** (`5.13`) | **`247.89`** (`2.97`) | **`169.96`** (`1.98`) |
+| **Historical Relaxed MTP `d=3` (`T=0.0`, `--relax 0.30 --relax-prose 0.10`)** | **`301.44`** (`3.48`) | **`278.97`** (`3.36`) | **`234.69`** (`2.72`) | **`288.60`** (`3.43`) | **`270.67`** (`3.06`) | **`232.04`** (`2.69`) |
 
 ```bash
 # Reproduce Mistral 5 (4x V100 NVLink 4.2bpw: exact kernel check, lossless/default decode, and pure prefill)
@@ -322,20 +335,68 @@ for p in p4k.tok p16k.tok p32k.tok; do
 done
 ```
 
-#### C. `NemoChonk-Flash-422B-A24B-Preview` (`VTQ_NM` + `NM_QP`, 2-Server `9× V100` `4+2+3R` `100.0%` All-VRAM, Wave 6C-2.3)
+#### C. `NemoChonk-Flash-422B-A24B-Preview` (`VTQ_NM` + `NM_QP`, 2-Server `9× V100` `4+2+3R` `100.0%` All-VRAM, Silicon-Floor Wave 3B)
 
 - **Configuration & Stock Disclosure**:
   - `VX-NemoChonk-Flash-422B-VTQ-NM-mixed-160g` (`w_dn=vtq-nm`, `100.0%` 2-server All-VRAM `132.90 GB`, `0%` CPU offload), primary `6× V100-SXM2-16GB` (`4× NVLink 2.0 + 2× PCIe Aux`) + remote `3× V100` (`2× 16 GB + 1× 32 GB`, `p2p=off(iommu-strict)`, `40GbE/RoCEv2 RDMA`).
-  - Pure factory stock (`300 W` SXM2 / `250 W` PCIe, `877.5 MHz` HBM2, `<= 1,530 MHz` SM, `ECC DBE = 0`), zero env overrides, `vx serve --no-relax --no-think --no-reuse` (`256t`, Best-of-3, `17/17 OK`, `0` errors).
-- **Pure Prefill (`vx-prefill --bench 4`, Best-of-3 excl. warmup)**:
-  - **`4K`**: **`2,200.1 tok/s`** (`next=2599` `4/4` exact; `4K --decode-check 8` **PASS**, `argmax=2599`, `KL = 1.219e-04`, `0` failures)
-  - **`16K`**: **`2,109.5 tok/s`** (`next=10188` `4/4` exact)
-  - **`32K`**: **`2,002.4 tok/s`** (`next=3339` `4/4` exact)
+  - Pure factory stock (`300 W` SXM2 / `250 W` PCIe, `877.5 MHz` HBM2, `<= 1,530 MHz` SM, `ECC DBE = 0`), zero env overrides, `vx bench --mode default --no-relax --no-think --no-reuse --reps 4` (`256t` `C=1` Best-of-3 excl. warmup; `128t` `C=1/4/8` multi-slot).
+- **Pure Prefill (`vx-prefill --chunk 2048 --reps 4`, Best-of-3 over `#1..#3`)**:
+  - **`4K`**: **`2,615.5 tok/s`** (`+18.9%` vs Wave 6C-2.3 `2,200.1`, `next=2599` `4/4` exact; `4K --decode-check 8` **PASS**, `argmax=2599`, `KL = 4.978e-05`, `0` failures)
+  - **`16K`**: **`2,590.1 tok/s`** (`+22.8%` vs `2,109.5`, `next=10188` `4/4` exact)
+  - **`32K`**: **`2,525.3 tok/s`** (**`+26.1%`** vs `2,002.4`, `next=3339` `4/4` exact)
 
 | Mode (`9× V100`, `100%` All-VRAM, Lossless) | Avg (`tok/s`) | EN Struct | EN Code | EN Prose | EN JSON Free | EN JSON Guided | KO Struct | KO Code | KO Prose | KO JSON Free | KO JSON Guided |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`T = 0.0` (`10` domains)** | **`146.59`** | **`216.14`** (`6.35`) | **`125.61`** (`2.86`) | **`96.81`** (`2.13`) | **`116.29`** (`2.53`) | **`170.99`** (`3.96`) | **`174.34`** (`4.49`) | **`150.38`** (`3.61`) | **`103.42`** (`2.30`) | **`118.95`** (`2.69`) | **`192.94`** (`4.47`) |
-| **`T = 0.7` (`seed=42`, `7` domains)** | **`139.60`** | **`214.91`** (`6.51`) | **`126.77`** (`2.97`) | **`106.95`** (`2.48`) | **`112.60`** (`2.60`) | **`164.93`** (`4.34`) | — | **`139.78`** (`3.51`) | **`111.26`** (`2.49`) | — | — |
+| **`T = 0.0` (`10` domains)** | **`147.69`** | **`220.39`** (`6.48`) | **`122.19`** (`2.71`) | **`91.36`** (`2.06`) | **`115.65`** (`2.59`) | **`170.67`** (`3.94`) | **`180.87`** (`4.64`) | **`150.16`** (`3.64`) | **`110.59`** (`2.28`) | **`118.33`** (`2.74`) | **`196.71`** (`4.47`) |
+| **`T = 0.7` (`10` domains)** | **`138.29`** | **`213.22`** (`6.54`) | **`119.47`** (`2.85`) | **`101.21`** (`2.24`) | **`124.63`** (`3.02`) | **`166.76`** (`3.68`) | **`152.05`** (`3.79`) | **`123.22`** (`3.00`) | **`105.82`** (`2.41`) | **`111.40`** (`2.58`) | **`165.09`** (`3.96`) |
+
+- **Multi-Slot Lossless Batching (`--slots 8 --ctx 4096 --reps 4 --max-tokens 128 --no-relax --no-think --no-reuse`, `T=0.0`, `100%` 2-Server All-VRAM)**:
+
+| `Flash-422B` Domain (`9× V100` `4+2+3R`) | `C=1` (`steady`) | `C=4` (`steady / overlap-dec`) | `C=8` (`steady / overlap-dec`) |
+| :--- | ---: | ---: | ---: |
+| `structured_c16` | **`213.48`** | **`233.38` / `233.80`** | **`298.28` / `318.97`** |
+| `code_c16` | **`109.85`** | **`178.88` / `177.22`** | **`245.90` / `262.57`** |
+| `prose_c16` | **`94.12`** | **`205.66` / `196.20`** | **`285.03` / `294.83`** |
+
+#### D. `NemoChonk-Flash-422B-A24B-Preview` — 2-Node `9× V100` Multi-Stage Hybrid `TP × PP` + Native `mistral5_mtp` over `40GbE/RoCEv2` (`--pp-peer`, `100.0%` All-VRAM)
+
+- **Configuration & Stock Disclosure**:
+  - `VX-NemoChonk-Flash-422B-VTQ-NM-mixed-160g` (`52` layers: `40 GDP + 12 MQA/DSA`, `36 MoE + 4 Dense + 12 None`, `144.40 GB`) + `VX-NemoChonk-Flash-422B-MTP-VTQ-mixed-160g.gguf` (`5.05 GB`), primary `6× V100-SXM2-16GB` + remote `3× V100` (`2× 16 GB + 1× 32 GB`, `strict_iommu=1`) over `40GbE/RoCEv2 RDMA`.
+  - Pure factory stock (`300 W` SXM2 / `250 W` PCIe, `877.5 MHz` HBM2, `<= 1,530 MHz` SM, `ECC DBE = 0`), **zero env overrides**, strict lossless `--no-relax --no-think --no-reuse` (Best-of-3 excl. warmup).
+  - **Topology-Adaptive Pipeline Direction (`Remote-Head → Local-NV4-Tail`, default `VX_M5_PP_REMOTE_HEAD=auto`)**: Exact DP solver automatically selects `[S0(N1:TP2host, L0-15) → S1(N1:TP1-32G, L16-25) || S2(N0:TP2p2p, L26-34) → S3(N0:TP4nv, L35-51)]` (`100.0%` All-VRAM on all 9 GPUs, `graph=pp-stage+mtp` on all 4 stages, `q4h=1` private Q4S drafter `lm_head`, 1-Graph fused local MTP `d=3..6` on `NVLink4`, zero-RTT piggybacked commit).
+  - **Lossless Parity Gates**: Default `T=0.0` `EN Struct` **`256/256` bit-exact** vs `--draft 0` (`54.21 → 137.90 tok/s`, **`2.54×`**); `--mode exact` `EN Code` **`64/64` bit-exact** vs `--draft 0`; 1-node `Nano-95B` Pure `PP-4` (`--mode exact`) & Hybrid `6× [TP2→NV4]` **`128/128` bit-exact** (`code 207.79` / `struct 230.07` `T=0.0`, `code 257.08` `T=0.7`).
+- **Pure Prefill (`vx-prefill prefill --pp-peer 10.254.42.2:19810 --stages 0,1,2,3,4,5 --ctx 32768 --slots 2 --bench 3 --decode-check 8`, Best-of-3, `100.0%` All-VRAM)**:
+  - **Default `Remote-Head` (`auto`, `L0-14/L15-24 || L25-33/L34-51`)**: **`4K` `2,627.1`** / **`16K` `3,252.0`** / **`32K` `3,315.8 tok/s`** (`+31.3%` vs `RemoteAux 2,525.3`, `--decode-check 8` **PASS**, `argmax_pf=2599 == argmax_dec=2599`, `KL = 2.868e-04`, `0` failures).
+  - **Opt-In `Local-Head` (`VX_M5_PP_REMOTE_HEAD=0`, `L0-13/L14-33 || L34-43/L44-51`)**: **`4K` `2,872.1`** (`+9.8%`) / **`16K` `3,768.9`** (**`+45.5%`**) / **`32K` `3,892.7 tok/s`** (**`+54.1%`** vs `RemoteAux 2,525.3`; `cuts=14,34,43` `3,895.4 tok/s`, `--decode-check 8` **PASS**, `KL = 5.491e-05`, `0` failures).
+- **10-Domain Bilingual Lossless Decode (`--slots 2 --ctx 4096 --reps 4 --max-tokens 256 --no-relax --no-think --no-reuse`, `100.0%` All-VRAM, Zero Env Overrides, `peak tok/s (E[τ])`)**:
+
+| Mode (`9× V100` `2-Node PP + MTP`, `100%` All-VRAM) | Avg (`tok/s` · `E[τ]`) | EN Struct | EN Code | EN Prose | EN JSON Free | EN JSON Guided | KO Struct | KO Code | KO Prose | KO JSON Free | KO JSON Guided |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **RAW (`--draft 0`, `T = 0.0`, `L0-14/15-24/25-33/34-51`)** | — (`1.00`) | `54.21` | `53.92` | — | — | — | — | — | — | — | — |
+| **Lossless MTP `d=3..6` (`T = 0.0`, `10` domains)** | **`88.79`** (`3.52`) | **`137.90`** (`6.51`) | **`73.88`** (`2.87`) | **`61.47`** (`2.19`) | **`70.13`** (`2.66`) | **`98.59`** (`4.04`) | **`105.70`** (`4.44`) | **`90.06`** (`3.21`) | **`62.76`** (`2.36`) | **`72.49`** (`2.66`) | **`114.92`** (`4.24`) |
+| **Lossless MTP `d=3..6` (`T = 0.7`, `10` domains)** | **`88.45`** (`3.53`) | **`136.03`** (`6.51`) | **`75.73`** (`2.90`) | **`65.84`** (`2.42`) | **`70.31`** (`2.62`) | **`95.15`** (`3.98`) | **`104.51`** (`4.22`) | **`98.29`** (`3.48`) | **`57.86`** (`2.21`) | **`76.93`** (`2.84`) | **`103.81`** (`4.17`) |
+
+- **Multi-Slot Lossless PP + MTP Batching (`--slots 8 --ctx 4096 --reps 4 --max-tokens 128 --no-relax --no-think --no-reuse`, `T=0.0`, `100.0%` All-VRAM, `graph=pp-stage+mtp`)**:
+
+| `Flash-422B` Domain (`9× V100` `2-Node PP + MTP`) | `C=1` (`steady`, `min TTFT`) | `C=4` (`steady / overlap-dec`, `tok/win`) | `C=8` (`steady / overlap-dec`, `tok/win`) |
+| :--- | ---: | ---: | ---: |
+| `structured_c16` | **`132.50`** (`177 ms`) | **`161.09` / `164.20`** (`11.73`) | **`196.26` / `214.09`** (`14.56`) |
+| `code_c16` | **`60.57`** (`211 ms`) | **`105.92` / `116.59`** (`8.44`) | **`141.58` / `160.92`** (`11.64`) |
+| `prose_c16` | **`45.47`** (`179 ms`) | **`120.91` / `110.17`** (`8.35`) | **`156.40` / `163.96`** (`13.30`) |
+
+- *Topology Selection Rule*: Use **`4+2+3R RemoteAux` (`--remote-aux`)** for peak interactive decode (`147.69 avg / 220.39 peak tok/s` `C=1`, `298–319 tok/s` `C=8`); use **`2-Node RoCEv2 PP + MTP` (`--pp-peer`)** for long-context prefill-heavy workloads (`3,315.8 tok/s` auto `Remote-Head` or `3,892.7 tok/s` with `VX_M5_PP_REMOTE_HEAD=0` at `32K`) while retaining lossless MTP decode (`88.79 avg / 137.90 peak tok/s` `C=1`, `196–214 tok/s` `C=8`).
+
+```bash
+# Reproduce Flash-422B 2-Node RoCEv2 PP (9x V100, 100% All-VRAM, zero env overrides)
+# 1. Start tail PP worker on remote node (3 GPUs on 40GbE/RoCEv2):
+./build-volta/vx m5-pp-worker /path/to/VX-NemoChonk-Flash-422B-VTQ-mixed-160g-00001-of-00008.gguf \
+  --listen 10.254.42.2:19810 --gpus 0,1,2
+
+# 2. Run TTFT-separated pure prefill + exactness gate on primary node (6 GPUs):
+./build-volta/vx-prefill prefill /path/to/VX-NemoChonk-Flash-422B-VTQ-mixed-160g-00001-of-00008.gguf \
+  --pp-peer 10.254.42.2:19810 --stages 0,1,2,3,4,5 --ctx 32768 --slots 2 \
+  --prompts p4k.tok,p16k.tok,p32k.tok --bench 3 --decode-check 8
+```
 
 ### 2.6 `DeepSeek-V4.1-Flash` (`1214`, Multi-Tier `VTQ-Opt265`, Active `3.156 bpw`) Verified Pure-Stock Volta `sm_70` Benchmarks
 

@@ -16,7 +16,7 @@
 - **Kernels & Offload**: Native **[VTQ 1.0](https://github.com/wjsghk7664/VTQ)** Direct-`HMMA.884` Tensor Core kernels and automatic 3-tier `VRAM ↔ Pinned RAM ↔ SSD` offloading.
 - **Speculation & Serving**: Speculative decoding (`DFlash2-B16` / `DMTP` / Native `MTP`), prompt-aware `--lang-guard`, and an OpenAI/Anthropic/Ollama-compatible HTTP server.
 
-**Jump to:** [Quick Start](#quick-start) · [1,000+ tok/s Showcase](#volta-sm_70-showcase-100226-toks-on-tesla-v100) · [Benchmarks](#standard-pure-factory-stock-benchmarks) · [Setup Cheat-Sheet](#optimal-setup-cheat-sheet-sm_70-v100) · [What's New](#whats-new-in-v044) · [Docs](#documentation-map)
+**Jump to:** [Quick Start](#quick-start) · [1,000+ tok/s Showcase](#volta-sm_70-showcase-100226-toks-on-tesla-v100) · [Benchmarks](#standard-pure-factory-stock-benchmarks) · [Setup Cheat-Sheet](#optimal-setup-cheat-sheet-sm_70-v100) · [What's New](#whats-new-in-v045) · [Docs](#documentation-map)
 
 ---
 
@@ -117,7 +117,7 @@ VoltaXceed is intentionally specialized for Volta (`sm_70`) rather than a genera
 - **Platform**: Linux `x86_64` (`AVX2`), **CUDA 12.8 / 12.9** *(CUDA 13.x dropped `sm_70`)*, and NVIDIA proprietary driver **`< R590`** *(`nvidia-open` does not support Volta)*.
 - **Supported Architectures**:
   - **`qwen4exp`**: `Qwen4-35B-A3B` (`40L / 256E`) and `Qwen3.8-Flash-Next` (`48L / 512E`) across **44 weight formats** (`1.5–16 bpw`: `VTQ_T2..T5`, `FITQ-128`, `NL3`/`NL4`, standard GGUF `IQ3_*..Q8_0/BF16`).
-  - **`mistral5`**: `NemoChonk-Nano-95B-A7B-Preview` (`40L`) and `NemoChonk-Flash-422B-A24B-Preview` (`52L`: `40× GDP + 12× Sparse MQA/DSA`, `512E` ragged `pad128` `VTQ` / Neuron-Major `VTQ_NM`, Tekken v15, `mistral5_mtp`, 2-server RoCEv2 RDMA `vx m5-aux-worker`).
+  - **`mistral5`**: `NemoChonk-Nano-95B-A7B-Preview` (`40L`) and `NemoChonk-Flash-422B-A24B-Preview` (`52L`: `40× GDP + 12× Sparse MQA/DSA`, `512E` ragged `pad128` `VTQ` / Neuron-Major `VTQ_NM`, Tekken v15, `mistral5_mtp`, 2-server RoCEv2 RDMA `vx m5-aux-worker` & `vx m5-pp-worker`).
   - **`deepseek_v41`**: `DeepSeek-V4.1-Flash` (`40L / 384E`, CSA2, `Engram` RAM sidecar, Multi-Tier `VTQ` `Opt265`, `DSpark-3L` + `TreeSpark`, 2-server RoCEv2 RDMA `vx ds41-aux-worker` & `vx ds41-pp-worker`).
 - **CI & Reproducibility**:
   - GitHub Actions verifies host builds (`-DVX_CUDA=OFF`, `CTest 12/12`), ASan+UBSan, and `sm_70` CUDA 12.9 compile checks (`-DVX_WERROR=ON`).
@@ -125,22 +125,26 @@ VoltaXceed is intentionally specialized for Volta (`sm_70`) rather than a genera
 
 ---
 
-## What's New in `v0.4.4`
+## What's New in `v0.4.5`
 
-- **Default-ON 1-Pass FP16 Tensor-Core S4 Prefill (`pf_hi`)**:
-  - `pf_hi` (`hilo = false`, `KL_mean = 9.87e-3`) is now **ON by default in `--mode default`** across `vx serve`, `vx bench`, `vx chat`, and `vx-prefill`.
-  - Unlocks full-speed Volta Tensor Core dense + routed MoE prefill out of the box without needing `--opt-in pf_hi`.
-  - Strict modes (`--mode exact`, `--mode lossless`, `--mode reproducible`, `--check-invariance`) keep exact 2-pass `HiLo` prefill.
-  - Explicit opt-outs (`--disable pf_hi`, `VX_PF_HILO=1`, `VX_PF_HI=0`) also enforce 2-pass `HiLo` prefill.
-- **Standard `llama.cpp` GGUF Routed MoE cuBLAS Prefill & 120B `w_cache` Fix**:
-  - Extended 4-stream LPT `cublasGemmBatchedEx` MoE prefill (`pipe_gu`, `overlap_dn`, `pingpong`) beyond `VTQ`/`FITQ` to all canonical row-major standard GGUF formats.
-  - Covers `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `Q5_1`, `Q5_0`, `Q4_1`, `Q4_0`, `IQ4_XS`, `IQ4_NL`, `F16`, `BF16`, etc.
-  - Added dedicated warp-coalesced multi-expert dequantizers (`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_XS`/`Q8_0`/`Q5_1`) and dense `Q5_1`/`Q4_1` cuBLAS support.
-  - Accelerates standard `120B` GGUFs (`Q5_K+Q5_1`, `Q6_K+Q8_0`) on `4× V100-32GB NVLink`.
-  - Raised `w_cache` row cap (`8192 → 16384`) so `120B` `hc_attn.up` / `hc_ffn.up` (`10240 × 320`) cache cleanly in FP16 ([CHANGELOG.md](CHANGELOG.md)).
+- **Mistral 5 General Topology-Adaptive Multi-Stage Hybrid `TP × PP` & 2-Node `40GbE RoCEv2 PP` + Native `mistral5_mtp` (`--pp-peer`, `vx m5-pp-worker`)**:
+  - Auto-groups NVLink cliques, PCIe P2P / strict-IOMMU boundaries, and heterogeneous VRAM tiers across 1-node pure `PP-N`, 1-node hybrid `TP × PP`, and 2-node `40GbE/RoCEv2` clusters with an exact DP layer-cut planner, per-stage CUDA Graphs (`graph=pp-stage+mtp`), `q4h=1` private Q4S drafter `lm_head`, and zero-RTT piggybacked commits.
+  - **Topology-Adaptive Pipeline Direction (`Remote-Head → Local-NV4-Tail`, `VX_M5_PP_REMOTE_HEAD=auto`)**: Places `lm_head` (`V/4`) + 1-Graph fused `mistral5_mtp` (`d=3..6`) locally on the higher-bandwidth `4× NVLink4` node. On `9× V100` `NemoChonk-Flash-422B` (`100.0%` All-VRAM, zero env overrides, strict lossless): **`88.79 tok/s`** `T=0.0` / **`88.45 tok/s`** `T=0.7` 10-domain avg (peak **`137.90 tok/s`**, `256/256` bit-exact vs `RAW 54.21`), **`C=8` `196.26 / 214.09` overlap-dec**, and **`3,315.8 tok/s`** `32K` pure prefill (**`3,892.7 tok/s`** with `VX_M5_PP_REMOTE_HEAD=0`).
+- **Mistral 5 Silicon-Floor Campaign (Waves 1A–3B)**:
+  - Sorted-bucket & ragged banded `StridedBatched` cuBLAS MoE, Sequence-Parallel MoE, Volta `HMMA.884` LM-head (`N_TILES ∈ {1,2,4}`), multi-tile `Q8S HMMA` (`R <= 32`), and flat-row 32-slot verify pools (`-176 MB/GPU`).
+  - **`Nano-95B 4.2bpw`** (`4× V100` NVLink2): **`7,313.7 / 6,615.8 / 6,837.0 tok/s`** `4K/16K/32K` prefill (`chunk=4096`), **`417.94 tok/s`** `C=1` (`6×` **`428.74`**), and **`1,162.05 / 1,353.09 tok/s`** `C=16` 1-Graph lossless.
+  - **`Flash-422B VTQ_NM`** (`9× V100` `4+2+3R` `100%` All-VRAM): **`2,615.5 / 2,590.1 / 2,525.3 tok/s`** prefill, **`147.69 avg / 220.39 peak tok/s`** `T=0.0`, **`138.29 tok/s`** `T=0.7`, and **`298.28 / 318.97 tok/s`** `C=8`.
+- **DeepSeek-V4.1-Flash 2-Node RoCEv2 PP (`3,894.7 tok/s` `32K` Prefill) & Volta `sm_70` Hyper-Absorption**:
+  - `9× V100` `DeepSeek-V4.1-Flash` 2-Node PP reaches `100%` All-VRAM (`0%` CPU offload), **`2,204.8 / 3,465.7 / 3,894.7 tok/s`** `4K/16K/32K` prefill, and **`123.83 tok/s`** `T=0.0` lossless (`DSpark` + `TreeSpark`).
+  - Added symmetric `LL16`, topology-adaptive `VX_DECODE_DCP`, `2D` KV block tables, OOM fault isolation + `DFlash2` eager fallback, `148` public `VX_*` env vars, and `vx plan` topology advisor ([CHANGELOG.md](CHANGELOG.md)).
 
 <details>
-<summary><b>Previous Release Highlights (<code>v0.4.3</code> · <code>v0.4.2</code> · <code>v0.4.1</code> · <code>v0.4.0</code> · <code>v0.3.9</code> · <code>v0.3.8</code> · <code>v0.3.7</code> · <code>v0.3.6</code> · <code>v0.3.5</code>)</b></summary>
+<summary><b>Previous Release Highlights (<code>v0.4.4</code> · <code>v0.4.3</code> · <code>v0.4.2</code> · <code>v0.4.1</code> · <code>v0.4.0</code> · <code>v0.3.9</code> · <code>v0.3.8</code> · <code>v0.3.7</code> · <code>v0.3.6</code> · <code>v0.3.5</code>)</b></summary>
+
+### `v0.4.4` — Default-ON `pf_hi` Prefill & Standard `llama.cpp` GGUF cuBLAS MoE
+
+- Enabled 1-pass FP16 Tensor-Core S4 prefill (`pf_hi`, `KL_mean = 9.87e-3`) by default in `--mode default` while preserving 2-pass `HiLo` in strict modes (`exact`/`lossless`/`reproducible`).
+- Extended 4-stream LPT `cublasGemmBatchedEx` MoE prefill to all standard row-major GGUF formats (`Q4_K`..`Q8_0`/`IQ4_XS`/`F16`/`BF16`) and raised `120B` `w_cache` row cap (`8192 → 16384`).
 
 ### `v0.4.3` — `4× V100-32GB NVLink` `VX_PF_TPEP_CUBLAS=1` Prefill Hotfix
 
@@ -256,10 +260,10 @@ Directly measured on stock `V100-SXM2-16GB` (`300 W` TDP, `877.5 MHz` HBM2, `ECC
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
 | **`1× V100-16GB`** (`4.2bpw`) | `S3` (`21.1–23.2%` VRAM + AVX2 `i8` + MTP Graph) | `74.81` | **`101.85`** (`78.15`, `2.91`) | **`98.12`** (`66.77`) | **`117.27`** (`90.29`) | **`1,639.4` / `1,542.2` / `1,449.9`** |
 | **`2× V100-16GB`** (`4.2bpw`, PCIe) | `TP-EP-2` `S3` (`52.4–55.8%` VRAM + `LL8_BF16`) | `105.93` | **`163.86`** (`144.57`, `2.97`) | **`134.64`** (`119.96`) | **`164.23`** (`155.65`) | **`2,181.7` / `1,969.3` / `1,847.2`** |
-| **`4× V100-16GB`** (`4.2bpw`, NVL2) | `TP-EP-4` (`100%` VRAM, `LL128_BF16`) | `156.67` | **`263.95`** (`263.95`, `3.01`) | **`215.67`** (`215.31`) | **`305.79`** (`278.74`) | **`5,069.0` / `4,695.6` / `4,412.1`** |
+| **`4× V100-16GB`** (`4.2bpw`, NVL2) | `TP-EP-4` (`100%` VRAM, `LL128_BF16`) | `161.67` | **`417.94`** (`KO Code 259.91` · `EN 237.37`, `5.88`) | **`382.25`** (`238.52`) | **`305.79`** (`278.74`) | **`6,464.4` / `6,425.0` / `6,303.1`** *(c4096: `7,313.7` / `6,615.8` / `6,837.0`)* |
 | **`5× Hybrid`** (`5.1bpw`, `1+4`) | `TP4-NVL + EP5-Asym` (`100%` VRAM, `112E` aux) | `152.99` | **`260.94`** (`256.39`, `2.98`) | **`223.02`** (`211.83`) | **`312.96`** (`282.91`) | **`5,031.1` / `4,679.3` / `4,464.4`** |
 | **`6× Hybrid`** (`5.1bpw`, `2+4`) | `TP4-NVL + EP6-Asym` (`100%` VRAM, `192E` aux) | `144.36` | **`267.79`** (`247.55`, `3.04`) | **`216.04`** (`188.34`) | **`302.80`** (`281.01`) | **`5,200.1` / `4,794.9` / `4,567.1`** |
-| **`6× Hybrid`** (`4.2bpw`, `2+4`) | `TP4-NVL + EP6-Asym` (`100%` VRAM, `192E` aux) | — | **`259.96`** (`259.96`, `2.99`) | — | **`301.44`** (`278.97`) | **`5,242.3` / `4,827.3` / `4,602.9`** |
+| **`6× Hybrid`** (`4.2bpw`, `2+4`) | `TP4-NVL + EP6-Asym` (`100%` VRAM, `192E` aux) | — | **`428.74`** (`KO Code 264.31` · `EN 256.44`, `5.84`) | **`378.70`** (`245.38`) | **`301.44`** (`278.97`) | **`5,850.7` / `5,505.6` / `5,315.9`** *(c4096: `5,950.9` / `5,653.9` / `5,331.0`)* |
 
 ### 3. Frontier 2-Server `9× Tesla V100` Pure-Stock Summary (`Mistral 5 Flash 422B` & `DeepSeek-V4.1-Flash`)
 
@@ -267,7 +271,8 @@ Directly measured at 100% pure factory stock (`6× V100-SXM2-16GB` primary + `2�
 
 | Frontier Model | Topology & Residency | **Lossless `T=0.0`** (`10-Dom Avg` · `Peak`) | **Lossless `T=0.7`** (`Avg` · `Peak`) | **Pure Prefill `4K / 16K / 32K`** (`tok/s`) |
 | :--- | :--- | ---: | ---: | ---: |
-| **`NemoChonk-Flash-422B`** (`VTQ_NM` + `NM_QP`) | `9× V100` (`4+2+3R` RoCEv2 RDMA, **`100%` All-VRAM**) | **`146.59`** (`216.14` EN Struct · `192.94` KO Guided) | **`139.60`** (`7`-dom · `214.91`) | **`2,200.1` / `2,109.5` / `2,002.4`** |
+| **`NemoChonk-Flash-422B`** (`VTQ_NM` + `NM_QP`) | `9× V100` (`4+2+3R` RoCEv2 RDMA, **`100%` All-VRAM**) | **`147.69`** (`220.39` EN Struct · `196.71` KO Guided) | **`138.29`** (`10`-dom · `213.22`) | **`2,615.5` / `2,590.1` / `2,525.3`** |
+| **`NemoChonk-Flash-422B`** (`VTQ_NM` + `NM_QP`) | `9× V100` (`2-Node RoCEv2 PP + MTP`, **`100%` All-VRAM**) | **`88.79`** (`137.90` EN Struct · `114.92` KO Guided; `C=8`: `214.09` overlap-dec) | **`88.45`** (`10`-dom · `136.03`) | **`2,627.1` / `3,252.0` / `3,315.8`** *(Local-Head: `2,872.1` / `3,768.9` / `3,892.7`)* |
 | **`DeepSeek-V4.1-Flash`** (`VTQ-Opt265`) | `9× V100` (`4+2+3R` RoCEv2 RemoteAux, `72.4%` VRAM) | **`143.83`** (`173.41` EN Code · `170.35` EN Struct) | **`140.41`** (`10`-dom · `168.95`) | **`1,021.9` / `1,360.0` / `1,415.7`** |
 | **`DeepSeek-V4.1-Flash`** (`VTQ-Opt265`) | `9× V100` (`2-Node RoCEv2 PP`, **`100%` All-VRAM**) | **`123.83`** (`143.61` KO JSON · `138.73` EN Code) | **`105.41`** (`7`-dom · `122.99`) | **`2,204.8` / `3,465.7` / `3,894.7`** |
 
@@ -313,9 +318,9 @@ Matching codec (`VTQ` vs `FITQ`), parallelism, and drafter to your V100 rig yiel
 | **[benchmarks/prompts/README.md](benchmarks/prompts/README.md)** | Committed `.tok` / `.json` benchmark prompt suites, `SHA256SUMS.txt`, and `gen_long_ctx.py` |
 | **[docs/MODELS.md](docs/MODELS.md)** | Complete Qwen4, Flash-Next, and Mistral 5 model/drafter catalog, 3-tier regimes, and `vx fetch-mtp` |
 | **[docs/PRECISION_MODES.md](docs/PRECISION_MODES.md)** | `--mode default\|reproducible\|exact\|lossless\|fast`, strict vs relax rules, and `sm_70` KL disclosures |
-| **[docs/CLI_AND_ENV.md](docs/CLI_AND_ENV.md)** | Detailed build guide, CLI reference, HTTP loopback security, and all 141 public `VX_*` env vars |
+| **[docs/CLI_AND_ENV.md](docs/CLI_AND_ENV.md)** | Detailed build guide, CLI reference, HTTP loopback security, and all 148 public `VX_*` env vars |
 | **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Internal engine design, 3-tier moving market, Volta `sm_70` kernels, and codebase roadmap |
-| **[CHANGELOG.md](CHANGELOG.md)** · **[SECURITY.md](SECURITY.md)** · **[CONTRIBUTING.md](CONTRIBUTING.md)** | Release history (`v0.4.4`), security policy, and contributor guidelines |
+| **[CHANGELOG.md](CHANGELOG.md)** · **[SECURITY.md](SECURITY.md)** · **[CONTRIBUTING.md](CONTRIBUTING.md)** | Release history (`v0.4.5`), security policy, and contributor guidelines |
 
 ---
 

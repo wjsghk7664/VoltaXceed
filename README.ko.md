@@ -16,7 +16,7 @@
 - **커널 · 오프로드**: 네이티브 **[VTQ 1.0](https://github.com/wjsghk7664/VTQ)** Direct-`HMMA.884` 텐서 코어 커널 및 자동 3계층(`VRAM ↔ 고정 RAM ↔ SSD`) 오프로딩.
 - **투기 · 서빙**: 투기적 디코딩(`DFlash2-B16` / `DMTP` / 네이티브 `MTP`), 프롬프트 인지형 `--lang-guard`, OpenAI·Anthropic·Ollama 호환 HTTP 서버.
 
-**빠른 이동:** [빠른 시작](#빠른-시작) · [1,000+ tok/s 쇼케이스](#volta-sm_70-쇼케이스-tesla-v100-100226-toks) · [순정 벤치마크](#표준-100-공장-순정-실측-벤치마크) · [최적 조합표](#실사용-최적-추론-조합-요약-sm_70-v100) · [v0.4.4 신기능](#v044-주요-변경-사항) · [상세 문서](#상세-문서-안내)
+**빠른 이동:** [빠른 시작](#빠른-시작) · [1,000+ tok/s 쇼케이스](#volta-sm_70-쇼케이스-tesla-v100-100226-toks) · [순정 벤치마크](#표준-100-공장-순정-실측-벤치마크) · [최적 조합표](#실사용-최적-추론-조합-요약-sm_70-v100) · [v0.4.5 신기능](#v045-주요-변경-사항) · [상세 문서](#상세-문서-안내)
 
 ---
 
@@ -117,7 +117,7 @@ VoltaXceed는 범용 추론 프레임워크가 아니라 V100(`sm_70`)에 의도
 - **플랫폼**: Linux `x86_64` (`AVX2`), **CUDA 12.8 / 12.9** *(CUDA 13.x에서 `sm_70` 제거)*, NVIDIA 독점 드라이버 **`< R590`** *(`nvidia-open`은 Volta 미지원)*.
 - **지원 모델 아키텍처**:
   - **`qwen4exp`**: `Qwen4-35B-A3B` (`40L / 256E`), `Qwen3.8-Flash-Next` (`48L / 512E`) — 전 **44종** 가중치 형식(`1.5–16 bpw`: `VTQ_T2..T5`, `FITQ-128`, `NL3`/`NL4`, 표준 GGUF `IQ3_*..Q8_0/BF16`).
-  - **`mistral5`**: `NemoChonk-Nano-95B-A7B-Preview` (`40L`) 및 `NemoChonk-Flash-422B-A24B-Preview` (`52L`: `40× GDP + 12× Sparse MQA/DSA`, `512E` 가변 `pad128` `VTQ` / Neuron-Major `VTQ_NM`, Tekken v15, `mistral5_mtp`, 2-서버 RoCEv2 RDMA `vx m5-aux-worker`).
+  - **`mistral5`**: `NemoChonk-Nano-95B-A7B-Preview` (`40L`) 및 `NemoChonk-Flash-422B-A24B-Preview` (`52L`: `40× GDP + 12× Sparse MQA/DSA`, `512E` 가변 `pad128` `VTQ` / Neuron-Major `VTQ_NM`, Tekken v15, `mistral5_mtp`, 2-서버 RoCEv2 RDMA `vx m5-aux-worker` 및 `vx m5-pp-worker`).
   - **`deepseek_v41`**: `DeepSeek-V4.1-Flash` (`40L / 384E`, CSA2, `Engram` RAM 사이드카, 멀티-티어 `VTQ` `Opt265`, `DSpark-3L` + `TreeSpark`, 2-서버 RoCEv2 RDMA `vx ds41-aux-worker` 및 `vx ds41-pp-worker`).
 - **CI 및 재현성**:
   - GitHub Actions에서 호스트 빌드(`-DVX_CUDA=OFF`, `CTest 12/12`), ASan+UBSan, `sm_70` CUDA 12.9 컴파일(`-DVX_WERROR=ON`)을 자동 검증합니다.
@@ -125,22 +125,26 @@ VoltaXceed는 범용 추론 프레임워크가 아니라 V100(`sm_70`)에 의도
 
 ---
 
-## `v0.4.4` 주요 변경 사항
+## `v0.4.5` 주요 변경 사항
 
-- **`--mode default` 1-패스 FP16 텐서 코어 S4 프리필(`pf_hi`) 기본 활성화**:
-  - `pf_hi`(`hilo = false`, `KL_mean = 9.87e-3`)를 `vx serve`·`vx bench`·`vx chat`·`vx-prefill`의 `--mode default` **기본값**으로 전환했습니다.
-  - 별도 `--opt-in pf_hi` 없이도 즉시 Volta 텐서 코어 밀집·MoE 고속 프리필이 동작합니다.
-  - 엄격 모드(`--mode exact`, `--mode lossless`, `--mode reproducible`, `--check-invariance`)는 기존과 동일하게 2-패스 정밀 `HiLo` 프리필을 유지합니다.
-  - 명시적 해제(`--disable pf_hi`, `VX_PF_HILO=1`, `VX_PF_HI=0`) 역시 2-패스 `HiLo` 프리필을 강제합니다.
-- **일반 `llama.cpp` GGUF 라우팅 MoE cuBLAS 프리필 가속 & 120B `w_cache` 상한 해제**:
-  - 4-스트림 LPT `cublasGemmBatchedEx` MoE 프리필(`pipe_gu`, `overlap_dn`, `pingpong`)을 `VTQ`/`FITQ`뿐 아니라 일반 표준 GGUF 전 포맷으로 확장했습니다.
-  - `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `Q5_1`, `Q5_0`, `Q4_1`, `Q4_0`, `IQ4_XS`, `IQ4_NL`, `F16`, `BF16` 등 표준 포맷을 모두 포함합니다.
-  - 워프 병합 다중 익스퍼트 디퀀타이저(`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_XS`/`Q8_0`/`Q5_1`) 및 밀집 `Q5_1`/`Q4_1` cuBLAS 지원을 추가했습니다.
-  - `4× V100-32GB NVLink`에서 `Q5_K+Q5_1`·`Q6_K+Q8_0` 같은 일반 120B GGUF 프리필 병목을 해소했습니다.
-  - `w_cache` 행 상한을 `8192 → 16384`로 높여 120B `hc_attn.up`/`hc_ffn.up`(`10240 × 320`)이 FP16 캐시에 상주하도록 개선했습니다([CHANGELOG.md](CHANGELOG.md)).
+- **Mistral 5 범용 토폴로지 적응형 멀티-스테이지 하이브리드 `TP × PP` & 2-노드 `40GbE RoCEv2 PP` + 네이티브 `mistral5_mtp` (`--pp-peer`, `vx m5-pp-worker`)**:
+  - 단일 노드 순수 `PP-N`, 단일 노드 하이브리드 `TP × PP`, 2-노드 `40GbE/RoCEv2` 이기종 클러스터 전반에서 NVLink 클리크·PCIe P2P/엄격-IOMMU 경계·혼합 VRAM 티어를 자동 인식하며, 정밀 DP 레이어 분할, 스테이지별 CUDA Graph(`graph=pp-stage+mtp`), 전용 Q4S 드래프터 `lm_head`(`q4h=1`), `0`-RTT 피기백 커밋을 지원합니다.
+  - **토폴로지 적응형 파이프라인 방향 (`Remote-Head → Local-NV4-Tail`, `VX_M5_PP_REMOTE_HEAD=auto`)**: `lm_head`(`V/4`)와 1-Graph 융합 `mistral5_mtp`(`d=3..6`)를 더 고속인 `4× NVLink4` 노드에 로컬 배치합니다. `9× V100` `NemoChonk-Flash-422B`(`100.0%` All-VRAM, 환경변수 0개, 엄격 무손실) 기준 `T=0.0` **`88.79 tok/s`** / `T=0.7` **`88.45 tok/s`** 10도메인 평균(최고 **`137.90 tok/s`**, `RAW 54.21` 대비 `256/256` 비트-정확), **`C=8` `196.26 / 214.09` overlap-dec**, `32K` 순수 프리필 **`3,315.8 tok/s`**(`VX_M5_PP_REMOTE_HEAD=0` 시 **`3,892.7 tok/s`**)를 달성했습니다.
+- **Mistral 5 실리콘 하한 캠페인 (Wave 1A–3B)**:
+  - 정렬 버킷·가변 밴드 `StridedBatched` cuBLAS MoE, Sequence-Parallel MoE, Volta `HMMA.884` LM-Head(`N_TILES ∈ {1,2,4}`), 다중 타일 `Q8S HMMA`(`R <= 32`), 평탄 행 32-슬롯 검증 풀(`-176 MB/GPU`)을 적용했습니다.
+  - **`Nano-95B 4.2bpw`**(`4× V100` NVLink2): `4K/16K/32K` 프리필 **`7,313.7 / 6,615.8 / 6,837.0 tok/s`**(`chunk=4096`), `C=1` **`417.94 tok/s`**(`6×` **`428.74`**), `C=16` 1-Graph 무손실 **`1,162.05 / 1,353.09 tok/s`**.
+  - **`Flash-422B VTQ_NM`**(`9× V100` `4+2+3R` `100%` All-VRAM): 프리필 **`2,615.5 / 2,590.1 / 2,525.3 tok/s`**, `T=0.0` **`147.69 평균 / 220.39 최고 tok/s`**, `T=0.7` **`138.29 tok/s`**, `C=8` **`298.28 / 318.97 tok/s`**.
+- **DeepSeek-V4.1-Flash 2-노드 RoCEv2 PP (`32K` 프리필 `3,894.7 tok/s`) & Volta `sm_70` 하이퍼 흡수**:
+  - `9× V100` `DeepSeek-V4.1-Flash` 2-노드 PP가 `100%` All-VRAM(CPU 오프로드 `0%`), `4K/16K/32K` 프리필 **`2,204.8 / 3,465.7 / 3,894.7 tok/s`**, `T=0.0` 무손실 **`123.83 tok/s`**(`DSpark` + `TreeSpark`)를 달성했습니다.
+  - 대칭 `LL16`, 토폴로지 적응형 `VX_DECODE_DCP`, `2D` KV 블록 테이블, CUDA OOM 장애 격리 + `DFlash2` eager 폴백, 공식 `VX_*` 환경변수 `148`종, `vx plan` 토폴로지 어드바이저를 통합했습니다([CHANGELOG.md](CHANGELOG.md)).
 
 <details>
-<summary><b>이전 릴리스 주요 성과 (<code>v0.4.3</code> · <code>v0.4.2</code> · <code>v0.4.1</code> · <code>v0.4.0</code> · <code>v0.3.9</code> · <code>v0.3.8</code> · <code>v0.3.7</code> · <code>v0.3.6</code> · <code>v0.3.5</code>)</b></summary>
+<summary><b>이전 릴리스 주요 성과 (<code>v0.4.4</code> · <code>v0.4.3</code> · <code>v0.4.2</code> · <code>v0.4.1</code> · <code>v0.4.0</code> · <code>v0.3.9</code> · <code>v0.3.8</code> · <code>v0.3.7</code> · <code>v0.3.6</code> · <code>v0.3.5</code>)</b></summary>
+
+### `v0.4.4` — `--mode default` 1-패스 `pf_hi` 기본 활성 & 일반 `llama.cpp` GGUF cuBLAS MoE
+
+- `--mode default`에서 1-패스 FP16 텐서 코어 S4 프리필(`pf_hi`, `KL_mean = 9.87e-3`)을 기본 활성화하고, 엄격 모드(`exact`/`lossless`/`reproducible`)에서는 2-패스 `HiLo`를 유지했습니다.
+- 4-스트림 LPT `cublasGemmBatchedEx` MoE 프리필을 모든 일반 행-우선 GGUF 포맷(`Q4_K`..`Q8_0`/`IQ4_XS`/`F16`/`BF16`)으로 확장하고 `120B` `w_cache` 상한(`8192 → 16384`)을 해제했습니다.
 
 ### `v0.4.3` — `4× V100-32GB NVLink` `VX_PF_TPEP_CUBLAS=1` 프리필 핫픽스
 
@@ -256,10 +260,10 @@ VoltaXceed는 범용 추론 프레임워크가 아니라 V100(`sm_70`)에 의도
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
 | **`1× V100-16GB`** (`4.2bpw`) | `S3` (`21.1–23.2%` VRAM + AVX2 `i8` + MTP Graph) | `74.81` | **`101.85`** (`78.15`, `2.91`) | **`98.12`** (`66.77`) | **`117.27`** (`90.29`) | **`1,639.4` / `1,542.2` / `1,449.9`** |
 | **`2× V100-16GB`** (`4.2bpw`, PCIe) | `TP-EP-2` `S3` (`52.4–55.8%` VRAM + `LL8_BF16`) | `105.93` | **`163.86`** (`144.57`, `2.97`) | **`134.64`** (`119.96`) | **`164.23`** (`155.65`) | **`2,181.7` / `1,969.3` / `1,847.2`** |
-| **`4× V100-16GB`** (`4.2bpw`, NVL2) | `TP-EP-4` (`100%` VRAM, `LL128_BF16`) | `156.67` | **`263.95`** (`263.95`, `3.01`) | **`215.67`** (`215.31`) | **`305.79`** (`278.74`) | **`5,069.0` / `4,695.6` / `4,412.1`** |
+| **`4× V100-16GB`** (`4.2bpw`, NVL2) | `TP-EP-4` (`100%` VRAM, `LL128_BF16`) | `161.67` | **`417.94`** (`KO Code 259.91` · `EN 237.37`, `5.88`) | **`382.25`** (`238.52`) | **`305.79`** (`278.74`) | **`6,464.4` / `6,425.0` / `6,303.1`** *(c4096: `7,313.7` / `6,615.8` / `6,837.0`)* |
 | **`5× Hybrid`** (`5.1bpw`, `1+4`) | `TP4-NVL + EP5-Asym` (`100%` VRAM, `112E` 보조) | `152.99` | **`260.94`** (`256.39`, `2.98`) | **`223.02`** (`211.83`) | **`312.96`** (`282.91`) | **`5,031.1` / `4,679.3` / `4,464.4`** |
 | **`6× Hybrid`** (`5.1bpw`, `2+4`) | `TP4-NVL + EP6-Asym` (`100%` VRAM, `192E` 보조) | `144.36` | **`267.79`** (`247.55`, `3.04`) | **`216.04`** (`188.34`) | **`302.80`** (`281.01`) | **`5,200.1` / `4,794.9` / `4,567.1`** |
-| **`6× Hybrid`** (`4.2bpw`, `2+4`) | `TP4-NVL + EP6-Asym` (`100%` VRAM, `192E` 보조) | — | **`259.96`** (`259.96`, `2.99`) | — | **`301.44`** (`278.97`) | **`5,242.3` / `4,827.3` / `4,602.9`** |
+| **`6× Hybrid`** (`4.2bpw`, `2+4`) | `TP4-NVL + EP6-Asym` (`100%` VRAM, `192E` 보조) | — | **`428.74`** (`KO Code 264.31` · `EN 256.44`, `5.84`) | **`378.70`** (`245.38`) | **`301.44`** (`278.97`) | **`5,850.7` / `5,505.6` / `5,315.9`** *(c4096: `5,950.9` / `5,653.9` / `5,331.0`)* |
 
 ### 3. 초대형 프론티어 2-서버 `9× Tesla V100` 순정 실측 요약 (`Mistral 5 Flash 422B` & `DeepSeek-V4.1-Flash`)
 
@@ -267,7 +271,8 @@ VoltaXceed는 범용 추론 프레임워크가 아니라 V100(`sm_70`)에 의도
 
 | 프론티어 모델 | 토폴로지 · VRAM 상주율 | **무손실 `T=0.0`** (`10도메인 평균` · `최고`) | **무손실 `T=0.7`** (`평균` · `최고`) | **순수 프리필 `4K / 16K / 32K`** (`tok/s`) |
 | :--- | :--- | ---: | ---: | ---: |
-| **`NemoChonk-Flash-422B`** (`VTQ_NM` + `NM_QP`) | `9× V100` (`4+2+3R` RoCEv2 RDMA, **`100%` All-VRAM**) | **`146.59`** (`216.14` EN Struct · `192.94` KO Guided) | **`139.60`** (`7`도메인 · `214.91`) | **`2,200.1` / `2,109.5` / `2,002.4`** |
+| **`NemoChonk-Flash-422B`** (`VTQ_NM` + `NM_QP`) | `9× V100` (`4+2+3R` RoCEv2 RDMA, **`100%` All-VRAM**) | **`147.69`** (`220.39` EN Struct · `196.71` KO Guided) | **`138.29`** (`10`도메인 · `213.22`) | **`2,615.5` / `2,590.1` / `2,525.3`** |
+| **`NemoChonk-Flash-422B`** (`VTQ_NM` + `NM_QP`) | `9× V100` (`2-노드 RoCEv2 PP + MTP`, **`100%` All-VRAM**) | **`88.79`** (`137.90` EN Struct · `114.92` KO Guided; `C=8`: `214.09` overlap-dec) | **`88.45`** (`10`도메인 · `136.03`) | **`2,627.1` / `3,252.0` / `3,315.8`** *(Local-Head: `2,872.1` / `3,768.9` / `3,892.7`)* |
 | **`DeepSeek-V4.1-Flash`** (`VTQ-Opt265`) | `9× V100` (`4+2+3R` RoCEv2 RemoteAux, `72.4%` VRAM) | **`143.83`** (`173.41` EN Code · `170.35` EN Struct) | **`140.41`** (`10`도메인 · `168.95`) | **`1,021.9` / `1,360.0` / `1,415.7`** |
 | **`DeepSeek-V4.1-Flash`** (`VTQ-Opt265`) | `9× V100` (`2-노드 RoCEv2 PP`, **`100%` All-VRAM**) | **`123.83`** (`143.61` KO JSON · `138.73` EN Code) | **`105.41`** (`7`도메인 · `122.99`) | **`2,204.8` / `3,465.7` / `3,894.7`** |
 
@@ -313,9 +318,9 @@ VoltaXceed는 범용 추론 프레임워크가 아니라 V100(`sm_70`)에 의도
 | **[benchmarks/prompts/README.md](benchmarks/prompts/README.md)** | 재현용 `.tok` / `.json` 프롬프트셋, `SHA256SUMS.txt`, `gen_long_ctx.py` |
 | **[docs/MODELS.md](docs/MODELS.md)** | Qwen4, Flash-Next, Mistral 5 전체 모델·드래프터 카탈로그, 3계층 메모리 및 `vx fetch-mtp` |
 | **[docs/PRECISION_MODES.md](docs/PRECISION_MODES.md)** | `--mode default\|reproducible\|exact\|lossless\|fast`, Strict vs Relax 규칙 및 `sm_70` KL 공개 |
-| **[docs/CLI_AND_ENV.md](docs/CLI_AND_ENV.md)** | 상세 빌드 방법, CLI 레퍼런스, HTTP 루프백 보안, 공식 지원 `VX_*` 환경변수 141종 |
+| **[docs/CLI_AND_ENV.md](docs/CLI_AND_ENV.md)** | 상세 빌드 방법, CLI 레퍼런스, HTTP 루프백 보안, 공식 지원 `VX_*` 환경변수 148종 |
 | **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | 내부 엔진 설계, 3계층 이동 시장, Volta `sm_70` 커널 구조 및 코드베이스 로드맵 |
-| **[CHANGELOG.md](CHANGELOG.md)** · **[SECURITY.md](SECURITY.md)** · **[CONTRIBUTING.md](CONTRIBUTING.md)** | 릴리스 이력(`v0.4.4`), 보안 정책 및 기여 가이드 |
+| **[CHANGELOG.md](CHANGELOG.md)** · **[SECURITY.md](SECURITY.md)** · **[CONTRIBUTING.md](CONTRIBUTING.md)** | 릴리스 이력(`v0.4.5`), 보안 정책 및 기여 가이드 |
 
 ---
 

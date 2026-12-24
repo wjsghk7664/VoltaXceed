@@ -84,6 +84,7 @@ ctest --test-dir build-host --output-on-failure
 | **`vx serve`** | Starts the OpenAI, Anthropic & Ollama-compatible HTTP server with streaming SSE and tool calling. |
 | **`vx ctl`** | Controls a running `vx serve` daemon (`status`, `sleep`, `wake`, `cancel`, `swap`, `lora`). |
 | **`vx m5-aux-worker`** | Single-session remote auxiliary expert daemon for 2-server `Mistral 5` / `NemoChonk-Flash-422B` All-VRAM over RoCEv2 RDMA or TCP. |
+| **`vx m5-pp-worker`** | Remote multi-stage pipeline-parallel (`--pp-peer`) tail worker daemon for 2-server `Mistral 5` / `NemoChonk-Flash-422B` All-VRAM over RoCEv2 RDMA or TCP. |
 | **`vx ds41-aux-worker`** / **`vx ds41-pp-worker`** | Remote auxiliary expert (`--aux-peer`) and 2-node pipeline-parallel (`--pp-peer`) worker daemons for `DeepSeek-V4.1` over RoCEv2 RDMA or TCP. |
 
 - **`vx chat` Remote Mode**: Attach to an existing `vx serve` daemon via `--url http://127.0.0.1:8080/v1`.
@@ -111,6 +112,8 @@ ctest --test-dir build-host --output-on-failure
 # Mistral 5 & DeepSeek-V4.1 remote auxiliary / PP workers
 ./build-volta/vx m5-aux-worker <model.gguf> --listen 10.254.42.2:19800 \
   [--gpus 0,1,2] [--vram-reserve-mb 384] [--once]
+./build-volta/vx m5-pp-worker <model.gguf> --listen 10.254.42.2:19810 \
+  [--gpus 0,1,2] [--load-threads N] [--once]
 ./build-volta/vx ds41-aux-worker --bind 10.254.42.2 --port 29410 [--gpus 0,1,2] [--once]
 ./build-volta/vx ds41-pp-worker --bind 10.254.42.2 --port 29420 [--gpus 0,1,2] [--model <dir>] [--once]
 ```
@@ -205,13 +208,17 @@ ctest --test-dir build-host --output-on-failure
   - Verifies identical checkpoints via full-content 128-bit weight fingerprint + `relu_sqr_clamp`.
   - Spills overflow routed experts onto a second server's V100 GPUs for 100% All-VRAM execution (`none`/`off`/`0` disables).
   - On `vx serve`/`vx bench`/local `vx chat`, `--replicas auto` stays at 1 and explicit `--replicas > 1` is rejected (`vx run` is inherently single-replica and does not take `--replicas`).
+- **`--pp-peer <host:port>`** (or `VX_M5_PP_PEER`):
+  - Connects a `Mistral 5` primary node (`vx-prefill`, `vx serve`, `vx bench`, `vx chat`, or `vx run`) to a `vx m5-pp-worker` over RoCEv2 RDMA or TCP for general topology-adaptive multi-stage Hybrid `TP × PP` with native `mistral5_mtp` lossless speculative decoding and per-stage CUDA Graphs.
+  - Auto-groups NVLink cliques and PCIe VRAM tiers on both nodes and runs an exact DP layer-cut solver with topology-adaptive pipeline direction (`Remote-Head → Local-NV4-Tail` by default when the primary terminal stage has higher bandwidth, placing `lm_head` (`V/4`) + 1-Graph fused MTP locally on `NVLink4` with zero-RTT piggybacked commit; set `VX_M5_PP_REMOTE_HEAD=0` for `Local-Head` prefill-max `3,892.7 tok/s` at `32K`).
+  - Mutually exclusive with `--remote-aux` (`--pp-peer` targets `100%` All-VRAM prefill-heavy + PP+MTP serving; `--remote-aux` still yields peak `C=1` interactive decode).
 - **`--track-opt s3:...`**: Offloading policy options (e.g., `s3:auto_policy=2;cpus=0-7;policy=waterfill`).
 
 ---
 
 ## 4. Public Environment Variables
 
-Run `./build-volta/vx env [--json -]` to inspect this exact 141-variable public registry (`src/core/env_registry.h`) and live overrides (`VX_API_KEY` redacted).
+Run `./build-volta/vx env [--json -]` to inspect this exact 148-variable public registry (`src/core/env_registry.h`) and live overrides (`VX_API_KEY` redacted).
 
 ### 4.1 Precision Modes, Relaxation, Routing, Prefill & Language Guard
 
@@ -387,6 +394,8 @@ Run `./build-volta/vx env [--json -]` to inspect this exact 141-variable public 
 | **`VX_M5_REMOTE_AUX_TIMEOUT_MS`** / **`VX_M5_REMOTE_AUX_SPIN_MS`** | `60000` / `25` | Per-RPC socket timeout in ms (`1..3600000`) and client I/O busy-spin window before CV sleep (`0..500` ms). |
 | **`VX_M5_RDMA`** / **`VX_M5_PROFILE`** | `1` / `0` | Zero-copy Linux RoCEv2 `ibverbs` RDMA upgrade (`0` forces TCP) and deferred per-step microsecond per-phase profiler (`1` enables). |
 | **`VX_M5_VTQ_CUBLAS_MIN_NC`** / **`VX_M5_SEG_GRAPHS`** / **`VX_M5_RA_BALANCE`** | `48` / `1` / `1` | Minimum active cells per expert for ragged row-major `VTQ` cuBLAS prefill (`0` disables), per-layer segmented decode CUDA Graphs (`R < 16`), and NVLink-first RemoteAux VRAM rebalancing (`0` disables). |
+| **`VX_M5_PP_PEER`** / **`VX_M5_PP`** / **`VX_M5_PP_MB`** | *(unset)* / `0` / `512` | Remote `vx m5-pp-worker` endpoint (`host:port`, overridden by `--pp-peer`), multi-stage Hybrid `TP × PP` toggle (`1` = hybrid, `pure` = 1-GPU/stage `PP-N`, `0` = off), and prefill micro-batch size (`64..2048`; default `512`). |
+| **`VX_M5_PP_STAGES`** / **`VX_M5_PP_REMOTE_STAGES`** / **`VX_M5_PP_CUTS`** / **`VX_M5_PP_FP32`** | *(auto)* / *(auto)* / *(DP)* / `0` | Explicit local/remote GPU stage groupings (e.g. `0,5\|1,2,3,4` and `0,1\|2`), explicit ascending layer cuts (e.g. `10,30,42`), and FP32 inter-stage/RoCEv2 activation wire override (`0` = overflow-guarded FP16 in default mode). |
 
 - **`VX_M5_EP_AUX` Hybrid Behavior**:
   - On verified `K× PCIe + N× NVLink` cliques (`5×` `4+1` -> `112` aux experts, `6×` `4+2` -> `192` aux experts for `512E`), `auto` enables when 100% resident trunk experts fit.

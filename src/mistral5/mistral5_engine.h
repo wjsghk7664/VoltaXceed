@@ -5,6 +5,7 @@
 // Host-only header (no CUDA runtime includes) so both CUDA and host-only translation units
 // can include it cleanly on Linux (GCC/Clang) and Windows (MSVC).
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -36,6 +37,19 @@ struct Mistral5Config {
   double vram_margin_gb = 0.35;     // VRAM safety margin left free per GPU (lazy prefill scratch needs ~0.1 GB)
   std::string drafter_path;         // "" = auto-discover via mistral5.mtp.file; "none"/"off" = disable
   std::string remote_aux;           // "" = disabled; "HOST:PORT" = 40GbE RemoteAux worker (e.g. 10.254.42.2:19800)
+  std::string pp_peer;              // "" = disabled; "HOST:PORT" = 40GbE RoCEv2 PP tail worker (e.g. 10.254.42.2:19810)
+  bool pp_enable = false;           // true => multi-stage topology-adaptive Hybrid TP x PP (also via --parallel pp / VX_M5_PP)
+  bool pp_pure_1gpu = false;        // true => pure 1-GPU/stage PP-N (when VX_M5_PP=pure or explicit 1-GPU stages)
+  struct M5PpTailInit {
+    bool active = false;            // true when instantiated inside `vx m5-pp-worker` as remote worker
+    bool is_head = false;           // true when worker owns HEAD stages (L0..L_cut-1) instead of TAIL stages
+    int layer_beg = 0;
+    int layer_end = 0;
+    std::vector<std::vector<int>> stage_gpus;
+    std::vector<int> stage_layer_begs;
+    std::vector<int> stage_layer_ends;
+    int mb_rows = 512;
+  } pp_tail{};
   int draft_depth = 3;              // native mistral5_mtp draft depth (0 = disable)
   bool draft_depth_explicit = false; // true when user passed explicit numeric --draft / --draft-depth
   int load_threads = 0;             // 0 = auto CPU thread count for parallel loading + VTQ swizzle
@@ -136,6 +150,7 @@ struct EngineInfo {
   int mtp_depth = 0;
   int mtp_max_adaptive_depth = 0;
   bool has_mtp = false;
+  bool mtp_graphs = false;
   bool has_dflash2 = false;
   bool has_dflash2_tap_dump = false;
   bool is_dmtp = false;
@@ -201,6 +216,7 @@ class Mistral5Engine {
   bool has_dflash2() const;
   bool has_dmtp() const;
   int max_verify_chains() const;
+  int max_verify_rows() const;
   float dmtp_min_t1_p(bool is_relaxed) const;
   void dmtp_note_skip_low_t1();
   bool dmtp_kick_async(int slot, int32_t root_token, int32_t t1_token);
@@ -281,6 +297,42 @@ class Mistral5Engine {
 
   // Quick kernel self-check on loaded model weights (returns 0 on pass).
   int run_kcheck();
+
+  // Remote PP tail execution interface (used by `vx m5-pp-worker` when `cfg.pp_tail.active == true`).
+  void pp_tail_open_slot(int slot);
+  void pp_tail_close_slot(int slot);
+  void pp_tail_begin_wave(int slot);
+  void pp_tail_submit_mb(int slot, int pos0, int cb, const void* streams_data, bool is_f16,
+                         bool is_final, bool want_last_logits, bool want_argmax,
+                         bool want_all_logits = false, const int32_t* tokens = nullptr);
+  void pp_tail_finish_wave(int32_t* argmax_out, std::vector<float>* last_logits_out,
+                           std::vector<std::vector<float>>* all_logits_out = nullptr,
+                           std::vector<float>* stage_ms_out = nullptr);
+  void pp_tail_decode_batch(const std::vector<StepRowIn>& rows, const std::vector<int32_t>& pos_ids,
+                            const void* streams_data, bool is_f16, StepOut& out);
+  void pp_tail_verify_chains(const std::vector<ChainVerifyIn>& chains,
+                             const std::vector<int32_t>& pos_ids,
+                             const std::vector<int32_t>& ch_slots,
+                             const std::vector<int32_t>& ch_offs,
+                             const std::vector<int32_t>& ch_lens,
+                             const void* streams_data, bool is_f16,
+                             std::vector<ChainVerifyOut>& out);
+  void pp_tail_commit_chains(const std::vector<ChainCommitIn>& commits);
+
+  // Remote PP head execution interface (used by `vx m5-pp-worker` when `cfg.pp_tail.active && cfg.pp_tail.is_head`).
+  using PpHeadMbCallback =
+      std::function<bool(int mb_idx, int cb, const void* streams_data, uint64_t streams_bytes, bool is_f16,
+                         const std::vector<float>& stage_ms, std::string* err)>;
+  void pp_head_prefill_wave(int slot, int pos0, const int32_t* tokens, int n_tokens, int mb_rows,
+                            const PpHeadMbCallback& on_mb);
+  void pp_head_decode_batch(const std::vector<int32_t>& slots, const std::vector<int32_t>& pos_ids,
+                            const std::vector<int32_t>& tokens,
+                            std::vector<uint8_t>& out_streams, bool& out_is_f16);
+  void pp_head_verify_chains(const std::vector<int32_t>& tokens, const std::vector<int32_t>& pos_ids,
+                             const std::vector<int32_t>& ch_slots, const std::vector<int32_t>& ch_offs,
+                             const std::vector<int32_t>& ch_lens,
+                             std::vector<uint8_t>& out_streams, bool& out_is_f16);
+  void pp_head_commit_chains(const std::vector<ChainCommitIn>& commits);
 
  private:
   struct Impl;

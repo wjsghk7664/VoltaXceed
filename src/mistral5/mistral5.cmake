@@ -5,6 +5,7 @@
 target_sources(vxhost PRIVATE
   ${CMAKE_CURRENT_LIST_DIR}/mistral5_cpu_moe.cpp
   ${CMAKE_CURRENT_LIST_DIR}/mistral5_remote_aux_proto.cpp
+  ${CMAKE_CURRENT_LIST_DIR}/mistral5_pp_client.cpp
 )
 
 if(VX_CUDA)
@@ -12,6 +13,7 @@ if(VX_CUDA)
   target_sources(vxcuda PRIVATE
     ${CMAKE_CURRENT_LIST_DIR}/mistral5_kernels.cu
     ${CMAKE_CURRENT_LIST_DIR}/mistral5_remote_aux.cu
+    ${CMAKE_CURRENT_LIST_DIR}/mistral5_pp_worker.cu
     ${CMAKE_CURRENT_LIST_DIR}/mistral5_engine.cu
     ${CMAKE_CURRENT_LIST_DIR}/mistral5_engine_load.cu
     ${CMAKE_CURRENT_LIST_DIR}/mistral5_engine_collectives.cu

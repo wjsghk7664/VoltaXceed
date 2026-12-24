@@ -6,6 +6,7 @@
 #include "mistral5/mistral5_cpu_moe.h"
 #include "mistral5/mistral5_env.h"
 #include "mistral5/mistral5_ep_aux.h"
+#include "mistral5/mistral5_pp_plan.h"
 #include "mistral5/mistral5_remote_aux.h"
 #include "mistral5/mistral5_spec_plan.h"
 #include "probe/probe.h"
@@ -962,6 +963,29 @@ void test_parse_util_and_env_registry() {
       } else if (ev.name == "VX_M5_VTQ_CUBLAS_MIN_NC") {
         const auto v = parse_m5_auto_nonneg_int_env(ev.name, def_s.c_str());
         check(v.has_value() && *v == 48, "VX_M5_VTQ_CUBLAS_MIN_NC default parses as 48");
+      } else if (ev.name == "VX_M5_PP_PEER") {
+        std::string host;
+        uint16_t port = 0;
+        check(def_s.empty() && !parse_m5_pp_peer_spec(def_s, &host, &port),
+              "VX_M5_PP_PEER default is empty (disabled)");
+        check(parse_m5_pp_peer_spec("10.254.42.2:19810", &host, &port) &&
+                  host == "10.254.42.2" && port == 19810u,
+              "VX_M5_PP_PEER host:port parses cleanly");
+      } else if (ev.name == "VX_M5_PP_MB") {
+        const auto v = parse_m5_auto_positive_int_env(ev.name, def_s.c_str());
+        check(v.has_value() && *v == 512, "VX_M5_PP_MB default parses as 512");
+      } else if (ev.name == "VX_M5_PP_STAGES" || ev.name == "VX_M5_PP_REMOTE_STAGES") {
+        std::vector<std::vector<int>> stg;
+        check(def_s.empty() && !parse_m5_pp_stages_spec(def_s, stg),
+              "VX_M5_PP_*STAGES default is empty (auto)");
+        check(parse_m5_pp_stages_spec("0,5|1,2,3,4", stg) && stg.size() == 2,
+              "VX_M5_PP_*STAGES sample parses cleanly");
+      } else if (ev.name == "VX_M5_PP_CUTS") {
+        std::vector<int> cuts;
+        check(def_s.empty() && !parse_m5_pp_cuts_spec(def_s, cuts),
+              "VX_M5_PP_CUTS default is empty (DP)");
+        check(parse_m5_pp_cuts_spec("8,24,32", cuts) && cuts.size() == 3,
+              "VX_M5_PP_CUTS sample parses cleanly");
       } else {
         const M5TriState ts = parse_m5_tristate_env(ev.name, def_s.c_str());
         check(ts == M5TriState::On || ts == M5TriState::Off || ts == M5TriState::Auto,
@@ -969,7 +993,7 @@ void test_parse_util_and_env_registry() {
       }
       ++m5_checked;
     }
-    check(m5_checked == 22, "all 22 public VX_M5_* env vars verified against real parsers");
+    check(m5_checked == 29, "all 29 public VX_M5_* env vars verified against real parsers");
     check(parse_m5_tristate_env("VX_M5_P2P", "AUTO") == M5TriState::Auto, "VX_M5_P2P uppercase AUTO");
     check(parse_m5_tristate_env("VX_M5_P2P", "0") == M5TriState::Off, "VX_M5_P2P 0 -> Off");
     check(parse_m5_tristate_env("VX_M5_P2P", "1") == M5TriState::On, "VX_M5_P2P 1 -> On");
@@ -4741,9 +4765,11 @@ void test_mistral5_fused_batch_plan_and_adaptive_relax() {
                                       16, 4, 8, 640, 10, 128, 8192, 2048, false).eligible,
           "fused verify batch plan rejects verify_top_k > max_gpu_topk");
 
-    // Uniform wave depth resolver
+    // Uniform wave depth resolver (16-row and 32-row C=8 waves)
     check(resolve_m5_fused_wave_depth({3, 3, 3, 3}, 16) == 3, "resolve_m5_fused_wave_depth accepts 4x d=3 (16 rows)");
     check(resolve_m5_fused_wave_depth({3, 3, 3, 3, 3}, 16) == 0, "resolve_m5_fused_wave_depth rejects 5x d=3 (20 rows)");
+    check(resolve_m5_fused_wave_depth({3, 3, 3, 3, 3, 3, 3, 3}, 32) == 3,
+          "resolve_m5_fused_wave_depth accepts 8x d=3 (32 rows)");
     check(resolve_m5_fused_wave_depth({3, 2, 3}, 16) == 0, "resolve_m5_fused_wave_depth rejects non-uniform depths");
     check(resolve_m5_fused_wave_depth({0, 0}, 16) == 0, "resolve_m5_fused_wave_depth rejects zero depth");
   }

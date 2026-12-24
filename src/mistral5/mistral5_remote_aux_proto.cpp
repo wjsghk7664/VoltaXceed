@@ -1146,8 +1146,35 @@ M5WorkerPartitionResult plan_m5_worker_gpu_partition(const std::vector<M5Placeme
       order.push_back(i);
     }
   }
+  // Wave 3 (HBM-Bandwidth-Balanced Water-Filling):
+  // All worker GPUs on a node (e.g. epyc2 16G+16G+32G V100) have identical HBM2 bandwidth (900 GB/s).
+  // Proportional VRAM sharding (25%:25%:50%) overloads the 32G GPU by 2x while 16G GPUs sit idle!
+  // Compute water-fill targets target[g] = min(budget[g], L) summing to min(total_need, sum(budget)),
+  // giving equal 33%:33%:33% HBM load whenever capacity allows, and gracefully absorbing overflow on larger GPUs!
+  uint64_t total_need = 0ULL;
+  for (size_t idx : order) total_need += items[idx].aligned_pair_bytes();
+
+  std::vector<uint64_t> target(ng, 0ULL);
+  {
+    std::vector<size_t> g_ord(ng);
+    for (size_t g = 0; g < ng; ++g) g_ord[g] = g;
+    std::sort(g_ord.begin(), g_ord.end(), [&](size_t a, size_t b) {
+      if (worker_gpu_budgets[a] != worker_gpu_budgets[b]) return worker_gpu_budgets[a] < worker_gpu_budgets[b];
+      return a < b;
+    });
+    uint64_t rem_need = total_need;
+    for (size_t i = 0; i < ng; ++i) {
+      const size_t g = g_ord[i];
+      const uint64_t left = static_cast<uint64_t>(ng - i);
+      const uint64_t eq = (rem_need + left - 1ULL) / left;
+      const uint64_t t = std::min(worker_gpu_budgets[g], eq);
+      target[g] = t;
+      rem_need = (rem_need > t) ? (rem_need - t) : 0ULL;
+    }
+  }
+
   // Order by (layer asc, bytes desc, global_exp asc) so within EVERY layer experts distribute
-  // proportionally to GPU VRAM ratios (e.g. 16:16:32 => 25%:25%:50% per layer AND globally!).
+  // in exact water-fill ratio `target[0]:target[1]:...` (33:33:33 when balanced, 30:30:40 on overflow).
   std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
     const auto& ia = items[a];
     const auto& ib = items[b];
@@ -1162,15 +1189,17 @@ M5WorkerPartitionResult plan_m5_worker_gpu_partition(const std::vector<M5Placeme
   for (size_t idx : order) {
     const uint64_t need = items[idx].aligned_pair_bytes();
     int best_g = -1;
-    double best_frac = -1.0;
+    double best_fill = 1e30;
     uint64_t best_rem = 0;
     for (size_t g = 0; g < ng; ++g) {
       if (worker_gpu_budgets[g] == 0 || rem[g] < need) continue;
-      const double frac = static_cast<double>(rem[g]) / static_cast<double>(worker_gpu_budgets[g]);
-      if (best_g < 0 || frac > best_frac + 1e-12 ||
-          (std::fabs(frac - best_frac) <= 1e-12 && rem[g] > best_rem)) {
+      const double fill = (target[g] > 0)
+                              ? (static_cast<double>(res.bytes_per_gpu[g]) / static_cast<double>(target[g]))
+                              : 1e20;
+      if (best_g < 0 || fill < best_fill - 1e-12 ||
+          (std::fabs(fill - best_fill) <= 1e-12 && rem[g] > best_rem)) {
         best_g = static_cast<int>(g);
-        best_frac = frac;
+        best_fill = fill;
         best_rem = rem[g];
       }
     }

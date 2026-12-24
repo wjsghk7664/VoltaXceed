@@ -12,11 +12,11 @@
 
 **VoltaXceed** 是一款专为 **NVIDIA Volta (`sm_70`: Tesla V100 16/32 GB、Titan V)** GPU 打造的独立 C++20/CUDA 推理引擎。
 
-- **支持模型**：以极限吞吐量运行 **Qwen4-35B-A3B**、**Qwen3.8-Flash-Next (120B)** 与 **Mistral 5 (95B)**。
+- **支持模型**：以极限吞吐量运行 **Qwen4-35B-A3B**、**Qwen3.8-Flash-Next (120B)**、**Mistral 5（`95B` 与 `Flash-422B`）** 与 **DeepSeek-V4.1-Flash**。
 - **内核与卸载**：原生 **[VTQ 1.0](https://github.com/wjsghk7664/VTQ)** Direct-`HMMA.884` Tensor Core 内核，以及自动三级 `VRAM ↔ Pinned RAM ↔ SSD` 卸载机制。
 - **投机解码与服务**：支持投机解码（`DFlash2-B16` / `DMTP` / 原生 `MTP`）、提示词感知型 `--lang-guard`，以及兼容 OpenAI/Anthropic/Ollama 的 HTTP 服务器。
 
-**快速跳转：** [快速开始](#快速开始) · [1,000+ tok/s 性能展示](#volta-sm_70-性能展示-tesla-v100-达成-100226-toks) · [基准测试](#标准纯出厂默认频率基准测试) · [配置速查表](#最佳配置速查表-sm_70-v100) · [更新内容](#v044-更新内容) · [文档导航](#文档导航)
+**快速跳转：** [快速开始](#快速开始) · [1,000+ tok/s 性能展示](#volta-sm_70-性能展示-tesla-v100-达成-100226-toks) · [基准测试](#标准纯出厂默认频率基准测试) · [配置速查表](#最佳配置速查表-sm_70-v100) · [更新内容](#v045-更新内容) · [文档导航](#文档导航)
 
 ---
 
@@ -117,30 +117,34 @@ VoltaXceed 有意针对 Volta（`sm_70`）进行深度专精，而非通用型�
 - **平台**：Linux `x86_64`（`AVX2`）、**CUDA 12.8 / 12.9** *（CUDA 13.x 已移除 `sm_70` 支持）*，以及 NVIDIA 闭源专有驱动 **`< R590`** *（`nvidia-open` 不支持 Volta）*。
 - **支持的模型架构**：
   - **`qwen4exp`**：`Qwen4-35B-A3B`（`40L / 256E`）与 `Qwen3.8-Flash-Next`（`48L / 512E`），覆盖 **44 种权重格式**（`1.5–16 bpw`：`VTQ_T2..T5`、`FITQ-128`、`NL3`/`NL4`、标准 GGUF `IQ3_*..Q8_0/BF16`）。
-  - **`mistral5`**：`NemoChonk-Nano-95B-A7B-Preview`（`40L`：`32× GDP + 8× Sparse MQA/DSA`，`512E [top-10]` Latent MoE，Tekken v15）。
-    - 采用 `VTQ 1.0` 路由专家 + `Q8_0`/`F16`/`BF16`/`F32` 稠密层 + `mistral5_mtp`。
+  - **`mistral5`**：`NemoChonk-Nano-95B-A7B-Preview`（`40L`）与 `NemoChonk-Flash-422B-A24B-Preview`（`52L`：`40× GDP + 12× Sparse MQA/DSA`，`512E` 变长 `pad128` `VTQ` / 神经元主序 `VTQ_NM`，Tekken v15，`mistral5_mtp`，双机 RoCEv2 RDMA `vx m5-aux-worker` 与 `vx m5-pp-worker`）。
+  - **`deepseek_v41`**：`DeepSeek-V4.1-Flash`（`40L / 384E`，CSA2，`Engram` 内存旁路，多级 `VTQ` `Opt265`，`DSpark-3L` + `TreeSpark`，双机 RoCEv2 RDMA `vx ds41-aux-worker` 与 `vx ds41-pp-worker`）。
 - **CI 与可复现性**：
   - GitHub Actions 持续验证主机端构建（`-DVX_CUDA=OFF`，`CTest 12/12`）、ASan+UBSan 以及 `sm_70` CUDA 12.9 编译检查（`-DVX_WERROR=ON`）。
   - 物理实测基准采用已提交至 [`benchmarks/prompts/`](benchmarks/prompts/README.md) 的提示词集（含 `SHA256SUMS.txt`）；详见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md#6-reproducing-benchmarks--verification-gates)。
 
 ---
 
-## `v0.4.4` 更新内容
+## `v0.4.5` 更新内容
 
-- **默认启用的单遍 FP16 Tensor Core S4 预填充（`pf_hi`）**：
-  - `pf_hi`（`hilo = false`，`KL_mean = 9.87e-3`）现已在 `vx serve`、`vx bench`、`vx chat` 与 `vx-prefill` 的 **`--mode default` 中默认开启**。
-  - 开箱即释放满速 Volta Tensor Core 稠密层与路由 MoE 预填充性能，无需再传入 `--opt-in pf_hi`。
-  - 严格模式（`--mode exact`、`--mode lossless`、`--mode reproducible`、`--check-invariance`）继续保持精确双遍 `HiLo` 预填充。
-  - 显式关闭选项（`--disable pf_hi`、`VX_PF_HILO=1`、`VX_PF_HI=0`）同样会强制使用双遍 `HiLo` 预填充。
-- **标准 `llama.cpp` GGUF 路由 MoE cuBLAS 预填充与 120B `w_cache` 修复**：
-  - 将 4 流 LPT `cublasGemmBatchedEx` MoE 预填充（`pipe_gu`、`overlap_dn`、`pingpong`）从 `VTQ`/`FITQ` 扩展至全部标准行主序 GGUF 格式。
-  - 涵盖 `Q4_K`、`Q5_K`、`Q6_K`、`Q8_0`、`Q5_1`、`Q5_0`、`Q4_1`、`Q4_0`、`IQ4_XS`、`IQ4_NL`、`F16`、`BF16` 等格式。
-  - 新增专用 Warp 合并访存多专家反量化内核（`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_XS`/`Q8_0`/`Q5_1`）与稠密层 `Q5_1`/`Q4_1` cuBLAS 支持。
-  - 显著加速 `4× V100-32GB NVLink` 上的标准 `120B` GGUF（`Q5_K+Q5_1`、`Q6_K+Q8_0`）推理。
-  - 提高 `w_cache` 行数上限（`8192 → 16384`），使 `120B` 的 `hc_attn.up` / `hc_ffn.up`（`10240 × 320`）能够顺畅以 FP16 缓存（[CHANGELOG.md](CHANGELOG.md)）。
+- **Mistral 5 通用拓扑自适应多阶段混合 `TP × PP` 与双节点 `40GbE RoCEv2 PP` + 原生 `mistral5_mtp`（`--pp-peer`、`vx m5-pp-worker`）**：
+  - 自动探测单机纯 `PP-N`、单机混合 `TP × PP` 及双机 `40GbE/RoCEv2` 异构集群的 NVLink 团、PCIe P2P/严格 IOMMU 边界与混搭显存层级，内置精确 DP 层切分求解器、分阶段 CUDA Graph（`graph=pp-stage+mtp`）、独立 Q4S 草稿 `lm_head`（`q4h=1`）及 `0`-RTT 捎带提交。
+  - **拓扑自适应流水线方向（`Remote-Head → Local-NV4-Tail`，`VX_M5_PP_REMOTE_HEAD=auto`）**：自动将 `lm_head`（`V/4`）与单图融合 `mistral5_mtp`（`d=3..6`）本地部署在更高带宽的 `4× NVLink4` 节点。在 `9× V100` `NemoChonk-Flash-422B`（`100.0%` All-VRAM、零环境变量、严格无损）下实测：`T=0.0` 10 领域均速 **`88.79 tok/s`** / `T=0.7` **`88.45 tok/s`**（峰值 **`137.90 tok/s`**，相对 `RAW 54.21` 实现 `256/256` 位精确一致）、`C=8` **`196.26 / 214.09` overlap-dec**、`32K` 纯预填充 **`3,315.8 tok/s`**（`VX_M5_PP_REMOTE_HEAD=0` 时 **`3,892.7 tok/s`**）。
+- **Mistral 5 硅片下限优化战役（Wave 1A–3B）**：
+  - 引入排序分桶与变长分带 `StridedBatched` cuBLAS MoE、序列并行 MoE、Volta `HMMA.884` LM-Head（`N_TILES ∈ {1,2,4}`）、多瓦片 `Q8S HMMA`（`R <= 32`）以及平铺行 32 槽验证缓冲池（`-176 MB/GPU`）。
+  - **`Nano-95B 4.2bpw`**（`4× V100` NVLink2）：`4K/16K/32K` 预填充 **`7,313.7 / 6,615.8 / 6,837.0 tok/s`**（`chunk=4096`）、`C=1` **`417.94 tok/s`**（`6×` **`428.74`**）、`C=16` 单图无损 **`1,162.05 / 1,353.09 tok/s`**。
+  - **`Flash-422B VTQ_NM`**（`9× V100` `4+2+3R` `100%` All-VRAM）：预填充 **`2,615.5 / 2,590.1 / 2,525.3 tok/s`**、`T=0.0` **`147.69 均速 / 220.39 峰值 tok/s`**、`T=0.7` **`138.29 tok/s`**、`C=8` **`298.28 / 318.97 tok/s`**。
+- **DeepSeek-V4.1-Flash 双节点 RoCEv2 PP（`32K` 预填充 `3,894.7 tok/s`）与 Volta `sm_70` 超吸收升级**：
+  - `9× V100` `DeepSeek-V4.1-Flash` 双节点 PP 达成 `100%` All-VRAM（`0%` CPU 卸载）、`4K/16K/32K` 预填充 **`2,204.8 / 3,465.7 / 3,894.7 tok/s`** 与 `T=0.0` 无损 **`123.83 tok/s`**（`DSpark` + `TreeSpark`）。
+  - 新增对称 `LL16`、拓扑自适应 `VX_DECODE_DCP`、`2D` KV 块表、CUDA OOM 故障隔离 + `DFlash2` 即时回退、`148` 个公开 `VX_*` 环境变量以及 `vx plan` 拓扑顾问（[CHANGELOG.md](CHANGELOG.md)）。
 
 <details>
-<summary><b>往期版本亮点（<code>v0.4.3</code> · <code>v0.4.2</code> · <code>v0.4.1</code> · <code>v0.4.0</code> · <code>v0.3.9</code> · <code>v0.3.8</code> · <code>v0.3.7</code> · <code>v0.3.6</code> · <code>v0.3.5</code>）</b></summary>
+<summary><b>往期版本亮点（<code>v0.4.4</code> · <code>v0.4.3</code> · <code>v0.4.2</code> · <code>v0.4.1</code> · <code>v0.4.0</code> · <code>v0.3.9</code> · <code>v0.3.8</code> · <code>v0.3.7</code> · <code>v0.3.6</code> · <code>v0.3.5</code>）</b></summary>
+
+### `v0.4.4` — 默认启用单遍 `pf_hi` 预填充与标准 `llama.cpp` GGUF cuBLAS MoE
+
+- 在 `--mode default` 中默认启用单遍 FP16 Tensor Core S4 预填充（`pf_hi`，`KL_mean = 9.87e-3`），同时在严格模式（`exact`/`lossless`/`reproducible`）保留双遍 `HiLo`。
+- 将 4 流 LPT `cublasGemmBatchedEx` MoE 预填充扩展至所有标准行主序 GGUF 格式（`Q4_K`..`Q8_0`/`IQ4_XS`/`F16`/`BF16`），并将 `120B` `w_cache` 行上限提升至 `16384`。
 
 ### `v0.4.3` — `4× V100-32GB NVLink` `VX_PF_TPEP_CUBLAS=1` 预填充热修复
 
@@ -256,10 +260,21 @@ VoltaXceed 有意针对 Volta（`sm_70`）进行深度专精，而非通用型�
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
 | **`1× V100-16GB`**（`4.2bpw`） | `S3`（`21.1–23.2%` VRAM + AVX2 `i8` + MTP Graph） | `74.81` | **`101.85`** (`78.15`, `2.91`) | **`98.12`** (`66.77`) | **`117.27`** (`90.29`) | **`1,639.4` / `1,542.2` / `1,449.9`** |
 | **`2× V100-16GB`**（`4.2bpw`, PCIe） | `TP-EP-2` `S3`（`52.4–55.8%` VRAM + `LL8_BF16`） | `105.93` | **`163.86`** (`144.57`, `2.97`) | **`134.64`** (`119.96`) | **`164.23`** (`155.65`) | **`2,181.7` / `1,969.3` / `1,847.2`** |
-| **`4× V100-16GB`**（`4.2bpw`, NVL2） | `TP-EP-4`（`100%` VRAM, `LL128_BF16`） | `156.67` | **`263.95`** (`263.95`, `3.01`) | **`215.67`** (`215.31`) | **`305.79`** (`278.74`) | **`5,069.0` / `4,695.6` / `4,412.1`** |
+| **`4× V100-16GB`**（`4.2bpw`, NVL2） | `TP-EP-4`（`100%` VRAM, `LL128_BF16`） | `161.67` | **`417.94`** (`KO Code 259.91` · `EN 237.37`, `5.88`) | **`382.25`** (`238.52`) | **`305.79`** (`278.74`) | **`6,464.4` / `6,425.0` / `6,303.1`** *（c4096：`7,313.7` / `6,615.8` / `6,837.0`）* |
 | **`5× 混合`**（`5.1bpw`, `1+4`） | `TP4-NVL + EP5-Asym`（`100%` VRAM, `112E` aux） | `152.99` | **`260.94`** (`256.39`, `2.98`) | **`223.02`** (`211.83`) | **`312.96`** (`282.91`) | **`5,031.1` / `4,679.3` / `4,464.4`** |
 | **`6× 混合`**（`5.1bpw`, `2+4`） | `TP4-NVL + EP6-Asym`（`100%` VRAM, `192E` aux） | `144.36` | **`267.79`** (`247.55`, `3.04`) | **`216.04`** (`188.34`) | **`302.80`** (`281.01`) | **`5,200.1` / `4,794.9` / `4,567.1`** |
-| **`6× 混合`**（`4.2bpw`, `2+4`） | `TP4-NVL + EP6-Asym`（`100%` VRAM, `192E` aux） | — | **`259.96`** (`259.96`, `2.99`) | — | **`301.44`** (`278.97`) | **`5,242.3` / `4,827.3` / `4,602.9`** |
+| **`6× 混合`**（`4.2bpw`, `2+4`） | `TP4-NVL + EP6-Asym`（`100%` VRAM, `192E` aux） | — | **`428.74`** (`KO Code 264.31` · `EN 256.44`, `5.84`) | **`378.70`** (`245.38`) | **`301.44`** (`278.97`) | **`5,850.7` / `5,505.6` / `5,315.9`** *（c4096：`5,950.9` / `5,653.9` / `5,331.0`）* |
+
+### 3. 前沿双机 `9× Tesla V100` 纯出厂频率汇总（`Mistral 5 Flash 422B` 与 `DeepSeek-V4.1-Flash`）
+
+在 100% 纯出厂默认频率（主节点 `6× V100-SXM2-16GB` + 远程节点 `2× 16 GB + 1× 32 GB`，经由 `40GbE/RoCEv2 RDMA` 互联，`ECC DBE = 0`，去除预热 Best-of-3，严格无损 `--no-relax --no-think --no-reuse`；完整 10 领域表格见 **[docs/BENCHMARKS.md](docs/BENCHMARKS.md#26-deepseek-v41-flash-1214-multi-tier-vtq-opt265-active-3156-bpw-verified-pure-stock-volta-sm_70-benchmarks)**）上直接实测：
+
+| 前沿模型 | 拓扑与显存驻留 | **无损 `T=0.0`**（`10 领域均速` · `峰值`） | **无损 `T=0.7`**（`均速` · `峰值`） | **纯预填充 `4K / 16K / 32K`**（`tok/s`） |
+| :--- | :--- | ---: | ---: | ---: |
+| **`NemoChonk-Flash-422B`**（`VTQ_NM` + `NM_QP`） | `9× V100`（`4+2+3R` RoCEv2 RDMA，**`100%` All-VRAM**） | **`147.69`**（`220.39` EN Struct · `196.71` KO Guided） | **`138.29`**（`10` 领域 · `213.22`） | **`2,615.5` / `2,590.1` / `2,525.3`** |
+| **`NemoChonk-Flash-422B`**（`VTQ_NM` + `NM_QP`） | `9× V100`（`双节点 RoCEv2 PP + MTP`，**`100%` All-VRAM**） | **`88.79`**（`137.90` EN Struct · `114.92` KO Guided；`C=8`：`214.09` overlap-dec） | **`88.45`**（`10` 领域 · `136.03`） | **`2,627.1` / `3,252.0` / `3,315.8`** *（Local-Head：`2,872.1` / `3,768.9` / `3,892.7`）* |
+| **`DeepSeek-V4.1-Flash`**（`VTQ-Opt265`） | `9× V100`（`4+2+3R` RoCEv2 RemoteAux，`72.4%` VRAM） | **`143.83`**（`173.41` EN Code · `170.35` EN Struct） | **`140.41`**（`10` 领域 · `168.95`） | **`1,021.9` / `1,360.0` / `1,415.7`** |
+| **`DeepSeek-V4.1-Flash`**（`VTQ-Opt265`） | `9× V100`（`双节点 RoCEv2 PP`，**`100%` All-VRAM**） | **`123.83`**（`143.61` KO JSON · `138.73` EN Code） | **`105.41`**（`7` 领域 · `122.99`） | **`2,204.8` / `3,465.7` / `3,894.7`** |
 
 <details>
 <summary><b>支持的特殊及异构 Volta 拓扑（<code>32GB</code>、混搭显存、<code>3×</code>、<code>5×/6×</code>、<code>VRS</code> SSD）</b></summary>
@@ -303,9 +318,9 @@ VoltaXceed 有意针对 Volta（`sm_70`）进行深度专精，而非通用型�
 | **[benchmarks/prompts/README.md](benchmarks/prompts/README.md)** | 仓库内置 `.tok` / `.json` 基准提示词套件、`SHA256SUMS.txt` 与 `gen_long_ctx.py` |
 | **[docs/MODELS.md](docs/MODELS.md)** | 完整 Qwen4、Flash-Next 与 Mistral 5 模型/草稿目录、三级内存模式及 `vx fetch-mtp` |
 | **[docs/PRECISION_MODES.md](docs/PRECISION_MODES.md)** | `--mode default\|reproducible\|exact\|lossless\|fast`、严格与宽松规则及 `sm_70` KL 精度披露 |
-| **[docs/CLI_AND_ENV.md](docs/CLI_AND_ENV.md)** | 详细编译指南、CLI 参考手册、HTTP 本地回环安全说明及全部 119 个公开 `VX_*` 环境变量 |
+| **[docs/CLI_AND_ENV.md](docs/CLI_AND_ENV.md)** | 详细编译指南、CLI 参考手册、HTTP 本地回环安全说明及全部 148 个公开 `VX_*` 环境变量 |
 | **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | 内部引擎架构、三级动态缓存（Moving Market）、Volta `sm_70` 内核与代码库路线图 |
-| **[CHANGELOG.md](CHANGELOG.md)** · **[SECURITY.md](SECURITY.md)** · **[CONTRIBUTING.md](CONTRIBUTING.md)** | 版本变更记录（`v0.4.4`）、安全策略与贡献指南 |
+| **[CHANGELOG.md](CHANGELOG.md)** · **[SECURITY.md](SECURITY.md)** · **[CONTRIBUTING.md](CONTRIBUTING.md)** | 版本变更记录（`v0.4.5`）、安全策略与贡献指南 |
 
 ---
 

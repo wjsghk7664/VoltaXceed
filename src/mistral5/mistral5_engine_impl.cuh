@@ -45,6 +45,8 @@
 #include "mistral5/mistral5_env.h"
 #include "mistral5/mistral5_ep_aux.h"
 #include "mistral5/mistral5_kernels.cuh"
+#include "mistral5/mistral5_pp_plan.h"
+#include "mistral5/mistral5_pp_remote.h"
 #include "mistral5/mistral5_remote_aux.h"
 #include "mistral5/mistral5_spec_plan.h"
 #include "mistral5/mistral5_topk_sampler.h"
@@ -717,6 +719,7 @@ struct RankCtx {
   bool dev_initialized = false;
   cudaStream_t stream = nullptr;
   cudaStream_t copy_stream = nullptr;
+  cudaStream_t pp_tx_stream = nullptr;
   cudaStream_t promo_stream = nullptr;
   cudaStream_t route_stream = nullptr;
   cudaStream_t shared_stream = nullptr;
@@ -750,8 +753,12 @@ struct RankCtx {
   cudaEvent_t pp_s0_done[2] = {};
   cudaEvent_t pp_s1_recv[2] = {};
   cudaEvent_t pp_s1_read_done[2] = {};
+  cudaEvent_t pp_meta_done[2] = {};
   cudaEvent_t pp_s1_mtp_done = nullptr;
-  float* d_pp_streams[2] = {};  // [pp_buf_rows, 3, D] double-buffered PP handoff scratch (R0 & S1 lead)
+  float* d_pp_streams[2] = {};  // [pp_buf_rows, 3, D] double-buffered PP INPUT staging (stage leads)
+  float* d_pp_out[2] = {};      // [pp_buf_rows, 3, D] double-buffered PP OUTPUT snapshot (stage leads, disjoint from d_pp_streams!)
+  __half* d_pp_f16[2] = {};     // [pp_buf_rows, 3, D] FP16 remote PP wire staging
+  uint32_t* d_pp_ovf[2] = {};   // [1] overflow flag for remote PP FP16 wire conversion
   // Asymmetric TP(N)-NVLink + EP(N+K)-Asym (PCIe Routed-MoE Co-Processor) state
   bool is_ep_aux = false;
   int ep_owner_rank = -1;            // NVLink partner rank r in [0, tp_end()) for this aux rank
@@ -832,12 +839,13 @@ struct RankCtx {
   float* d_lora_scales = nullptr;
   float* d_lora_tmp = nullptr;
 
-  // Speculative verify temporary state pools (sized for max_verify_chains * max_chain_len)
+  // Speculative verify temporary state pools (flat row index `chain_offs[ci] + t`, sized for max_ver_rows)
   int max_ver_chains = 0;
-  float* d_gdp_S_ver = nullptr;     // [max_ver_chains, kMaxVerifyChain, n_gdp, H_l, 64, 128]
-  float* d_gdp_conv_ver = nullptr;  // [max_ver_chains, kMaxVerifyChain, n_gdp, 3, H_l * 704] (det/fallback)
-  float* d_gdp_qkv_ver = nullptr;   // [max_ver_chains, kMaxVerifyChain, n_gdp, H_l * 704] (Wave 6A Rank #6: 3x smaller!)
-  float* d_h_final_ver = nullptr;   // [max_ver_chains * kMaxVerifyChain, D]
+  int max_ver_rows = 0;
+  float* d_gdp_S_ver = nullptr;     // [max_ver_rows, n_gdp, H_l, 64, 128]
+  float* d_gdp_conv_ver = nullptr;  // [max_ver_rows, n_gdp, 3, H_l * 704] (det/fallback)
+  float* d_gdp_qkv_ver = nullptr;   // [max_ver_rows, n_gdp, H_l * 704] (Wave 6A Rank #6: 3x smaller!)
+  float* d_h_final_ver = nullptr;   // [max_ver_rows, D]
 
   // Activation scratch buffers (sized for max_buf_rows = max(max_rows, prefill_chunk))
   int buf_rows = 0;
@@ -891,20 +899,28 @@ struct RankCtx {
 
   // MoE execution scratch
   int max_exp_ff = 0;                 // actual max layer_max_ff across layers on this rank
+  bool all_local_moe_nm = false;      // true iff all local MoE layers (+ MTP if loaded) use W_dn neuron-major layout
+  bool has_dense_ffn_local = false;   // true iff any layer in [layer_beg, layer_end) is DenseReLU2
+  bool exp_h_is_f16_prefill = false;  // true iff d_exp_h uses 2 B/elem FusedRelu2F16 in prefill (4 B/elem for R<=64)
+  size_t exp_h_bytes = 0;             // allocated bytes of d_exp_h
   kern::VtqAct128* d_z_xq = nullptr;  // [buf_rows, D_lat / 128]
   float* d_z_rot_f32 = nullptr;       // [buf_rows, D_lat] (exact mode)
   __half* d_z_rot_f16 = nullptr;      // [buf_rows, D_lat] (lazy prefill 32-cell HMMA)
-  float* d_exp_h = nullptr;           // [max_batch_cells, max_exp_ff]
+  float* d_exp_h = nullptr;           // [max_batch_cells, max_exp_ff] (FP16 in VTQ-NM prefill, FP32 in decode/exact)
   kern::VtqAct128* d_exp_hq = nullptr; // [max_batch_cells, max_exp_ff / 128]
   float* d_exp_h_rot = nullptr;       // [max_batch_cells, max_exp_ff] (exact mode)
   __half* d_exp_h_rot_f16 = nullptr;  // [max_batch_cells, max_exp_ff] (lazy prefill 32-cell HMMA)
+  bool vtq_f16_z_tried = false;
   bool vtq_f16_tried = false;
   float* d_exp_cell_out = nullptr;    // [det_cells_cap, D_lat]
   int max_cells_cap = 0;
+  int max_cells_cap_f32 = 0;
+  int bucket_cells_cap = 0;
   int det_cells_cap = 0;
   uint64_t* d_exp_ptrs_up = nullptr;
   uint64_t* d_exp_ptrs_down = nullptr;
   int32_t* d_exp_starts = nullptr;
+  int32_t* d_cold_starts = nullptr;   // [2 * E]: per-expert [0, nc] bounds for resident cold-expert fallback
   int32_t* d_exp_cell_row = nullptr;
   float* d_exp_cell_w = nullptr;
   int32_t* d_exp_counts = nullptr;    // [2] = {ng, n_cells} (GPU-side resident MoE!)
@@ -1013,6 +1029,7 @@ struct RankCtx {
   uint64_t* h_exp_ptrs_up[2] = {};
   uint64_t* h_exp_ptrs_down[2] = {};
   int32_t* h_exp_starts[2] = {};
+  int32_t* h_exp_counts[2] = {};
   int32_t* h_exp_cell_row[2] = {};
   float* h_exp_cell_w[2] = {};
   int32_t* h_exp_ff_active[2] = {};
@@ -1062,7 +1079,7 @@ struct HostSnapshot {
   }
 };
 
-constexpr int kLl8MaxRows = 16;
+constexpr int kLl8MaxRows = 32;
 constexpr int kMaxGpuTopK = 128;
 
 enum class FastPassKind : int {
@@ -1087,6 +1104,7 @@ struct GraphKey {
   int has_mask = 0;
   int top_k = 0;
   int has_temp = 0;
+  int stage_id = -1;
   bool operator<(const GraphKey& o) const {
     if (kind != o.kind) return kind < o.kind;
     if (R != o.R) return R < o.R;
@@ -1095,7 +1113,8 @@ struct GraphKey {
     if (want_logits != o.want_logits) return want_logits < o.want_logits;
     if (has_mask != o.has_mask) return has_mask < o.has_mask;
     if (top_k != o.top_k) return top_k < o.top_k;
-    return has_temp < o.has_temp;
+    if (has_temp != o.has_temp) return has_temp < o.has_temp;
+    return stage_id < o.stage_id;
   }
 };
 
@@ -1192,6 +1211,135 @@ struct Mistral5Engine::Impl {
   int32_t* h_pp_pids[2] = {};
   int32_t* h_pp_ch[2] = {};  // [3] = {slot, off, len}
   float* h_emb_pinned_s1 = nullptr;
+  // General Topology-Adaptive Multi-Stage Hybrid TP x PP & 2-Node 40GbE RoCEv2 PP state
+  struct PpStageJob {
+    int mb_idx = 0;
+    int slot = 0;
+    int pos0 = 0;
+    int cb = 0;
+    bool is_final = false;
+    bool want_last_logits = false;
+    bool want_argmax = false;
+    bool want_all_logits = false;
+    std::vector<int32_t> tokens;
+    const void* rx_streams_ptr = nullptr;
+    bool rx_is_f16 = false;
+  };
+  struct PpStageDesc {
+    int stage_id = 0;
+    int r_beg = 0;
+    int r_end = 0;
+    int s_world = 1;
+    int tx_rank() const noexcept { return (s_world > 1) ? (r_end - 1) : r_beg; }
+    int layer_beg = 0;
+    int layer_end = 0;
+    int gdp_beg = 0;
+    int n_gdp_local = 0;
+    int mqa_beg = 0;
+    int n_mqa_local = 0;
+    bool owns_head = false;
+    bool p2p_all = false;
+    bool p2p_nvlink = false;
+    int p2p_root = 0;
+    bool ll8_enabled = false;
+    bool ll8_is_host = false;
+    int ll8_pack_mode = 0;
+    size_t ll8_stride = 0;
+    kern::Ll8Peers8 ll8_peers{};
+    uint2* h_ll8_ring = nullptr;
+    int cur_sync_id = 0;
+    int ll8_next_slot = 0;
+    bool ll8_eager_pending = false;
+    int ar_parity = 0;
+    bool ar_buf_in_use[2] = {false, false};
+    bool host_ar_h2d_inflight = false;
+    multi::ExecTopologyDesc topo{};
+    bool next_handoff_p2p = false;
+    float* h_handoff[2] = {};
+    int32_t* h_meta_sids[2] = {};
+    int32_t* h_meta_pids[2] = {};
+    int32_t* h_meta_ch[2] = {};
+    std::mutex slot_mu;
+    std::condition_variable slot_cv;
+    bool out_slot_free[2] = {true, true};
+    std::mutex q_mu;
+    std::condition_variable q_cv;
+    std::deque<PpStageJob> q;
+    bool stop = false;
+    bool busy = false;
+    std::thread worker;
+    std::atomic<uint64_t> expert_cells{0};
+    double wave_ms = 0.0;
+    double gpu_ms = 0.0;
+    cudaEvent_t prof_beg[2] = {};
+    cudaEvent_t prof_end[2] = {};
+    bool prof_inflight[2] = {false, false};
+  };
+  struct PpTxJob {
+    int mb_idx = 0;
+    int slot = 0;
+    int pos0 = 0;
+    int cb = 0;
+    bool is_final = false;
+    bool want_last_logits = false;
+    bool want_argmax = false;
+    bool want_all_logits = false;
+    bool use_f16 = true;
+    std::vector<int32_t> tokens;
+  };
+  bool pp_multi = false;
+  bool remote_pp_active = false;
+  bool remote_pp_is_head = false;   // true on primary when remote peer owns HEAD stages (L0..L_cut-1) and primary owns TAIL (NVLink + lm_head + MTP)
+  bool is_remote_tail = false;      // true on worker when acting as remote TAIL (owns lm_head)
+  bool is_remote_head = false;      // true on worker when acting as remote HEAD (owns L0..L_cut-1 + token_embd)
+  bool remote_pp_has_mtp = false;
+  bool remote_pp_mtp_graphs = false;
+  int remote_pp_max_ver_chains = 0;
+  int remote_pp_max_ver_rows = 0;
+  bool pp_stage_graphs_enabled = false;
+  std::vector<ChainCommitIn> pending_head_commits;
+  const Mistral5Engine::PpHeadMbCallback* pp_head_mb_cb = nullptr;
+  bool pp_owns_entry() const { return !is_remote_tail && !remote_pp_is_head; }
+  bool pp_owns_exit() const { return !is_remote_head && !(remote_pp_active && !remote_pp_is_head); }
+  bool is_remote_worker() const { return is_remote_tail || is_remote_head; }
+  int pp_mb_cap = 512;
+  bool pp_mb_explicit = false;
+  bool pp_force_fp32_wire = false;
+  int pp_remote_gpus = 0;
+  int pp_remote_stages = 0;
+  std::string pp_remote_report;
+  std::vector<M5PpStageSpec> pp_full_plan_stages;
+  std::vector<std::unique_ptr<PpStageDesc>> stages;
+  std::unique_ptr<M5PpClient> pp_client;
+  std::mutex pp_s3_mu;
+  uint16_t* h_pp_tx_f16[2] = {};
+  float* h_pp_tx_f32[2] = {};
+  uint32_t* h_pp_tx_ovf[2] = {};
+  std::mutex pp_tx_slot_mu;
+  std::condition_variable pp_tx_slot_cv;
+  bool pp_tx_slot_free[2] = {true, true};
+  std::mutex pp_tx_q_mu;
+  std::condition_variable pp_tx_q_cv;
+  std::deque<PpTxJob> pp_tx_q;
+  bool pp_tx_stop = false;
+  bool pp_tx_busy = false;
+  std::thread pp_tx_thread;
+  double pp_tx_wave_ms = 0.0;
+  void* h_tail_rx[2] = {};
+  std::mutex tail_rx_mu;
+  std::condition_variable tail_rx_cv;
+  bool tail_rx_free[2] = {true, true};
+  int tail_wave_slot = -1;
+  int tail_wave_mb_count = 0;
+  std::mutex pp_wave_mu;
+  std::condition_variable pp_wave_cv;
+  bool pp_wave_done = false;
+  bool pp_wave_failed = false;
+  std::exception_ptr pp_wave_exc;
+  int32_t pp_wave_argmax = -1;
+  std::vector<float> pp_wave_last_logits;
+  std::vector<std::vector<float>> pp_wave_all_logits;
+  std::vector<float> pp_wave_remote_stage_ms;
   // Asymmetric TP(N)-NVLink + EP(N+K)-Asym (DEFAULT for Kx PCIe + Nx NVLink, e.g. 5x 4+1, 6x 4+2!):
   // ranks[0..N-1] = pure NVLink clique (TP=N, all GDP/MQA/Dense/Shared/MTP/LM Head, LL128_BF16, 0 PCIe AR!)
   // ranks[N..W-1] = Kx PCIe pure Routed-MoE Co-Processors paired 1:1 with owner = a % N (parallel PCIe & HBM!)
@@ -1210,12 +1358,79 @@ struct Mistral5Engine::Impl {
   int ep_aux_beg() const { return tp_end(); }
   int ep_aux_end() const { return W; }
   int s1_world() const { return pp_hybrid ? (W - 1) : tp_end(); }
-  int s0_end() const { return pp_hybrid ? 1 : tp_end(); }
+  int s0_end() const { return (pp_multi && !stages.empty()) ? stages[0]->r_end : (pp_hybrid ? 1 : tp_end()); }
+  int head_beg() const { return (pp_multi && !stages.empty()) ? stages.back()->r_beg : s1_beg(); }
+  int head_end() const { return (pp_multi && !stages.empty()) ? stages.back()->r_end : tp_end(); }
+  bool stage_p2p_all(int stage_id) const {
+    if (pp_multi && stage_id >= 0 && static_cast<size_t>(stage_id) < stages.size()) {
+      return stages[static_cast<size_t>(stage_id)]->p2p_all;
+    }
+    return p2p_all;
+  }
+  bool stage_p2p_nvlink(int stage_id) const {
+    if (pp_multi && stage_id >= 0 && static_cast<size_t>(stage_id) < stages.size()) {
+      return stages[static_cast<size_t>(stage_id)]->p2p_nvlink;
+    }
+    return p2p_nvlink;
+  }
+  bool stage_ll8_enabled(int stage_id) const {
+    if (pp_multi && stage_id >= 0 && static_cast<size_t>(stage_id) < stages.size()) {
+      return stages[static_cast<size_t>(stage_id)]->ll8_enabled;
+    }
+    return ll8_enabled;
+  }
+  bool stage_ll8_is_host(int stage_id) const {
+    if (pp_multi && stage_id >= 0 && static_cast<size_t>(stage_id) < stages.size()) {
+      return stages[static_cast<size_t>(stage_id)]->ll8_is_host;
+    }
+    return ll8_is_host;
+  }
+  size_t stage_ll8_stride(int stage_id) const {
+    if (pp_multi && stage_id >= 0 && static_cast<size_t>(stage_id) < stages.size()) {
+      return stages[static_cast<size_t>(stage_id)]->ll8_stride;
+    }
+    return ll8_stride;
+  }
+  const kern::Ll8Peers8& stage_ll8_peers(int stage_id) const {
+    if (pp_multi && stage_id >= 0 && static_cast<size_t>(stage_id) < stages.size()) {
+      return stages[static_cast<size_t>(stage_id)]->ll8_peers;
+    }
+    return ll8_peers;
+  }
+  int stage_ll8_pack_mode(int stage_id) const {
+    if (pp_multi && stage_id >= 0 && static_cast<size_t>(stage_id) < stages.size()) {
+      return stages[static_cast<size_t>(stage_id)]->ll8_pack_mode;
+    }
+    return ll8_pack_mode;
+  }
+  bool& stage_ll8_eager_pending_ref(int stage_id) {
+    if (pp_multi && stage_id >= 0 && static_cast<size_t>(stage_id) < stages.size()) {
+      return stages[static_cast<size_t>(stage_id)]->ll8_eager_pending;
+    }
+    return ll8_eager_pending;
+  }
+  bool stage_can_graph(int stage_id) const {
+    if (!pp_multi || !pp_stage_graphs_enabled || stage_id < 0 || static_cast<size_t>(stage_id) >= stages.size()) {
+      return false;
+    }
+    const PpStageDesc& st = *stages[static_cast<size_t>(stage_id)];
+    if (st.s_world > 1 && !st.ll8_enabled) return false;
+    for (int r = st.r_beg; r < st.r_end; ++r) {
+      const RankCtx& Rk = ranks[static_cast<size_t>(r)];
+      for (int l = st.layer_beg; l < st.layer_end; ++l) {
+        if (ffn_kinds[static_cast<size_t>(l)] == model::FfnKind::MoE &&
+            !Rk.layers[static_cast<size_t>(l)].moe.is_all_resident()) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
   bool can_fused_mtp_draft() const {
     return fused_mtp_enabled && mtp_graphs_enabled && gpu_emb_ready && (mtp_mf != nullptr) && !dflash2_sess;
   }
   bool can_fused_mtp_verify() const {
-    return fused_mtp_enabled && graphs_enabled && gpu_emb_ready && (mtp_mf != nullptr) && !dflash2_sess &&
+    return !pp_multi && fused_mtp_enabled && graphs_enabled && gpu_emb_ready && (mtp_mf != nullptr) && !dflash2_sess &&
            (!pp_hybrid || pp_p2p_handoff);
   }
   bool trace_on = false;
@@ -1224,10 +1439,11 @@ struct Mistral5Engine::Impl {
   bool emb_inflight = false;
   struct ProfAcc {
     double wide_res = 0, gdp_proj = 0, gdp_ssm = 0, mqa_proj = 0, mqa_attn = 0;
-    double dense_ffn = 0, moe_route = 0, moe_shared = 0, moe_vtq = 0, allreduce = 0, lm_head = 0;
+    double dense_ffn = 0, moe_route = 0, moe_shared = 0, moe_vtq = 0, moe_vtq_up = 0, moe_vtq_dn = 0, allreduce = 0, lm_head = 0;
     int calls = 0;
     void reset() { *this = {}; }
   } prof{};
+  int prof_rank() const { return (pp_multi && !stages.empty()) ? stages.back()->r_beg : s1_beg(); }
   cudaEvent_t prof_e0 = nullptr, prof_e1 = nullptr;
 
   // Zero-overhead deferred microsecond per-phase profiler (VX_M5_PROFILE=1).
@@ -1839,9 +2055,15 @@ struct Mistral5Engine::Impl {
   void ensure_dsa_scratch(RankCtx& Rk, int R);
   void ensure_wy_scratch(RankCtx& Rk, int T);
   size_t lazy_prefill_scratch_reserve_bytes(const RankCtx& Rk) const;
-  bool ensure_vtq_f16_scratch(RankCtx& Rk);
+  bool ensure_vtq_f16_scratch(RankCtx& Rk, bool need_h_rot = true);
   int open_slot();
   void close_slot(int slot);
+  void pp_tail_open_slot(int slot);
+  void pp_tail_close_slot(int slot);
+  std::vector<M5PpLayerDesc> build_pp_layer_descs(uint64_t& out_lm_head_bytes) const;
+  M5PpNodeTopology probe_local_pp_topology(const std::vector<int>& devs) const;
+  void init_stage_collectives_and_handoffs(bool p2p_disabled, bool p2p_force_pcie, bool launch_blocking, bool ll8_env_on);
+  void free_pp_multi_resources() noexcept;
 
   // ---- mistral5_engine_collectives.cu ----
   void prof_begin();
@@ -1858,16 +2080,21 @@ struct Mistral5Engine::Impl {
   void vxp_print_acc(const char* tag, VxpAcc& acc);
   void vxp_flush_all();
   bool det_mode() const;
-  bool can_use_ll8(int64_t n_elems) const;
-  M5CollectivePlan plan_fused_ar(M5CollectiveOp op, int R) const;
-  void begin_ll8_pass();
+  bool can_use_ll8(int64_t n_elems, int stage_id = -1) const;
+  M5CollectivePlan plan_fused_ar(M5CollectiveOp op, int R, int stage_id = -1) const;
+  void begin_ll8_pass(int stage_id = -1);
   void allreduce_ar_buf(int64_t n_elems, bool force_f32 = false, int stage_id = 1);
+  void sp_prefill_ar_wide_res_to_ffn(int r_beg, int r_end, int l, int R, int stage_id = -1);
+  void sp_prefill_ar_wide_res_to_next(int r_beg, int r_end, int l, bool is_ffn_wr, int R, int stage_id = -1);
+  void sp_prefill_local_wide_res_to_next(int r_beg, int r_end, int l, int R, int stage_id = -1);
+  void sp_prefill_rs_moe_buf(int r_beg, int r_end, int l, int R, int stage_id = -1);
+  bool try_run_resident_moe_cublas_prefill(int R, int layer_idx, int r_beg, int r_end, int stage_id = -1);
   bool try_eager_fused_ar_wide_res_to_ffn(int r_beg, int r_end, int stage_id, int l, int R);
   bool try_eager_fused_ar_wide_res_to_next(int r_beg, int r_end, int stage_id, int l, bool is_ffn_wr, int R);
   bool try_eager_fused_ar_moe_routed_norm(int r_beg, int r_end, int stage_id, int layer_idx, bool is_mtp, int R);
   bool try_eager_fused_ar_mtp_add2_norm(int r_beg, int r_end, int stage_id, int R);
   bool try_eager_fused_ar_mtp_copy_norm(int r_beg, int r_end, int stage_id, int R);
-  void allgather_seg_route(int r_beg, int r_end, int R);
+  void allgather_seg_route(int r_beg, int r_end, int R, int stage_id = -1);
   void enqueue_seg_route_shard_rank(RankCtx& Rk, const MoeLayerWeights& m, const float* x_in, int R,
                                     bool use_det, cudaStream_t s, void* q8_scratch, kern::CublasCtx* cb);
   void gather_embeddings_to_gpus(const std::vector<int32_t>& tokens, int r_beg = 0, int r_end = -1,
@@ -1910,7 +2137,8 @@ struct Mistral5Engine::Impl {
   void begin_sc_lookahead(int R, int layer_idx, int r_beg, int r_end);
   void kick_sc_lookahead_cpu_moe();
   void cancel_sc_lookahead() noexcept;
-  void run_latent_moe(int R, int layer_idx, bool is_mtp, int r_beg = 0, int r_end = -1, int stage_id = 1);
+  void run_latent_moe(int R, int layer_idx, bool is_mtp, int r_beg = 0, int r_end = -1, int stage_id = 1,
+                      bool sp_pf = false);
 
   // ---- mistral5_engine_decode.cu ----
   void enqueue_wide_res_write_and_next(RankCtx& Rk, const WideResWeights& wr,
@@ -1955,6 +2183,45 @@ struct Mistral5Engine::Impl {
                            std::vector<TopKRow>* topk_out = nullptr,
                            std::vector<float>* argmax_prob_out = nullptr);
   void decode_batch(const std::vector<StepRowIn>& rows, StepOut& out);
+  void start_pp_workers();
+  void stop_pp_workers() noexcept;
+  void pp_fail_wave(std::exception_ptr e) noexcept;
+  void pp_stage_worker_loop(int stage_id) noexcept;
+  void pp_tx_worker_loop() noexcept;
+  void handoff_stage_to_next_direct(int stage_id, int R);
+  void prefill_multistage_pp(int slot, const std::vector<int32_t>& tokens, bool want_last_logits,
+                             std::vector<float>* logits_out, int32_t* argmax_out,
+                             bool want_all_logits, std::vector<std::vector<float>>* all_logits_out);
+  void decode_batch_multistage_pp(const std::vector<StepRowIn>& rows, StepOut& out);
+  void pp_tail_begin_wave(int slot);
+  void pp_tail_submit_mb(int slot, int pos0, int cb, const void* streams_data, bool is_f16,
+                         bool is_final, bool want_last_logits, bool want_argmax,
+                         bool want_all_logits, const int32_t* tokens = nullptr);
+  void pp_tail_finish_wave(int32_t* argmax_out, std::vector<float>* last_logits_out,
+                           std::vector<std::vector<float>>* all_logits_out,
+                           std::vector<float>* stage_ms_out);
+  void pp_tail_decode_batch(const std::vector<StepRowIn>& rows, const std::vector<int32_t>& pos_ids,
+                            const void* streams_data, bool is_f16, StepOut& out);
+  void pp_tail_verify_chains(const std::vector<ChainVerifyIn>& chains,
+                             const std::vector<int32_t>& pos_ids,
+                             const std::vector<int32_t>& ch_slots,
+                             const std::vector<int32_t>& ch_offs,
+                             const std::vector<int32_t>& ch_lens,
+                             const void* streams_data, bool is_f16,
+                             std::vector<ChainVerifyOut>& out);
+  void pp_tail_commit_chains(const std::vector<ChainCommitIn>& commits);
+  void pp_head_prefill_wave(int slot, int pos0, const int32_t* tokens, int n_tokens, int mb_rows,
+                            const Mistral5Engine::PpHeadMbCallback& on_mb);
+  void pp_head_decode_batch(const std::vector<int32_t>& req_slots, const std::vector<int32_t>& pos_ids,
+                            const std::vector<int32_t>& tokens,
+                            std::vector<uint8_t>& out_streams, bool& out_is_f16);
+  void pp_head_verify_chains(const std::vector<int32_t>& tokens, const std::vector<int32_t>& pos_ids,
+                             const std::vector<int32_t>& ch_slots, const std::vector<int32_t>& ch_offs,
+                             const std::vector<int32_t>& ch_lens,
+                             std::vector<uint8_t>& out_streams, bool& out_is_f16);
+  void pp_head_commit_chains(const std::vector<ChainCommitIn>& commits);
+  void flush_pending_head_commits();
+  bool run_pp_stage_graph_body(int stage_id, RunMode mode, int R, int max_kv_len, int n_chains);
 
   // ---- mistral5_engine_spec.cu ----
   void mtp_draft_batch_impl(const std::vector<int>& req_slots, const std::vector<int32_t>& tokens,

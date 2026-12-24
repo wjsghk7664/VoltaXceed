@@ -1,6 +1,7 @@
 // Serving Backend (Mistral5GpuBackend) and CLI helpers (vx run / vx prefill / vx gpu-kcheck)
 // for Mistral 5 / NemoChonk on Volta sm_70.
 #include "mistral5/mistral5_engine.h"
+#include "mistral5/mistral5_pp_plan.h"
 #include "mistral5/mistral5_remote_aux.h"
 #include "mistral5/mistral5_spec_plan.h"
 #include "mistral5/mistral5_topk_sampler.h"
@@ -1087,19 +1088,34 @@ class Mistral5GpuBackend final : public serve::Backend {
       run_plain_batch(plain_idx);
     }
 
-    // 2. Speculative MTP chain items (processed in waves of <= max_verify_chains)
+    // 2. Speculative MTP chain items (processed in waves respecting BOTH max_verify_chains AND max_verify_rows!)
     if (!spec_idx.empty()) {
       static const bool grammar_jump_on = [] {
         const char* s = std::getenv("VX_GRAMMAR_JUMP");
         return !s || !*s || std::atoi(s) != 0;
       }();
       const int max_wave = std::max(1, eng_->max_verify_chains());
-      for (size_t w0 = 0; w0 < spec_idx.size(); w0 += static_cast<size_t>(max_wave)) {
-        const size_t wb = std::min(static_cast<size_t>(max_wave), spec_idx.size() - w0);
+      const int max_wave_rows = std::max(max_wave, eng_->max_verify_rows());
+      for (size_t w0 = 0; w0 < spec_idx.size(); ) {
+        size_t wb = 0;
+        int wave_rows = 0;
+        while (w0 + wb < spec_idx.size() && static_cast<int>(wb) < max_wave) {
+          const auto& it = items[spec_idx[w0 + wb]];
+          const int rem_ctx_w = std::max(0, info_.max_context - eng_->position(it.slot) - 1);
+          const int est_d = spec::clamp_draft_cap(
+              std::min({it.policy.max_nodes, it.policy.max_depth, info_.auto_draft_nodes, rem_ctx_w}),
+              it.policy);
+          const int est_cl = 1 + std::max(0, est_d);
+          if (wb > 0 && wave_rows + est_cl > max_wave_rows) break;
+          wave_rows += est_cl;
+          ++wb;
+        }
+        if (wb == 0) wb = 1;
 
         // Initialize per-item DraftTree & TreeBuilder (DFlash2 single-pass block-diffusion OR Native MTP)
         std::vector<size_t> wave_items(spec_idx.begin() + static_cast<std::ptrdiff_t>(w0),
                                        spec_idx.begin() + static_cast<std::ptrdiff_t>(w0 + wb));
+        w0 += wb;
         auto run_spec_wave = [&](std::vector<size_t> cur_wave) {
          while (!cur_wave.empty()) {
           const size_t cur_wb = cur_wave.size();
@@ -1453,12 +1469,12 @@ class Mistral5GpuBackend final : public serve::Backend {
           max_d = std::min(max_d, cap_d);
         }
 
-        // Fast Path A: Multi-Slot (cur_wb = 1..4) 1-Graph GPU-Fused MtpChain + Verify (LITERALLY 1 CPU sync per round!)
+        // Fast Path A: Multi-Slot (cur_wb = 1..16) 1-Graph GPU-Fused MtpChain + Verify (LITERALLY 1 CPU sync per round!)
         // Supports T=0.0 Lossless (fused argmax), T=0.0 Relaxed, and mixed VX_ADAPTIVE_RELAX waves (in-graph GPU Top-20)!
         bool fused_mv_done = false;
         std::vector<ChainVerifyOut> fused_mv_vout;
         int fused_mv_vtk = 0;
-        if (cur_wb >= 1 && cur_wb <= 4 && !use_dmtp_single && !use_mtp_adapt && eng_->info().has_mtp && !eng_->has_dflash2()) {
+        if (cur_wb >= 1 && cur_wb <= 16 && !use_dmtp_single && !use_mtp_adapt && eng_->info().has_mtp && !eng_->has_dflash2()) {
           bool all_fg = true;
           bool any_relax = false;
           int fvtk = 0;
@@ -1487,7 +1503,7 @@ class Mistral5GpuBackend final : public serve::Backend {
               fvtk = std::max(fvtk, vtk_k);
             }
           }
-          int eff_d = all_fg ? resolve_m5_fused_wave_depth(mtp_plan_d, 16) : 0;
+          int eff_d = all_fg ? resolve_m5_fused_wave_depth(mtp_plan_d, 32) : 0;
           if (cur_wb == 1 && eff_d >= 3 && adapt_d_on && !any_relax) {
             const auto em_it = slot_ema_tau_.find(wave_slots[0]);
             const float ema = (em_it != slot_ema_tau_.end()) ? em_it->second : 3.0f;
@@ -3125,6 +3141,25 @@ Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o
       has_opt(norm, "remote-aux") ? get_opt(norm, "remote-aux") : std::string{},
       has_opt(norm, "aux-peer") ? get_opt(norm, "aux-peer") : std::string{},
       platform::env_utf8("VX_M5_REMOTE_AUX"));
+  c.pp_peer = resolve_m5_pp_peer_spec(
+      has_opt(norm, "pp-peer") ? get_opt(norm, "pp-peer") : std::string{},
+      platform::env_utf8("VX_M5_PP_PEER"));
+  if (has_opt(norm, "parallel")) {
+    std::string pm = get_opt(norm, "parallel");
+    for (char& ch : pm) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (pm == "pp") {
+      c.pp_enable = true;
+    } else if (pm == "pp-pure" || pm == "pp_pure" || pm == "pure-pp" || pm == "pure_pp") {
+      c.pp_enable = true;
+      c.pp_pure_1gpu = true;
+    }
+  }
+  if (!c.pp_peer.empty()) {
+    c.pp_enable = true;
+  }
+  if (c.pp_enable && !c.remote_aux.empty()) {
+    fail("mistral5: --pp-peer / --parallel pp cannot be combined with --remote-aux");
+  }
 
   // Reuse canonical --draft parser (supports "auto" and non-negative integer; rejects invalid tokens).
   c.draft_depth = default_draft_depth;

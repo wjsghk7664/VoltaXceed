@@ -54,6 +54,7 @@ extern char** environ;
 #include "kern/registry.h"
 #include "lora/lora.h"
 #include "core/kv_mode.h"
+#include "mistral5/mistral5_pp_plan.h"
 #include "mistral5/mistral5_remote_aux.h"
 #include "model/qwen4exp.h"
 #include "platform/platform.h"
@@ -890,7 +891,10 @@ ReplicaPlan resolve_replica_plan(const Args& a, const ModelCtx& m, const GpuHook
       m.is_ds41, m.mb.has_value(), (m.mb && m.mb->hp.is_mistral5()),
       a.has("remote-aux") ? a.get("remote-aux") : std::string{},
       a.has("aux-peer") ? a.get("aux-peer") : std::string{},
-      platform::env_utf8("VX_M5_REMOTE_AUX"));
+      platform::env_utf8("VX_M5_REMOTE_AUX")) ||
+      (!m.is_ds41 && m.mb.has_value() && m.mb->hp.is_mistral5() &&
+       !mistral5::resolve_m5_pp_peer_spec(a.has("pp-peer") ? a.get("pp-peer") : std::string{},
+                                          platform::env_utf8("VX_M5_PP_PEER")).empty());
   if (p.stages_opt.find(';') != std::string::npos) {
     const auto groups = split_ch(p.stages_opt, ';');
     p.n_rep = std::max(1, static_cast<int>(groups.size()));

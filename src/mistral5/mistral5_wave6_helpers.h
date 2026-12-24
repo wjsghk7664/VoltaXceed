@@ -335,22 +335,31 @@ inline constexpr M5WorkerOutMode m5_worker_select_out_mode(
   return M5WorkerOutMode::CpuFp32;
 }
 
-// ---- Wave 6C-1 Pillar 1: Volta sm_70 HMMA.884 Tensor Core Q8S GEMM Eligibility & Split-K Policy ----
+// ---- Wave 6C-1 Pillar 1 + Wave 2 Pillar D2: Volta sm_70 HMMA.884 Tensor Core Q8S GEMM Eligibility & Split-K Policy ----
+
+inline constexpr int m5_q8s_hmma_ntiles(int R) noexcept {
+  return (R > 16) ? 4 : ((R > 8) ? 2 : 1);
+}
 
 inline constexpr bool m5_q8s_hmma_eligible(int R, int M, int K, bool det_mode) noexcept {
-  return !det_mode && (R >= 3) && (R <= 16) && (M >= 64) && (K >= 128) && ((K & 127) == 0);
+  return !det_mode && (R >= 3) && (R <= 32) && (M >= 64) && (K >= 128) && ((K & 127) == 0);
 }
 
 // Chooses intra-CTA Split-K KS in {1, 2, 4, 8} (RG = 8/KS groups of 8 output rows/CTA) to saturate
-// Volta's 80 SMs across all Flash-422B projections (M = 384..5632, K = 384..5632) at R in [3..16].
+// Volta's 80 SMs across all Mistral 5 projections at R in [3..32] with single-pass weight reads (gy == 1):
+//   - R in [3..8]  (N_TILES=1): KS <= 8 (SMEM <= 22.5 KB)
+//   - R in [9..16] (N_TILES=2): KS <= 4 (SMEM <= 22.5 KB, 2x less HBM2 weight traffic vs N_TILES=1!)
+//   - R in [17..32](N_TILES=4): KS <= 2 (SMEM <= 25.5 KB, 4x less HBM2 weight traffic vs N_TILES=1!)
 inline constexpr int m5_q8s_hmma_choose_ks(int R, int M, int K) noexcept {
-  const int gy = (R + 7) >> 3;
+  const int nt = m5_q8s_hmma_ntiles(R);
+  const int max_ks = (nt == 4) ? 2 : ((nt == 2) ? 4 : 8);
   const int n_tiles = K >> 7;        // K / 128
   const int blk_k1 = (M + 63) >> 6;  // KS=1 -> 64 rows/CTA
-  if (blk_k1 * gy < 40 && n_tiles >= 16) return 8;   // M <= 2560 -> 48..320 CTAs, 0 K-loop syncs!
-  if (blk_k1 * gy < 120 && n_tiles >= 4) return 4;   // M <= 7680 -> 288..352 CTAs (GDP qkv_gate, o_proj, Dense)
-  if (blk_k1 * gy < 240 && n_tiles >= 2) return 2;   // e.g. GDP o_proj K=384 (n_tiles=3) -> 176 CTAs!
-  return 1;
+  int ks = 1;
+  if (blk_k1 < 40 && n_tiles >= 16) ks = 8;        // M <= 2560 -> 48..320 CTAs, 0 K-loop syncs!
+  else if (blk_k1 < 120 && n_tiles >= 4) ks = 4;   // M <= 7680 -> 288..352 CTAs (GDP qkv_gate, o_proj, Dense)
+  else if (blk_k1 < 240 && n_tiles >= 2) ks = 2;   // e.g. GDP o_proj K=384 (n_tiles=3) -> 176 CTAs!
+  return (ks > max_ks) ? max_ks : ks;
 }
 
 // IEEE-754 float32 -> float16 round-to-nearest-even (host-safe, zero CUDA runtime dependency).
@@ -708,6 +717,11 @@ inline constexpr int m5_vtq_nm_choose_ks(int K, int ng_max, bool atomic_out, boo
     if (K >= 2048) return (eff_ng <= 16) ? 20 : ((eff_ng <= 32) ? 10 : ((eff_ng <= 64) ? 5 : 2));
     if (K >= 1024) return (eff_ng <= 16) ? 10 : ((eff_ng <= 32) ? 5 : 2);
     return (eff_ng <= 16) ? 5 : 2;
+  }
+  if (K >= 6144 && device_counted) {
+    // GPU-bucketed large-ff VTQ_NM HMMA prefill (e.g. Flash-422B ff=7168, ng_max=128..512):
+    // Prevents 6-SM hot-expert straggler tail across TP1/TP2/TP4 stages (live 9x V100: R1 -13.8%, R0 -7.2%, S1 -3.1%).
+    return (eff_ng <= 8) ? 16 : ((eff_ng <= 16) ? 12 : 8);
   }
   if (K >= 4096) return (eff_ng <= 8) ? 16 : ((eff_ng <= 16) ? 8 : ((eff_ng <= 32) ? 4 : ((eff_ng <= 96) ? 2 : 1)));
   if (K >= 2048) return (eff_ng <= 8) ? 10 : ((eff_ng <= 16) ? 5 : ((eff_ng <= 32) ? 2 : 1));
