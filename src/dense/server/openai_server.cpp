@@ -4986,7 +4986,7 @@ bool OpenAIServer::run_canonical_chat(
 
   tok::StreamDecoder content_dec(tok);
   StopSequenceFilter stop_filter(creq.stop_sequences);
-  const bool is_gemma4 = (target.spec().family == model::Family::Gemma4);
+  const bool is_gemma4 = (rt.target().spec().family == model::Family::Gemma4);
   const bool buffer_forced_tool = (!is_muse && constrained_tool_grammar);
   const bool parse_think_tags = (!is_muse && !is_gemma4 && !creq.raw_prompt && !buffer_forced_tool) &&
                                 (!grammar || tools_active || enable_thinking);
@@ -6437,7 +6437,7 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
   choices.reserve(static_cast<size_t>(n_choices));
   handles.reserve(static_cast<size_t>(n_choices));
 
-  const bool is_gemma4 = (target.spec().family == model::Family::Gemma4);
+  const bool is_gemma4 = (rt.target().spec().family == model::Family::Gemma4);
   const bool buffer_non_muse_forced_tool = (!is_muse && constrained_tool_grammar);
   const bool parse_think_tags = (!is_muse && !is_gemma4 && !buffer_non_muse_forced_tool) &&
                                 (!grammar || tools_active || enable_thinking);
