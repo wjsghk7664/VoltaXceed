@@ -475,11 +475,11 @@ std::string hostname() {
 }
 
 fs::path cache_dir() {
-  if (const auto a = env_utf8("LOCALAPPDATA"); a && !a->empty()) return utf8_path(*a) / "voltaxceed";
-  if (const auto u = env_utf8("USERPROFILE"); u && !u->empty()) return utf8_path(*u) / ".cache" / "voltaxceed";
+  if (const auto a = env_utf8("LOCALAPPDATA"); a && !a->empty()) return utf8_path(*a) / "cudaxceed";
+  if (const auto u = env_utf8("USERPROFILE"); u && !u->empty()) return utf8_path(*u) / ".cache" / "cudaxceed";
   std::error_code ec;
   fs::path tmp = fs::temp_directory_path(ec);
-  return (ec ? fs::path(".") : tmp) / "voltaxceed";
+  return (ec ? fs::path(".") : tmp) / "cudaxceed";
 }
 
 fs::path executable_dir() {

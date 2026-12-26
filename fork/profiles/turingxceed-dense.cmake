@@ -2,7 +2,7 @@
 # TuringXceed-Dense fork profile (NVIDIA Turing sm_75 · Lightweight Dense/VLM only)
 set(CX_BRAND_NAME "TuringXceed-Dense")
 set(CX_BRAND_SLUG "turingxceed-dense")
-set(CX_FORK_VERSION "1.0.0")
+set(CX_FORK_VERSION "1.0.1")
 set(CX_COMPAT_BIN_ALIAS "txd")
 set(CX_ARCH_PACKS "turing;portable" CACHE STRING "Active architecture packs")
 set(CX_MODEL_SCOPE "dense" CACHE STRING "Model scope")

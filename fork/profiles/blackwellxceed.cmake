@@ -1,7 +1,7 @@
 # BlackwellXceed fork profile (NVIDIA Blackwell sm_100a / sm_120a / sm_121a · MoE + Dense)
 set(CX_BRAND_NAME "BlackwellXceed")
 set(CX_BRAND_SLUG "blackwellxceed")
-set(CX_FORK_VERSION "1.0.0")
+set(CX_FORK_VERSION "1.0.1")
 set(CX_ARCH_PACKS "blackwell;ampere;portable" CACHE STRING "Active architecture packs")
 set(CX_MODEL_SCOPE "all" CACHE STRING "Model scope")
 if(NOT DEFINED CX_CUDA_ARCH AND NOT DEFINED VX_CUDA_ARCH AND NOT DEFINED VX_CUDA_ARCHS AND NOT CX_NATIVE_ARCH AND NOT VX_NATIVE_ARCH)

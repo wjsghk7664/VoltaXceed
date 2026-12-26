@@ -137,9 +137,9 @@ namespace {
 
 struct ApiError : std::runtime_error {
   int status;
-  std::string type, param;
-  ApiError(int s, const std::string& m, std::string t = "invalid_request_error", std::string p = {})
-      : std::runtime_error(m), status(s), type(std::move(t)), param(std::move(p)) {}
+  std::string type, param, code;
+  ApiError(int s, const std::string& m, std::string t = "invalid_request_error", std::string p = {}, std::string c = {})
+      : std::runtime_error(m), status(s), type(std::move(t)), param(std::move(p)), code(std::move(c)) {}
 };
 
 json parse_json_bounded(std::string_view s, int max_depth = 64) {
@@ -216,8 +216,13 @@ namespace {
 
 // Every reply body is dumped with error_handler_t::replace: invalid UTF-8 in generated text (a byte-level token
 // sequence the model left unfinished) becomes U+FFFD instead of failing the request.
-HttpReply error_reply(int status, const std::string& msg, const std::string& type = "invalid_request_error", const std::string& param = {}) {
-  json e = {{"error", {{"message", msg}, {"type", type}, {"param", param.empty() ? json(nullptr) : json(param)}, {"code", nullptr}}}};
+HttpReply error_reply(int status, const std::string& msg, const std::string& type = "invalid_request_error",
+                      const std::string& param = {}, const std::string& code = {}) {
+  json e = {{"error",
+             {{"message", msg},
+              {"type", type},
+              {"param", param.empty() ? json(nullptr) : json(param)},
+              {"code", code.empty() ? json(nullptr) : json(code)}}}};
   return HttpReply{status, "application/json", e.dump(-1, ' ', false, json::error_handler_t::replace)};
 }
 
@@ -2306,7 +2311,12 @@ struct ApiSink final : Sink {
       std::fprintf(stderr, "api: request internal error: %s\n", error.c_str());
       return error_reply(500, "internal server error", etype);
     }
-    return error_reply(status, error, etype);
+    std::string ecode;
+    if (status == 400 &&
+        (error.find("exceeds the context") != std::string::npos || error.find("context window") != std::string::npos)) {
+      ecode = "context_length_exceeded";
+    }
+    return error_reply(status, error, etype, {}, ecode);
   }
 
   HttpReply wait_reply(Scheduler& sched, const std::function<bool()>& is_closed) {
@@ -3615,6 +3625,14 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
         kw["reasoning_effort"] = e;
       }
     }
+    if (kw.contains("reasoning_effort") && kw["reasoning_effort"].is_string() && !kw.contains("enable_thinking")) {
+      const std::string re = kw["reasoning_effort"].get<std::string>();
+      if (re == "none" || re == "off" || re == "false") {
+        kw["enable_thinking"] = false;
+      } else if (re == "low" || re == "medium" || re == "high" || re == "xhigh" || re == "minimal") {
+        kw["enable_thinking"] = true;
+      }
+    }
     const bool has_structured_rf =
         j.contains("response_format") && j["response_format"].is_object() &&
         j["response_format"].contains("type") && j["response_format"]["type"].is_string() &&
@@ -3632,6 +3650,35 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
         kw["reasoning_effort"] = kw["enable_thinking"].get<bool>() ? "high" : "no_think";
       } else {
         kw["reasoning_effort"] = c.thinking_default ? "high" : "no_think";
+      }
+    } else if (tmpl && !mistral_dialect) {
+      const std::string_view tpl_src = tmpl->source();
+      const bool tpl_prefers_off =
+          tpl_src.find("'off'") != std::string_view::npos &&
+          tpl_src.find("'none'") == std::string_view::npos;
+      const bool tpl_strict_no_medium =
+          tpl_src.find("raise_exception") != std::string_view::npos &&
+          tpl_src.find("'high'") != std::string_view::npos &&
+          tpl_src.find("'low'") != std::string_view::npos &&
+          tpl_src.find("'medium'") == std::string_view::npos;
+      if (kw.contains("reasoning_effort") && kw["reasoning_effort"].is_string()) {
+        std::string re = kw["reasoning_effort"].get<std::string>();
+        if (tpl_prefers_off && (re == "none" || re == "false")) {
+          re = "off";
+          kw["reasoning_effort"] = re;
+        } else if (tpl_strict_no_medium && re == "medium") {
+          re = "high";
+          kw["reasoning_effort"] = re;
+        }
+        // Avoid Jinja "Conflicting thinking settings" errors when caller explicitly overrides enable_thinking.
+        if (tpl_prefers_off && kw.contains("enable_thinking") && kw["enable_thinking"].is_boolean()) {
+          const bool et = kw["enable_thinking"].get<bool>();
+          if (et && re == "off") {
+            kw.erase("reasoning_effort");
+          } else if (!et && re != "off") {
+            kw["reasoning_effort"] = "off";
+          }
+        }
       }
     }
     return kw;
@@ -3690,7 +3737,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
           if (!part.is_object() || !part.contains("type") || !part["type"].is_string())
             throw ApiError(400, "message content part must be an object with a string type", "invalid_request_error", "messages");
           const std::string ptype = part["type"].get<std::string>();
-          if (ptype == "text" || ptype == "input_text") {
+          if (ptype == "text" || ptype == "input_text" || ptype == "output_text") {
             if (!part.contains("text") || !part["text"].is_string())
               throw ApiError(400, "text content part must have a string text field", "invalid_request_error", "messages");
             flat += part["text"].get<std::string>();
@@ -3754,8 +3801,10 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
             const size_t img_idx = raw_images.size();
             raw_images.push_back(std::move(raw_bytes));
             flat += img_pfx + std::to_string(img_idx) + "__";
+          } else if (ptype == "refusal" && part.contains("refusal") && part["refusal"].is_string()) {
+            flat += part["refusal"].get<std::string>();
           } else {
-            throw ApiError(400, "unsupported content part type '" + ptype + "'", "invalid_request_error", "messages");
+            // Tolerate unknown content-part types cleanly without rejecting multi-turn histories.
           }
         }
         m["content"] = std::move(flat);
@@ -3838,9 +3887,14 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     if (!tools_esc.is_null()) esc.escape_json(tools_esc);
     json kw_esc = kw;
     if (!kw_esc.is_null()) esc.escape_json(kw_esc);
+    const bool continue_final =
+        !msgs.empty() && msgs.back().is_object() &&
+        msgs.back().value("role", "") == "assistant" &&
+        (!msgs.back().contains("tool_calls") || msgs.back()["tool_calls"].is_null() ||
+         (msgs.back()["tool_calls"].is_array() && msgs.back()["tool_calls"].empty()));
     std::string rendered_raw;
     try {
-      rendered_raw = tmpl->render(msgs, tools_esc, true, kw_esc);
+      rendered_raw = tmpl->render(msgs, tools_esc, !continue_final, kw_esc, continue_final);
     } catch (const std::exception& e) {
       throw ApiError(400, std::string("chat template: ") + e.what(), "invalid_request_error", "messages");
     }
@@ -4196,7 +4250,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
       throw ApiError(400,
                      std::format("prompt length ({} tokens) exceeds the context window ({} tokens)",
                                  g.prompt.size(), max_ctx),
-                     "invalid_request_error", "messages");
+                     "invalid_request_error", "messages", "context_length_exceeded");
     }
     const json kw = chat_kwargs(j);
     const bool thinking_enabled =
@@ -4466,7 +4520,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
           throw ApiError(400,
                          std::format("prompt length ({} tokens) exceeds the context window ({} tokens)",
                                      pe.tokens.size(), max_ctx),
-                         "invalid_request_error", "prompt");
+                         "invalid_request_error", "prompt", "context_length_exceeded");
         }
       }
     }
@@ -5304,7 +5358,7 @@ Api::Result Api::chat(const std::string& body, std::function<bool()> is_closed) 
   try {
     return impl_->chat(body, is_closed);
   } catch (const ApiError& e) {
-    return Result{error_reply(e.status, e.what(), e.type, e.param), nullptr, 0, 0, nullptr, {}};
+    return Result{error_reply(e.status, e.what(), e.type, e.param, e.code), nullptr, 0, 0, nullptr, {}};
   } catch (const json::exception& e) {
     return Result{error_reply(400, e.what(), "invalid_request_error"), nullptr, 0, 0, nullptr, {}};
   } catch (const RequestError& e) {
@@ -5320,7 +5374,7 @@ Api::Result Api::completions(const std::string& body, std::function<bool()> is_c
   try {
     return impl_->completions(body, is_closed);
   } catch (const ApiError& e) {
-    return Result{error_reply(e.status, e.what(), e.type, e.param), nullptr, 0, 0, nullptr, {}};
+    return Result{error_reply(e.status, e.what(), e.type, e.param, e.code), nullptr, 0, 0, nullptr, {}};
   } catch (const json::exception& e) {
     return Result{error_reply(400, e.what(), "invalid_request_error"), nullptr, 0, 0, nullptr, {}};
   } catch (const RequestError& e) {
@@ -5336,7 +5390,7 @@ Api::ResponsesResult Api::responses(const std::string& body, std::function<bool(
   try {
     return impl_->responses(body, is_closed);
   } catch (const ApiError& e) {
-    return ResponsesResult{error_reply(e.status, e.what(), e.type, e.param), nullptr, nullptr, 0};
+    return ResponsesResult{error_reply(e.status, e.what(), e.type, e.param, e.code), nullptr, nullptr, 0};
   } catch (const json::exception& e) {
     return ResponsesResult{error_reply(400, e.what(), "invalid_request_error"), nullptr, nullptr, 0};
   } catch (const RequestError& e) {
@@ -5382,9 +5436,40 @@ HttpReply Api::response_delete(const std::string& id) {
 
 HttpReply Api::health() const {
   if (impl_->s.backend_faulted()) {
-    return HttpReply{503, "application/json", R"({"status":"faulted"})"};
+    return HttpReply{503, "application/json", R"({"status":"faulted","loaded":false})"};
   }
-  return HttpReply{200, "application/json", R"({"status":"ok"})"};
+  const BackendInfo& bi = impl_->s.backend().info();
+  const SchedStats st = impl_->s.stats();
+  const int max_slots = std::max(1, bi.max_slots) * static_cast<int>(impl_->s.n_replicas());
+  const int def_max_tok = (impl_->c.default_max_tokens > 0)
+                              ? impl_->c.default_max_tokens
+                              : std::clamp(bi.max_context > 0 ? bi.max_context / 2 : 4096, 256, 4096);
+  const char* kv_mode_s = bi.kv_mode ? kv_mode_name(*bi.kv_mode) : "fp16";
+  double kv_used_pct = 0.0;
+  const int total_p = st.kv_total_pages;
+  const int free_p = st.kv_free_pages;
+  if (total_p > 0 && free_p >= 0) {
+    const int used_p = std::clamp(total_p - free_p, 0, total_p);
+    kv_used_pct = std::round((1000.0 * static_cast<double>(used_p)) / static_cast<double>(total_p)) / 10.0;
+  } else if (max_slots > 0) {
+    kv_used_pct = std::round((1000.0 * static_cast<double>(std::clamp(st.active, 0, max_slots))) /
+                             static_cast<double>(max_slots)) /
+                  10.0;
+  }
+  json h = {
+      {"status", "ok"},
+      {"model", impl_->c.model_id},
+      {"loaded", true},
+      {"max_context", bi.max_context},
+      {"vision", bi.has_vision},
+      {"kv_mode", kv_mode_s},
+      {"drafter", bi.drafter},
+      {"max_slots", max_slots},
+      {"active_slots", st.active},
+      {"default_max_tokens", def_max_tok},
+      {"kv_used_pct", kv_used_pct},
+  };
+  return HttpReply{200, "application/json", dumps_json(h)};
 }
 
 std::string Api::render_chat(const std::string& body) const {
@@ -5420,8 +5505,13 @@ bool Api::sleeping() const { return impl_->s.all_sleeping(); }
 #define CX_BRAND_SLUG "cudaxceed"
 #endif
 HttpReply Api::models() const {
-  json m = {{"object", "list"},
-            {"data", json::array({json{{"id", impl_->c.model_id}, {"object", "model"}, {"created", unix_now()}, {"owned_by", CX_BRAND_SLUG}}})}};
+  const int ctx_len = model_meta().context_length;
+  json entry = {{"id", impl_->c.model_id}, {"object", "model"}, {"created", unix_now()}, {"owned_by", CX_BRAND_SLUG}};
+  if (ctx_len > 0) {
+    entry["context_length"] = ctx_len;
+    entry["max_model_len"] = ctx_len;
+  }
+  json m = {{"object", "list"}, {"data", json::array({std::move(entry)})}};
   return HttpReply{200, "application/json", m.dump(-1, ' ', false, json::error_handler_t::replace)};
 }
 
@@ -5434,7 +5524,12 @@ HttpReply Api::model_by_id(const std::string& id) const {
                 {"code", "model_not_found"}}}};
     return HttpReply{404, "application/json", e.dump(-1, ' ', false, json::error_handler_t::replace)};
   }
+  const int ctx_len = model_meta().context_length;
   json m = {{"id", impl_->c.model_id}, {"object", "model"}, {"created", unix_now()}, {"owned_by", CX_BRAND_SLUG}};
+  if (ctx_len > 0) {
+    m["context_length"] = ctx_len;
+    m["max_model_len"] = ctx_len;
+  }
   return HttpReply{200, "application/json", m.dump(-1, ' ', false, json::error_handler_t::replace)};
 }
 
@@ -5635,6 +5730,18 @@ HttpReply Api::embeddings(const std::string& body, std::function<bool()> is_clos
                          "invalid_request_error", "input");
     }
 
+    const int emb_max_ctx = impl_->s.backend().info().max_context;
+    if (emb_max_ctx > 0) {
+      for (const auto& ids : inputs) {
+        if (static_cast<int>(ids.size()) > emb_max_ctx) {
+          throw ApiError(400,
+                         std::format("input length ({} tokens) exceeds the context window ({} tokens)",
+                                     ids.size(), emb_max_ctx),
+                         "invalid_request_error", "input", "context_length_exceeded");
+        }
+      }
+    }
+
     auto b64_f32 = [](const std::vector<float>& v) -> std::string {
       static constexpr char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
       const auto* bytes = reinterpret_cast<const uint8_t*>(v.data());
@@ -5662,7 +5769,13 @@ HttpReply Api::embeddings(const std::string& body, std::function<bool()> is_clos
       int st_code = 200;
       if (!impl_->s.embed(inputs[i], vec, err, &st_code)) {
         const char* etype = (st_code >= 400 && st_code < 500) ? "invalid_request_error" : "server_error";
-        return error_reply(st_code > 0 ? st_code : 501, err.empty() ? "embeddings not supported" : err, etype);
+        std::string ecode;
+        if (st_code == 400 &&
+            (err.find("exceeds the context") != std::string::npos || err.find("context window") != std::string::npos ||
+             err.find("exceeds context") != std::string::npos)) {
+          ecode = "context_length_exceeded";
+        }
+        return error_reply(st_code > 0 ? st_code : 501, err.empty() ? "embeddings not supported" : err, etype, {}, ecode);
       }
       if (req_dims > 0) {
         if (static_cast<size_t>(req_dims) > vec.size()) {
@@ -5689,7 +5802,7 @@ HttpReply Api::embeddings(const std::string& body, std::function<bool()> is_clos
     };
     return HttpReply{200, "application/json", resp.dump(-1, ' ', false, json::error_handler_t::replace)};
   } catch (const ApiError& e) {
-    return error_reply(e.status, e.what(), e.type, e.param);
+    return error_reply(e.status, e.what(), e.type, e.param, e.code);
   } catch (const std::exception& e) {
     return error_reply(400, e.what());
   }

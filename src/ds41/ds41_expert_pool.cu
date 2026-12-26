@@ -2081,28 +2081,12 @@ bool GpuExpertPool::init(int device_id, int l_begin, int l_end, const VxdsShard&
       if (raw_srcs[static_cast<size_t>(idx)].kind != RawSrcKind::VtqCanonical) all_cold_vtq_canon = false;
       cold_total_bytes += static_cast<uint64_t>(expert_slabs_[static_cast<size_t>(idx)]);
     }
-    uint64_t avail_ram_bytes = 0;
-#ifdef __linux__
-    {
-      const long pages = ::sysconf(_SC_PHYS_PAGES);
-      const long psize = ::sysconf(_SC_PAGESIZE);
-      if (pages > 0 && psize > 0) avail_ram_bytes = static_cast<uint64_t>(pages) * static_cast<uint64_t>(psize);
-      auto clamp_cg = [&](const char* path) {
-        if (FILE* f = std::fopen(path, "r")) {
-          char buf[64] = {};
-          if (std::fgets(buf, sizeof(buf), f) && std::strncmp(buf, "max", 3) != 0) {
-            unsigned long long lim = std::strtoull(buf, nullptr, 10);
-            if (lim >= (1ULL << 30) && (avail_ram_bytes == 0 || lim < avail_ram_bytes)) {
-              avail_ram_bytes = static_cast<uint64_t>(lim);
-            }
-          }
-          std::fclose(f);
-        }
-      };
-      clamp_cg("/sys/fs/cgroup/memory.max");
-      clamp_cg("/sys/fs/cgroup/memory/memory.limit_in_bytes");
+    const auto rp_cold = vx::platform::ram_probe();
+    uint64_t avail_ram_bytes = rp_cold.avail;
+    if (avail_ram_bytes == 0) {
+      const auto mi_cold = vx::platform::memory_info();
+      avail_ram_bytes = (mi_cold.available > 0) ? mi_cold.available : mi_cold.total;
     }
-#endif
     bool use_mmap_cold = false;
     if (all_cold_vtq_canon && stripe_div_ok) {
       if (const char* em = std::getenv("VXDS_MMAP_COLD"); em && *em) {

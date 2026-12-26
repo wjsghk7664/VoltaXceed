@@ -422,7 +422,7 @@ std::string prefer_non_s1_families(const Registry& reg, const CardKey& card, Sel
   auto sel_rows = [&](int r) { return r > max_gemv_rows ? max_gemv_rows : r; };
   std::map<std::pair<std::string, uint32_t>, std::set<int>> s1_exact_buckets;
   for (const Entry& e : reg.entries()) {
-    if (e.impl != "s1" || !card_allowed_for_selection(e.card, card, sel)) continue;
+    if (e.impl != "s1" || e.reference_fallback || !card_allowed_for_selection(e.card, card, sel)) continue;
     for (int b0 : buckets) {
       const int b = sel_rows(b0);
       if (b < e.r_min || b > e.r_max) continue;
@@ -644,7 +644,8 @@ const Origin kPfOriginFx{"VoltaXceed; order-free 64-bit fixed-point sum", "", ""
 void register_s1_kernels(Registry& reg, int max_gemv_rows) {
   const Cost model{3.0, 1.25, 0.0, false, "model: 3 us + B / 800 GB/s"};
   const Cost small{2.5, 0.0, 0.0, false, "model: launch-bound"};
-  auto add = [&](const char* op, uint32_t fmt, const Cost& c, const Origin& o, bool compat = false) {
+  auto add = [&](const char* op, uint32_t fmt, const Cost& c, const Origin& o, bool compat = false,
+                 bool ref_fallback = false) {
     Entry e;
     e.op = op;
     e.impl = "s1";
@@ -653,16 +654,21 @@ void register_s1_kernels(Registry& reg, int max_gemv_rows) {
     e.r_max = max_gemv_rows;
     e.batch_invariant = true;
     e.kcheck_compat = compat;
+    e.reference_fallback = ref_fallback;
     e.model = c;
     e.origin = o;
     reg.add(std::move(e));
   };
+  auto is_fitq_or_vtq = [](uint32_t fmt) {
+    return (fmt >= static_cast<uint32_t>(T_FITQ_T2) && fmt <= static_cast<uint32_t>(T_FITQ_T5)) ||
+           (fmt >= static_cast<uint32_t>(T_VTQ_T2) && fmt <= static_cast<uint32_t>(T_VTQ_T5));
+  };
   Origin gemv_o = kGemvShape;
   gemv_o.what = "algorithm only (warp-per-row split, xor-tree); fp32 inner product, not the q8_1 / dp4a MMVQ; dequant formulas: ggml";
-#define VX_REG_S1_FMT(T) add("gemv", static_cast<uint32_t>(T), model, gemv_o, true);
+#define VX_REG_S1_FMT(T) add("gemv", static_cast<uint32_t>(T), model, gemv_o, true, is_fitq_or_vtq(static_cast<uint32_t>(T)));
   VX_ALL_FORMAT_IDS(VX_REG_S1_FMT)
 #undef VX_REG_S1_FMT
-#define VX_REG_S1_FMT(T) add("expert_gate_up", static_cast<uint32_t>(T), model, kS1Ours, true);
+#define VX_REG_S1_FMT(T) add("expert_gate_up", static_cast<uint32_t>(T), model, kS1Ours, true, is_fitq_or_vtq(static_cast<uint32_t>(T)));
   VX_ALL_FORMAT_IDS(VX_REG_S1_FMT)
 #undef VX_REG_S1_FMT
   for (int nl3_t : {lane::kNL3_32, lane::kNL3_16, lane::kNL3_8, lane::kNL4_32, lane::kNL4_16}) {
@@ -679,7 +685,7 @@ void register_s1_kernels(Registry& reg, int max_gemv_rows) {
     e.origin = kS1Ours;
     reg.add(std::move(e));
   }
-#define VX_REG_S1_FMT(T) add("expert_down", static_cast<uint32_t>(T), model, kS1Ours, true);
+#define VX_REG_S1_FMT(T) add("expert_down", static_cast<uint32_t>(T), model, kS1Ours, true, is_fitq_or_vtq(static_cast<uint32_t>(T)));
   VX_ALL_FORMAT_IDS(VX_REG_S1_FMT)
 #undef VX_REG_S1_FMT
   add("gdn_conv", kAnyFormat, small, kStrataGdnConv);

@@ -154,10 +154,23 @@ void softmax_temp(const float* logits, int V, float temp, std::vector<float>& pr
 void softmax_sample_probs(const float* logits, int V, float temp,
                           float top_p, int top_k, float min_p,
                           std::vector<float>& probs) {
+  if (top_p <= 0.0f) {
+    probs.assign(static_cast<size_t>(V), 0.0f);
+    int best = 0;
+    float best_v = -1e38f;
+    for (int i = 0; i < V; ++i) {
+      if (logits[i] > best_v) {
+        best_v = logits[i];
+        best = i;
+      }
+    }
+    if (V > 0) probs[static_cast<size_t>(best)] = 1.0f;
+    return;
+  }
   softmax_temp(logits, V, temp, probs);
   const bool use_top_p = (top_p > 0.0f && top_p < 1.0f);
   const bool use_top_k = (top_k > 0 && top_k < V);
-  const bool use_min_p = (min_p > 0.0f && min_p < 1.0f);
+  const bool use_min_p = (min_p > 0.0f && min_p <= 1.0f);
   if (!use_top_p && !use_top_k && !use_min_p) return;
 
   float max_p = 0.0f;
@@ -2082,7 +2095,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
     vx::fail("generate_speculative: companion drafter n_vocab ({}) != target n_vocab ({})",
              companion_drafter->spec().n_vocab, V);
   }
-  const bool greedy = (cfg.temperature <= 0.0f);
+  const bool greedy = (cfg.temperature <= 0.0f || cfg.top_p <= 0.0f);
   const bool has_grammar = (cfg.grammar != nullptr);
   const bool use_logit_mods = has_logit_modifiers(cfg);
   const bool dflash2_sparse = (dflash_drafter != nullptr && dflash_drafter->supports_sparse_proposal());
@@ -2095,15 +2108,17 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
       (dflash_drafter->block_size() <= engine::kMaxSpecWindow);
   const bool use_gpu_dense_dflash =
       (!greedy) && (!use_logit_mods) &&
-      (cfg.top_p >= 1.0f || cfg.top_p <= 0.0f) &&
+      (cfg.top_p >= 1.0f) &&
       (cfg.top_k <= 0 || cfg.top_k >= V) &&
+      (cfg.min_p < 1.0f) &&
       (dflash_drafter != nullptr) && (!dflash2_sparse) && (companion_drafter == nullptr) &&
       (dflash_drafter->device_logits() != nullptr) &&
       (dflash_drafter->block_size() <= engine::kMaxSpecWindow) &&
       target.supports_gpu_dense_residual(dflash_drafter->device_ordinal());
   const bool use_gpu_spec_sample = (!greedy) && (!use_logit_mods) &&
-                                   (cfg.top_p >= 1.0f || cfg.top_p <= 0.0f) &&
+                                   (cfg.top_p >= 1.0f) &&
                                    (cfg.top_k <= 0 || cfg.top_k >= V) &&
+                                   (cfg.min_p < 1.0f) &&
                                    ((!use_dense_q) || use_gpu_dense_dflash);
   const bool need_host_logits = ((!greedy && !use_gpu_spec_sample) ||
                                  (has_grammar && !use_gpu_grammar_greedy && !use_gpu_spec_sample) ||
@@ -3230,6 +3245,12 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
     res.draft_ms = std::max(0.0, dflash_drafter->total_draft_ms() - df_ms0);
   }
   return res;
+}
+
+void softmax_sample_probs_single_slot(const float* logits, int V, float temp,
+                                      float top_p, int top_k, float min_p,
+                                      std::vector<float>& probs) {
+  softmax_sample_probs(logits, V, temp, top_p, top_k, min_p, probs);
 }
 
 }  // namespace axd::spec

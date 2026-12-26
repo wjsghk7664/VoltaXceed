@@ -3,8 +3,11 @@
 import argparse
 import hashlib
 import http.server
+import importlib.util
 import json
 import os
+import re
+import shutil
 import socketserver
 import subprocess
 import sys
@@ -38,6 +41,197 @@ def start_server(handler_cls):
 
 def run_cmd(cmd, env=None):
     return subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=60)
+
+
+def _load_py_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    assert spec and spec.loader, f"cannot load module from {path}"
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_split_gguf_widths_and_completeness(script_path: Path):
+    """P1 #7: Verify 4/5/6-digit split GGUF expansion, width matching, and fail-closed completeness."""
+    vp = _load_py_module("_vx_pull_test_mod", script_path)
+
+    # 1) Parser accepts matching 4/5/6-digit widths, rejects mismatched widths & invalid counts
+    assert vp.parse_split_gguf_path("Model-0001-of-0002.gguf") == ("model", 1, 2, 4)
+    assert vp.parse_split_gguf_path("Q4_K_M/Model-00002-of-00003.gguf") == ("q4_k_m/model", 2, 3, 5)
+    assert vp.parse_split_gguf_path("Model-000001-of-000002.gguf") == ("model", 1, 2, 6)
+    assert vp.parse_split_gguf_path("Model-0001-of-00002.gguf") is None, "mismatched digit widths must not match"
+    assert vp.parse_split_gguf_path("Model-001-of-002.gguf") is None, "3-digit non-GGUF split must not match"
+    assert vp.parse_split_gguf_path("Model-0001-of-0000.gguf") is None, "zero shard total must not match"
+
+    # 2) --file expansion selects ALL shards for 4-digit, 5-digit, and 6-digit split GGUFs
+    for width in (4, 5, 6):
+        s1 = f"Model-{1:0{width}d}-of-{2:0{width}d}.gguf"
+        s2 = f"Model-{2:0{width}d}-of-{2:0{width}d}.gguf"
+        entries = [
+            {"path": s1, "size": 100},
+            {"path": s2, "size": 100},
+            {"path": "other-Q8_0.gguf", "size": 50},
+            {"path": "SHA256SUMS.txt", "size": 10},
+        ]
+        got = [e["path"] for e in vp.filter_selected_files(entries, [s1], None)]
+        assert s1 in got and s2 in got, f"width={width}: expected both shards, got {got}"
+        assert "other-Q8_0.gguf" not in got, f"width={width}: unexpected unrelated file in {got}"
+
+    # 3) Missing shard fails closed (both with --file and unfiltered)
+    for width in (4, 5, 6):
+        s1 = f"Model-{1:0{width}d}-of-{2:0{width}d}.gguf"
+        incomplete = [{"path": s1, "size": 100}, {"path": "config.json", "size": 10}]
+        for globs in ([s1], []):
+            raised = False
+            try:
+                vp.filter_selected_files(incomplete, globs, None)
+            except vp.NonRetryablePullError as exc:
+                raised = "incomplete split GGUF" in str(exc)
+            assert raised, f"width={width} globs={globs}: expected incomplete split rejection"
+
+    # 4) Mixed-width pair (4-digit shard 1 + 5-digit shard 2) must NOT combine and must fail closed
+    mixed = [
+        {"path": "Model-0001-of-0002.gguf", "size": 100},
+        {"path": "Model-00002-of-00002.gguf", "size": 100},
+    ]
+    raised_mixed = False
+    try:
+        vp.filter_selected_files(mixed, ["Model-0001-of-0002.gguf"], None)
+    except vp.NonRetryablePullError as exc:
+        raised_mixed = "incomplete split GGUF" in str(exc)
+    assert raised_mixed, "mixed-width shards must not combine into a valid split group"
+
+    # 5) P1-6: _pick_next_serve_target scopes strictly to pulled files (never recommends preexisting larger Q8_0!)
+    with tempfile.TemporaryDirectory() as td:
+        cache_dir = Path(td)
+        (cache_dir / "Q8_0").mkdir()
+        (cache_dir / "Q4_K_M").mkdir()
+        q8_s1 = cache_dir / "Q8_0" / "Model-00001-of-00002.gguf"
+        q8_s2 = cache_dir / "Q8_0" / "Model-00002-of-00002.gguf"
+        q4_s1 = cache_dir / "Q4_K_M" / "Model-0001-of-0002.gguf"
+        q4_s2 = cache_dir / "Q4_K_M" / "Model-0002-of-0002.gguf"
+        q8_s1.write_bytes(b"8" * 4096)
+        q8_s2.write_bytes(b"8" * 4096)
+        q4_s1.write_bytes(b"4" * 512)
+        q4_s2.write_bytes(b"4" * 512)
+
+        kind, target = vp._pick_next_serve_target(cache_dir, "org/model", selected_paths=[q4_s1, q4_s2])
+        assert kind == "model", f"expected 'model', got {kind!r}"
+        assert target == q4_s1, f"expected Q4_K_M shard 1 ({q4_s1}), got {target}"
+
+        # Also test single-file Q4_K_M pulled into a cache with preexisting larger single Q8_0
+        q8_single = cache_dir / "Model-Q8_0.gguf"
+        q4_single = cache_dir / "Model-Q4_K_M.gguf"
+        q8_single.write_bytes(b"8" * 8192)
+        q4_single.write_bytes(b"4" * 1024)
+        kind2, target2 = vp._pick_next_serve_target(cache_dir, "org/model", selected_paths=[q4_single])
+        assert kind2 == "model" and target2 == q4_single, f"expected {q4_single}, got {target2}"
+
+
+def test_install_sh_asset_selection(repo_root: Path):
+    """P1 #1: Verify scripts/install.sh guards every grep with `--` and selects assets across main + all 10 forks."""
+    install_sh = repo_root / "scripts" / "install.sh"
+    text = install_sh.read_text(encoding="utf-8")
+
+    # Static invariant: every grep invocation in scripts/install.sh must pass `--` before its pattern.
+    grep_calls = re.findall(r"\bgrep\b[^\n|;&]+", text)
+    assert len(grep_calls) >= 10, f"unexpectedly few grep calls in install.sh: {len(grep_calls)}"
+    for call in grep_calls:
+        assert " -- " in call, f"unguarded grep without `--` in scripts/install.sh: {call!r}"
+
+    # Runtime verification with real POSIX sh + grep when available (e.g. Linux CI / Git Bash).
+    sh_bin = shutil.which("dash") or shutil.which("sh") or shutil.which("bash")
+    grep_bin = shutil.which("grep")
+    if not (sh_bin and grep_bin):
+        return
+
+    # Extract the exact asset-selection block (between `ASSET=""` and `URL="$BASE_URL/$ASSET"`).
+    m = re.search(r'(?ms)^ASSET=""\n.*?^fi\n\nif \[ -z "\$ASSET" \]; then.*?^fi', text)
+    assert m, "failed to locate asset-selection block in scripts/install.sh"
+    select_block = m.group(0)
+
+    def run_select(assets_list, platform, variant, asset_prefix, arch_req="", detected_bucket="", detected_cc="", legacy_bucket=""):
+        harness = (
+            "set -eu\n"
+            f'BRAND="Test"\n'
+            f'REPO="wjsghk7664/Test"\n'
+            f'TAG="v1.0.1"\n'
+            f'PLATFORM="{platform}"\n'
+            f'VARIANT="{variant}"\n'
+            f'ASSET_PREFIX="{asset_prefix}"\n'
+            f'ARCH_REQ="{arch_req}"\n'
+            f'DETECTED_BUCKET="{detected_bucket}"\n'
+            f'DETECTED_CC="{detected_cc}"\n'
+            f'LEGACY_BUCKET="{legacy_bucket}"\n'
+            "AVAILABLE_ASSETS=''\n"
+            "AVAILABLE_ASSETS=\"$(cat)\"\n"
+            + select_block
+            + '\nprintf "%s\\n" "$ASSET"\n'
+        )
+        res = subprocess.run(
+            [sh_bin, "-c", harness],
+            input="\n".join(assets_list) + "\n",
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert res.returncode == 0, f"install.sh selection failed (rc={res.returncode}): {res.stderr}"
+        lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+        return lines[-1] if lines else ""
+
+    main_assets = [
+        "cudaxceed-v1.0.1-linux-x86_64-host.tar.gz",
+        "cudaxceed-v1.0.1-linux-x86_64-cuda12.9-sm70-sm75.tar.gz",
+        "cudaxceed-v1.0.1-linux-x86_64-cuda12.9-sm80-sm86.tar.gz",
+        "cudaxceed-v1.0.1-linux-x86_64-cuda12.9-sm89-sm90a.tar.gz",
+        "cudaxceed-v1.0.1-linux-x86_64-cuda12.9-sm120a.tar.gz",
+    ]
+    assert run_select(main_assets, "linux-x86_64", "host", "cudaxceed") == "cudaxceed-v1.0.1-linux-x86_64-host.tar.gz"
+    assert run_select(main_assets, "linux-x86_64", "host", "otherprefix") == "cudaxceed-v1.0.1-linux-x86_64-host.tar.gz"
+    assert run_select(main_assets, "linux-x86_64", "cuda", "cudaxceed", detected_bucket="sm70-sm75", detected_cc="70") == "cudaxceed-v1.0.1-linux-x86_64-cuda12.9-sm70-sm75.tar.gz"
+    assert run_select(main_assets, "linux-x86_64", "cuda", "cudaxceed", detected_bucket="sm80-sm86", detected_cc="86") == "cudaxceed-v1.0.1-linux-x86_64-cuda12.9-sm80-sm86.tar.gz"
+    assert run_select(main_assets, "linux-x86_64", "cuda", "cudaxceed", detected_bucket="sm89-sm90a", detected_cc="89") == "cudaxceed-v1.0.1-linux-x86_64-cuda12.9-sm89-sm90a.tar.gz"
+    assert run_select(main_assets, "linux-x86_64", "cuda", "cudaxceed", detected_bucket="sm120a", detected_cc="120") == "cudaxceed-v1.0.1-linux-x86_64-cuda12.9-sm120a.tar.gz"
+    assert run_select(main_assets, "linux-x86_64", "cuda", "cudaxceed", arch_req="sm80-sm86") == "cudaxceed-v1.0.1-linux-x86_64-cuda12.9-sm80-sm86.tar.gz"
+
+    # Single all-in-one 7-arch Linux CUDA tarball (v1.0.1+)
+    all_in_one_assets = [
+        "cudaxceed-v1.0.1-linux-x86_64-host.tar.gz",
+        "cudaxceed-v1.0.1-linux-x86_64-cuda12.9.tar.gz",
+    ]
+    assert run_select(all_in_one_assets, "linux-x86_64", "host", "cudaxceed") == "cudaxceed-v1.0.1-linux-x86_64-host.tar.gz"
+    assert run_select(all_in_one_assets, "linux-x86_64", "cuda", "cudaxceed", detected_bucket="sm80-sm86", detected_cc="86") == "cudaxceed-v1.0.1-linux-x86_64-cuda12.9.tar.gz"
+    assert run_select(all_in_one_assets, "linux-x86_64", "cuda", "cudaxceed") == "cudaxceed-v1.0.1-linux-x86_64-cuda12.9.tar.gz"
+
+    # Static invariant: install.sh must preserve multicall symlinks via readlink + ln -snf
+    assert 'if [ -L "$BIN_SRC_DIR/$bin_name" ]; then' in text, "install.sh must preserve multicall symlinks"
+    assert 'ln -snf "$LINK_TARGET" "$INSTALL_DIR/$bin_name"' in text, "install.sh must recreate relative symlinks"
+
+    # All 10 forks (host + CUDA x86_64 + Blackwell ARM64 sm121a)
+    forks = [
+        ("voltaxceed", "sm70"),
+        ("turingxceed", "sm75"),
+        ("amperexceed", "sm80-sm86"),
+        ("adaxceed", "sm89"),
+        ("blackwellxceed", "sm120a"),
+        ("voltaxceed-dense", "sm70"),
+        ("turingxceed-dense", "sm75"),
+        ("amperexceed-dense", "sm80-sm86"),
+        ("adaxceed-dense", "sm89"),
+        ("blackwellxceed-dense", "sm120a"),
+    ]
+    for slug, arch in forks:
+        fork_assets = [
+            f"{slug}-v1.0.1-linux-x86_64-host.tar.gz",
+            f"{slug}-v1.0.1-linux-x86_64-cuda12.9-{arch}.tar.gz",
+        ]
+        if "blackwell" in slug:
+            fork_assets.append(f"{slug}-v1.0.1-linux-arm64-cuda13.0-sm121a.tar.gz")
+        assert run_select(fork_assets, "linux-x86_64", "host", slug) == f"{slug}-v1.0.1-linux-x86_64-host.tar.gz"
+        assert run_select(fork_assets, "linux-x86_64", "cuda", slug) == f"{slug}-v1.0.1-linux-x86_64-cuda12.9-{arch}.tar.gz"
+        if "blackwell" in slug:
+            assert run_select(fork_assets, "linux-arm64", "cuda", slug) == f"{slug}-v1.0.1-linux-arm64-cuda13.0-sm121a.tar.gz"
 
 
 def main():
@@ -239,8 +433,13 @@ def main():
         srv.shutdown()
         red_srv.shutdown()
 
+    # Verify split-GGUF 4/5/6-digit expansion + completeness & install.sh grep `--` safety (Codex R1 P1 #1 & #7)
+    repo_root = Path(__file__).resolve().parents[1]
+    test_split_gguf_widths_and_completeness(Path(args.script))
+    test_install_sh_asset_selection(repo_root)
+
     # Verify committed benchmarks/prompts/SHA256SUMS.txt manifest stays 100% in sync
-    prompts_dir = Path(__file__).resolve().parents[1] / "benchmarks" / "prompts"
+    prompts_dir = repo_root / "benchmarks" / "prompts"
     manifest = prompts_dir / "SHA256SUMS.txt"
     assert manifest.is_file(), f"missing {manifest}"
     checked_entries = 0

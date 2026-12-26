@@ -261,6 +261,9 @@ struct Entry {
   const void* launcher = nullptr;  // op-specific launch function (the engine casts it to the op's signature)
   bool default_mode_only = false;  // when true, a tensor/R dispatcher never participates in exact/reproducible mode
   bool kcheck_compat = false;      // kcheck-verified format-completeness fallback: eligible in Pass 2 (!Exact, !VX_STRICT_VERIFIED) when no reference-graded entry covers (op, fmt, R)
+  bool reference_fallback = false; // Exact S1 reference-only fallback (e.g. stack-dequant FITQ/VTQ deq32_*_rt):
+                                   // kept for strict --mode exact / reproducible / VX_STRICT_VERIFIED=1,
+                                   // but yields to kcheck-verified non-S1 families in Default and --mode lossless.
   // Estimated cost of a call on `card` with `rows` window rows at context `ctx` reading `bytes`. The most specific
   // covering record wins (narrowest R range, then a context range over none, then the narrower one, then a shape
   // match); outside every record the model gives an estimate (Estimate::measured = false).
@@ -299,7 +302,7 @@ class Registry {
 };
 
 // Disables S1 fallback entries ("{op}/s1@{fmt}") where a non-S1 family covers all R buckets with at least S1's grade
-// (never allowing an Unverified compat entry to displace a Precision::Exact S1 entry). Returns human-readable note.
+// (never allowing an Unverified compat entry to displace a non-reference_fallback Precision::Exact S1 entry). Returns human-readable note.
 std::string prefer_non_s1_families(const Registry& reg, const CardKey& card, Selection& sel,
                                    const std::vector<int>& buckets, int max_gemv_rows = 8);
 

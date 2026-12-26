@@ -305,6 +305,12 @@ class GpuBackend final : public Backend {
     c.max_requests = slots;
     c.max_context = (ctx_is_auto || raw_ctx.empty()) ? 8192 : parse_strict_int(raw_ctx, "--ctx");
     if (c.max_context < 2) fail("--ctx {}: expected >= 2", c.max_context);
+    if (pin_ctx && mb.hp.ctx_train > 0 && c.max_context > mb.hp.ctx_train) {
+      std::fprintf(stderr,
+                   "[vx serve] warning: explicit --ctx %d exceeds model trained context length (%d); "
+                   "generation quality may degrade beyond %d tokens (use --ctx %d or --ctx auto).\n",
+                   c.max_context, mb.hp.ctx_train, mb.hp.ctx_train, mb.hp.ctx_train);
+    }
     const int initial_ctx_req = c.max_context;
     const bool explicit_rows = eff_opts.count("engine-rows") > 0 || eff_opts.count("rows") > 0;
     int parsed_engine_rows = 8;
@@ -907,14 +913,25 @@ class GpuBackend final : public Backend {
                       c.max_requests, c.max_context, static_cast<double>(kv_bgt.kv_total_bytes) / 1e9,
                       kv_bgt.fv_with_budget, kv_bgt.delta_miss_ms, kv_bgt.scaled_back ? 1 : 0);
         }
+        const double gib_usable = static_cast<double>(bgt_vram_outer) / 1073741824.0;
+        const double gib_wt = static_cast<double>(stg_dense + stg_exp) / 1073741824.0;
+        const double gib_kv = static_cast<double>(kv_bgt.kv_total_bytes) / 1073741824.0;
+        const double gib_ws = static_cast<double>(bgt_extra_fixed) / 1073741824.0;
+        const double gib_dr = static_cast<double>(std::max(d2_kv_curve.fixed_b, d2_kv_curve.min_total_b)) / 1073741824.0;
         if (tp_ep_cliff && kv_bgt.scaled_back && (c.max_requests != prev_slots || c.max_context != prev_ctx)) {
           std::fprintf(stderr,
-                       "[vx serve] note: auto-sized TP+EP KV budget %dx%d -> %dx%d to keep 100%% VRAM expert residency (0 misses); pass --kv i8 --opt-in kv_int8 or explicit --ctx to override\n",
-                       prev_slots, prev_ctx, c.max_requests, c.max_context);
+                       "[vx serve] note: auto-sized TP+EP KV budget %dx%d -> %dx%d to keep 100%% VRAM expert residency "
+                       "(usable=%.2f GiB | weights=%.2f GiB, KV cache=%.2f GiB, workspace=%.2f GiB, drafter=%.2f GiB). "
+                       "Override/tune: --kv i8 or --kv q4, smaller --ctx (or --ctx auto), or lower --slots.\n",
+                       prev_slots, prev_ctx, c.max_requests, c.max_context,
+                       gib_usable, gib_wt, gib_kv, gib_ws, gib_dr);
         } else if (pin_slots && tp_ep_cliff && kv_bgt.scaled_back) {
           std::fprintf(stderr,
-                       "[vx serve] note: pinned --slots %d on TP+EP tightens per-card KV headroom (est. fv=%.2f, kv=%.2f GB); pass --kv i8 --opt-in kv_int8, --kv q4 --opt-in kv_q4, or lower --ctx if VRAM is constrained\n",
-                       c.max_requests, kv_bgt.fv_with_budget, static_cast<double>(kv_bgt.kv_total_bytes) / 1e9);
+                       "[vx serve] note: pinned --slots %d on TP+EP tightens per-card VRAM headroom (est. fv=%.2f | "
+                       "usable=%.2f GiB, weights=%.2f GiB, KV cache=%.2f GiB, workspace=%.2f GiB, drafter=%.2f GiB). "
+                       "Remediation: try --kv i8 or --kv q4, smaller --ctx (or --ctx auto), or lower --slots.\n",
+                       c.max_requests, kv_bgt.fv_with_budget,
+                       gib_usable, gib_wt, gib_kv, gib_ws, gib_dr);
         }
       }
     };
@@ -1777,20 +1794,36 @@ class GpuBackend final : public Backend {
         }
         if (fit.clamped || (pin_ctx && fit.vram_ctx_shortfall)) {
           const bool kv_ram_ok = (c.kv_ram_policy != KvRamPolicy::ForceOff);
+          const double gib_u = static_cast<double>(fit_vram) / 1073741824.0;
+          const double gib_w = static_cast<double>(stg_dense) / 1073741824.0;
+          const double gib_kv_req =
+              static_cast<double>(kv_b_per_tok * static_cast<uint64_t>(slots) * static_cast<uint64_t>(c.max_context) +
+                                  state_b_per_slot * static_cast<uint64_t>(slots)) /
+              1073741824.0;
+          const double gib_ws = static_cast<double>(s4_min_b + base_rt_b) / 1073741824.0;
+          const double gib_dr =
+              static_cast<double>(mtp_est_b + std::max(fit_d2_curve.fixed_b, fit_d2_curve.min_total_b)) / 1073741824.0;
           if (pin_ctx && kv_ram_ok && fit.vram_ctx_shortfall && fit.vram_ctx >= 1024) {
             const int vram_pool_pg = std::max<int>(16, (fit.slots * fit.vram_ctx + 63) / 64);
             c.kv_pool_pages = (c.kv_pool_pages > 0) ? std::min(c.kv_pool_pages, vram_pool_pg) : vram_pool_pg;
             c.kv_ram_overflow = true;
             std::fprintf(stderr,
-                         "[vx serve] note: keeping pinned --ctx %d via active KvTier::Ram overflow (VRAM KV capped to %d pages = %dx%d tokens, %.2f GB VRAM budget)\n",
-                         c.max_context, c.kv_pool_pages, fit.slots, fit.vram_ctx, static_cast<double>(fit_vram) / 1e9);
+                         "[vx serve] note: keeping pinned --ctx %d via active KvTier::Ram overflow "
+                         "(VRAM KV capped to %d pages = %dx%d tokens | usable=%.2f GiB, weights=%.2f GiB, "
+                         "KV cache=%.2f GiB, workspace=%.2f GiB, drafter=%.2f GiB). "
+                         "Tip: try --kv i8 or --kv q4, smaller --ctx (or --ctx auto), or lower --slots.\n",
+                         c.max_context, c.kv_pool_pages, fit.slots, fit.vram_ctx,
+                         gib_u, gib_w, gib_kv_req, gib_ws, gib_dr);
             slots = fit.slots;
             c.max_requests = slots;
             sc.max_req = slots;
           } else if (fit.clamped) {
             std::fprintf(stderr,
-                         "[vx serve] note: clamped serving KV budget from %dx%d to %dx%d to fit %.2f GB VRAM budget\n",
-                         slots, c.max_context, fit.slots, fit.ctx, static_cast<double>(fit_vram) / 1e9);
+                         "[vx serve] note: clamped serving KV budget from %dx%d to %dx%d to fit VRAM "
+                         "(usable=%.2f GiB | weights=%.2f GiB, KV cache=%.2f GiB, workspace=%.2f GiB, drafter=%.2f GiB). "
+                         "Remediation: try --kv i8 or --kv q4, smaller --ctx (or --ctx auto), or lower --slots.\n",
+                         slots, c.max_context, fit.slots, fit.ctx,
+                         gib_u, gib_w, gib_kv_req, gib_ws, gib_dr);
             slots = fit.slots;
             c.max_requests = slots;
             sc.max_req = slots;
@@ -1997,11 +2030,45 @@ class GpuBackend final : public Backend {
       spec::dflash2::release_replica_draft_device(dflash2_pin_.dev);
       dflash2_pin_.dev = -1;
     }
+    auto format_vram_oom_remediation = [&](const char* raw_err) -> std::string {
+      std::string lo = raw_err ? std::string(raw_err) : std::string();
+      for (char& ch : lo) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      const bool looks_oom = (lo.find("out of memory") != std::string::npos ||
+                              lo.find("oom") != std::string::npos ||
+                              lo.find("vram") != std::string::npos ||
+                              lo.find("cudamalloc") != std::string::npos);
+      if (!looks_oom) return {};
+      const uint64_t u_b = has_multi_stages ? min_stage_eff_vram : eff_vram;
+      const uint64_t K_div = std::max<uint64_t>(1ULL, static_cast<uint64_t>(n_planned_stages));
+      const uint64_t w_b = (mb.bytes.dense > vram_plan_dense_savings ? (mb.bytes.dense - vram_plan_dense_savings) : 0ULL) / K_div;
+      const uint64_t kv_b =
+          kv_b_per_tok * static_cast<uint64_t>(std::max(1, c.max_requests)) * static_cast<uint64_t>(std::max(1, c.max_context)) +
+          state_b_per_slot * static_cast<uint64_t>(std::max(1, c.max_requests));
+      const uint64_t ws_b =
+          (c.prefill_allowed ? (c.prefill_workspace_bytes >= 0 ? static_cast<uint64_t>(c.prefill_workspace_bytes) : 1'570'000'000ULL) : 0ULL) +
+          c.vision_reserve_bytes + 512'000'000ULL;
+      const uint64_t dr_b = c.dflash2_reserve_bytes;
+      return std::format(
+          "{}\n[vx serve] VRAM budget breakdown (per GPU): usable={:.2f} GiB | weights~={:.2f} GiB, "
+          "KV cache~={:.2f} GiB ({}x ctx={}), workspace~={:.2f} GiB, drafter~={:.2f} GiB.\n"
+          "Remediation: try --kv i8 or --kv q4, smaller --ctx (or --ctx auto), lower --slots, or --no-drafter.",
+          raw_err ? raw_err : "CUDA out of memory",
+          static_cast<double>(u_b) / 1073741824.0,
+          static_cast<double>(w_b) / 1073741824.0,
+          static_cast<double>(kv_b) / 1073741824.0,
+          c.max_requests, c.max_context,
+          static_cast<double>(ws_b) / 1073741824.0,
+          static_cast<double>(dr_b) / 1073741824.0);
+    };
     const bool auto_multi = has_multi_stages && orig_auto_multi;
     try {
       se_ = spec::internal::make_pipeline_spec(mf, mb, c, sc, opts_);
     } catch (const std::exception& ex) {
-      if (!auto_multi) throw;
+      if (!auto_multi) {
+        const std::string rich = format_vram_oom_remediation(ex.what());
+        if (!rich.empty()) throw std::runtime_error(rich);
+        throw;
+      }
       probe::Result pr_fb;
       probe::Options po_fb;
       po_fb.measure_memory = false;

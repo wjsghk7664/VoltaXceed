@@ -1059,7 +1059,7 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
         s.layer_topk.push_back(static_cast<uint8_t>(gl >= start_l ? cap_k : e.D.n_used));
       }
     } else if (!lt_val.empty() && lt_val != "0") {
-      std::ifstream f(lt_val);
+      std::ifstream f(platform::utf8_path(lt_val));
       if (!f) fail("VX_S3 topk={}: cannot read", lt_val);
       std::vector<int> k(static_cast<size_t>(e.L.size()), -1);
       std::string line;

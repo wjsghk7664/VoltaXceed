@@ -23,7 +23,7 @@ class ChatTemplate {
 
   // messages / tools: OpenAI shapes (tools may be null). kwargs: extra template variables. Throws on template errors.
   std::string render(const nlohmann::ordered_json& messages, const nlohmann::ordered_json& tools, bool add_generation_prompt,
-                     const nlohmann::ordered_json& kwargs) const;
+                     const nlohmann::ordered_json& kwargs, bool continue_final_message = false) const;
   const std::string& source() const;
 
  private:

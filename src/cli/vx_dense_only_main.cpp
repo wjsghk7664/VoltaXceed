@@ -3,9 +3,6 @@
 #ifndef CX_BRAND_NAME
 #define CX_BRAND_NAME "CUDAXceed-Dense"
 #endif
-#ifndef VX_VERSION_STR
-#define VX_VERSION_STR "1.0.0"
-#endif
 
 #include <cstdio>
 #include <cstring>
@@ -14,9 +11,11 @@
 #include <string_view>
 #include <vector>
 
+#include "arch/arch_hooks.h"
 #include "arch/execution_tier.h"
 #include "core/error.h"
 #include "core/json.h"
+#include "core/version.h"
 #include "dense/cli/axd_cli.h"
 #include "platform/platform.h"
 
@@ -95,8 +94,8 @@ int main(int argc, char** argv) {
   vx::platform::ensure_cuda_runtime_env();
   if (argc >= 2) {
     const std::string_view cmd(argv[1]);
-    if (cmd == "version" || cmd == "--version" || cmd == "-V") {
-      std::printf("%s %s (%s)\n", CX_BRAND_NAME, VX_VERSION_STR, vx::platform::build_id());
+    if (cmd == "version" || cmd == "--version" || cmd == "-V" || cmd == "-v") {
+      vx::print_version_banner(vx::platform::build_id(), vx::arch::active_packs_csv());
       return 0;
     }
     if (cmd == "arch-matrix") {

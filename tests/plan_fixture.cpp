@@ -9449,6 +9449,117 @@ int main(int argc, char** argv) {
       std::puts("PASS 76 Mistral 5 Silicon-Floor Waves 1A-3B & Multi-Stage Hybrid TP x PP + 2-Node RoCEv2 PP Planner verified");
     }
 
+    // PASS 77: FITQ/VTQ S1 reference_fallback must yield to dense2 (and unlock hc3) in Default & --mode lossless
+    // while preserving Exact S1 in strict --mode exact, --mode reproducible, VX_STRICT_VERIFIED=1, and --disable */dense2
+    {
+      using namespace vx::kern;
+      // Copy all non-multi-ISA-CPU entries from validation_registry() so Registry::validate()
+      // checks the real GPU registry (s1 + dense2 + tc2 + hc3 + s2 + s4 + arch packs) cleanly on both CUDA and host builds.
+      Registry vreg;
+      for (const Entry& e : validation_registry().entries()) {
+        if (!e.op.starts_with("s3_cpu_")) vreg.add(e);
+      }
+      CardKey sm80{};
+      sm80.cc_major = 8;
+      sm80.cc_minor = 0;
+      sm80.vram = 80ULL << 30;
+      CardKey v100{};
+      v100.cc_major = 7;
+      v100.cc_minor = 0;
+      v100.vram = 32ULL << 30;
+
+      const std::vector<int> buckets = {1, 2, 4, 8};
+      const uint32_t fitq_vtq_fmts[] = {
+          static_cast<uint32_t>(vx::GgmlType::FITQ_T2),   static_cast<uint32_t>(vx::GgmlType::FITQ_T2P5),
+          static_cast<uint32_t>(vx::GgmlType::FITQ_T3),   static_cast<uint32_t>(vx::GgmlType::FITQ_T3P5),
+          static_cast<uint32_t>(vx::GgmlType::FITQ_T4),   static_cast<uint32_t>(vx::GgmlType::FITQ_T5),
+          static_cast<uint32_t>(vx::GgmlType::VTQ_T2),    static_cast<uint32_t>(vx::GgmlType::VTQ_T2P5),
+          static_cast<uint32_t>(vx::GgmlType::VTQ_T3),    static_cast<uint32_t>(vx::GgmlType::VTQ_T3P5),
+          static_cast<uint32_t>(vx::GgmlType::VTQ_T4),    static_cast<uint32_t>(vx::GgmlType::VTQ_T5),
+      };
+
+      for (const CardKey& card : {v100, sm80}) {
+        Selection sel_def{};
+        sel_def.mode = Mode::Default;
+        prefer_non_s1_families(vreg, card, sel_def, buckets);
+
+        Selection sel_ll{};
+        apply_mode_preset(sel_ll, parse_mode_preset("lossless"));
+        prefer_non_s1_families(vreg, card, sel_ll, buckets);
+        check(vreg.validate(card, sel_ll, 8).empty(),
+              "PASS 77: Registry::validate must succeed in --mode lossless after prefer_non_s1_families()");
+
+        Selection sel_repro{};
+        sel_repro.mode = Mode::Reproducible;
+        prefer_non_s1_families(vreg, card, sel_repro, buckets);
+        check(vreg.validate(card, sel_repro, 8).empty(),
+              "PASS 77: Registry::validate must succeed in --mode reproducible after prefer_non_s1_families()");
+
+        Selection sel_dis_d2{};
+        sel_dis_d2.mode = Mode::Default;
+        sel_dis_d2.disable = {"*/dense2"};
+        prefer_non_s1_families(vreg, card, sel_dis_d2, buckets);
+
+        for (uint32_t fmt : fitq_vtq_fmts) {
+          for (const char* op : {"gemv", "expert_gate_up", "expert_down"}) {
+            for (int r : {1, 8}) {
+              const Entry* e_def = vreg.find(op, fmt, r, card, sel_def);
+              check(e_def != nullptr && e_def->impl == "dense2",
+                    "PASS 77: Default mode must prefer dense2 over S1 reference_fallback for FITQ/VTQ");
+
+              const Entry* e_ll = vreg.find(op, fmt, r, card, sel_ll);
+              check(e_ll != nullptr && e_ll->impl == "dense2",
+                    "PASS 77: --mode lossless must prefer dense2 over S1 reference_fallback for FITQ/VTQ");
+
+              const Entry* e_rep = vreg.find(op, fmt, r, card, sel_repro);
+              check(e_rep != nullptr && e_rep->impl == "s1",
+                    "PASS 77: --mode reproducible must keep Exact S1 for FITQ/VTQ");
+
+              const Entry* e_dis = vreg.find(op, fmt, r, card, sel_dis_d2);
+              check(e_dis != nullptr && e_dis->impl == "s1",
+                    "PASS 77: --disable */dense2 must fall back cleanly to Exact S1 for FITQ/VTQ");
+            }
+          }
+        }
+      }
+
+      // Strict --mode exact on sm_70 must keep Exact S1 (VoltaXceed#59)
+      Selection sel_ex{};
+      sel_ex.mode = Mode::Exact;
+      prefer_non_s1_families(vreg, v100, sel_ex, buckets);
+      check(vreg.validate(v100, sel_ex, 8).empty(),
+            "PASS 77: Registry::validate must succeed in strict --mode exact");
+      for (uint32_t fmt : fitq_vtq_fmts) {
+        for (const char* op : {"gemv", "expert_gate_up", "expert_down"}) {
+          const Entry* e_ex = vreg.find(op, fmt, 1, v100, sel_ex);
+          check(e_ex != nullptr && e_ex->impl == "s1",
+                "PASS 77: strict --mode exact must keep Exact S1 for FITQ/VTQ (VoltaXceed#59)");
+        }
+      }
+
+      // VX_STRICT_VERIFIED=1 must block unverified dense2 compat and keep Exact S1
+#if defined(_WIN32)
+      _putenv_s("VX_STRICT_VERIFIED", "1");
+#else
+      setenv("VX_STRICT_VERIFIED", "1", 1);
+#endif
+      Selection sel_strict{};
+      sel_strict.mode = Mode::Default;
+      prefer_non_s1_families(vreg, sm80, sel_strict, buckets);
+      const Entry* e_strict_gu = vreg.find("expert_gate_up", static_cast<uint32_t>(vx::GgmlType::FITQ_T5), 1, sm80, sel_strict);
+      const Entry* e_strict_dn = vreg.find("expert_down", static_cast<uint32_t>(vx::GgmlType::FITQ_T5), 1, sm80, sel_strict);
+#if defined(_WIN32)
+      _putenv_s("VX_STRICT_VERIFIED", "");
+#else
+      unsetenv("VX_STRICT_VERIFIED");
+#endif
+      check(e_strict_gu != nullptr && e_strict_gu->impl == "s1" &&
+            e_strict_dn != nullptr && e_strict_dn->impl == "s1",
+            "PASS 77: VX_STRICT_VERIFIED=1 must keep Exact S1 over unverified dense2 for FITQ/VTQ");
+
+      std::puts("PASS 77 FITQ/VTQ S1 reference_fallback vs dense2/hc3 selection invariants verified");
+    }
+
 #if defined(VX_HAVE_CUDA)
     {
       int ndev = 0;

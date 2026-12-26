@@ -382,7 +382,7 @@ def main() -> int:
                 raise AssertionError(f"VX-01: HF_TOKEN leaked to custom mirror without --no-hf-token: {leaked_auth}")
 
             if args.vx:
-                vx_bin = Path(args.vx).resolve()
+                vx_bin = Path(os.path.abspath(args.vx))
                 # Also verify vx fetch-mtp rejects loopback mirror without explicit --allow-custom-manifest-hashes
                 # and prints the actual mirror origin rather than hardcoded huggingface.co.
                 strict_cli_proc = run_checked(
@@ -501,13 +501,13 @@ def main() -> int:
             if args.vx:
                 # VX-05: loopback env alone must still enforce pinned hashes unless --allow-custom-manifest-hashes is passed.
                 run_checked(
-                    [str(Path(args.vx).resolve()), "fetch-mtp", str(out_dir), "--check"],
+                    [os.path.abspath(args.vx), "fetch-mtp", str(out_dir), "--check"],
                     env=fetch_env,
                     expect_zero=False,
                     label="VX-05: vx fetch-mtp --check enforces pinned hashes without explicit override",
                 )
                 run_checked(
-                    [str(Path(args.vx).resolve()), "fetch-mtp", str(out_dir), "--check", "--allow-custom-manifest-hashes"],
+                    [os.path.abspath(args.vx), "fetch-mtp", str(out_dir), "--check", "--allow-custom-manifest-hashes"],
                     env=fetch_env,
                     expect_zero=True,
                     label="vx fetch-mtp --check on clean output with explicit override",
@@ -546,7 +546,7 @@ def main() -> int:
             )
             if args.vx:
                 run_checked(
-                    [str(Path(args.vx).resolve()), "fetch-mtp", str(out_dir), "--check", "--allow-custom-manifest-hashes"],
+                    [os.path.abspath(args.vx), "fetch-mtp", str(out_dir), "--check", "--allow-custom-manifest-hashes"],
                     env=fetch_env,
                     expect_zero=False,
                     label="vx fetch-mtp --check detects 1-byte corruption",
@@ -562,7 +562,7 @@ def main() -> int:
                 build_tiny_qwen4exp_gguf(tiny_gguf)
                 run_checked(
                     [
-                        str(Path(args.vx_spec).resolve()),
+                        os.path.abspath(args.vx_spec),
                         "convert",
                         "--mtp",
                         str(out_dir),

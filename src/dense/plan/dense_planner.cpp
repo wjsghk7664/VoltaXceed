@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <format>
 #include <numeric>
 #include <unordered_set>
@@ -15,6 +16,7 @@
 #endif
 
 #include "core/error.h"
+#include "core/version.h"
 
 namespace axd::plan {
 
@@ -822,17 +824,35 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
     total_ws_sum += stage_ws[g];
     total_pp_sum += pp_g;
 
+    auto gib_d = [](uint64_t b) { return static_cast<double>(b) / 1073741824.0; };
     if (kv_g + stage_ws[g] > dev_usable[g]) {
-      vx::fail("dense_planner: GPU {} (stage {}) KV cache + workspace ({:.2f} GiB) exceeds usable VRAM ({:.2f} GiB)",
-               devs[g].device, g, (kv_g + stage_ws[g]) / 1073741824.0, dev_usable[g] / 1073741824.0);
+      const uint64_t min_need = kv_g + stage_ws[g] + draft_g;
+      vx::fail(
+          "dense_planner: VRAM insufficient on GPU {} (stage {}) — usable={:.2f} GiB, "
+          "required>={:.2f} GiB (weights={:.2f} GiB, KV cache={:.2f} GiB, workspace={:.2f} GiB, drafter={:.2f} GiB). "
+          "Remediation: try --kv-mode int8 or --kv-mode fp4, smaller --ctx (or --ctx auto), or lower --max-slots.",
+          devs[g].device, g, gib_d(dev_usable[g]), gib_d(min_need),
+          gib_d(wt_g + head_g), gib_d(kv_g), gib_d(stage_ws[g]), gib_d(draft_g));
     }
     dev_rem[g] = dev_usable[g] - (kv_g + stage_ws[g]);
     if (is_last && p.drafter_vram_bytes > 0) {
       if (dev_rem[g] >= p.drafter_vram_bytes) {
         dev_rem[g] -= p.drafter_vram_bytes;
         stage_weight_vram[g] += p.drafter_vram_bytes;
+      } else if (opts.drafter_loaded) {
+        vx::fail(
+            "dense_planner: VRAM insufficient for active drafter on GPU {} (stage {}) — usable={:.2f} GiB, "
+            "weights={:.2f} GiB, KV cache={:.2f} GiB, workspace={:.2f} GiB, drafter={:.2f} GiB (remaining={:.2f} GiB). "
+            "Remediation: try --ctx auto (or smaller --ctx), --kv-mode int8 or --kv-mode fp4, lower --max-slots, or --no-drafter.",
+            devs[g].device, g, gib_d(dev_usable[g]), gib_d(wt_g + head_g),
+            gib_d(kv_g), gib_d(stage_ws[g]), gib_d(p.drafter_vram_bytes), gib_d(dev_rem[g]));
       } else {
-        p.drafter_vram_bytes = 0;
+        vx::fail(
+            "dense_planner: VRAM insufficient for drafter reserve on GPU {} (stage {}) — usable={:.2f} GiB, "
+            "weights={:.2f} GiB, KV cache={:.2f} GiB, workspace={:.2f} GiB, drafter={:.2f} GiB (remaining={:.2f} GiB). "
+            "Remediation: try --ctx auto (or smaller --ctx), --kv-mode int8 or --kv-mode fp4, lower --max-slots, or --no-drafter.",
+            devs[g].device, g, gib_d(dev_usable[g]), gib_d(wt_g + head_g),
+            gib_d(kv_g), gib_d(stage_ws[g]), gib_d(p.drafter_vram_bytes), gib_d(dev_rem[g]));
       }
     }
   }
@@ -1196,6 +1216,40 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
     p.ffn_cpu_ratio = static_cast<double>(cpu_blks_sum) / total_blocks_all;
   }
 
+  // Host RAM preflight check against hw.host_ram_avail_bytes (warn >85%, actionable error >100% when enforced).
+  const uint64_t host_offload_bytes = p.host_pinned_dma_bytes + p.host_avx2_ram_bytes + p.host_embd_ple_bytes;
+  if (hw.host_ram_avail_bytes > 0 && host_offload_bytes > 0) {
+    const double need_gib = static_cast<double>(host_offload_bytes) / 1073741824.0;
+    const double avail_gib = static_cast<double>(hw.host_ram_avail_bytes) / 1073741824.0;
+    if (host_offload_bytes > hw.host_ram_avail_bytes) {
+      if (opts.enforce_host_ram_preflight) {
+        vx::fail(
+            "dense_planner: host RAM insufficient for offload — required={:.2f} GiB "
+            "(pinned DMA={:.2f} GiB, CPU AVX2={:.2f} GiB, embd/PLE={:.2f} GiB), available={:.2f} GiB. "
+            "Remediation: use a lower-bpw quantization (e.g. FITQ 2.0-3.0 bpw), close memory-heavy apps, "
+            "or reduce --ctx / --kv-mode fp4 to keep more weights in VRAM before the OS OOM-killer terminates the process.",
+            need_gib,
+            static_cast<double>(p.host_pinned_dma_bytes) / 1073741824.0,
+            static_cast<double>(p.host_avx2_ram_bytes) / 1073741824.0,
+            static_cast<double>(p.host_embd_ple_bytes) / 1073741824.0,
+            avail_gib);
+      }
+      std::fprintf(stderr,
+                   "[PLAN] Warning: host RAM offload requires %.2f GiB (pinned DMA=%.2f GiB, CPU AVX2=%.2f GiB, embd/PLE=%.2f GiB), "
+                   "exceeding available host RAM (%.2f GiB); loading may trigger OS OOM-killer.\n",
+                   need_gib,
+                   static_cast<double>(p.host_pinned_dma_bytes) / 1073741824.0,
+                   static_cast<double>(p.host_avx2_ram_bytes) / 1073741824.0,
+                   static_cast<double>(p.host_embd_ple_bytes) / 1073741824.0,
+                   avail_gib);
+    } else if (host_offload_bytes * 100ull > hw.host_ram_avail_bytes * 85ull) {
+      std::fprintf(stderr,
+                   "[PLAN] Warning: host RAM offload requires %.2f GiB (%.0f%% of %.2f GiB available host RAM); "
+                   "free system RAM or use --kv-mode fp4 / smaller --ctx to avoid swapping.\n",
+                   need_gib, 100.0 * need_gib / std::max(0.01, avail_gib), avail_gib);
+    }
+  }
+
   // 5. Roofline timing with Zero-Copy Spin-Doorbell (2.6 us RTT!) + Dual-NUMA `vpmaddubsw` + PCIe Full-Step Overlap:
   const uint64_t active_kv_bytes = std::min<uint64_t>(p.kv_cache_vram_bytes, 256ull * 1024 * 1024);
   const uint64_t gpu_bytes_read = p.pinned_head_vram_bytes + p.pinned_attn_vram_bytes +
@@ -1267,12 +1321,7 @@ std::string format_split_plan(const model::DenseModelSpec& m, const SplitPlan& p
 #else
       "CUDAXceed-Dense";
 #endif
-  const char* ver_str =
-#ifdef VX_VERSION_STR
-      VX_VERSION_STR;
-#else
-      "0.8.0";
-#endif
+  const char* ver_str = VX_VERSION_STR;
   const std::string arch_tag = std::format("sm_{}{}", p.hw.cc_major, p.hw.cc_minor);
   out += std::format("================================================================================\n");
   out += std::format(" {} v{} ({}) Full-VRAM & 3-Way Offload Plan\n", brand_name, ver_str, arch_tag);
@@ -1549,7 +1598,8 @@ AutoContextAndPoolResult resolve_auto_context_and_paged_pool(
     int explicit_ctx,
     bool has_explicit_pool,
     int explicit_pool_tokens,
-    const std::function<bool(int)>& extra_fit_check) {
+    const std::function<bool(int)>& extra_fit_check,
+    const std::function<void(int, PlanOptions&)>& customize_opts) {
   auto compute_pool = [&](int ctx) -> int {
     return compute_auto_paged_kv_pool_tokens(user_slots, ctx, has_explicit_pool, explicit_pool_tokens);
   };
@@ -1560,6 +1610,7 @@ AutoContextAndPoolResult resolve_auto_context_and_paged_pool(
         model, hw, base_opts, extra_fit_check,
         [&](int cand_ctx, PlanOptions& po) {
           po.paged_kv_pool_tokens = compute_pool(cand_ctx);
+          if (customize_opts) customize_opts(cand_ctx, po);
         });
     out.context = out.rec.recommended_context;
   } else {

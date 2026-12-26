@@ -50,8 +50,10 @@ struct CanonicalChatRequest {
   uint64_t seed = 0;
   bool has_enable_thinking = false;
   bool enable_thinking = true;
-  std::string reasoning_effort = "low";
+  int max_think_tokens = 0;  // 0 = unlimited; >0 enforces Anthropic thinking.budget_tokens
+  std::string reasoning_effort;  // empty = auto (matches Dense /v1/chat/completions default)
   std::string previous_response_id;
+  std::string metadata_json;  // optional JSON object string from Responses API `metadata`
   bool store_response = true;
 };
 
@@ -63,6 +65,7 @@ struct CanonicalChatResult {
   bool hit_max_tokens = false;         // Preserved even when tool_calls is non-empty!
   int prompt_tokens = 0;
   int completion_tokens = 0;
+  int reasoning_tokens = 0;
   int reused_prefix_tokens = 0;
   std::string matched_stop;
   int64_t total_duration_ns = 0;
@@ -107,6 +110,7 @@ struct AnthropicUsageSplit {
 };
 AnthropicUsageSplit split_anthropic_usage(int prompt_tokens, int reused_prefix_tokens, int completion_tokens);
 
+std::string make_anthropic_thinking_signature(std::string_view msg_id, int block_idx, std::string_view thinking);
 std::string format_anthropic_messages_response(const std::string& msg_id,
                                                const std::string& model,
                                                const CanonicalChatResult& res);
@@ -122,7 +126,10 @@ std::string format_openai_responses_object(const std::string& resp_id,
                                            const std::string& model,
                                            int64_t created_at,
                                            const CanonicalChatResult& res,
-                                           std::string_view status_override = "");
+                                           std::string_view status_override = "",
+                                           std::string_view previous_response_id = "",
+                                           std::string_view metadata_json = "",
+                                           bool allow_empty_output = false);
 std::string format_openai_responses_sse_event(std::string_view event_name, std::string_view json_data);
 
 // Stateful SSE event builder for OpenAI Responses API (`/v1/responses`, `stream: true`).
@@ -131,7 +138,11 @@ std::string format_openai_responses_sse_event(std::string_view event_name, std::
 // `event: response.incomplete` with `incomplete_details` when truncated (`finish_reason == "length"`).
 class ResponsesSseFormatter {
  public:
-  ResponsesSseFormatter(std::string resp_id, std::string model, int64_t created_at);
+  ResponsesSseFormatter(std::string resp_id,
+                        std::string model,
+                        int64_t created_at,
+                        std::string previous_response_id = "",
+                        std::string metadata_json = "");
 
   std::string emit_created();
   std::string emit_reasoning_delta(std::string_view delta);
@@ -162,6 +173,8 @@ class ResponsesSseFormatter {
   std::string resp_id_;
   std::string model_;
   int64_t created_at_ = 0;
+  std::string previous_response_id_;
+  std::string metadata_json_;
   int next_output_idx_ = 0;
   int next_reasoning_seq_ = 0;
   int next_message_seq_ = 0;
@@ -207,11 +220,14 @@ std::string format_ollama_chat_response(const std::string& model,
                                         const CanonicalChatResult& res);
 std::string format_ollama_generate_response(const std::string& model,
                                             const CanonicalChatResult& res);
+std::string format_ollama_chat_tool_calls_chunk(const std::string& model,
+                                                const std::vector<ToolCall>& tool_calls);
 std::string format_ollama_chat_stream_chunk(const std::string& model,
                                             std::string_view content_delta,
                                             std::string_view thinking_delta,
                                             bool done,
-                                            const CanonicalChatResult* final_res = nullptr);
+                                            const CanonicalChatResult* final_res = nullptr,
+                                            bool include_tool_calls = true);
 std::string format_ollama_generate_stream_chunk(const std::string& model,
                                                 std::string_view response_delta,
                                                 std::string_view thinking_delta,

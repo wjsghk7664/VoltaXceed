@@ -102,7 +102,8 @@ DFlashSpec parse_spec(const gguf::ModelFiles& mf) {
   s.input_embedding_scale = f_or("dflash.input_embedding_scale", 0.0f);
 
   const auto* tids = mf.kv("dflash.target_layer_ids");
-  if (!tids || tids->ints.empty()) vx::fail("gemma4 DFlash: missing dflash.target_layer_ids");
+  if (!tids || tids->ints.empty()) tids = mf.kv("dflash.target_layers");
+  if (!tids || tids->ints.empty()) vx::fail("gemma4 DFlash: missing dflash.target_layer_ids (or dflash.target_layers)");
   for (int64_t id : tids->ints) s.target_layer_ids.push_back(static_cast<int32_t>(id));
 
   s.layer_is_sliding.assign(static_cast<size_t>(s.n_layer), false);
@@ -110,9 +111,15 @@ DFlashSpec parse_spec(const gguf::ModelFiles& mf) {
     for (int l = 0; l < s.n_layer && static_cast<size_t>(l) < lt->strings.size(); ++l) {
       s.layer_is_sliding[static_cast<size_t>(l)] = (lt->strings[static_cast<size_t>(l)] == "sliding_attention");
     }
+  } else if (const auto* swp = mf.kv("dflash.attention.sliding_window_pattern"); swp && !swp->ints.empty()) {
+    for (int l = 0; l < s.n_layer && static_cast<size_t>(l) < swp->ints.size(); ++l) {
+      s.layer_is_sliding[static_cast<size_t>(l)] = (swp->ints[static_cast<size_t>(l)] != 0);
+    }
   }
   s.layer_is_causal.assign(static_cast<size_t>(s.n_layer), false);
-  if (const auto* ic = mf.kv("dflash.is_causal")) {
+  const auto* ic = mf.kv("dflash.attention.causal");
+  if (!ic) ic = mf.kv("dflash.is_causal");
+  if (ic) {
     const bool forced = (ic->as_int() != 0);
     for (int l = 0; l < s.n_layer; ++l) s.layer_is_causal[static_cast<size_t>(l)] = forced;
   } else {
@@ -195,8 +202,12 @@ DFlashSpec parse_spec_from_json_file(const std::filesystem::path& cfg_path) {
   const nlohmann::json* tids = nullptr;
   if (df_cfg && df_cfg->contains("target_layer_ids") && (*df_cfg)["target_layer_ids"].is_array()) {
     tids = &(*df_cfg)["target_layer_ids"];
+  } else if (df_cfg && df_cfg->contains("target_layers") && (*df_cfg)["target_layers"].is_array()) {
+    tids = &(*df_cfg)["target_layers"];
   } else if (j.contains("target_layer_ids") && j["target_layer_ids"].is_array()) {
     tids = &j["target_layer_ids"];
+  } else if (j.contains("target_layers") && j["target_layers"].is_array()) {
+    tids = &j["target_layers"];
   }
   if (!tids || tids->empty()) vx::fail("gemma4 DFlash: config.json missing dflash_config.target_layer_ids");
   for (const auto& v : *tids) {

@@ -3283,7 +3283,7 @@ struct SynthGgufBuilder {
     for (size_t i = 0; i < tens.size(); ++i) {
       std::memcpy(out.data() + data_base + static_cast<size_t>(offs[i]), tens[i].data.data(), tens[i].data.size());
     }
-    std::FILE* fp = std::fopen(platform::path_to_utf8(path).c_str(), "wb");
+    std::FILE* fp = platform::fopen_utf8(platform::path_to_utf8(path), "wb");
     if (!fp) vx::fail("gemma4 synth: cannot create {}", platform::path_to_utf8(path));
     std::fwrite(out.data(), 1, out.size(), fp);
     std::fclose(fp);

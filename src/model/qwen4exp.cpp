@@ -123,7 +123,7 @@ ModelBinding bind_model(const gguf::ModelFiles& mf) {
   if (a == "mistral5" || a == "nemochonk") return bind_mistral5(mf);
   if (a == "gemma4" || a == "gemma4_text") return bind_gemma4(mf);
   if (a == "hy_v4_flash") return bind_hy4(mf);
-  fail("unsupported model architecture '{}' (supported: qwen4exp, mistral5, nemochonk, gemma4, hy_v4_flash)", a);
+  fail("unsupported model architecture '{}' (supported MoE: qwen4exp, mistral5, nemochonk, gemma4, hy_v4_flash, deepseek_v41; for Dense GGUF models use `vx dense run` or `vx dense serve`)", a);
 }
 
 const char* category_name(Category c) {

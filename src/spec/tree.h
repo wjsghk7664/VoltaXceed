@@ -154,6 +154,7 @@ class TreeBuilder {
   bool done() const { return want_.empty(); }
   const std::vector<int32_t>& want() const { return want_; }
   void feed(const std::vector<Dist>& q);
+  void feed_one(const Dist& q);
   // Sampled drafts drawn elsewhere (the device sampler): draws[j] drafts for want[j], fed as (token, q'(token))
   // in draw order. q' stays where it was drawn: the node's qref is Recompute with off = the node index.
   const std::vector<int32_t>& draws() const { return ks_; }

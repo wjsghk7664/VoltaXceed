@@ -5,8 +5,10 @@
 #include <cmath>
 #include <cstdio>
 #include <ctime>
+#include <limits>
 
 #include "core/json.h"
+#include "core/sha256.h"
 
 #ifndef VX_VERSION_STR
 #define VX_VERSION_STR "0.4.0"
@@ -78,9 +80,11 @@ void parse_ollama_options(const JsonValue& opts, CanonicalChatRequest& out) {
   }
   if (const auto* v = opts.find("num_predict"); v && v->is_number()) {
     const int64_t np = v->as_int64(-1);
-    if (np > 0) {
-      out.has_max_tokens = true;
-      out.max_tokens = static_cast<int>(np);
+    out.has_max_tokens = true;
+    if (np <= 0) {
+      out.max_tokens = std::numeric_limits<int>::max();  // -1 / -2 / 0 => unlimited (clamped to avail_gen)
+    } else {
+      out.max_tokens = static_cast<int>(std::min<int64_t>(np, static_cast<int64_t>(std::numeric_limits<int>::max())));
     }
   }
   if (const auto* v = opts.find("seed"); v && v->is_number()) {
@@ -239,6 +243,9 @@ bool parse_anthropic_messages_request(const JsonValue& body,
       if (out.enable_thinking) {
         if (const auto* budget = th->find("budget_tokens"); budget && budget->is_number()) {
           const int64_t b = budget->as_int64(1024);
+          if (b > 0) {
+            out.max_think_tokens = static_cast<int>(std::clamp<int64_t>(b, 1, 1048576));
+          }
           if (b >= 8192) out.reasoning_effort = "high";
           else if (b >= 2048) out.reasoning_effort = "medium";
           else out.reasoning_effort = "low";
@@ -425,6 +432,18 @@ bool parse_anthropic_messages_request(const JsonValue& body,
   return true;
 }
 
+std::string make_anthropic_thinking_signature(std::string_view msg_id, int block_idx, std::string_view thinking) {
+  std::string payload;
+  payload.reserve(msg_id.size() + thinking.size() + 32);
+  payload += "cx-think-v1:";
+  payload += msg_id;
+  payload += ':';
+  payload += std::to_string(block_idx);
+  payload += ':';
+  payload += thinking;
+  return "cx_sig_" + vx::core::sha256_hex(payload.data(), payload.size()).substr(0, 32);
+}
+
 std::string format_anthropic_messages_response(const std::string& msg_id,
                                                const std::string& model,
                                                const CanonicalChatResult& res) {
@@ -439,7 +458,7 @@ std::string format_anthropic_messages_response(const std::string& msg_id,
     jw.begin_object();
     jw.key("type").value("thinking");
     jw.key("thinking").value(res.reasoning);
-    jw.key("signature").value("");
+    jw.key("signature").value(make_anthropic_thinking_signature(msg_id, 0, res.reasoning));
     jw.end_object();
   }
   if (!res.content.empty() || (res.reasoning.empty() && res.tool_calls.empty())) {
@@ -534,6 +553,7 @@ bool parse_openai_responses_request(const JsonValue& body,
   if (const auto* m = body.find("model"); m && m->is_string()) out.model = m->str;
   if (const auto* st = body.find("stream"); st && st->is_bool()) out.stream = st->b;
   if (const auto* store_v = body.find("store"); store_v && store_v->is_bool()) out.store_response = store_v->b;
+  if (const auto* md = body.find("metadata"); md && md->is_object()) out.metadata_json = md->dump();
   if (const auto* mt = body.find("max_output_tokens"); mt && mt->is_number()) {
     const int64_t mv = mt->as_int64(-1);
     if (mv < 1) {
@@ -677,8 +697,6 @@ bool parse_openai_responses_request(const JsonValue& body,
     }
     const std::string itype = item.find("type") ? item.find("type")->as_string("") : "";
     if (itype == "function_call") {
-      ChatMessage am;
-      am.role = "assistant";
       ToolCall tc;
       tc.id = item.find("call_id") ? item.find("call_id")->as_string(make_fallback_call_id(0))
                                    : make_fallback_call_id(0);
@@ -692,8 +710,16 @@ bool parse_openai_responses_request(const JsonValue& body,
         err_out = "function_call input item requires non-empty name";
         return false;
       }
-      am.tool_calls.push_back(std::move(tc));
-      out.messages.push_back(std::move(am));
+      // Coalesce consecutive function_call items into the preceding assistant turn (matching MoE parity).
+      if (!out.messages.empty() && out.messages.back().role == "assistant" &&
+          !out.messages.back().tool_calls.empty()) {
+        out.messages.back().tool_calls.push_back(std::move(tc));
+      } else {
+        ChatMessage am;
+        am.role = "assistant";
+        am.tool_calls.push_back(std::move(tc));
+        out.messages.push_back(std::move(am));
+      }
     } else if (itype == "function_call_output") {
       ChatMessage tm;
       tm.role = "tool";
@@ -744,7 +770,10 @@ std::string format_openai_responses_object(const std::string& resp_id,
                                            const std::string& model,
                                            int64_t created_at,
                                            const CanonicalChatResult& res,
-                                           std::string_view status_override) {
+                                           std::string_view status_override,
+                                           std::string_view previous_response_id,
+                                           std::string_view metadata_json,
+                                           bool allow_empty_output) {
   const bool is_truncated = (res.finish_reason == "length" || res.hit_max_tokens);
   const std::string status = !status_override.empty()
                                  ? std::string(status_override)
@@ -761,6 +790,9 @@ std::string format_openai_responses_object(const std::string& resp_id,
     jw.key("incomplete_details").null();
   }
   jw.key("model").value(model);
+  if (previous_response_id.empty()) jw.key("previous_response_id").null();
+  else jw.key("previous_response_id").value(previous_response_id);
+  jw.key("metadata").raw(metadata_json.empty() ? "{}" : metadata_json);
   jw.key("output").begin_array();
   if (!res.reasoning.empty()) {
     jw.begin_object();
@@ -775,7 +807,7 @@ std::string format_openai_responses_object(const std::string& resp_id,
     jw.end_array();
     jw.end_object();
   }
-  if (!res.content.empty() || (res.reasoning.empty() && res.tool_calls.empty())) {
+  if (!res.content.empty() || (!allow_empty_output && res.reasoning.empty() && res.tool_calls.empty())) {
     jw.begin_object();
     jw.key("id").value("msg_" + resp_id);
     jw.key("type").value("message");
@@ -803,9 +835,13 @@ std::string format_openai_responses_object(const std::string& resp_id,
   }
   jw.end_array();
   jw.key("output_text").value(res.content);
+  const int cached_toks = std::clamp(res.reused_prefix_tokens, 0, std::max(0, res.prompt_tokens));
+  const int reason_toks = std::max(0, res.reasoning_tokens);
   jw.key("usage").begin_object();
   jw.key("input_tokens").value(res.prompt_tokens);
+  jw.key("input_tokens_details").begin_object().key("cached_tokens").value(cached_toks).end_object();
   jw.key("output_tokens").value(res.completion_tokens);
+  jw.key("output_tokens_details").begin_object().key("reasoning_tokens").value(reason_toks).end_object();
   jw.key("total_tokens").value(res.prompt_tokens + res.completion_tokens);
   jw.end_object();
   jw.end_object();
@@ -816,17 +852,36 @@ std::string format_openai_responses_sse_event(std::string_view event_name, std::
   return format_anthropic_sse_event(event_name, json_data);
 }
 
-ResponsesSseFormatter::ResponsesSseFormatter(std::string resp_id, std::string model, int64_t created_at)
-    : resp_id_(std::move(resp_id)), model_(std::move(model)), created_at_(created_at) {}
+ResponsesSseFormatter::ResponsesSseFormatter(std::string resp_id,
+                                             std::string model,
+                                             int64_t created_at,
+                                             std::string previous_response_id,
+                                             std::string metadata_json)
+    : resp_id_(std::move(resp_id)),
+      model_(std::move(model)),
+      created_at_(created_at),
+      previous_response_id_(std::move(previous_response_id)),
+      metadata_json_(std::move(metadata_json)) {}
 
 std::string ResponsesSseFormatter::emit_created() {
   if (created_emitted_) return {};
   created_emitted_ = true;
   CanonicalChatResult empty_r;
-  const std::string base = format_openai_responses_object(resp_id_, model_, created_at_, empty_r, "in_progress");
-  vx::JsonWriter ev;
-  ev.begin_object().key("type").value("response.created").key("response").raw(base).end_object();
-  return format_openai_responses_sse_event("response.created", ev.str());
+  const std::string base = format_openai_responses_object(
+      resp_id_, model_, created_at_, empty_r, "in_progress",
+      previous_response_id_, metadata_json_, /*allow_empty_output=*/true);
+  std::string out;
+  {
+    vx::JsonWriter ev;
+    ev.begin_object().key("type").value("response.created").key("response").raw(base).end_object();
+    out += format_openai_responses_sse_event("response.created", ev.str());
+  }
+  {
+    vx::JsonWriter ip;
+    ip.begin_object().key("type").value("response.in_progress").key("response").raw(base).end_object();
+    out += format_openai_responses_sse_event("response.in_progress", ip.str());
+  }
+  return out;
 }
 
 std::string ResponsesSseFormatter::close_reasoning_if_open(std::string_view final_status) {
@@ -1078,7 +1133,8 @@ std::string ResponsesSseFormatter::close_open_items_for_completion(const Canonic
 
 std::string ResponsesSseFormatter::build_final_response_json(const CanonicalChatResult& res) const {
   if (completed_items_.empty()) {
-    return format_openai_responses_object(resp_id_, model_, created_at_, res);
+    return format_openai_responses_object(resp_id_, model_, created_at_, res, "",
+                                          previous_response_id_, metadata_json_, /*allow_empty_output=*/false);
   }
   const bool is_inc = (res.finish_reason == "length" || res.hit_max_tokens);
   const char* status = is_inc ? "incomplete" : "completed";
@@ -1094,6 +1150,9 @@ std::string ResponsesSseFormatter::build_final_response_json(const CanonicalChat
     jw.key("incomplete_details").null();
   }
   jw.key("model").value(model_);
+  if (previous_response_id_.empty()) jw.key("previous_response_id").null();
+  else jw.key("previous_response_id").value(previous_response_id_);
+  jw.key("metadata").raw(metadata_json_.empty() ? "{}" : metadata_json_);
   jw.key("output").begin_array();
   for (size_t i = 0; i < completed_items_.size(); ++i) {
     const auto& ci = completed_items_[i];
@@ -1128,9 +1187,13 @@ std::string ResponsesSseFormatter::build_final_response_json(const CanonicalChat
   }
   jw.end_array();
   jw.key("output_text").value(!total_text_acc_.empty() ? total_text_acc_ : res.content);
+  const int cached_toks = std::clamp(res.reused_prefix_tokens, 0, std::max(0, res.prompt_tokens));
+  const int reason_toks = std::max(0, res.reasoning_tokens);
   jw.key("usage").begin_object();
   jw.key("input_tokens").value(res.prompt_tokens);
+  jw.key("input_tokens_details").begin_object().key("cached_tokens").value(cached_toks).end_object();
   jw.key("output_tokens").value(res.completion_tokens);
+  jw.key("output_tokens_details").begin_object().key("reasoning_tokens").value(reason_toks).end_object();
   jw.key("total_tokens").value(res.prompt_tokens + res.completion_tokens);
   jw.end_object();
   jw.end_object();
@@ -1535,11 +1598,43 @@ std::string format_ollama_generate_response(const std::string& model,
   return jw.str();
 }
 
+std::string format_ollama_chat_tool_calls_chunk(const std::string& model,
+                                                const std::vector<ToolCall>& tool_calls) {
+  vx::JsonWriter jw;
+  jw.begin_object();
+  jw.key("model").value(model);
+  jw.key("created_at").value(iso8601_utc_now());
+  jw.key("message").begin_object();
+  jw.key("role").value("assistant");
+  jw.key("content").value("");
+  jw.key("tool_calls").begin_array();
+  for (const auto& tc : tool_calls) {
+    jw.begin_object();
+    jw.key("function").begin_object();
+    jw.key("name").value(tc.name);
+    std::string raw_args = "{}";
+    try {
+      const auto parsed = JsonValue::parse(tc.arguments);
+      if (parsed.is_object()) raw_args = parsed.dump();
+    } catch (...) {
+    }
+    jw.key("arguments").raw(raw_args);
+    jw.end_object();
+    jw.end_object();
+  }
+  jw.end_array();
+  jw.end_object();
+  jw.key("done").value(false);
+  jw.end_object();
+  return jw.str();
+}
+
 std::string format_ollama_chat_stream_chunk(const std::string& model,
                                             std::string_view content_delta,
                                             std::string_view thinking_delta,
                                             bool done,
-                                            const CanonicalChatResult* final_res) {
+                                            const CanonicalChatResult* final_res,
+                                            bool include_tool_calls) {
   vx::JsonWriter jw;
   jw.begin_object();
   jw.key("model").value(model);
@@ -1548,7 +1643,7 @@ std::string format_ollama_chat_stream_chunk(const std::string& model,
   jw.key("role").value("assistant");
   jw.key("content").value(content_delta);
   if (!thinking_delta.empty()) jw.key("thinking").value(thinking_delta);
-  if (done && final_res && !final_res->tool_calls.empty()) {
+  if (include_tool_calls && done && final_res && !final_res->tool_calls.empty()) {
     jw.key("tool_calls").begin_array();
     for (const auto& tc : final_res->tool_calls) {
       jw.begin_object();

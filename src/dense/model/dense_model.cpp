@@ -360,17 +360,17 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
   if (!arch_kv) vx::fail("bind_dense_gguf: missing general.architecture in GGUF");
   s.arch_str = arch_kv->as_string();
   if (s.arch_str == "qwen4exp") {
-    vx::fail("bind_dense_gguf: '{}' is an MoE model; use AmpereXceed for MoE or a Dense GGUF for AmpereXceed-Dense", s.arch_str);
+    vx::fail("bind_dense_gguf: '{}' is an MoE model; use CUDAXceed MoE (`vx run` / `vx serve`) or a Dense GGUF for CUDAXceed Dense", s.arch_str);
   }
   if (const auto* n_exp = find_arch_kv(mf, s.arch_str, "expert_count"); n_exp && n_exp->is_int() && n_exp->as_int() > 1) {
-    vx::fail("bind_dense_gguf: GGUF declares expert_count={} (MoE); AmpereXceed-Dense targets Dense transformers", n_exp->as_int());
+    vx::fail("bind_dense_gguf: GGUF declares expert_count={} (MoE); CUDAXceed Dense targets Dense transformers", n_exp->as_int());
   }
   if (s.arch_str.starts_with("mamba") || s.arch_str.starts_with("rwkv") ||
       find_arch_kv(mf, s.arch_str, "ssm.state_size") != nullptr) {
-    vx::fail("bind_dense_gguf: '{}' uses recurrent/SSM layers; AmpereXceed-Dense targets Dense Transformer models", s.arch_str);
+    vx::fail("bind_dense_gguf: '{}' uses recurrent/SSM layers; CUDAXceed Dense targets Dense Transformer models", s.arch_str);
   }
   if (s.arch_str.starts_with("command") || s.arch_str.starts_with("cohere")) {
-    vx::fail("bind_dense_gguf: '{}' uses parallel attention+FFN without separate ffn_norm; not supported by AmpereXceed-Dense", s.arch_str);
+    vx::fail("bind_dense_gguf: '{}' uses parallel attention+FFN without separate ffn_norm; not supported by CUDAXceed Dense", s.arch_str);
   }
 
   s.family = detect_family(s.arch_str);
@@ -723,7 +723,14 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
       } else if (swp->type == vx::gguf::ValueType::BOOL) {
         swa = (swp->as_int() != 0) ? default_swa : 0;
       } else if (swp->is_int()) {
-        swa = static_cast<int>(swp->as_int());
+        const int period = static_cast<int>(swp->as_int());
+        if (period > 1) {
+          // Scalar periodicity (e.g. Gemma 3 `attention.sliding_window_pattern = 6`):
+          // global full-attention layer iff `(l + 1) % P == 0`, else sliding with `default_swa`.
+          swa = (((l + 1) % period) == 0) ? 0 : default_swa;
+        } else {
+          swa = 0;
+        }
       }
     }
     if (swa < 0 && default_swa > 0) {

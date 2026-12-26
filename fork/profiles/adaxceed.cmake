@@ -1,7 +1,7 @@
 # AdaXceed fork profile (NVIDIA Ada Lovelace sm_89: RTX 4060..4090 / L40S / RTX 6000 Ada · MoE + Dense)
 set(CX_BRAND_NAME "AdaXceed")
 set(CX_BRAND_SLUG "adaxceed")
-set(CX_FORK_VERSION "1.0.0")
+set(CX_FORK_VERSION "1.0.1")
 set(CX_ARCH_PACKS "ada;ampere;portable" CACHE STRING "Active architecture packs")
 set(CX_MODEL_SCOPE "all" CACHE STRING "Model scope")
 if(NOT DEFINED CX_CUDA_ARCH AND NOT DEFINED VX_CUDA_ARCH AND NOT DEFINED VX_CUDA_ARCHS AND NOT CX_NATIVE_ARCH AND NOT VX_NATIVE_ARCH)

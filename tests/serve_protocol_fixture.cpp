@@ -8068,6 +8068,524 @@ void test_utf8_partial_truncation_at_max_tokens() {
   }
 }
 
+void test_v101_server_coding_agents_and_webui() {
+  // Template inspecting enable_thinking & ChatML framing for reasoning_effort + assistant prefill tests.
+  const std::string kTmpl =
+      "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}"
+      "{% if add_generation_prompt %}<|im_start|>assistant\n"
+      "{% if enable_thinking is defined and enable_thinking == false %}<think>\n</think>\n"
+      "{% else %}<think>\n{% endif %}{% endif %}";
+  vx::serve::VocabData vd = make_test_vocab(kTmpl);
+  const int32_t eos_id = vd.eos;
+  vx::serve::Tokenizer tok(vd);
+  vx::serve::ChatTemplate tmpl(kTmpl, "", "<|im_end|>");
+  auto trie = make_trie(tok);
+
+  struct ScriptedThinkingBackend final : public vx::serve::Backend {
+    std::unique_ptr<vx::serve::Backend> inner;
+    std::vector<int32_t> script;
+    std::map<int, size_t> pos;
+    int32_t eos_tok = 0;
+    explicit ScriptedThinkingBackend(const vx::serve::MockConfig& c)
+        : inner(vx::serve::make_mock_backend(c)), eos_tok(c.eos.empty() ? 0 : c.eos[0]) {}
+    void set_script(std::vector<int32_t> s) { script = std::move(s); }
+    const vx::serve::BackendInfo& info() const override { return inner->info(); }
+    int open() override { return inner->open(); }
+    void close(int slot) override { inner->close(slot); }
+    int position(int slot) const override { return inner->position(slot); }
+    vx::serve::BackendStats stats() const override { return inner->stats(); }
+    bool embed(const std::vector<int32_t>& ids, std::vector<float>& out) override {
+      (void)ids;
+      out.assign(4, 0.5f);
+      return true;
+    }
+    void prefill(std::vector<vx::serve::PrefillItem>& items) override {
+      inner->prefill(items);
+      for (auto& it : items) {
+        pos[it.slot] = 0;
+        if (it.want_logits && !script.empty()) {
+          std::fill(it.logits.begin(), it.logits.end(), -10.f);
+          it.logits[static_cast<size_t>(script[0])] = 10.f;
+          pos[it.slot] = 1;
+        }
+      }
+    }
+    void decode(std::vector<vx::serve::DecodeItem>& items) override {
+      inner->decode(items);
+      for (auto& it : items) {
+        const size_t p = pos[it.slot];
+        const int32_t next = (p < script.size()) ? script[p] : eos_tok;
+        pos[it.slot] = p + 1;
+        it.out = {next};
+        it.drafted = 0;
+      }
+    }
+  };
+
+  vx::serve::MockConfig mc;
+  mc.n_vocab = tok.n_vocab();
+  mc.eos = {eos_id};
+  mc.eos_after = 64;
+  mc.max_slots = 4;
+  mc.max_context = 256;
+  mc.max_rows = 4;
+  auto be = std::make_unique<ScriptedThinkingBackend>(mc);
+  // Prompt already ends with "<think>\n", so script emits reasoning body, closing tag, then final answer.
+  std::vector<int32_t> think_script = tok.encode("step1</think>final", false);
+  think_script.push_back(eos_id);
+  be->set_script(think_script);
+
+  vx::serve::SchedConfig sc;
+  sc.radix_cache = false;
+  sc.park_slots = 0;
+  sc.max_snapshots = 0;
+  vx::serve::Scheduler sched(*be, sc);
+  vx::serve::ApiConfig ac;
+  ac.model_id = "v101-model";
+  ac.temperature = 0.0f;
+  ac.thinking_default = true;
+  vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+  // 1. reasoning_effort: "none" sets enable_thinking=false on non-Hy4 models; "high" sets true; explicit wins.
+  {
+    const std::string p_none = api.render_chat(
+        R"({"model":"v101-model","reasoning_effort":"none","messages":[{"role":"user","content":"hi"}]})");
+    check(p_none.find("<think>\n</think>\n") != std::string::npos,
+          "v1.0.1 P0-2: reasoning_effort='none' propagates enable_thinking=false to non-Hy4 chat template");
+
+    const std::string p_high = api.render_chat(
+        R"({"model":"v101-model","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]})");
+    check(p_high.find("<think>\n</think>\n") == std::string::npos &&
+              p_high.ends_with("<think>\n"),
+          "v1.0.1 P0-2: reasoning_effort='high' propagates enable_thinking=true");
+
+    const std::string p_explicit = api.render_chat(
+        R"({"model":"v101-model","reasoning_effort":"none","chat_template_kwargs":{"enable_thinking":true},"messages":[{"role":"user","content":"hi"}]})");
+    check(p_explicit.find("<think>\n</think>\n") == std::string::npos,
+          "v1.0.1 P0-2: explicit chat_template_kwargs.enable_thinking overrides reasoning_effort");
+
+    // 1b. Live-caught Qwen4 strict Jinja guard: rejects 'none' & 'medium' and conflicts between enable_thinking & reasoning_effort.
+    const std::string kStrictQwen4Tmpl =
+        "{%- set enable_thinking = enable_thinking | default(none) -%}"
+        "{%- set reasoning_effort = reasoning_effort | default(none) -%}"
+        "{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}"
+        "{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort) -}}{%- endif -%}"
+        "{%- if enable_thinking is not none and enable_thinking and reasoning_effort == 'off' -%}"
+        "{{- raise_exception('Conflicting thinking settings') -}}{%- endif -%}"
+        "{%- if enable_thinking is not none and not enable_thinking and reasoning_effort is not none and reasoning_effort != 'off' -%}"
+        "{{- raise_exception('Conflicting thinking settings') -}}{%- endif -%}"
+        "{%- set eff = 'off' if (enable_thinking is not none and not enable_thinking) else (reasoning_effort if reasoning_effort is not none else 'high') -%}"
+        "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}"
+        "{% if add_generation_prompt %}<|im_start|>assistant\n{% if eff == 'off' %}<think>\n</think>\n{% else %}<think>\n[EFF={{ eff }}]{% endif %}{% endif %}";
+    vx::serve::ChatTemplate q4_tmpl(kStrictQwen4Tmpl, "", "<|im_end|>");
+    vx::serve::Api q4_api(sched, tok, &q4_tmpl, trie, ac);
+    const std::string q4_none = q4_api.render_chat(
+        R"({"model":"v101-model","reasoning_effort":"none","messages":[{"role":"user","content":"hi"}]})");
+    check(q4_none.find("<think>\n</think>\n") != std::string::npos,
+          "v1.0.1 P0-2b: strict Qwen4 template accepts reasoning_effort='none' by mapping to 'off'");
+    const std::string q4_med = q4_api.render_chat(
+        R"({"model":"v101-model","reasoning_effort":"medium","messages":[{"role":"user","content":"hi"}]})");
+    check(q4_med.find("[EFF=high]") != std::string::npos,
+          "v1.0.1 P0-2b: strict Qwen4 template accepts reasoning_effort='medium' by mapping to 'high'");
+    const std::string q4_override = q4_api.render_chat(
+        R"({"model":"v101-model","reasoning_effort":"none","chat_template_kwargs":{"enable_thinking":true},"messages":[{"role":"user","content":"hi"}]})");
+    check(q4_override.find("[EFF=high]") != std::string::npos,
+          "v1.0.1 P0-2b: strict Qwen4 template reconciles reasoning_effort='none' + enable_thinking=true without conflict");
+  }
+
+  // 2. Assistant prefill continuation: trailing role='assistant' without tool_calls omits <|im_end|> & gen prompt.
+  {
+    const std::string p_cont = api.render_chat(
+        R"({"model":"v101-model","messages":[{"role":"user","content":"2+2="},{"role":"assistant","content":"The answer is "}]})");
+    check(p_cont.ends_with("The answer is "),
+          "v1.0.1 P1-1: assistant prefill continuation strips trailing turn-end token and omits generation prompt");
+    check(p_cont.rfind("<|im_start|>assistant") == p_cont.find("<|im_start|>assistant"),
+          "v1.0.1 P1-1: assistant prefill does not append a duplicate assistant header");
+
+    const std::string p_norm = api.render_chat(
+        R"({"model":"v101-model","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"yo"},{"role":"user","content":"next"}]})");
+    check(p_norm.find("<|im_start|>assistant\n<think>") != std::string::npos,
+          "v1.0.1 P1-1: non-trailing assistant message still adds generation prompt");
+  }
+
+  // 3. /v1/models context_length & max_model_len (single-model).
+  {
+    const auto mr = api.models();
+    check(mr.status == 200, "v1.0.1 P1-2: api.models() returns 200");
+    const json mj = json::parse(mr.body);
+    check(mj["data"][0].value("context_length", 0) == 256 &&
+              mj["data"][0].value("max_model_len", 0) == 256,
+          "v1.0.1 P1-2: /v1/models exposes context_length and max_model_len");
+
+    const auto m1 = api.model_by_id("v101-model");
+    check(m1.status == 200, "v1.0.1 P1-2: api.model_by_id() returns 200");
+    const json m1j = json::parse(m1.body);
+    check(m1j.value("context_length", 0) == 256 && m1j.value("max_model_len", 0) == 256,
+          "v1.0.1 P1-2: /v1/models/:id exposes context_length and max_model_len");
+  }
+
+  // 4. Standard OpenAI "code": "context_length_exceeded" across chat, completions, responses, embeddings.
+  {
+    const std::string huge(400, 'a');
+    const auto r_chat = api.chat(
+        json{{"model", "v101-model"},
+             {"messages", json::array({{{"role", "user"}, {"content", huge}}})},
+             {"max_tokens", 4},
+             {"stream", false}}.dump());
+    check(r_chat.reply.status == 400 &&
+              json::parse(r_chat.reply.body)["error"].value("code", "") == "context_length_exceeded",
+          "v1.0.1 P1-3: chat over-context returns error.code == context_length_exceeded");
+
+    const auto r_cmpl = api.completions(
+        json{{"model", "v101-model"}, {"prompt", huge}, {"max_tokens", 4}, {"stream", false}}.dump());
+    check(r_cmpl.reply.status == 400 &&
+              json::parse(r_cmpl.reply.body)["error"].value("code", "") == "context_length_exceeded",
+          "v1.0.1 P1-3: completions over-context returns error.code == context_length_exceeded");
+
+    const auto r_resp = api.responses(
+        json{{"model", "v101-model"}, {"input", huge}, {"max_output_tokens", 4}, {"stream", false}}.dump());
+    check(r_resp.reply.status == 400 &&
+              json::parse(r_resp.reply.body)["error"].value("code", "") == "context_length_exceeded",
+          "v1.0.1 P1-3: responses over-context returns error.code == context_length_exceeded");
+
+    const auto r_emb = api.embeddings(
+        json{{"model", "v101-model"}, {"input", huge}}.dump());
+    check(r_emb.status == 400 &&
+              json::parse(r_emb.body)["error"].value("code", "") == "context_length_exceeded",
+          "v1.0.1 P1-3: embeddings over-context returns error.code == context_length_exceeded");
+  }
+
+  // 5. type: "output_text" & unknown content-part types tolerated without 400.
+  {
+    const json req = {
+        {"model", "v101-model"},
+        {"max_tokens", 4},
+        {"stream", false},
+        {"messages",
+         json::array({
+             {{"role", "user"},
+              {"content",
+               json::array({
+                   {{"type", "input_text"}, {"text", "q1"}},
+                   {{"type", "custom_opaque"}, {"payload", 123}},
+               })}},
+             {{"role", "assistant"},
+              {"content",
+               json::array({
+                   {{"type", "output_text"}, {"text", "a1"}},
+                   {{"type", "refusal"}, {"refusal", "declined"}},
+               })}},
+             {{"role", "user"}, {"content", "q2"}},
+         })},
+    };
+    const std::string rendered = api.render_chat(req.dump());
+    check(rendered.find("q1") != std::string::npos && rendered.find("a1") != std::string::npos &&
+              rendered.find("declined") != std::string::npos,
+          "v1.0.1 P1-5: output_text, refusal, and unknown content parts are accepted cleanly");
+    const auto cres = api.chat(req.dump());
+    check(cres.reply.status == 200, "v1.0.1 P1-5: chat with output_text & unknown content parts returns 200");
+  }
+
+  // 6. HTTP layer: Anthropic 401 envelope, signature + signature_delta, enriched /health, /v1/health,
+  //    Router Mode /v1/models context_length, /api/show model lookup, /api/version auth parity, WebUI markers.
+  {
+    vx::serve::HttpConfig hc;
+    hc.host = "127.0.0.1";
+    hc.port = 0;
+    hc.api_key = "v101-secret";
+    hc.threads = 4;
+    vx::serve::HttpServer svr(api, hc);
+    vx::serve::HttpModelEntry e_active;
+    e_active.id = "v101-model";
+    e_active.loaded = true;
+    vx::serve::HttpModelEntry e_alt;
+    e_alt.id = "v101-alt";
+    e_alt.meta.context_length = 8192;
+    e_alt.loaded = false;
+    svr.set_model_catalog({e_active, e_alt});
+    svr.start();
+
+    httplib::Client cli("127.0.0.1", svr.port());
+    cli.set_read_timeout(10, 0);
+
+    // 6a. Anthropic 401 envelope on /v1/messages without key.
+    auto r401 = cli.Post("/v1/messages",
+                         R"({"model":"v101-model","max_tokens":8,"messages":[{"role":"user","content":"hi"}]})",
+                         "application/json");
+    check(r401 && r401->status == 401, "v1.0.1 P0-4: /v1/messages without key returns HTTP 401");
+    if (r401) {
+      const json ej = json::parse(r401->body);
+      check(ej.value("type", "") == "error" &&
+                ej["error"].value("type", "") == "authentication_error",
+            "v1.0.1 P0-4: /v1/messages 401 uses Anthropic authentication_error envelope");
+    }
+
+    // 6b. /api/version exempt from auth (parity with Dense), /health and /v1/health enriched.
+    auto rver = cli.Get("/api/version");
+    check(rver && rver->status == 200, "v1.0.1 P1-7: GET /api/version succeeds without API key");
+
+    auto rh1 = cli.Get("/health");
+    auto rh2 = cli.Get("/v1/health");
+    check(rh1 && rh1->status == 200 && rh2 && rh2->status == 200,
+          "v1.0.1 P1-7: /health and /v1/health both return 200");
+    if (rh1) {
+      const json hj = json::parse(rh1->body);
+      check(hj.value("model", "") == "v101-model" && hj.value("loaded", false) &&
+                hj.value("max_context", 0) == 256 && hj.contains("vision") &&
+                hj.contains("kv_mode") && hj.contains("drafter") &&
+                hj.value("max_slots", 0) >= 1 && hj.contains("active_slots") &&
+                hj.value("default_max_tokens", 0) > 0 && hj.contains("kv_used_pct"),
+            "v1.0.1 P0-5: MoE /health exposes full telemetry fields including default_max_tokens and kv_used_pct");
+    }
+
+    httplib::Headers auth_hdrs = {{"Authorization", "Bearer v101-secret"}, {"x-api-key", "v101-secret"}};
+
+    // 6c. Router Mode /v1/models context_length & max_model_len.
+    auto rmods = cli.Get("/v1/models", auth_hdrs);
+    check(rmods && rmods->status == 200, "v1.0.1 P1-2: Router Mode GET /v1/models returns 200");
+    if (rmods) {
+      const json mj = json::parse(rmods->body);
+      bool saw_active = false, saw_alt = false;
+      for (const auto& item : mj["data"]) {
+        if (item.value("id", "") == "v101-model") {
+          saw_active = (item.value("context_length", 0) == 256 && item.value("max_model_len", 0) == 256);
+        } else if (item.value("id", "") == "v101-alt") {
+          saw_alt = (item.value("context_length", 0) == 8192 && item.value("max_model_len", 0) == 8192);
+        }
+      }
+      check(saw_active && saw_alt, "v1.0.1 P1-2: Router Mode /v1/models includes context_length & max_model_len for active and catalog entries");
+    }
+
+    // 6d. POST /api/show parses req.body & Router Mode catalog.
+    auto rshow_ok = cli.Post("/api/show", auth_hdrs, R"({"model":"v101-alt"})", "application/json");
+    auto rshow_404 = cli.Post("/api/show", auth_hdrs, R"({"model":"does-not-exist"})", "application/json");
+    check(rshow_ok && rshow_ok->status == 200 && rshow_404 && rshow_404->status == 404,
+          "v1.0.1 P1-7: POST /api/show resolves Router Mode catalog model and returns 404 on unknown model");
+
+    // 6e. Anthropic non-stream & stream thinking block deterministic signature & signature_delta before content_block_stop.
+    const std::string anth_req_ns =
+        R"({"model":"v101-model","max_tokens":32,"thinking":{"type":"enabled","budget_tokens":16},"messages":[{"role":"user","content":"solve"}]})";
+    auto r_ns = cli.Post("/v1/messages", auth_hdrs, anth_req_ns, "application/json");
+    check(r_ns && r_ns->status == 200, "v1.0.1 P0-4: Anthropic non-stream with thinking returns 200");
+    if (r_ns) {
+      const json rj = json::parse(r_ns->body);
+      bool found_sig = false;
+      for (const auto& blk : rj["content"]) {
+        if (blk.value("type", "") == "thinking") {
+          const std::string sig = blk.value("signature", "");
+          found_sig = (sig.rfind("vx_sig_", 0) == 0 && sig.size() > 16);
+        }
+      }
+      check(found_sig, "v1.0.1 P0-4: Anthropic non-stream thinking block carries deterministic non-empty signature");
+    }
+
+    const std::string anth_req_st =
+        R"({"model":"v101-model","max_tokens":32,"stream":true,"thinking":{"type":"enabled","budget_tokens":16},"messages":[{"role":"user","content":"solve"}]})";
+    auto r_st = cli.Post("/v1/messages", auth_hdrs, anth_req_st, "application/json");
+    check(r_st && r_st->status == 200, "v1.0.1 P0-4: Anthropic stream with thinking returns 200");
+    if (r_st) {
+      const size_t sig_pos = r_st->body.find("\"type\":\"signature_delta\"");
+      const size_t stop_pos = r_st->body.find("\"type\":\"content_block_stop\",\"index\":0");
+      const size_t stop_pos_alt = r_st->body.find("\"index\":0,\"type\":\"content_block_stop\"");
+      const size_t first_stop = std::min(stop_pos, stop_pos_alt);
+      check(sig_pos != std::string::npos && first_stop != std::string::npos && sig_pos < first_stop &&
+                r_st->body.find("\"signature\":\"vx_sig_") != std::string::npos,
+            "v1.0.1 P0-4: Anthropic stream emits non-empty signature_delta before thinking content_block_stop");
+    }
+
+    // 6f. WebUI P0-5 markers (usage.vx telemetry, /slots array parser, tool_calls index merge, API key bar, separate uiErrorBanner, clipboard fallback).
+    auto r_ui = cli.Get("/ui");
+    check(r_ui && r_ui->status == 200 &&
+              r_ui->body.find("ev.usage.vx") != std::string::npos &&
+              r_ui->body.find("Array.isArray(sd)") != std::string::npos &&
+              r_ui->body.find("mergeToolCallDelta") != std::string::npos &&
+              r_ui->body.find("cx_api_key") != std::string::npos &&
+              r_ui->body.find("uiErrorBanner") != std::string::npos &&
+              r_ui->body.find("authBanner") != std::string::npos &&
+              r_ui->body.find("execCommand") != std::string::npos,
+          "v1.0.1 P0-5: Unified WebUI contains telemetry usage.vx, /slots array parser, tool_calls delta merge, API key auth bar, isolated uiErrorBanner, and clipboard fallback");
+
+    svr.stop();
+  }
+
+  // 7. Non-loopback bind refusal without api_key unless allow_unauthenticated is true.
+  {
+    vx::serve::HttpConfig hc_refuse;
+    hc_refuse.host = "0.0.0.0";
+    hc_refuse.port = 0;
+    hc_refuse.api_key = "";
+    hc_refuse.allow_unauthenticated = false;
+    vx::serve::HttpServer svr_refuse(api, hc_refuse);
+    bool refused = false;
+    try {
+      svr_refuse.start();
+    } catch (const std::exception& e) {
+      refused = (std::string(e.what()).find("--allow-unauthenticated") != std::string::npos);
+    }
+    check(refused, "v1.0.1 P0-6: non-loopback bind without api_key fails with --allow-unauthenticated guidance");
+  }
+
+  sched.stop();
+}
+
+void test_v101_codex_r1_fixes() {
+  // P1 #3: Api::health() reads KV page telemetry exclusively from scheduler-published SchedStats
+  // (zero unsynchronized backend().kv_free_pages() / kv_total_pages() calls from HTTP threads!).
+  {
+    const std::string kTmpl = "{% for m in messages %}{{ m.content }}{% endfor %}";
+    const auto vd = make_test_vocab(kTmpl);
+    vx::serve::Tokenizer tok(vd);
+    vx::serve::ChatTemplate tmpl(kTmpl, "", "<|im_end|>");
+    vx::serve::MockConfig mc;
+    mc.n_vocab = tok.n_vocab();
+    mc.eos = {vd.eos};
+    mc.max_slots = 4;
+    mc.max_context = 256;
+    mc.max_rows = 4;
+    mc.kv_pool_pages = 32;
+
+    struct ThreadCheckedKvBackend final : public vx::serve::Backend {
+      std::unique_ptr<vx::serve::Backend> inner;
+      std::atomic<bool> armed{false};
+      std::thread::id forbidden_tid{};
+      mutable std::atomic<int> forbidden_calls{0};
+      explicit ThreadCheckedKvBackend(const vx::serve::MockConfig& c) : inner(vx::serve::make_mock_backend(c)) {}
+      const vx::serve::BackendInfo& info() const override { return inner->info(); }
+      int open() override { return inner->open(); }
+      void close(int slot) override { inner->close(slot); }
+      int position(int slot) const override { return inner->position(slot); }
+      vx::serve::BackendStats stats() const override { return inner->stats(); }
+      void prefill(std::vector<vx::serve::PrefillItem>& items) override { inner->prefill(items); }
+      void decode(std::vector<vx::serve::DecodeItem>& items) override { inner->decode(items); }
+      int kv_total_pages() const override {
+        if (armed.load(std::memory_order_acquire) && std::this_thread::get_id() == forbidden_tid) {
+          forbidden_calls.fetch_add(1, std::memory_order_relaxed);
+        }
+        return inner->kv_total_pages();
+      }
+      int kv_free_pages() const override {
+        if (armed.load(std::memory_order_acquire) && std::this_thread::get_id() == forbidden_tid) {
+          forbidden_calls.fetch_add(1, std::memory_order_relaxed);
+        }
+        return inner->kv_free_pages();
+      }
+    };
+
+    ThreadCheckedKvBackend be(mc);
+    vx::serve::SchedConfig sc;
+    sc.radix_cache = false;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    vx::serve::Scheduler sched(be, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "r1-kv-health";
+    vx::serve::Api api(sched, tok, &tmpl, nullptr, ac);
+
+    be.forbidden_tid = std::this_thread::get_id();
+    be.armed.store(true, std::memory_order_release);
+
+    const vx::serve::SchedStats st = sched.stats();
+    check(st.kv_total_pages == 32 && st.kv_free_pages == 32,
+          "R1 P1 #3: SchedStats publishes initial kv_total_pages/kv_free_pages snapshot");
+
+    for (int i = 0; i < 8; ++i) {
+      const auto hr = api.health();
+      check(hr.status == 200, "R1 P1 #3: Api::health() returns 200");
+      const json hj = json::parse(hr.body);
+      check(hj.contains("kv_used_pct") && hj["kv_used_pct"].is_number(),
+            "R1 P1 #3: Api::health() emits numeric kv_used_pct");
+    }
+    check(be.forbidden_calls.load() == 0,
+          "R1 P1 #3: Api::health() NEVER calls backend().kv_free_pages()/kv_total_pages() directly from caller/HTTP thread");
+
+    sched.stop();
+  }
+
+  // P1 #8: --config defaults cleanly yield to ALL CLI aliases (no false conflict), while genuine
+  // CLI-only conflicting alias pairs are still rejected!
+  {
+    const auto ts_tag = static_cast<long long>(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto cfg_path = std::filesystem::temp_directory_path() / ("vx_r1_alias_cfg_" + std::to_string(ts_tag) + ".json");
+    {
+      std::ofstream out(cfg_path, std::ios::binary);
+      out << R"({
+        "slots": 4,
+        "stages": "0,1",
+        "temperature": 0.7,
+        "template": "cfg.jinja",
+        "kv": "f16",
+        "ctx": 8192,
+        "cors-allow-origin": "https://cfg.example",
+        "model-id": "cfg-model",
+        "drafter": "cfg-draft.gguf",
+        "max-think-tokens": 128
+      })";
+    }
+    auto run_parse = [](std::vector<std::string> args) {
+      std::vector<char*> ptrs;
+      ptrs.reserve(args.size());
+      for (auto& s : args) ptrs.push_back(s.data());
+      return vx::serve::parse_serve_argv(static_cast<int>(ptrs.size()), ptrs.data(), 0);
+    };
+
+    const auto opts = run_parse({
+        "--config", cfg_path.string(),
+        "--max-slots", "1",
+        "--devices", "0",
+        "--temp", "0.2",
+        "--chat-template", "cli.jinja",
+        "--kv-mode", "int8",
+        "--max-context", "4096",
+        "--cors-origin", "https://cli.example",
+        "--alias", "cli-model",
+        "--dflash", "cli-draft.gguf",
+        "--reasoning-budget-tokens", "64",
+    });
+    check(opts.at("slots") == "1" && opts.at("stages") == "0" && opts.at("temperature") == "0.2" &&
+              opts.at("template") == "cli.jinja" && opts.at("kv") == "i8" && opts.at("ctx") == "4096" &&
+              opts.at("cors-allow-origin") == "https://cli.example" && opts.at("model-id") == "cli-model" &&
+              opts.at("drafter") == "cli-draft.gguf" && opts.at("max-think-tokens") == "64",
+          "R1 P1 #8: CLI aliases override --config canonical defaults without conflict");
+
+    // Verify config-only alias normalization (e.g. kv-mode: "int8" in config -> kv == "i8").
+    const auto cfg_alias_path = std::filesystem::temp_directory_path() / ("vx_r1_cfg_alias_" + std::to_string(ts_tag) + ".json");
+    {
+      std::ofstream out(cfg_alias_path, std::ios::binary);
+      out << R"({"max-slots": 3, "kv-mode": "int8", "temp": 0.4})";
+    }
+    const auto cfg_only = run_parse({"--config", cfg_alias_path.string()});
+    check(cfg_only.at("slots") == "3" && cfg_only.at("kv") == "i8" && cfg_only.at("temperature") == "0.4",
+          "R1 P1 #8: --config aliases normalize identically to CLI aliases");
+
+    // Verify genuine CLI-only self-conflicts are still rejected.
+    const std::vector<std::vector<std::string>> bad_cli_pairs = {
+        {"--slots", "4", "--max-slots", "1"},
+        {"--kv", "f16", "--kv-mode", "int8"},
+        {"--temperature", "0.7", "--temp", "0.2"},
+        {"--stages", "0,1", "--devices", "0"},
+        {"--template", "a.jinja", "--chat-template", "b.jinja"},
+        {"--ctx", "8192", "--max-context", "4096"},
+    };
+    for (const auto& pair : bad_cli_pairs) {
+      bool threw_conflict = false;
+      try {
+        (void)run_parse(pair);
+      } catch (const std::exception& e) {
+        threw_conflict = (std::string(e.what()).find("conflicting options") != std::string::npos);
+      }
+      check(threw_conflict, "R1 P1 #8: genuine CLI self-conflict rejected");
+    }
+
+    // Identical canonicalized kv values on CLI (--kv int8 --kv-mode i8) do not falsely conflict.
+    const auto same_kv = run_parse({"--kv", "int8", "--kv-mode", "i8"});
+    check(same_kv.at("kv") == "i8", "R1 P1 #8: identical canonicalized --kv/--kv-mode values accepted");
+
+    std::error_code ec;
+    std::filesystem::remove(cfg_path, ec);
+    std::filesystem::remove(cfg_alias_path, ec);
+  }
+}
+
 int main() {
   try {
     test_think_without_prefill_and_budget();
@@ -8104,6 +8622,8 @@ int main() {
     test_v100_wave2_serve_convergence();
     test_v100_audit_moe_serve_regressions();
     test_utf8_partial_truncation_at_max_tokens();
+    test_v101_server_coding_agents_and_webui();
+    test_v101_codex_r1_fixes();
     std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";
     return 0;
   } catch (const std::exception& e) {

@@ -1,4 +1,5 @@
 #include "serve/anthropic.h"
+#include "serve/sha256.h"
 
 #include <algorithm>
 #include <atomic>
@@ -20,6 +21,11 @@ namespace {
 json parse_json_bounded(std::string_view s, int max_depth = 64) {
   check_json_nesting_depth(s, max_depth);
   return json::parse(s.begin(), s.end());
+}
+
+std::string make_thinking_signature(const std::string& msg_id, int block_idx, const std::string& thinking) {
+  const std::string payload = "vx-think-v1:" + msg_id + ":" + std::to_string(block_idx) + ":" + thinking;
+  return "vx_sig_" + sha256_hex(payload.data(), payload.size()).substr(0, 32);
 }
 
 std::string dumps(const json& j) { return j.dump(-1, ' ', false, json::error_handler_t::replace); }
@@ -411,7 +417,12 @@ AnthropicResult anthropic_messages(Api& api, const std::string& body, const std:
         const json& msg = ch["message"];
         if (msg.contains("reasoning_content") && msg["reasoning_content"].is_string()) {
           const std::string th = msg["reasoning_content"].get<std::string>();
-          if (!th.empty()) content.push_back({{"type", "thinking"}, {"thinking", th}, {"signature", ""}});
+          if (!th.empty()) {
+            const int bidx = static_cast<int>(content.size());
+            content.push_back({{"type", "thinking"},
+                               {"thinking", th},
+                               {"signature", make_thinking_signature(msg_id, bidx, th)}});
+          }
         }
         if (msg.contains("content") && msg["content"].is_string()) {
           const std::string txt = msg["content"].get<std::string>();
@@ -475,6 +486,7 @@ AnthropicResult anthropic_messages(Api& api, const std::string& body, const std:
     // 0 = none, 1 = thinking, 2 = text, 3 = tool_use
     int cur_kind = 0;
     int cur_tool_slot = -1;
+    std::string cur_thinking;
     std::map<int, int> tool_slot_to_block_idx;
     std::string stop_reason = "end_turn";
     int64_t in_tok = 0;
@@ -506,6 +518,14 @@ AnthropicResult anthropic_messages(Api& api, const std::string& body, const std:
 
     void close_current_block(std::string& out) {
       if (cur_kind == 0) return;
+      if (cur_kind == 1) {
+        const std::string sig = make_thinking_signature(msg_id, cur_index, cur_thinking);
+        out += sse_event("content_block_delta",
+                         {{"type", "content_block_delta"},
+                          {"index", cur_index},
+                          {"delta", {{"type", "signature_delta"}, {"signature", sig}}}});
+        cur_thinking.clear();
+      }
       out += sse_event("content_block_stop", {{"type", "content_block_stop"}, {"index", cur_index}});
       cur_kind = 0;
       cur_tool_slot = -1;
@@ -618,6 +638,7 @@ AnthropicResult anthropic_messages(Api& api, const std::string& body, const std:
                             {"index", st->cur_index},
                             {"content_block", {{"type", "thinking"}, {"thinking", ""}, {"signature", ""}}}});
         }
+        st->cur_thinking += th;
         out += sse_event("content_block_delta",
                          {{"type", "content_block_delta"},
                           {"index", st->cur_index},

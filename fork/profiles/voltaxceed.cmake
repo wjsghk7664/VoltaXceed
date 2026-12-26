@@ -1,7 +1,7 @@
 # VoltaXceed fork profile (NVIDIA Volta sm_70 · MoE + Dense)
 set(CX_BRAND_NAME "VoltaXceed")
 set(CX_BRAND_SLUG "voltaxceed")
-set(CX_FORK_VERSION "1.0.0")
+set(CX_FORK_VERSION "1.0.1")
 set(CX_ARCH_PACKS "volta;portable" CACHE STRING "Active architecture packs")
 set(CX_MODEL_SCOPE "all" CACHE STRING "Model scope")
 if(NOT DEFINED CX_CUDA_ARCH AND NOT DEFINED VX_CUDA_ARCH AND NOT DEFINED VX_CUDA_ARCHS AND NOT CX_NATIVE_ARCH AND NOT VX_NATIVE_ARCH)

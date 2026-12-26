@@ -13,6 +13,7 @@
 //   - Immediate client disconnect cancellation (checked while queued, before every prefill chunk, and every decode step).
 //   - Exact GPU-side `logprobs` / `top_logprobs` (`0..20`), Grammar-Guided JSON Schema per slot, and serialized
 //     `POST /v1/embeddings` execution with live `/slots` & `/metrics` telemetry snapshots.
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -21,11 +22,56 @@
 #include <memory>
 #include <mutex>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+namespace axd::spec {
+
+// Pure host-testable per-slot KV advance & block-demand calculators for `step_batched_decode()`.
+// Guarantees paged-KV headroom checks never overestimate speculative block demand by raw
+// `total_row_budget / eff_C` (e.g. 256 rows = 16 blocks for a single slot with `max_tokens=8`).
+struct PagedDecodeSlotBudget {
+  int cur_len = 0;
+  int max_ctx = 0;
+  int rem_gen = 1;
+  int req_window_size = 1;
+  bool c1_ddtree_eligible = false;
+};
+
+inline int compute_paged_decode_step_advance(bool run_dflash,
+                                             const PagedDecodeSlotBudget& sb,
+                                             int df_block_cap,
+                                             int max_spec_window,
+                                             int max_b_per_slot) noexcept {
+  if (!run_dflash) return 1;
+  const int gen_cap = std::max(1, sb.c1_ddtree_eligible ? (sb.rem_gen + 1) : sb.rem_gen);
+  const int rem_ctx = sb.max_ctx - sb.cur_len - 1;
+  const int ctx_cap = std::max(1, rem_ctx);
+  const int win_cap = std::max(1, sb.req_window_size);
+  const int spec_cap = std::max(1, max_spec_window);
+  const int slot_cap = std::max(1, max_b_per_slot);
+  int adv = std::min({win_cap, spec_cap, slot_cap, gen_cap, ctx_cap});
+  if (!sb.c1_ddtree_eligible && df_block_cap > 0) {
+    adv = std::min(adv, df_block_cap);
+  }
+  return std::max(1, adv);
+}
+
+inline int compute_paged_decode_new_blocks(int cur_len, int step_adv, int kv_block_size = 16) noexcept {
+  if (step_adv <= 0 || kv_block_size <= 0) return 0;
+  const int cur_blks = (cur_len > 0) ? ((cur_len + kv_block_size - 1) / kv_block_size) : 0;
+  const int next_len = std::max(0, cur_len) + step_adv;
+  const int next_blks = (next_len > 0) ? ((next_len + kv_block_size - 1) / kv_block_size) : 0;
+  return std::max(0, next_blks - cur_blks);
+}
+
+}  // namespace axd::spec
+
+#if defined(AXD_HAVE_CUDA)
 
 #include "engine/hybrid_engine.h"
 #include "spec/batch_cohort_policy.h"
@@ -35,6 +81,14 @@
 #include "spec/speculative.h"
 
 namespace axd::spec {
+
+// Typed error raised/recorded when the dynamic Paged KV block pool cannot satisfy a step and a single
+// victim slot is preempted (mapped to HTTP 503 so other active slots finish cleanly).
+struct KvPoolExhaustedError : std::runtime_error {
+  int victim_slot = -1;
+  explicit KvPoolExhaustedError(std::string msg, int slot = -1)
+      : std::runtime_error(std::move(msg)), victim_slot(slot) {}
+};
 
 struct TokenLogprobInfo {
   int32_t token_id = 0;
@@ -50,6 +104,8 @@ struct BatchRequest {
   bool want_logprobs = false;
   int top_logprobs = 0;         // 0..20
   bool allow_prefix_cache = true;
+  // Optional callback invoked immediately when the request is admitted and prefix reuse is known (before prefill).
+  std::function<void(int prompt_tokens, int reused_prefix_tokens)> on_admit;
   // Optional streaming callback invoked for every emitted non-EOS token. Return false to stop early.
   std::function<bool(int32_t tok_id, const TokenLogprobInfo* lp)> on_token;
   // Optional client-disconnect / cancellation probe (checked in queue, prefill chunks, and decode steps).
@@ -60,6 +116,7 @@ struct BatchJobResult {
   SpecResult spec{};
   std::vector<TokenLogprobInfo> logprobs;  // 1:1 with emitted non-EOS tokens when want_logprobs == true
   bool cancelled = false;
+  int http_status = 0;  // 0 = default, 503 = server_overloaded / kv_pool_exhausted
   std::string error;
 };
 
@@ -126,6 +183,7 @@ struct SchedulerMetrics {
 class BatchJobHandle {
  public:
   BatchJobResult wait();
+  bool wait_for(int timeout_ms, BatchJobResult& out);
   bool is_done() const;
   uint64_t request_id() const { return request_id_; }
 
@@ -161,7 +219,8 @@ class ContinuousBatchScheduler {
   ContinuousBatchScheduler(engine::HybridDenseEngine& target,
                            engine::HybridDenseEngine* companion_drafter,
                            DFlashDrafter* dflash_drafter,
-                           int prefill_chunk_size = engine::kPrefillChunkSize);
+                           int prefill_chunk_size = engine::kPrefillChunkSize,
+                           size_t max_pending_jobs = 0);
   ~ContinuousBatchScheduler();
 
   ContinuousBatchScheduler(const ContinuousBatchScheduler&) = delete;
@@ -245,7 +304,10 @@ class ContinuousBatchScheduler {
   bool step_batched_decode();
   void ensure_dflash_ingest_synced();
   void maybe_print_batch_profile();
-  void finish_slot(ActiveSlot& slot, bool cancelled, const std::string& error_msg = "");
+  void finish_slot(ActiveSlot& slot, bool cancelled, const std::string& error_msg = "", int http_status = 0);
+  int pick_paged_kv_preemption_victim(const std::vector<int>& preferred_sids = {}) const;
+  bool ensure_paged_kv_headroom_or_preempt(int needed_new_blocks, const std::vector<int>& preferred_sids = {});
+  bool preempt_single_victim_on_kv_exhaustion(const std::string& reason, const std::vector<int>& preferred_sids = {});
   void handle_kv_invalidated(const std::string& error_msg);
   void publish_snapshots();
 
@@ -261,6 +323,7 @@ class ContinuousBatchScheduler {
   DFlashDrafter* dflash_drafter_ = nullptr;
   int prefill_chunk_size_ = engine::kPrefillChunkSize;
   int max_slots_ = 1;
+  size_t max_pending_jobs_ = 64;
   bool use_dflash_batched_ = false;
   dflash2::AdaptiveDraftKController adaptive_k_{};
   bool mixed_k_cohorts_enabled_ = true;
@@ -314,3 +377,5 @@ class ContinuousBatchScheduler {
 };
 
 }  // namespace axd::spec
+
+#endif  // AXD_HAVE_CUDA

@@ -5,6 +5,7 @@
 // assumed about the box it was developed on.
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -23,6 +24,8 @@ inline std::string path_to_utf8(const std::filesystem::path& p) {
   const auto u8 = p.u8string();
   return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
 }
+// UTF-8 safe wrapper around fopen (uses _wfopen_s(utf8_path(path)) on Windows, std::fopen on POSIX).
+std::FILE* fopen_utf8(std::string_view path, const char* mode);
 // Reads an environment variable as UTF-8 (via GetEnvironmentVariableW on Windows). Returns std::nullopt when unset.
 std::optional<std::string> env_utf8(const char* name);
 // Sets an environment variable from UTF-8 key/value (via _wputenv_s on Windows, setenv on POSIX).
@@ -52,7 +55,7 @@ class MappedFile {
   // Releases the pages this mapping holds (what was read through it at load; pages read again come back).
   // Linux: madvise(DONTNEED) on the mapping; with `whole_file` also posix_fadvise(DONTNEED), which drops the file's
   // clean pages from the page cache for every process (other engines reading the same file then read the SSD again).
-  // Windows: no-op.
+  // Windows: VirtualUnlock moves clean mapped pages (outside keep_ranges when !whole_file) from the working set to the Standby List.
   void drop_cache(bool whole_file) const;
   void advise_willneed(uint64_t offset, uint64_t length) const;
   void advise_random() const;

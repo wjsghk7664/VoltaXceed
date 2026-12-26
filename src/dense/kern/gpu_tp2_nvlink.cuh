@@ -184,6 +184,28 @@ __device__ __forceinline__ uint64_t tp2_ld_u64_rlx_sys(const uint64_t* p) {
   return v;
 }
 
+__device__ __forceinline__ void tp2_st_u128_rlx_sys(uint4* p, uint4 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  asm volatile("st.relaxed.sys.global.v4.b32 [%0], {%1, %2, %3, %4};"
+               ::"l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+#else
+  asm volatile("st.volatile.global.v4.b32 [%0], {%1, %2, %3, %4};"
+               ::"l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+#endif
+}
+
+__device__ __forceinline__ uint4 tp2_ld_u128_rlx_sys(const uint4* p) {
+  uint4 v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  asm volatile("ld.relaxed.sys.global.v4.b32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p) : "memory");
+#else
+  asm volatile("ld.volatile.global.v4.b32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p) : "memory");
+#endif
+  return v;
+}
+
 // Acquire/release 128-bit NVLink LL16 packet helpers are defined below (`tp2_st_u4_rel` / `tp2_ld_u4_acq_ready`)
 // so the sequence word is always published with `.release.sys` and observed with `.acquire.sys` (preventing packet tearing).
 
@@ -1821,7 +1843,7 @@ static __global__ void __launch_bounds__(128) k_tpn_cta_torq_fused_norm_rot128(
     int num_taps) {
   constexpr int kThreads = 128;
   constexpr int kWarps = 4;
-  constexpr unsigned int kFlagSleepNs = IS_HOST ? 32u : 16u;
+  constexpr unsigned int kFlagSleepNs = IS_HOST ? 32u : 0u;
   extern __shared__ float s_buf[];  // `(b1 - b0) * 128` floats
   __shared__ float warp_sums[kWarps];
   __shared__ float s_inv_post;
@@ -1859,21 +1881,43 @@ static __global__ void __launch_bounds__(128) k_tpn_cta_torq_fused_norm_rot128(
   // Phase 1A: Burst-write pure tag-free 64-bit payload words (`4x FP16` or `2x FP32` per u64),
   // drain all SMSP warps to system scope, then let `tid == 0` publish ONE cacheline-padded release flag.
   if constexpr (USE_F16) {
-    for (int q = tid; q < n_quads; q += kThreads) {
-      const float4 lv = sub4[q];
-      const uint32_t q01 = tp2_pack_f16x2_sat(lv.x, lv.y);
-      const uint32_t q23 = tp2_pack_f16x2_sat(lv.z, lv.w);
-      const float2 f01 = tp2_unpack_f16x2(q01);
-      const float2 f23 = tp2_unpack_f16x2(q23);
-      s4[q] = make_float4(f01.x, f01.y, f23.x, f23.y);
-      const uint64_t pkt = tp2_pack_u64(q01, q23);
-      const size_t off = quad_base + static_cast<size_t>(q);
-      if constexpr (IS_HOST) {
-        tp2_st_u64_rlx_sys(my_tx_u64 + off, pkt);
-      } else {
+    if constexpr (!IS_HOST && N_PEERS == 1) {
+      // 128-bit (`uint4` = 8x FP16) PCIe P2P writes halve TLP header overhead (`quad_base` and `n_quads` are multiples of 32).
+      const int n_pairs = n_quads >> 1;
+      uint4* dst_u4 = reinterpret_cast<uint4*>(peers.peer_data[0] + quad_base);
+      for (int i = tid; i < n_pairs; i += kThreads) {
+        const int q0 = i << 1;
+        const float4 lv0 = sub4[q0];
+        const float4 lv1 = sub4[q0 + 1];
+        const uint32_t w0 = tp2_pack_f16x2_sat(lv0.x, lv0.y);
+        const uint32_t w1 = tp2_pack_f16x2_sat(lv0.z, lv0.w);
+        const uint32_t w2 = tp2_pack_f16x2_sat(lv1.x, lv1.y);
+        const uint32_t w3 = tp2_pack_f16x2_sat(lv1.z, lv1.w);
+        const float2 f01 = tp2_unpack_f16x2(w0);
+        const float2 f23 = tp2_unpack_f16x2(w1);
+        const float2 f45 = tp2_unpack_f16x2(w2);
+        const float2 f67 = tp2_unpack_f16x2(w3);
+        s4[q0] = make_float4(f01.x, f01.y, f23.x, f23.y);
+        s4[q0 + 1] = make_float4(f45.x, f45.y, f67.x, f67.y);
+        tp2_st_u128_rlx_sys(dst_u4 + i, make_uint4(w0, w1, w2, w3));
+      }
+    } else {
+      for (int q = tid; q < n_quads; q += kThreads) {
+        const float4 lv = sub4[q];
+        const uint32_t q01 = tp2_pack_f16x2_sat(lv.x, lv.y);
+        const uint32_t q23 = tp2_pack_f16x2_sat(lv.z, lv.w);
+        const float2 f01 = tp2_unpack_f16x2(q01);
+        const float2 f23 = tp2_unpack_f16x2(q23);
+        s4[q] = make_float4(f01.x, f01.y, f23.x, f23.y);
+        const uint64_t pkt = tp2_pack_u64(q01, q23);
+        const size_t off = quad_base + static_cast<size_t>(q);
+        if constexpr (IS_HOST) {
+          tp2_st_u64_rlx_sys(my_tx_u64 + off, pkt);
+        } else {
 #pragma unroll
-        for (int peer = 0; peer < N_PEERS; ++peer) {
-          tp2_st_u64_rlx_sys(peers.peer_data[peer] + off, pkt);
+          for (int peer = 0; peer < N_PEERS; ++peer) {
+            tp2_st_u64_rlx_sys(peers.peer_data[peer] + off, pkt);
+          }
         }
       }
     }
@@ -1942,6 +1986,34 @@ static __global__ void __launch_bounds__(128) k_tpn_cta_torq_fused_norm_rot128(
   // Phase 1B-Read: Branch-free, pipelined coalesced 64-bit reads & canonical global rank sum `0..N_PEERS`.
   float sq_p = 0.0f;
   if constexpr (USE_F16) {
+    if constexpr (!IS_HOST && N_PEERS == 1) {
+      const int n_pairs = n_quads >> 1;
+      const uint4* src_u4 = reinterpret_cast<const uint4*>(peers.my_data[0] + quad_base);
+      for (int i = tid; i < n_pairs; i += kThreads) {
+        const int q0 = i << 1;
+        const uint4 pkt = tp2_ld_u128_rlx_sys(src_u4 + i);
+        const float4 loc0 = s4[q0];
+        const float4 loc1 = s4[q0 + 1];
+        const float2 p01 = tp2_unpack_f16x2(pkt.x);
+        const float2 p23 = tp2_unpack_f16x2(pkt.y);
+        const float2 p45 = tp2_unpack_f16x2(pkt.z);
+        const float2 p67 = tp2_unpack_f16x2(pkt.w);
+        const float a0 = (r_me == 0) ? __fadd_rn(loc0.x, p01.x) : __fadd_rn(p01.x, loc0.x);
+        const float a1 = (r_me == 0) ? __fadd_rn(loc0.y, p01.y) : __fadd_rn(p01.y, loc0.y);
+        const float a2 = (r_me == 0) ? __fadd_rn(loc0.z, p23.x) : __fadd_rn(p23.x, loc0.z);
+        const float a3 = (r_me == 0) ? __fadd_rn(loc0.w, p23.y) : __fadd_rn(p23.y, loc0.w);
+        const float b0v = (r_me == 0) ? __fadd_rn(loc1.x, p45.x) : __fadd_rn(p45.x, loc1.x);
+        const float b1v = (r_me == 0) ? __fadd_rn(loc1.y, p45.y) : __fadd_rn(p45.y, loc1.y);
+        const float b2v = (r_me == 0) ? __fadd_rn(loc1.z, p67.x) : __fadd_rn(p67.x, loc1.z);
+        const float b3v = (r_me == 0) ? __fadd_rn(loc1.w, p67.y) : __fadd_rn(p67.y, loc1.w);
+        s4[q0] = make_float4(a0, a1, a2, a3);
+        s4[q0 + 1] = make_float4(b0v, b1v, b2v, b3v);
+        if (post_w) {
+          sq_p += a0 * a0 + a1 * a1 + a2 * a2 + a3 * a3;
+          sq_p += b0v * b0v + b1v * b1v + b2v * b2v + b3v * b3v;
+        }
+      }
+    } else {
     int q = tid;
     if constexpr (N_PEERS == 1) {
       // 4-way unrolled PCIe/NVLink read pipeline for W=2 (keeps 4 KB/CTA in flight to hide PCIe RTT!).
@@ -2045,6 +2117,7 @@ static __global__ void __launch_bounds__(128) k_tpn_cta_torq_fused_norm_rot128(
       }
       s4[q] = make_float4(a0, a1, a2, a3);
       if (post_w) sq_p += a0 * a0 + a1 * a1 + a2 * a2 + a3 * a3;
+    }
     }
   } else {
     for (int q = tid; q < n_quads; q += kThreads) {

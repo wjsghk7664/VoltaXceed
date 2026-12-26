@@ -33,6 +33,7 @@
 #include "multi/peer_link_policy.h"
 #include "quant/nvfp4.h"
 #include "platform/platform.h"
+#include "platform/ram_probe.h"
 #include "quant/dequant.h"
 #include "quant/fitq_encoder_128.h"
 #include "quant/vtq.h"
@@ -942,7 +943,8 @@ struct GgufEngineImpl {
       }
     }
     const int ctx_promo_lim = std::max(kPrefillChunkSize, ((cfg.max_context + 63) / 64) * 64);
-    const int promo_cap = (env_max_batch_cap > 0) ? env_max_batch_cap : std::min(4096, ctx_promo_lim);
+    const int default_promo_max = plan.hw.is_wddm ? 1024 : 4096;
+    const int promo_cap = (env_max_batch_cap > 0) ? env_max_batch_cap : std::min(default_promo_max, ctx_promo_lim);
     if (promo_cap > kPrefillChunkSize && plan.host_pinned_dma_bytes == 0 && plan.host_avx2_ram_bytes == 0) {
       const uint64_t plan_reserved = plan.drafter_vram_bytes + plan.opts.vision_vram_bytes;
       const uint64_t extra_reserved = (cfg.reserved_vram_after_engine > plan_reserved)
@@ -997,11 +999,95 @@ struct GgufEngineImpl {
     }
     stats.max_batch = max_batch;
 
-    // Host token embedding table copy (+ optional GPU NVFP4 zero-copy/VRAM view) + GPU output norm & head + optional Gemma 4 PLE
+    auto align64 = [](size_t x) { return (x + 63ull) & ~size_t(63); };
+
+    // Host RAM preflight BEFORE allocating `h_token_embd`, `h_ple_table`, and CPU offload stripes
+    // so tight-RAM hosts warn cleanly (>85%) or fail with an actionable GiB breakdown instead of SIGKILL!
     embd_type = rw.token_embd.type;
     embd_rb = rw.token_embd.row_bytes();
     embd_scale2 = rw.token_embd.scale2;
     const size_t embd_total = static_cast<size_t>(spec.n_vocab) * embd_rb;
+    const bool ple_present = (spec.ple_dim > 0 && rw.ple_table.ptr() != nullptr && rw.ple_model_proj.ptr() != nullptr);
+    const size_t ple_tot_est = ple_present ? (static_cast<size_t>(spec.n_vocab) * rw.ple_table.row_bytes()) : 0u;
+    uint64_t total_pf_cpu_bytes = 0;
+    uint64_t total_comp_stripe_bytes = 0;
+    for (int l = stage.l_begin; l < stage.l_end; ++l) {
+      const auto& ls = spec.layers[l];
+      const auto& lw = rw.layers[l];
+      const auto& lp = plan.layers[l];
+      const int n_cpu = lp.cpu_neurons();
+      if (n_cpu <= 0) continue;
+      const uint32_t fg_t = ls.has_ffn_gate ? lw.ffn_gate.type : 0;
+      const uint32_t fu_t = lw.ffn_up.type;
+      const uint32_t fd_t = lw.ffn_down.type;
+      const uint32_t f_t = ls.has_ffn_gate ? fg_t : fu_t;
+      const bool homog = ls.has_ffn_gate && (fg_t == fu_t) && (fu_t == fd_t) && !ls.has_ffn_bias;
+      const bool gate_in_vram = lp.cpu_gate_in_vram && homog &&
+                                vx::quant::fitq::is_fitq(static_cast<int>(f_t)) &&
+                                (spec.n_embd % 128 == 0);
+      const size_t rb_g = ls.has_ffn_gate ? lw.ffn_gate.row_bytes() : 0;
+      const size_t rb_u = lw.ffn_up.row_bytes();
+      const size_t rb_dc = vx::quant::row_bytes(fd_t, n_cpu);
+      const size_t g_full = ls.has_ffn_gate ? (static_cast<size_t>(n_cpu) * rb_g) : 0;
+      const size_t u_full = static_cast<size_t>(n_cpu) * rb_u;
+      const size_t dn_full = static_cast<size_t>(spec.n_embd) * rb_dc;
+      const bool pf_sp = homog && (!gate_in_vram) &&
+                         vx::quant::fitq::is_fitq(static_cast<int>(f_t)) &&
+                         (spec.n_embd % 128 == 0) && (n_cpu % 128 == 0);
+      const size_t pf_tot = pf_sp
+                                ? align64(align64(g_full + u_full) + dn_full)
+                                : align64(align64(((gate_in_vram || !ls.has_ffn_gate) ? size_t(0) : align64(g_full)) +
+                                                  u_full) +
+                                          dn_full);
+      total_pf_cpu_bytes += static_cast<uint64_t>(pf_tot + 64);
+      for (int s = 0; s < num_stripes; ++s) {
+        const int p1_len = (n_cpu * (s + 1)) / num_stripes - (n_cpu * s) / num_stripes;
+        const int p2_len = (spec.n_embd * (s + 1)) / num_stripes - (spec.n_embd * s) / num_stripes;
+        const size_t s_g = (!ls.has_ffn_gate || gate_in_vram) ? 0 : (static_cast<size_t>(p1_len) * rb_g);
+        const size_t s_u = static_cast<size_t>(p1_len) * rb_u;
+        const size_t s_d = static_cast<size_t>(p2_len) * rb_dc;
+        const size_t s_dt = gate_in_vram ? (static_cast<size_t>(p1_len) * rb_u) : 0;
+        const size_t off_u = align64(s_g);
+        const size_t off_d = align64(off_u + s_u);
+        const size_t off_dt = align64(off_d + s_d);
+        total_comp_stripe_bytes += static_cast<uint64_t>(align64(off_dt + s_dt) + 64);
+      }
+    }
+    {
+      const auto rp_pre = vx::platform::ram_probe();
+      const auto hm_pre = vx::platform::memory_info();
+      const uint64_t avail_pre = (rp_pre.avail > 0) ? rp_pre.avail
+                                                    : ((hm_pre.available > 0) ? hm_pre.available : plan.hw.host_ram_avail_bytes);
+      const uint64_t embd_b = static_cast<uint64_t>(embd_total) + 64ull;
+      const uint64_t ple_b = static_cast<uint64_t>(ple_tot_est);
+      const uint64_t cpu_b = total_pf_cpu_bytes + total_comp_stripe_bytes;
+      const uint64_t dma_b = plan.host_pinned_dma_bytes;
+      const uint64_t planned_host_b = embd_b + ple_b + dma_b + cpu_b;
+      const char* ign_pf = std::getenv("AXD_IGNORE_RAM_PREFLIGHT");
+      const bool ignore_preflight = (ign_pf && *ign_pf && std::atoi(ign_pf) != 0);
+      constexpr double kGiB = 1073741824.0;
+      if (avail_pre > 0 && planned_host_b > 0) {
+        const uint64_t os_cushion = (avail_pre > (512ull << 20)) ? (256ull << 20) : 0ull;
+        if (!ignore_preflight && planned_host_b + os_cushion > avail_pre) {
+          vx::fail(
+              "HybridDenseEngine: planned host RAM allocation ({:.2f} GiB: token_embd={:.2f} GiB, "
+              "ple_table={:.2f} GiB, pinned_dma={:.2f} GiB, cpu_offload={:.2f} GiB) exceeds available "
+              "host RAM ({:.2f} GiB); reduce --ctx / --slots, use a smaller quantization, or free system memory "
+              "(override with AXD_IGNORE_RAM_PREFLIGHT=1)",
+              planned_host_b / kGiB, embd_b / kGiB, ple_b / kGiB, dma_b / kGiB, cpu_b / kGiB, avail_pre / kGiB);
+        }
+        if (planned_host_b * 100ull > avail_pre * 85ull) {
+          std::fprintf(stderr,
+                       "[WARN] HybridDenseEngine: planned host RAM allocation %.2f GiB / %.2f GiB available "
+                       "(%.0f%%: token_embd=%.2f GiB, ple_table=%.2f GiB, pinned_dma=%.2f GiB, cpu_offload=%.2f GiB)\n",
+                       planned_host_b / kGiB, avail_pre / kGiB,
+                       (100.0 * static_cast<double>(planned_host_b)) / static_cast<double>(avail_pre),
+                       embd_b / kGiB, ple_b / kGiB, dma_b / kGiB, cpu_b / kGiB);
+        }
+      }
+    }
+
+    // Host token embedding table copy (+ optional GPU NVFP4 zero-copy/VRAM view) + GPU output norm & head + optional Gemma 4 PLE
     h_token_embd.resize(embd_total + 64);
     std::memcpy(h_token_embd.data(), rw.token_embd.ptr(), embd_total);
     std::memset(h_token_embd.data() + embd_total, 0, 64);
@@ -1037,7 +1123,6 @@ struct GgufEngineImpl {
       }
     }
 
-    const bool ple_present = (spec.ple_dim > 0 && rw.ple_table.ptr() != nullptr && rw.ple_model_proj.ptr() != nullptr);
     bool allow_adapair_upload = (!cfg.force_wmma_fp16) &&
                                 cfg.allow_imma &&
                                 (plan.host_pinned_dma_bytes == 0) &&
@@ -1146,62 +1231,18 @@ struct GgufEngineImpl {
     }
 
     layers.resize(spec.n_layer);
-    auto align64 = [](size_t x) { return (x + 63ull) & ~size_t(63); };
 
     // Scratch buffers if any layer enables VRAM-Gated GeGLU Sparse transposed W_down^T
     std::vector<float> down_f32_row;
     std::vector<float> down_T_f32;
     std::vector<uint8_t> down_T_fitq;
+    const auto rp_live = vx::platform::ram_probe();
     const auto hm_live = vx::platform::memory_info();
-    uint64_t avail_host_ram = (plan.hw.host_ram_avail_bytes > 0)
-                                  ? plan.hw.host_ram_avail_bytes
-                                  : hm_live.available;
+    uint64_t avail_host_ram = (rp_live.avail > 0)
+                                  ? rp_live.avail
+                                  : ((plan.hw.host_ram_avail_bytes > 0) ? plan.hw.host_ram_avail_bytes : hm_live.available);
     if (hm_live.available > 0) avail_host_ram = std::min(avail_host_ram, hm_live.available);
     if (hm_live.commit_limit > 0) avail_host_ram = std::min(avail_host_ram, hm_live.commit_avail);
-    uint64_t total_pf_cpu_bytes = 0;
-    uint64_t total_comp_stripe_bytes = 0;
-    for (int l = stage.l_begin; l < stage.l_end; ++l) {
-      const auto& ls = spec.layers[l];
-      const auto& lw = rw.layers[l];
-      const auto& lp = plan.layers[l];
-      const int n_cpu = lp.cpu_neurons();
-      if (n_cpu <= 0) continue;
-      const uint32_t fg_t = ls.has_ffn_gate ? lw.ffn_gate.type : 0;
-      const uint32_t fu_t = lw.ffn_up.type;
-      const uint32_t fd_t = lw.ffn_down.type;
-      const uint32_t f_t = ls.has_ffn_gate ? fg_t : fu_t;
-      const bool homog = ls.has_ffn_gate && (fg_t == fu_t) && (fu_t == fd_t) && !ls.has_ffn_bias;
-      const bool gate_in_vram = lp.cpu_gate_in_vram && homog &&
-                                vx::quant::fitq::is_fitq(static_cast<int>(f_t)) &&
-                                (spec.n_embd % 128 == 0);
-      const size_t rb_g = ls.has_ffn_gate ? lw.ffn_gate.row_bytes() : 0;
-      const size_t rb_u = lw.ffn_up.row_bytes();
-      const size_t rb_dc = vx::quant::row_bytes(fd_t, n_cpu);
-      const size_t g_full = ls.has_ffn_gate ? (static_cast<size_t>(n_cpu) * rb_g) : 0;
-      const size_t u_full = static_cast<size_t>(n_cpu) * rb_u;
-      const size_t dn_full = static_cast<size_t>(spec.n_embd) * rb_dc;
-      const bool pf_sp = homog && (!gate_in_vram) &&
-                         vx::quant::fitq::is_fitq(static_cast<int>(f_t)) &&
-                         (spec.n_embd % 128 == 0) && (n_cpu % 128 == 0);
-      const size_t pf_tot = pf_sp
-                                ? align64(align64(g_full + u_full) + dn_full)
-                                : align64(align64(((gate_in_vram || !ls.has_ffn_gate) ? size_t(0) : align64(g_full)) +
-                                                  u_full) +
-                                          dn_full);
-      total_pf_cpu_bytes += static_cast<uint64_t>(pf_tot + 64);
-      for (int s = 0; s < num_stripes; ++s) {
-        const int p1_len = (n_cpu * (s + 1)) / num_stripes - (n_cpu * s) / num_stripes;
-        const int p2_len = (spec.n_embd * (s + 1)) / num_stripes - (spec.n_embd * s) / num_stripes;
-        const size_t s_g = (!ls.has_ffn_gate || gate_in_vram) ? 0 : (static_cast<size_t>(p1_len) * rb_g);
-        const size_t s_u = static_cast<size_t>(p1_len) * rb_u;
-        const size_t s_d = static_cast<size_t>(p2_len) * rb_dc;
-        const size_t s_dt = gate_in_vram ? (static_cast<size_t>(p1_len) * rb_u) : 0;
-        const size_t off_u = align64(s_g);
-        const size_t off_d = align64(off_u + s_u);
-        const size_t off_dt = align64(off_d + s_d);
-        total_comp_stripe_bytes += static_cast<uint64_t>(align64(off_dt + s_dt) + 64);
-      }
-    }
     // `hm_live` is queried AFTER `h_token_embd`, `h_ple_table`, and `d_output_head` are already allocated,
     // so only count REMAINING unallocated VRAM commit (`total_vram - head`) and host slabs + a safe commit cushion
     // (1.5 GiB on WDDM / 2 GiB on Linux), avoiding the double-counting that forced `i8_unpacked=0/60` on Gemma 4 31B!
@@ -4363,6 +4404,10 @@ struct GgufEngineImpl {
             }
           }
         }
+        // Flush WDDM command queue every 8 layers during large prefill chunks to stay within the 2s TDR window.
+        if (plan.hw.is_wddm && is_prefill_chunk && M >= 512 && (((l - stage.l_begin + 1) & 7) == 0)) {
+          (void)cudaStreamQuery(compute_stream);
+        }
       }
 
       pt0();
@@ -6851,9 +6896,13 @@ HybridDenseEngine::HybridDenseEngine(const ref::RawDenseWeights& weights,
     if (cfg.parallel_pref == plan::ParallelPref::TensorParallel) {
       vx::fail(
           "HybridDenseEngine: --parallel tp requested for GGUF model '{}', but TP={} sharding "
-          "preconditions were not met ({})",
+          "preconditions were not met ({}); use --parallel pp (Pipeline Parallelism) instead",
           weights.spec.name, cfg.devices.size(), why_not.empty() ? "unknown reason" : why_not);
     }
+    std::fprintf(stderr,
+                 "[Multi-GPU] Auto-switching GGUF model '%s' from TP=%zu to Pipeline Parallelism (--parallel pp): %s\n",
+                 weights.spec.name.c_str(), cfg.devices.size(),
+                 why_not.empty() ? "TP preconditions not met" : why_not.c_str());
   }
   if (cfg.devices.size() > 1) {
     auto stage_specs = compute_pipeline_stages(weights.spec.n_layer, split_plan, cfg);

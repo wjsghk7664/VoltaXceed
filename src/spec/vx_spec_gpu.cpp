@@ -214,7 +214,7 @@ void parse_validated_sampler_opts(const Opt& o, SamplerConfig& scfg,
   }
 }
 std::vector<int32_t> read_ids(const std::string& path) {
-  std::ifstream f(path);
+  std::ifstream f(platform::utf8_path(path));
   if (!f) fail("cannot read {}", path);
   std::string s((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
   if (f.bad()) fail("failed reading {}", path);
@@ -2781,7 +2781,7 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
                       gi, go.eos ? "eos" : "length", go.tokens.size(), go.tokens.size() - 1, go.windows, go.accepted, go.rows, dms, wall);
           if (!tokens_prefix.empty() && pass + 1 == bench_passes) {
             const std::string path = std::format("{}.{}.tok", tokens_prefix, gi);
-            std::ofstream f(path);
+            std::ofstream f(platform::utf8_path(path));
             if (!f) fail("cannot write {}", path);
             bool first = true;
             for (const auto& ids : {std::cref(g[0]), std::cref(go.tokens)})
@@ -3070,7 +3070,8 @@ int cmd_bench(const std::vector<std::string>& pos, const Opt& o) {
       const auto tick = static_cast<unsigned long long>(
           std::chrono::steady_clock::now().time_since_epoch().count());
       const std::filesystem::path tmp_path =
-          std::filesystem::path(cache_path.string() + std::format(".tmp.{:x}", tick));
+          cache_path.parent_path() /
+          platform::utf8_path(platform::path_to_utf8(cache_path.filename()) + std::format(".tmp.{:x}", tick));
       std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
       if (out.is_open()) {
         out << "winner_name=" << cands[best_idx].name << "\n"
@@ -3086,7 +3087,7 @@ int cmd_bench(const std::vector<std::string>& pos, const Opt& o) {
           std::filesystem::rename(tmp_path, cache_path, ec);
           if (!ec) {
             std::printf("=== [FIND-PROFILE SAVED TO CACHE: %s -> %s (%s)] ===\n",
-                        cache_path.string().c_str(), cands[best_idx].name, cands[best_idx].s3_add.c_str());
+                        platform::path_to_utf8(cache_path).c_str(), cands[best_idx].name, cands[best_idx].s3_add.c_str());
           } else {
             std::filesystem::remove(tmp_path, ec);
           }
@@ -3134,7 +3135,7 @@ int cmd_bench(const std::vector<std::string>& pos, const Opt& o) {
     }
     return bench_one(pos, o, mf, mb);
   }
-  std::ifstream f(get(o, "arms"));
+  std::ifstream f(platform::utf8_path(get(o, "arms")));
   if (!f) fail("bench --arms {}: cannot read", get(o, "arms"));
   std::vector<std::pair<std::string, Opt>> arms;
   for (std::string line; std::getline(f, line);) {
@@ -3598,7 +3599,7 @@ int cmd_tfkl_verify_gold(const std::vector<std::string>& pos, const Opt& o) {
   const int rows_per_window = std::min({1 + policy.max_nodes, 1 + policy.max_depth, s.sc.max_rows, s.cfg.max_rows});
   if (!policy.chain() || rows_per_window <= 0) fail("gold verify: invalid original chain/window setting");
   const auto check_ref_size = [&](const std::string& path, size_t rows) {
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    std::ifstream file(platform::utf8_path(path), std::ios::binary | std::ios::ate);
     if (!file || file.tellg() != static_cast<std::streamoff>(rows * V * sizeof(float)))
       fail("gold verify: reference {} does not contain exactly {} raw rows x {} logits", path, rows, V);
   };
@@ -3613,7 +3614,7 @@ int cmd_tfkl_verify_gold(const std::vector<std::string>& pos, const Opt& o) {
   size_t raw_rows = 0, scored_rows = 0, deep_noncommit_rows = 0;
   uint64_t windows = 0;
   const auto write_map = [&](const char* status) {
-    std::ofstream f(get(o, "gold-map"));
+    std::ofstream f(platform::utf8_path(get(o, "gold-map")));
     if (!f) fail("gold verify: cannot write node map");
     f << "seg\tpos\twindow\tnode\tparent\tdepth\tcertain\texecuted\tpruned\ttoken\tnext_token\tprefix_len\tscored\n";
     for (size_t seg = 0; seg < prompts.size(); ++seg)
@@ -3624,7 +3625,7 @@ int cmd_tfkl_verify_gold(const std::vector<std::string>& pos, const Opt& o) {
           << (m.pos + 1 < ids.size() ? ids[m.pos + 1] : -1) << '\t' << m.pos + 1 << '\t' << (m.pos + 1 < ids.size() ? 1 : 0) << '\n';
       }
     f.flush(); if (!f) fail("gold verify: node map write failed");
-    std::ofstream state(get(o, "gold-map") + ".status.json");
+    std::ofstream state(platform::utf8_path(get(o, "gold-map") + ".status.json"));
     state << std::format("{{\"status\":\"{}\",\"segments\":{},\"expected_raw\":{},\"expected_scored\":{},\"raw_rows\":{},\"scored_rows\":{},\"windows\":{},\"deep_noncommit_rows\":{},\"actual_requests_per_window\":1,\"rows_per_window\":{},\"off_path_or_task_certified\":false}}\n",
                          status, prompts.size(), expected_raw, expected_scored, raw_rows, scored_rows, windows, deep_noncommit_rows, rows_per_window);
     state.flush(); if (!state) fail("gold verify: completeness record write failed");
@@ -3687,21 +3688,21 @@ int cmd_tfkl_verify_gold(const std::vector<std::string>& pos, const Opt& o) {
     write_map("RAW_COMPLETE_SCORING_PENDING");
     std::printf("gold-verify raw phase complete; CPU reference scoring follows; no engine-throughput or quality verdict\n"); std::fflush(stdout);
 
-    std::ofstream dump(get(o, "kl-dump"));
+    std::ofstream dump(platform::utf8_path(get(o, "kl-dump")));
     if (!dump) fail("gold verify: cannot write original-format KL dump");
     constexpr const char* columns = "seg\tpos\tnll\targmax\tkl\tref_argmax\tref_nll\n";
     dump << columns;
     std::ofstream off_dump;
-    if (!off_refs.empty()) { off_dump.open(get(o, "kl-off-dump")); if (!off_dump) fail("gold verify: cannot write OFF-relative KL dump"); off_dump << columns; }
+    if (!off_refs.empty()) { off_dump.open(platform::utf8_path(get(o, "kl-off-dump"))); if (!off_dump) fail("gold verify: cannot write OFF-relative KL dump"); off_dump << columns; }
     std::vector<float> ref(V), off_ref(V);
     double cpu_kl_sum = 0, off_kl_sum = 0;
     for (size_t seg = 0; seg < prompts.size(); ++seg) {
-      std::ifstream input(refs[seg], std::ios::binary);
+      std::ifstream input(platform::utf8_path(refs[seg]), std::ios::binary);
       std::ifstream off_input;
-      if (!off_refs.empty()) off_input.open(off_refs[seg], std::ios::binary);
+      if (!off_refs.empty()) off_input.open(platform::utf8_path(off_refs[seg]), std::ios::binary);
       std::ofstream raw_output;
       if (has(o, "logits-out")) {
-        raw_output.open(std::format("{}.{}.f32", get(o, "logits-out"), seg), std::ios::binary);
+        raw_output.open(platform::utf8_path(std::format("{}.{}.f32", get(o, "logits-out"), seg)), std::ios::binary);
         if (!raw_output) fail("gold verify: cannot preserve raw reference segment {}", seg);
       }
       for (size_t p = 0; p < prompts[seg].size(); ++p) {

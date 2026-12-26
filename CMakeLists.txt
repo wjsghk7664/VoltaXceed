@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(CUDAXceed VERSION 1.0.0 LANGUAGES CXX)
+project(CUDAXceed VERSION 1.0.1 LANGUAGES CXX)
 
 # Portable CUDA upstream base for Qwen3.8-Flash-Next (qwen4exp).
 # Architecture forks (VoltaXceed / AmpereXceed / AdaXceed / BlackwellXceed) set -DCX_ARCH_PACK=<pack>.
@@ -93,10 +93,16 @@ if(DEFINED CX_FORK_VERSION AND NOT "${CX_FORK_VERSION}" STREQUAL "")
 else()
   set(CX_EFFECTIVE_VERSION "${PROJECT_VERSION}")
 endif()
+if(NOT CX_ENABLE_MOE_MODELS AND DEFINED CX_COMPAT_BIN_ALIAS AND NOT "${CX_COMPAT_BIN_ALIAS}" STREQUAL "" AND NOT "${CX_COMPAT_BIN_ALIAS}" STREQUAL "vx")
+  set(_CX_DENSE_CLI_NAME "${CX_COMPAT_BIN_ALIAS}")
+else()
+  set(_CX_DENSE_CLI_NAME "vx dense")
+endif()
 set_source_files_properties(
   src/cli/vx_main.cpp
   src/cli/vx_dense_only_main.cpp
   src/dense/cli/axd_main.cpp
+  src/dense/cli/bundle_hub.cpp
   src/dense/plan/dense_planner.cpp
   src/prefill/vx_pf_main.cpp
   src/tier/vx_tier_main.cpp
@@ -114,7 +120,7 @@ set_source_files_properties(
   src/spec/vx_spec_main.cpp
   src/spec/vx_spec_gpu.cpp
   PROPERTIES COMPILE_DEFINITIONS
-    "VX_VERSION_STR=\"${CX_EFFECTIVE_VERSION}\";CX_BRAND_NAME=\"${CX_BRAND_NAME}\";CX_BRAND_SLUG=\"${CX_BRAND_SLUG}\""
+    "VX_VERSION_STR=\"${CX_EFFECTIVE_VERSION}\";CX_VERSION_STR=\"${CX_EFFECTIVE_VERSION}\";VX_GIT_SHA=\"${VX_GIT_SHA}\";CX_BRAND_NAME=\"${CX_BRAND_NAME}\";CX_BRAND_SLUG=\"${CX_BRAND_SLUG}\";CX_DENSE_CLI_NAME=\"${_CX_DENSE_CLI_NAME}\""
 )
 
 set(CMAKE_CXX_STANDARD 20)
@@ -200,6 +206,16 @@ if(VX_CUDA)
     endif()
     if(DEFINED ENV{CUDA_PATH} AND NOT "$ENV{CUDA_PATH}" STREQUAL "")
       list(APPEND _VX_NVCC_HINTS "$ENV{CUDA_PATH}/bin")
+    endif()
+    if(WIN32)
+      set(_VX_WIN_PF "$ENV{ProgramFiles}")
+      if(NOT _VX_WIN_PF)
+        set(_VX_WIN_PF "C:/Program Files")
+      endif()
+      list(APPEND _VX_NVCC_HINTS
+        "${_VX_WIN_PF}/NVIDIA GPU Computing Toolkit/CUDA/v12.9/bin"
+        "${_VX_WIN_PF}/NVIDIA GPU Computing Toolkit/CUDA/v12.8/bin"
+      )
     endif()
     find_program(_VX_NVCC_FOUND nvcc
       HINTS ${_VX_NVCC_HINTS}
@@ -539,6 +555,14 @@ if(VX_CUDA)
     endif()
   endif()
   string(APPEND CMAKE_CUDA_FLAGS " -Wno-deprecated-gpu-targets --threads ${VX_NVCC_THREADS}")  # cap per-TU ptxas fan-out on 13-arch fat builds
+  option(VX_CUDA_FATBIN_COMPRESS "Compress embedded CUDA fatbinaries (--compress-mode=size on CUDA 12.9+, -Xfatbin=-compress-all on older)" ON)
+  if(VX_CUDA_FATBIN_COMPRESS)
+    if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.9")
+      string(APPEND CMAKE_CUDA_FLAGS " --compress-mode=size")
+    else()
+      string(APPEND CMAKE_CUDA_FLAGS " -Xfatbin=-compress-all")
+    endif()
+  endif()
   if(NOT DEFINED CUDAToolkit_ROOT AND CMAKE_CUDA_COMPILER)
     get_filename_component(_VX_CUDA_BIN_DIR "${CMAKE_CUDA_COMPILER}" DIRECTORY)
     get_filename_component(_VX_CUDA_TK_DIR "${_VX_CUDA_BIN_DIR}" DIRECTORY)
@@ -558,10 +582,14 @@ if(VX_CUDA)
     set(_VX_EFF_CUDA_MAJOR "${CUDAToolkit_VERSION_MAJOR}")
     set(_VX_EFF_CUDA_MINOR "${CUDAToolkit_VERSION_MINOR}")
   endif()
+  string(REPLACE ";" "," _VX_COMPILED_ARCHS_CSV "${VX_CUDA_ARCH}")
   add_compile_definitions(
     VX_CUDA_VERSION_MAJOR=${_VX_EFF_CUDA_MAJOR}
     VX_CUDA_VERSION_MINOR=${_VX_EFF_CUDA_MINOR}
+    VX_COMPILED_CUDA_ARCHS="${_VX_COMPILED_ARCHS_CSV}"
   )
+else()
+  add_compile_definitions(VX_COMPILED_CUDA_ARCHS="none")
 endif()
 
 cx_resolve_arch_packs(VX_CUDA VX_CUDA_ARCH)
@@ -594,8 +622,6 @@ if(NOT CX_ENABLE_MOE_MODELS)
 
   if(VX_CUDA)
     add_library(vxcuda STATIC src/probe/probe_cuda.cu)
-    string(REPLACE ";" "," _VX_COMPILED_ARCHS_CSV "${VX_CUDA_ARCH}")
-    target_compile_definitions(vxhost PUBLIC "VX_COMPILED_CUDA_ARCHS=\"${_VX_COMPILED_ARCHS_CSV}\"")
     target_compile_definitions(vxcuda PRIVATE VX_HAVE_CUDA=1)
     if(CUDAToolkit_BIN_DIR)
       target_compile_definitions(vxcuda PRIVATE "VX_CUDA_BIN_DIR=\"${CUDAToolkit_BIN_DIR}\"")
@@ -695,7 +721,14 @@ if(UNIX)
   target_link_libraries(vxhost PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
 endif()
 
-add_executable(vx src/cli/vx_main.cpp)
+if(UNIX)
+  option(VX_MULTICALL "Link vx-serve/vx-spec/vx-tier/vx-prefill into a single multicall vx binary with relative symlinks" ON)
+else()
+  option(VX_MULTICALL "Link vx-serve/vx-spec/vx-tier/vx-prefill into a single multicall vx binary with relative symlinks" OFF)
+endif()
+
+add_executable(vx src/cli/vx_main.cpp src/serve/vx_serve_main.cpp src/spec/vx_spec_main.cpp)
+target_compile_definitions(vx PRIVATE VX_MULTICALL_EMBED=1)
 target_link_libraries(vx PRIVATE vxhost)
 
 if(VX_CUDA)
@@ -725,17 +758,21 @@ if(VX_CUDA)
     src/prefill/tpep_pf_ops.cu
     src/vision/vision_cuda.cu
     ${_CX_DFLASH2_SRC})
-  string(REPLACE ";" "," _VX_COMPILED_ARCHS_CSV "${VX_CUDA_ARCH}")
-  target_compile_definitions(vxhost PUBLIC "VX_COMPILED_CUDA_ARCHS=\"${_VX_COMPILED_ARCHS_CSV}\"")
   target_compile_definitions(vxcuda PRIVATE VX_HAVE_CUDA=1)
   if(CUDAToolkit_BIN_DIR)
     target_compile_definitions(vxcuda PRIVATE "VX_CUDA_BIN_DIR=\"${CUDAToolkit_BIN_DIR}\"")
   endif()
   target_include_directories(vxcuda PUBLIC src)
   target_link_libraries(vxcuda PUBLIC vxhost CUDA::cudart_static)  # static runtime, no other CUDA library
-  target_compile_definitions(vx PRIVATE VX_HAVE_CUDA=1)
+  target_compile_definitions(vx PRIVATE VX_HAVE_CUDA=1 VX_SERVE_GPU=1)
   target_link_libraries(vx PRIVATE vxcuda)
-  target_sources(vx PRIVATE src/cli/vx_gpu_cmd.cpp)
+  target_sources(vx PRIVATE
+    src/cli/vx_gpu_cmd.cpp
+    src/spec/vx_spec_gpu.cpp
+    src/tier/vx_tier_main.cpp
+    src/prefill/vx_pf_main.cpp
+    src/cli/vx_pf_cmd.cpp
+  )
 endif()
 include(src/offload/offload.cmake)  # S3 offloading core (engine hook v1)
 include(src/tier/tier.cmake)  # S5 memory tier (host modules; the engine side comes in through the S3 track)
@@ -765,9 +802,23 @@ endif()
 include(src/multi/multi.cmake)
 cx_apply_arch_pack()  # S7 multi-card (pipeline stages, start-up candidate trial)
 target_link_libraries(vx PRIVATE vxserve)
-target_link_libraries(vx-spec PRIVATE vxserve)
+if(TARGET vx-spec)
+  target_link_libraries(vx-spec PRIVATE vxserve)
+endif()
 if(VX_CUDA)
   target_sources(vx PRIVATE src/serve/gpu_backend.cpp)
+endif()
+if(VX_MULTICALL)
+  set(_VX_MULTICALL_LINKS vx-serve vx-spec)
+  if(VX_CUDA)
+    list(APPEND _VX_MULTICALL_LINKS vx-tier vx-prefill)
+  endif()
+  foreach(_VX_LINK IN LISTS _VX_MULTICALL_LINKS)
+    add_custom_command(TARGET vx POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E create_symlink "vx" "$<TARGET_FILE_DIR:vx>/${_VX_LINK}"
+      COMMENT "Creating multicall symlink ${_VX_LINK} -> vx"
+    )
+  endforeach()
 endif()
 enable_testing()
 
@@ -948,7 +999,12 @@ if(CX_ENABLE_DENSE_MODELS)
   set_tests_properties(axd-host-tests PROPERTIES TIMEOUT 60)
 endif()
 
-add_test(NAME vx-spec-selftest COMMAND vx-spec selftest)
+if(VX_MULTICALL)
+  set(_VX_SPEC_CMD "$<TARGET_FILE_DIR:vx>/vx-spec")
+else()
+  set(_VX_SPEC_CMD $<TARGET_FILE:vx-spec>)
+endif()
+add_test(NAME vx-spec-selftest COMMAND ${_VX_SPEC_CMD} selftest)
 add_test(NAME vx-bench-mock COMMAND vx bench --backend mock --n 1,2 --max-tokens 8)
 
 find_package(Python3 COMPONENTS Interpreter QUIET)
@@ -957,8 +1013,8 @@ if(Python3_Interpreter_FOUND)
     --vx $<TARGET_FILE:vx>
     --script ${CMAKE_CURRENT_SOURCE_DIR}/scripts/vx_mtp_fetch.py
   )
-  if(TARGET vx-spec)
-    list(APPEND _VX_MTP_FETCH_TEST_ARGS --vx-spec $<TARGET_FILE:vx-spec>)
+  if(VX_MULTICALL OR TARGET vx-spec)
+    list(APPEND _VX_MTP_FETCH_TEST_ARGS --vx-spec ${_VX_SPEC_CMD})
   endif()
   add_test(
     NAME vx-mtp-fetch-offline
@@ -983,6 +1039,17 @@ if(Python3_Interpreter_FOUND)
       --script ${CMAKE_CURRENT_SOURCE_DIR}/scripts/audit_ptxas_spills.py
   )
   set_tests_properties(vx-audit-ptxas-spills PROPERTIES TIMEOUT 30)
+  if(VX_MULTICALL AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_multicall_links.py")
+    set(_VX_MC_TEST_ARGS --bin-dir "$<TARGET_FILE_DIR:vx>")
+    if(VX_CUDA)
+      list(APPEND _VX_MC_TEST_ARGS --cuda)
+    endif()
+    add_test(
+      NAME vx-multicall-links
+      COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_multicall_links.py ${_VX_MC_TEST_ARGS}
+    )
+    set_tests_properties(vx-multicall-links PROPERTIES TIMEOUT 30)
+  endif()
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_export_fork.py")
     add_test(
       NAME vx-export-fork-selftest
@@ -1009,13 +1076,12 @@ set_tests_properties(
 )
 
 include(GNUInstallDirs)
-set(_VX_INSTALL_BINS vx vx-serve vx-spec)
-if(TARGET vx-tier)
-  list(APPEND _VX_INSTALL_BINS vx-tier)
-endif()
-if(TARGET vx-prefill)
-  list(APPEND _VX_INSTALL_BINS vx-prefill)
-endif()
+set(_VX_INSTALL_BINS vx)
+foreach(_VX_OPT_BIN IN ITEMS vx-serve vx-spec vx-tier vx-prefill)
+  if(TARGET ${_VX_OPT_BIN})
+    list(APPEND _VX_INSTALL_BINS ${_VX_OPT_BIN})
+  endif()
+endforeach()
 if(MSVC AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/utf8.manifest")
   foreach(_VX_WIN_EXE IN LISTS _VX_INSTALL_BINS)
     target_sources(${_VX_WIN_EXE} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/cmake/utf8.manifest")
@@ -1031,7 +1097,29 @@ if(DEFINED CX_COMPAT_BIN_ALIAS AND NOT "${CX_COMPAT_BIN_ALIAS}" STREQUAL "" AND 
   install(PROGRAMS "$<TARGET_FILE_DIR:vx>/${CX_COMPAT_BIN_ALIAS}${CMAKE_EXECUTABLE_SUFFIX}"
     DESTINATION "${CMAKE_INSTALL_BINDIR}" OPTIONAL)
 endif()
+if(UNIX AND NOT VX_MULTICALL)
+  foreach(_VX_BIN_NAME IN LISTS _VX_INSTALL_BINS)
+    if(NOT "${_VX_BIN_NAME}" STREQUAL "vx")
+      install(CODE "
+        set(_vx_dst \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}/${_VX_BIN_NAME}\")
+        if(IS_SYMLINK \"\${_vx_dst}\")
+          file(REMOVE \"\${_vx_dst}\")
+        endif()
+      ")
+    endif()
+  endforeach()
+endif()
 install(TARGETS ${_VX_INSTALL_BINS} RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+if(VX_MULTICALL)
+  foreach(_VX_LINK IN LISTS _VX_MULTICALL_LINKS)
+    install(CODE "
+      set(_vx_bindir \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}\")
+      file(MAKE_DIRECTORY \"\${_vx_bindir}\")
+      file(REMOVE \"\${_vx_bindir}/${_VX_LINK}\")
+      file(CREATE_LINK \"vx\" \"\${_vx_bindir}/${_VX_LINK}\" SYMBOLIC)
+    ")
+  endforeach()
+endif()
 install(DIRECTORY assets/ DESTINATION "${CMAKE_INSTALL_DATADIR}/${CX_BRAND_SLUG}/assets")
 install(PROGRAMS scripts/vx_mtp_fetch.py scripts/vx_pull.py DESTINATION "${CMAKE_INSTALL_DATADIR}/${CX_BRAND_SLUG}/scripts")
 install(FILES LICENSE THIRD_PARTY_NOTICES.md DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/${CX_BRAND_SLUG}")

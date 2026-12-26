@@ -42,10 +42,23 @@ void softmax_temp_host(const float* logits, int V, float temp, std::vector<float
 void softmax_sample_probs_host(const float* logits, int V, float temp,
                                float top_p, int top_k, float min_p,
                                std::vector<float>& probs) {
+  if (top_p <= 0.0f) {
+    probs.assign(static_cast<size_t>(V), 0.0f);
+    int best = 0;
+    float best_v = -1e38f;
+    for (int i = 0; i < V; ++i) {
+      if (logits[i] > best_v) {
+        best_v = logits[i];
+        best = i;
+      }
+    }
+    if (V > 0) probs[static_cast<size_t>(best)] = 1.0f;
+    return;
+  }
   softmax_temp_host(logits, V, temp, probs);
   const bool use_top_p = (top_p > 0.0f && top_p < 1.0f);
   const bool use_top_k = (top_k > 0 && top_k < V);
-  const bool use_min_p = (min_p > 0.0f && min_p < 1.0f);
+  const bool use_min_p = (min_p > 0.0f && min_p <= 1.0f);
   if (!use_top_p && !use_top_k && !use_min_p) return;
 
   float max_p = 0.0f;
@@ -289,6 +302,20 @@ size_t compute_lcp(std::span<const int32_t> a, std::span<const int32_t> b, size_
   return k;
 }
 
+bool is_kv_exhausted_message(std::string_view msg) {
+  return msg.find("kv_pool_exhausted") != std::string_view::npos ||
+         msg.find("KV pool exhausted") != std::string_view::npos ||
+         msg.find("KV exhausted") != std::string_view::npos ||
+         msg.find("paged pool exhausted") != std::string_view::npos ||
+         msg.find("paged SWA exhausted") != std::string_view::npos ||
+         msg.find("out of physical blocks") != std::string_view::npos;
+}
+
+int paged_blocks_for_len(int seq_len) noexcept {
+  if (seq_len <= 0) return 0;
+  return (seq_len + engine::kKvBlockSize - 1) / engine::kKvBlockSize;
+}
+
 }  // namespace
 
 // ============================================================================
@@ -299,6 +326,16 @@ BatchJobResult BatchJobHandle::wait() {
   std::unique_lock<std::mutex> lk(mu_);
   cv_.wait(lk, [&]() { return done_; });
   return result_;
+}
+
+bool BatchJobHandle::wait_for(int timeout_ms, BatchJobResult& out) {
+  std::unique_lock<std::mutex> lk(mu_);
+  if (!done_) {
+    cv_.wait_for(lk, std::chrono::milliseconds(std::max(1, timeout_ms)), [&]() { return done_; });
+  }
+  if (!done_) return false;
+  out = result_;
+  return true;
 }
 
 bool BatchJobHandle::is_done() const {
@@ -344,14 +381,18 @@ void EmbeddingJobHandle::finish(EmbeddingResult res) {
 ContinuousBatchScheduler::ContinuousBatchScheduler(engine::HybridDenseEngine& target,
                                                    engine::HybridDenseEngine* companion_drafter,
                                                    DFlashDrafter* dflash_drafter,
-                                                   int prefill_chunk_size)
+                                                   int prefill_chunk_size,
+                                                   size_t max_pending_jobs)
     : target_(target),
       companion_drafter_(companion_drafter),
       dflash_drafter_(dflash_drafter),
       prefill_chunk_size_((prefill_chunk_size == engine::kPrefillChunkSize)
                               ? std::max(32, target.max_batch_tokens())
                               : std::clamp(prefill_chunk_size, 32, std::max(32, target.max_batch_tokens()))),
-      max_slots_(std::max(1, target.max_slots())) {
+      max_slots_(std::max(1, target.max_slots())),
+      max_pending_jobs_(max_pending_jobs > 0
+                            ? max_pending_jobs
+                            : std::max<size_t>(64, static_cast<size_t>(std::max(1, target.max_slots())) * 4u)) {
   use_dflash_batched_ = (dflash_drafter_ != nullptr && dflash_drafter_->max_slots() >= max_slots_);
   if (const char* e = std::getenv("AXD_PROFILE_BATCH")) {
     batch_prof_enabled_ = (e[0] == '1');
@@ -455,8 +496,18 @@ std::shared_ptr<BatchJobHandle> ContinuousBatchScheduler::submit(BatchRequest re
     h = std::shared_ptr<BatchJobHandle>(new BatchJobHandle(id));
     if (stop_ || fatal_failed_.load(std::memory_order_acquire)) {
       BatchJobResult err;
+      err.http_status = 503;
       err.error = fatal_error_msg_.empty() ? "ContinuousBatchScheduler is stopped" : fatal_error_msg_;
       h->finish(std::move(err));
+      return h;
+    }
+    if (pending_jobs_.size() >= max_pending_jobs_) {
+      BatchJobResult err;
+      err.http_status = 503;
+      err.error = "server_overloaded: pending request queue is full (cap=" + std::to_string(max_pending_jobs_) + ")";
+      h->finish(std::move(err));
+      std::lock_guard<std::mutex> slk(snap_mu_);
+      metrics_.requests_failed += 1;
       return h;
     }
     pending_jobs_.push_back(PendingJob{id, std::move(req), h});
@@ -474,6 +525,7 @@ std::vector<std::shared_ptr<BatchJobHandle>> ContinuousBatchScheduler::submit_ba
   handles.reserve(reqs.size());
   if (reqs.empty()) return handles;
   size_t added = 0;
+  size_t rejected = 0;
   {
     std::lock_guard<std::mutex> lk(q_mu_);
     for (auto& req : reqs) {
@@ -481,14 +533,25 @@ std::vector<std::shared_ptr<BatchJobHandle>> ContinuousBatchScheduler::submit_ba
       auto h = std::shared_ptr<BatchJobHandle>(new BatchJobHandle(id));
       if (stop_ || fatal_failed_.load(std::memory_order_acquire)) {
         BatchJobResult err;
+        err.http_status = 503;
         err.error = fatal_error_msg_.empty() ? "ContinuousBatchScheduler is stopped" : fatal_error_msg_;
         h->finish(std::move(err));
+      } else if (pending_jobs_.size() >= max_pending_jobs_) {
+        BatchJobResult err;
+        err.http_status = 503;
+        err.error = "server_overloaded: pending request queue is full (cap=" + std::to_string(max_pending_jobs_) + ")";
+        h->finish(std::move(err));
+        ++rejected;
       } else {
         pending_jobs_.push_back(PendingJob{id, std::move(req), h});
         ++added;
       }
       handles.push_back(std::move(h));
     }
+  }
+  if (rejected > 0) {
+    std::lock_guard<std::mutex> lk(snap_mu_);
+    metrics_.requests_failed += rejected;
   }
   if (added > 0) {
     {
@@ -731,6 +794,9 @@ void ContinuousBatchScheduler::run_single_slot_fast(PendingJob& job) {
     }
     scfg.reuse_prefix_len = static_cast<int>(lcp);
     scfg.preserve_kv_on_exit = true;
+    if (job.req.on_admit) {
+      job.req.on_admit(static_cast<int>(job.req.prompt_tokens.size()), scfg.reuse_prefix_len);
+    }
 
     bool user_cancelled = false;
     scfg.on_token = [&](int32_t tok_id) -> bool {
@@ -792,6 +858,7 @@ void ContinuousBatchScheduler::run_single_slot_fast(PendingJob& job) {
   } catch (const std::exception& e) {
     slot_last_tokens_[0].clear();
     out.error = e.what();
+    if (is_kv_exhausted_message(out.error)) out.http_status = 503;
     std::lock_guard<std::mutex> lk(snap_mu_);
     metrics_.requests_failed += 1;
   }
@@ -1014,18 +1081,36 @@ void ContinuousBatchScheduler::admit_pending_jobs(bool hold_slot0_for_embedding)
         }
       }
 
+      const int max_shared = std::max(0, static_cast<int>(prompt_span.size()) - 1);
+      if (shared > max_shared) {
+        shared = max_shared;
+        target_.truncate_slot_kv(chosen_sid, shared);
+        if (use_dflash_batched_) dflash_drafter_->truncate_slot_kv(chosen_sid, shared);
+      }
+
       slot.reused_prefix = shared;
       slot.prefill_cursor = shared;
       slot.res.spec.reused_prefix_tokens = shared;
       slot.committed_tokens.assign(slot.req.prompt_tokens.begin(),
                                    slot.req.prompt_tokens.begin() + shared);
       slot.phase = SlotPhase::Prefilling;
+      if (slot.req.on_admit) {
+        slot.req.on_admit(static_cast<int>(slot.req.prompt_tokens.size()), shared);
+      }
     } catch (const vx::KvInvalidatedError& e) {
       finish_slot(slot, /*cancelled=*/false, e.what());
       handle_kv_invalidated(e.what());
       return;
+    } catch (const KvPoolExhaustedError& e) {
+      finish_slot(slot, /*cancelled=*/false, e.what(), 503);
     } catch (const std::exception& e) {
-      finish_slot(slot, /*cancelled=*/false, e.what());
+      const std::string emsg = e.what();
+      if (is_kv_exhausted_message(emsg)) {
+        KvPoolExhaustedError kve("kv_pool_exhausted: " + emsg, chosen_sid);
+        finish_slot(slot, /*cancelled=*/false, kve.what(), 503);
+      } else {
+        finish_slot(slot, /*cancelled=*/false, emsg);
+      }
     }
   }
 }
@@ -1053,6 +1138,10 @@ bool ContinuousBatchScheduler::step_one_prefill_chunk() {
 
   ActiveSlot& slot = slots_[static_cast<size_t>(chosen)];
   const int total_prompt = static_cast<int>(slot.req.prompt_tokens.size());
+  if (slot.prefill_cursor >= total_prompt) {
+    finish_slot(slot, /*cancelled=*/false, "ContinuousBatchScheduler: empty remaining prefill span");
+    return true;
+  }
   const int engine_max_batch = std::max(1, target_.max_batch_tokens());
   if (!slot.req.cfg.mm_spans.empty()) {
     try {
@@ -1108,6 +1197,14 @@ bool ContinuousBatchScheduler::step_one_prefill_chunk() {
                                (slot.req.cfg.temperature > 0.0f &&
                                 (slot.req.cfg.top_p < 1.0f || slot.req.cfg.top_k > 0)) ||
                                slot.has_grammar);
+
+  if (target_.uses_paged_kv()) {
+    const int cur_len = target_.slot_seq_len(chosen);
+    const int need_new_blks = std::max(0, paged_blocks_for_len(cur_len + chunk_len) - paged_blocks_for_len(cur_len));
+    if (!ensure_paged_kv_headroom_or_preempt(need_new_blks, {chosen})) {
+      return true;
+    }
+  }
 
   try {
     ensure_dflash_ingest_synced();
@@ -1187,8 +1284,16 @@ bool ContinuousBatchScheduler::step_one_prefill_chunk() {
   } catch (const vx::KvInvalidatedError& e) {
     handle_kv_invalidated(e.what());
     return true;
+  } catch (const KvPoolExhaustedError& e) {
+    finish_slot(slot, /*cancelled=*/false, e.what(), 503);
+    return true;
   } catch (const std::exception& e) {
-    finish_slot(slot, /*cancelled=*/false, e.what());
+    const std::string emsg = e.what();
+    if (is_kv_exhausted_message(emsg)) {
+      (void)preempt_single_victim_on_kv_exhaustion(emsg, {chosen});
+    } else {
+      finish_slot(slot, /*cancelled=*/false, emsg);
+    }
     return true;
   }
 }
@@ -1268,6 +1373,20 @@ bool ContinuousBatchScheduler::step_batched_prefill() {
 
   if (slices.size() <= 1) {
     return step_one_prefill_chunk();
+  }
+  if (target_.uses_paged_kv()) {
+    int total_need_blks = 0;
+    std::vector<int> slice_sids;
+    slice_sids.reserve(slices.size());
+    for (const auto& sl : slices) {
+      slice_sids.push_back(sl.slot_id);
+      const int cur_len = target_.slot_seq_len(sl.slot_id);
+      total_need_blks += std::max(
+          0, paged_blocks_for_len(cur_len + static_cast<int>(sl.tokens.size())) - paged_blocks_for_len(cur_len));
+    }
+    if (!ensure_paged_kv_headroom_or_preempt(total_need_blks, slice_sids)) {
+      return true;
+    }
   }
   prefill_rr_cursor_ = (slices.back().slot_id + 1) % max_slots_;
 
@@ -1368,9 +1487,26 @@ bool ContinuousBatchScheduler::step_batched_prefill() {
   } catch (const vx::KvInvalidatedError& e) {
     handle_kv_invalidated(e.what());
     return true;
+  } catch (const KvPoolExhaustedError& e) {
+    std::vector<int> sids;
+    sids.reserve(slices.size());
+    for (const auto& sl : slices) sids.push_back(sl.slot_id);
+    if (!preempt_single_victim_on_kv_exhaustion(e.what(), sids)) {
+      for (const auto& sl : slices) {
+        finish_slot(slots_[static_cast<size_t>(sl.slot_id)], /*cancelled=*/false, e.what(), 503);
+      }
+    }
+    return true;
   } catch (const std::exception& e) {
+    const std::string emsg = e.what();
+    if (is_kv_exhausted_message(emsg)) {
+      std::vector<int> sids;
+      sids.reserve(slices.size());
+      for (const auto& sl : slices) sids.push_back(sl.slot_id);
+      if (preempt_single_victim_on_kv_exhaustion(emsg, sids)) return true;
+    }
     for (const auto& sl : slices) {
-      finish_slot(slots_[static_cast<size_t>(sl.slot_id)], /*cancelled=*/false, e.what());
+      finish_slot(slots_[static_cast<size_t>(sl.slot_id)], /*cancelled=*/false, emsg);
     }
     return true;
   }
@@ -1433,7 +1569,46 @@ bool ContinuousBatchScheduler::step_batched_decode() {
   }
   const int eff_C = static_cast<int>(dec_sids.size());
   const int max_b_per_slot = std::max(1, total_row_budget / eff_C);
-  const bool run_dflash = use_dflash_batched_ && any_wants_dflash && (max_b_per_slot >= 2);
+  bool run_dflash = use_dflash_batched_ && any_wants_dflash && (max_b_per_slot >= 2);
+  const int df_block_cap = (run_dflash && dflash_drafter_) ? dflash_drafter_->block_size() : 1;
+
+  if (target_.uses_paged_kv()) {
+    auto compute_step_need_blocks = [&](bool with_dflash) -> int {
+      int total_need = 0;
+      for (int sid : dec_sids) {
+        const auto& s = slots_[static_cast<size_t>(sid)];
+        const int cur_len = target_.slot_seq_len(sid);
+        const int rem_gen = s.req.max_new_tokens - s.generated_count;
+        const bool c1_ddtree_elig =
+            (eff_C == 1 && with_dflash && dflash_drafter_ && dflash_drafter_->supports_sparse_proposal() &&
+             s.slot_id == 0 && !s.req.want_logprobs && !req_has_logit_modifiers(s.req.cfg));
+        const PagedDecodeSlotBudget sb{cur_len, max_ctx, rem_gen, s.req.cfg.window_size, c1_ddtree_elig};
+        const int step_adv = compute_paged_decode_step_advance(
+            with_dflash, sb, df_block_cap, engine::kMaxSpecWindow, max_b_per_slot);
+        total_need += compute_paged_decode_new_blocks(cur_len, step_adv, engine::kKvBlockSize);
+      }
+      return total_need;
+    };
+
+    int need_new_blks = compute_step_need_blocks(run_dflash);
+    if (run_dflash && need_new_blks > 0) {
+      const engine::PagedKvStats ps = target_.paged_kv_stats();
+      if (ps.blocks_total > 0) {
+        const int avail = ps.blocks_free + ps.blocks_cached;
+        if (avail < need_new_blks) {
+          const int need_decode1 = compute_step_need_blocks(/*with_dflash=*/false);
+          if (avail >= need_decode1) {
+            // Gracefully step down speculation for this step instead of falsely preempting a healthy request.
+            run_dflash = false;
+            need_new_blks = need_decode1;
+          }
+        }
+      }
+    }
+    if (!ensure_paged_kv_headroom_or_preempt(need_new_blks, dec_sids)) {
+      return true;
+    }
+  }
 
   try {
     // 1. Optional Batched DFlash-2 Proposal Pass (or C=1 Full DDTree M=32 with Paged/Radix KV compatibility!)
@@ -2176,8 +2351,18 @@ bool ContinuousBatchScheduler::step_batched_decode() {
   } catch (const vx::KvInvalidatedError& e) {
     handle_kv_invalidated(e.what());
     return true;
+  } catch (const KvPoolExhaustedError& e) {
+    if (!preempt_single_victim_on_kv_exhaustion(e.what(), dec_sids)) {
+      for (int sid : dec_sids) {
+        isolate_cleanup_step([&]() { finish_slot(slots_[static_cast<size_t>(sid)], /*cancelled=*/false, e.what(), 503); });
+      }
+    }
+    return true;
   } catch (const std::exception& e) {
     const std::string emsg = e.what();
+    if (is_kv_exhausted_message(emsg) && preempt_single_victim_on_kv_exhaustion(emsg, dec_sids)) {
+      return true;
+    }
     for (int sid : dec_sids) {
       isolate_cleanup_step([&]() { finish_slot(slots_[static_cast<size_t>(sid)], /*cancelled=*/false, emsg); });
     }
@@ -2190,7 +2375,52 @@ bool ContinuousBatchScheduler::step_batched_decode() {
   }
 }
 
-void ContinuousBatchScheduler::finish_slot(ActiveSlot& slot, bool cancelled, const std::string& error_msg) {
+int ContinuousBatchScheduler::pick_paged_kv_preemption_victim(const std::vector<int>& preferred_sids) const {
+  int victim = -1;
+  size_t best_kv = 0;
+  uint64_t best_req_id = 0;
+  auto consider = [&](int sid) {
+    if (sid < 0 || sid >= max_slots_) return;
+    const auto& s = slots_[static_cast<size_t>(sid)];
+    if (s.phase == SlotPhase::Idle) return;
+    const size_t kv_len = s.committed_tokens.size();
+    if (victim < 0 || kv_len > best_kv || (kv_len == best_kv && s.req_id > best_req_id)) {
+      victim = sid;
+      best_kv = kv_len;
+      best_req_id = s.req_id;
+    }
+  };
+  for (int sid : preferred_sids) consider(sid);
+  if (victim < 0) {
+    for (int sid = 0; sid < max_slots_; ++sid) consider(sid);
+  }
+  return victim;
+}
+
+bool ContinuousBatchScheduler::preempt_single_victim_on_kv_exhaustion(const std::string& reason,
+                                                                      const std::vector<int>& preferred_sids) {
+  const int victim = pick_paged_kv_preemption_victim(preferred_sids);
+  if (victim < 0) return false;
+  KvPoolExhaustedError err(
+      "kv_pool_exhausted: paged KV pool exhausted; preempted slot " + std::to_string(victim) + " (" + reason + ")",
+      victim);
+  isolate_cleanup_step([&]() { finish_slot(slots_[static_cast<size_t>(victim)], /*cancelled=*/false, err.what(), 503); });
+  return true;
+}
+
+bool ContinuousBatchScheduler::ensure_paged_kv_headroom_or_preempt(int needed_new_blocks,
+                                                                   const std::vector<int>& preferred_sids) {
+  if (!target_.uses_paged_kv() || needed_new_blocks <= 0) return true;
+  const engine::PagedKvStats ps = target_.paged_kv_stats();
+  if (ps.blocks_total <= 0) return true;
+  const int avail = ps.blocks_free + ps.blocks_cached;
+  if (avail >= needed_new_blocks) return true;
+  const std::string detail = "need " + std::to_string(needed_new_blocks) + " blocks, avail " + std::to_string(avail);
+  (void)preempt_single_victim_on_kv_exhaustion(detail, preferred_sids);
+  return false;
+}
+
+void ContinuousBatchScheduler::finish_slot(ActiveSlot& slot, bool cancelled, const std::string& error_msg, int http_status) {
   const int sid = slot.slot_id;
   if (slot.gen_started) {
     const auto now = std::chrono::steady_clock::now();
@@ -2198,6 +2428,11 @@ void ContinuousBatchScheduler::finish_slot(ActiveSlot& slot, bool cancelled, con
   }
   slot.res.spec.committed_kv_len = static_cast<int>(slot.committed_tokens.size());
   slot.res.cancelled = cancelled;
+  if (http_status > 0) {
+    slot.res.http_status = http_status;
+  } else if (!error_msg.empty() && is_kv_exhausted_message(error_msg)) {
+    slot.res.http_status = 503;
+  }
   slot.res.error = error_msg;
 
   // Save prefix history for future prefix-affinity & DFlash D2D reuse

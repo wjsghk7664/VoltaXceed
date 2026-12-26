@@ -212,7 +212,7 @@ int run_gpu_kcheck(int device) {
     return 1;
   }
   std::printf("================================================================================\n");
-  std::printf(" AmpereXceed-Dense Hardware & Kernel Verification (`axd kcheck`)\n");
+  std::printf(" CUDAXceed Dense Hardware & Kernel Verification (`vx dense kcheck`)\n");
   std::printf(" Device %d: %s (sm_%d%d, %zu MiB VRAM, AVX2=%s)\n",
               device, prop.name, prop.major, prop.minor,
               prop.totalGlobalMem / (1024 * 1024),
@@ -1280,7 +1280,7 @@ int run_gpu_kcheck(int device) {
     }
 
     // ---- Suite 8: Native FITQ 1.0 Bit-Exact 3-Way Horizontal FFN Slicing + Fitq1DenseFfnCpuPool (Compressed & Pre-Unpacked u8) ----
-    for (const auto f1_case : std::array<std::pair<vx::fitq::CodeType, const char*>, 2>{
+    for (const auto& f1_case : std::array<std::pair<vx::fitq::CodeType, const char*>, 2>{
              {{vx::fitq::CodeType::T3P5, "t3p5/maddubs"}, {vx::fitq::CodeType::T2P5, "t2p5/u8-i16"}}}) {
       const int H = 512;
       const int FF = 1536;  // 3 x 512 (exact rot_block = 512 slices: VRAM=512, DMA=512, CPU=512!)
@@ -1585,13 +1585,13 @@ int run_gpu_kcheck(int device) {
     }
   }
 
-  // ---- Suite 7: Universal Dense Models (All 10 K-Quant/Legacy/IQ Formats GEMV + cuBLAS FP16 Prefill, LayerNorm, Non-Gated GELU, head_dim=80, YaRN, Heterogeneous Engine) ----
+  // ---- Suite 7: Universal Dense Models (All 30 GGML Formats GEMV + cuBLAS FP16 Prefill, Fast GEMV Sweep, LayerNorm, Non-Gated GELU, head_dim=80, YaRN, Heterogeneous Engine) ----
   {
-    // 7a) All 10 new GGML quant formats + F16/BF16/Q8_0/Q4_0: M=5 GEMV AND M=32 cuBLAS FP16 strip prefill (N=131 non-mult-8!)
+    // 7a) All 30 GGML quant formats: M=5 GEMV AND M=64 cuBLAS FP16 strip prefill (N=131 non-mult-8, M=64 > 32 exercises cuBLAS FP16 prefill on fast-GEMV formats too!)
     const int N_u = 131;
     const int K_u = 512;
     const int M_gemv = 5;
-    const int M_pf = 32;
+    const int M_pf = 64;
     std::mt19937 urng(20261221);
     std::uniform_int_distribution<int> u8d(0, 255);
     std::vector<float> hx_u(static_cast<size_t>(M_pf) * K_u);
@@ -1772,8 +1772,193 @@ int run_gpu_kcheck(int device) {
       }
     }
     (void)cudaFree(dx_u); (void)cudaFree(dy_gemv); (void)cudaFree(dy_pf); (void)cudaFree(d_sc_u);
-    std::printf(" [%s] Universal GGML-28 + MXFP4 + NVFP4 Formats (GEMV M=5 + cuBLAS FP16 Prefill M=32, N=131): %d/%d passed\n",
+    std::printf(" [%s] Universal GGML-28 + MXFP4 + NVFP4 Formats (GEMV M=5 + cuBLAS FP16 Prefill M=64, N=131): %d/%d passed\n",
                 (u_pass == u_total) ? "PASS" : "FAIL", u_pass, u_total);
+
+    // 7a-fast) Exhaustive Fast-GEMV Sweep: M in {1,2,4,5,8,12} x K in {512,768} x accumulate in {false,true}
+    //          + OutSeg4 (nseg=3) with non-unit scales across {Q4_K, Q5_K, Q6_K, Q8_0, IQ4_XS, IQ4_NL, Q4_0}
+    {
+      const uint32_t fast_types[] = {
+          static_cast<uint32_t>(vx::GgmlType::Q4_K),
+          static_cast<uint32_t>(vx::GgmlType::Q5_K),
+          static_cast<uint32_t>(vx::GgmlType::Q6_K),
+          static_cast<uint32_t>(vx::GgmlType::Q8_0),
+          static_cast<uint32_t>(vx::GgmlType::IQ4_XS),
+          static_cast<uint32_t>(vx::GgmlType::IQ4_NL),
+          static_cast<uint32_t>(vx::GgmlType::Q4_0),
+      };
+      const int sweep_ks[] = {512, 768};
+      const int sweep_ms[] = {1, 2, 4, 5, 8, 12};
+      const int N_f = 131;
+      const int seg_n[3] = {47, 39, 45};  // 47 + 39 + 45 = 131
+      const float seg_sc[3] = {0.75f, 1.25f, 0.5f};
+      int fast_pass = 0;
+      int fast_total = 0;
+
+      for (int K_f : sweep_ks) {
+        std::vector<float> hx_f(static_cast<size_t>(12) * K_f);
+        for (float& v : hx_f) v = nd(urng) * 4.0f;
+        float* dx_f = nullptr;
+        float* dy_f = nullptr;
+        float* dy_s0 = nullptr;
+        float* dy_s1 = nullptr;
+        float* dy_s2 = nullptr;
+        (void)cudaMalloc(&dx_f, hx_f.size() * sizeof(float));
+        (void)cudaMalloc(&dy_f, static_cast<size_t>(12) * N_f * sizeof(float));
+        (void)cudaMalloc(&dy_s0, static_cast<size_t>(12) * seg_n[0] * sizeof(float));
+        (void)cudaMalloc(&dy_s1, static_cast<size_t>(12) * seg_n[1] * sizeof(float));
+        (void)cudaMalloc(&dy_s2, static_cast<size_t>(12) * seg_n[2] * sizeof(float));
+        (void)cudaMemcpy(dx_f, hx_f.data(), hx_f.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+        std::vector<float> h_bias(static_cast<size_t>(12) * N_f);
+        for (float& v : h_bias) v = nd(urng) * 2.0f;
+
+        for (uint32_t tp : fast_types) {
+          const size_t rb = vx::quant::row_bytes(tp, K_f);
+          std::vector<uint8_t> hw(static_cast<size_t>(N_f) * rb);
+          for (uint8_t& b : hw) b = static_cast<uint8_t>(u8d(urng));
+          const auto ti = vx::ggml_type_info(tp);
+          const int nb = K_f / static_cast<int>(ti->block_elems);
+          for (int r = 0; r < N_f; ++r) {
+            for (int b = 0; b < nb; ++b) {
+              uint8_t* blk = hw.data() + static_cast<size_t>(r) * rb + static_cast<size_t>(b) * ti->block_bytes;
+              const float sc_d = 0.005f + 0.015f * std::fabs(nd(urng));
+              const float sc_m = 0.01f * nd(urng);
+              switch (static_cast<vx::GgmlType>(tp)) {
+                case vx::GgmlType::Q4_0:
+                case vx::GgmlType::Q8_0:
+                case vx::GgmlType::IQ4_NL:
+                case vx::GgmlType::IQ4_XS:
+                  set_f16_le(blk, sc_d * 0.25f);
+                  break;
+                case vx::GgmlType::Q4_K:
+                case vx::GgmlType::Q5_K:
+                  set_f16_le(blk, sc_d * 0.25f);
+                  set_f16_le(blk + 2, std::fabs(sc_m));
+                  break;
+                case vx::GgmlType::Q6_K:
+                  set_f16_le(blk + 208, sc_d * 0.0625f);
+                  break;
+                default:
+                  break;
+              }
+            }
+          }
+
+          std::vector<float> ref_all(static_cast<size_t>(12) * N_f, 0.0f);
+          std::vector<float> row_deq(static_cast<size_t>(K_f));
+          for (int r = 0; r < N_f; ++r) {
+            vx::quant::dequant_row(tp, hw.data() + static_cast<size_t>(r) * rb, K_f, row_deq.data());
+            for (int m = 0; m < 12; ++m) {
+              double acc = 0.0;
+              for (int k = 0; k < K_f; ++k) {
+                acc += static_cast<double>(row_deq[static_cast<size_t>(k)]) * hx_f[static_cast<size_t>(m) * K_f + k];
+              }
+              ref_all[static_cast<size_t>(m) * N_f + r] = static_cast<float>(acc);
+            }
+          }
+
+          uint8_t* dw_f = nullptr;
+          (void)cudaMalloc(&dw_f, hw.size() + 64);
+          (void)cudaMemset(dw_f + hw.size(), 0, 64);
+          (void)cudaMemcpy(dw_f, hw.data(), hw.size(), cudaMemcpyHostToDevice);
+
+          for (int M_f : sweep_ms) {
+            for (bool acc_mode : {false, true}) {
+              ++fast_total;
+              const size_t n_el = static_cast<size_t>(M_f) * N_f;
+              if (acc_mode) {
+                (void)cudaMemcpy(dy_f, h_bias.data(), n_el * sizeof(float), cudaMemcpyHostToDevice);
+              } else {
+                (void)cudaMemset(dy_f, 0, n_el * sizeof(float));
+              }
+              kern::gpu::launch_dense_linear_cuda(nullptr, tp, dw_f, rb, N_f, K_f, dx_f, K_f,
+                                                  nullptr, nullptr, nullptr, M_f, dy_f, N_f,
+                                                  acc_mode, /*exact_fp32=*/true, /*allow_tc=*/false);
+              (void)cudaDeviceSynchronize();
+              std::vector<float> h_out(n_el), h_ref(n_el);
+              (void)cudaMemcpy(h_out.data(), dy_f, n_el * sizeof(float), cudaMemcpyDeviceToHost);
+              for (size_t i = 0; i < n_el; ++i) {
+                h_ref[i] = acc_mode ? (h_bias[i] + ref_all[i]) : ref_all[i];
+              }
+              const double cos_v = cosine_similarity(h_out, h_ref);
+              if (cos_v > 0.99999) {
+                ++fast_pass;
+              } else {
+                ++failures;
+                std::printf(" [FAIL] Fast-GEMV %-7s K=%d M=%d acc=%d cos=%.7f\n",
+                            std::string(vx::ggml_type_name(tp)).c_str(), K_f, M_f, acc_mode ? 1 : 0, cos_v);
+              }
+            }
+          }
+
+          // OutSeg4 (nseg=3) test at M=5 & M=12 with non-unit segment scales and accumulate=true
+          for (int M_seg : {5, 12}) {
+            ++fast_total;
+            std::vector<float> hb0(static_cast<size_t>(M_seg) * seg_n[0]);
+            std::vector<float> hb1(static_cast<size_t>(M_seg) * seg_n[1]);
+            std::vector<float> hb2(static_cast<size_t>(M_seg) * seg_n[2]);
+            for (float& v : hb0) v = nd(urng);
+            for (float& v : hb1) v = nd(urng);
+            for (float& v : hb2) v = nd(urng);
+            (void)cudaMemcpy(dy_s0, hb0.data(), hb0.size() * sizeof(float), cudaMemcpyHostToDevice);
+            (void)cudaMemcpy(dy_s1, hb1.data(), hb1.size() * sizeof(float), cudaMemcpyHostToDevice);
+            (void)cudaMemcpy(dy_s2, hb2.data(), hb2.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+            kern::gpu::OutSeg4 segs;
+            segs.nseg = 3;
+            segs.y[0] = dy_s0; segs.end_row[0] = seg_n[0]; segs.ldy[0] = seg_n[0]; segs.scale[0] = seg_sc[0];
+            segs.y[1] = dy_s1; segs.end_row[1] = seg_n[0] + seg_n[1]; segs.ldy[1] = seg_n[1]; segs.scale[1] = seg_sc[1];
+            segs.y[2] = dy_s2; segs.end_row[2] = N_f; segs.ldy[2] = seg_n[2]; segs.scale[2] = seg_sc[2];
+
+            kern::gpu::launch_dense_linear_segs_cuda(
+                nullptr, tp, dw_f, rb, N_f, K_f, dx_f, K_f,
+                nullptr, nullptr, nullptr, M_seg, segs, /*accumulate=*/true,
+                /*exact_fp32=*/true, /*allow_tc=*/false);
+            (void)cudaDeviceSynchronize();
+
+            std::vector<float> ho0(hb0.size()), ho1(hb1.size()), ho2(hb2.size());
+            (void)cudaMemcpy(ho0.data(), dy_s0, ho0.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            (void)cudaMemcpy(ho1.data(), dy_s1, ho1.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            (void)cudaMemcpy(ho2.data(), dy_s2, ho2.size() * sizeof(float), cudaMemcpyDeviceToHost);
+
+            std::vector<float> flat_out, flat_ref;
+            flat_out.reserve(static_cast<size_t>(M_seg) * N_f);
+            flat_ref.reserve(static_cast<size_t>(M_seg) * N_f);
+            for (int m = 0; m < M_seg; ++m) {
+              for (int r = 0; r < seg_n[0]; ++r) {
+                flat_out.push_back(ho0[static_cast<size_t>(m) * seg_n[0] + r]);
+                flat_ref.push_back(hb0[static_cast<size_t>(m) * seg_n[0] + r] +
+                                   ref_all[static_cast<size_t>(m) * N_f + r] * seg_sc[0]);
+              }
+              for (int r = 0; r < seg_n[1]; ++r) {
+                flat_out.push_back(ho1[static_cast<size_t>(m) * seg_n[1] + r]);
+                flat_ref.push_back(hb1[static_cast<size_t>(m) * seg_n[1] + r] +
+                                   ref_all[static_cast<size_t>(m) * N_f + seg_n[0] + r] * seg_sc[1]);
+              }
+              for (int r = 0; r < seg_n[2]; ++r) {
+                flat_out.push_back(ho2[static_cast<size_t>(m) * seg_n[2] + r]);
+                flat_ref.push_back(hb2[static_cast<size_t>(m) * seg_n[2] + r] +
+                                   ref_all[static_cast<size_t>(m) * N_f + seg_n[0] + seg_n[1] + r] * seg_sc[2]);
+              }
+            }
+            const double cos_seg = cosine_similarity(flat_out, flat_ref);
+            if (cos_seg > 0.99999) {
+              ++fast_pass;
+            } else {
+              ++failures;
+              std::printf(" [FAIL] Fast-GEMV OutSeg4(nseg=3) %-7s K=%d M=%d cos=%.7f\n",
+                          std::string(vx::ggml_type_name(tp)).c_str(), K_f, M_seg, cos_seg);
+            }
+          }
+          (void)cudaFree(dw_f);
+        }
+        (void)cudaFree(dx_f); (void)cudaFree(dy_f);
+        (void)cudaFree(dy_s0); (void)cudaFree(dy_s1); (void)cudaFree(dy_s2);
+      }
+      std::printf(" [%s] Community GGUF Fast-GEMV Sweep (7 fmts x K={512,768} x M={1,2,4,5,8,12} x acc + OutSeg4 nseg=3): %d/%d passed\n",
+                  (fast_pass == fast_total) ? "PASS" : "FAIL", fast_pass, fast_total);
+    }
 
     // Direct independent GGML ground-truth vector check on GPU for MXFP4 (32 elems) & GGML_NVFP4 (64 elems)
     // using unit basis vectors e_k so a shared CPU+GPU indexing error can never cancel out!

@@ -4,10 +4,10 @@
   <strong>English</strong> &nbsp;|&nbsp; <a href="MODELS.ko.md">한국어</a> &nbsp;|&nbsp; <a href="MODELS.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <a href="MODELS.ja.md">日本語</a>
 </p>
 
-Complete catalog of all **147** pre-quantized checkpoints hosted under [**`karwin7664`**](https://huggingface.co/karwin7664) (**141** live + **6** uploading), mapped directly to [`src/arch/execution_tier.h`](../src/arch/execution_tier.h) across [**CUDAXceed**](https://github.com/wjsghk7664/CUDAXceed) and all **10** specialized architecture forks.
+Complete catalog of all **147** pre-quantized checkpoints hosted under [**`karwin7664`**](https://huggingface.co/karwin7664) (**142** live + **5** uploading), mapped directly to [`src/arch/execution_tier.h`](../src/arch/execution_tier.h) across [**CUDAXceed**](https://github.com/wjsghk7664/CUDAXceed) and all **10** specialized architecture forks.
 
 > [!NOTE]
-> **In-Progress Uploads (`6` checkpoints)**: Checkpoints marked `⏳ Uploading` are currently being quantized/uploaded and are displayed in backticks (non-clickable) to avoid 404 links. Re-running `python scripts/sync_hf_catalog.py --fetch-live --sync-github` automatically switches them to clickable live links as soon as publication completes.
+> **In-Progress Uploads (`5` checkpoints)**: Checkpoints marked `⏳ Uploading` are currently being quantized/uploaded and are displayed in backticks (non-clickable) to avoid 404 links. Re-running `python scripts/sync_hf_catalog.py --fetch-live --sync-github` automatically switches them to clickable live links as soon as publication completes.
 
 > [!NOTE]
 > **Quantization Scope (`v1.0.0` → `v1.1`)**: All live checkpoints below ship in verified `v1.0.0` formats (`VTQ 1.0`, `FITQ 1.0`, `FITQ-128`, `NVFP4`, `MXFP4`, `NL3`/`NL4`, `Q8_0`, standard GGUF). Dedicated **`FITQ 2.0`** support is scheduled for the upcoming **`v1.1`** release.
@@ -18,7 +18,7 @@ Complete catalog of all **147** pre-quantized checkpoints hosted under [**`karwi
 
 | # | Model Family | Scope | Checkpoints | Formats |
 | ---: | :--- | :--- | :--- | :--- |
-| 1 | [**NemoChonk-Flash-422B**](#1-nemochonk-flash-422b) | `MoE` | **6** (`4` live · `2` uploading) | `VTQ 1.0`, `FITQ 1.0`, `MXFP4` |
+| 1 | [**NemoChonk-Flash-422B**](#1-nemochonk-flash-422b) | `MoE` | **6** (`5` live · `1` uploading) | `VTQ 1.0`, `FITQ 1.0`, `MXFP4` |
 | 2 | [**Hy4.1-flash (220B)**](#2-hy41-flash-220b) | `MoE` | **8** (`4` live · `4` uploading) | `Shared`, `VTQ 1.0` |
 | 3 | [**DeepSeek-V4.1-Flash-1214**](#3-deepseek-v41-flash-1214) | `MoE` | **8** (`8` live) | `Shared`, `VTQ 1.0`, `FITQ 1.0`, `Engram` |
 | 4 | [**NemoChonk-Nano-95B**](#4-nemochonk-nano-95b) | `MoE` | **18** (`18` live) | `VTQ 1.0`, `FITQ 1.0`, `MXFP4` |
@@ -26,7 +26,7 @@ Complete catalog of all **147** pre-quantized checkpoints hosted under [**`karwi
 | 6 | [**Qwen4-35B-A3B**](#6-qwen4-35b-a3b) | `MoE` | **25** (`25` live) | `VTQ`, `FITQ`, `Q8_0`, `DFlash2/DMTP` |
 | 7 | [**Gemma-4-26B-A4B (MoE)**](#7-gemma-4-26b-a4b-moe) | `MoE` | **5** (`5` live) | `FITQ 1.0` |
 | 8 | [**Universal Dense & VLM**](#8-universal-dense--vlm) | `Dense/VLM` | **48** (`48` live) | `VTQ 1.0`, `FITQ 1.0`, `NVFP4`, `NVFP4+VTQ` |
-| — | **Total** | `MoE + Dense` | **147** (`141` live · `6` uploading) | `VTQ 1.0`, `FITQ 1.0`, `FITQ-128`, `NVFP4`, `MXFP4`, `GGUF` |
+| — | **Total** | `MoE + Dense` | **147** (`142` live · `5` uploading) | `VTQ 1.0`, `FITQ 1.0`, `FITQ-128`, `NVFP4`, `MXFP4`, `GGUF` |
 
 ---
 
@@ -34,12 +34,12 @@ Complete catalog of all **147** pre-quantized checkpoints hosted under [**`karwi
 
 | Repository | Target GPU Architecture | Scope | Compatible Checkpoints | Primary Checkpoints |
 | :--- | :--- | :--- | :--- | ---: |
-| [**CUDAXceed**](https://github.com/wjsghk7664/CUDAXceed) | All NVIDIA GPUs (Volta..Blackwell + Pascal) (`sm_61..sm_121a`) | `MoE + Dense` | **147** (`141` live · `6` uploading) | `147` |
-| [**VoltaXceed**](https://github.com/wjsghk7664/VoltaXceed) | Volta (V100 / Titan V) (`sm_70`) | `MoE + Dense` | **131** (`125` live · `6` uploading) | `91` |
-| [**TuringXceed**](https://github.com/wjsghk7664/TuringXceed) | Turing (Quadro RTX 6000/8000 / 2080 Ti / T4) (`sm_75`) | `MoE + Dense` | **131** (`125` live · `6` uploading) | `52` |
-| [**AmpereXceed**](https://github.com/wjsghk7664/AmpereXceed) | Ampere (A100 / CMP 170HX / RTX 30) (`sm_80/86`) | `MoE + Dense` | **131** (`125` live · `6` uploading) | `58` |
-| [**AdaXceed**](https://github.com/wjsghk7664/AdaXceed) | Ada Lovelace (RTX 40 / L40S / RTX 6000 Ada) (`sm_89`) | `MoE + Dense` | **147** (`141` live · `6` uploading) | `22` |
-| [**BlackwellXceed**](https://github.com/wjsghk7664/BlackwellXceed) | Blackwell (B200 / RTX PRO 6000 / RTX 50 / DGX Spark) (`sm_100a/120a/121a`) | `MoE + Dense` | **147** (`141` live · `6` uploading) | `20` |
+| [**CUDAXceed**](https://github.com/wjsghk7664/CUDAXceed) | All NVIDIA GPUs (Volta..Blackwell + Pascal) (`sm_61..sm_121a`) | `MoE + Dense` | **147** (`142` live · `5` uploading) | `147` |
+| [**VoltaXceed**](https://github.com/wjsghk7664/VoltaXceed) | Volta (V100 / Titan V) (`sm_70`) | `MoE + Dense` | **131** (`126` live · `5` uploading) | `91` |
+| [**TuringXceed**](https://github.com/wjsghk7664/TuringXceed) | Turing (Quadro RTX 6000/8000 / 2080 Ti / T4) (`sm_75`) | `MoE + Dense` | **131** (`126` live · `5` uploading) | `52` |
+| [**AmpereXceed**](https://github.com/wjsghk7664/AmpereXceed) | Ampere (A100 / CMP 170HX / RTX 30) (`sm_80/86`) | `MoE + Dense` | **131** (`126` live · `5` uploading) | `58` |
+| [**AdaXceed**](https://github.com/wjsghk7664/AdaXceed) | Ada Lovelace (RTX 40 / L40S / RTX 6000 Ada) (`sm_89`) | `MoE + Dense` | **147** (`142` live · `5` uploading) | `22` |
+| [**BlackwellXceed**](https://github.com/wjsghk7664/BlackwellXceed) | Blackwell (B200 / RTX PRO 6000 / RTX 50 / DGX Spark) (`sm_100a/120a/121a`) | `MoE + Dense` | **147** (`142` live · `5` uploading) | `20` |
 | [**VoltaXceed-Dense**](https://github.com/wjsghk7664/VoltaXceed-Dense) | Volta (V100 / Titan V) (`sm_70`) | `Dense/VLM` | **32** (`32` live) | `32` |
 | [**TuringXceed-Dense**](https://github.com/wjsghk7664/TuringXceed-Dense) | Turing (Quadro RTX 6000/8000 / 2080 Ti / T4) (`sm_75`) | `Dense/VLM` | **32** (`32` live) | `0` |
 | [**AmpereXceed-Dense**](https://github.com/wjsghk7664/AmpereXceed-Dense) | Ampere (A100 / CMP 170HX / RTX 30) (`sm_80/86`) | `Dense/VLM` | **32** (`32` live) | `20` |
@@ -53,15 +53,15 @@ Complete catalog of all **147** pre-quantized checkpoints hosted under [**`karwi
 <a id="1-nemochonk-flash-422b"></a>
 ## 1. NemoChonk-Flash-422B
 
-Mistral 5 Latent MoE (`mistral5`, 422B pruned / ragged `ffn_exp_ff` — Standard & Uncensored across `VTQ`, `FITQ`, `MXFP4`) — **6** (`4` live · `2` uploading).
+Mistral 5 Latent MoE (`mistral5`, 422B pruned / ragged `ffn_exp_ff` — Standard & Uncensored across `VTQ`, `FITQ`, `MXFP4`) — **6** (`5` live · `1` uploading).
 
 | Hugging Face Repository (`karwin7664`) | Variant | Format | Size (GiB) | Primary & Compatible Xceed Engines |
 | :--- | :--- | :--- | ---: | :--- |
 | [AX-NemoChonk-Flash-422B-Pruned-FITQ](https://huggingface.co/karwin7664/AX-NemoChonk-Flash-422B-Pruned-FITQ) | Standard | `FITQ 1.0 (.fitq)` | `139.95 GiB` | ⭐ `CUDAXceed`, `AmpereXceed`, `VoltaXceed`, `TuringXceed` · ✅ `AdaXceed`, `BlackwellXceed` |
 | [BX-NemoChonk-Flash-422B-Pruned-MXFP4](https://huggingface.co/karwin7664/BX-NemoChonk-Flash-422B-Pruned-MXFP4) | Standard | `MXFP4 MoE + Q8_0 Dense (GGUF)` | `193.24 GiB` | ⭐ `CUDAXceed`, `BlackwellXceed` · ✅ `AdaXceed`, `AmpereXceed`, `TuringXceed`, `VoltaXceed` |
 | [VX-NemoChonk-Flash-422B-VTQ-mixed-160g](https://huggingface.co/karwin7664/VX-NemoChonk-Flash-422B-VTQ-mixed-160g) | Standard | `VTQ 1.0 (GGUF)` | `140.69 GiB` | ⭐ `CUDAXceed`, `VoltaXceed` · ✅ `TuringXceed`, `AmpereXceed`, `AdaXceed`, `BlackwellXceed` |
+| [AX-NemoChonk-Flash-422B-Uncensored-Pruned-FITQ](https://huggingface.co/karwin7664/AX-NemoChonk-Flash-422B-Uncensored-Pruned-FITQ) | Uncensored | `FITQ 1.0 (.fitq)` | `160.36 GiB` | ⭐ `CUDAXceed`, `AmpereXceed`, `VoltaXceed`, `TuringXceed` · ✅ `AdaXceed`, `BlackwellXceed` |
 | [VX-NemoChonk-Flash-422B-Uncensored-VTQ-mixed-160g](https://huggingface.co/karwin7664/VX-NemoChonk-Flash-422B-Uncensored-VTQ-mixed-160g) | Uncensored | `VTQ 1.0 (GGUF)` | `154.26 GiB` | ⭐ `CUDAXceed`, `VoltaXceed` · ✅ `TuringXceed`, `AmpereXceed`, `AdaXceed`, `BlackwellXceed` |
-| `karwin7664/AX-NemoChonk-Flash-422B-Uncensored-Pruned-FITQ` (⏳ Uploading) | Uncensored | `FITQ 1.0 (.fitq)` | ⏳ Uploading | ⭐ `CUDAXceed`, `AmpereXceed`, `VoltaXceed`, `TuringXceed` · ✅ `AdaXceed`, `BlackwellXceed` |
 | `karwin7664/BX-NemoChonk-Flash-422B-Uncensored-Pruned-MXFP4` (⏳ Uploading) | Uncensored | `MXFP4 MoE + Q8_0 Dense (GGUF)` | ⏳ Uploading | ⭐ `CUDAXceed`, `BlackwellXceed` · ✅ `AdaXceed`, `AmpereXceed`, `TuringXceed`, `VoltaXceed` |
 
 ---

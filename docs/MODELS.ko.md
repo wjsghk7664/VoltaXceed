@@ -4,10 +4,10 @@
   <a href="MODELS.md">English</a> &nbsp;|&nbsp; <strong>한국어</strong> &nbsp;|&nbsp; <a href="MODELS.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <a href="MODELS.ja.md">日本語</a>
 </p>
 
-Hugging Face [**`karwin7664`**](https://huggingface.co/karwin7664)에 호스팅된 전체 **147**종 사전 양자화 체크포인트(**141**종 라이브 + **6**종 업로드 중) 통합 카탈로그입니다. 모든 엔진 호환성은 [`src/arch/execution_tier.h`](../src/arch/execution_tier.h)를 기준으로 [**CUDAXceed**](https://github.com/wjsghk7664/CUDAXceed) 및 **10개** 아키텍처 특화 포크에 직접 매핑됩니다.
+Hugging Face [**`karwin7664`**](https://huggingface.co/karwin7664)에 호스팅된 전체 **147**종 사전 양자화 체크포인트(**142**종 라이브 + **5**종 업로드 중) 통합 카탈로그입니다. 모든 엔진 호환성은 [`src/arch/execution_tier.h`](../src/arch/execution_tier.h)를 기준으로 [**CUDAXceed**](https://github.com/wjsghk7664/CUDAXceed) 및 **10개** 아키텍처 특화 포크에 직접 매핑됩니다.
 
 > [!NOTE]
-> **업로드 진행 중 (`6`종)**: `⏳ 업로드 중`으로 표시된 체크포인트는 현재 양자화·업로드 진행 중이며 404 링크를 방지하기 위해 백틱(비클릭)으로 표기합니다. 게시 완료 후 `python scripts/sync_hf_catalog.py --fetch-live --sync-github`를 재실행하면 자동으로 라이브 링크로 전환됩니다.
+> **업로드 진행 중 (`5`종)**: `⏳ 업로드 중`으로 표시된 체크포인트는 현재 양자화·업로드 진행 중이며 404 링크를 방지하기 위해 백틱(비클릭)으로 표기합니다. 게시 완료 후 `python scripts/sync_hf_catalog.py --fetch-live --sync-github`를 재실행하면 자동으로 라이브 링크로 전환됩니다.
 
 > [!NOTE]
 > **양자화 포맷 범위 (`v1.0.0` → `v1.1`)**: 아래 모든 라이브 체크포인트는 검증된 `v1.0.0` 포맷(`VTQ 1.0`, `FITQ 1.0`, `FITQ-128`, `NVFP4`, `MXFP4`, `NL3`/`NL4`, `Q8_0`, 표준 GGUF)으로 제공됩니다. 전용 **`FITQ 2.0`** 지원은 차기 **`v1.1`** 릴리즈에 예정되어 있습니다.
@@ -18,7 +18,7 @@ Hugging Face [**`karwin7664`**](https://huggingface.co/karwin7664)에 호스팅�
 
 | # | 모델 패밀리 | 범위 | 체크포인트 | 포맷 |
 | ---: | :--- | :--- | :--- | :--- |
-| 1 | [**NemoChonk-Flash-422B**](#1-nemochonk-flash-422b) | `MoE` | **6** (`4` 라이브 · `2` 업로드 중) | `VTQ 1.0`, `FITQ 1.0`, `MXFP4` |
+| 1 | [**NemoChonk-Flash-422B**](#1-nemochonk-flash-422b) | `MoE` | **6** (`5` 라이브 · `1` 업로드 중) | `VTQ 1.0`, `FITQ 1.0`, `MXFP4` |
 | 2 | [**Hy4.1-flash (220B)**](#2-hy41-flash-220b) | `MoE` | **8** (`4` 라이브 · `4` 업로드 중) | `Shared`, `VTQ 1.0` |
 | 3 | [**DeepSeek-V4.1-Flash-1214**](#3-deepseek-v41-flash-1214) | `MoE` | **8** (`8` 라이브) | `Shared`, `VTQ 1.0`, `FITQ 1.0`, `Engram` |
 | 4 | [**NemoChonk-Nano-95B**](#4-nemochonk-nano-95b) | `MoE` | **18** (`18` 라이브) | `VTQ 1.0`, `FITQ 1.0`, `MXFP4` |
@@ -26,7 +26,7 @@ Hugging Face [**`karwin7664`**](https://huggingface.co/karwin7664)에 호스팅�
 | 6 | [**Qwen4-35B-A3B**](#6-qwen4-35b-a3b) | `MoE` | **25** (`25` 라이브) | `VTQ`, `FITQ`, `Q8_0`, `DFlash2/DMTP` |
 | 7 | [**Gemma-4-26B-A4B (MoE)**](#7-gemma-4-26b-a4b-moe) | `MoE` | **5** (`5` 라이브) | `FITQ 1.0` |
 | 8 | [**범용 Dense & VLM**](#8-universal-dense--vlm) | `Dense/VLM` | **48** (`48` 라이브) | `VTQ 1.0`, `FITQ 1.0`, `NVFP4`, `NVFP4+VTQ` |
-| — | **합계** | `MoE + Dense` | **147** (`141` 라이브 · `6` 업로드 중) | `VTQ 1.0`, `FITQ 1.0`, `FITQ-128`, `NVFP4`, `MXFP4`, `GGUF` |
+| — | **합계** | `MoE + Dense` | **147** (`142` 라이브 · `5` 업로드 중) | `VTQ 1.0`, `FITQ 1.0`, `FITQ-128`, `NVFP4`, `MXFP4`, `GGUF` |
 
 ---
 
@@ -34,12 +34,12 @@ Hugging Face [**`karwin7664`**](https://huggingface.co/karwin7664)에 호스팅�
 
 | 저장소 | 대상 GPU 아키텍처 | 범위 | 호환 체크포인트 | 주력 체크포인트 |
 | :--- | :--- | :--- | :--- | ---: |
-| [**CUDAXceed**](https://github.com/wjsghk7664/CUDAXceed) | All NVIDIA GPUs (Volta..Blackwell + Pascal) (`sm_61..sm_121a`) | `MoE + Dense` | **147** (`141` 라이브 · `6` 업로드 중) | `147` |
-| [**VoltaXceed**](https://github.com/wjsghk7664/VoltaXceed) | Volta (V100 / Titan V) (`sm_70`) | `MoE + Dense` | **131** (`125` 라이브 · `6` 업로드 중) | `91` |
-| [**TuringXceed**](https://github.com/wjsghk7664/TuringXceed) | Turing (Quadro RTX 6000/8000 / 2080 Ti / T4) (`sm_75`) | `MoE + Dense` | **131** (`125` 라이브 · `6` 업로드 중) | `52` |
-| [**AmpereXceed**](https://github.com/wjsghk7664/AmpereXceed) | Ampere (A100 / CMP 170HX / RTX 30) (`sm_80/86`) | `MoE + Dense` | **131** (`125` 라이브 · `6` 업로드 중) | `58` |
-| [**AdaXceed**](https://github.com/wjsghk7664/AdaXceed) | Ada Lovelace (RTX 40 / L40S / RTX 6000 Ada) (`sm_89`) | `MoE + Dense` | **147** (`141` 라이브 · `6` 업로드 중) | `22` |
-| [**BlackwellXceed**](https://github.com/wjsghk7664/BlackwellXceed) | Blackwell (B200 / RTX PRO 6000 / RTX 50 / DGX Spark) (`sm_100a/120a/121a`) | `MoE + Dense` | **147** (`141` 라이브 · `6` 업로드 중) | `20` |
+| [**CUDAXceed**](https://github.com/wjsghk7664/CUDAXceed) | All NVIDIA GPUs (Volta..Blackwell + Pascal) (`sm_61..sm_121a`) | `MoE + Dense` | **147** (`142` 라이브 · `5` 업로드 중) | `147` |
+| [**VoltaXceed**](https://github.com/wjsghk7664/VoltaXceed) | Volta (V100 / Titan V) (`sm_70`) | `MoE + Dense` | **131** (`126` 라이브 · `5` 업로드 중) | `91` |
+| [**TuringXceed**](https://github.com/wjsghk7664/TuringXceed) | Turing (Quadro RTX 6000/8000 / 2080 Ti / T4) (`sm_75`) | `MoE + Dense` | **131** (`126` 라이브 · `5` 업로드 중) | `52` |
+| [**AmpereXceed**](https://github.com/wjsghk7664/AmpereXceed) | Ampere (A100 / CMP 170HX / RTX 30) (`sm_80/86`) | `MoE + Dense` | **131** (`126` 라이브 · `5` 업로드 중) | `58` |
+| [**AdaXceed**](https://github.com/wjsghk7664/AdaXceed) | Ada Lovelace (RTX 40 / L40S / RTX 6000 Ada) (`sm_89`) | `MoE + Dense` | **147** (`142` 라이브 · `5` 업로드 중) | `22` |
+| [**BlackwellXceed**](https://github.com/wjsghk7664/BlackwellXceed) | Blackwell (B200 / RTX PRO 6000 / RTX 50 / DGX Spark) (`sm_100a/120a/121a`) | `MoE + Dense` | **147** (`142` 라이브 · `5` 업로드 중) | `20` |
 | [**VoltaXceed-Dense**](https://github.com/wjsghk7664/VoltaXceed-Dense) | Volta (V100 / Titan V) (`sm_70`) | `Dense/VLM` | **32** (`32` 라이브) | `32` |
 | [**TuringXceed-Dense**](https://github.com/wjsghk7664/TuringXceed-Dense) | Turing (Quadro RTX 6000/8000 / 2080 Ti / T4) (`sm_75`) | `Dense/VLM` | **32** (`32` 라이브) | `0` |
 | [**AmpereXceed-Dense**](https://github.com/wjsghk7664/AmpereXceed-Dense) | Ampere (A100 / CMP 170HX / RTX 30) (`sm_80/86`) | `Dense/VLM` | **32** (`32` 라이브) | `20` |
@@ -53,15 +53,15 @@ Hugging Face [**`karwin7664`**](https://huggingface.co/karwin7664)에 호스팅�
 <a id="1-nemochonk-flash-422b"></a>
 ## 1. NemoChonk-Flash-422B
 
-Mistral 5 Latent MoE (`mistral5`, 422B 프루닝 / 가변 `ffn_exp_ff` — Standard 및 Uncensored, `VTQ`·`FITQ`·`MXFP4`) — **6** (`4` 라이브 · `2` 업로드 중).
+Mistral 5 Latent MoE (`mistral5`, 422B 프루닝 / 가변 `ffn_exp_ff` — Standard 및 Uncensored, `VTQ`·`FITQ`·`MXFP4`) — **6** (`5` 라이브 · `1` 업로드 중).
 
 | Hugging Face 저장소 (`karwin7664`) | 유형 | 포맷 | 크기 (GiB) | 주력 및 호환 Xceed 엔진 |
 | :--- | :--- | :--- | ---: | :--- |
 | [AX-NemoChonk-Flash-422B-Pruned-FITQ](https://huggingface.co/karwin7664/AX-NemoChonk-Flash-422B-Pruned-FITQ) | 표준 (Standard) | `FITQ 1.0 (.fitq)` | `139.95 GiB` | ⭐ `CUDAXceed`, `AmpereXceed`, `VoltaXceed`, `TuringXceed` · ✅ `AdaXceed`, `BlackwellXceed` |
 | [BX-NemoChonk-Flash-422B-Pruned-MXFP4](https://huggingface.co/karwin7664/BX-NemoChonk-Flash-422B-Pruned-MXFP4) | 표준 (Standard) | `MXFP4 MoE + Q8_0 Dense (GGUF)` | `193.24 GiB` | ⭐ `CUDAXceed`, `BlackwellXceed` · ✅ `AdaXceed`, `AmpereXceed`, `TuringXceed`, `VoltaXceed` |
 | [VX-NemoChonk-Flash-422B-VTQ-mixed-160g](https://huggingface.co/karwin7664/VX-NemoChonk-Flash-422B-VTQ-mixed-160g) | 표준 (Standard) | `VTQ 1.0 (GGUF)` | `140.69 GiB` | ⭐ `CUDAXceed`, `VoltaXceed` · ✅ `TuringXceed`, `AmpereXceed`, `AdaXceed`, `BlackwellXceed` |
+| [AX-NemoChonk-Flash-422B-Uncensored-Pruned-FITQ](https://huggingface.co/karwin7664/AX-NemoChonk-Flash-422B-Uncensored-Pruned-FITQ) | Uncensored | `FITQ 1.0 (.fitq)` | `160.36 GiB` | ⭐ `CUDAXceed`, `AmpereXceed`, `VoltaXceed`, `TuringXceed` · ✅ `AdaXceed`, `BlackwellXceed` |
 | [VX-NemoChonk-Flash-422B-Uncensored-VTQ-mixed-160g](https://huggingface.co/karwin7664/VX-NemoChonk-Flash-422B-Uncensored-VTQ-mixed-160g) | Uncensored | `VTQ 1.0 (GGUF)` | `154.26 GiB` | ⭐ `CUDAXceed`, `VoltaXceed` · ✅ `TuringXceed`, `AmpereXceed`, `AdaXceed`, `BlackwellXceed` |
-| `karwin7664/AX-NemoChonk-Flash-422B-Uncensored-Pruned-FITQ` (⏳ 업로드 중) | Uncensored | `FITQ 1.0 (.fitq)` | ⏳ 업로드 중 | ⭐ `CUDAXceed`, `AmpereXceed`, `VoltaXceed`, `TuringXceed` · ✅ `AdaXceed`, `BlackwellXceed` |
 | `karwin7664/BX-NemoChonk-Flash-422B-Uncensored-Pruned-MXFP4` (⏳ 업로드 중) | Uncensored | `MXFP4 MoE + Q8_0 Dense (GGUF)` | ⏳ 업로드 중 | ⭐ `CUDAXceed`, `BlackwellXceed` · ✅ `AdaXceed`, `AmpereXceed`, `TuringXceed`, `VoltaXceed` |
 
 ---

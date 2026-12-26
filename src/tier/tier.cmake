@@ -11,7 +11,7 @@ target_sources(vxhost PRIVATE
 target_sources(vxhost PRIVATE
   ${CMAKE_CURRENT_LIST_DIR}/state_image_io.cpp
   ${CMAKE_CURRENT_LIST_DIR}/slot_state_store.cpp)
-if(VX_CUDA)
+if(VX_CUDA AND NOT VX_MULTICALL)
   # vx-tier: SSD rate, pinned register limit, page-cache residency, request state between tiers (src/tier/vx_tier_main.cpp)
   add_executable(vx-tier ${CMAKE_CURRENT_LIST_DIR}/vx_tier_main.cpp)
   target_compile_definitions(vx-tier PRIVATE VX_HAVE_CUDA=1)

@@ -217,6 +217,8 @@ Scheduler::Scheduler(Backend& b, const SchedConfig& c) : b_(b), c_(c) {
     lora_json_ = "{\"adapters\":[]}";
     lora_adapters_.clear();
   }
+  st_.kv_total_pages = b_.kv_total_pages();
+  st_.kv_free_pages = b_.kv_free_pages();
   th_ = std::thread([this] { loop(); });
 }
 
@@ -536,6 +538,15 @@ SchedStats Scheduler::stats() const {
     out.radix_nodes += ps.radix_nodes;
     out.radix_l2_nodes += ps.radix_l2_nodes;
     out.radix_l3_nodes += ps.radix_l3_nodes;
+    if (ps.kv_total_pages > 0 && ps.kv_free_pages >= 0) {
+      if (out.kv_total_pages < 0 || out.kv_free_pages < 0) {
+        out.kv_total_pages = ps.kv_total_pages;
+        out.kv_free_pages = ps.kv_free_pages;
+      } else {
+        out.kv_total_pages += ps.kv_total_pages;
+        out.kv_free_pages += ps.kv_free_pages;
+      }
+    }
     for (size_t b = 0; b < SchedStats::kTtftBuckets; ++b) out.ttft_bucket[b] += ps.ttft_bucket[b];
     out.ttft_sum_s += ps.ttft_sum_s;
     out.ttft_count += ps.ttft_count;
@@ -1070,6 +1081,8 @@ void Scheduler::loop() {
       queue_.clear();
       idle_since = Clock::now();
       const int rx_held = radix_checkpoint_count();
+      const int kv_tot_now = b_.kv_total_pages();
+      const int kv_free_now = b_.kv_free_pages();
       {
         std::lock_guard lk(stat_mu_);
         st_.queued = 0;
@@ -1077,6 +1090,8 @@ void Scheduler::loop() {
         st_.parked = st_.snapshots_held = 0;
         for (const auto& e : cache_) (e.slot >= 0 ? st_.parked : st_.snapshots_held)++;
         st_.radix_nodes = rx_held;
+        st_.kv_total_pages = kv_tot_now;
+        st_.kv_free_pages = kv_free_now;
         {
           std::lock_guard rlk(radix_mu_);
           st_.radix_l2_nodes = radix_l2_count_;
@@ -1184,6 +1199,8 @@ void Scheduler::loop() {
       worked = true;
     }
     const int rx_held = radix_checkpoint_count();
+    const int kv_tot_now = b_.kv_total_pages();
+    const int kv_free_now = b_.kv_free_pages();
     const bool sleeping_now = b_.sleeping();
     uint64_t n_pf = 0;
     for (const auto& r : active_) {
@@ -1206,6 +1223,8 @@ void Scheduler::loop() {
       st_.parked = st_.snapshots_held = 0;
       for (const auto& e : cache_) (e.slot >= 0 ? st_.parked : st_.snapshots_held)++;
       st_.radix_nodes = rx_held;
+      st_.kv_total_pages = kv_tot_now;
+      st_.kv_free_pages = kv_free_now;
       {
         std::lock_guard rlk(radix_mu_);
         st_.radix_l2_nodes = radix_l2_count_;

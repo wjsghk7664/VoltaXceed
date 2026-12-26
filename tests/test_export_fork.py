@@ -54,7 +54,7 @@ def main() -> int:
             dst = out_root / repo_name
             assert dst.is_dir(), f"Missing dense export dir: {dst}"
             cm_txt = (dst / "CMakeLists.txt").read_text(encoding="utf-8")
-            assert f"project({proj_name} VERSION 1.0.0" in cm_txt
+            assert f"project({proj_name} VERSION 1.0.1" in cm_txt
             assert f"add_executable({bin_name} " in cm_txt
             assert f"option({pfx}_CUDA " in cm_txt
             assert pack_def in cm_txt
@@ -73,6 +73,7 @@ def main() -> int:
             assert (dst / "src" / "engine" / "pp_engine.cu").is_file()
             assert (dst / "src" / "arch" / "arch_pack_dense_stub.cpp").is_file()
             assert (dst / ".github" / "workflows" / "ci.yml").is_file()
+            assert (dst / ".github" / "workflows" / "release.yml").is_file()
             assert (dst / ".github" / "FUNDING.yml").is_file()
             assert (dst / "tools" / "fitq128" / "convert_hf_dflash_fitq.py").is_file()
             assert (dst / "tools" / "vtq128" / "convert_hf_dense_vtq.py").is_file()
@@ -127,7 +128,8 @@ def main() -> int:
             assert (dst / "THIRD_PARTY_NOTICES.md").is_file()
             prof = (dst / "fork" / "profile.cmake").read_text(encoding="utf-8")
             assert f'CX_BRAND_NAME "{brand_name}"' in prof
-            assert 'CX_FORK_VERSION "1.0.0"' in prof
+            assert 'CX_FORK_VERSION "1.0.1"' in prof
+            assert (dst / ".github" / "workflows" / "release.yml").is_file()
             ci_txt = (dst / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
             assert f"share/{slug}/" in ci_txt
             assert f"licenses/{slug}/" in ci_txt

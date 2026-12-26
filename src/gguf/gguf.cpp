@@ -369,25 +369,33 @@ ModelFiles ModelFiles::open(const fs::path& path) {
     return mf;
   }
 
-  static const std::regex split(R"((.*)-(\d{5})-of-(\d{5})\.gguf)");
+  static const std::regex split(R"((.*)-(\d{4,6})-of-(\d{4,6})(\.gguf))", std::regex::icase);
   std::smatch m;
   const auto u8name = path.filename().u8string();
   const std::string name(reinterpret_cast<const char*>(u8name.data()), u8name.size());
   std::vector<fs::path> files;
-  if (std::regex_match(name, m, split)) {
+  if (std::regex_match(name, m, split) && m[2].length() == m[3].length()) {
+    const int width = static_cast<int>(m[3].str().size());
     const int count = std::stoi(m[3].str());
-    if (count <= 0) fail("invalid GGUF shard count {} in {}", count, name);
+    const std::string ext = m[4].str();
+    if (count <= 0 || count > 999999) fail("invalid GGUF shard count {} in {}", count, name);
     for (int k = 1; k <= count; ++k) {
-      char tail[32];
-      std::snprintf(tail, sizeof tail, "-%05d-of-%05d.gguf", k, count);
-      const std::string shard_u8 = m[1].str() + tail;
+      char tail[48];
+      std::snprintf(tail, sizeof tail, "-%0*d-of-%0*d", width, k, width, count);
+      const std::string shard_u8 = m[1].str() + tail + ext;
       files.push_back(path.parent_path() / fs::path(std::u8string(reinterpret_cast<const char8_t*>(shard_u8.data()), shard_u8.size())));
     }
   } else {
     files.push_back(path);
   }
   for (size_t k = 0; k < files.size(); ++k) {
-    if (!fs::exists(files[k])) fail("missing shard {}", platform::path_to_utf8(files[k]));
+    if (!fs::exists(files[k])) {
+      if (files.size() > 1) {
+        fail("missing shard {}/{} ({}) — ensure all {} shards are downloaded in the same directory",
+             k + 1, files.size(), platform::path_to_utf8(files[k]), files.size());
+      }
+      fail("missing GGUF file {}", platform::path_to_utf8(files[k]));
+    }
     mf.shards_.push_back(read_shard(files[k], static_cast<int>(k)));
   }
   for (size_t s = 0; s < mf.shards_.size(); ++s)

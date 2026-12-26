@@ -45,6 +45,7 @@
 #include "kern/gpu_dense_ops.cuh"
 #include "kern/gpu_fitq1.cuh"
 #include "kern/gpu_tp2_collective.cuh"
+#include "multi/peer_link_policy.h"
 #include "platform/platform.h"
 #include "probe/probe.h"
 
@@ -2869,15 +2870,19 @@ class Fitq1Tp2Backend final : public EngineBackend {
       return;
     }
 
-    int can01 = 0, can10 = 0;
-    const cudaError_t e01 = cudaDeviceCanAccessPeer(&can01, ranks_[0].dev, ranks_[1].dev);
-    const cudaError_t e10 = cudaDeviceCanAccessPeer(&can10, ranks_[1].dev, ranks_[0].dev);
-    if (e01 != cudaSuccess || e10 != cudaSuccess || !can01 || !can10) {
-      (void)cudaGetLastError();
-      if (cfg_.tp_link_mode == plan::TpLinkMode::P2P) {
-        vx::fail("Fitq1Tp2Backend: --tp-link p2p requested, but cudaDeviceCanAccessPeer({},{}) = ({},{})",
-                 ranks_[0].dev, ranks_[1].dev, can01, can10);
+    const bool force_p2p = (cfg_.tp_link_mode == plan::TpLinkMode::P2P ||
+                            cfg_.tp_link_mode == plan::TpLinkMode::PcieP2P);
+    const auto link_dec = vx::multi::probe_live_pair_link(
+        ranks_[0].dev, ranks_[1].dev, /*p2p_force_on=*/force_p2p, /*p2p_force_off=*/false);
+    if (!link_dec.allow_bar1_p2p) {
+      if (force_p2p) {
+        vx::fail("Fitq1Tp2Backend: --tp-link {} requested for GPUs ({},{}), but unsafe/unsupported ({})",
+                 (cfg_.tp_link_mode == plan::TpLinkMode::PcieP2P) ? "pcie" : "p2p",
+                 ranks_[0].dev, ranks_[1].dev, link_dec.reason);
       }
+      std::fprintf(stderr,
+                   "[TP2] GPUs (%d,%d): %s -> using %s\n",
+                   ranks_[0].dev, ranks_[1].dev, link_dec.reason, link_label_.c_str());
       return;
     }
 

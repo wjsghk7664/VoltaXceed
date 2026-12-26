@@ -1014,6 +1014,28 @@ bool is_vision_filename(std::string_view fname) {
           lo.find("vision-proj") != std::string::npos);
 }
 
+bool is_vision_gguf_file(const fs::path& p, std::string_view fname) {
+  if (is_vision_filename(fname)) return true;
+  if (!ends_with_ci(fname, ".gguf")) return false;
+  try {
+    const auto sh = vx::gguf::read_shard(p, 0);
+    for (const auto& [kk, vv] : sh.kv) {
+      if (kk == "general.architecture" && vv.type == vx::gguf::ValueType::STRING) {
+        const std::string al = to_lower_ascii(vv.s);
+        if (al == "clip" || al.ends_with("_vision") || al.ends_with("-vision") ||
+            al.find("mmproj") != std::string::npos) {
+          return true;
+        }
+      }
+      if (kk == "clip.projector_type" || kk == "clip.has_vision_encoder") {
+        return true;
+      }
+    }
+  } catch (const std::exception&) {
+  }
+  return false;
+}
+
 bool is_drafter_filename(std::string_view fname) {
   const std::string lo = to_lower_ascii(fname);
   if (ends_with_ci(lo, ".vxd")) return true;
@@ -1344,7 +1366,7 @@ bool dir_has_non_ds41_models(const fs::path& dir,
     if (!ent.is_regular_file(ec)) continue;
     const std::string fn = vx::platform::path_to_utf8(ent.path().filename());
     if (ds41_claimed_files && ds41_claimed_files->count(fn)) continue;
-    if (is_vision_filename(fn) || is_drafter_filename(fn) || is_ds41_aux_gguf_filename(fn)) continue;
+    if (is_vision_gguf_file(ent.path(), fn) || is_drafter_filename(fn) || is_ds41_aux_gguf_filename(fn)) continue;
     if (ends_with_ci(fn, ".fitq")) return true;
     if (ends_with_ci(fn, ".gguf") && !is_lora_filename_or_header(ent.path(), fn) && !is_ds41_core_gguf_file(ent.path())) {
       return true;
@@ -1731,9 +1753,9 @@ Ds41DirEval evaluate_ds41_dir(const fs::path& dir,
       // added to `owned` here! They enter `owned` ONLY via verified manifest attribution OR confirmed
       // unambiguous selection by `resolve_aux_roles_independent(..., CoreFormatKind::Vxds)` below!
     } else if (ends_with_ci(lo, ".gguf")) {
-      if (is_vision_filename(fn) || is_drafter_filename(fn) || is_ds41_aux_gguf_filename(fn)) continue;
+      if (is_drafter_filename(fn) || is_ds41_aux_gguf_filename(fn)) continue;
       const fs::path fp = dir / vx::platform::utf8_path(fn);
-      if (is_lora_filename_or_header(fp, fn)) continue;
+      if (is_vision_gguf_file(fp, fn) || is_lora_filename_or_header(fp, fn)) continue;
       const GgufSplitMetaPeek meta = peek_gguf_split_meta(fp);
       const bool is_ds41_arch = (meta.arch.rfind("deepseek_v41", 0) == 0);
       const bool is_manifest_ref = (manifest_direct_refs_lower.count(lo) > 0);
@@ -1868,7 +1890,7 @@ Ds41DirEval evaluate_ds41_dir(const fs::path& dir,
     // its manifest-dir blocked reservation!
     for (const auto& eref : existing_subpath_manifest_refs) {
       if (!ends_with_ci(eref.leaf_name, ".gguf")) continue;
-      if (is_vision_filename(eref.leaf_name) || is_drafter_filename(eref.leaf_name) ||
+      if (is_vision_gguf_file(eref.full_path, eref.leaf_name) || is_drafter_filename(eref.leaf_name) ||
           is_ds41_aux_gguf_filename(eref.leaf_name) || is_lora_filename_or_header(eref.full_path, eref.leaf_name)) {
         continue;
       }
@@ -2222,7 +2244,7 @@ void attach_siblings(const fs::path& dir,
     if (p == main_model) continue;
     const std::string fname = vx::platform::path_to_utf8(p.filename());
     if (fs::is_regular_file(p, ec)) {
-      if (!no_vision && is_vision_filename(fname)) {
+      if (!no_vision && is_vision_gguf_file(p, fname)) {
         saw_external_vision_candidate = true;
         if (out.vision_path.empty() &&
             is_vision_compatible_with_main(main_model, main_arch, p, main_model_count_in_dir)) {
@@ -2369,7 +2391,7 @@ std::vector<ScannedServeEntry> scan_runnable_entries_in_dir(const fs::path& dir,
     if (enforce_canon_root && !is_strictly_inside_canonical_root(e.path(), *enforce_canon_root)) continue;
     const std::string fname = vx::platform::path_to_utf8(e.path().filename());
     if (ds41_skip_files.count(fname)) continue;
-    if (is_vision_filename(fname) || is_drafter_filename(fname) || is_ds41_aux_gguf_filename(fname)) continue;
+    if (is_vision_gguf_file(e.path(), fname) || is_drafter_filename(fname) || is_ds41_aux_gguf_filename(fname)) continue;
     if (ends_with_ci(fname, ".fitq")) {
       single_files.push_back(e.path());
     } else if (ends_with_ci(fname, ".gguf")) {

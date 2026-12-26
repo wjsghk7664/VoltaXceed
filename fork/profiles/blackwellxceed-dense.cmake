@@ -1,7 +1,7 @@
 # BlackwellXceed-Dense fork profile (NVIDIA Blackwell sm_120a / sm_121a · Lightweight Dense/VLM only)
 set(CX_BRAND_NAME "BlackwellXceed-Dense")
 set(CX_BRAND_SLUG "blackwellxceed-dense")
-set(CX_FORK_VERSION "1.0.0")
+set(CX_FORK_VERSION "1.0.1")
 set(CX_COMPAT_BIN_ALIAS "bxd")
 set(CX_ARCH_PACKS "blackwell;ampere;portable" CACHE STRING "Active architecture packs")
 set(CX_MODEL_SCOPE "dense" CACHE STRING "Model scope")

@@ -5,16 +5,18 @@
 #include <string_view>
 #include <vector>
 
+#include "cli/multicall.h"
 #include "platform/platform.h"
 #include "serve/cli.h"
 
-#if defined(VX_SERVE_GPU)
+#if defined(VX_SERVE_GPU) || defined(VX_HAVE_CUDA)
 namespace vx::serve {
 const GpuHooks* gpu_hooks();  // gpu_backend.cpp
 }
 #endif
 
-int main(int argc, char** argv) {
+namespace vx::cli {
+int vx_serve_main(int argc, char** argv) {
   const auto utf8_cli = vx::platform::init_cli_utf8(argc, argv);
   if (argc < 2) {
     vx::serve::usage();
@@ -25,7 +27,7 @@ int main(int argc, char** argv) {
     vx::serve::usage();
     return 0;
   }
-#if defined(VX_SERVE_GPU)
+#if defined(VX_SERVE_GPU) || defined(VX_HAVE_CUDA)
   const vx::serve::GpuHooks* gpu = vx::serve::gpu_hooks();
 #else
   const vx::serve::GpuHooks* gpu = nullptr;
@@ -37,3 +39,10 @@ int main(int argc, char** argv) {
   }
   return rc;
 }
+}  // namespace vx::cli
+
+#if !defined(VX_MULTICALL_EMBED)
+int main(int argc, char** argv) {
+  return vx::cli::vx_serve_main(argc, argv);
+}
+#endif

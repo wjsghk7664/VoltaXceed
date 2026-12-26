@@ -108,6 +108,10 @@ footer{background:var(--panel);border-top:1px solid var(--border);padding:10px 1
 #promptBox.dragover{border-color:var(--acc);box-shadow:0 0 0 2px rgba(56,189,248,.25)}
 .banner{background:rgba(245,158,11,.15);border-bottom:1px solid var(--warn);color:var(--warn);padding:7px 16px;font-size:12.5px;display:none;text-align:center}
 .banner.show{display:block}
+.banner.err-bar{background:rgba(239,68,68,.14);border-bottom-color:var(--err);color:var(--err);align-items:center;justify-content:center;gap:10px;flex-wrap:wrap}
+.banner.err-bar.show{display:flex}
+.banner.auth-bar{background:rgba(56,189,248,.14);border-bottom-color:var(--acc);color:var(--txt);align-items:center;justify-content:center;gap:8px;flex-wrap:wrap}
+.banner.auth-bar.show{display:flex}
 .mobile-only{display:none}
 @media(max-width:860px){
   .mobile-only{display:inline-flex}
@@ -146,6 +150,8 @@ footer{background:var(--panel);border-top:1px solid var(--border);padding:10px 1
       </div>
     </header>
     <div class="banner" id="loadBanner"></div>
+    <div class="banner auth-bar" id="authBanner"><span id="authPromptTxt">API key required</span><input id="authKeyInput" type="password" placeholder="API key"/><button id="authKeyApplyBtn">Apply</button></div>
+    <div class="banner err-bar" id="uiErrorBanner"><span id="uiErrorTxt"></span><button class="msg-act" id="uiErrorCloseBtn">&times;</button></div>
     <div class="banner" id="storageWarnBanner"></div>
     <div class="banner" id="recoveredDraftBanner"></div>
     <div class="body-wrap">
@@ -866,20 +872,33 @@ function composerHasDraftOrReads(){
   reconcileDirectPendingImages();
   return Boolean(promptEl.value || pendingSlots.length);
 }
-function showImageReadErrorBanner(){
-  const b = $("loadBanner");
-  if (!b) return;
-  b.textContent = lang === "ko"
-    ? "이미지 읽기에 실패한 첨부가 있습니다. 실패한 첨부를 제거(×)한 뒤 다시 전송하세요."
-    : "One or more image attachments failed to read. Remove failed attachments (×) before sending.";
-  b.dataset.imgErr = "1";
+function showUiErrorBanner(msg, tag = ""){
+  const b = $("uiErrorBanner"), txt = $("uiErrorTxt");
+  if (!b || !txt) return;
+  txt.textContent = String(msg || "");
+  if (tag) b.dataset.errTag = tag;
+  else delete b.dataset.errTag;
   b.classList.add("show");
 }
+function clearUiErrorBanner(tag = ""){
+  const b = $("uiErrorBanner"), txt = $("uiErrorTxt");
+  if (!b) return;
+  if (tag && b.dataset.errTag !== tag) return;
+  delete b.dataset.errTag;
+  if (txt) txt.textContent = "";
+  b.classList.remove("show");
+}
+function showImageReadErrorBanner(){
+  const msg = loc3(
+    "One or more image attachments failed to read. Remove failed attachments (×) before sending.",
+    "이미지 읽기에 실패한 첨부가 있습니다. 실패한 첨부를 제거(×)한 뒤 다시 전송하세요.",
+    "部分图片附件读取失败，请先移除失败附件(×)后再发送。"
+  );
+  showUiErrorBanner(msg, "imgErr");
+}
 function clearImageReadErrorBannerIfClean(){
-  const b = $("loadBanner");
-  if (b && b.dataset.imgErr === "1" && !pendingSlots.some(s => s && s.status === "error")){
-    delete b.dataset.imgErr;
-    b.classList.remove("show");
+  if (!pendingSlots.some(s => s && s.status === "error")){
+    clearUiErrorBanner("imgErr");
   }
 }
 function displaceStoredDraft(chatId, reason = "displaced"){
@@ -927,8 +946,7 @@ function showEditConflictBanner(isDeleted = false){
     : (lang === "ko"
         ? "다른 대화의 편집 초안이 남아 있습니다 — 초안은 유지됩니다. 원래 대화로 돌아가거나 편집 취소를 누르세요."
         : "Draft belongs to another chat edit — preserved. Switch back or click Cancel before sending here.");
-  const b = $("loadBanner");
-  if (b){ b.textContent = msg; b.classList.add("show"); }
+  showUiErrorBanner(msg, "editConflict");
   let eb = $("editBanner");
   if (!eb && promptEl && promptEl.parentNode){
     eb = document.createElement("div");
@@ -1095,6 +1113,7 @@ function applyI18n(){
     else showEditMode(editingState.chatId, editingState.msgId, editingState.baseRev, editingState.displayIdx, editingState.origText, editingState.baseDiskRev, editingState.knownMsgIds);
   }
   updateStorageWarningBanner();
+  updateAuthBannerText();
   renderRecoveredDraftBanner();
   renderImageStrip();
   renderChat();
@@ -1188,12 +1207,38 @@ function renderMarkdown(src){
   return { html: out, blocks };
 }
 
+function copyTextToClipboard(text){
+  const str = String(text ?? "");
+  const fallbackCopy = () => {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = str;
+      ta.setAttribute("readonly", "");
+      ta.style.cssText = "position:fixed;left:-9999px;top:-9999px;opacity:0;";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      ta.setSelectionRange(0, str.length);
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      return Boolean(ok);
+    } catch {
+      return false;
+    }
+  };
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function" && window.isSecureContext !== false){
+    return navigator.clipboard.writeText(str).then(() => true, () => fallbackCopy());
+  }
+  return Promise.resolve(fallbackCopy());
+}
+
 function wireCopyButtons(container, blocks){
   container.querySelectorAll(".copy-code").forEach(btn => {
     btn.onclick = () => {
       const b = blocks[Number(btn.dataset.idx)];
       if (!b) return;
-      navigator.clipboard?.writeText(b.code).then(() => {
+      copyTextToClipboard(b.code).then(ok => {
+        if (!ok) return;
         btn.textContent = t("copied");
         setTimeout(() => btn.textContent = t("copy"), 1200);
       });
@@ -1279,7 +1324,8 @@ function buildMsgNode(msg, idx){
   cpBtn.className = "msg-act";
   cpBtn.textContent = t("copy");
   cpBtn.onclick = () => {
-    navigator.clipboard?.writeText(msg.text || "").then(() => {
+    copyTextToClipboard(msg.text || "").then(ok => {
+      if (!ok) return;
       cpBtn.textContent = t("copied");
       setTimeout(() => cpBtn.textContent = t("copy"), 1200);
     });
@@ -1501,7 +1547,53 @@ function authHeaders(){
 }
 )HTML";
 
-    static constexpr std::string_view kPart4 = R"HTML(async function pollStatus(){
+    static constexpr std::string_view kPart4 = R"HTML(const API_KEY_STORAGE = "cx_api_key";
+function updateAuthBannerText(){
+  const pt = $("authPromptTxt"), btn = $("authKeyApplyBtn");
+  if (pt) pt.textContent = loc3("API key required — enter server API key:", "API 키가 필요합니다 — 서버 API 키를 입력하세요:", "需要 API 密钥 — 请输入服务器 API 密钥：");
+  if (btn) btn.textContent = loc3("Apply", "적용", "应用");
+}
+function showAuthBanner(show){
+  const b = $("authBanner");
+  if (!b) return;
+  updateAuthBannerText();
+  if (show) b.classList.add("show");
+  else b.classList.remove("show");
+}
+function loadSavedApiKey(){
+  try {
+    const saved = sessionStorage.getItem(API_KEY_STORAGE) || "";
+    if ($("apiKey")) $("apiKey").value = saved;
+    if ($("authKeyInput")) $("authKeyInput").value = saved;
+  } catch {}
+}
+function setApiKeyValue(val, repoll = true){
+  const k = String(val || "").trim();
+  if ($("apiKey") && $("apiKey").value !== k) $("apiKey").value = k;
+  if ($("authKeyInput") && $("authKeyInput").value !== k) $("authKeyInput").value = k;
+  try {
+    if (k) sessionStorage.setItem(API_KEY_STORAGE, k);
+    else sessionStorage.removeItem(API_KEY_STORAGE);
+  } catch {}
+  if (repoll) pollStatus();
+}
+function mergeToolCallDelta(list, tc){
+  if (!tc || typeof tc !== "object") return;
+  const idx = (Number.isInteger(tc.index) && tc.index >= 0) ? tc.index : list.length;
+  while (list.length <= idx){
+    list.push({ id: "", type: "function", function: { name: "", arguments: "" } });
+  }
+  const cur = list[idx];
+  if (tc.id) cur.id = tc.id;
+  if (tc.type) cur.type = tc.type;
+  if (tc.function && typeof tc.function === "object"){
+    if (!cur.function) cur.function = { name: "", arguments: "" };
+    if (typeof tc.function.name === "string") cur.function.name += tc.function.name;
+    if (typeof tc.function.arguments === "string") cur.function.arguments += tc.function.arguments;
+  }
+}
+
+async function pollStatus(){
   try {
     const r = await fetch("/health");
     const d = await r.json();
@@ -1515,7 +1607,10 @@ function authHeaders(){
       banner.classList.add("show");
       try {
         const mr = await fetch("/v1/models", { headers: authHeaders() });
-        if (mr.ok){
+        if (mr.status === 401){
+          showAuthBanner(true);
+        } else if (mr.ok){
+          showAuthBanner(false);
           const md = await mr.json();
           const ms = $("modelSelect");
           const curVal = ms.value || d.model;
@@ -1544,9 +1639,12 @@ function authHeaders(){
       $("maxTok").value = String(cap);
     }
     $("attachBtn").style.display = d.vision ? "inline-flex" : "none";
+    let authNeeded = false;
     const ms = $("modelSelect");
     const mr = await fetch("/v1/models", { headers: authHeaders() });
-    if (mr.ok){
+    if (mr.status === 401){
+      authNeeded = true;
+    } else if (mr.ok){
       const md = await mr.json();
       const curVal = ms.value || d.model;
       ms.innerHTML = "";
@@ -1563,16 +1661,42 @@ function authHeaders(){
         opt.value = d.model; opt.textContent = d.model; ms.appendChild(opt);
       }
     }
+    let actSlots = Number.isFinite(d.active_slots) ? d.active_slots : 0;
+    let maxSlots = Number.isFinite(d.max_slots) && d.max_slots > 0 ? d.max_slots : 1;
+    let kvPct = Number.isFinite(d.kv_used_pct) ? Math.min(100, Math.max(0, Math.round(d.kv_used_pct))) : 0;
+    let hasSlotTelemetry = Number.isFinite(d.kv_used_pct) || Number.isFinite(d.max_slots);
     const sr = await fetch("/slots", { headers: authHeaders() });
-    if (sr.ok){
+    if (sr.status === 401){
+      authNeeded = true;
+    } else if (sr.ok){
       const sd = await sr.json();
-      const kp = sd.kv_pool || {};
-      const tot = kp.total_pages || 0;
-      const used = (kp.active_pinned_pages || 0) + (kp.cached_evictable_pages || 0);
-      const pct = tot > 0 ? Math.min(100, Math.round(used * 100 / tot)) : 0;
-      const act = (sd.telemetry && sd.telemetry.active_slots) || 0;
-      $("kvTxt").textContent = `S:${act}/${sd.max_slots||1} KV:${pct}%`;
-      $("kvFill").style.width = pct + "%";
+      if (Array.isArray(sd)){
+        actSlots = sd.filter(s => s && (s.is_processing || s.active || s.state === "decoding" || s.state === "prefilling")).length;
+        maxSlots = sd.length || maxSlots;
+        if (!Number.isFinite(d.kv_used_pct) && maxSlots > 0){
+          kvPct = Math.min(100, Math.round(actSlots * 100 / maxSlots));
+        }
+      } else if (sd && typeof sd === "object"){
+        const kp = sd.kv_pool || {};
+        const tot = kp.total_pages || 0;
+        const used = (kp.active_pinned_pages || 0) + (kp.cached_evictable_pages || 0);
+        if (tot > 0){
+          kvPct = Math.min(100, Math.round(used * 100 / tot));
+        } else if (Number.isFinite(sd.kv_used_pct)){
+          kvPct = Math.min(100, Math.max(0, Math.round(sd.kv_used_pct)));
+        }
+        if (sd.telemetry && Number.isFinite(sd.telemetry.active_slots)) actSlots = sd.telemetry.active_slots;
+        else if (Number.isFinite(sd.active_slots)) actSlots = sd.active_slots;
+        else if (Array.isArray(sd.slots)) actSlots = sd.slots.filter(s => s && (s.is_processing || s.active)).length;
+        if (Number.isFinite(sd.max_slots) && sd.max_slots > 0) maxSlots = sd.max_slots;
+        else if (Array.isArray(sd.slots) && sd.slots.length) maxSlots = sd.slots.length;
+      }
+      hasSlotTelemetry = true;
+    }
+    showAuthBanner(authNeeded);
+    if (hasSlotTelemetry){
+      $("kvTxt").textContent = `S:${actSlots}/${maxSlots} KV:${kvPct}%`;
+      $("kvFill").style.width = kvPct + "%";
     }
   } catch {
     $("statusPill").className = "pill err";
@@ -1704,6 +1828,7 @@ function authHeaders(){
         method: "POST", headers: authHeaders(),
         body: JSON.stringify({ model: chosenModel }), signal: myAbort.signal
       });
+      if (lr.status === 401) showAuthBanner(true);
       if (!lr.ok && lr.status !== 501){
         turnFailed = true;
         turnErrMsg = `HTTP ${lr.status}: ` + await lr.text();
@@ -1736,12 +1861,14 @@ function authHeaders(){
     const resp = await fetch("/v1/chat/completions", {
       method: "POST", headers: authHeaders(), body: JSON.stringify(reqBody), signal: myAbort.signal
     });
+    if (resp.status === 401) showAuthBanner(true);
     if (!resp.ok){
       turnFailed = true;
       turnErrMsg = `HTTP ${resp.status}: ` + await resp.text();
       if (!replaceMsgId){ aMsg.text = turnErrMsg; if (bodyEl && isViewingTurn()) bodyEl.textContent = aMsg.text; }
       return;
     }
+    clearUiErrorBanner("turnErr");
     const reader = resp.body.getReader();
     const dec = new TextDecoder();
     let buf = "", finalMeta = null, finalUsage = null, renderTick = 0;
@@ -1798,10 +1925,11 @@ function authHeaders(){
             if (now - renderTick > 45){ renderTick = now; paintMd(); }
           }
           if (delta.tool_calls && delta.tool_calls.length){
-            for (const tc of delta.tool_calls) aMsg.tool_calls.push(tc);
+            for (const tc of delta.tool_calls) mergeToolCallDelta(aMsg.tool_calls, tc);
           }
         }
-        if (ev.meta_info) finalMeta = ev.meta_info;
+        const evMeta = ev.meta_info || (ev.usage && ev.usage.vx);
+        if (evMeta) finalMeta = evMeta;
         if (ev.usage) finalUsage = ev.usage;
       }
     };
@@ -1818,9 +1946,18 @@ function authHeaders(){
     }
     if (buf.trim()) processFrame(buf.trim());
     paintMd();
-    if (finalMeta && finalUsage){
-      const cached = (finalUsage.prompt_tokens_details && finalUsage.prompt_tokens_details.cached_tokens) || 0;
-      aMsg.meta = { toks: finalMeta.decode_tok_per_s || 0, tau: finalMeta.spec_accept_length || 1, ttft: finalMeta.prefill_ms || 0, cached, prompt: finalUsage.prompt_tokens || 0 };
+    if (finalMeta || finalUsage){
+      const fm = finalMeta || {};
+      const fu = finalUsage || {};
+      const cached = (fu.prompt_tokens_details && fu.prompt_tokens_details.cached_tokens) || fm.reused_prefix_tokens || 0;
+      const compTok = Number(fu.completion_tokens || 0);
+      const wins = Number(fm.windows || 0);
+      const toks = Number(fm.decode_tok_per_s || fm.decode_tok_s || 0);
+      const tau = (Number.isFinite(fm.spec_accept_length) && fm.spec_accept_length > 0)
+        ? fm.spec_accept_length
+        : (wins > 0 && compTok > 0 ? Math.max(1, compTok / wins) : 1);
+      const ttft = Number(fm.prefill_ms || fm.ttft_ms || 0);
+      aMsg.meta = { toks, tau, ttft, cached, prompt: Number(fu.prompt_tokens || 0) };
     }
     if (myAbort.signal.aborted) turnAborted = true;
     // R5/R6 P0-1: Require strict final answer content (non-empty text or completed tool call) AND clean finish_reason
@@ -1884,8 +2021,7 @@ function authHeaders(){
       }
       renderSidebar(); renderChat();
       if (!turnOk && turnErrMsg){
-        $("loadBanner").textContent = turnErrMsg;
-        $("loadBanner").classList.add("show");
+        showUiErrorBanner(turnErrMsg, "turnErr");
       } else if (savedOk && !preStorageWarn){
         pollStatus();
       }
@@ -2095,10 +2231,11 @@ function authHeaders(){
         clearEditMode(false);
         restoreSubmittedDraft("edit_conflict");
         renderSidebar(); renderChat();
-        $("loadBanner").textContent = lang === "ko"
-          ? "편집 취소: 다른 탭에서 대화가 갱신되었습니다. 작성 중인 초안은 유지되었습니다."
-          : "Edit canceled: this chat changed in another tab. Your draft was preserved.";
-        $("loadBanner").classList.add("show");
+        showUiErrorBanner(loc3(
+          "Edit canceled: this chat changed in another tab. Your draft was preserved.",
+          "편집 취소: 다른 탭에서 대화가 갱신되었습니다. 작성 중인 초안은 유지되었습니다.",
+          "编辑已取消：此对话已在其他标签页更新，您的草稿已保留。"
+        ), "editConflict");
       } else if (commitRes && commitRes.reason === "deleted_edited"){
         if (editingState && editingState.chatId === targetChatId){
           reconcileDirectPendingImages();
@@ -2212,6 +2349,15 @@ $("modelSelect").onchange = async () => {
   } catch {}
 };
 
+$("uiErrorCloseBtn").onclick = () => clearUiErrorBanner();
+$("apiKey").addEventListener("change", () => setApiKeyValue($("apiKey").value, true));
+$("apiKey").addEventListener("input", () => setApiKeyValue($("apiKey").value, false));
+$("authKeyApplyBtn").onclick = () => setApiKeyValue($("authKeyInput").value, true);
+$("authKeyInput").addEventListener("keydown", e => {
+  if (e.key === "Enter"){ e.preventDefault(); setApiKeyValue($("authKeyInput").value, true); }
+});
+
+loadSavedApiKey();
 applyTheme();
 applyI18n();
 renderSidebar();

@@ -2,7 +2,7 @@
 # TuringXceed fork profile (NVIDIA Turing sm_75: Quadro RTX 8000 / RTX 2080 Ti / Tesla T4 · MoE + Dense)
 set(CX_BRAND_NAME "TuringXceed")
 set(CX_BRAND_SLUG "turingxceed")
-set(CX_FORK_VERSION "1.0.0")
+set(CX_FORK_VERSION "1.0.1")
 set(CX_ARCH_PACKS "turing;portable" CACHE STRING "Active architecture packs")
 set(CX_MODEL_SCOPE "all" CACHE STRING "Model scope")
 if(NOT DEFINED CX_CUDA_ARCH AND NOT DEFINED VX_CUDA_ARCH AND NOT DEFINED VX_CUDA_ARCHS AND NOT CX_NATIVE_ARCH AND NOT VX_NATIVE_ARCH)

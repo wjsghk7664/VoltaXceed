@@ -166,7 +166,7 @@ struct DevRestoreGuard {
 double now_s() { return static_cast<double>(platform::now_ns()) * 1e-9; }
 
 std::string read_file(const std::string& p) {
-  std::ifstream f(p);
+  std::ifstream f(platform::utf8_path(p));
   if (!f) fail("s7: cannot read {}", p);
   std::stringstream ss;
   ss << f.rdbuf();
@@ -308,7 +308,7 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
   }
   const auto tmp = std::filesystem::temp_directory_path() / std::format("vx-s7-{}", platform::now_ns());
   std::filesystem::create_directories(tmp);
-  tmp_dir_ = tmp.string();
+  tmp_dir_ = platform::path_to_utf8(tmp);
   const std::string pop_text = cfg_.base.popularity.empty() ? std::string() : read_file(cfg_.base.popularity);
   // Preserve the pre-load error for an unreadable q2_mask input, but keep its full-model contents and path.
   if (s3o.count("q2_mask")) (void)read_file(s3o.at("q2_mask"));
@@ -552,8 +552,9 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
     if (is_tp_rank) {
       sc.popularity.clear();
     } else if (!pop_text.empty()) {
-      const auto p = (tmp / std::format("popularity_stage{}.txt", k)).string();
-      std::ofstream pf(p, std::ios::trunc);
+      const auto fp = tmp / std::format("popularity_stage{}.txt", k);
+      const std::string p = platform::path_to_utf8(fp);
+      std::ofstream pf(fp, std::ios::trunc);
       pf << slice_layers(pop_text, s.layer_begin, s.layer_end);
       pf.flush();
       if (!pf.good()) fail("s7: failed to write {}", p);
@@ -594,8 +595,9 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
       // q2_mask is model-global: S3 checks the full canonical SHA before taking its own stage slice.
       // Unlike popularity and topk, neither q2_mask nor q2_sha256 is rewritten per stage.
       if (topk_it != s3o.end()) {
-        const auto p = (tmp / std::format("topk_stage{}.txt", k)).string();
-        std::ofstream f(p);
+        const auto fp = tmp / std::format("topk_stage{}.txt", k);
+        const std::string p = platform::path_to_utf8(fp);
+        std::ofstream f(fp);
         f << stage_topk[gi];
         f.close();
         if (!f) fail("s7: cannot write stage topk table {}", p);
@@ -607,7 +609,7 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
         if (tier_stats_path_.empty()) tier_stats_path_ = ts_it->second;
         const std::string st_ts = ts_it->second + ".stage" + std::to_string(k);
         std::error_code ec;
-        std::filesystem::remove(st_ts, ec);
+        std::filesystem::remove(platform::utf8_path(st_ts), ec);
         ts_it->second = st_ts;
         stage_tier_stats_files_.push_back(st_ts);
       }
@@ -768,33 +770,24 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
     tp_ptrs.reserve(static_cast<size_t>(end_idx - begin_idx));
     for (int k = begin_idx; k < end_idx; ++k) tp_ptrs.push_back(st_[static_cast<size_t>(k)].get());
     bool host = (cfg_.link == "host");
+    const bool force_p2p = (cfg_.link == "p2p");
     if (!host) {
       for (int a = begin_idx; a < end_idx && !host; ++a)
         for (int b = begin_idx; b < end_idx && !host; ++b) {
           const int da = cfg_.stages[static_cast<size_t>(a)].device;
           const int db = cfg_.stages[static_cast<size_t>(b)].device;
           if (da == db) continue;
-          int ok = 0;
-          VX_S7CK(cudaDeviceCanAccessPeer(&ok, da, db));
-          if (!ok) {
-            if (cfg_.link == "p2p") fail("s7: tp_ep device {} cannot access device {} directly (P2P)", da, db);
+          const auto dec = vx::multi::probe_live_pair_link(da, db, /*p2p_force_on=*/force_p2p, /*p2p_force_off=*/false);
+          if (!dec.allow_bar1_p2p) {
+            if (force_p2p) fail("s7: tp_ep device {} -> {} P2P rejected ({})", da, db, dec.reason);
             host = true;
             break;
-          }
-          if (cfg_.link == "auto") {
-            int native_atomic = 0;
-            if (cudaDeviceGetP2PAttribute(&native_atomic, cudaDevP2PAttrNativeAtomicSupported, da, db) != cudaSuccess ||
-                !native_atomic) {
-              (void)cudaGetLastError();
-              host = true;
-              break;
-            }
           }
           VX_S7CK(cudaSetDevice(da));
           const cudaError_t e = cudaDeviceEnablePeerAccess(db, 0);
           if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) {
             (void)cudaGetLastError();
-            if (cfg_.link == "p2p") fail("s7: tp_ep peer access {} -> {}: {}", da, db, cudaGetErrorString(e));
+            if (force_p2p) fail("s7: tp_ep peer access {} -> {}: {}", da, db, cudaGetErrorString(e));
             host = true;
             break;
           }
@@ -814,26 +807,19 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
   };
   auto link_pp_pair_idx = [&](size_t src_idx, size_t dst_idx) {
     const int a = cfg_.stages[src_idx].device, b = cfg_.stages[dst_idx].device;
-    bool host = false;
-    if (a != b) {
-      int ok = 0;
-      VX_S7CK(cudaDeviceCanAccessPeer(&ok, a, b));
-      if (cfg_.link == "p2p" && !ok) fail("s7: device {} cannot access device {} directly (P2P), and the link mode is p2p", a, b);
-      host = cfg_.link == "host" || !ok;
-      if (!host && cfg_.link == "auto") {
-        int native_atomic = 0;
-        if (cudaDeviceGetP2PAttribute(&native_atomic, cudaDevP2PAttrNativeAtomicSupported, a, b) != cudaSuccess ||
-            !native_atomic) {
-          (void)cudaGetLastError();
-          host = true;
-        }
-      }
-      if (!host) {
+    bool host = (cfg_.link == "host");
+    const bool force_p2p = (cfg_.link == "p2p");
+    if (a != b && !host) {
+      const auto dec = vx::multi::probe_live_pair_link(a, b, /*p2p_force_on=*/force_p2p, /*p2p_force_off=*/false);
+      if (!dec.allow_bar1_p2p) {
+        if (force_p2p) fail("s7: device {} -> {} P2P rejected ({}), and the link mode is p2p", a, b, dec.reason);
+        host = true;
+      } else {
         VX_S7CK(cudaSetDevice(a));
         const cudaError_t e = cudaDeviceEnablePeerAccess(b, 0);
         if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) {
           (void)cudaGetLastError();
-          if (cfg_.link == "p2p") fail("s7: peer access {} -> {}: {}", a, b, cudaGetErrorString(e));
+          if (force_p2p) fail("s7: peer access {} -> {}: {}", a, b, cudaGetErrorString(e));
           host = true;
         }
         if (e == cudaErrorPeerAccessAlreadyEnabled) (void)cudaGetLastError();
@@ -900,15 +886,15 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
     }
     for (const auto& sf : stage_tier_stats_files_) {
       std::error_code ec;
-      std::filesystem::remove(sf, ec);
+      std::filesystem::remove(platform::utf8_path(sf), ec);
     }
     for (const auto& f : tmp_files_) {
       std::error_code ec;
-      std::filesystem::remove(f, ec);
+      std::filesystem::remove(platform::utf8_path(f), ec);
     }
     if (!tmp_dir_.empty()) {
       std::error_code ec;
-      std::filesystem::remove_all(tmp_dir_, ec);
+      std::filesystem::remove_all(platform::utf8_path(tmp_dir_), ec);
       tmp_dir_.clear();
     }
     std::rethrow_exception(original);
@@ -952,17 +938,17 @@ MultiEngine::~MultiEngine() {
     bool any_stage_file = false;
     for (const auto& sf : stage_tier_stats_files_) {
       std::error_code ec;
-      if (std::filesystem::exists(sf, ec)) {
+      if (std::filesystem::exists(platform::utf8_path(sf), ec)) {
         any_stage_file = true;
         break;
       }
     }
     if (any_stage_file) {
-      std::ofstream out(tier_stats_path_, std::ios::trunc);
+      std::ofstream out(platform::utf8_path(tier_stats_path_), std::ios::trunc);
       if (out) {
         out << "# vx popularity: layer expert count\n";
         for (const auto& sf : stage_tier_stats_files_) {
-          std::ifstream in(sf);
+          std::ifstream in(platform::utf8_path(sf));
           if (!in) continue;
           std::string line;
           while (std::getline(in, line)) {
@@ -975,16 +961,16 @@ MultiEngine::~MultiEngine() {
     }
     for (const auto& sf : stage_tier_stats_files_) {
       std::error_code ec;
-      std::filesystem::remove(sf, ec);
+      std::filesystem::remove(platform::utf8_path(sf), ec);
     }
   }
   for (const auto& f : tmp_files_) {
     std::error_code ec;
-    std::filesystem::remove(f, ec);
+    std::filesystem::remove(platform::utf8_path(f), ec);
   }
   if (!tmp_dir_.empty()) {
     std::error_code ec;
-    std::filesystem::remove_all(tmp_dir_, ec);
+    std::filesystem::remove_all(platform::utf8_path(tmp_dir_), ec);
     tmp_dir_.clear();
   }
 }

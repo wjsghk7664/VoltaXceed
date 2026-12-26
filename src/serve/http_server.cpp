@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <format>
@@ -50,6 +52,92 @@ bool is_loopback(const std::string& host) {
 }
 
 namespace {
+int probe_bind_os_error(const std::string& bind_host, int port) {
+  struct addrinfo hints {};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  hints.ai_flags = AI_PASSIVE;
+  const std::string port_s = std::to_string(port);
+  struct addrinfo* res = nullptr;
+  const char* host_p = bind_host.empty() ? nullptr : bind_host.c_str();
+  if (::getaddrinfo(host_p, port_s.c_str(), &hints, &res) != 0 || !res) {
+#if defined(_WIN32)
+    return static_cast<int>(::WSAGetLastError());
+#else
+    return errno;
+#endif
+  }
+  int captured = 0;
+  for (struct addrinfo* ai = res; ai != nullptr; ai = ai->ai_next) {
+    socket_t s = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+    if (s == INVALID_SOCKET) {
+#if defined(_WIN32)
+      captured = static_cast<int>(::WSAGetLastError());
+#else
+      captured = errno;
+#endif
+      continue;
+    }
+    const int rc = ::bind(s, ai->ai_addr, static_cast<socklen_t>(ai->ai_addrlen));
+    if (rc != 0) {
+#if defined(_WIN32)
+      captured = static_cast<int>(::WSAGetLastError());
+      ::closesocket(s);
+#else
+      captured = errno;
+      ::close(s);
+#endif
+      break;
+    }
+#if defined(_WIN32)
+    ::closesocket(s);
+#else
+    ::close(s);
+#endif
+  }
+  ::freeaddrinfo(res);
+  return captured;
+}
+
+std::string format_bind_failure(const std::string& host, int port, int os_err) {
+  const std::string addr = port > 0 ? std::format("{}:{}", host, port) : host;
+  const int alt_port = (port > 0 && port < 65535) ? (port + 1) : 8081;
+#if defined(_WIN32)
+  if (os_err == WSAEADDRINUSE) {
+    return std::format("cannot bind {}: address already in use (another process is using port {}; try --port {})",
+                       addr, port, alt_port);
+  }
+  if (os_err == WSAEACCES) {
+    return std::format("cannot bind {}: permission denied (port may be reserved or excluded by OS; try --port {})",
+                       addr, (port > 0 && port < 1024) ? 8080 : alt_port);
+  }
+  if (os_err == WSAEADDRNOTAVAIL) {
+    return std::format("cannot bind {}: address not available on local interfaces (verify --host or use 127.0.0.1 / 0.0.0.0)",
+                       addr);
+  }
+  if (os_err != 0) {
+    return std::format("cannot bind {}: Winsock error {} (check --host and --port)", addr, os_err);
+  }
+#else
+  if (os_err == EADDRINUSE) {
+    return std::format("cannot bind {}: address already in use (another process is using port {}; try --port {})",
+                       addr, port, alt_port);
+  }
+  if (os_err == EACCES) {
+    return std::format("cannot bind {}: permission denied (privileged port or socket policy; try --port {})",
+                       addr, (port > 0 && port < 1024) ? 8080 : alt_port);
+  }
+  if (os_err == EADDRNOTAVAIL) {
+    return std::format("cannot bind {}: address not available on local interfaces (verify --host or use 127.0.0.1 / 0.0.0.0)",
+                       addr);
+  }
+  if (os_err != 0) {
+    return std::format("cannot bind {}: {} (errno={})", addr, std::strerror(os_err), os_err);
+  }
+#endif
+  return std::format("cannot bind {} (port may be in use; try --port {})", addr, alt_port);
+}
+
 bool valid_port_str(std::string_view p) {
   if (p.empty() || p.size() > 5) return false;
   unsigned val = 0;
@@ -550,7 +638,7 @@ struct HttpServer::Impl {
             "x-stainless-runtime, x-stainless-runtime-version, x-stainless-retry-count, x-stainless-timeout");
         res.set_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
       }
-      if (req.path == "/health") {
+      if (req.path == "/health" || req.path == "/v1/health") {
         if (req.method == "OPTIONS" && !c.cors_allow_origin.empty()) {
           res.status = 204;
           return httplib::Server::HandlerResponse::Handled;
@@ -617,18 +705,30 @@ struct HttpServer::Impl {
         res.status = 204;
         return httplib::Server::HandlerResponse::Handled;
       }
-      // Allow browser WebUI shell (GET /ui, GET /index.html, or GET / with Accept: text/html) to load before user enters API key.
+      // Allow browser WebUI shell (GET /ui, GET /index.html, or GET / with Accept: text/html)
+      // and Ollama version probe (GET /api/version, matching Dense parity) before authentication.
       const bool is_webui_shell = (req.method == "GET" || req.method == "HEAD") &&
                                   (req.path == "/ui" || req.path == "/index.html" ||
                                    (req.path == "/" && accepts_html(req)));
-      if (!c.api_key.empty() && !is_webui_shell) {
+      const bool is_version_probe = (req.method == "GET" || req.method == "HEAD") && req.path == "/api/version";
+      if (!c.api_key.empty() && !is_webui_shell && !is_version_probe) {
         const std::string h = req.get_header_value("Authorization");
         const std::string xk = req.get_header_value("x-api-key");
         const std::string want = "Bearer " + c.api_key;
         if (!same_key(h, want) && !same_key(xk, c.api_key)) {
           res.status = 401;
-          res.set_content(R"({"error":{"message":"invalid or missing API key","type":"invalid_request_error","param":null,"code":"invalid_api_key"}})",
-                          "application/json");
+          const bool is_anthropic_path =
+              (req.path == "/v1/messages" || req.path == "/v1/messages/count_tokens" ||
+               req.path.rfind("/v1/messages/", 0) == 0);
+          if (is_anthropic_path) {
+            res.set_content(
+                R"({"type":"error","error":{"type":"authentication_error","message":"invalid or missing API key"}})",
+                "application/json");
+          } else {
+            res.set_content(
+                R"({"error":{"message":"invalid or missing API key","type":"invalid_request_error","param":null,"code":"invalid_api_key"}})",
+                "application/json");
+          }
           return httplib::Server::HandlerResponse::Handled;
         }
       }
@@ -913,6 +1013,7 @@ struct HttpServer::Impl {
         return;
       }
       const std::string active_id = lease ? lease.api->model_id() : std::string();
+      const int active_ctx = lease ? lease.api->model_meta().context_length : 0;
       const int64_t now_ts = std::chrono::duration_cast<std::chrono::seconds>(
                                  std::chrono::system_clock::now().time_since_epoch()).count();
       nlohmann::ordered_json arr = nlohmann::ordered_json::array();
@@ -920,11 +1021,17 @@ struct HttpServer::Impl {
       for (const auto& entry : cat_copy) {
         const bool is_loaded = (!active_id.empty() && entry.id == active_id);
         if (is_loaded) saw_active = true;
-        arr.push_back({{"id", entry.id},
-                       {"object", "model"},
-                       {"created", now_ts},
-                       {"owned_by", "cudaxceed"},
-                       {"loaded", is_loaded}});
+        const int ctx_len = (is_loaded && active_ctx > 0) ? active_ctx : entry.meta.context_length;
+        nlohmann::ordered_json obj = {{"id", entry.id},
+                                      {"object", "model"},
+                                      {"created", now_ts},
+                                      {"owned_by", "cudaxceed"},
+                                      {"loaded", is_loaded}};
+        if (ctx_len > 0) {
+          obj["context_length"] = ctx_len;
+          obj["max_model_len"] = ctx_len;
+        }
+        arr.push_back(std::move(obj));
       }
       if (!active_id.empty() && !saw_active) {
         nlohmann::ordered_json active_obj = {{"id", active_id},
@@ -932,6 +1039,10 @@ struct HttpServer::Impl {
                                              {"created", now_ts},
                                              {"owned_by", "cudaxceed"},
                                              {"loaded", true}};
+        if (active_ctx > 0) {
+          active_obj["context_length"] = active_ctx;
+          active_obj["max_model_len"] = active_ctx;
+        }
         arr.insert(arr.begin(), std::move(active_obj));
       }
       nlohmann::ordered_json out = {{"object", "list"}, {"data", std::move(arr)}};
@@ -1033,6 +1144,10 @@ struct HttpServer::Impl {
                                       {"created", now_ts},
                                       {"owned_by", "cudaxceed"},
                                       {"loaded", false}};
+          if (entry.meta.context_length > 0) {
+            m["context_length"] = entry.meta.context_length;
+            m["max_model_len"] = entry.meta.context_length;
+          }
           reply(res, HttpReply{200, "application/json", m.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)});
           return;
         }
@@ -1063,7 +1178,7 @@ struct HttpServer::Impl {
       auto lease = acquire_api(/*allow_during_drain=*/false, nullptr, /*exempt_overload=*/true);
       reply(res, lease ? lease.api->metrics() : HttpReply{503, "text/plain", ""});
     });
-    svr.Get("/health", [this](const httplib::Request&, httplib::Response& res) {
+    auto handle_health = [this](const httplib::Request&, httplib::Response& res) {
       auto lease = acquire_api(/*allow_during_drain=*/false, nullptr, /*exempt_overload=*/true);
       if (lease) {
         reply(res, lease.api->health());
@@ -1091,7 +1206,9 @@ struct HttpServer::Impl {
       } else {
         reply(res, HttpReply{503, "application/json", R"({"status":"swapping"})"});
       }
-    });
+    };
+    svr.Get("/health", handle_health);
+    svr.Get("/v1/health", handle_health);
     svr.Post("/v1/cancel", [this](const httplib::Request& req, httplib::Response& res) {
       auto lease = acquire_api(/*allow_during_drain=*/true, nullptr, /*exempt_overload=*/true);
       reply(res, lease ? lease.api->cancel(req.body) : unavailable_reply(false));
@@ -1176,9 +1293,42 @@ struct HttpServer::Impl {
       }
       reply(res, has_cat ? HttpReply{200, "application/json", R"({"models":[]})"} : HttpReply{503, "application/json", "{}"});
     });
-    svr.Post("/api/show", [this](const httplib::Request&, httplib::Response& res) {
-      auto lease = acquire_api();
-      reply(res, lease ? ollama_show(lease.api->model_id(), lease.api->model_meta()) : HttpReply{503, "application/json", "{}"});
+    svr.Post("/api/show", [this](const httplib::Request& req, httplib::Response& res) {
+      std::string req_name;
+      if (!req.body.empty()) {
+        try {
+          check_json_nesting_depth(req.body, 32);
+          const auto j = nlohmann::json::parse(req.body);
+          if (j.is_object()) {
+            if (j.contains("model") && j["model"].is_string()) req_name = j["model"].get<std::string>();
+            else if (j.contains("name") && j["name"].is_string()) req_name = j["name"].get<std::string>();
+          }
+        } catch (const std::exception&) {
+        }
+      }
+      auto lease = acquire_api(/*allow_during_drain=*/false, nullptr, /*exempt_overload=*/true);
+      std::vector<HttpModelEntry> cat_copy;
+      {
+        std::lock_guard lk(state_mu);
+        cat_copy = catalog;
+      }
+      if (lease && (req_name.empty() || req_name == lease.api->model_id())) {
+        reply(res, ollama_show(lease.api->model_id(), lease.api->model_meta()));
+        return;
+      }
+      for (const auto& entry : cat_copy) {
+        if (req_name.empty() || entry.id == req_name) {
+          reply(res, ollama_show(entry.id, entry.meta));
+          return;
+        }
+      }
+      if (!req_name.empty()) {
+        const nlohmann::ordered_json err_obj = {{"error", "model '" + req_name + "' not found"}};
+        reply(res, HttpReply{404, "application/json",
+                             err_obj.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)});
+        return;
+      }
+      reply(res, HttpReply{503, "application/json", R"({"error":"model not loaded"})"});
     });
     svr.Post("/tokenize", [this](const httplib::Request& req, httplib::Response& res) {
       auto lease = acquire_api();
@@ -1225,8 +1375,9 @@ HttpServer::~HttpServer() { stop(); }
 
 void HttpServer::start() {
   Impl& m = *impl_;
-  if (!is_loopback(m.c.host) && m.c.api_key.empty())
-    fail("refusing to listen on {} without an API key (--api-key or VX_API_KEY): only localhost is open by default", m.c.host);
+  if (!is_loopback(m.c.host) && m.c.api_key.empty() && !m.c.allow_unauthenticated)
+    fail("refusing to listen on {} without an API key (--api-key <key>, VX_API_KEY, or explicit --allow-unauthenticated): only localhost is open by default",
+         m.c.host);
   for (unsigned char ch : m.c.cors_allow_origin) {
     if (ch < 0x20 || ch == 0x7f) fail("invalid control character in --cors-allow-origin");
   }
@@ -1266,9 +1417,25 @@ void HttpServer::start() {
   }
   if (m.c.port == 0) {
     m.bound = m.svr.bind_to_any_port(bind_host);
-    if (m.bound <= 0) fail("cannot bind {}", m.c.host);
+    if (m.bound <= 0) {
+#if defined(_WIN32)
+      int os_err = static_cast<int>(::WSAGetLastError());
+#else
+      int os_err = errno;
+#endif
+      if (os_err == 0) os_err = probe_bind_os_error(bind_host, 0);
+      fail("{}", format_bind_failure(m.c.host, 0, os_err));
+    }
   } else {
-    if (!m.svr.bind_to_port(bind_host, m.c.port)) fail("cannot bind {}:{} (in use?)", m.c.host, m.c.port);
+    if (!m.svr.bind_to_port(bind_host, m.c.port)) {
+#if defined(_WIN32)
+      int os_err = static_cast<int>(::WSAGetLastError());
+#else
+      int os_err = errno;
+#endif
+      if (os_err == 0) os_err = probe_bind_os_error(bind_host, m.c.port);
+      fail("{}", format_bind_failure(m.c.host, m.c.port, os_err));
+    }
     m.bound = m.c.port;
   }
   m.th = std::thread([&m] { m.svr.listen_after_bind(); });

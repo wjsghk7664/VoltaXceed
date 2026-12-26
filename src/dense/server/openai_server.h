@@ -19,9 +19,12 @@
 //         for 100% lossless speculative Byte-Trie constrained decoding.
 //   - Multi-family Chat Templates (Muse-Glimmer 1.5 with official `<atem:function_calls>` tools & multi-segment
 //     `to=self`/`to=commentary`/`to=<tool>`/`to=user`, Gemma 4, Gemma 2/3, Qwen ChatML, Llama 3).
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -143,7 +146,8 @@ bool should_use_muse_thinking_auto(const std::vector<ChatMessage>& messages,
 std::string format_chat_messages(model::Family family,
                                  const std::vector<ChatMessage>& messages,
                                  const ChatFormatOptions& opts,
-                                 MuseInitialChannel* out_muse_channel = nullptr);
+                                 MuseInitialChannel* out_muse_channel = nullptr,
+                                 bool* out_gemma4_in_thought = nullptr);
 
 // Convenience overload preserving the 4-argument call signature.
 std::string format_chat_messages(model::Family family,
@@ -196,12 +200,12 @@ class MuseOutputStreamParser {
                          bool parallel_tool_calls = true);
 
   void push_token(int32_t tok_id, MuseParsedChunk& out);
-  void finish(MuseParsedChunk& out);
+  void finish(MuseParsedChunk& out, bool drop_incomplete_utf8 = false);
 
  private:
   enum class Mode : uint8_t { Header, BodySelf, BodyUser, BodyTool, Discard };
 
-  void flush_segment_body(MuseParsedChunk& out);
+  void flush_segment_body(MuseParsedChunk& out, bool drop_incomplete_utf8 = false);
   void emit_user_text(std::string_view text, MuseParsedChunk& out, bool final_flush);
   void emit_parsed_tool_calls(std::vector<ToolCall>& parsed, MuseParsedChunk& out);
   void apply_header(std::string_view hdr);
@@ -267,7 +271,7 @@ class Gemma4OutputStreamParser {
 
   void push_token(int32_t tok_id, MuseParsedChunk& out);
   void push_text(std::string_view text, MuseParsedChunk& out);
-  void finish(MuseParsedChunk& out);
+  void finish(MuseParsedChunk& out, bool drop_incomplete_utf8 = false);
 
  private:
   enum class State : uint8_t { Content, ChannelName, Thought, ChannelOther, ToolCall, DiscardToolResp };
@@ -422,6 +426,98 @@ struct ModelCatalogInfo {
   bool loaded = false;
 };
 
+// Bounded per-request byte queue decoupling GPU scheduler token callbacks from blocking socket ::send().
+// Producer (GPU worker thread) NEVER blocks on network I/O: push() briefly locks and fails fast
+// (cancelling ONLY this request) if queued bytes exceed `max_queued_bytes` or the client disconnected.
+class BoundedStreamQueue {
+ public:
+  static constexpr size_t kDefaultMaxQueuedBytes = 4u * 1024u * 1024u;
+
+  enum class PopStatus : uint8_t { Chunk = 0, Timeout = 1, Closed = 2, Cancelled = 3 };
+
+  explicit BoundedStreamQueue(size_t max_queued_bytes = kDefaultMaxQueuedBytes)
+      : max_queued_bytes_(max_queued_bytes > 0 ? max_queued_bytes : kDefaultMaxQueuedBytes) {}
+
+  bool push(std::string chunk) {
+    if (chunk.empty()) return !cancelled_.load(std::memory_order_acquire);
+    std::lock_guard<std::mutex> lk(mu_);
+    if (closed_ || cancelled_.load(std::memory_order_relaxed)) return false;
+    if (queued_bytes_ + chunk.size() > max_queued_bytes_) {
+      overflowed_.store(true, std::memory_order_release);
+      cancelled_.store(true, std::memory_order_release);
+      cv_.notify_all();
+      return false;
+    }
+    queued_bytes_ += chunk.size();
+    chunks_.push_back(std::move(chunk));
+    cv_.notify_one();
+    return true;
+  }
+
+  void close() {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      closed_ = true;
+    }
+    cv_.notify_all();
+  }
+
+  void cancel() {
+    cancelled_.store(true, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      chunks_.clear();
+      queued_bytes_ = 0;
+    }
+    cv_.notify_all();
+  }
+
+  bool is_cancelled() const noexcept { return cancelled_.load(std::memory_order_acquire); }
+  bool overflowed() const noexcept { return overflowed_.load(std::memory_order_acquire); }
+  size_t queued_bytes() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return queued_bytes_;
+  }
+
+  PopStatus pop_wait_for(int timeout_ms, std::string& out) {
+    std::unique_lock<std::mutex> lk(mu_);
+    auto pred = [&]() {
+      return !chunks_.empty() || closed_ || cancelled_.load(std::memory_order_acquire);
+    };
+    if (!pred()) {
+      cv_.wait_for(lk, std::chrono::milliseconds(std::max(1, timeout_ms)), pred);
+    }
+    if (cancelled_.load(std::memory_order_acquire)) return PopStatus::Cancelled;
+    if (!chunks_.empty()) {
+      out = std::move(chunks_.front());
+      chunks_.pop_front();
+      queued_bytes_ -= out.size();
+      return PopStatus::Chunk;
+    }
+    if (closed_) return PopStatus::Closed;
+    return PopStatus::Timeout;
+  }
+
+  bool try_pop(std::string& out) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (cancelled_.load(std::memory_order_acquire) || chunks_.empty()) return false;
+    out = std::move(chunks_.front());
+    chunks_.pop_front();
+    queued_bytes_ -= out.size();
+    return true;
+  }
+
+ private:
+  size_t max_queued_bytes_ = kDefaultMaxQueuedBytes;
+  mutable std::mutex mu_;
+  std::condition_variable cv_;
+  std::deque<std::string> chunks_;
+  size_t queued_bytes_ = 0;
+  bool closed_ = false;
+  std::atomic<bool> cancelled_{false};
+  std::atomic<bool> overflowed_{false};
+};
+
 #if defined(AXD_HAVE_CUDA)
 
 class ResponseStateStore;
@@ -453,7 +549,10 @@ struct ServerConfig {
   float default_relax_r = 0.0f;        // Default 100% strict lossless serving
   float default_relax_r_prose = 0.0f;  // Default 100% strict lossless serving
   std::string api_key;
-  std::string cors_origin = "*";       // Configurable CORS Access-Control-Allow-Origin (empty/none = omit)
+  bool allow_unauthenticated = false;  // explicit opt-in to bind non-loopback host without --api-key
+  std::string cors_origin = "";        // opt-in CORS Access-Control-Allow-Origin (empty by default per SECURITY.md)
+  size_t max_http_body_bytes = 64u << 20;  // maximum HTTP request body size in bytes (default 64 MiB)
+  size_t max_pending_jobs = 0;         // 0 = auto max(64, max_slots * 4)
   std::string reasoning_replay = "auto";  // VoltaXceed-Dense#10: auto|all|last-turn|none
   bool allow_local_images = false;     // Security default: disable server-side local file reads unless opted in
   bool allow_remote_images = false;    // Security default: disable remote HTTP(S) image fetching unless opted in
@@ -520,7 +619,7 @@ class OpenAIServer {
   OpenAIServer(const OpenAIServer&) = delete;
   OpenAIServer& operator=(const OpenAIServer&) = delete;
 
-  // Early TCP bind so `/health` immediately serves `503 {"status":"loading"}` while weights load.
+    // Early TCP bind so `/health` immediately serves `503 {"status":"loading"}` while weights load.
   bool bind_listening_socket();
   void set_loading_state(bool loading, std::string pending_model = {}, std::string load_error = {});
   // Runs initial startup loading serialized under `swap_mu_` so Router Mode requests never overlap GPU load.
@@ -573,10 +672,13 @@ class OpenAIServer {
   std::string cors_headers_block() const;
   bool send_http_response_impl(uintptr_t sock_handle, int status_code, std::string_view status_text,
                                std::string_view content_type, std::string_view body,
-                               bool head_only, bool keep_alive) const;
+                               bool head_only, bool keep_alive,
+                               std::string_view extra_headers = "") const;
   bool send_json_error_impl(uintptr_t sock_handle, int status_code, std::string_view status_text,
                             std::string_view message, bool keep_alive,
-                            std::string_view err_type = "invalid_request_error") const;
+                            std::string_view err_type = "invalid_request_error",
+                            std::string_view err_code = "",
+                            std::string_view extra_headers = "") const;
 
   void handle_client(uintptr_t sock_handle);
   bool handle_chat_completions(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
@@ -588,6 +690,7 @@ class OpenAIServer {
   bool handle_openai_responses_delete(uintptr_t sock_handle, const std::string& resp_id, bool keep_alive);
   bool handle_ollama_chat(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
   bool handle_ollama_generate(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
+  bool handle_ollama_embed(uintptr_t sock_handle, const std::string& body_str, bool legacy_embeddings, bool keep_alive);
   bool handle_ollama_show(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
   bool handle_models_load(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
   bool handle_models_unload(uintptr_t sock_handle, bool keep_alive);
@@ -612,7 +715,11 @@ class OpenAIServer {
                           std::string& err_out,
                           const std::function<bool(const ToolCall&)>& on_tool_call = {},
                           int* http_status_out = nullptr,
-                          const PreparedCanonicalPrompt* preprepared = nullptr);
+                          const PreparedCanonicalPrompt* preprepared = nullptr,
+                          const std::function<void(int prompt_tokens, int reused_prefix_tokens)>& on_admit = {},
+                          const std::function<bool()>& on_idle_tick = {},
+                          std::string* err_code_out = nullptr,
+                          BoundedStreamQueue* stream_q = nullptr);
 
   ServerConfig cfg_;
   mutable std::shared_mutex runtime_mu_;

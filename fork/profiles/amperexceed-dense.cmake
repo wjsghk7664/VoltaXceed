@@ -1,7 +1,7 @@
 # AmpereXceed-Dense fork profile (NVIDIA Ampere sm_80 + sm_86 · Lightweight Dense/VLM only)
 set(CX_BRAND_NAME "AmpereXceed-Dense")
 set(CX_BRAND_SLUG "amperexceed-dense")
-set(CX_FORK_VERSION "1.0.0")
+set(CX_FORK_VERSION "1.0.1")
 set(CX_COMPAT_BIN_ALIAS "axd")
 set(CX_ARCH_PACKS "ampere;portable" CACHE STRING "Active architecture packs")
 set(CX_MODEL_SCOPE "dense" CACHE STRING "Model scope")

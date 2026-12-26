@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Pull AmpereXceed quantized models and DMTP drafters from Hugging Face.
+"""Pull CUDAXceed quantized models (GGUF, FITQ, VTQ, VXDS) and drafters from Hugging Face.
 
 Zero third-party dependencies (Python 3.8+ stdlib only). Supports curated presets
-(`vx pull --list`), arbitrary `owner/repo` Hugging Face repositories, parallel
-resumable downloads with atomic `.part` promotion, LFS OID & `SHA256SUMS.txt`
-SHA-256 verification, and strict credential/redirect/symlink hygiene.
+(`vx pull --list`), `hf:owner/repo[:quant]` / `owner/repo[:quant]` specs,
+`--file <glob>` and `--quant <tag>` filtering with automatic split-shard and
+companion discovery, parallel resumable downloads with atomic `.part` promotion,
+LFS OID & `SHA256SUMS.txt` SHA-256 verification, and strict credential/redirect/symlink hygiene.
 """
 import argparse
 import concurrent.futures
+import fnmatch
 import hashlib
 import http.client
 import json
@@ -22,15 +24,16 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 DEFAULT_BASE_URL = "https://huggingface.co"
 DEFAULT_REV = "main"
 
 PRESETS: Dict[str, Tuple[str, str]] = {
+    # --- Qwen4-35B-A3B (MoE) ---
     "qwen4-4.2bpw": (
         "karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw",
-        "Qwen4-35B-A3B KO-tuned FITQ 4.2bpw (recommended 12-40GB Ampere / multi-GPU)",
+        "Qwen4-35B-A3B KO-tuned FITQ 4.2bpw (recommended 12-40GB / multi-GPU)",
     ),
     "qwen4-4.5bpw": (
         "karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-4.5bpw",
@@ -38,7 +41,7 @@ PRESETS: Dict[str, Tuple[str, str]] = {
     ),
     "qwen4-5.1bpw": (
         "karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-5.1bpw",
-        "Qwen4-35B-A3B KO-tuned FITQ 5.1bpw (high precision 40-80GB A100 / multi-GPU)",
+        "Qwen4-35B-A3B KO-tuned FITQ 5.1bpw (high precision 40-80GB / multi-GPU)",
     ),
     "qwen4-3.4bpw": (
         "karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-3.4bpw",
@@ -48,9 +51,17 @@ PRESETS: Dict[str, Tuple[str, str]] = {
         "karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-2.2bpw",
         "Qwen4-35B-A3B KO-tuned FITQ 2.2bpw (fits single 16GB GPU or 8-12GB offload)",
     ),
+    "qwen4-uncensored-3.0bpw": (
+        "karwin7664/Qwen4-35B-A3B-Uncensored-FITQ-3.0bpw",
+        "Qwen4-35B-A3B Uncensored FITQ 3.0bpw (compact 16-24GB)",
+    ),
+    "qwen4-uncensored-4.5bpw": (
+        "karwin7664/Qwen4-35B-A3B-Uncensored-FITQ-4.5bpw",
+        "Qwen4-35B-A3B Uncensored FITQ 4.5bpw (balanced 24-32GB)",
+    ),
     "qwen4-vtq-5.1bpw": (
         "karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw",
-        "Qwen4-35B-A3B KO-tuned VTQ 5.1bpw (Volta Tensor Quant high precision)",
+        "Qwen4-35B-A3B KO-tuned VTQ 5.1bpw (Volta/Tensor Quant high precision)",
     ),
     "qwen4-vtq-4.5bpw": (
         "karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-4.5bpw",
@@ -58,7 +69,7 @@ PRESETS: Dict[str, Tuple[str, str]] = {
     ),
     "qwen4-vtq-4.2bpw": (
         "karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-4.2bpw",
-        "Qwen4-35B-A3B KO-tuned VTQ 4.2bpw (4-bit Volta Tensor Quant)",
+        "Qwen4-35B-A3B KO-tuned VTQ 4.2bpw (4-bit Tensor Quant)",
     ),
     "qwen4-vtq-3.7bpw": (
         "karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-3.7bpw",
@@ -76,6 +87,10 @@ PRESETS: Dict[str, Tuple[str, str]] = {
         "karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-2.2bpw",
         "Qwen4-35B-A3B KO-tuned VTQ 2.2bpw (fits single 16GB V100)",
     ),
+    "qwen4-uncensored-vtq": (
+        "karwin7664/VX-Qwen4-35B-A3B-Uncensored-VTQ-4.2bpw",
+        "Qwen4-35B-A3B Uncensored VTQ 4.2bpw",
+    ),
     "qwen4-q8": (
         "karwin7664/VX-Qwen4-35B-A3B-KO-Q8_0",
         "Qwen4-35B-A3B KO-tuned Q8_0 (reference precision)",
@@ -92,13 +107,14 @@ PRESETS: Dict[str, Tuple[str, str]] = {
         "karwin7664/Qwen4-35B-A3B-KO-DMTP-v4",
         "Qwen4-35B-A3B KO-tuned Block-8 DMTP-v4 speculative drafter (807 MB)",
     ),
+    # --- Qwen3.8-Flash-Next (122B MoE) ---
     "flash-3.4bpw": (
         "karwin7664/VX-P6-Uncensored-FITQ-3.4bpw",
-        "Qwen3.8-Flash-Next FITQ 3.4bpw (recommended 64GB CMP 170HX / 3x24GB)",
+        "Qwen3.8-Flash-Next FITQ 3.4bpw (recommended 64GB / 3x24GB)",
     ),
     "flash-4.2bpw": (
         "karwin7664/VX-P6-Uncensored-FITQ-4.2bpw",
-        "Qwen3.8-Flash-Next FITQ 4.2bpw (80GB A100 / CMP 170HX flagship)",
+        "Qwen3.8-Flash-Next FITQ 4.2bpw (80GB / 64GB flagship)",
     ),
     "flash-4.5bpw": (
         "karwin7664/VX-P6-Uncensored-FITQ-4.5bpw",
@@ -152,21 +168,348 @@ PRESETS: Dict[str, Tuple[str, str]] = {
         "karwin7664/vx-p6-ko-dmtp",
         "Qwen3.8-Flash-Next Block-8 T1-conditioned DMTP drafter (1.23 GB)",
     ),
+    # --- Gemma 4 26B-A4B (MoE) ---
+    "gemma4-26b-fitq-3.25bpw": (
+        "karwin7664/gemma-4-26B-A4B-FITQ-3.25bpw",
+        "Gemma 4 26B-A4B FITQ 3.25bpw (compact 12-16GB VRAM)",
+    ),
+    "gemma4-26b-fitq-4.5bpw": (
+        "karwin7664/gemma-4-26B-A4B-it-FITQ-4.5bpw",
+        "Gemma 4 26B-A4B-it FITQ 4.5bpw (high precision 16-24GB VRAM)",
+    ),
+    "gemma4-26b-uncensored-3.25bpw": (
+        "karwin7664/gemma-4-26B-A4B-it-uncensored-FITQ-3.25bpw",
+        "Gemma 4 26B-A4B-it Uncensored FITQ 3.25bpw",
+    ),
+    "gemma4-26b-uncensored-4.5bpw": (
+        "karwin7664/gemma-4-26B-A4B-it-uncensored-FITQ-4.5bpw",
+        "Gemma 4 26B-A4B-it Uncensored FITQ 4.5bpw",
+    ),
     "gemma4-26b-dflash": (
         "z-lab/gemma-4-26B-A4B-it-DFlash",
         "Gemma 4 26B-A4B Block-16 DFlash drafter (5L, shares target emb/lm_head)",
+    ),
+    # --- Hy4.1-flash (MoE) ---
+    "hy41-vtq-3.1bpw": (
+        "karwin7664/VX-Hy4.1-flash-VTQ-3.1bpw",
+        "Hy4.1-flash VTQ 3.1bpw (compact multi-GPU / offload)",
+    ),
+    "hy41-vtq-4.2bpw": (
+        "karwin7664/VX-Hy4.1-flash-VTQ-4.2bpw",
+        "Hy4.1-flash VTQ 4.2bpw (recommended balanced precision)",
+    ),
+    "hy41-vtq-5.1bpw": (
+        "karwin7664/VX-Hy4.1-flash-VTQ-5.1bpw",
+        "Hy4.1-flash VTQ 5.1bpw (flagship precision)",
+    ),
+    "hy41-shared": (
+        "karwin7664/VX-Hy4.1-flash-Shared",
+        "Hy4.1-flash shared companion assets & tokenizer",
+    ),
+    # --- DeepSeek-V4.1-Flash (Engram + MLA + MoE) ---
+    "ds41-fitq-2.0bpw": (
+        "karwin7664/DeepSeek-V4.1-Flash-1214-FITQ-2.0bpw-tp4",
+        "DeepSeek-V4.1-Flash FITQ 2.0bpw (ultra-compact TP4/offload)",
+    ),
+    "ds41-fitq-2.5bpw": (
+        "karwin7664/DeepSeek-V4.1-Flash-1214-FITQ-2.5bpw-tp4",
+        "DeepSeek-V4.1-Flash FITQ 2.5bpw (compact TP4/multi-GPU)",
+    ),
+    "ds41-fitq-3.0bpw": (
+        "karwin7664/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw-tp4",
+        "DeepSeek-V4.1-Flash FITQ 3.0bpw (balanced multi-GPU)",
+    ),
+    "ds41-fitq-3.5bpw": (
+        "karwin7664/DeepSeek-V4.1-Flash-1214-FITQ-3.5bpw-tp4",
+        "DeepSeek-V4.1-Flash FITQ 3.5bpw (high-precision multi-GPU)",
+    ),
+    "ds41-engram-4.0bpw": (
+        "karwin7664/DeepSeek-V4.1-Flash-1214-Engram-FITQ-4.0bpw",
+        "DeepSeek-V4.1-Flash Engram FITQ 4.0bpw",
+    ),
+    "ds41-uncensored-vtq": (
+        "karwin7664/VX-DeepSeek-V4.1-Flash-1214-Uncensored-VTQ-T3",
+        "DeepSeek-V4.1-Flash Uncensored VTQ-T3",
+    ),
+    "ds41-shared": (
+        "karwin7664/VX-DeepSeek-V4.1-Flash-1214-Shared",
+        "DeepSeek-V4.1-Flash shared companion files & Engram metadata",
+    ),
+    # --- NemoChonk-Nano-95B & Flash-422B (Mistral 5 MoE) ---
+    "nemochonk-95b-fitq-2.0bpw": (
+        "karwin7664/NemoChonk-Nano-95B-A7B-Preview-FITQ-2.0bpw",
+        "NemoChonk-Nano-95B-A7B FITQ 2.0bpw (compact 32-48GB)",
+    ),
+    "nemochonk-95b-fitq-3.0bpw": (
+        "karwin7664/NemoChonk-Nano-95B-A7B-Preview-FITQ-3.0bpw",
+        "NemoChonk-Nano-95B-A7B FITQ 3.0bpw (balanced 48-64GB)",
+    ),
+    "nemochonk-95b-fitq-4.0bpw": (
+        "karwin7664/NemoChonk-Nano-95B-A7B-Preview-FITQ-4.0bpw",
+        "NemoChonk-Nano-95B-A7B FITQ 4.0bpw (high precision 64-80GB)",
+    ),
+    "nemochonk-95b-uncensored-fitq": (
+        "karwin7664/NemoChonk-Nano-95B-A7B-Uncensored-FITQ-4.0bpw",
+        "NemoChonk-Nano-95B-A7B Uncensored FITQ 4.0bpw",
+    ),
+    "nemochonk-95b-vtq-3.4bpw": (
+        "karwin7664/VX-NemoChonk-Nano-95B-VTQ-3.4bpw",
+        "NemoChonk-Nano-95B VTQ 3.4bpw (Volta/Blackwell Tensor Quant)",
+    ),
+    "nemochonk-95b-vtq-4.2bpw": (
+        "karwin7664/VX-NemoChonk-Nano-95B-VTQ-4.2bpw",
+        "NemoChonk-Nano-95B VTQ 4.2bpw (high precision Tensor Quant)",
+    ),
+    "nemochonk-95b-uncensored-mxfp4": (
+        "karwin7664/BX-NemoChonk-Nano-95B-Uncensored-MXFP4",
+        "NemoChonk-Nano-95B Uncensored Blackwell native MXFP4",
+    ),
+    "nemochonk-422b-fitq": (
+        "karwin7664/AX-NemoChonk-Flash-422B-Pruned-FITQ",
+        "NemoChonk-Flash-422B Pruned FITQ (multi-GPU / 3-tier offload)",
+    ),
+    "nemochonk-422b-mxfp4": (
+        "karwin7664/BX-NemoChonk-Flash-422B-Pruned-MXFP4",
+        "NemoChonk-Flash-422B Pruned Blackwell MXFP4",
+    ),
+    "nemochonk-422b-vtq": (
+        "karwin7664/VX-NemoChonk-Flash-422B-VTQ-mixed-160g",
+        "NemoChonk-Flash-422B VTQ mixed (160 GB multi-GPU)",
+    ),
+    "nemochonk-422b-uncensored-vtq": (
+        "karwin7664/VX-NemoChonk-Flash-422B-Uncensored-VTQ-mixed-160g",
+        "NemoChonk-Flash-422B Uncensored VTQ mixed (160 GB multi-GPU)",
+    ),
+    # --- Dense Flagships (Muse-Glimmer-30B, Gemma-4-12B/31B, Qwen3-32B, Llama-3.3-70B) ---
+    "muse-30b-fitq": (
+        "karwin7664/Muse-Glimmer-1.5-30B-FITQ-4.5bpw",
+        "Muse-Glimmer-1.5-30B Dense FITQ 4.5bpw (24GB Full-VRAM)",
+    ),
+    "muse-30b-fitq-16g": (
+        "karwin7664/Muse-Glimmer-1.5-30B-FITQ-16G-32k",
+        "Muse-Glimmer-1.5-30B Dense FITQ 16G-32K (single 16GB Full-VRAM)",
+    ),
+    "muse-30b-uncensored-fitq": (
+        "karwin7664/Muse-Glimmer-1.5-30B-Uncensored-FITQ-4.5bpw",
+        "Muse-Glimmer-1.5-30B Uncensored Dense FITQ 4.5bpw",
+    ),
+    "muse-30b-vtq": (
+        "karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-4.1bpw",
+        "Muse-Glimmer-1.5-30B Dense VTQ 4.1bpw (Volta/Blackwell Tensor Quant)",
+    ),
+    "muse-30b-uncensored-vtq": (
+        "karwin7664/VX-Muse-Glimmer-1.5-30B-Uncensored-VTQ",
+        "Muse-Glimmer-1.5-30B Uncensored Dense VTQ",
+    ),
+    "muse-30b-nvfp4": (
+        "karwin7664/AX-Muse-Glimmer-1.5-30B-NVFP4",
+        "Muse-Glimmer-1.5-30B Dense NVFP4",
+    ),
+    "muse-30b-win16g": (
+        "karwin7664/BX-Muse-Glimmer-1.5-30B-Win16G-NVFP4-VTQ",
+        "Muse-Glimmer-1.5-30B Win16G NVFP4-VTQ (single 16GB Blackwell)",
+    ),
+    "muse-30b-uncensored-win16g": (
+        "karwin7664/BX-Muse-Glimmer-1.5-30B-Uncensored-Win16G-NVFP4-VTQ",
+        "Muse-Glimmer-1.5-30B Uncensored Win16G NVFP4-VTQ",
+    ),
+    "gemma4-12b-fitq": (
+        "karwin7664/AX-Gemma-4-12B-it-FITQ",
+        "Gemma 4 12B-it Dense FITQ (fits 8-12GB Full-VRAM)",
+    ),
+    "gemma4-12b-uncensored-fitq": (
+        "karwin7664/AX-Gemma-4-12B-it-Uncensored-FITQ",
+        "Gemma 4 12B-it Uncensored Dense FITQ",
+    ),
+    "gemma4-12b-nvfp4": (
+        "karwin7664/BX-Gemma-4-12B-it-NVFP4",
+        "Gemma 4 12B-it Dense Blackwell NVFP4",
+    ),
+    "gemma4-12b-uncensored-nvfp4": (
+        "karwin7664/BX-Gemma-4-12B-it-Uncensored-NVFP4",
+        "Gemma 4 12B-it Uncensored Dense Blackwell NVFP4",
+    ),
+    "gemma4-12b-vtq": (
+        "karwin7664/VX-Gemma-4-12B-it-VTQ",
+        "Gemma 4 12B-it Dense VTQ",
+    ),
+    "gemma4-31b-fitq": (
+        "karwin7664/AX-Gemma-4-31B-it-FITQ",
+        "Gemma 4 31B-it Dense FITQ (24GB Full-VRAM / 12-16GB 3-way offload)",
+    ),
+    "gemma4-31b-uncensored-fitq": (
+        "karwin7664/AX-Gemma-4-31B-it-Uncensored-FITQ",
+        "Gemma 4 31B-it Uncensored Dense FITQ",
+    ),
+    "gemma4-31b-nvfp4": (
+        "karwin7664/BX-Gemma-4-31B-it-NVFP4-VTQ",
+        "Gemma 4 31B-it Dense Blackwell NVFP4-VTQ",
+    ),
+    "gemma4-31b-uncensored-nvfp4": (
+        "karwin7664/BX-Gemma-4-31B-it-Uncensored-NVFP4-VTQ",
+        "Gemma 4 31B-it Uncensored Dense Blackwell NVFP4-VTQ",
+    ),
+    "gemma4-31b-vtq": (
+        "karwin7664/VX-Gemma-4-31B-it-VTQ",
+        "Gemma 4 31B-it Dense VTQ",
+    ),
+    "gemma4-31b-win16g": (
+        "karwin7664/BX-Gemma-4-31B-Win16G-DFlash-VTQ",
+        "Gemma 4 31B Win16G DFlash-VTQ (single 16GB Blackwell)",
+    ),
+    "qwen3-32b-fitq": (
+        "karwin7664/AX-Qwen3-32B-FITQ",
+        "Qwen3-32B Dense FITQ",
+    ),
+    "qwen3-32b-uncensored-fitq": (
+        "karwin7664/AX-Qwen3-32B-Uncensored-FITQ",
+        "Qwen3-32B Uncensored Dense FITQ",
+    ),
+    "qwen3-32b-nvfp4": (
+        "karwin7664/BX-Qwen3-32B-NVFP4-VTQ",
+        "Qwen3-32B Dense Blackwell NVFP4-VTQ",
+    ),
+    "qwen3-32b-vtq": (
+        "karwin7664/VX-Qwen3-32B-VTQ",
+        "Qwen3-32B Dense VTQ",
+    ),
+    "llama33-70b-fitq": (
+        "karwin7664/AX-Llama-3.3-70B-Instruct-FITQ",
+        "Llama-3.3-70B-Instruct Dense FITQ",
+    ),
+    "llama33-70b-uncensored-fitq": (
+        "karwin7664/AX-Llama-3.3-70B-Instruct-Uncensored-FITQ",
+        "Llama-3.3-70B-Instruct Uncensored Dense FITQ",
+    ),
+    "llama33-70b-nvfp4": (
+        "karwin7664/BX-Llama-3.3-70B-Instruct-NVFP4-VTQ",
+        "Llama-3.3-70B-Instruct Dense Blackwell NVFP4-VTQ",
+    ),
+    "llama33-70b-vtq": (
+        "karwin7664/VX-Llama-3.3-70B-Instruct-VTQ",
+        "Llama-3.3-70B-Instruct Dense VTQ",
     ),
 }
 
 REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 REV_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
 SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
-MODEL_EXTS = (".gguf", ".vxd", ".safetensors", ".bin", ".json", ".txt", ".jinja")
+SPLIT_GGUF_RE = re.compile(r"^(.+)-(\d{4,6})-of-(\d{4,6})\.gguf$", re.IGNORECASE)
+
+
+def parse_split_gguf_path(rel_path: str) -> Optional[Tuple[str, int, int, int]]:
+    """Parse `<stem>-<idx>-of-<total>.gguf` with 4-6 matching digits (matching `src/gguf/gguf.cpp`).
+    Returns `(stem_lower, shard_idx, shard_total, digit_width)` or `None`.
+    """
+    m = SPLIT_GGUF_RE.match(rel_path)
+    if not m:
+        return None
+    idx_s, total_s = m.group(2), m.group(3)
+    if len(idx_s) != len(total_s):
+        return None
+    idx, total = int(idx_s), int(total_s)
+    if total <= 0:
+        return None
+    return (m.group(1).lower(), idx, total, len(idx_s))
+
+
+def validate_split_gguf_groups_complete(entries: List[Dict]) -> None:
+    """Fail-closed check ensuring every selected split GGUF group has exact shards `1..total`."""
+    groups: Dict[Tuple[str, int, int], Set[int]] = {}
+    for entry in entries:
+        sp = parse_split_gguf_path(entry["path"])
+        if not sp:
+            continue
+        stem_low, idx, total, width = sp
+        if idx < 1 or idx > total:
+            raise NonRetryablePullError(
+                f"invalid split GGUF shard index in '{entry['path']}' (shard {idx} of {total})"
+            )
+        gk = (stem_low, total, width)
+        seen = groups.setdefault(gk, set())
+        if idx in seen:
+            raise NonRetryablePullError(
+                f"duplicate split GGUF shard {idx:0{width}d}-of-{total:0{width}d} for '{stem_low}'"
+            )
+        seen.add(idx)
+
+    for (stem_low, total, width), seen in sorted(groups.items()):
+        missing = [s for s in range(1, total + 1) if s not in seen]
+        if missing:
+            sample = ", ".join(f"{s:0{width}d}-of-{total:0{width}d}" for s in missing[:8])
+            if len(missing) > 8:
+                sample += f", ... (+{len(missing) - 8} more)"
+            raise NonRetryablePullError(
+                f"incomplete split GGUF group '{stem_low}' ({total} shards expected, missing: {sample})"
+            )
+MODEL_EXTS = (
+    ".gguf",
+    ".fitq",
+    ".vxd",
+    ".vxds",
+    ".vxengram",
+    ".vxvis",
+    ".vxeg",
+    ".safetensors",
+    ".bin",
+    ".json",
+    ".txt",
+    ".jinja",
+)
 MODEL_EXACT_NAMES = ("LICENSE", "SHA256SUMS", "SHA256SUMS.txt")
+WEIGHT_EXTS = (".gguf", ".fitq", ".vxd", ".vxds", ".vxengram", ".vxvis", ".vxeg", ".safetensors")
 
 
 class NonRetryablePullError(RuntimeError):
     """Fatal HTTP, validation, or integrity error."""
+
+
+def resolve_default_cache_dir() -> Path:
+    """Match C++ `resolve_cache_dir` (`~/.cache/cudaxceed/models` or `%LOCALAPPDATA%\\CUDAXceed\\models`)."""
+    for var in ("VX_CACHE_DIR", "AXD_CACHE_DIR", "BXD_CACHE_DIR"):
+        val = os.environ.get(var, "").strip()
+        if val:
+            return Path(val)
+    if os.name == "nt":
+        la = os.environ.get("LOCALAPPDATA", "").strip()
+        if la:
+            return Path(la) / "CUDAXceed" / "models"
+        up = os.environ.get("USERPROFILE", "").strip()
+        if up:
+            return Path(up) / ".cache" / "cudaxceed" / "models"
+    else:
+        xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+        if xdg:
+            return Path(xdg) / "cudaxceed" / "models"
+        home = os.environ.get("HOME", "").strip()
+        if home:
+            return Path(home) / ".cache" / "cudaxceed" / "models"
+    return Path.home() / ".cache" / "cudaxceed" / "models"
+
+
+def parse_target_spec(raw: str) -> Tuple[str, Optional[str], Optional[str]]:
+    """Parse preset name or `[hf:|hf://|https://huggingface.co/]owner/repo[@rev][:quant]`."""
+    s = raw.strip()
+    if s in PRESETS:
+        return PRESETS[s][0], None, None
+    for prefix in ("hf://", "hf:", "https://huggingface.co/", "http://huggingface.co/"):
+        if s.startswith(prefix):
+            s = s[len(prefix):]
+            break
+    s = s.strip("/")
+    quant_tag: Optional[str] = None
+    rev_tag: Optional[str] = None
+    if ":" in s:
+        left, right = s.split(":", 1)
+        if "@" in right and "@" not in left:
+            right, rev_tag = right.split("@", 1)
+        s = left
+        quant_tag = right.strip() or None
+    if "@" in s:
+        s, rev_part = s.split("@", 1)
+        if rev_part.strip():
+            rev_tag = rev_part.strip()
+    return s, quant_tag, rev_tag
 
 
 def _validated_port(parsed: urllib.parse.SplitResult, url: str, label: str) -> Optional[int]:
@@ -351,9 +694,11 @@ def _build_safe_opener() -> urllib.request.OpenerDirector:
 _HTTP_OPENER = _build_safe_opener()
 
 
-def resolve_token(base_url: str, no_hf_token: bool) -> Tuple[Optional[str], bool]:
+def resolve_token(base_url: str, no_hf_token: bool, explicit_token: Optional[str] = None) -> Tuple[Optional[str], bool]:
     if no_hf_token or os.environ.get("VX_NO_HF_TOKEN") == "1":
         return None, False
+    if explicit_token and explicit_token.strip():
+        return explicit_token.strip(), (not is_official_hf_origin(base_url))
     if is_official_hf_origin(base_url):
         tok = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
         return (tok.strip() if tok and tok.strip() else None), False
@@ -364,7 +709,7 @@ def resolve_token(base_url: str, no_hf_token: bool) -> Tuple[Optional[str], bool
 def http_open(url: str, token: Optional[str], allow_mirror_token: bool,
               start_byte: Optional[int] = None, retries: int = 6):
     validate_url(url, "request URL")
-    headers = {"User-Agent": "amperexceed-pull/1.0"}
+    headers = {"User-Agent": "cudaxceed-pull/1.0.1"}
     if token and (is_official_hf_origin(url) or allow_mirror_token):
         headers["Authorization"] = f"Bearer {token}"
     if start_byte is not None and start_byte > 0:
@@ -435,6 +780,126 @@ def should_pull_file(rel: str, include_all: bool) -> bool:
     return low.endswith(MODEL_EXTS)
 
 
+def _is_companion_metadata(rel: str) -> bool:
+    name = rel.rsplit("/", 1)[-1]
+    low = name.lower()
+    if name in MODEL_EXACT_NAMES:
+        return True
+    if low in ("config.json", "generation_config.json", "tokenizer.json",
+               "tokenizer_config.json", "special_tokens_map.json"):
+        return True
+    if low.startswith("tokenizer") or low.startswith("chat_template"):
+        return True
+    return False
+
+
+def _is_mmproj_or_vision(rel: str) -> bool:
+    low = rel.rsplit("/", 1)[-1].lower()
+    return low.endswith(".gguf") and (
+        "mmproj" in low or "vision_proj" in low or "vision-proj" in low or "vision" in low
+    )
+
+
+def _is_aux_weight_filename(name: str) -> bool:
+    low = name.lower()
+    if "win16g-dflash" in low or "win12g-dflash" in low or "win16g_dflash" in low or "win12g_dflash" in low:
+        return False
+    return (
+        "mmproj" in low
+        or "vision_proj" in low
+        or "vision-proj" in low
+        or "-vision" in low
+        or "_vision" in low
+        or "dflash" in low
+        or "drafter" in low
+        or "-draft" in low
+        or "_draft" in low
+        or low.endswith(".vxd")
+    )
+
+
+def filter_selected_files(
+    selected: List[Dict],
+    file_globs: List[str],
+    quant_tag: Optional[str],
+) -> List[Dict]:
+    """Filter files by `--file <glob>` and/or `--quant <tag>` while preserving split shards & companions."""
+    if not file_globs and not quant_tag:
+        validate_split_gguf_groups_complete(selected)
+        return selected
+
+    q_low = quant_tag.lower() if quant_tag else None
+    matched_paths: Set[str] = set()
+    matched_split_keys: Set[Tuple[str, int, int]] = set()
+
+    for entry in selected:
+        rel = entry["path"]
+        name = rel.rsplit("/", 1)[-1]
+        rel_low = rel.lower()
+        name_low = name.lower()
+        segs_low = [s.lower() for s in rel.split("/")[:-1]]
+
+        hit = False
+        if file_globs:
+            for pat in file_globs:
+                pat_low = pat.lower()
+                if (
+                    fnmatch.fnmatchcase(rel, pat)
+                    or fnmatch.fnmatchcase(name, pat)
+                    or fnmatch.fnmatchcase(rel_low, pat_low)
+                    or fnmatch.fnmatchcase(name_low, pat_low)
+                ):
+                    hit = True
+                    break
+        if q_low and (not file_globs or hit):
+            # Quant match: directory segment exact/substring match (e.g. Q4_K_M/*.gguf) or filename match.
+            q_hit = (
+                q_low in segs_low
+                or q_low in name_low
+                or q_low.replace("_", "-") in name_low
+                or q_low.replace("-", "_") in name_low
+            )
+            if file_globs:
+                hit = hit and q_hit
+            else:
+                hit = q_hit
+
+        if hit:
+            matched_paths.add(rel)
+            sp = parse_split_gguf_path(rel)
+            if sp:
+                matched_split_keys.add((sp[0], sp[2], sp[3]))
+
+    # Expand split GGUF groups completely so multi-part shards are never half-pulled.
+    if matched_split_keys:
+        for entry in selected:
+            rel = entry["path"]
+            sp = parse_split_gguf_path(rel)
+            if sp and (sp[0], sp[2], sp[3]) in matched_split_keys:
+                matched_paths.add(rel)
+
+    if not matched_paths:
+        avail = [e["path"] for e in selected if e["path"].lower().endswith(WEIGHT_EXTS)]
+        sample = ", ".join(avail[:12]) + (" ..." if len(avail) > 12 else "")
+        criteria = []
+        if quant_tag:
+            criteria.append(f"quant={quant_tag!r}")
+        if file_globs:
+            criteria.append(f"file={file_globs!r}")
+        raise NonRetryablePullError(
+            f"no files matched {', '.join(criteria)} (available weight files: {sample or 'none'})"
+        )
+
+    # Always include companion metadata (SHA256SUMS, tokenizer*, config.json) and mmproj/vision files on quant pulls.
+    out: List[Dict] = []
+    for entry in selected:
+        rel = entry["path"]
+        if rel in matched_paths or _is_companion_metadata(rel) or (q_low and _is_mmproj_or_vision(rel)):
+            out.append(entry)
+    validate_split_gguf_groups_complete(out)
+    return out
+
+
 def list_repo_files(base_url: str, repo: str, rev: str,
                     token: Optional[str], allow_mirror_token: bool) -> List[Dict]:
     root = base_url.rstrip("/")
@@ -492,6 +957,19 @@ def _parse_int_header(headers, name: str) -> Optional[int]:
         return None
 
 
+def _fmt_eta(seconds: float) -> str:
+    if seconds < 0 or seconds > 86400 * 7:
+        return "--"
+    sec = int(round(seconds))
+    if sec < 60:
+        return f"{sec}s"
+    mins, s = divmod(sec, 60)
+    if mins < 60:
+        return f"{mins}m{s:02d}s"
+    hrs, m = divmod(mins, 60)
+    return f"{hrs}h{m:02d}m"
+
+
 def download_one(base_url: str, repo: str, rev: str, rel: str,
                  out_dir: Path, expected_size: Optional[int], expected_sha: Optional[str],
                  token: Optional[str], allow_mirror_token: bool,
@@ -531,7 +1009,6 @@ def download_one(base_url: str, repo: str, rev: str, rel: str,
             part_exists = False
             resume_from = 0
 
-        # If a previous run finished writing .part right before atomic promotion, verify and promote directly.
         if expected_size is not None and part_exists and resume_from == expected_size:
             written = resume_from
             if expected_sha:
@@ -582,6 +1059,8 @@ def download_one(base_url: str, repo: str, rev: str, rel: str,
                 effective_expected = expected_size if expected_size is not None else total_from_header
                 written = resume_from
                 body_bytes = 0
+                t_start = time.monotonic()
+                t_last = t_start
                 with part.open(mode) as f:
                     while True:
                         buf = resp.read(1 << 20)
@@ -590,6 +1069,26 @@ def download_one(base_url: str, repo: str, rev: str, rel: str,
                         f.write(buf)
                         written += len(buf)
                         body_bytes += len(buf)
+                        now = time.monotonic()
+                        if (now - t_last) >= 2.0 and body_bytes >= (4 << 20):
+                            elapsed = max(now - t_start, 1e-3)
+                            speed_mbs = (body_bytes / 1e6) / elapsed
+                            with print_lock:
+                                if effective_expected and effective_expected > 0:
+                                    pct = min(100.0, 100.0 * written / effective_expected)
+                                    rem_b = max(0, effective_expected - written)
+                                    eta = _fmt_eta((rem_b / 1e6) / max(speed_mbs, 1e-6))
+                                    print(
+                                        f"  [pull]   {rel}: {written / 1e6:.1f} / {effective_expected / 1e6:.1f} MB "
+                                        f"({pct:.1f}%) | {speed_mbs:.1f} MB/s | ETA {eta}",
+                                        flush=True,
+                                    )
+                                else:
+                                    print(
+                                        f"  [pull]   {rel}: {written / 1e6:.1f} MB | {speed_mbs:.1f} MB/s",
+                                        flush=True,
+                                    )
+                            t_last = now
 
                 if cl is not None and body_bytes != cl:
                     raise OSError(f"truncated body for {rel}: read {body_bytes} bytes, Content-Length {cl}")
@@ -616,7 +1115,6 @@ def download_one(base_url: str, repo: str, rev: str, rel: str,
         if got != expected_sha:
             part.unlink(missing_ok=True)
             raise NonRetryablePullError(f"SHA-256 mismatch for {rel}: got {got}, expected {expected_sha}")
-    # Re-verify confinement right before atomic promote.
     dest = confined_dest(out_dir, rel)
     os.replace(part, dest)
     with print_lock:
@@ -662,9 +1160,26 @@ def verify_local_dir(out_dir: Path) -> int:
     return 0 if bad == 0 else 1
 
 
+def _find_nvidia_smi() -> Optional[str]:
+    smi = shutil.which("nvidia-smi")
+    if smi:
+        return smi
+    if os.name == "nt":
+        for root_var, rel in (
+            ("SystemRoot", Path("System32") / "nvidia-smi.exe"),
+            ("ProgramFiles", Path("NVIDIA Corporation") / "NVSMI" / "nvidia-smi.exe"),
+        ):
+            base = os.environ.get(root_var, "").strip()
+            if base:
+                cand = Path(base) / rel
+                if cand.is_file():
+                    return str(cand)
+    return None
+
+
 def detect_local_gpus() -> List[Tuple[str, float]]:
     """Best-effort zero-dependency GPU VRAM probe via nvidia-smi."""
-    smi = shutil.which("nvidia-smi")
+    smi = _find_nvidia_smi()
     if not smi:
         return []
     try:
@@ -700,37 +1215,109 @@ def print_gpu_recommendations() -> None:
         names = ", ".join(f"{nm} ({gb:.0f} GB)" for nm, gb in gpus)
         print(f"Detected GPU(s): {names}")
         if total_gb >= 60.0:
-            rec = "flash-4.2bpw + flash-dflash2  OR  qwen4-5.1bpw + qwen4-dflash2-b16"
+            rec = "flash-4.2bpw + flash-dflash2  OR  nemochonk-95b-fitq-4.0bpw  OR  llama33-70b-fitq"
         elif total_gb >= 36.0:
-            rec = "qwen4-5.1bpw + qwen4-dflash2-b16  OR  flash-3.4bpw + flash-dflash2"
+            rec = "qwen4-5.1bpw + qwen4-dflash2-b16  OR  flash-3.4bpw + flash-dflash2  OR  gemma4-31b-fitq"
         elif n >= 2 and total_gb >= 20.0:
-            rec = "qwen4-4.2bpw (auto dual-GPU TP+EP) + qwen4-dflash2-b16  (or Gemma 4 26B-A4B Q4 + gemma4-26b-dflash)"
+            rec = "qwen4-4.2bpw (auto dual-GPU TP+EP) + qwen4-dflash2-b16  OR  muse-30b-fitq"
         elif min_gb >= 20.0:
-            rec = "qwen4-4.2bpw (or qwen4-3.4bpw for 100% VRAM) + qwen4-dflash2-b16  (or Gemma 4 26B-A4B Q4 + gemma4-26b-dflash)"
+            rec = "qwen4-4.2bpw + qwen4-dflash2-b16  OR  gemma4-26b-fitq-4.5bpw  OR  muse-30b-fitq"
         elif min_gb >= 14.0:
-            rec = "qwen4-2.2bpw (100% VRAM) or qwen4-4.2bpw (offload) + qwen4-dflash2-b16"
+            rec = "gemma4-26b-fitq-3.25bpw  OR  muse-30b-fitq-16g  OR  qwen4-2.2bpw"
         elif min_gb >= 10.0:
-            rec = "qwen4-4.2bpw (Native MTP built-in; add qwen4-dflash2-b16 for code/structured)  OR  Gemma 4 26B-A4B Q4 + gemma4-26b-dflash"
+            rec = "gemma4-12b-fitq  OR  qwen4-4.2bpw (offload)  OR  gemma4-26b-fitq-3.25bpw"
         else:
-            rec = "Gemma 4 26B-A4B Q4/IQ4_XS (low dense footprint) + gemma4-26b-dflash  OR  qwen4-2.2bpw / qwen4-4.2bpw (8 GB offload, 1x8K OOB)"
+            rec = "gemma4-12b-fitq  OR  qwen4-2.2bpw (8 GB offload, 1x8K OOB)"
         print(f"Recommended for your GPU: {rec}\n")
 
 
 def print_presets() -> None:
     print_gpu_recommendations()
-    print("Curated AmpereXceed presets (use `vx pull <preset>` or `vx pull <owner/repo>`):")
+    print("Curated CUDAXceed presets (use `vx pull <preset>` or `vx pull hf:<owner>/<repo>[:quant]`):")
     for key, (repo, desc) in PRESETS.items():
-        print(f"  {key:<18} -> {repo:<45}  {desc}")
-    print("\nNote: For standard Gemma 4 26B-A4B GGUFs (e.g., unsloth/gemma-4-26B-A4B-it-GGUF),")
-    print("      download a single quant file (IQ4_XS / Q4_K_M / Q8_0) and pair with `vx pull gemma4-26b-dflash`.")
+        print(f"  {key:<30} -> {repo:<56}  {desc}")
+    print("\nExamples:")
+    print("  vx pull qwen4-4.5bpw")
+    print("  vx pull hf:unsloth/gemma-4-26B-A4B-it-GGUF:Q4_K_M")
+    print("  vx pull owner/repo --quant Q4_K_M   # or --file '*Q4_K_M*.gguf'")
+
+
+def _pick_next_serve_target(
+    out_dir: Path,
+    repo: str,
+    selected_paths: Optional[List[Path]] = None,
+) -> Tuple[Optional[str], Optional[Path]]:
+    """Classify the pulled files from this invocation to print an accurate `Next:` command hint."""
+    if selected_paths is not None:
+        candidates = sorted((p for p in selected_paths if p.is_file()), key=lambda p: p.as_posix())
+    else:
+        candidates = sorted((p for p in out_dir.rglob("*") if p.is_file()), key=lambda p: p.as_posix())
+
+    fitqs = [p for p in candidates if p.name.lower().endswith(".fitq") and not _is_aux_weight_filename(p.name)]
+    if fitqs:
+        return "model", fitqs[0]
+
+    vxds_files = [p for p in candidates if p.name.lower().endswith(".vxds")]
+    if vxds_files:
+        return "dir", out_dir
+
+    main_ggufs = [p for p in candidates if p.name.lower().endswith(".gguf") and not _is_aux_weight_filename(p.name)]
+    if main_ggufs:
+        # Prefer shard 1 for split GGUFs (4-6 matching digits), otherwise the largest main GGUF.
+        shard1_groups: List[Tuple[int, str, Path]] = []
+        group_totals: Dict[Tuple[str, int, int], int] = {}
+        for p in main_ggufs:
+            sp = parse_split_gguf_path(p.as_posix())
+            if sp:
+                gk = (sp[0], sp[2], sp[3])
+                group_totals[gk] = group_totals.get(gk, 0) + p.stat().st_size
+        for p in main_ggufs:
+            sp = parse_split_gguf_path(p.as_posix())
+            if sp and sp[1] == 1:
+                gk = (sp[0], sp[2], sp[3])
+                shard1_groups.append((group_totals.get(gk, p.stat().st_size), p.as_posix(), p))
+        if shard1_groups:
+            shard1_groups.sort(key=lambda t: (-t[0], t[1]))
+            return "model", shard1_groups[0][2]
+        return "model", max(main_ggufs, key=lambda p: p.stat().st_size)
+
+    cfg_candidates = [p for p in candidates if p.name == "config.json"]
+    cfg_path = cfg_candidates[0] if cfg_candidates else (out_dir / "config.json")
+    if cfg_path.is_file():
+        try:
+            cfg_j = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except Exception:
+            cfg_j = {}
+        model_type = str(cfg_j.get("model_type", "")).lower()
+        has_sf_index = any(p.name.endswith(".safetensors.index.json") for p in candidates) or any(
+            out_dir.glob("*.safetensors.index.json")
+        )
+        if "deepseek" in model_type or has_sf_index:
+            return "dir", out_dir
+        is_g4_df = ("gemma-4" in repo.lower()) or ("gemma4" in repo.lower()) or (
+            cfg_j.get("num_target_layers") == 30 and cfg_j.get("hidden_size") == 2816
+        )
+        return ("g4_drafter" if is_g4_df else "dflash2_drafter"), out_dir
+
+    return None, None
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="Pull AmpereXceed GGUF models and DMTP drafters from Hugging Face.")
-    ap.add_argument("target", nargs="?", help="Preset name (see --list) or Hugging Face owner/repo")
+    ap = argparse.ArgumentParser(
+        description="Pull CUDAXceed quantized models (GGUF, FITQ, VTQ, VXDS) and drafters from Hugging Face."
+    )
+    ap.add_argument("target", nargs="?", help="Preset name (see --list) or [hf:]owner/repo[:quant]")
     ap.add_argument("--list", action="store_true", help="List curated model and drafter presets")
-    ap.add_argument("--dir", dest="out_dir", default=None, help="Output directory (default: ./models/<repo-name>)")
+    ap.add_argument(
+        "--dir",
+        dest="out_dir",
+        default=None,
+        help="Output directory (default: ~/.cache/cudaxceed/models/<org__repo> or %%LOCALAPPDATA%%\\CUDAXceed\\models\\<org__repo>)",
+    )
     ap.add_argument("--rev", default=DEFAULT_REV, help="Hugging Face revision/branch (default: main)")
+    ap.add_argument("--quant", default=None, help="Filter files by quantization tag (e.g. Q4_K_M, IQ4_XS)")
+    ap.add_argument("--file", dest="file_globs", action="append", default=[], help="Filter files by glob pattern (repeatable)")
+    ap.add_argument("--token", default=None, help="Explicit Hugging Face access token (overrides HF_TOKEN)")
     ap.add_argument("--conns", type=int, default=4, help="Parallel file downloads (default: 4)")
     ap.add_argument("--all", dest="include_all", action="store_true", help="Download all non-hidden files")
     ap.add_argument("--check", action="store_true", help="Verify SHA256SUMS.txt in --dir offline")
@@ -751,23 +1338,31 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.conns < 1:
         ap.error("--conns must be >= 1")
 
-    repo = PRESETS[args.target][0] if args.target in PRESETS else args.target
+    repo, spec_quant, spec_rev = parse_target_spec(args.target)
+    eff_rev = spec_rev if (spec_rev and args.rev == DEFAULT_REV) else args.rev
+    eff_quant = args.quant or spec_quant
     validate_repo_id(repo)
-    validate_rev(args.rev)
-    repo_leaf = repo.split("/", 1)[1]
-    out_dir = Path(args.out_dir) if args.out_dir else (Path("models") / repo_leaf)
+    validate_rev(eff_rev)
+
+    repo_slug = repo.replace("/", "__")
+    out_dir = Path(args.out_dir) if args.out_dir else (resolve_default_cache_dir() / repo_slug)
     base_url = (os.environ.get("VX_PULL_BASE_URL") or DEFAULT_BASE_URL).rstrip("/")
     validate_url(base_url, "VX_PULL_BASE_URL")
-    token, allow_mirror_token = resolve_token(base_url, args.no_hf_token)
+    token, allow_mirror_token = resolve_token(base_url, args.no_hf_token, explicit_token=args.token)
 
-    print(f"Inspecting {base_url}/{repo} (rev {args.rev}) ...", flush=True)
-    all_files = list_repo_files(base_url, repo, args.rev, token, allow_mirror_token)
+    print(f"Inspecting {base_url}/{repo} (rev {eff_rev}) ...", flush=True)
+    all_files = list_repo_files(base_url, repo, eff_rev, token, allow_mirror_token)
     selected = [f for f in all_files if should_pull_file(f["path"], args.include_all)]
     if not selected:
         raise NonRetryablePullError(f"no downloadable model files found in {repo}")
+    selected = filter_selected_files(selected, args.file_globs, eff_quant)
 
     total_bytes = sum(f["size"] or 0 for f in selected)
     print(f"Target directory: {out_dir}")
+    if eff_quant:
+        print(f"Quant filter    : {eff_quant}")
+    if args.file_globs:
+        print(f"File filter     : {', '.join(args.file_globs)}")
     print(f"Files to pull   : {len(selected)} ({total_bytes / 1e9:.2f} GB)")
     if not args.yes and sys.stdin.isatty():
         ans = input("Download now? [y/N] ").strip().lower()
@@ -784,7 +1379,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     other_entries = [f for f in selected if f not in sums_entries]
     for sf in sums_entries:
         download_one(
-            base_url, repo, args.rev, sf["path"], out_dir,
+            base_url, repo, eff_rev, sf["path"], out_dir,
             sf["size"], sf["sha256"], token, allow_mirror_token, print_lock
         )
         p = confined_dest(out_dir, sf["path"])
@@ -797,29 +1392,24 @@ def main(argv: Optional[List[str]] = None) -> int:
             rel = entry["path"]
             want_sha = sha_map.get(rel) or entry["sha256"]
             futs.append(ex.submit(
-                download_one, base_url, repo, args.rev, rel, out_dir,
+                download_one, base_url, repo, eff_rev, rel, out_dir,
                 entry["size"], want_sha, token, allow_mirror_token, print_lock
             ))
         for fut in concurrent.futures.as_completed(futs):
             fut.result()
 
-    ggufs = sorted(p for p in out_dir.glob("*.gguf"))
     print(f"\nPulled {repo} into {out_dir}")
-    if ggufs:
-        print(f"Next: vx serve {ggufs[0]}")
-    elif (out_dir / "config.json").is_file():
-        is_g4_df = ("gemma-4" in repo.lower()) or ("gemma4" in repo.lower())
-        if not is_g4_df:
-            try:
-                cfg_j = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
-                is_g4_df = (cfg_j.get("num_target_layers") == 30 and cfg_j.get("hidden_size") == 2816)
-            except Exception:
-                pass
-        if is_g4_df:
-            print(f"Next: vx serve <gemma4-26b-a4b.gguf> --drafter {out_dir}")
-            print(f"  (or set VX_G4_DFLASH={out_dir})")
-        else:
-            print(f"Next: VX_DFLASH2_MODEL={out_dir} vx serve <model.gguf>")
+    pulled_paths = [confined_dest(out_dir, entry["path"]) for entry in selected]
+    kind, target_path = _pick_next_serve_target(out_dir, repo, selected_paths=pulled_paths)
+    if kind == "model" and target_path is not None:
+        print(f"Next: vx serve {target_path}")
+    elif kind == "dir" and target_path is not None:
+        print(f"Next: vx serve {target_path}")
+    elif kind == "g4_drafter":
+        print(f"Next: vx serve <gemma4-26b-a4b.gguf> --drafter {out_dir}")
+        print(f"  (or set VX_G4_DFLASH={out_dir})")
+    elif kind == "dflash2_drafter":
+        print(f"Next: VX_DFLASH2_MODEL={out_dir} vx serve <model.gguf>")
     return 0
 
 

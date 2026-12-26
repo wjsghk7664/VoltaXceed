@@ -8,6 +8,7 @@
 //   - 16-byte aligned Split-Q8 `CandidateSelector` codebooks + 512-thread (`16`-warp) parallel trilinear scorer
 //   - Full-vocab log-sum-exp `row_mass` (`Z_top16 / Z_full`) calibration + multi-branch Rank-2/Rank-3 continuations
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <span>
 #include <string>
@@ -146,12 +147,21 @@ struct BatchDraftResult {
 };
 
 bool is_dflash_gguf(const vx::gguf::ModelFiles& mf);
+bool is_dflash_safetensors_dir(const std::filesystem::path& path);
+DFlashSpec parse_dflash_safetensors_spec(const std::filesystem::path& path);
 uint64_t estimate_dflash_vram_bytes(const vx::gguf::ModelFiles& mf, int max_context, int max_slots = 1);
+uint64_t estimate_dflash_safetensors_vram_bytes(const std::filesystem::path& path, int max_context, int max_slots = 1);
 int run_dflash_svd_and_ddtree_kcheck(int device);
 
 class DFlashDrafter {
  public:
   DFlashDrafter(const vx::gguf::ModelFiles& mf,
+                engine::HybridDenseEngine& target,
+                int device = 0,
+                int max_context = 4096,
+                int max_slots = 1,
+                std::string svd_head_path = {});
+  DFlashDrafter(const std::filesystem::path& hf_safetensors_path,
                 engine::HybridDenseEngine& target,
                 int device = 0,
                 int max_context = 4096,
@@ -252,6 +262,14 @@ class DFlashDrafter {
   struct SingleRankTag {};
   DFlashDrafter(SingleRankTag,
                 const vx::gguf::ModelFiles& mf,
+                engine::HybridDenseEngine& target,
+                int device,
+                int tp_rank,
+                int max_context,
+                int max_slots,
+                std::string svd_head_path = {});
+  DFlashDrafter(SingleRankTag,
+                const std::filesystem::path& hf_safetensors_path,
                 engine::HybridDenseEngine& target,
                 int device,
                 int tp_rank,

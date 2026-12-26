@@ -37,6 +37,7 @@
 #endif
 
 #include "core/ggml_types.h"
+#include "platform/ram_probe.h"
 
 namespace vx::hy4 {
 namespace {
@@ -72,29 +73,10 @@ inline float fp16_to_f32_scalar(uint16_t h) {
 #endif
 
 uint64_t detect_avail_ram_bytes() {
-#if defined(__linux__)
-  uint64_t ram_b = 256ULL << 30;
-  const long pages = ::sysconf(_SC_PHYS_PAGES);
-  const long psize = ::sysconf(_SC_PAGESIZE);
-  if (pages > 0 && psize > 0) {
-    ram_b = static_cast<uint64_t>(pages) * static_cast<uint64_t>(psize);
-  }
-  auto clamp_cgroup = [&](const char* path) {
-    if (FILE* f = std::fopen(path, "r")) {
-      char buf[64] = {};
-      if (std::fgets(buf, sizeof(buf), f) && std::strncmp(buf, "max", 3) != 0) {
-        const unsigned long long lim = std::strtoull(buf, nullptr, 10);
-        if (lim >= (1ULL << 30) && lim < ram_b) ram_b = static_cast<uint64_t>(lim);
-      }
-      std::fclose(f);
-    }
-  };
-  clamp_cgroup("/sys/fs/cgroup/memory.max");
-  clamp_cgroup("/sys/fs/cgroup/memory/memory.limit_in_bytes");
-  return ram_b;
-#else
-  return 128ULL << 30;
-#endif
+  const auto rp = vx::platform::ram_probe();
+  if (rp.avail > 0) return rp.avail;
+  const auto mi = vx::platform::memory_info();
+  return (mi.available > 0) ? mi.available : mi.total;
 }
 
 #if defined(__linux__)

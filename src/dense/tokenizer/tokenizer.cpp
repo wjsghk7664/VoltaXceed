@@ -102,7 +102,7 @@ const Gpt2ByteTables& gpt2_tables() {
   return t;
 }
 
-std::string extract_sanitized_utf8(std::string& pending, bool flush_all) {
+std::string extract_sanitized_utf8(std::string& pending, bool flush_all, bool drop_incomplete_utf8 = false) {
   static constexpr std::string_view kReplacement = "\xEF\xBF\xBD";  // U+FFFD
   std::string out;
   out.reserve(pending.size());
@@ -118,6 +118,10 @@ std::string extract_sanitized_utf8(std::string& pending, bool flush_all) {
     if (b0 >= 0xC2u && b0 <= 0xDFu) {
       if (i + 1 >= n) {
         if (!flush_all) break;
+        if (drop_incomplete_utf8) {
+          i = n;
+          break;
+        }
         out.append(kReplacement);
         ++i;
         continue;
@@ -137,6 +141,10 @@ std::string extract_sanitized_utf8(std::string& pending, bool flush_all) {
       const uint8_t max1 = (b0 == 0xEDu) ? 0x9Fu : 0xBFu;
       if (i + 1 >= n) {
         if (!flush_all) break;
+        if (drop_incomplete_utf8) {
+          i = n;
+          break;
+        }
         out.append(kReplacement);
         ++i;
         continue;
@@ -149,6 +157,10 @@ std::string extract_sanitized_utf8(std::string& pending, bool flush_all) {
       }
       if (i + 2 >= n) {
         if (!flush_all) break;
+        if (drop_incomplete_utf8) {
+          i = n;
+          break;
+        }
         out.append(kReplacement);
         i = n;
         continue;
@@ -168,6 +180,10 @@ std::string extract_sanitized_utf8(std::string& pending, bool flush_all) {
       const uint8_t max1 = (b0 == 0xF4u) ? 0x8Fu : 0xBFu;
       if (i + 1 >= n) {
         if (!flush_all) break;
+        if (drop_incomplete_utf8) {
+          i = n;
+          break;
+        }
         out.append(kReplacement);
         ++i;
         continue;
@@ -180,6 +196,10 @@ std::string extract_sanitized_utf8(std::string& pending, bool flush_all) {
       }
       if (i + 2 >= n) {
         if (!flush_all) break;
+        if (drop_incomplete_utf8) {
+          i = n;
+          break;
+        }
         out.append(kReplacement);
         i = n;
         continue;
@@ -192,6 +212,10 @@ std::string extract_sanitized_utf8(std::string& pending, bool flush_all) {
       }
       if (i + 3 >= n) {
         if (!flush_all) break;
+        if (drop_incomplete_utf8) {
+          i = n;
+          break;
+        }
         out.append(kReplacement);
         i = n;
         continue;
@@ -999,8 +1023,8 @@ std::string StreamDecoder::push(int32_t id, bool skip_special) {
   return extract_sanitized_utf8(pending_, /*flush_all=*/false);
 }
 
-std::string StreamDecoder::flush() {
-  return extract_sanitized_utf8(pending_, /*flush_all=*/true);
+std::string StreamDecoder::flush(bool drop_incomplete_utf8) {
+  return extract_sanitized_utf8(pending_, /*flush_all=*/true, drop_incomplete_utf8);
 }
 
 }  // namespace axd::tok

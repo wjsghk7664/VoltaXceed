@@ -1,4 +1,5 @@
-name: Release
+# Auto-generated from CUDAXceed v1.0.1 SSOT via scripts/export_fork.py (voltaxceed)
+name: Release (VoltaXceed)
 
 on:
   push:
@@ -16,28 +17,54 @@ permissions:
 
 jobs:
   build-host:
-    name: Build Host Tarball (Linux x86_64)
+    name: Build Host Tarball (Linux x86_64, glibc 2.35+)
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    container:
+      image: ubuntu:22.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
 
-      - name: Install build tools
+      - name: Install build tools (Ubuntu 22.04 glibc 2.35 + GCC 13 + CMake 3.28+)
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ninja-build
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl software-properties-common gpg-agent ninja-build python3 python3-pip binutils
+          add-apt-repository -y ppa:ubuntu-toolchain-r/test
+          apt-get update
+          apt-get install -y --no-install-recommends g++-13
+          pip3 install --no-cache-dir "cmake>=3.28,<4.0"
 
-      - name: Configure & Build (Host-Only, WERROR)
+      - name: Configure & Build (Host-Only, WERROR, Portable glibc 2.35)
         run: |
           SHORT_SHA="$(printf '%s' "${GITHUB_SHA}" | cut -c1-12)"
           cmake -S . -B build-host -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=g++-13 \
+            -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \
             -DVX_CUDA=OFF \
             -DVX_WERROR=ON \
             -DVX_GIT_SHA="${SHORT_SHA}"
           cmake --build build-host -j
           ctest --test-dir build-host --output-on-failure
+
+      - name: Verify GLIBC <= 2.35 & Static libstdc++ Portability
+        run: |
+          for bin in build-host/vx build-host/vx-serve build-host/vx-spec; do
+            test -x "$bin" || continue
+            if ldd "$bin" | grep -q 'libstdc++\.so'; then
+              echo "ERROR: $bin dynamically links libstdc++.so" >&2
+              exit 1
+            fi
+            BAD_GLIBC="$(readelf --version-info -W "$bin" | grep -oE 'GLIBC_2\.(3[6-9]|[4-9][0-9])' | sort -u || true)"
+            if [ -n "$BAD_GLIBC" ]; then
+              echo "ERROR: $bin requires glibc > 2.35: $BAD_GLIBC" >&2
+              exit 1
+            fi
+          done
 
       - name: Package Host Tarball
         env:
@@ -57,58 +84,182 @@ jobs:
             voltaxceed-*-linux-x86_64-host.tar.gz
             voltaxceed-*-linux-x86_64-host.sha256
 
-  build-volta:
-    name: Build Volta sm_70 CUDA 12.9 Tarball (Linux x86_64)
+  build-cuda:
+    name: Build CUDA 12.9 Tarball (70-real, Linux x86_64, glibc 2.35+)
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 180
     container:
-      image: nvidia/cuda:12.9.1-devel-ubuntu24.04
+      image: nvidia/cuda:12.9.1-devel-ubuntu22.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
 
-      - name: Install build tools
+      - name: Install build tools (Ubuntu 22.04 glibc 2.35 + GCC 13 + CMake 3.28+)
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends cmake ninja-build g++ python3
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl software-properties-common gpg-agent ninja-build python3 python3-pip binutils
+          add-apt-repository -y ppa:ubuntu-toolchain-r/test
+          apt-get update
+          apt-get install -y --no-install-recommends g++-13
+          pip3 install --no-cache-dir "cmake>=3.28,<4.0"
 
-      - name: Configure & Build (Volta sm_70, WERROR)
+      - name: Configure & Build (70-real, WERROR, Portable glibc 2.35)
         run: |
           SHORT_SHA="$(printf '%s' "${GITHUB_SHA}" | cut -c1-12)"
-          cmake -S . -B build-volta -G Ninja \
+          cmake -S . -B build-cuda -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=g++-13 \
+            -DCMAKE_CUDA_HOST_COMPILER=g++-13 \
+            -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \
             -DVX_CUDA=ON \
-            -DVX_CUDA_ARCH=70-real \
+            -DVX_CUDA_ARCH="70-real" \
+            -DVX_NVCC_THREADS=1 \
             -DVX_WERROR=ON \
             -DVX_GIT_SHA="${SHORT_SHA}"
-          cmake --build build-volta -j
-          ctest --test-dir build-volta --output-on-failure
+          cmake --build build-cuda -j 2
+          ctest --test-dir build-cuda --output-on-failure
 
-      - name: Package Volta sm_70 Tarball
+      - name: Verify GLIBC <= 2.35 & Static libstdc++ Portability
+        run: |
+          for bin in build-cuda/vx build-cuda/vx-serve build-cuda/vx-spec build-cuda/vx-prefill build-cuda/vx-tier; do
+            test -x "$bin" || continue
+            if ldd "$bin" | grep -q 'libstdc++\.so'; then
+              echo "ERROR: $bin dynamically links libstdc++.so" >&2
+              exit 1
+            fi
+            BAD_GLIBC="$(readelf --version-info -W "$bin" | grep -oE 'GLIBC_2\.(3[6-9]|[4-9][0-9])' | sort -u || true)"
+            if [ -n "$BAD_GLIBC" ]; then
+              echo "ERROR: $bin requires glibc > 2.35: $BAD_GLIBC" >&2
+              exit 1
+            fi
+          done
+
+      - name: Package CUDA Tarball (cuda12.9-sm70)
         env:
           REL_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           SAFE_TAG="$(printf '%s' "${REL_TAG}" | tr -c 'A-Za-z0-9._-' '-')"
-          PKG="voltaxceed-${SAFE_TAG}-linux-x86_64-volta-sm70-cuda12.9"
-          cmake --install build-volta --prefix "${PWD}/dist/${PKG}"
+          PKG="voltaxceed-${SAFE_TAG}-linux-x86_64-cuda12.9-sm70"
+          cmake --install build-cuda --prefix "${PWD}/dist/${PKG}"
+          rm -rf build-cuda
           tar -C "${PWD}/dist" -czf "${PKG}.tar.gz" "${PKG}"
+          rm -rf "${PWD}/dist"
           sha256sum "${PKG}.tar.gz" > "${PKG}.sha256"
 
-      - name: Upload Volta Artifact
+      - name: Upload CUDA Artifact (cuda12.9-sm70)
         uses: actions/upload-artifact@v4
         with:
-          name: release-volta
+          name: release-cuda12.9-sm70
           path: |
-            voltaxceed-*-linux-x86_64-volta-sm70-cuda12.9.tar.gz
-            voltaxceed-*-linux-x86_64-volta-sm70-cuda12.9.sha256
+            voltaxceed-*-linux-x86_64-cuda12.9-sm70.tar.gz
+            voltaxceed-*-linux-x86_64-cuda12.9-sm70.sha256
+
+  build-windows:
+    name: Build Windows x64 Archive (${{ matrix.label }})
+    runs-on: windows-2022
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suffix: cuda12.9-sm70
+            label: "CUDA 12.9 (70-real)"
+            cuda: "ON"
+            archs: "70-real"
+          - suffix: host
+            label: "Host-Only"
+            cuda: "OFF"
+            archs: ""
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Activate Visual Studio 2022 x64 MSVC toolchain
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Ensure Ninja is installed
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install -y --no-progress ninja
+          }
+
+      - name: Install CUDA 12.9 Toolkit (minimal compiler & runtime dev)
+        if: matrix.cuda == 'ON'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cudaUrl = "https://developer.download.nvidia.com/compute/cuda/12.9.1/network_installers/cuda_12.9.1_windows_network.exe"
+          $installer = Join-Path $env:RUNNER_TEMP "cuda_12.9.1_windows_network.exe"
+          curl.exe -fsSL "$cudaUrl" -o "$installer"
+          $args = @("-s", "nvcc_12.9", "cudart_12.9", "cublas_dev_12.9", "cublas_12.9", "cccl_12.9", "crt_12.9", "curand_dev_12.9")
+          $p = Start-Process -FilePath $installer -ArgumentList $args -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "CUDA 12.9 installer exited with $($p.ExitCode)" }
+          $cudaRoot = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9"
+          if (-not (Test-Path "$cudaRoot\bin\nvcc.exe")) { throw "nvcc.exe not found under $cudaRoot" }
+          "$cudaRoot\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "CUDA_PATH=$cudaRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CUDAToolkit_ROOT=$cudaRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Remove-Item -Force -ErrorAction SilentlyContinue $installer
+
+      - name: Configure, Build & Test (${{ matrix.label }}, /WX)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $shortSha = $env:GITHUB_SHA.Substring(0, [Math]::Min(12, $env:GITHUB_SHA.Length))
+          $cmakeArgs = @(
+            "-S", ".", "-B", "build-win", "-G", "Ninja",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DVX_CUDA=${{ matrix.cuda }}",
+            "-DVX_WERROR=ON",
+            "-DVX_GIT_SHA=$shortSha"
+          )
+          if ("${{ matrix.cuda }}" -eq "ON") {
+            $cmakeArgs += @("-DVX_CUDA_ARCH=${{ matrix.archs }}", "-DVX_NVCC_THREADS=1")
+          }
+          cmake @cmakeArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $jobs = if ("${{ matrix.cuda }}" -eq "ON") { 2 } else { 4 }
+          cmake --build build-win --parallel $jobs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir build-win --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package Windows Zip Archive (${{ matrix.suffix }})
+        shell: pwsh
+        env:
+          REL_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $safeTag = ($env:REL_TAG -replace '[^A-Za-z0-9._-]', '-')
+          $pkg = "voltaxceed-$safeTag-windows-x64-${{ matrix.suffix }}"
+          $stage = Join-Path $PWD "dist\$pkg"
+          cmake --install build-win --prefix "$stage"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item -Recurse -Force build-win
+          Compress-Archive -Path "$stage" -DestinationPath "$pkg.zip" -CompressionLevel Optimal
+          Remove-Item -Recurse -Force dist
+          $hash = (Get-FileHash -Path "$pkg.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText("$PWD\$pkg.sha256", "$hash  $pkg.zip`n", [System.Text.UTF8Encoding]::new($false))
+
+      - name: Upload Windows Artifact (${{ matrix.suffix }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-${{ matrix.suffix }}
+          path: |
+            voltaxceed-*-windows-x64-${{ matrix.suffix }}.zip
+            voltaxceed-*-windows-x64-${{ matrix.suffix }}.sha256
 
   publish-release:
     name: Publish GitHub Release Assets
-    needs: [build-host, build-volta]
+    needs: [build-host, build-cuda, build-windows]
     runs-on: ubuntu-24.04
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
     permissions:
       contents: write
     steps:
@@ -121,18 +272,20 @@ jobs:
       - name: Combine SHA256SUMS.txt
         run: |
           cd release-assets
-          cat *.sha256 | sort > SHA256SUMS.txt
+          cat *.sha256 | tr -d '\r' | sort -k2,2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Upload assets to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          REL_TAG: ${{ github.ref_name }}
+          REL_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
+          shopt -s nullglob
+          ASSETS=(release-assets/*.tar.gz release-assets/*.zip release-assets/SHA256SUMS.txt)
           if gh release view "${REL_TAG}" >/dev/null 2>&1; then
-            gh release upload "${REL_TAG}" release-assets/*.tar.gz release-assets/SHA256SUMS.txt --clobber
+            gh release upload "${REL_TAG}" "${ASSETS[@]}" --clobber
           else
-            gh release create "${REL_TAG}" release-assets/*.tar.gz release-assets/SHA256SUMS.txt \
+            gh release create "${REL_TAG}" "${ASSETS[@]}" \
               --verify-tag --title "VoltaXceed ${REL_TAG}" --generate-notes
           fi

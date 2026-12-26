@@ -3517,7 +3517,7 @@ struct SpecEngine::Impl {
     }
     if (!sizing_only && !sc.mtp_route_log.empty()) {
       VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&h_mroute), sizeof(int32_t) * r * D.n_used, cudaHostAllocDefault));
-      f_mroute = std::fopen(sc.mtp_route_log.c_str(), "w");
+      f_mroute = platform::fopen_utf8(sc.mtp_route_log, "w");
       if (!f_mroute) fail("spec: cannot write the MTP route log {}", sc.mtp_route_log);
       std::fprintf(f_mroute, "# MTP pass routed experts: 'P pass rows' then one line of %d ids per row\n", D.n_used);
     }

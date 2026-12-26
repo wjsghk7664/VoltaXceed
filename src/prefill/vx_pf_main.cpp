@@ -15,6 +15,7 @@
 #include <string_view>
 #include <vector>
 
+#include "cli/multicall.h"
 #include "core/error.h"
 #include "gpu/engine.h"
 #include "platform/platform.h"
@@ -23,7 +24,8 @@ namespace vx {
 int pf_command(const std::string& cmd, const std::vector<std::string>& pos, const std::map<std::string, std::string>& opt);
 }
 
-int main(int argc, char** argv) {
+namespace vx::cli {
+int vx_pf_main(int argc, char** argv) {
   const auto utf8_cli = vx::platform::init_cli_utf8(argc, argv);
   try {
     const std::string cmd = argc > 1 ? argv[1] : "";
@@ -118,3 +120,10 @@ int main(int argc, char** argv) {
     return 1;
   }
 }
+}  // namespace vx::cli
+
+#if !defined(VX_MULTICALL_EMBED)
+int main(int argc, char** argv) {
+  return vx::cli::vx_pf_main(argc, argv);
+}
+#endif

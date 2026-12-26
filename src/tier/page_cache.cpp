@@ -6,6 +6,7 @@
 #include <limits>
 
 #include "core/error.h"
+#include "platform/platform.h"
 
 #if defined(__linux__)
 #include <cerrno>
@@ -93,17 +94,17 @@ Residency residency(const std::filesystem::path& p, uint64_t off, uint64_t len, 
 BufferedFile::BufferedFile(const std::filesystem::path& p) {
 #if defined(__linux__)
   const int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
-  if (fd < 0) fail("tier: cannot open {}", p.string());
+  if (fd < 0) fail("tier: cannot open {}", platform::path_to_utf8(p));
   fd_ = fd;
 #elif defined(_WIN32)
   HANDLE h = CreateFileW(p.wstring().c_str(), GENERIC_READ,
                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                          nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (h == INVALID_HANDLE_VALUE) fail("tier: cannot open {}", p.string());
+  if (h == INVALID_HANDLE_VALUE) fail("tier: cannot open {}", platform::path_to_utf8(p));
   fd_ = reinterpret_cast<intptr_t>(h);
 #else
-  std::FILE* f = std::fopen(p.string().c_str(), "rb");
-  if (!f) fail("tier: cannot open {}", p.string());
+  std::FILE* f = platform::fopen_utf8(platform::path_to_utf8(p), "rb");
+  if (!f) fail("tier: cannot open {}", platform::path_to_utf8(p));
   fd_ = reinterpret_cast<intptr_t>(f);
 #endif
 }

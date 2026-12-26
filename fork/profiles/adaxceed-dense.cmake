@@ -1,7 +1,7 @@
 # AdaXceed-Dense fork profile (NVIDIA Ada Lovelace sm_89: RTX 4060..4090 / L40S / RTX 6000 Ada · Lightweight Dense/VLM only)
 set(CX_BRAND_NAME "AdaXceed-Dense")
 set(CX_BRAND_SLUG "adaxceed-dense")
-set(CX_FORK_VERSION "1.0.0")
+set(CX_FORK_VERSION "1.0.1")
 set(CX_COMPAT_BIN_ALIAS "adx")
 set(CX_ARCH_PACKS "ada;ampere;portable" CACHE STRING "Active architecture packs")
 set(CX_MODEL_SCOPE "dense" CACHE STRING "Model scope")

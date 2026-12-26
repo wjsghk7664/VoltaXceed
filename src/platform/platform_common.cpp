@@ -281,11 +281,37 @@ bool set_env_utf8(std::string_view name, std::string_view value) {
 #endif
 }
 
+std::FILE* fopen_utf8(std::string_view path, const char* mode) {
+  if (path.empty() || !mode || !*mode) return nullptr;
+#if defined(_WIN32)
+  const std::filesystem::path wp = utf8_path(path);
+  std::wstring wmode;
+  for (const char* p = mode; *p; ++p) {
+    wmode.push_back(static_cast<wchar_t>(static_cast<unsigned char>(*p)));
+  }
+  std::FILE* fp = nullptr;
+  return (_wfopen_s(&fp, wp.c_str(), wmode.c_str()) == 0) ? fp : nullptr;
+#else
+  const std::string p(path);
+  return std::fopen(p.c_str(), mode);
+#endif
+}
+
 Utf8CliArgs init_cli_utf8(int& argc, char**& argv) {
   Utf8CliArgs out;
 #if defined(_WIN32)
   SetConsoleCP(CP_UTF8);
   SetConsoleOutputCP(CP_UTF8);
+#ifndef ENABLE_VIRTUAL_TERMINAL_PROCESSING
+#define ENABLE_VIRTUAL_TERMINAL_PROCESSING 0x0004
+#endif
+  for (const DWORD std_id : {STD_OUTPUT_HANDLE, STD_ERROR_HANDLE}) {
+    HANDLE h = GetStdHandle(std_id);
+    DWORD cmode = 0;
+    if (h != nullptr && h != INVALID_HANDLE_VALUE && GetConsoleMode(h, &cmode)) {
+      (void)SetConsoleMode(h, cmode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+    }
+  }
   int wargc = 0;
   if (LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc)) {
     out.storage.reserve(static_cast<size_t>(wargc));

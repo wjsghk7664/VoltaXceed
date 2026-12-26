@@ -254,6 +254,14 @@ void TreeBuilder::feed(const std::vector<Dist>& qs) {
   else feed_sampled(asked, qs);
 }
 
+void TreeBuilder::feed_one(const Dist& q) {
+  if (want_.size() != 1) fail("spec: builder fed 1 distribution for {} nodes", want_.size());
+  std::vector<Dist> one;
+  one.reserve(1);
+  one.push_back(q);
+  feed(one);
+}
+
 void TreeBuilder::feed_deterministic(const std::vector<int32_t>& asked, const std::vector<Dist>& qs) {
   const auto order = [](const Pending& a, const Pending& b) { return a.pq > b.pq || (a.pq == b.pq && a.seq < b.seq); };
   for (size_t k = 0; k < asked.size(); ++k) {

@@ -21,6 +21,7 @@ struct HttpConfig {
   std::string host = "127.0.0.1";
   int port = 8080;              // 0 = any free port (tests)
   std::string api_key;          // required unless host is a loopback address
+  bool allow_unauthenticated = false;  // explicit opt-in to bind non-loopback host without --api-key
   std::string cors_allow_origin;  // "" by default per SECURITY.md (blocks cross-origin localhost; set explicitly to enable CORS)
   int threads = 32;             // connection threads (each streaming request holds one)
   int read_timeout_s = 30;      // socket read timeout in seconds

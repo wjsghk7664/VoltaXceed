@@ -1283,7 +1283,7 @@ class Mistral5GpuBackend final : public serve::Backend {
               if (has_pol) {
                 cap = std::min(cap, slot_spec_pol_[static_cast<size_t>(it.slot)].optimal_forced_draft_cap(max_chain_d, 0.90));
               }
-              int use_len = std::min(sm.len, cap);
+              int use_len = std::clamp(std::min(sm.len, cap), 0, static_cast<int>(sm.toks.size()));
               if (cfgs[k].grammar != nullptr) {
                 spec::SamplerState gs = it.st ? *it.st : spec::SamplerState{};
                 gs = spec::advance(gs, cfgs[k], it.root);
@@ -1295,6 +1295,7 @@ class Mistral5GpuBackend final : public serve::Backend {
                 }
                 use_len = valid;
               }
+              use_len = std::clamp(use_len, 0, static_cast<int>(sm.toks.size()));
               if (use_len >= 3) {
                 forced_jump.assign(sm.toks.begin(), sm.toks.begin() + use_len);
                 used_suffix_takeover[k] = 1;
@@ -1309,7 +1310,7 @@ class Mistral5GpuBackend final : public serve::Backend {
           builders[k] = std::make_unique<spec::TreeBuilder>(it.root, eng_->position(it.slot), pol, decs[k]);
           for (int32_t ftok : forced_jump) {
             if (builders[k]->done() || builders[k]->want().empty()) break;
-            builders[k]->feed({spec::point_mass(ftok)});
+            builders[k]->feed_one(spec::point_mass(ftok));
           }
         }
 
@@ -1322,11 +1323,11 @@ class Mistral5GpuBackend final : public serve::Backend {
 
         auto apply_step_policy = [&](size_t k, int step, const spec::Dist& q, float raw_conf) {
           if (!item_use_pol[k] || used_forced_jump[k] || used_suffix_takeover[k]) {
-            builders[k]->feed({q});
+            builders[k]->feed_one(q);
             return;
           }
           if (q.tok.empty()) {
-            builders[k]->feed({q});
+            builders[k]->feed_one(q);
             early_stopped[k] = 1;
             return;
           }
@@ -1352,7 +1353,7 @@ class Mistral5GpuBackend final : public serve::Backend {
           const double p_cal = pol.calibrated_token_prob(p_tok, cfgs[k].greedy(), static_cast<double>(it.relax_r));
           cur_surv[k] = std::clamp(cur_surv[k] * p_cal, 0.0, 1.0);
           cur_etau[k] = dec.cur_etau;
-          builders[k]->feed({q});
+          builders[k]->feed_one(q);
           if (dec.action == spec::ChainStepAction::StopKeep) {
             early_stopped[k] = 1;
           }

@@ -10,11 +10,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <random>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include <nlohmann/json.hpp>
 
 #include "core/error.h"
 #include "engine/tp2_executor.h"
@@ -253,7 +257,16 @@ DFlashSpec parse_dflash_spec(const vx::gguf::ModelFiles& mf) {
   } else if (const auto* mk_tok = mf.kv("tokenizer.ggml.mask_token_id")) {
     s.mask_token_id = static_cast<int32_t>(mk_tok->as_int());
   } else {
-    s.mask_token_id = 4;
+    s.mask_token_id = -1;
+    if (const auto* toks = mf.kv("tokenizer.ggml.tokens"); toks && !toks->strings.empty()) {
+      for (size_t idx = 0; idx < toks->strings.size(); ++idx) {
+        const auto& tok = toks->strings[idx];
+        if (tok == "<mask>" || tok == "<|mask|>" || tok == "[MASK]") {
+          s.mask_token_id = static_cast<int32_t>(idx);
+          break;
+        }
+      }
+    }
   }
   s.rms_eps = f32_or("dflash.attention.layer_norm_rms_epsilon", 1e-6f);
   s.rope_base = f32_or("dflash.rope.freq_base", 1000000.0f);
@@ -289,6 +302,7 @@ DFlashSpec parse_dflash_spec(const vx::gguf::ModelFiles& mf) {
   }
 
   const auto* causal_kv = mf.kv("dflash.attention.causal");
+  if (!causal_kv) causal_kv = mf.kv("dflash.is_causal");
   s.layer_is_causal.resize(static_cast<size_t>(s.n_layer));
   for (int l = 0; l < s.n_layer; ++l) {
     if (causal_kv) {
@@ -298,6 +312,368 @@ DFlashSpec parse_dflash_spec(const vx::gguf::ModelFiles& mf) {
     }
   }
   return s;
+}
+
+int32_t infer_default_mask_token_id(const model::DenseModelSpec& ts) {
+  int32_t id = -1;
+  switch (ts.family) {
+    case model::Family::Gemma4:
+    case model::Family::Gemma3:
+    case model::Family::Gemma2:
+      id = 4;  // Gemma SentencePiece `<mask>`
+      break;
+    case model::Family::MuseGlimmer:
+      id = 201818;
+      break;
+    case model::Family::Qwen:
+      if (ts.n_vocab >= 248071) id = 248070;
+      else if (ts.n_vocab >= 151670) id = 151669;
+      else if (ts.n_vocab >= 151644) id = 151643;
+      break;
+    case model::Family::Llama:
+      if (ts.n_vocab >= 128003) id = 128002;
+      break;
+    default:
+      break;
+  }
+  if (id < 0 || id >= ts.n_vocab) {
+    if (!ts.extra_eos_token_ids.empty() && ts.extra_eos_token_ids.front() >= 0 &&
+        ts.extra_eos_token_ids.front() < ts.n_vocab) {
+      id = ts.extra_eos_token_ids.front();
+    } else {
+      id = 0;
+    }
+    std::fprintf(stderr,
+                 "[DFLASH] WARNING: mask_token_id omitted in drafter metadata for arch '%s'; "
+                 "defaulting to token id %d\n",
+                 ts.arch_str.c_str(), id);
+  }
+  return id;
+}
+
+// ---- HuggingFace SafeTensors (`z-lab/*-DFlash`) Directory Loader ----
+struct DfSfTensorEntry {
+  std::filesystem::path file_path;
+  uint32_t ggml_type = 0;  // 0=F32, 1=F16, 30=BF16
+  size_t elem_bytes = 2;
+  std::vector<int64_t> shape;
+  uint64_t abs_begin = 0;
+  uint64_t abs_end = 0;
+};
+
+struct DfSfArchive {
+  std::filesystem::path config_path;
+  std::vector<std::filesystem::path> shard_paths;
+  std::unordered_map<std::string, DfSfTensorEntry> tensors;
+};
+
+bool resolve_df_sf_paths(const std::filesystem::path& p,
+                         std::filesystem::path& cfg_out,
+                         std::vector<std::filesystem::path>& shards_out) {
+  shards_out.clear();
+  std::error_code ec;
+  std::filesystem::path dir;
+  if (std::filesystem::is_directory(p, ec) && !ec) {
+    dir = p;
+    cfg_out = dir / "config.json";
+    if (!std::filesystem::is_regular_file(cfg_out, ec) || ec) return false;
+    const auto single = dir / "model.safetensors";
+    if (std::filesystem::is_regular_file(single, ec) && !ec) {
+      shards_out.push_back(single);
+      return true;
+    }
+    const auto idx_p = dir / "model.safetensors.index.json";
+    if (std::filesystem::is_regular_file(idx_p, ec) && !ec) {
+      try {
+        std::ifstream f(idx_p, std::ios::binary);
+        if (!f) return false;
+        const nlohmann::json j = nlohmann::json::parse(f);
+        if (!j.is_object() || !j.contains("weight_map") || !j["weight_map"].is_object()) return false;
+        std::vector<std::string> seen;
+        for (auto it = j["weight_map"].begin(); it != j["weight_map"].end(); ++it) {
+          if (!it.value().is_string()) continue;
+          const std::string rel = it.value().get<std::string>();
+          if (std::find(seen.begin(), seen.end(), rel) == seen.end()) {
+            const auto sp = dir / vx::platform::utf8_path(rel);
+            if (!std::filesystem::is_regular_file(sp, ec) || ec) return false;
+            seen.push_back(rel);
+            shards_out.push_back(sp);
+          }
+        }
+        return !shards_out.empty();
+      } catch (...) {
+        return false;
+      }
+    }
+    return false;
+  }
+  if (std::filesystem::is_regular_file(p, ec) && !ec && p.extension() == ".safetensors") {
+    cfg_out = p.parent_path() / "config.json";
+    if (!std::filesystem::is_regular_file(cfg_out, ec) || ec) return false;
+    shards_out.push_back(p);
+    return true;
+  }
+  return false;
+}
+
+DFlashSpec parse_df_sf_spec_file(const std::filesystem::path& cfg_path) {
+  std::ifstream f(cfg_path, std::ios::binary);
+  if (!f) vx::fail("DFlash SafeTensors: cannot open '{}'", vx::platform::path_to_utf8(cfg_path));
+  const nlohmann::json j = nlohmann::json::parse(f);
+  if (!j.is_object()) vx::fail("DFlash SafeTensors: config.json must be a JSON object");
+
+  const nlohmann::json* df_cfg = (j.contains("dflash_config") && j["dflash_config"].is_object())
+                                     ? &j["dflash_config"]
+                                     : nullptr;
+  auto get_i = [&](const char* k, int def) -> int {
+    if (df_cfg && df_cfg->contains(k) && (*df_cfg)[k].is_number_integer()) return (*df_cfg)[k].get<int>();
+    if (j.contains(k) && j[k].is_number_integer()) return j[k].get<int>();
+    return def;
+  };
+  auto get_f = [&](const char* k, float def) -> float {
+    if (df_cfg && df_cfg->contains(k) && (*df_cfg)[k].is_number()) return (*df_cfg)[k].get<float>();
+    if (j.contains(k) && j[k].is_number()) return j[k].get<float>();
+    return def;
+  };
+
+  DFlashSpec s{};
+  s.name = vx::platform::path_to_utf8(cfg_path.parent_path().filename());
+  if (s.name.empty()) s.name = "dflash-safetensors";
+  s.n_layer = get_i("num_hidden_layers", 5);
+  s.n_embd = get_i("hidden_size", 4096);
+  s.n_ff = get_i("intermediate_size", s.n_embd * 3);
+  s.n_head = get_i("num_attention_heads", 32);
+  s.n_head_kv = get_i("num_key_value_heads", s.n_head);
+  s.head_dim = get_i("head_dim", s.n_embd / std::max(1, s.n_head));
+  s.block_size = std::clamp(get_i("block_size", 16), 2, engine::kMaxSpecWindow);
+  if (df_cfg && df_cfg->contains("mask_token_id") && (*df_cfg)["mask_token_id"].is_number_integer()) {
+    s.mask_token_id = (*df_cfg)["mask_token_id"].get<int32_t>();
+  } else if (j.contains("mask_token_id") && j["mask_token_id"].is_number_integer()) {
+    s.mask_token_id = j["mask_token_id"].get<int32_t>();
+  } else {
+    s.mask_token_id = -1;
+  }
+  s.rms_eps = get_f("rms_norm_eps", 1e-6f);
+  s.rope_base = get_f("rope_theta", 1000000.0f);
+  s.sliding_window = get_i("sliding_window", 2048);
+  s.final_logit_softcap = get_f("final_logit_softcapping", 0.0f);
+  s.input_embedding_scale = get_f("input_embedding_scale", 0.0f);
+  s.output_multiplier = get_f("output_multiplier", 1.0f);
+
+  s.conv_kernel_size = get_i("conv_kernel_size", 0);
+  s.conv_group_size = get_i("conv_group_size", 0);
+  s.selector_rank = get_i("selector_rank", 0);
+  s.selector_top_k = get_i("selector_top_k", 0);
+  s.is_dflash2 = (s.conv_kernel_size > 0 && s.conv_group_size > 0) ||
+                 (s.selector_rank > 0 && s.selector_top_k > 0);
+
+  const nlohmann::json* tids = nullptr;
+  if (df_cfg && df_cfg->contains("target_layer_ids") && (*df_cfg)["target_layer_ids"].is_array()) {
+    tids = &(*df_cfg)["target_layer_ids"];
+  } else if (df_cfg && df_cfg->contains("target_layers") && (*df_cfg)["target_layers"].is_array()) {
+    tids = &(*df_cfg)["target_layers"];
+  } else if (j.contains("target_layer_ids") && j["target_layer_ids"].is_array()) {
+    tids = &j["target_layer_ids"];
+  } else if (j.contains("target_layers") && j["target_layers"].is_array()) {
+    tids = &j["target_layers"];
+  }
+  if (!tids || tids->empty()) {
+    vx::fail("DFlash SafeTensors: config.json missing dflash_config.target_layer_ids (or target_layers)");
+  }
+  for (const auto& v : *tids) {
+    if (!v.is_number_integer()) vx::fail("DFlash SafeTensors: non-integer target_layer_ids entry");
+    s.target_layer_ids.push_back(v.get<int32_t>());
+  }
+
+  s.layer_is_sliding.assign(static_cast<size_t>(s.n_layer), false);
+  if (j.contains("layer_types") && j["layer_types"].is_array()) {
+    const auto& lt = j["layer_types"];
+    for (int l = 0; l < s.n_layer && static_cast<size_t>(l) < lt.size(); ++l) {
+      if (lt[static_cast<size_t>(l)].is_string()) {
+        s.layer_is_sliding[static_cast<size_t>(l)] =
+            (lt[static_cast<size_t>(l)].get<std::string>() == "sliding_attention");
+      }
+    }
+  }
+
+  s.layer_is_causal.assign(static_cast<size_t>(s.n_layer), false);
+  bool has_explicit_causal = false;
+  bool explicit_causal = false;
+  auto read_bool_opt = [&](const nlohmann::json* obj, const char* key) {
+    if (!obj || has_explicit_causal || !obj->contains(key)) return;
+    if ((*obj)[key].is_boolean()) {
+      has_explicit_causal = true;
+      explicit_causal = (*obj)[key].get<bool>();
+    } else if ((*obj)[key].is_number_integer()) {
+      has_explicit_causal = true;
+      explicit_causal = ((*obj)[key].get<int>() != 0);
+    }
+  };
+  read_bool_opt(df_cfg, "is_causal");
+  read_bool_opt(df_cfg, "attention_causal");
+  read_bool_opt(&j, "is_causal");
+  read_bool_opt(&j, "attention_causal");
+  for (int l = 0; l < s.n_layer; ++l) {
+    s.layer_is_causal[static_cast<size_t>(l)] =
+        has_explicit_causal ? explicit_causal : s.layer_is_sliding[static_cast<size_t>(l)];
+  }
+  return s;
+}
+
+DfSfArchive open_df_safetensors(const std::filesystem::path& cfg_path,
+                                const std::vector<std::filesystem::path>& shard_paths) {
+  DfSfArchive ar{};
+  ar.config_path = cfg_path;
+  ar.shard_paths = shard_paths;
+  for (const auto& st_path : shard_paths) {
+    std::error_code ec;
+    const uint64_t fsz = std::filesystem::file_size(st_path, ec);
+    if (ec || fsz < 16) {
+      vx::fail("DFlash SafeTensors: invalid file '{}'", vx::platform::path_to_utf8(st_path));
+    }
+    std::ifstream f(st_path, std::ios::binary);
+    if (!f) vx::fail("DFlash SafeTensors: cannot open '{}'", vx::platform::path_to_utf8(st_path));
+    uint64_t hdr_len = 0;
+    f.read(reinterpret_cast<char*>(&hdr_len), 8);
+    if (!f || hdr_len == 0 || hdr_len > (64ULL << 20) || 8ULL + hdr_len > fsz) {
+      vx::fail("DFlash SafeTensors: corrupt header length {} in '{}'", hdr_len, vx::platform::path_to_utf8(st_path));
+    }
+    std::string hdr_str(static_cast<size_t>(hdr_len), '\0');
+    f.read(hdr_str.data(), static_cast<std::streamsize>(hdr_len));
+    if (!f) vx::fail("DFlash SafeTensors: truncated header in '{}'", vx::platform::path_to_utf8(st_path));
+    const uint64_t data_base = 8ULL + hdr_len;
+
+    const nlohmann::json j = nlohmann::json::parse(hdr_str);
+    if (!j.is_object()) vx::fail("DFlash SafeTensors: header is not a JSON object");
+    for (auto it = j.begin(); it != j.end(); ++it) {
+      if (it.key() == "__metadata__" || !it.value().is_object()) continue;
+      const auto& obj = it.value();
+      const std::string dt = obj.value("dtype", std::string());
+      DfSfTensorEntry e{};
+      e.file_path = st_path;
+      if (dt == "BF16") { e.ggml_type = static_cast<uint32_t>(vx::GgmlType::BF16); e.elem_bytes = 2u; }
+      else if (dt == "F16") { e.ggml_type = static_cast<uint32_t>(vx::GgmlType::F16); e.elem_bytes = 2u; }
+      else if (dt == "F32") { e.ggml_type = static_cast<uint32_t>(vx::GgmlType::F32); e.elem_bytes = 4u; }
+      else continue;
+      if (!obj.contains("shape") || !obj["shape"].is_array() ||
+          !obj.contains("data_offsets") || !obj["data_offsets"].is_array() || obj["data_offsets"].size() != 2) {
+        continue;
+      }
+      for (const auto& d : obj["shape"]) e.shape.push_back(d.get<int64_t>());
+      const uint64_t b0 = obj["data_offsets"][0].get<uint64_t>();
+      const uint64_t b1 = obj["data_offsets"][1].get<uint64_t>();
+      if (b1 < b0 || data_base + b1 > fsz) {
+        vx::fail("DFlash SafeTensors: tensor '{}' offsets out of bounds", it.key());
+      }
+      e.abs_begin = data_base + b0;
+      e.abs_end = data_base + b1;
+      ar.tensors.emplace(it.key(), std::move(e));
+    }
+  }
+  return ar;
+}
+
+const DfSfTensorEntry* try_find_df_sf_tensor(const DfSfArchive& ar, const std::vector<std::string>& names) {
+  for (const auto& nm : names) {
+    auto it = ar.tensors.find(nm);
+    if (it != ar.tensors.end()) return &it->second;
+  }
+  return nullptr;
+}
+
+const DfSfTensorEntry& find_df_sf_tensor(const DfSfArchive& ar, const std::vector<std::string>& names) {
+  if (const auto* e = try_find_df_sf_tensor(ar, names)) return *e;
+  vx::fail("DFlash SafeTensors: missing required tensor '{}'", names.empty() ? "" : names[0]);
+}
+
+std::vector<uint8_t> read_df_sf_bytes(const DfSfTensorEntry& e, std::string_view label) {
+  const size_t nbytes = static_cast<size_t>(e.abs_end - e.abs_begin);
+  std::ifstream f(e.file_path, std::ios::binary);
+  if (!f) vx::fail("DFlash SafeTensors: cannot open '{}' for '{}'", vx::platform::path_to_utf8(e.file_path), label);
+  std::vector<uint8_t> raw(nbytes);
+  f.seekg(static_cast<std::streamoff>(e.abs_begin), std::ios::beg);
+  f.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(nbytes));
+  if (!f) vx::fail("DFlash SafeTensors: short read for '{}'", label);
+  return raw;
+}
+
+float* df_upload_sf_f32_tensor(const DfSfArchive& ar, const std::vector<std::string>& names, int expected_len,
+                               bool required = true) {
+  const auto* e = try_find_df_sf_tensor(ar, names);
+  if (!e) {
+    if (!required) return nullptr;
+    vx::fail("DFlash SafeTensors: missing required tensor '{}'", names.empty() ? "" : names[0]);
+  }
+  int64_t elems = 1;
+  for (int64_t d : e->shape) elems *= d;
+  if (elems != expected_len) {
+    vx::fail("DFlash SafeTensors: tensor '{}' elems {} != expected {}", names[0], elems, expected_len);
+  }
+  const size_t expect_b = static_cast<size_t>(expected_len) * e->elem_bytes;
+  if (static_cast<size_t>(e->abs_end - e->abs_begin) != expect_b) {
+    vx::fail("DFlash SafeTensors: tensor '{}' byte size mismatch", names[0]);
+  }
+  const std::vector<uint8_t> raw = read_df_sf_bytes(*e, names[0]);
+  std::vector<float> host(static_cast<size_t>(expected_len));
+  vx::quant::dequant_row(e->ggml_type, raw.data(), expected_len, host.data());
+  float* d = nullptr;
+  AXD_DF_CK(cudaMalloc(&d, static_cast<size_t>(expected_len) * sizeof(float)));
+  AXD_DF_CK(cudaMemcpy(d, host.data(), static_cast<size_t>(expected_len) * sizeof(float), cudaMemcpyHostToDevice));
+  return d;
+}
+
+DeviceWeight2D df_upload_sf_2d_tensor(const DfSfArchive& ar, const std::vector<std::string>& names,
+                                      int expected_rows, int expected_cols) {
+  const auto& e = find_df_sf_tensor(ar, names);
+  if (e.shape.size() != 2 || e.shape[0] != expected_rows || e.shape[1] != expected_cols) {
+    vx::fail("DFlash SafeTensors: tensor '{}' shape mismatch (expected [{}, {}])",
+             names[0], expected_rows, expected_cols);
+  }
+  const size_t expect_b = static_cast<size_t>(expected_rows) * static_cast<size_t>(expected_cols) * e.elem_bytes;
+  if (static_cast<size_t>(e.abs_end - e.abs_begin) != expect_b) {
+    vx::fail("DFlash SafeTensors: tensor '{}' byte size mismatch", names[0]);
+  }
+  const std::vector<uint8_t> raw = read_df_sf_bytes(e, names[0]);
+  DeviceWeight2D w{};
+  w.type = e.ggml_type;
+  w.nrows = expected_rows;
+  w.ncols = expected_cols;
+  w.row_bytes = static_cast<size_t>(expected_cols) * e.elem_bytes;
+  w.scale2 = 1.0f;
+  w.d_ptr = static_cast<uint8_t*>(df_alloc_padded(expect_b));
+  AXD_DF_CK(cudaMemcpy(w.d_ptr, raw.data(), expect_b, cudaMemcpyHostToDevice));
+  return w;
+}
+
+uint64_t estimate_dflash_vram_from_spec(const DFlashSpec& s, uint64_t weight_b, int max_context, int max_slots) {
+  const int slots = std::clamp(max_slots, 1, engine::kMaxBatchSlots);
+  const int spec_win = std::max(engine::kMaxSpecWindow, s.block_size);
+  uint64_t kv_b = 0;
+  for (int l = 0; l < s.n_layer; ++l) {
+    const bool swa = s.layer_is_sliding[static_cast<size_t>(l)] && s.sliding_window > 0;
+    const int cap = swa ? dflash2::kv_ring_capacity(max_context + spec_win, s.sliding_window)
+                        : (max_context + spec_win + 8);
+    kv_b += static_cast<uint64_t>(cap) * static_cast<uint64_t>(slots) * 2ull * s.kv_dim() * sizeof(__half);
+  }
+  const uint64_t ic = (slots > 1) ? static_cast<uint64_t>(std::max(engine::kMaxBatchTokens, 256))
+                                  : static_cast<uint64_t>(kIngestChunk);
+  const uint64_t mw = (slots > 1) ? static_cast<uint64_t>(engine::kMaxBatchTokens)
+                                  : static_cast<uint64_t>(engine::kMaxSpecWindow);
+  const uint64_t act_cap = std::max(ic, mw);
+  const uint64_t act_b =
+      (ic * static_cast<uint64_t>(s.concat_tap_dim()) +
+       2ull * ic * static_cast<uint64_t>(s.n_embd) +
+       3ull * mw * static_cast<uint64_t>(s.n_embd) +
+       2ull * mw * static_cast<uint64_t>(s.q_dim()) +
+       2ull * act_cap * static_cast<uint64_t>(s.kv_dim()) +
+       2ull * mw * static_cast<uint64_t>(s.n_ff)) * sizeof(float) +
+      mw * static_cast<uint64_t>(kern::gpu::kFitqLmArgmaxMaxChunks) * (sizeof(float) + sizeof(int32_t));
+  const uint64_t logits_min_b = 32ull * 1024 * 1024;
+  const uint64_t tap_b = static_cast<uint64_t>(engine::kPrefillChunkSize) * s.concat_tap_dim() * sizeof(uint16_t);
+  const int max_k = std::max({s.concat_tap_dim(), s.n_embd, s.q_dim(), s.n_ff});
+  const uint64_t unpack_b = 128ull * static_cast<uint64_t>(max_k) * sizeof(__half);
+  const uint64_t safety_b = (slots > 1) ? (192ull * 1024 * 1024) : (160ull * 1024 * 1024);
+  return weight_b + kv_b + tap_b + act_b + logits_min_b + unpack_b + safety_b;
 }
 
 static __global__ void __launch_bounds__(256) k_unpack_bf16_taps(
@@ -2323,11 +2699,13 @@ static __global__ void __launch_bounds__(256) k_ctx_kv_prep_and_cache_write_batc
       sq += kv * kv;
       vh_dst[d] = __float2half_rn(vh_in[d]);
     }
-    sq = kern::gpu::warp_reduce_sum(sq);
-    const float inv_rms = rsqrtf(sq / static_cast<float>(head_dim) + rms_eps);
-    for (int u = 0; u < n_per_lane; ++u) {
-      const int d = u * 32 + lane;
-      k_smem[warp][d] *= (inv_rms * k_norm_w[d]);
+    if (k_norm_w != nullptr) {
+      sq = kern::gpu::warp_reduce_sum(sq);
+      const float inv_rms = rsqrtf(sq / static_cast<float>(head_dim) + rms_eps);
+      for (int u = 0; u < n_per_lane; ++u) {
+        const int d = u * 32 + lane;
+        k_smem[warp][d] *= (inv_rms * k_norm_w[d]);
+      }
     }
     __syncwarp();
 
@@ -2388,11 +2766,13 @@ static __global__ void __launch_bounds__(256) k_ctx_kv_prep_and_cache_write(
       sq += kv * kv;
       vh_dst[d] = __float2half_rn(vh_in[d]);
     }
-    sq = kern::gpu::warp_reduce_sum(sq);
-    const float inv_rms = rsqrtf(sq / static_cast<float>(head_dim) + rms_eps);
-    for (int u = 0; u < n_per_lane; ++u) {
-      const int d = u * 32 + lane;
-      k_smem[warp][d] *= (inv_rms * k_norm_w[d]);
+    if (k_norm_w != nullptr) {
+      sq = kern::gpu::warp_reduce_sum(sq);
+      const float inv_rms = rsqrtf(sq / static_cast<float>(head_dim) + rms_eps);
+      for (int u = 0; u < n_per_lane; ++u) {
+        const int d = u * 32 + lane;
+        k_smem[warp][d] *= (inv_rms * k_norm_w[d]);
+      }
     }
     __syncwarp();
 
@@ -2424,9 +2804,41 @@ bool is_dflash_gguf(const vx::gguf::ModelFiles& mf) {
   return arch != nullptr && (arch->s == "dflash" || arch->s == "dflash2");
 }
 
+bool is_dflash_safetensors_dir(const std::filesystem::path& path) {
+  std::filesystem::path cfg_p;
+  std::vector<std::filesystem::path> shards;
+  if (!resolve_df_sf_paths(path, cfg_p, shards)) return false;
+  try {
+    std::ifstream f(cfg_p, std::ios::binary);
+    if (!f) return false;
+    const nlohmann::json j = nlohmann::json::parse(f);
+    if (!j.is_object()) return false;
+    if (j.contains("dflash_config") && j["dflash_config"].is_object() &&
+        (j["dflash_config"].contains("target_layer_ids") || j["dflash_config"].contains("target_layers"))) {
+      return true;
+    }
+    if (j.contains("architectures") && j["architectures"].is_array()) {
+      for (const auto& a : j["architectures"]) {
+        if (a.is_string() && a.get<std::string>().find("DFlash") != std::string::npos) return true;
+      }
+    }
+  } catch (...) {
+  }
+  return false;
+}
+
+DFlashSpec parse_dflash_safetensors_spec(const std::filesystem::path& path) {
+  std::filesystem::path cfg_p;
+  std::vector<std::filesystem::path> shards;
+  if (!resolve_df_sf_paths(path, cfg_p, shards)) {
+    vx::fail("DFlash SafeTensors: '{}' does not contain config.json + model.safetensors",
+             vx::platform::path_to_utf8(path));
+  }
+  return parse_df_sf_spec_file(cfg_p);
+}
+
 uint64_t estimate_dflash_vram_bytes(const vx::gguf::ModelFiles& mf, int max_context, int max_slots) {
   const auto s = parse_dflash_spec(mf);
-  const int slots = std::clamp(max_slots, 1, engine::kMaxBatchSlots);
   uint64_t weight_b = 0;
   for (const auto* ti : mf.tensors()) {
     // 1D norms & conv_base tensors are promoted to FP32 on device by df_upload_f32_tensor.
@@ -2436,34 +2848,25 @@ uint64_t estimate_dflash_vram_bytes(const vx::gguf::ModelFiles& mf, int max_cont
         promoted_f32 ? std::max<uint64_t>(ti->nbytes, ti->n_elems * sizeof(float)) : ti->nbytes;
     weight_b += dev_bytes + 64;
   }
+  return estimate_dflash_vram_from_spec(s, weight_b, max_context, max_slots);
+}
 
-  const int spec_win = std::max(engine::kMaxSpecWindow, s.block_size);
-  uint64_t kv_b = 0;
-  for (int l = 0; l < s.n_layer; ++l) {
-    const bool swa = s.layer_is_sliding[static_cast<size_t>(l)] && s.sliding_window > 0;
-    const int cap = swa ? dflash2::kv_ring_capacity(max_context + spec_win, s.sliding_window)
-                        : (max_context + spec_win + 8);
-    kv_b += static_cast<uint64_t>(cap) * static_cast<uint64_t>(slots) * 2ull * s.kv_dim() * sizeof(__half);
+uint64_t estimate_dflash_safetensors_vram_bytes(const std::filesystem::path& path, int max_context, int max_slots) {
+  std::filesystem::path cfg_p;
+  std::vector<std::filesystem::path> shards;
+  if (!resolve_df_sf_paths(path, cfg_p, shards)) {
+    vx::fail("DFlash SafeTensors: '{}' does not contain config.json + model.safetensors",
+             vx::platform::path_to_utf8(path));
   }
-  const uint64_t ic = (slots > 1) ? static_cast<uint64_t>(std::max(engine::kMaxBatchTokens, 256))
-                                  : static_cast<uint64_t>(kIngestChunk);
-  const uint64_t mw = (slots > 1) ? static_cast<uint64_t>(engine::kMaxBatchTokens)
-                                  : static_cast<uint64_t>(engine::kMaxSpecWindow);
-  const uint64_t act_cap = std::max(ic, mw);
-  const uint64_t act_b =
-      (ic * static_cast<uint64_t>(s.concat_tap_dim()) +
-       2ull * ic * static_cast<uint64_t>(s.n_embd) +
-       3ull * mw * static_cast<uint64_t>(s.n_embd) +
-       2ull * mw * static_cast<uint64_t>(s.q_dim()) +
-       2ull * act_cap * static_cast<uint64_t>(s.kv_dim()) +
-       2ull * mw * static_cast<uint64_t>(s.n_ff)) * sizeof(float) +
-      mw * static_cast<uint64_t>(kern::gpu::kFitqLmArgmaxMaxChunks) * (sizeof(float) + sizeof(int32_t));
-  const uint64_t logits_min_b = 32ull * 1024 * 1024;
-  const uint64_t tap_b = static_cast<uint64_t>(engine::kPrefillChunkSize) * s.concat_tap_dim() * sizeof(uint16_t);
-  const int max_k = std::max({s.concat_tap_dim(), s.n_embd, s.q_dim(), s.n_ff});
-  const uint64_t unpack_b = 128ull * static_cast<uint64_t>(max_k) * sizeof(__half);
-  const uint64_t safety_b = (slots > 1) ? (192ull * 1024 * 1024) : (160ull * 1024 * 1024);
-  return weight_b + kv_b + tap_b + act_b + logits_min_b + unpack_b + safety_b;
+  const auto s = parse_df_sf_spec_file(cfg_p);
+  uint64_t weight_b = 0;
+  std::error_code ec;
+  for (const auto& sp : shards) {
+    const uint64_t sz = std::filesystem::file_size(sp, ec);
+    if (!ec) weight_b += sz;
+  }
+  weight_b += 4ull * 1024 * 1024;  // FP32 norm promotion & 64B padding cushion
+  return estimate_dflash_vram_from_spec(s, weight_b, max_context, max_slots);
 }
 
 struct DFlashDrafter::Impl {
@@ -2710,7 +3113,32 @@ struct DFlashDrafter::Impl {
     }
   }
 
-  void init(const vx::gguf::ModelFiles& mf, const std::string& svd_head_path) {
+  Impl(const std::filesystem::path& sf_path,
+       engine::HybridDenseEngine& tgt,
+       int dev,
+       int rank_arg,
+       int max_ctx,
+       int slots_arg,
+       const std::string& svd_head_path)
+      : spec(parse_dflash_safetensors_spec(sf_path)),
+        target(tgt),
+        device(dev),
+        tp_rank(rank_arg),
+        max_context(max_ctx),
+        max_slots(std::clamp(slots_arg, 1, engine::kMaxBatchSlots)) {
+    slot_committed.assign(static_cast<size_t>(max_slots), 0);
+    slot_max_committed.assign(static_cast<size_t>(max_slots), 0);
+    slot_min_valid_pos.assign(static_cast<size_t>(max_slots), 0);
+    slot_max_written_end.assign(static_cast<size_t>(max_slots), 0);
+    try {
+      init_safetensors(sf_path, svd_head_path);
+    } catch (...) {
+      cleanup();
+      throw;
+    }
+  }
+
+  void init_common_setup() {
     if (!target.supports_dflash()) {
       vx::fail(
           "DFlashDrafter: target engine backend does not support DFlash target-layer taps "
@@ -2732,6 +3160,13 @@ struct DFlashDrafter::Impl {
     if (spec.head_dim > 256 || (spec.head_dim % 32) != 0) {
       vx::fail("DFlash head_dim {} unsupported (expected multiple of 32 <= 256)", spec.head_dim);
     }
+    if (spec.mask_token_id < 0) {
+      spec.mask_token_id = infer_default_mask_token_id(target.spec());
+    }
+    if (spec.mask_token_id < 0 || spec.mask_token_id >= target.spec().n_vocab) {
+      vx::fail("DFlashDrafter: mask_token_id {} out of target vocab range [0, {})",
+               spec.mask_token_id, target.spec().n_vocab);
+    }
 
     AXD_DF_CK(cudaSetDevice(device));
     AXD_DF_CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
@@ -2746,6 +3181,32 @@ struct DFlashDrafter::Impl {
         eff_embd_scale = std::strtof(env_sc, nullptr);
       }
     }
+  }
+
+  void alloc_layer_kv_caches(LayerGpu& lg) {
+    const size_t kv_bytes =
+        static_cast<size_t>(lg.kv_cap_tokens) * static_cast<size_t>(max_slots) * spec.kv_dim() * sizeof(__half);
+    if (lg.is_sliding) {
+      if (uniform_swa_ring_cap == 0) {
+        uniform_swa_ring_cap = lg.swa_ring_cap;
+        uniform_swa_slot_stride = lg.kv_cap_tokens;
+      }
+      if (lg.swa_ring_cap > 0) {
+        min_swa_ring_cap = (min_swa_ring_cap == 0) ? lg.swa_ring_cap : std::min(min_swa_ring_cap, lg.swa_ring_cap);
+      }
+    } else {
+      if (uniform_glob_slot_stride == 0) {
+        uniform_glob_slot_stride = lg.kv_cap_tokens;
+      }
+    }
+    AXD_DF_CK(cudaMalloc(&lg.d_k_cache, kv_bytes));
+    AXD_DF_CK(cudaMalloc(&lg.d_v_cache, kv_bytes));
+    AXD_DF_CK(cudaMemset(lg.d_k_cache, 0, kv_bytes));
+    AXD_DF_CK(cudaMemset(lg.d_v_cache, 0, kv_bytes));
+  }
+
+  void init(const vx::gguf::ModelFiles& mf, const std::string& svd_head_path) {
+    init_common_setup();
 
     w_fc = df_upload_2d_tensor(mf, "fc.weight", spec.n_embd, spec.concat_tap_dim());
     const char* hnorm_key = (mf.tensor("hidden_norm.weight") != nullptr)
@@ -2789,8 +3250,12 @@ struct DFlashDrafter::Impl {
 
       lg.d_attn_norm = df_upload_f32_tensor(mf, p + "attn_norm.weight", spec.n_embd);
       lg.d_ffn_norm = df_upload_f32_tensor(mf, p + "ffn_norm.weight", spec.n_embd);
-      lg.d_q_norm = df_upload_f32_tensor(mf, p + "attn_q_norm.weight", spec.head_dim);
-      lg.d_k_norm = df_upload_f32_tensor(mf, p + "attn_k_norm.weight", spec.head_dim);
+      if (mf.tensor(p + "attn_q_norm.weight") != nullptr) {
+        lg.d_q_norm = df_upload_f32_tensor(mf, p + "attn_q_norm.weight", spec.head_dim);
+      }
+      if (mf.tensor(p + "attn_k_norm.weight") != nullptr) {
+        lg.d_k_norm = df_upload_f32_tensor(mf, p + "attn_k_norm.weight", spec.head_dim);
+      }
 
       lg.wq = df_upload_2d_tensor(mf, p + "attn_q.weight", spec.q_dim(), spec.n_embd);
       if (!df_try_upload_concat2_fitq_sp(mf, p + "attn_k.weight", spec.kv_dim(),
@@ -2832,27 +3297,129 @@ struct DFlashDrafter::Impl {
         lg.has_ffn_conv = true;
         any_conv = true;
       }
-
-      const size_t kv_bytes =
-          static_cast<size_t>(lg.kv_cap_tokens) * static_cast<size_t>(max_slots) * spec.kv_dim() * sizeof(__half);
-      if (lg.is_sliding) {
-        if (uniform_swa_ring_cap == 0) {
-          uniform_swa_ring_cap = lg.swa_ring_cap;
-          uniform_swa_slot_stride = lg.kv_cap_tokens;
-        }
-        if (lg.swa_ring_cap > 0) {
-          min_swa_ring_cap = (min_swa_ring_cap == 0) ? lg.swa_ring_cap : std::min(min_swa_ring_cap, lg.swa_ring_cap);
-        }
-      } else {
-        if (uniform_glob_slot_stride == 0) {
-          uniform_glob_slot_stride = lg.kv_cap_tokens;
-        }
-      }
-      AXD_DF_CK(cudaMalloc(&lg.d_k_cache, kv_bytes));
-      AXD_DF_CK(cudaMalloc(&lg.d_v_cache, kv_bytes));
-      AXD_DF_CK(cudaMemset(lg.d_k_cache, 0, kv_bytes));
-      AXD_DF_CK(cudaMemset(lg.d_v_cache, 0, kv_bytes));
+      alloc_layer_kv_caches(lg);
     }
+    init_common_tail(any_conv, svd_head_path);
+  }
+
+  void init_safetensors(const std::filesystem::path& sf_path, const std::string& svd_head_path) {
+    std::filesystem::path cfg_p;
+    std::vector<std::filesystem::path> shards;
+    if (!resolve_df_sf_paths(sf_path, cfg_p, shards)) {
+      vx::fail("DFlash SafeTensors: '{}' missing config.json or model.safetensors",
+               vx::platform::path_to_utf8(sf_path));
+    }
+    const DfSfArchive ar = open_df_safetensors(cfg_p, shards);
+    init_common_setup();
+
+    w_fc = df_upload_sf_2d_tensor(ar, {"fc.weight", "model.fc.weight"}, spec.n_embd, spec.concat_tap_dim());
+    d_hidden_norm = df_upload_sf_f32_tensor(
+        ar, {"hidden_norm.weight", "model.hidden_norm.weight", "enc.output_norm.weight"}, spec.n_embd);
+    d_output_norm = df_upload_sf_f32_tensor(
+        ar, {"norm.weight", "output_norm.weight", "model.norm.weight"}, spec.n_embd);
+
+    const int n_vocab = target.spec().n_vocab;
+    const std::vector<std::string> sel_h_names = {
+        "selector_hidden.weight", "selector.hidden.weight", "candidate_selector.hidden.weight",
+        "model.selector_hidden.weight"};
+    if (const auto* sh_e = try_find_df_sf_tensor(ar, sel_h_names)) {
+      if (spec.selector_rank <= 0 && !sh_e->shape.empty()) spec.selector_rank = static_cast<int>(sh_e->shape[0]);
+      if (spec.selector_top_k <= 0) spec.selector_top_k = 16;
+      if (spec.selector_rank > 512) vx::fail("DFlash-2 selector_rank={} > 512 unsupported", spec.selector_rank);
+      if (spec.selector_top_k > kMaxSelTopK) {
+        vx::fail("DFlash-2 selector_top_k={} > {} unsupported", spec.selector_top_k, kMaxSelTopK);
+      }
+      w_sel_hidden = df_upload_sf_2d_tensor(ar, sel_h_names, spec.selector_rank, spec.n_embd);
+      w_sel_pred = df_upload_sf_2d_tensor(
+          ar, {"selector_predecessor.weight", "selector.predecessor.weight", "candidate_selector.predecessor.weight",
+               "model.selector_predecessor.weight"},
+          n_vocab, spec.selector_rank);
+      w_sel_succ = df_upload_sf_2d_tensor(
+          ar, {"selector_successor.weight", "selector.successor.weight", "candidate_selector.successor.weight",
+               "model.selector_successor.weight"},
+          n_vocab, spec.selector_rank);
+      has_selector = true;
+      spec.is_dflash2 = true;
+      proposal_top_k_val = std::clamp(spec.selector_top_k, 1, kMaxSelTopK);
+    } else {
+      proposal_top_k_val = 16;
+    }
+
+    layers.resize(static_cast<size_t>(spec.n_layer));
+    bool any_conv = false;
+    for (int l = 0; l < spec.n_layer; ++l) {
+      auto& lg = layers[static_cast<size_t>(l)];
+      const std::string p1 = "layers." + std::to_string(l) + ".";
+      const std::string p2 = "model.layers." + std::to_string(l) + ".";
+      lg.is_sliding = spec.layer_is_sliding[static_cast<size_t>(l)] && (spec.sliding_window > 0);
+      lg.is_causal = spec.layer_is_causal[static_cast<size_t>(l)];
+      lg.swa_ring_cap = lg.is_sliding
+                            ? dflash2::kv_ring_capacity(max_context + engine::kMaxSpecWindow, spec.sliding_window)
+                            : 0;
+      lg.kv_cap_tokens = lg.is_sliding ? lg.swa_ring_cap
+                                       : (max_context + engine::kMaxSpecWindow + 8);
+
+      lg.d_attn_norm = df_upload_sf_f32_tensor(
+          ar, {p1 + "input_layernorm.weight", p2 + "input_layernorm.weight"}, spec.n_embd);
+      lg.d_ffn_norm = df_upload_sf_f32_tensor(
+          ar, {p1 + "post_attention_layernorm.weight", p2 + "post_attention_layernorm.weight"}, spec.n_embd);
+      lg.d_q_norm = df_upload_sf_f32_tensor(
+          ar, {p1 + "self_attn.q_norm.weight", p2 + "self_attn.q_norm.weight"}, spec.head_dim, /*required=*/false);
+      lg.d_k_norm = df_upload_sf_f32_tensor(
+          ar, {p1 + "self_attn.k_norm.weight", p2 + "self_attn.k_norm.weight"}, spec.head_dim, /*required=*/false);
+
+      lg.wq = df_upload_sf_2d_tensor(
+          ar, {p1 + "self_attn.q_proj.weight", p2 + "self_attn.q_proj.weight"}, spec.q_dim(), spec.n_embd);
+      lg.wk = df_upload_sf_2d_tensor(
+          ar, {p1 + "self_attn.k_proj.weight", p2 + "self_attn.k_proj.weight"}, spec.kv_dim(), spec.n_embd);
+      lg.wv = df_upload_sf_2d_tensor(
+          ar, {p1 + "self_attn.v_proj.weight", p2 + "self_attn.v_proj.weight"}, spec.kv_dim(), spec.n_embd);
+      lg.wo = df_upload_sf_2d_tensor(
+          ar, {p1 + "self_attn.o_proj.weight", p2 + "self_attn.o_proj.weight"}, spec.n_embd, spec.q_dim());
+      lg.ffn_gate = df_upload_sf_2d_tensor(
+          ar, {p1 + "mlp.gate_proj.weight", p2 + "mlp.gate_proj.weight"}, spec.n_ff, spec.n_embd);
+      lg.ffn_up = df_upload_sf_2d_tensor(
+          ar, {p1 + "mlp.up_proj.weight", p2 + "mlp.up_proj.weight"}, spec.n_ff, spec.n_embd);
+      lg.ffn_down = df_upload_sf_2d_tensor(
+          ar, {p1 + "mlp.down_proj.weight", p2 + "mlp.down_proj.weight"}, spec.n_embd, spec.n_ff);
+
+      const std::vector<std::string> acb_names = {
+          p1 + "attn_conv.base_kernel", p2 + "attn_conv.base_kernel",
+          p1 + "attn_conv_base.weight", p2 + "attn_conv_base.weight"};
+      if (try_find_df_sf_tensor(ar, acb_names) != nullptr) {
+        if (spec.conv_kernel_size <= 0) spec.conv_kernel_size = 2;
+        if (spec.conv_group_size <= 0) spec.conv_group_size = 16;
+        const int base_elems = 2 * spec.conv_kernel_size * spec.n_embd;
+        lg.d_attn_conv_base = df_upload_sf_f32_tensor(ar, acb_names, base_elems);
+        lg.w_attn_conv_proj = df_upload_sf_2d_tensor(
+            ar, {p1 + "attn_conv.kernel_proj.weight", p2 + "attn_conv.kernel_proj.weight",
+                 p1 + "attn_conv_proj.weight", p2 + "attn_conv_proj.weight"},
+            spec.conv_proj_dim(), spec.n_embd);
+        lg.has_attn_conv = true;
+        any_conv = true;
+      }
+      const std::vector<std::string> fcb_names = {
+          p1 + "ffn_conv.base_kernel", p2 + "ffn_conv.base_kernel",
+          p1 + "ffn_conv_base.weight", p2 + "ffn_conv_base.weight"};
+      if (try_find_df_sf_tensor(ar, fcb_names) != nullptr) {
+        if (spec.conv_kernel_size <= 0) spec.conv_kernel_size = 2;
+        if (spec.conv_group_size <= 0) spec.conv_group_size = 16;
+        const int base_elems = 2 * spec.conv_kernel_size * spec.n_embd;
+        lg.d_ffn_conv_base = df_upload_sf_f32_tensor(ar, fcb_names, base_elems);
+        lg.w_ffn_conv_proj = df_upload_sf_2d_tensor(
+            ar, {p1 + "ffn_conv.kernel_proj.weight", p2 + "ffn_conv.kernel_proj.weight",
+                 p1 + "ffn_conv_proj.weight", p2 + "ffn_conv_proj.weight"},
+            spec.conv_proj_dim(), spec.n_embd);
+        lg.has_ffn_conv = true;
+        any_conv = true;
+      }
+      alloc_layer_kv_caches(lg);
+    }
+    init_common_tail(any_conv, svd_head_path);
+  }
+
+  void init_common_tail(bool any_conv, const std::string& svd_head_path) {
+    const int n_vocab = target.spec().n_vocab;
 
     AXD_DF_CK(cudaMallocHost(&h_root_embd_pin, static_cast<size_t>(engine::kMaxSpecWindow) * spec.n_embd * sizeof(float)));
     target.dequant_token_embedding(spec.mask_token_id, h_root_embd_pin, eff_embd_scale);
@@ -3564,6 +4131,17 @@ DFlashDrafter::DFlashDrafter(SingleRankTag,
     : impl_(std::make_unique<Impl>(mf, target, device, tp_rank, max_context, max_slots, svd_head_path)),
       total_max_slots_(std::clamp(max_slots, 1, engine::kMaxBatchSlots)) {}
 
+DFlashDrafter::DFlashDrafter(SingleRankTag,
+                             const std::filesystem::path& hf_safetensors_path,
+                             engine::HybridDenseEngine& target,
+                             int device,
+                             int tp_rank,
+                             int max_context,
+                             int max_slots,
+                             std::string svd_head_path)
+    : impl_(std::make_unique<Impl>(hf_safetensors_path, target, device, tp_rank, max_context, max_slots, svd_head_path)),
+      total_max_slots_(std::clamp(max_slots, 1, engine::kMaxBatchSlots)) {}
+
 DFlashDrafter::DFlashDrafter(const vx::gguf::ModelFiles& mf,
                              engine::HybridDenseEngine& target,
                              int device,
@@ -3610,6 +4188,60 @@ DFlashDrafter::DFlashDrafter(const vx::gguf::ModelFiles& mf,
                 target.tp_device(0), target.tp_device(1), slots_r0, slots_r1);
   } else {
     impl_ = std::make_unique<Impl>(mf, target, device, 0, max_context, total_max_slots_, svd_head_path);
+  }
+}
+
+DFlashDrafter::DFlashDrafter(const std::filesystem::path& hf_safetensors_path,
+                             engine::HybridDenseEngine& target,
+                             int device,
+                             int max_context,
+                             int max_slots,
+                             std::string svd_head_path)
+    : total_max_slots_(std::clamp(max_slots, 1, engine::kMaxBatchSlots)) {
+  if (!target.supports_dflash()) {
+    vx::fail(
+        "DFlashDrafter: target engine backend does not support DFlash target-layer taps "
+        "(multi-GPU Pipeline Parallelism is incompatible with DFlash; use single-GPU, "
+        "2-GPU --parallel tp with Full-VRAM .fitq, or Pure AR without --drafter)");
+  }
+  bool enable_dp2 = false;
+  if (target.tp_world() == 2 && total_max_slots_ >= 2 &&
+      target.tp2_executor() != nullptr &&
+      target.tp_device(1) >= 0 &&
+      std::getenv("AXD_DISABLE_DFLASH_DP2") == nullptr) {
+    const auto h1 = target.shared_output_head_rank(1);
+    if (h1.d_weight != nullptr && h1.n_vocab == target.spec().n_vocab) {
+      size_t fb1 = 0, tb1 = 0;
+      int prev_dev = 0;
+      (void)cudaGetDevice(&prev_dev);
+      if (cudaSetDevice(target.tp_device(1)) == cudaSuccess && cudaMemGetInfo(&fb1, &tb1) == cudaSuccess) {
+        const uint64_t need1 =
+            estimate_dflash_safetensors_vram_bytes(hf_safetensors_path, max_context, total_max_slots_ / 2) +
+            (512ull << 20);
+        if (fb1 >= need1) enable_dp2 = true;
+      }
+      (void)cudaSetDevice(prev_dev);
+    }
+  }
+
+  if (enable_dp2) {
+    const int slots_r0 = (total_max_slots_ + 1) / 2;
+    const int slots_r1 = total_max_slots_ / 2;
+    target.tp2_executor()->run_both([&](int r) {
+      if (r == 0) {
+        impl_ = std::make_unique<Impl>(
+            hf_safetensors_path, target, target.tp_device(0), 0, max_context, slots_r0, svd_head_path);
+      } else {
+        peer_r1_ = std::unique_ptr<DFlashDrafter>(
+            new DFlashDrafter(SingleRankTag{}, hf_safetensors_path, target, target.tp_device(1), 1, max_context,
+                              slots_r1, svd_head_path));
+      }
+    });
+    std::printf("[DFLASH-DP2] Dual-GPU Data-Parallel DFlash active on GPUs (%d, %d) (slots=%d+%d, even/odd split)\n",
+                target.tp_device(0), target.tp_device(1), slots_r0, slots_r1);
+  } else {
+    impl_ = std::make_unique<Impl>(
+        hf_safetensors_path, target, device, 0, max_context, total_max_slots_, svd_head_path);
   }
 }
 

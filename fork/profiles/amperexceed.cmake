@@ -1,7 +1,7 @@
 # AmpereXceed fork profile (NVIDIA Ampere sm_80 + sm_86 · MoE + Dense)
 set(CX_BRAND_NAME "AmpereXceed")
 set(CX_BRAND_SLUG "amperexceed")
-set(CX_FORK_VERSION "1.0.0")
+set(CX_FORK_VERSION "1.0.1")
 set(CX_ARCH_PACKS "ampere;portable" CACHE STRING "Active architecture packs")
 set(CX_MODEL_SCOPE "all" CACHE STRING "Model scope")
 if(NOT DEFINED CX_CUDA_ARCH AND NOT DEFINED VX_CUDA_ARCH AND NOT DEFINED VX_CUDA_ARCHS AND NOT CX_NATIVE_ARCH AND NOT VX_NATIVE_ARCH)

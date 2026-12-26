@@ -127,7 +127,7 @@ ModelBinding bind_gemma4_fitq(const gguf::ModelFiles& mf) {
                        : root_cfg;
   const bool enable_moe = tc.value("enable_moe_block", false) || tc.value("num_experts", 0) > 0;
   if (!enable_moe) {
-    fail("gemma4 fitq: dense Gemma 4 models (num_experts=0) are not MoE; use AmpereXceed-Dense for E2B/E4B/31B");
+    fail("gemma4 fitq: dense Gemma 4 models (num_experts=0) are not MoE; use CUDAXceed Dense (`vx dense run` / `vx dense serve`) for E2B/E4B/31B");
   }
   const int ple_dim = tc.value("hidden_size_per_layer_input", 0);
   if (ple_dim != 0) {
@@ -280,7 +280,7 @@ ModelBinding bind_gemma4(const gguf::ModelFiles& mf) {
   const int n_kv_shared = optional_int_range(mf, a + "attention.shared_kv_layers", 0, 0, 256);
   const int n_exp = optional_int_range(mf, a + "expert_count", 0, 0, 1024);
   if (n_exp <= 0) {
-    fail("gemma4: '{}' is a dense Gemma 4 model (expert_count=0); AmpereXceed supports Gemma 4 MoE (e.g. 26B-A4B) — use AmpereXceed-Dense for E2B/E4B/31B",
+    fail("gemma4: '{}' is a dense Gemma 4 model (expert_count=0); CUDAXceed supports Gemma 4 MoE (e.g. 26B-A4B) — use CUDAXceed Dense (`vx dense run` / `vx dense serve`) for E2B/E4B/31B",
          mf.shards().empty() ? "model" : platform::path_to_utf8(mf.shards().front().path.filename()));
   }
   if (n_ple > 0 || n_kv_shared > 0) {

@@ -13,6 +13,7 @@
 #include <string_view>
 #include <vector>
 
+#include "cli/multicall.h"
 #include "core/error.h"
 #include "gguf/gguf.h"
 #include "kern/registry.h"
@@ -158,7 +159,8 @@ void apply_spec_flag_token(const std::vector<std::string>& args, size_t& i,
 }
 }  // namespace vx::spec
 
-int main(int argc, char** argv) {
+namespace vx::cli {
+int vx_spec_main(int argc, char** argv) {
   const auto utf8_cli = vx::platform::init_cli_utf8(argc, argv);
   vx::platform::ensure_cuda_runtime_env();
   std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -290,3 +292,10 @@ int main(int argc, char** argv) {
     return 1;
   }
 }
+}  // namespace vx::cli
+
+#if !defined(VX_MULTICALL_EMBED)
+int main(int argc, char** argv) {
+  return vx::cli::vx_spec_main(argc, argv);
+}
+#endif

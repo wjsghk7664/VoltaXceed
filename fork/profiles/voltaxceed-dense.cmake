@@ -1,7 +1,7 @@
 # VoltaXceed-Dense fork profile (NVIDIA Volta sm_70 · Lightweight Dense/VLM only)
 set(CX_BRAND_NAME "VoltaXceed-Dense")
 set(CX_BRAND_SLUG "voltaxceed-dense")
-set(CX_FORK_VERSION "1.0.0")
+set(CX_FORK_VERSION "1.0.1")
 set(CX_COMPAT_BIN_ALIAS "vxd")
 set(CX_ARCH_PACKS "volta;portable" CACHE STRING "Active architecture packs")
 set(CX_MODEL_SCOPE "dense" CACHE STRING "Model scope")

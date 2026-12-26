@@ -153,6 +153,8 @@ struct SchedStats {
   uint64_t async_deliver_batches = 0;
   int radix_nodes = 0;
   int radix_l2_nodes = 0, radix_l3_nodes = 0;
+  int kv_total_pages = -1;
+  int kv_free_pages = -1;
   static constexpr size_t kTtftBuckets = 10;  // 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, +Inf s
   uint64_t ttft_bucket[kTtftBuckets] = {};
   double ttft_sum_s = 0.0;
