@@ -896,6 +896,10 @@ def export_dense_target(cx_root: Path, spec: TargetSpec, dest: Path, sync_existi
     write_text_lf(dest / "CMakeLists.txt", render_dense_cmakelists(spec))
     write_text_lf(dest / ".github" / "workflows" / "ci.yml", render_dense_ci_yml(spec))
     copied += 2
+    funding_src = cx_root / ".github" / "FUNDING.yml"
+    if funding_src.is_file():
+        copy_file_maybe_rewrite(funding_src, dest / ".github" / "FUNDING.yml")
+        copied += 1
 
     # Verify zero leftover `#include "dense/` references in exported code
     bad_refs: list[str] = []
@@ -966,6 +970,10 @@ def export_moe_target(cx_root: Path, spec: TargetSpec, dest: Path, sync_existing
             ci_txt,
         )
         write_text_lf(dest / ".github" / "workflows" / "ci.yml", ci_txt)
+        copied += 1
+    funding_src = cx_root / ".github" / "FUNDING.yml"
+    if funding_src.is_file():
+        copy_file_maybe_rewrite(funding_src, dest / ".github" / "FUNDING.yml")
         copied += 1
 
     total_files = sum(1 for p in dest.rglob("*") if p.is_file() and ".git" not in p.parts)

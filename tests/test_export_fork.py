@@ -73,6 +73,7 @@ def main() -> int:
             assert (dst / "src" / "engine" / "pp_engine.cu").is_file()
             assert (dst / "src" / "arch" / "arch_pack_dense_stub.cpp").is_file()
             assert (dst / ".github" / "workflows" / "ci.yml").is_file()
+            assert (dst / ".github" / "FUNDING.yml").is_file()
             assert (dst / "tools" / "fitq128" / "convert_hf_dflash_fitq.py").is_file()
             assert (dst / "tools" / "vtq128" / "convert_hf_dense_vtq.py").is_file()
             assert (dst / "scripts" / "install.sh").is_file()
@@ -132,6 +133,7 @@ def main() -> int:
             assert f"licenses/{slug}/" in ci_txt
             assert "share/cudaxceed" not in ci_txt
             assert "licenses/cudaxceed" not in ci_txt
+            assert (dst / ".github" / "FUNDING.yml").is_file()
 
         # Verify --sync-existing preserves all 4-language READMEs on both Dense and MoE repos
         for slug, repo_name in (("turingxceed-dense", "TuringXceed-Dense"), ("turingxceed", "TuringXceed")):
