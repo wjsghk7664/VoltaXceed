@@ -1912,7 +1912,23 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
     }
     if (any_offload) {
       if (cpu_moe_enabled) s3_cpu_runner.start();
-      s3_copy_pool.start(3, cpu_moe ? cpu_moe->reserved_cpus() : std::vector<int>{});
+      std::vector<int> copy_cpus = cpu_moe ? cpu_moe->reserved_cpus() : std::vector<int>{};
+#if defined(__linux__)
+      // With only 2-3 reserved cores the copy workers would share one CPU; add the SMT siblings of those cores.
+      if (copy_cpus.size() >= 2 && copy_cpus.size() < 4) {
+        const size_t n0 = copy_cpus.size();
+        for (size_t i = 0; i < n0; ++i) {
+          char path[96];
+          std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", copy_cpus[i]);
+          if (FILE* f = std::fopen(path, "r")) {
+            int a = -1, b = -1;
+            if (std::fscanf(f, "%d%*[,-]%d", &a, &b) == 2) copy_cpus.push_back(a == copy_cpus[i] ? b : a);
+            std::fclose(f);
+          }
+        }
+      }
+#endif
+      s3_copy_pool.start(3, copy_cpus);
       start_promo_worker();
     }
   }
@@ -2024,6 +2040,7 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
   info.max_requests = cfg.max_requests;
   info.max_context = cfg.max_context;
   info.max_rows = cfg.max_rows;
+  info.prefill_chunk = cfg.prefill_chunk;
   info.world_size = W;
   info.has_mtp = (mtp_mf != nullptr) || remote_pp_has_mtp;
   info.mtp_graphs = mtp_graphs_enabled || remote_pp_mtp_graphs;
@@ -5480,7 +5497,7 @@ void Mistral5Engine::Impl::ensure_dsa_graph_scratch(RankCtx& Rk) {
 
 
 void Mistral5Engine::Impl::ensure_dsa_scratch(RankCtx& Rk, int R) {
-  const size_t need_scores = static_cast<size_t>(R) * static_cast<size_t>(cfg.max_context);
+  const size_t need_scores = dsa_score_rows(R) * static_cast<size_t>(cfg.max_context);
   const size_t need_idx = static_cast<size_t>(R) * static_cast<size_t>(idx_topk);
   const bool grow_scores = (!Rk.d_idx_scores || Rk.idx_scores_cap < need_scores);
   const bool grow_idx = (!Rk.d_idx_topk || Rk.idx_topk_cap < need_idx);
@@ -5545,7 +5562,7 @@ size_t Mistral5Engine::Impl::lazy_prefill_scratch_reserve_bytes(const RankCtx& R
     return reserve;
   }
   if ((Rk.n_mqa_local > 0 || (Rk.owns_head_and_mtp && mtp_mf)) && cfg.max_context > idx_topk) {
-    const size_t max_scores = static_cast<size_t>(eff_pf_rows) * static_cast<size_t>(cfg.max_context);
+    const size_t max_scores = dsa_score_rows(eff_pf_rows) * static_cast<size_t>(cfg.max_context);
     if (max_scores > Rk.idx_scores_cap) {
       reserve += (max_scores - Rk.idx_scores_cap) * sizeof(float);
     }

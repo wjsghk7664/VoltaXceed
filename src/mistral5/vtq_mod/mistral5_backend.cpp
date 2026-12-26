@@ -539,7 +539,7 @@ class Mistral5GpuBackend final : public serve::Backend {
     info_.max_slots = ei.max_requests;
     info_.max_context = ei.max_context;
     info_.max_rows = ei.max_rows;
-    info_.prefill_rows = cfg_.prefill_chunk;
+    info_.prefill_rows = ei.prefill_chunk > 0 ? ei.prefill_chunk : cfg_.prefill_chunk;
     gpu_topk_enabled_ = get_opt(o, "dsampler", "1") != "0";
     info_.device_sampler = gpu_topk_enabled_;
     info_.drafter = ei.has_mtp || ei.has_dflash2;

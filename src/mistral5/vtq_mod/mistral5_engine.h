@@ -140,6 +140,7 @@ struct EngineInfo {
   int max_requests = 0;
   int max_context = 0;
   int max_rows = 0;
+  int prefill_chunk = 0;  // effective chunk after the VRAM-slack/env decision
   int world_size = 1;
   int mtp_depth = 0;
   int mtp_max_adaptive_depth = 0;
