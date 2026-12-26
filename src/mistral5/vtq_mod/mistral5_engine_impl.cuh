@@ -1586,6 +1586,19 @@ struct Mistral5Engine::Impl {
   bool prof_s3_on = false;
   int prefill_cpu_pct = 74;  // auto default overwritten per topology & CPU core count unless VX_M5_PREFILL_CPU_PCT is set
   bool prefill_cpu_pct_explicit = false;
+  // Rows per DSA score slice (VX_M5_DSA_SLICE, default 512; 0 = score the whole chunk in one table).
+  int dsa_slice_rows() const {
+    static const int v = []() {
+      const char* e = std::getenv("VX_M5_DSA_SLICE");
+      const int x = (e && *e) ? std::atoi(e) : 512;
+      return x <= 0 ? (1 << 28) : std::max(64, x & ~31);
+    }();
+    return v;
+  }
+  // Score-table rows needed for a chunk of R rows (the last slice absorbs a tail of < 32 rows).
+  size_t dsa_score_rows(int R) const {
+    return static_cast<size_t>(std::min<int64_t>(R, static_cast<int64_t>(dsa_slice_rows()) + 31));
+  }
   int prefill_cpu_max_cells = 10500;  // auto cell-count budget per layer (tuned for T=32 decode-once AVX2 CPU MoE!)
   bool prefill_cpu_max_cells_explicit = false;
   static constexpr int kS3PromoMaxR = 64;   // keep dynamic LFU+LRU VRAM cache promotion active for decode/verify/c16 (R < 64)

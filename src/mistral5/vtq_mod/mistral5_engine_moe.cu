@@ -178,16 +178,24 @@ void Mistral5Engine::Impl::run_mqa_dsa(int R, int max_kv_len, bool is_prefill_si
 
     const int32_t* sparse_ptr = nullptr;
     if (need_sparse) {
+      const int dsa_step = dsa_slice_rows();
       ensure_dsa_scratch(Rk, R);
       kern::launch_m5_layernorm(Rk.d_x_mix, m.idx_q_norm_w, m.idx_q_norm_b, ln_eps,
                                 Rk.d_q_ln, R, D, Rk.stream);
       launch_linear(Rk, m.idx_q_b, Rk.d_q_ln, Rk.d_idx_q, R, D, idx_H * idx_D, false, det);
       launch_linear(Rk, m.idx_proj, Rk.d_x_mix, Rk.d_idx_w, R, D, idx_H, false, det);
-      kern::launch_m5_dsa_topk(Rk.d_idx_q, Rk.d_idx_w, idx_k_pool,
-                               Rk.d_slot_ids, Rk.d_pos_ids, R, cfg.max_context, n_kv_layers, eff_kv_l,
-                               idx_H, idx_D, idx_topk, kv_is_f32(),
-                               Rk.d_idx_scores, Rk.d_idx_topk, Rk.stream,
-                               det, is_prefill_single, max_kv_len);
+      // The score table is rows x max_context (1 MB per row at 256K), so score and select in row slices that share one
+      // small table. Rows are independent; slices are multiples of the 32-row tiles.
+      for (int r0 = 0; r0 < R;) {
+        const int rb = (R - r0 < dsa_step + 32) ? (R - r0) : dsa_step;
+        kern::launch_m5_dsa_topk(Rk.d_idx_q + static_cast<size_t>(r0) * idx_H * idx_D,
+                                 Rk.d_idx_w + static_cast<size_t>(r0) * idx_H, idx_k_pool,
+                                 Rk.d_slot_ids + r0, Rk.d_pos_ids + r0, rb, cfg.max_context, n_kv_layers, eff_kv_l,
+                                 idx_H, idx_D, idx_topk, kv_is_f32(),
+                                 Rk.d_idx_scores, Rk.d_idx_topk + static_cast<size_t>(r0) * idx_topk, Rk.stream,
+                                 det, is_prefill_single, max_kv_len);
+        r0 += rb;
+      }
       sparse_ptr = Rk.d_idx_topk;
     }
 

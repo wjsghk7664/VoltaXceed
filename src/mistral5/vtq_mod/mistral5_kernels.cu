@@ -6955,6 +6955,63 @@ __global__ void __launch_bounds__(256) m5_dsa_radix_select_kernel(
   for (int i = written + tid; i < topk; i += 256) out[i] = 0;
 }
 
+// Split decode DSA scorer: same per-position arithmetic as m5_dsa_topk_kernel (bit-identical keys), but the
+// positions of one row are spread over n_splits blocks instead of one block (= one SM) scanning the whole context.
+// Grid (n_splits, R) is fixed at launch, the range comes from pos_ids on the device -> CUDA-graph safe.
+__global__ void __launch_bounds__(256) m5_dsa_score_split_kernel(
+    const float* __restrict__ q_idx, const float* __restrict__ w_idx,
+    const void* __restrict__ idx_k_pool,
+    const int32_t* __restrict__ slot_ids, const int32_t* __restrict__ pos_ids,
+    int R, int max_ctx, int n_kv_layers, int kv_l, int idx_H, int idx_D, int topk, int n_splits,
+    bool kv_is_f32, float* __restrict__ scores_scratch) {
+  const int r = static_cast<int>(blockIdx.y);
+  if (r >= R) return;
+  const int kv_len = pos_ids[r] + 1;
+  if (kv_len <= topk) return;
+  const int per = ((kv_len + n_splits - 1) / n_splits + 7) & ~7;
+  const int s0 = static_cast<int>(blockIdx.x) * per;
+  const int s1 = min(kv_len, s0 + per);
+  if (s0 >= s1) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  constexpr int kH = 4, kD = 128;
+  // idx_H * idx_D must stay run-time values: a folded rsqrtf(512) rounds differently from the device instruction.
+  const float w_scale = rsqrtf(static_cast<float>(idx_H * idx_D));
+  const float* qr = q_idx + static_cast<int64_t>(r) * kH * kD + lane * 4;
+  const float4 q0 = make_float4(qr[0], qr[1], qr[2], qr[3]);
+  const float4 q1 = make_float4(qr[128], qr[129], qr[130], qr[131]);
+  const float4 q2 = make_float4(qr[256], qr[257], qr[258], qr[259]);
+  const float4 q3 = make_float4(qr[384], qr[385], qr[386], qr[387]);
+  const float* wr = w_idx + static_cast<int64_t>(r) * kH;
+  const float w0 = wr[0] * w_scale, w1 = wr[1] * w_scale, w2 = wr[2] * w_scale, w3 = wr[3] * w_scale;
+  uint32_t* keys = reinterpret_cast<uint32_t*>(scores_scratch + static_cast<int64_t>(r) * max_ctx);
+  const int64_t pool_base = (static_cast<int64_t>(slot_ids[r]) * n_kv_layers + kv_l) * max_ctx * 128;
+  for (int s = s0 + warp; s < s1; s += 8) {
+    float k0, k1, k2, k3;
+    const int64_t koff = pool_base + static_cast<int64_t>(s) * 128 + lane * 4;
+    if (kv_is_f32) {
+      const float4 kv = __ldg(reinterpret_cast<const float4*>(static_cast<const float*>(idx_k_pool) + koff));
+      k0 = kv.x; k1 = kv.y; k2 = kv.z; k3 = kv.w;
+    } else {
+      const uint2 raw = __ldg(reinterpret_cast<const uint2*>(static_cast<const __half*>(idx_k_pool) + koff));
+      const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+      const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+      k0 = f0.x; k1 = f0.y; k2 = f1.x; k3 = f1.y;
+    }
+    const float d0 = m5_warp_sum(fmaf(q0.x, k0, fmaf(q0.y, k1, fmaf(q0.z, k2, q0.w * k3))));
+    const float d1 = m5_warp_sum(fmaf(q1.x, k0, fmaf(q1.y, k1, fmaf(q1.z, k2, q1.w * k3))));
+    const float d2 = m5_warp_sum(fmaf(q2.x, k0, fmaf(q2.y, k1, fmaf(q2.z, k2, q2.w * k3))));
+    const float d3 = m5_warp_sum(fmaf(q3.x, k0, fmaf(q3.y, k1, fmaf(q3.z, k2, q3.w * k3))));
+    if (lane == 0) {
+      const float total = fmaf(w0, fmaxf(0.0f, d0),
+                          fmaf(w1, fmaxf(0.0f, d1),
+                          fmaf(w2, fmaxf(0.0f, d2), w3 * fmaxf(0.0f, d3))));
+      keys[s] = float_to_ordered_u32(total);
+    }
+  }
+}
+
 // Computes exact DSA scores and selects exact top-k positions (deterministic lowest-index tie-break)
 // using register-cached idx_H==4 scoring + 256-thread parallel 11-11-10 radix histogram in 8 KB SMEM!
 __global__ void __launch_bounds__(256) m5_dsa_topk_kernel(
@@ -14168,10 +14225,12 @@ void launch_m5_dsa_topk(const float* q_idx, const float* w_idx, const void* idx_
   }();
   if (kDsaHmmaEnabled && !det_mode && single_slot_prefill && !idx_is_f32 &&
       (idx_H == 4 || idx_H == 8) && idx_D == 128 && R >= 32) {
-    const int k_splits = (max_kv_len >= 12288) ? 4 : ((max_kv_len >= 4096) ? 2 : 1);
+    int k_splits = (max_kv_len >= 12288) ? 4 : ((max_kv_len >= 4096) ? 2 : 1);
     if (kDsaTransEnabled) {
       if (idx_H == 4) {
         const int q_blks = (R + 31) >> 5;
+        // Enough key splits to fill the GPU also for short row slices (scores are per key, so the split is exact)
+        if (max_kv_len >= 12288) k_splits = std::clamp((240 + q_blks - 1) / q_blks, 4, 64);
         const dim3 sgrid(static_cast<unsigned>(q_blks), static_cast<unsigned>(k_splits));
         m5_dsa_score_prefill_trans_kernel<4, 16><<<sgrid, 256, 0, s>>>(
             q_idx, w_idx, static_cast<const __half*>(idx_k_pool), slot_ids, pos_ids,
@@ -14196,6 +14255,20 @@ void launch_m5_dsa_topk(const float* q_idx, const float* w_idx, const void* idx_
           q_idx, w_idx, static_cast<const __half*>(idx_k_pool), slot_ids, pos_ids,
           R, max_ctx, n_kv_layers, kv_l, topk, k_splits, scores_scratch);
     }
+    m5_dsa_radix_select_kernel<<<R, 256, 0, s>>>(pos_ids, R, max_ctx, topk, scores_scratch, idx_out);
+    return;
+  }
+  // Spread long contexts over many blocks (VX_M5_DSA_SPLIT=0 restores the single-block scan)
+  static const bool kDsaSplitEnabled = []() -> bool {
+    const char* e = std::getenv("VX_M5_DSA_SPLIT");
+    return !(e && *e == '0' && e[1] == '\0');
+  }();
+  if (kDsaSplitEnabled && idx_H == 4 && idx_D == 128 && max_ctx > 8192) {
+    const int n_splits = std::clamp(max_ctx / 2048, 4, 64);
+    const dim3 grid(static_cast<unsigned>(n_splits), static_cast<unsigned>(R));
+    m5_dsa_score_split_kernel<<<grid, 256, 0, s>>>(
+        q_idx, w_idx, idx_k_pool, slot_ids, pos_ids, R, max_ctx, n_kv_layers, kv_l, idx_H, idx_D, topk, n_splits,
+        idx_is_f32, scores_scratch);
     m5_dsa_radix_select_kernel<<<R, 256, 0, s>>>(pos_ids, R, max_ctx, topk, scores_scratch, idx_out);
     return;
   }

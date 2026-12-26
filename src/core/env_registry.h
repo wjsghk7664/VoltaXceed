@@ -162,6 +162,8 @@ inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_LL16_RSAG", "1", "parallel", "Fence-free 2-phase FP16 Reduce-Scatter + AllGather NVLink2 LL16 SS4 allreduce for R>=64 on 4-GPU TP+EP cliques (0 falls back to 3-peer LL16)."},
     {"VX_LL16_RSAG_CTAS", "128", "parallel", "Maximum CTA count for 2-phase RSAG NVLink2 LL16 allreduce at high row counts (R=64..512)."},
     {"VX_M5_CPU_MOE", "1", "mistral5", "Enable AVX2+FMA CPU MoE execution for VRAM-missed experts during Mistral 5 S3 offloading (0 disables)."},
+    {"VX_M5_DSA_SLICE", "512", "mistral5", "Rows per DSA score/select slice in Mistral 5 prefill, bounding the rows x max_context score table (0 scores the whole chunk at once)."},
+    {"VX_M5_DSA_SPLIT", "1", "mistral5", "Spread Mistral 5 decode DSA scoring over many blocks per row at max_context > 8192 (0 restores the single-block scan)."},
     {"VX_M5_DYN_CACHE", "1", "mistral5", "Enable background async LFU/LRU dynamic VRAM hot-expert cache promotion in Mistral 5 S3 offload (0 disables; OFF in exact/reproducible)."},
     {"VX_M5_EP_AUX", "auto", "mistral5", "Enable Asymmetric TP(N)-NVLink + EP(N+K)-Asym mode on Kx PCIe + Nx NVLink hybrid rigs (e.g. 5x 4+1, 6x 4+2, or 9x 4+2+3 with --remote-aux; auto enables on verified cliques, 1 forces, 0 disables)."},
     {"VX_M5_EP_AUX_EXPS", "auto", "mistral5", "Override total routed expert count placed across PCIe auxiliary co-processor(s) in Mistral 5 ep_aux mode (default 112 on 5x 4+1, 192 on 6x 4+2 for 512E; auto-rebalanced for tighter VRAM)."},
