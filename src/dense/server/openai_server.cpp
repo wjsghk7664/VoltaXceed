@@ -7980,7 +7980,6 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
   for (int ci = 0; ci < n_choices; ++ci) {
     auto& cs = *choices[static_cast<size_t>(ci)];
     const auto& res = results[static_cast<size_t>(ci)].spec;
-    const bool truncated = (!res.hit_stop_token && !results[static_cast<size_t>(ci)].cancelled);
 
     auto flush_parsed_tail = [&](MuseParsedChunk& tail, bool flush_stop) {
       if (!tail.reasoning_delta.empty()) {
@@ -8007,7 +8006,9 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
       }
     };
 
-    const bool truncated = !res.hit_stop_token && !cs.stop_filter.hit_stop() && cs.acc_tool_calls.empty();
+    const bool truncated = !res.hit_stop_token && !cs.stop_filter.hit_stop() &&
+                           !cs.stopped_on_single_tool && cs.acc_tool_calls.empty() &&
+                           !results[static_cast<size_t>(ci)].cancelled;
     if (cs.muse_parser) {
       MuseParsedChunk tail;
       cs.muse_parser->finish(tail, truncated);

@@ -3204,7 +3204,7 @@ void test_v040_usability_suite() {
         }
         axd::cli::PullOptions popts;
         popts.cache_dir = cache_d;
-        popts.api_base = "http://127.0.0.1:1";  // Force offline path
+        popts.api_base = "http://127.0.0.1:0";  // Force instant offline path (no Windows TCP SYN retry)
         popts.quiet = true;
         const auto p_ok = axd::cli::pull_hf_model("hf:org/revtest@v1.0", popts);
         const auto p_sha = axd::cli::pull_hf_model("hf:org/revtest@0123456789abcdef0123456789abcdef01234567", popts);
@@ -3389,7 +3389,7 @@ void test_v040_usability_suite() {
                          std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
                 } else {
                   const std::string body = "tree unavailable";
-                  resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: " +
+                  resp = "HTTP/1.1 404 Not Found\r\nContent-Length: " +
                          std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
                 }
                 (void)::send(cs, resp.data(), static_cast<int>(resp.size()), 0);
@@ -3422,7 +3422,7 @@ void test_v040_usability_suite() {
             // Case 4 (R3 P1-7): Even when /revision/main fails completely offline (`require_exact_sha=false`),
             // mixed-commit bundle (main SHA_A + drafter SHA_B, both ref=main) MUST STILL BE REJECTED!
             axd::cli::PullOptions popts_offline = popts_r2;
-            popts_offline.api_base = "http://127.0.0.1:1";
+            popts_offline.api_base = "http://127.0.0.1:0";
             const auto p_mixed_offline = axd::cli::pull_hf_model("hf:org/shatest@main", popts_offline);
             AXD_EXPECT(!p_mixed_offline.ok,
                        "R3 P1-7: offline fallback rejects mixed-commit bundle (SHA_A main + SHA_B drafter) even when /revision/main fails");
@@ -3570,7 +3570,7 @@ void test_v040_usability_suite() {
                     { std::ifstream rf(r4_p15_repo / "model.fitq.vx_rev"); std::getline(rf, m_rev1); }
                     { std::ifstream rf(r4_p15_repo / "tokenizer.json.vx_rev"); std::getline(rf, t_rev1); }
                     axd::cli::PullOptions popts_p15_off = popts_p15;
-                    popts_p15_off.api_base = "http://127.0.0.1:1";
+                    popts_p15_off.api_base = "http://127.0.0.1:0";
                     const auto p_off = axd::cli::pull_hf_model("hf:org/fitqatom@main", popts_p15_off);
                     AXD_EXPECT(!p_fail.ok &&
                                    m_rev1.find(sha_a + "|" + fitq_sha) == 0 &&

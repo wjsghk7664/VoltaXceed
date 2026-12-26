@@ -4,10 +4,7 @@
   <a href="MODELS.md">English</a> &nbsp;|&nbsp; <a href="MODELS.ko.md">한국어</a> &nbsp;|&nbsp; <a href="MODELS.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <strong>日本語</strong>
 </p>
 
-Hugging Face [**`karwin7664`**](https://huggingface.co/karwin7664) で公開されている全 **147** 件の事前量子化チェックポイント（公開済み **142** 件 + アップロード中 **5** 件）の完全カタログです。すべてのエンジン互換性は [`src/arch/execution_tier.h`](../src/arch/execution_tier.h) に基づき [**CUDAXceed**](https://github.com/wjsghk7664/CUDAXceed) および全 **10** 特化アーキテクチャフォークに対応付けられています。
-
-> [!NOTE]
-> **アップロード中のチェックポイント（`5` 件）**：`⏳ アップロード中` と記載されたリポジトリは現在量子化・アップロード中であり、404 リンクを防ぐためバッククォート（非リンク）で表記しています。公開完了後に `python scripts/sync_hf_catalog.py --fetch-live --sync-github` を再実行すると自動で公開リンクに切り替わります。
+Hugging Face [**`karwin7664`**](https://huggingface.co/karwin7664) で公開されている全 **147** 件の事前量子化チェックポイント（公開済み **147** 件 + アップロード中 **0** 件）の完全カタログです。すべてのエンジン互換性は [`src/arch/execution_tier.h`](../src/arch/execution_tier.h) に基づき [**CUDAXceed**](https://github.com/wjsghk7664/CUDAXceed) および全 **10** 特化アーキテクチャフォークに対応付けられています。
 
 > [!NOTE]
 > **量子化フォーマット範囲（`v1.0.0` → `v1.1`）**：以下の公開済みチェックポイントはすべて検証済みの `v1.0.0` フォーマット（`VTQ 1.0`、`FITQ 1.0`、`FITQ-128`、`NVFP4`、`MXFP4`、`NL3`/`NL4`、`Q8_0`、標準 GGUF）で提供されています。専用 **`FITQ 2.0`** サポートは次期 **`v1.1`** リリースで導入予定です。
@@ -18,15 +15,15 @@ Hugging Face [**`karwin7664`**](https://huggingface.co/karwin7664) で公開さ�
 
 | # | モデルファミリー | スコープ | チェックポイント数 | フォーマット |
 | ---: | :--- | :--- | :--- | :--- |
-| 1 | [**NemoChonk-Flash-422B**](#1-nemochonk-flash-422b) | `MoE` | **6** (`5` 公開済み · `1` アップロード中) | `VTQ 1.0`, `FITQ 1.0`, `MXFP4` |
-| 2 | [**Hy4.1-flash (220B)**](#2-hy41-flash-220b) | `MoE` | **8** (`4` 公開済み · `4` アップロード中) | `Shared`, `VTQ 1.0` |
+| 1 | [**NemoChonk-Flash-422B**](#1-nemochonk-flash-422b) | `MoE` | **6** (`6` 公開済み) | `VTQ 1.0`, `FITQ 1.0`, `MXFP4` |
+| 2 | [**Hy4.1-flash (220B)**](#2-hy41-flash-220b) | `MoE` | **8** (`8` 公開済み) | `Shared`, `VTQ 1.0` |
 | 3 | [**DeepSeek-V4.1-Flash-1214**](#3-deepseek-v41-flash-1214) | `MoE` | **8** (`8` 公開済み) | `Shared`, `VTQ 1.0`, `FITQ 1.0`, `Engram` |
 | 4 | [**NemoChonk-Nano-95B**](#4-nemochonk-nano-95b) | `MoE` | **18** (`18` 公開済み) | `VTQ 1.0`, `FITQ 1.0`, `MXFP4` |
 | 5 | [**Qwen3.8-Flash-Next (125.7B / VX-P6)**](#5-qwen38-flash-next-1257b--vx-p6) | `MoE` | **29** (`29` 公開済み) | `VTQ`, `FITQ`, `NL3/NL4`, `Q8_0`, `GGML`, `Drafters` |
 | 6 | [**Qwen4-35B-A3B**](#6-qwen4-35b-a3b) | `MoE` | **25** (`25` 公開済み) | `VTQ`, `FITQ`, `Q8_0`, `DFlash2/DMTP` |
 | 7 | [**Gemma-4-26B-A4B (MoE)**](#7-gemma-4-26b-a4b-moe) | `MoE` | **5** (`5` 公開済み) | `FITQ 1.0` |
 | 8 | [**汎用 Dense & VLM**](#8-universal-dense--vlm) | `Dense/VLM` | **48** (`48` 公開済み) | `VTQ 1.0`, `FITQ 1.0`, `NVFP4`, `NVFP4+VTQ` |
-| — | **合計** | `MoE + Dense` | **147** (`142` 公開済み · `5` アップロード中) | `VTQ 1.0`, `FITQ 1.0`, `FITQ-128`, `NVFP4`, `MXFP4`, `GGUF` |
+| — | **合計** | `MoE + Dense` | **147** (`147` 公開済み) | `VTQ 1.0`, `FITQ 1.0`, `FITQ-128`, `NVFP4`, `MXFP4`, `GGUF` |
 
 ---
 
@@ -34,12 +31,12 @@ Hugging Face [**`karwin7664`**](https://huggingface.co/karwin7664) で公開さ�
 
 | リポジトリ | 対象 GPU アーキテクチャ | スコープ | 対応チェックポイント | 主要チェックポイント |
 | :--- | :--- | :--- | :--- | ---: |
-| [**CUDAXceed**](https://github.com/wjsghk7664/CUDAXceed) | All NVIDIA GPUs (Volta..Blackwell + Pascal) (`sm_61..sm_121a`) | `MoE + Dense` | **147** (`142` 公開済み · `5` アップロード中) | `147` |
-| [**VoltaXceed**](https://github.com/wjsghk7664/VoltaXceed) | Volta (V100 / Titan V) (`sm_70`) | `MoE + Dense` | **131** (`126` 公開済み · `5` アップロード中) | `91` |
-| [**TuringXceed**](https://github.com/wjsghk7664/TuringXceed) | Turing (Quadro RTX 6000/8000 / 2080 Ti / T4) (`sm_75`) | `MoE + Dense` | **131** (`126` 公開済み · `5` アップロード中) | `52` |
-| [**AmpereXceed**](https://github.com/wjsghk7664/AmpereXceed) | Ampere (A100 / CMP 170HX / RTX 30) (`sm_80/86`) | `MoE + Dense` | **131** (`126` 公開済み · `5` アップロード中) | `58` |
-| [**AdaXceed**](https://github.com/wjsghk7664/AdaXceed) | Ada Lovelace (RTX 40 / L40S / RTX 6000 Ada) (`sm_89`) | `MoE + Dense` | **147** (`142` 公開済み · `5` アップロード中) | `22` |
-| [**BlackwellXceed**](https://github.com/wjsghk7664/BlackwellXceed) | Blackwell (B200 / RTX PRO 6000 / RTX 50 / DGX Spark) (`sm_100a/120a/121a`) | `MoE + Dense` | **147** (`142` 公開済み · `5` アップロード中) | `20` |
+| [**CUDAXceed**](https://github.com/wjsghk7664/CUDAXceed) | All NVIDIA GPUs (Volta..Blackwell + Pascal) (`sm_61..sm_121a`) | `MoE + Dense` | **147** (`147` 公開済み) | `147` |
+| [**VoltaXceed**](https://github.com/wjsghk7664/VoltaXceed) | Volta (V100 / Titan V) (`sm_70`) | `MoE + Dense` | **131** (`131` 公開済み) | `91` |
+| [**TuringXceed**](https://github.com/wjsghk7664/TuringXceed) | Turing (Quadro RTX 6000/8000 / 2080 Ti / T4) (`sm_75`) | `MoE + Dense` | **131** (`131` 公開済み) | `52` |
+| [**AmpereXceed**](https://github.com/wjsghk7664/AmpereXceed) | Ampere (A100 / CMP 170HX / RTX 30) (`sm_80/86`) | `MoE + Dense` | **131** (`131` 公開済み) | `58` |
+| [**AdaXceed**](https://github.com/wjsghk7664/AdaXceed) | Ada Lovelace (RTX 40 / L40S / RTX 6000 Ada) (`sm_89`) | `MoE + Dense` | **147** (`147` 公開済み) | `22` |
+| [**BlackwellXceed**](https://github.com/wjsghk7664/BlackwellXceed) | Blackwell (B200 / RTX PRO 6000 / RTX 50 / DGX Spark) (`sm_100a/120a/121a`) | `MoE + Dense` | **147** (`147` 公開済み) | `20` |
 | [**VoltaXceed-Dense**](https://github.com/wjsghk7664/VoltaXceed-Dense) | Volta (V100 / Titan V) (`sm_70`) | `Dense/VLM` | **32** (`32` 公開済み) | `32` |
 | [**TuringXceed-Dense**](https://github.com/wjsghk7664/TuringXceed-Dense) | Turing (Quadro RTX 6000/8000 / 2080 Ti / T4) (`sm_75`) | `Dense/VLM` | **32** (`32` 公開済み) | `0` |
 | [**AmpereXceed-Dense**](https://github.com/wjsghk7664/AmpereXceed-Dense) | Ampere (A100 / CMP 170HX / RTX 30) (`sm_80/86`) | `Dense/VLM` | **32** (`32` 公開済み) | `20` |
@@ -53,7 +50,7 @@ Hugging Face [**`karwin7664`**](https://huggingface.co/karwin7664) で公開さ�
 <a id="1-nemochonk-flash-422b"></a>
 ## 1. NemoChonk-Flash-422B
 
-Mistral 5 Latent MoE（`mistral5`、422B プルーニング / 可変 `ffn_exp_ff` — Standard・Uncensored、`VTQ`・`FITQ`・`MXFP4`） — **6** (`5` 公開済み · `1` アップロード中).
+Mistral 5 Latent MoE（`mistral5`、422B プルーニング / 可変 `ffn_exp_ff` — Standard・Uncensored、`VTQ`・`FITQ`・`MXFP4`） — **6** (`6` 公開済み).
 
 | Hugging Face リポジトリ（`karwin7664`） | バリアント | フォーマット | サイズ (GiB) | 主要・対応 Xceed エンジン |
 | :--- | :--- | :--- | ---: | :--- |
@@ -61,26 +58,26 @@ Mistral 5 Latent MoE（`mistral5`、422B プルーニング / 可変 `ffn_exp_ff
 | [BX-NemoChonk-Flash-422B-Pruned-MXFP4](https://huggingface.co/karwin7664/BX-NemoChonk-Flash-422B-Pruned-MXFP4) | 標準 (Standard) | `MXFP4 MoE + Q8_0 Dense (GGUF)` | `193.24 GiB` | ⭐ `CUDAXceed`, `BlackwellXceed` · ✅ `AdaXceed`, `AmpereXceed`, `TuringXceed`, `VoltaXceed` |
 | [VX-NemoChonk-Flash-422B-VTQ-mixed-160g](https://huggingface.co/karwin7664/VX-NemoChonk-Flash-422B-VTQ-mixed-160g) | 標準 (Standard) | `VTQ 1.0 (GGUF)` | `140.69 GiB` | ⭐ `CUDAXceed`, `VoltaXceed` · ✅ `TuringXceed`, `AmpereXceed`, `AdaXceed`, `BlackwellXceed` |
 | [AX-NemoChonk-Flash-422B-Uncensored-Pruned-FITQ](https://huggingface.co/karwin7664/AX-NemoChonk-Flash-422B-Uncensored-Pruned-FITQ) | Uncensored | `FITQ 1.0 (.fitq)` | `160.36 GiB` | ⭐ `CUDAXceed`, `AmpereXceed`, `VoltaXceed`, `TuringXceed` · ✅ `AdaXceed`, `BlackwellXceed` |
+| [BX-NemoChonk-Flash-422B-Uncensored-Pruned-MXFP4](https://huggingface.co/karwin7664/BX-NemoChonk-Flash-422B-Uncensored-Pruned-MXFP4) | Uncensored | `MXFP4 MoE + Q8_0 Dense (GGUF)` | `193.24 GiB` | ⭐ `CUDAXceed`, `BlackwellXceed` · ✅ `AdaXceed`, `AmpereXceed`, `TuringXceed`, `VoltaXceed` |
 | [VX-NemoChonk-Flash-422B-Uncensored-VTQ-mixed-160g](https://huggingface.co/karwin7664/VX-NemoChonk-Flash-422B-Uncensored-VTQ-mixed-160g) | Uncensored | `VTQ 1.0 (GGUF)` | `154.26 GiB` | ⭐ `CUDAXceed`, `VoltaXceed` · ✅ `TuringXceed`, `AmpereXceed`, `AdaXceed`, `BlackwellXceed` |
-| `karwin7664/BX-NemoChonk-Flash-422B-Uncensored-Pruned-MXFP4` (⏳ アップロード中) | Uncensored | `MXFP4 MoE + Q8_0 Dense (GGUF)` | ⏳ アップロード中 | ⭐ `CUDAXceed`, `BlackwellXceed` · ✅ `AdaXceed`, `AmpereXceed`, `TuringXceed`, `VoltaXceed` |
 
 ---
 
 <a id="2-hy41-flash-220b"></a>
 ## 2. Hy4.1-flash (220B)
 
-ハイブリッド Gated-MLA + LatentMoE + 0-VRAM RAM Engram（`hy4`、220B — Standard・Abliterated `Shared` + `VTQ`） — **8** (`4` 公開済み · `4` アップロード中).
+ハイブリッド Gated-MLA + LatentMoE + 0-VRAM RAM Engram（`hy4`、220B — Standard・Abliterated `Shared` + `VTQ`） — **8** (`8` 公開済み).
 
 | Hugging Face リポジトリ（`karwin7664`） | バリアント | フォーマット | サイズ (GiB) | 主要・対応 Xceed エンジン |
 | :--- | :--- | :--- | ---: | :--- |
+| [VX-Hy4.1-flash-Abliterated-Shared](https://huggingface.co/karwin7664/VX-Hy4.1-flash-Abliterated-Shared) | 共有サイドカー | `Shared Sidecars (GGUF)` | `64.52 GiB` | ⭐ `CUDAXceed`, `VoltaXceed` · ✅ `TuringXceed`, `AmpereXceed`, `AdaXceed`, `BlackwellXceed` |
 | [VX-Hy4.1-flash-Shared](https://huggingface.co/karwin7664/VX-Hy4.1-flash-Shared) | 共有サイドカー | `Shared Sidecars (GGUF)` | `64.52 GiB` | ⭐ `CUDAXceed`, `VoltaXceed` · ✅ `TuringXceed`, `AmpereXceed`, `AdaXceed`, `BlackwellXceed` |
-| `karwin7664/VX-Hy4.1-flash-Abliterated-Shared` (⏳ アップロード中) | 共有サイドカー | `Shared Sidecars (GGUF)` | ⏳ アップロード中 | ⭐ `CUDAXceed`, `VoltaXceed` · ✅ `TuringXceed`, `AmpereXceed`, `AdaXceed`, `BlackwellXceed` |
 | [VX-Hy4.1-flash-VTQ-3.1bpw](https://huggingface.co/karwin7664/VX-Hy4.1-flash-VTQ-3.1bpw) | 標準 (Standard) | `VTQ 1.0 (GGUF)` | `61.84 GiB` | ⭐ `CUDAXceed`, `VoltaXceed` · ✅ `TuringXceed`, `AmpereXceed`, `AdaXceed`, `BlackwellXceed` |
 | [VX-Hy4.1-flash-VTQ-4.2bpw](https://huggingface.co/karwin7664/VX-Hy4.1-flash-VTQ-4.2bpw) | 標準 (Standard) | `VTQ 1.0 (GGUF)` | `79.14 GiB` | ⭐ `CUDAXceed`, `VoltaXceed` · ✅ `TuringXceed`, `AmpereXceed`, `AdaXceed`, `BlackwellXceed` |
 | [VX-Hy4.1-flash-VTQ-5.1bpw](https://huggingface.co/karwin7664/VX-Hy4.1-flash-VTQ-5.1bpw) | 標準 (Standard) | `VTQ 1.0 (GGUF)` | `96.44 GiB` | ⭐ `CUDAXceed`, `VoltaXceed` · ✅ `TuringXceed`, `AmpereXceed`, `AdaXceed`, `BlackwellXceed` |
-| `karwin7664/VX-Hy4.1-flash-Abliterated-VTQ-3.1bpw` (⏳ アップロード中) | Uncensored | `VTQ 1.0 (GGUF)` | ⏳ アップロード中 | ⭐ `CUDAXceed`, `VoltaXceed` · ✅ `TuringXceed`, `AmpereXceed`, `AdaXceed`, `BlackwellXceed` |
-| `karwin7664/VX-Hy4.1-flash-Abliterated-VTQ-4.2bpw` (⏳ アップロード中) | Uncensored | `VTQ 1.0 (GGUF)` | ⏳ アップロード中 | ⭐ `CUDAXceed`, `VoltaXceed` · ✅ `TuringXceed`, `AmpereXceed`, `AdaXceed`, `BlackwellXceed` |
-| `karwin7664/VX-Hy4.1-flash-Abliterated-VTQ-5.1bpw` (⏳ アップロード中) | Uncensored | `VTQ 1.0 (GGUF)` | ⏳ アップロード中 | ⭐ `CUDAXceed`, `VoltaXceed` · ✅ `TuringXceed`, `AmpereXceed`, `AdaXceed`, `BlackwellXceed` |
+| [VX-Hy4.1-flash-Abliterated-VTQ-3.1bpw](https://huggingface.co/karwin7664/VX-Hy4.1-flash-Abliterated-VTQ-3.1bpw) | Uncensored | `VTQ 1.0 (GGUF)` | `61.84 GiB` | ⭐ `CUDAXceed`, `VoltaXceed` · ✅ `TuringXceed`, `AmpereXceed`, `AdaXceed`, `BlackwellXceed` |
+| [VX-Hy4.1-flash-Abliterated-VTQ-4.2bpw](https://huggingface.co/karwin7664/VX-Hy4.1-flash-Abliterated-VTQ-4.2bpw) | Uncensored | `VTQ 1.0 (GGUF)` | `79.14 GiB` | ⭐ `CUDAXceed`, `VoltaXceed` · ✅ `TuringXceed`, `AmpereXceed`, `AdaXceed`, `BlackwellXceed` |
+| [VX-Hy4.1-flash-Abliterated-VTQ-5.1bpw](https://huggingface.co/karwin7664/VX-Hy4.1-flash-Abliterated-VTQ-5.1bpw) | Uncensored | `VTQ 1.0 (GGUF)` | `96.44 GiB` | ⭐ `CUDAXceed`, `VoltaXceed` · ✅ `TuringXceed`, `AmpereXceed`, `AdaXceed`, `BlackwellXceed` |
 
 ---
 

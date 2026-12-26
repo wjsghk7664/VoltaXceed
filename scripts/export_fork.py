@@ -667,23 +667,40 @@ jobs:
             choco install -y --no-progress ninja
           }}
 
-      - name: Install CUDA 12.9 Toolkit (minimal compiler & runtime dev)
+      - name: Install CUDA 12.9 Toolkit (official redistrib archives)
         if: matrix.cuda == 'ON'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $cudaUrl = "https://developer.download.nvidia.com/compute/cuda/12.9.1/network_installers/cuda_12.9.1_windows_network.exe"
-          $installer = Join-Path $env:RUNNER_TEMP "cuda_12.9.1_windows_network.exe"
-          curl.exe -fsSL "$cudaUrl" -o "$installer"
-          $args = @("-s", "nvcc_12.9", "cudart_12.9", "cublas_dev_12.9", "cublas_12.9", "cccl_12.9", "crt_12.9", "curand_dev_12.9")
-          $p = Start-Process -FilePath $installer -ArgumentList $args -Wait -PassThru
-          if ($p.ExitCode -ne 0) {{ throw "CUDA 12.9 installer exited with $($p.ExitCode)" }}
-          $cudaRoot = "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
+          $baseUrl = "https://developer.download.nvidia.com/compute/cuda/redist"
+          $manifest = Invoke-RestMethod -Uri "$baseUrl/redistrib_12.9.1.json"
+          $cudaRoot = "C:\\cuda-12.9"
+          New-Item -ItemType Directory -Force -Path $cudaRoot | Out-Null
+          $stage = Join-Path $env:RUNNER_TEMP "cuda-redist-12.9.1"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          foreach ($pkg in @("cuda_nvcc", "cuda_cudart", "cuda_cccl", "cuda_nvml_dev")) {{
+            $entry = $manifest.$pkg.'windows-x86_64'
+            if (-not $entry) {{ throw "Missing windows-x86_64 entry for $pkg in redistrib_12.9.1.json" }}
+            $zipPath = Join-Path $stage "$pkg.zip"
+            Write-Host "Downloading $pkg ($($entry.relative_path))..."
+            curl.exe -fsSL --retry 3 --retry-delay 2 "$baseUrl/$($entry.relative_path)" -o "$zipPath"
+            if ($LASTEXITCODE -ne 0) {{ throw "curl failed for $pkg (exit $LASTEXITCODE)" }}
+            $gotHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($entry.sha256 -and $gotHash -ne $entry.sha256.ToLowerInvariant()) {{
+              throw "SHA-256 mismatch for $pkg : expected $($entry.sha256), got $gotHash"
+            }}
+            tar.exe -xf "$zipPath" --strip-components=1 -C "$cudaRoot"
+            if ($LASTEXITCODE -ne 0) {{ throw "tar extraction failed for $pkg (exit $LASTEXITCODE)" }}
+            Remove-Item -Force -ErrorAction SilentlyContinue $zipPath
+          }}
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $stage
           if (-not (Test-Path "$cudaRoot\\bin\\nvcc.exe")) {{ throw "nvcc.exe not found under $cudaRoot" }}
+          if (-not (Test-Path "$cudaRoot\\lib\\x64\\cudart_static.lib")) {{ throw "cudart_static.lib not found under $cudaRoot" }}
+          & "$cudaRoot\\bin\\nvcc.exe" --version
+          if ($LASTEXITCODE -ne 0) {{ throw "nvcc.exe --version failed" }}
           "$cudaRoot\\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           "CUDA_PATH=$cudaRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "CUDAToolkit_ROOT=$cudaRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          Remove-Item -Force -ErrorAction SilentlyContinue $installer
 
       - name: Configure, Build & Test (${{{{ matrix.label }}}}, /WX)
         shell: pwsh
@@ -698,7 +715,8 @@ jobs:
             "-DVX_GIT_SHA=$shortSha"
           )
           if ("${{{{ matrix.cuda }}}}" -eq "ON") {{
-            $cmakeArgs += @("{arch_flag}=${{{{ matrix.archs }}}}"{extra_nvcc_win})
+            $nvccPath = (Join-Path $env:CUDA_PATH "bin\\nvcc.exe") -replace '\\\\', '/'
+            $cmakeArgs += @("-DCMAKE_CUDA_COMPILER=$nvccPath", "{arch_flag}=${{{{ matrix.archs }}}}"{extra_nvcc_win})
           }}
           cmake @cmakeArgs
           if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}
