@@ -282,6 +282,14 @@ inline constexpr M5PrefillChunkDecision choose_m5_prefill_chunk(
     }
     return {512, false, "remote_aux_tight"};
   }
+  constexpr uint64_t kMinSlack10G = 10ULL << 30;
+  constexpr uint64_t kMinSlack5G = 5ULL << 30;
+  if (n_nv_ranks >= 1 && est_nv_slack_bytes >= kMinSlack10G) {
+    return {4096, true, "vram_slack_4096"};
+  }
+  if (n_nv_ranks >= 1 && est_nv_slack_bytes >= kMinSlack5G) {
+    return {2048, true, "vram_slack_2048"};
+  }
   if (n_nv_ranks >= 1 && est_nv_slack_bytes >= kMinSlack2G) {
     return {1024, true, "vram_slack"};
   }
@@ -335,22 +343,31 @@ inline constexpr M5WorkerOutMode m5_worker_select_out_mode(
   return M5WorkerOutMode::CpuFp32;
 }
 
-// ---- Wave 6C-1 Pillar 1: Volta sm_70 HMMA.884 Tensor Core Q8S GEMM Eligibility & Split-K Policy ----
+// ---- Wave 6C-1 Pillar 1 + Wave 2 Pillar D2: Volta sm_70 HMMA.884 Tensor Core Q8S GEMM Eligibility & Split-K Policy ----
+
+inline constexpr int m5_q8s_hmma_ntiles(int R) noexcept {
+  return (R > 16) ? 4 : ((R > 8) ? 2 : 1);
+}
 
 inline constexpr bool m5_q8s_hmma_eligible(int R, int M, int K, bool det_mode) noexcept {
-  return !det_mode && (R >= 3) && (R <= 16) && (M >= 64) && (K >= 128) && ((K & 127) == 0);
+  return !det_mode && (R >= 3) && (R <= 32) && (M >= 64) && (K >= 128) && ((K & 127) == 0);
 }
 
 // Chooses intra-CTA Split-K KS in {1, 2, 4, 8} (RG = 8/KS groups of 8 output rows/CTA) to saturate
-// Volta's 80 SMs across all Flash-422B projections (M = 384..5632, K = 384..5632) at R in [3..16].
+// Volta's 80 SMs across all Mistral 5 projections at R in [3..32] with single-pass weight reads (gy == 1):
+//   - R in [3..8]  (N_TILES=1): KS <= 8 (SMEM <= 22.5 KB)
+//   - R in [9..16] (N_TILES=2): KS <= 4 (SMEM <= 22.5 KB, 2x less HBM2 weight traffic vs N_TILES=1!)
+//   - R in [17..32](N_TILES=4): KS <= 2 (SMEM <= 25.5 KB, 4x less HBM2 weight traffic vs N_TILES=1!)
 inline constexpr int m5_q8s_hmma_choose_ks(int R, int M, int K) noexcept {
-  const int gy = (R + 7) >> 3;
+  const int nt = m5_q8s_hmma_ntiles(R);
+  const int max_ks = (nt == 4) ? 2 : ((nt == 2) ? 4 : 8);
   const int n_tiles = K >> 7;        // K / 128
   const int blk_k1 = (M + 63) >> 6;  // KS=1 -> 64 rows/CTA
-  if (blk_k1 * gy < 40 && n_tiles >= 16) return 8;   // M <= 2560 -> 48..320 CTAs, 0 K-loop syncs!
-  if (blk_k1 * gy < 120 && n_tiles >= 4) return 4;   // M <= 7680 -> 288..352 CTAs (GDP qkv_gate, o_proj, Dense)
-  if (blk_k1 * gy < 240 && n_tiles >= 2) return 2;   // e.g. GDP o_proj K=384 (n_tiles=3) -> 176 CTAs!
-  return 1;
+  int ks = 1;
+  if (blk_k1 < 40 && n_tiles >= 16) ks = 8;        // M <= 2560 -> 48..320 CTAs, 0 K-loop syncs!
+  else if (blk_k1 < 120 && n_tiles >= 4) ks = 4;   // M <= 7680 -> 288..352 CTAs (GDP qkv_gate, o_proj, Dense)
+  else if (blk_k1 < 240 && n_tiles >= 2) ks = 2;   // e.g. GDP o_proj K=384 (n_tiles=3) -> 176 CTAs!
+  return (ks > max_ks) ? max_ks : ks;
 }
 
 // IEEE-754 float32 -> float16 round-to-nearest-even (host-safe, zero CUDA runtime dependency).
@@ -452,7 +469,8 @@ inline constexpr int m5_adaptive_mtp_choose_depth(
     int engine_max_d,
     bool adaptive_on,
     int cur_wb,
-    int base_d = kM5AdaptiveMtpBaseDepth) noexcept {
+    int base_d = kM5AdaptiveMtpBaseDepth,
+    bool offload_heavy = false) noexcept {
   if (policy_cap <= 0 || engine_max_d <= 0) return 0;
   const int eff_base = (base_d > 0) ? ((base_d < engine_max_d) ? base_d : engine_max_d) : 1;
   if (cur_wb > 1) {
@@ -462,8 +480,9 @@ inline constexpr int m5_adaptive_mtp_choose_depth(
   if (!adaptive_on || engine_max_d <= eff_base) {
     return (policy_cap < engine_max_d) ? policy_cap : engine_max_d;
   }
+  const int eff_min = offload_heavy ? ((eff_base < 2) ? eff_base : 2) : eff_base;
   int d = st.cur_depth;
-  if (d < eff_base) d = eff_base;
+  if (d < eff_min) d = eff_min;
   if (d > engine_max_d) d = engine_max_d;
   return (policy_cap < d) ? policy_cap : d;
 }
@@ -471,13 +490,62 @@ inline constexpr int m5_adaptive_mtp_choose_depth(
 // Updates adaptive depth after verifying a chain with `d_used` drafts and `n_acc_total` accepted tokens (1..d_used+1).
 // Responsive on structured/code/JSON (climbs 3 -> 5 after 2 consecutive full accepts, 5 -> 6 after full accept at 5),
 // zero wasted extra draft heads on prose (immediate backoff whenever extra drafts beyond base_d do not pay off!).
+// When `offload_heavy` is true (expert_residency < 50%, DDR4-BW-bound cold MoE), allows backing off to d=2 on hard
+// prose (ema < 0.65) and requires sustained streaks before stepping 3 -> 4 -> 5 (100% lossless, cuts wasted cold reads).
 inline void m5_adaptive_mtp_update(M5AdaptiveMtpState& st,
                                    int d_used,
                                    int n_acc_total,
                                    int base_d = kM5AdaptiveMtpBaseDepth,
-                                   int max_d = kM5AdaptiveMtpMaxDepth) noexcept {
+                                   int max_d = kM5AdaptiveMtpMaxDepth,
+                                   bool offload_heavy = false) noexcept {
   const int eff_base = (base_d > 0) ? base_d : 1;
   const int eff_max = (max_d >= eff_base) ? max_d : eff_base;
+  if (offload_heavy) {
+    const int eff_min = std::min(eff_base, 2);
+    const int mid_d = std::clamp(kM5AdaptiveMtpMidDepth, eff_base, eff_max);
+    if (d_used <= 0) {
+      st.cur_depth = std::clamp(st.cur_depth, eff_min, eff_max);
+      return;
+    }
+    const int acc_drafts = std::clamp(n_acc_total - 1, 0, d_used);
+    const float ratio = static_cast<float>(acc_drafts) / static_cast<float>(d_used);
+    st.ema_acc_ratio = st.ema_acc_ratio * 0.65f + ratio * 0.35f;
+    if (n_acc_total >= d_used + 1) {
+      ++st.full_streak;
+      if (st.cur_depth < eff_base) {
+        st.cur_depth = eff_base;
+      } else if (st.cur_depth <= eff_base) {
+        if (st.full_streak >= 2 && mid_d > eff_base) {
+          st.cur_depth = mid_d;
+        }
+      } else if (st.cur_depth < eff_max) {
+        if (d_used >= mid_d) {
+          st.cur_depth = eff_max;
+        }
+      }
+    } else {
+      st.full_streak = 0;
+      if (n_acc_total <= 2 && st.ema_acc_ratio < 0.55f) {
+        st.cur_depth = eff_min;
+      } else if (n_acc_total <= 2) {
+        st.cur_depth = eff_base;
+      } else if (st.cur_depth > eff_base) {
+        if (st.cur_depth > mid_d) {
+          if (n_acc_total >= st.cur_depth) {
+            // keep
+          } else if (n_acc_total == mid_d) {
+            st.cur_depth = mid_d;
+          } else {
+            st.cur_depth = eff_base;
+          }
+        } else if (n_acc_total < mid_d) {
+          st.cur_depth = eff_base;
+        }
+      }
+    }
+    st.cur_depth = std::clamp(st.cur_depth, eff_min, eff_max);
+    return;
+  }
   if (d_used <= 0) {
     st.cur_depth = std::clamp(st.cur_depth, eff_base, eff_max);
     return;
@@ -708,6 +776,11 @@ inline constexpr int m5_vtq_nm_choose_ks(int K, int ng_max, bool atomic_out, boo
     if (K >= 2048) return (eff_ng <= 16) ? 20 : ((eff_ng <= 32) ? 10 : ((eff_ng <= 64) ? 5 : 2));
     if (K >= 1024) return (eff_ng <= 16) ? 10 : ((eff_ng <= 32) ? 5 : 2);
     return (eff_ng <= 16) ? 5 : 2;
+  }
+  if (K >= 6144 && device_counted) {
+    // GPU-bucketed large-ff VTQ_NM HMMA prefill (e.g. Flash-422B ff=7168, ng_max=128..512):
+    // Prevents 6-SM hot-expert straggler tail across TP1/TP2/TP4 stages (live 9x V100: R1 -13.8%, R0 -7.2%, S1 -3.1%).
+    return (eff_ng <= 8) ? 16 : ((eff_ng <= 16) ? 12 : 8);
   }
   if (K >= 4096) return (eff_ng <= 8) ? 16 : ((eff_ng <= 16) ? 8 : ((eff_ng <= 32) ? 4 : ((eff_ng <= 96) ? 2 : 1)));
   if (K >= 2048) return (eff_ng <= 8) ? 10 : ((eff_ng <= 16) ? 5 : ((eff_ng <= 32) ? 2 : 1));

@@ -1,126 +1,38 @@
-# Changelog
+# Changelog — VoltaXceed
 
-All notable changes to **VoltaXceed** (dedicated NVIDIA Volta `sm_70` inference engine) are documented in this file.
-
-Supported MoE architectures and models:
-
-- **`qwen4exp`**: **Qwen3.8-Flash-Next**, **Qwen4-35B-A3B**
-- **`mistral5`**: **NemoChonk-Nano-95B-A7B-Preview**, **NemoChonk-Flash-422B-A24B-Preview**
-- **`deepseek_v41`**: **DeepSeek-V4.1-Flash**
+All notable changes to **VoltaXceed** are documented in this file.
 
 ---
 
-## [1.0.0] - 2026-12-24 — Ecosystem Convergence Release (VoltaXceed · SSOT Sync)
+## [1.0.0] - 2026-12-26 — Major v1.0.0 GA Release (Synced from CUDAXceed v1.0.0 SSOT)
 
 ### English
 
-- Synced 1:1 from **CUDAXceed v1.0.0 SSOT** with active `fork/profile.cmake` (`volta;portable` arch packs, `VX_CUDA_ARCH=70-real`).
-- Includes **DeepSeek-V4.1 Wave 6C.2 (`sm_70`)** + RoCEv2/TCP RemotePP/RemoteAux + unified fail-closed `ds41_sidecar_select.h`, **Mistral 5 Dual-Engine** (Volta Wave 6C-2 `VTQ_NM`/RemoteAux + Ampere FITQ 1.0/AVX-VNNI/Pixtral/Waves 1–6), and **Gemma 4 SigLIP/Pixtral Vision**.
-- Absorbs **Hyper Waves 1A–2** (`st.release.sys`/`ld.acquire.sys` LL8/LL16, `ExecTopologyDesc`, zero-spill `audit_ptxas_spills.py`), **#51 topology-aware `vx plan` advisor**, **PR #63 sparse VTQ skip-cuBLAS**, **PR #58 `logprobs`**, `/v1/embeddings`, multi-protocol OpenAI/Ollama/Anthropic + Router mode, and unified `vx dense` (`VoltaXceed-Dense` v1.0.0).
-- Verified on Linux GCC 13.3 `-Werror` (**27/27 CTest PASS**, 0 warnings). Pre-release low-VRAM & high-VRAM Vast.ai physical benchmarks are scheduled before tagging `v1.0.0`.
+- **Deterministic Sync from `CUDAXceed v1.0.0` SSOT**: Major `v1.0.0` release for **VoltaXceed** (Volta `sm_70`, Full MoE/Hybrid + Universal Dense/VLM, `CX_ARCH_PACKS=volta;portable`, binary `vx`).
+- **Architecture Convergence & Quantization**: Ships verified VTQ 1.0 (`HMMA.884` DirectRegBook), FITQ 1.0 / FITQ-128, 30+ GGUF, full 4-language READMEs (`README.md`, `README.ko.md`, `README.zh-CN.md`, `README.ja.md`), MIT `LICENSE`, and `THIRD_PARTY_NOTICES.md`.
+- **Verified Quality Gate**: Upstream 6-arch Linux (`247/247` targets, `-DVX_WERROR=ON`) + Windows MSVC `/W4 /WX` (`236/236` targets), `30/30` CTest, `178/178` 3-Lane E2E QA (`0 failed`), and Codex PR Review Gate v2.1 (`gpt-6.3-astra`, `P0=0 / P1=0`).
+- **Upcoming `v1.1` Roadmap**: Dedicated **`FITQ 2.0`** quantization format support is scheduled for the upcoming **`v1.1`** patch/minor release.
 
 ### 한국어
 
-- **CUDAXceed v1.0.0 SSOT**에서 `fork/profile.cmake`(`volta;portable` 팩, `VX_CUDA_ARCH=70-real`)로 1:1 동기화했습니다.
-- **DeepSeek-V4.1 Wave 6C.2 (`sm_70`)** + RoCEv2/TCP RemotePP/RemoteAux + fail-closed `ds41_sidecar_select.h`, **Mistral 5 듀얼 엔진**(Volta Wave 6C-2 `VTQ_NM`/RemoteAux + Ampere FITQ 1.0/AVX-VNNI/Pixtral/Waves 1–6), **Gemma 4 SigLIP/Pixtral Vision**을 모두 통합했습니다.
-- **Hyper Waves 1A–2**(`st.release.sys`/`ld.acquire.sys` LL8/LL16, `ExecTopologyDesc`, zero-spill `audit_ptxas_spills.py`), **#51 토폴로지 인지 `vx plan` 어드바이저**, **PR #63 sparse VTQ skip-cuBLAS**, **PR #58 `logprobs`**, `/v1/embeddings`, OpenAI/Ollama/Anthropic 멀티 프로토콜 + Router 모드, 통합 `vx dense`를 포함합니다.
-- Linux GCC 13.3 `-Werror` **27/27 CTest PASS**(경고 0건)를 통과했으며, 정식 `v1.0.0` 태그·배포 전 저용량/고용량 Vast.ai 실측 벤치마크를 진행할 예정입니다.
+- **`CUDAXceed v1.0.0` SSOT 결정론적 동기화**: **VoltaXceed**(Volta `sm_70`, 풀 MoE/하이브리드 + 범용 Dense/VLM, `CX_ARCH_PACKS=volta;portable`, 바이너리 `vx`) 정식 `v1.0.0` 메이저 릴리즈입니다.
+- **아키텍처 수렴 및 양자화**: 검증된 VTQ 1.0 (`HMMA.884` DirectRegBook), FITQ 1.0 / FITQ-128, 30+ GGUF, 4개국어 README(`README.md`, `README.ko.md`, `README.zh-CN.md`, `README.ja.md`), MIT `LICENSE` 및 `THIRD_PARTY_NOTICES.md`를 완비했습니다.
+- **검증 게이트 통과**: 업스트림 Linux 6-아키텍처(`247/247` 타깃, `-DVX_WERROR=ON`) + Windows MSVC `/W4 /WX`(`236/236` 타깃), `30/30` CTest, `178/178` 3-Lane E2E QA(`0 failed`), Codex PR 리뷰 게이트 v2.1(`gpt-6.3-astra`, `P0=0 / P1=0`)을 통과했습니다.
+- **차기 `v1.1` 로드맵**: 전용 **`FITQ 2.0`** 양자화 포맷 지원은 차기 **`v1.1`** 패치/마이너 릴리즈에 반영될 예정입니다.
 
----
+### 简体中文
 
-## [Unreleased]
+- **与 `CUDAXceed v1.0.0` SSOT 确定性同步**：**VoltaXceed**（Volta `sm_70`，完整 MoE/混合架构 + 通用 Dense/VLM，`CX_ARCH_PACKS=volta;portable`，二进制 `vx`）正式 `v1.0.0` 大版本发布。
+- **架构收敛与量化支持**：交付经实测验证的 VTQ 1.0 (`HMMA.884` DirectRegBook), FITQ 1.0 / FITQ-128, 30+ GGUF、4 语种完整 README（`README.md`、`README.ko.md`、`README.zh-CN.md`、`README.ja.md`）、MIT `LICENSE` 与 `THIRD_PARTY_NOTICES.md`。
+- **完整质量门禁验证**：通过上游 Linux 6 架构（`247/247` 目标，`-DVX_WERROR=ON`）与 Windows MSVC `/W4 /WX`（`236/236` 目标）、`30/30` CTest、`178/178` 3-Lane 端到端 QA（`0 failed`）及 Codex PR 审查门禁 v2.1（`gpt-6.3-astra`，`P0=0 / P1=0`）。
+- **后续 `v1.1` 路线图**：专用 **`FITQ 2.0`** 量化格式支持已排期在即将发布的 **`v1.1`** 补丁/次版本中落地。
 
-### DeepSeek-V4.1 (`deepseek_v41`) Volta `sm_70` Engine — Multi-Tier VTQ (`Opt265`), RoCEv2 RDMA RemoteAux, TreeSpark & Wave F/G/G.2
+### 日本語
 
-- **Dedicated `deepseek_v41` Volta `sm_70` Engine & Unified Serving Backend**
-  - **Files**: `src/ds41/*`, `src/serve/{ds41_backend.{h,cpp},cli.{h,cpp},gpu_backend.cpp}`, `src/cli/{vx_main.cpp,vx_pf_cmd.cpp}`, `assets/deepseek_v41_*.bin`.
-  - **Checkpoints & Formats**: Multi-Tier VTQ GGUF v3 (`VTQ_T2..T5`, mixed-tier `Opt265` active `3.156 bpw`), 0-conversion Raw HF Safetensors (`FP4_E2M1_X2` + `FP8_E4M3` + `BF16`), and `.vxds`.
-  - **Multi-GPU & RDMA Topologies (`1×–9×` Tesla V100)**: `NVLink 2.0 TP+EP-4` + `Local PCIe EP-Aux` + `40GbE/RoCEv2 RDMA RemoteAux` protocol v2.
-  - **RemoteAux Enforcement**: Authoritative primary precision and W2-Q8 enforcement via `vx ds41-aux-worker`.
-  - **Speculative Decoding & Caching**: `DSpark-3L` + `TreeSpark` lossless speculative decoding, `Engram` pinned RAM sidecar, and `S3-FIFO` dynamic expert cache.
-  - **CLI & Serving Integration**: `vx inspect`, `vx plan` (`--cards`/`--ram`/`--ctx`/`--slots` VRAM & RAM residency planner), `vx serve`, `vx chat`, `vx bench`, and `vx-prefill`.
-
-- **Wave F/G/G.2 Extreme Prefill & `6×`/`9×` Decode Optimizations**
-  - **Files**: `src/ds41/{ds41_engine.{h,cu},ds41_expert_pool.{h,cu},ds41_cpu_moe.{h,cpp},ds41_remote_aux.{h,cu}}`.
-  - **Decode Cold-Expert & Mixed-Tier CPU Execution**:
-    - Disabled PCIe H2D decode cold-expert stealing (`VXDS_DECODE_GPU_COLD=0` default; opt-in via `VXDS_DECODE_GPU_COLD=1`).
-    - Lowered balanced waterfill auto-threshold (`0.85 → 0.65`) and added RAM-aware auto `Vtq2Fast40` + `Vtq3Fast` NUMA striping.
-    - Added **single-dispatch mixed-tier VTQ CPU execution** (`run_cold_experts_mixed_vtq_cpu_avx2`): unifies `VTQ_T2` + `VTQ_T3` cold experts into one 64-thread pass/layer (0-ULP bit-exact).
-  - **`6× V100-16GB` Decode (`4+2`, `Opt265`, `32.1%` VRAM, `--mode lossless --no-think --no-reuse`, Best-of-3)**:
-    - 10-domain bilingual avg **`101.51 tok/s`** (`T=0.0`, **`+46.7%`** vs Wave F `69.20 tok/s`, **`2.71×`** vs Wave E `37.47 tok/s`) and **`96.62 tok/s`** (`T=0.7`, peak `129.76 tok/s`).
-    - Per-domain (`T=0.0`): `KO Struct` **`137.04`**, `EN Struct` **`132.42`**, `KO JSON Guided` **`110.29`**, `EN Code` **`108.93`**, `EN Prose` **`71.05 tok/s`**.
-  - **`9× V100` Decode (`4+2+3R`, `Opt265`, `72.4%` VRAM / `97.2%` hits, `--mode lossless --no-think --no-reuse`, Best-of-3)**:
-    - 10-domain bilingual avg **`143.83 tok/s`** (`T=0.0`) and **`140.41 tok/s`** (`T=0.7`, peak `168.95 tok/s`), cutting `cpu_cold` per decode step by `-30.8%` (`9.52 → 6.59 ms`).
-    - Per-domain (`T=0.0`): `EN Code` **`173.41`**, `EN Struct` **`170.35`**, `KO Struct` **`170.12`**, `KO Code` **`162.08`**, `KO JSON Free` **`158.42`**, `EN Prose` **`97.33 tok/s`**.
-  - **Super-Chunk `M=2048` Prefill (`VXDS_PF_SUPER_CHUNK=2048` Default)**:
-    - Added unified `NVLink4` + `LocalAux2` + `RemoteAux3` VRAM headroom reserves and `super_warmed_m_` warm-VRAM gating (zero Call 2+ fallback or OOM across 32K).
-    - Added persistent pinned host staging buffers, background `EngramPrefetchPool` prefetch (overlapping `L01`/`L14` Engram with `L00..L13`), and overlapped Phase-1 `x` D2H.
-    - Added parallel per-rank `LocalAux` P2P (`aux[0]↔rank 0`, `aux[1]↔rank 1`) overlapped with CPU/RemoteAux, calibrated `dyn_cpu_nt` (`nt <= 256`), and in-place `vec_add_f32_avx2_mt` on `epyc2`.
-  - **Pure Prefill Benchmarks (`vx-prefill --mode lossless --bench 3`, 100% exact `next` token parity `11490` / `40790` / `31783`)**:
-    - **`9× V100`**: **`1,021.9 tok/s`** (`4K`, `+39.0%`) / **`1,360.0 tok/s`** (`16K`, `+46.4%`) / **`1,415.7 tok/s`** (`32K`, `+47.6%`).
-    - **`6× V100-16GB`**: **`933.4 tok/s`** (`4K`, **`2.28×`** vs `408.7`) / **`1,240.3 tok/s`** (`16K`) / **`1,284.9 tok/s`** (`32K`).
-
-- **Host Regression Coverage (`tests/ds41_{cpu_moe,rdma}_fixture.cpp`, `tests/plan_fixture.cpp`, `CMakeLists.txt`)**
-  - Added `vx-ds41-cpu-moe-fixture` (0-ULP bit-exact single-dispatch mixed `VTQ_T2+VTQ_T3` and `vec_add_f32_avx2_mt` parity) and `vx-ds41-rdma-fixture`.
-  - Verified **`14/14` CTest PASS** across Linux Host Release, ASan+UBSan+LSan, Volta `sm_70` CUDA 12.9, and Windows MSVC `/W4 /WX` under `-DVX_WERROR=ON`.
-
-### 한국어 요약 (`DeepSeek-V4.1` Volta `sm_70` 엔진 · 멀티-티어 VTQ `Opt265` · RoCEv2 RDMA RemoteAux · Wave F/G/G.2 최적화)
-
-- **전용 `deepseek_v41` Volta `sm_70` 추론·서빙 엔진 통합**
-  - `NVLink TP+EP-4 + Local PCIe EP-Aux + 40GbE/RoCEv2 RDMA RemoteAux`(`vx ds41-aux-worker`)와 멀티-티어 `VTQ` GGUF v3(`Opt265` 활성 `3.156 bpw`)를 통합했습니다.
-  - 무변환 Raw Safetensors·`DSpark-3L`/`TreeSpark`·`S3-FIFO` 동적 캐시·`vx inspect`/`plan`/`serve`/`bench`/`vx-prefill` 통합을 별도 독립 브랜치로 정리했습니다.
-- **Wave F/G/G.2 극한 슈퍼청크 프리필(`M=2048`) 및 `6×`/`9×` 무손실 디코드 최적화**
-  - `VXDS_DECODE_GPU_COLD=0` 기본화, 균형 워터필 임계(`0.85 → 0.65`) 하향, RAM 여유 인지형 자동 `Vtq2Fast40`/`Vtq3Fast` NUMA 스트라이핑을 적용했습니다.
-  - **단일 디스패치 혼합 티어 VTQ(`VTQ_T2+VTQ_T3`) CPU 실행**으로 10개 도메인 한/영 무손실(`--mode lossless --no-think --no-reuse`, Best-of-3) 디코드 평균을 대폭 끌어올렸습니다.
-  - **`6× V100` 디코드**: **`101.51 tok/s`** (`T=0.0`, Wave F 대비 `+46.7%`, `KO Struct` `137.04` / `EN Prose` `71.05`) · **`96.62 tok/s`** (`T=0.7`).
-  - **`9× V100` 디코드**: **`143.83 tok/s`** (`T=0.0`, `EN Code` `173.41` / `EN Struct` `170.35` / `EN Prose` `97.33`, VRAM 적중률 `97.2%`) · **`140.41 tok/s`** (`T=0.7`).
-  - `SC=2048` 기본 활성화·웜 VRAM 게이트·영구 고정 호스트 버퍼·백그라운드 `Engram` 프리페치·병렬 `LocalAux` P2P 오버랩·비용균형 `dyn_cpu_nt`·`epyc2` 멀티스레드 인플레이스 AVX2 합산을 적용했습니다.
-  - **무손실 순수 프리필 (`next` 토큰 `11490 / 40790 / 31783` 전 구간 100% 일치)**:
-    - **`9× V100`**: **`1,021.9`** (`4K`, `+39.0%`) / **`1,360.0`** (`16K`, `+46.4%`) / **`1,415.7`** (`32K`, `+47.6%`) tok/s.
-    - **`6× V100`**: **`933.4`** (`4K`, `2.28×`) / **`1,240.3`** (`16K`) / **`1,284.9`** (`32K`) tok/s.
-
-### Mistral 5 Flash (`NemoChonk-Flash-422B-A24B-Preview`) Per-Expert Ragged `pad128` VTQ, 2-Server 40GbE RemoteAux & Mistral v15 `--no-think` Sync
-
-- **Per-Expert Ragged `pad128` MoE & Non-Uniform `expert_ff` Support**
-  - **Files**: `src/model/mistral5.cpp`, `src/serve/cli.cpp`, `src/mistral5/mistral5_engine_{impl.cuh,load.cu,moe.cu,decode.cu,spec.cu}`.
-  - **Kernels/CPU**: `src/mistral5/{mistral5_kernels.{cuh,cu},mistral5_vtq.cuh,mistral5_cpu_moe.{h,cpp}}`.
-  - Extended `bind_mistral5()` and the Mistral 5 Volta `sm_70` + AVX2/FMA CPU MoE pipeline for non-uniform per-layer `mistral5.expert_feed_forward_length` arrays.
-  - Added optional `blk.L.ffn_exp_ff` (`I32[E]`) ragged per-expert FFN widths, skipping completely pruned `ff_e == 0` experts with zero compute/VRAM.
-  - Supports `NemoChonk-Flash-422B` (`52` layers: `40` GDP + `12` MQA/DSA, `36` MoE + `4` Dense + `12` None, `H = 5632`, `D_lat = 1536`, `512` routed + `1` shared expert).
-  - Enables lossless dead-neuron pruning (`66.316B` zero-contribution params / `16.31%` removed, max error `3.55e-15`).
-  - Compresses `NemoChonk-Flash-422B` into a `135.96 GiB` (`3.281 bpw`) VTQ GGUF v3 core plus a `4.70 GiB` MTP sidecar.
-
-- **2-Server 40GbE RemoteAux Expert Co-Processor (`vx m5-aux-worker`)**
-  - **Files**: `src/mistral5/mistral5_remote_aux.{h,cu}`, `src/mistral5/mistral5_remote_aux_proto.cpp`, `src/cli/vx_main.cpp`, `src/core/env_registry.h`, `docs/CLI_AND_ENV.md`.
-  - Added `vx m5-aux-worker <model.gguf> --listen <ip:port> [--gpus ...] [--vram-reserve-mb 384] [--once]` and `--remote-aux <host:port>`.
-  - Registered 4 public env vars (`VX_M5_REMOTE_AUX`, `VX_M5_REMOTE_AUX_FP32`, `VX_M5_REMOTE_AUX_TIMEOUT_MS`, `VX_M5_REMOTE_AUX_SPIN_MS`; 124 total).
-  - Distributes overflow routed experts across heterogeneous remote V100 GPUs (e.g., `16+16+32 GB`) over low-latency TCP with Shortcut-MoE Lookahead overlap.
-  - Uses FP16 wire transport with automatic FP32 overflow/exact fallback and `>= 1800 s` `ASSIGN` cold-cache timeout protection.
-  - Uses global popularity-per-byte 3-tier placement (`all_vram_2server` optimistic pass).
-  - **Live `9× Tesla V100` Verification (`6× 16 GB` primary + `2× 16 GB + 1× 32 GB` remote over 40GbE)**:
-    - **`100.0% 2-server all-VRAM`** (`132.90 / 132.90 GB`, `0%` S3 CPU offload); `vx-prefill` pure prefill **`978.8` (`4K`) / `957.3` (`16K`) / `920.7` (`32K`) tok/s** (`0` failures).
-    - `sparkDash` + `sparkDash-KO` 12-prompt Best-of-3 avg **`85.07 tok/s`** (`en_structured` **`119.52`**, `E[τ] = 4.00`).
-    - Other domains: `ko_structured` **`101.97`**, `ko_json_guid` **`100.94`**, `en_json_guid` **`99.81`**, `ko_code` **`90.06 tok/s`**.
-
-- **Mistral v15 `--no-think` `reasoning_effort="none"` Sync & Regression Tests**
-  - **Files**: `src/serve/openai.cpp`, `tests/{plan_fixture,serve_protocol_fixture}.cpp`.
-  - Synced `--no-think`, `enable_thinking: false`, and Anthropic `thinking: {type: "disabled"}` to `reasoning_effort = "none"` when referenced by the Jinja template.
-  - Preserves explicit client-provided `reasoning_effort` values without clobbering.
-  - Added host tests: `PASS 67` (Flash-422B ragged binding & bit-exact CPU MoE) and `PASS 68` (RemoteAux loopback RPC, 3-tier placement, `VX_M5_REMOTE_AUX*` parity).
-  - Added 17 `VX_M5_*` parser + Mistral v15 `reasoning_effort` tests in `vx-serve-protocol-fixture`.
-
-### 한국어 요약 (`Mistral 5 Flash 422B` Per-Expert Ragged `pad128` VTQ · 2-서버 40GbE RemoteAux · Mistral v15 `--no-think` 동기화)
-
-- **Per-Expert Ragged `pad128` MoE 및 비균일 `expert_ff` 지원**
-  - `bind_mistral5()`와 Volta `sm_70` CUDA + AVX2/FMA CPU MoE 전 경로에 레이어별 비균일 `expert_feed_forward_length` 및 선택적 `blk.L.ffn_exp_ff`(`I32[E]`, `ff_e == 0` 완전 스킵) 지원을 추가했습니다.
-  - 무손실 죽은 뉴런 가지치기(`66.316B` 파라미터 / `16.31%` 제거, 최대 오차 `3.55e-15`)가 적용된 **NemoChonk-Flash-422B (`135.96 GiB`, `3.281 bpw`)** 실행을 구현했습니다.
-- **2-서버 40GbE RemoteAux (`vx m5-aux-worker` + `--remote-aux`)**
-  - 이기종 원격 V100(`16+16+32 GB`) 분산 워커와 3계층 배치(`all_vram_2server` 최적화 패스, 기본 여유 `384 MiB`, 콜드 적재 `ASSIGN` 타임아웃 `>= 1800s`, 공개 환경변수 `VX_M5_REMOTE_AUX*` 4종 등록)를 추가했습니다.
-  - **`9× V100`** (`6×16GB` + 원격 `2×16GB+1×32GB`, **`100.0% 2-서버 All-VRAM`**, S3 CPU 오프로드 **0%**):
-    - `sparkDash`+`sparkDash-KO` 12프롬프트 평균 **`85.07 tok/s`** (최고 **`119.52 tok/s`**, `E[τ] = 4.00`), `vx-prefill` **`978.8` (`4K`) / `957.3` (`16K`) / `920.7` (`32K`) tok/s**.
-- **Mistral v15 `--no-think` `reasoning_effort="none"` 동기화 및 회귀 테스트**
-  - `reasoning_effort`를 참조하는 Mistral v15 템플릿에서 `--no-think` / `enable_thinking: false`가 `reasoning_effort="none"`으로 정확히 반영되도록 수정했습니다(명시적 클라이언트 `reasoning_effort`는 보존).
-  - `PASS 67`/`PASS 68` 및 `vx-serve-protocol-fixture` 17종 `VX_M5_*` 파서 회귀 테스트를 추가했습니다.
+- **`CUDAXceed v1.0.0` SSOT との決定論的同期**：**VoltaXceed**（Volta `sm_70`、フル MoE/ハイブリッド + 汎用 Dense/VLM、`CX_ARCH_PACKS=volta;portable`、バイナリ `vx`）の正式 `v1.0.0` メジャーリリースです。
+- **アーキテクチャ収束と量子化対応**：検証済みの VTQ 1.0 (`HMMA.884` DirectRegBook), FITQ 1.0 / FITQ-128, 30+ GGUF、4 言語完全 README（`README.md`、`README.ko.md`、`README.zh-CN.md`、`README.ja.md`）、MIT `LICENSE`、および `THIRD_PARTY_NOTICES.md` を同梱します。
+- **品質ゲート検証完了**：アップストリーム Linux 6 アーキテクチャ（`247/247` ターゲット、`-DVX_WERROR=ON`）および Windows MSVC `/W4 /WX`（`236/236` ターゲット）、`30/30` CTest、`178/178` 3-Lane E2E QA（`0 failed`）、Codex PR レビューゲート v2.1（`gpt-6.3-astra`、`P0=0 / P1=0`）を通過しました。
+- **次期 `v1.1` ロードマップ**：専用 **`FITQ 2.0`** 量子化フォーマットサポートは次期 **`v1.1`** パッチ/マイナーリリースで導入予定です。
 
 ---
 

@@ -75,6 +75,18 @@ Scheduler::Scheduler(const SchedConfig& c)
   rho_.assign(n, 1.0);  // initial critical-path exposure ratio before runtime observations
   miss_avg_.assign(n, 2.0);
   pf_prec_.assign(n, 0.5);
+  const int W_init = std::max(1, cfg_.cpu_workers);
+  for (int ni = 0; ni <= kMaxItems; ++ni) {
+    if (!cfg_.cpu_rounds.empty()) {
+      double rmax = 0.0;
+      for (const auto& r : cfg_.cpu_rounds) rmax = std::max(rmax, static_cast<double>(r[static_cast<size_t>(ni)]));
+      max_rounds_[static_cast<size_t>(ni)] = rmax;
+    } else {
+      const int64_t units = static_cast<int64_t>(ni) * static_cast<int64_t>(cfg_.n_chunks);
+      max_rounds_[static_cast<size_t>(ni)] = std::ceil(static_cast<double>(units) / W_init);
+    }
+  }
+  all_c1_fixed_ = std::all_of(cfg_.tcpu_c1_layer.begin(), cfg_.tcpu_c1_layer.end(), [](uint8_t v) { return v != 0; });
   build_tables();
 }
 
@@ -145,6 +157,15 @@ void Scheduler::build_tables() {
     double gpu = std::max(0.0, ov_us_[static_cast<size_t>(l)]);
     if (cfg_.split_model && static_cast<size_t>(l) < ov_r_.size() && ov_r_[static_cast<size_t>(l)][static_cast<size_t>(rb_)] >= 0)
       gpu = ov_r_[static_cast<size_t>(l)][static_cast<size_t>(rb_)];
+    const bool use_waterfill = !cfg_.cpu_off && cfg_.cpu_workers > 0 && cfg_.policy == SplitPolicy::WaterFill;
+    double tc_tab[kSplitM];
+    double tl_tab[kSplitM];
+    if (use_waterfill) {
+      for (int q = 0; q < kSplitM; ++q) {
+        tc_tab[q] = t_cpu(l, q);
+        tl_tab[q] = t_link(l, q);
+      }
+    }
     for (int m = 0; m < kSplitM; ++m) {
       int k = 0;
       const int kmax = std::min(m, kMaxItems);
@@ -180,7 +201,7 @@ void Scheduler::build_tables() {
                              ? std::min(kmax, m - 1)
                              : kmax;
         for (int kk = 0; kk <= k_hi; ++kk) {
-          const double tc = t_cpu(l, kk), tl = t_link(l, m - kk);
+          const double tc = tc_tab[kk], tl = tl_tab[m - kk];
           const double crit = cfg_.pull_async ? std::max({tc, tl, gpu}) : std::max(tc, tl + gpu);
           const double cost = crit + price_link_ * tl + price_cpu_ * tc - cfg_.land_credit_us * (m - kk);
           if (cost <= best) best = cost, k = kk;  // ties: more on the CPU (the link carries the prefetch)
@@ -221,8 +242,7 @@ void Scheduler::build_tables() {
     }
   }
   const double cu = [&] {
-    const bool all_fixed = std::all_of(cfg_.tcpu_c1_layer.begin(), cfg_.tcpu_c1_layer.end(), [](uint8_t v) { return v != 0; });
-    if (cfg_.tcpu_model && cfg_.tcpu_c1_us > 0 && all_fixed) return cfg_.tcpu_c1_us;  // fixed c1 across all layers
+    if (cfg_.tcpu_model && cfg_.tcpu_c1_us > 0 && all_c1_fixed_) return cfg_.tcpu_c1_us;  // fixed c1 across all layers
     double s = 0, mx = 0;
     for (size_t l = 0; l < chunk_us_.size(); ++l) {
       const double c = cpu_chunk_us(static_cast<int>(l));  // per-layer fixed c1 or measured chunk_us_
@@ -232,15 +252,10 @@ void Scheduler::build_tables() {
     const double avg = s / std::max<size_t>(1, chunk_us_.size());
     return cfg_.join_slack > 2.5 ? std::max(avg, mx) : avg;
   }();
+  const double l0_us = cpu_l0_us();
   const double max_join_ns = cfg_.join_slack > 2.5 ? 25e6 : 4e6;
   for (int n = 0; n <= kMaxItems; ++n) {
-    const int64_t units = static_cast<int64_t>(n) * static_cast<int64_t>(cfg_.n_chunks);
-    double rounds = std::ceil(static_cast<double>(units) / W);
-    if (!cfg_.cpu_rounds.empty()) {  // the slowest layer's geometry (the deadline must cover every layer)
-      rounds = 0;
-      for (const auto& r : cfg_.cpu_rounds) rounds = std::max(rounds, static_cast<double>(r[static_cast<size_t>(n)]));
-    }
-    const double t = rounds * cu + cpu_l0_us();
+    const double t = max_rounds_[static_cast<size_t>(n)] * cu + l0_us;
     const double raw_join_ns = (cfg_.join_slack * t + cfg_.join_floor_us) * 1e3;
     const double clamped_join_ns = std::isfinite(raw_join_ns) ? std::clamp(raw_join_ns, 0.0, max_join_ns) : max_join_ns;
     p_.join_ns[n] = static_cast<uint32_t>(clamped_join_ns);

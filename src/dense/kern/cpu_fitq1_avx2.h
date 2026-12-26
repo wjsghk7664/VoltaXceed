@@ -105,6 +105,18 @@ void packed_linear_a8_cpu(uint8_t code, const uint32_t* streams, const uint16_t*
                           const int8_t* x_i8, const float* x_scale, const int32_t* x_sum,
                           int R, int M, int K, float* y_out, CpuIsa isa);
 
+// One NUMA-local stripe of pre-unpacked row-major uint8_t weights for a Dense FITQ 1.0 CPU FFN slice.
+struct DenseFfnNumaStripe {
+  int numa_node = -1;
+  int p1_r0 = 0;  // Gate/Up row begin in [0, n_cpu), multiple of 16
+  int p1_r1 = 0;  // Gate/Up row end in [0, n_cpu), multiple of 16
+  int p2_r0 = 0;  // Down row begin in [0, n_embd), multiple of max(128, dn_rot_out)
+  int p2_r1 = 0;  // Down row end in [0, n_embd), multiple of max(128, dn_rot_out)
+  const uint8_t* gate_u8 = nullptr;  // [p1_r1 - p1_r0, n_embd]
+  const uint8_t* up_u8 = nullptr;    // [p1_r1 - p1_r0, n_embd]
+  const uint8_t* dn_u8 = nullptr;    // [p2_r1 - p2_r0, n_cpu]
+};
+
 // Zero-copy host descriptor for one Dense FITQ 1.0 horizontal FFN CPU slice:
 //   gate_slice [n_cpu, n_embd], up_slice [n_cpu, n_embd], down_slice [n_embd, n_cpu]
 // where `n_cpu` is a multiple of `lcm(gate.rot_out, up.rot_out, down.rot_in)` (bit-exact slicing!).
@@ -147,6 +159,9 @@ struct DenseFfnJob {
   const uint8_t* gate_u8 = nullptr;  // [n_cpu, n_embd]
   const uint8_t* up_u8 = nullptr;    // [n_cpu, n_embd]
   const uint8_t* dn_u8 = nullptr;    // [n_embd, n_cpu]
+  // Optional NUMA-local striped uint8_t weights (takes precedence over monolithic gate_u8/up_u8/dn_u8 when non-empty):
+  const DenseFfnNumaStripe* u8_stripes = nullptr;
+  int num_u8_stripes = 0;
 
   int R = 0;
   int n_embd = 0;
@@ -160,6 +175,11 @@ struct DenseFfnJob {
 // (eliminates 100% of runtime SyAv/split-trellis decoding on CPU-offloaded FFN slices!).
 void unpack_packed_to_u8_mt(uint8_t code, const uint32_t* streams, int M, int K,
                             uint8_t* dst_u8, CpuIsa isa, int n_threads = 0);
+
+// Unpack a contiguous row slice [row0, row0 + n_rows) (both multiples of 16) directly into a stripe-local buffer
+// `dst_u8` of shape `[n_rows, K]` for zero-copy NUMA-local striping.
+void unpack_packed_rows_to_u8_mt(uint8_t code, const uint32_t* streams, int row0, int n_rows, int K,
+                                 uint8_t* dst_u8, CpuIsa isa, int n_threads = 0);
 
 // Persistent NUMA-aware 1:1 physical-core-pinned AVX2 worker pool for Dense FITQ 1.0 horizontal FFN slices:
 // Uses DRAM-local physical cores (`active_numa_nodes`, e.g. 12P on Threadripper `{0,2}`) for `R <= 2`,

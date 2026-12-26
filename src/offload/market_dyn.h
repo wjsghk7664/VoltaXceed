@@ -135,6 +135,13 @@ class MovingMarket final : public mem::Market {
     val_[idx(layer, expert)] = (std::isfinite(value_us) && value_us >= 0.0) ? value_us : 0.0;
   }
   double value(int layer, int expert) const { return val_[idx(layer, expert)]; }
+  // Fast raw-array accessors for the scheduler hot path (values must stay finite and >= 0).
+  double* raw_values_mut() noexcept { return val_.data(); }
+  const double* raw_values() const noexcept { return val_.data(); }
+  const int* raw_slot_of() const noexcept { return slot_of_.data(); }
+  // Single-pass computation of free slots and minimum unpinned resident value/byte per size class.
+  void class_free_and_rent(uint32_t completed_epoch, std::vector<int>& free_c, std::vector<double>& rent_c) const;
+
   // Start of window `epoch`: choose up to want[c] victims per class (lowest value per byte among unleased, unpinned
   // Ready items whose value is below `max_value_per_byte` x hysteresis), take them out of the device table. Returns
   // the victims in the order the GPU should pop them (cheapest last = popped first) and appends table patches.
@@ -214,6 +221,7 @@ class MovingMarket final : public mem::Market {
   int NL_, E_;
   std::vector<int> cls_of_layer_;
   std::vector<uint64_t> blob_;
+  std::vector<double> inv_blob_;
   std::vector<SlotClass> cls_;
   std::vector<std::vector<SlotRec>> slots_;
   std::vector<int> slot_of_;

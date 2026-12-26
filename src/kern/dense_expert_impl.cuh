@@ -14,6 +14,7 @@
 #include <atomic>
 #include "kern/dense_gemv.cuh"
 #include "kern/fitq_expert_f32.cuh"
+#include "kern/vtq_expert_f32.cuh"
 #include "kern/expert_lane_layout.h"
 #include "quant/nl3.h"
 #include "quant/nl4.h"
@@ -1154,6 +1155,7 @@ inline int fmt_min_elems(int type) {
     case T_Q2_0: case T_GGML_NVFP4: return 64;
     case T_Q1_0: return 128;
     case T_FITQ_T2: case T_FITQ_T2P5: case T_FITQ_T3: case T_FITQ_T3P5: case T_FITQ_T4: case T_FITQ_T5: return 128;
+    case T_VTQ_T2: case T_VTQ_T2P5: case T_VTQ_T3: case T_VTQ_T3P5: case T_VTQ_T4: case T_VTQ_T5: return 128;
     case T_Q2_K: case T_Q3_K: case T_Q4_K: case T_Q5_K: case T_Q6_K: case T_Q8_K:
     case T_IQ2_XXS: case T_IQ2_XS: case T_IQ3_XXS: case T_IQ1_S: case T_IQ3_S: case T_IQ2_S:
     case T_IQ4_XS: case T_IQ1_M: case T_TQ1_0: case T_TQ2_0: return 256;
@@ -1240,6 +1242,15 @@ void launch_expert_gate_up2(int type, const exec::WindowHeader* hdr, const uint6
       default: break;
     }
   }
+  if (quant::vtq::is_vtq(type) && d.H > 0 && (d.H % 128) == 0 && d.ff > 0 && (slab % d.ff) == 0) {
+    const dim3 grid(static_cast<unsigned>((d.ff + 7) / 8), static_cast<unsigned>(cells));
+    switch (type) {
+#define XVQ(T) case T: vtq_k::vtq_expert_gate_up2_kernel<T><<<grid, 256, 0, s>>>(hdr, cell_ptr, slab, x, d, h); return;
+      XVQ(T_VTQ_T2) XVQ(T_VTQ_T2P5) XVQ(T_VTQ_T3) XVQ(T_VTQ_T3P5) XVQ(T_VTQ_T4) XVQ(T_VTQ_T5)
+#undef XVQ
+      default: break;
+    }
+  }
   if (g_expert_gu4 && expert4_gate_up_supported(lane::base(type), d.H, slab, d.ff))
     return launch_expert_gate_up4(type, hdr, cell_ptr, slab, x, d, h, cells, s);
   // Convert a lane-layout tensor (L4 layout-marked type) back to GGUF rows in lane scratch for row-based decoders
@@ -1319,6 +1330,15 @@ void launch_expert_down2(int type, const exec::WindowHeader* hdr, const uint64_t
 #define XFD(T) case T: fitq_k::fitq_expert_down2_kernel<T><<<grid, 256, 0, s>>>(hdr, cell_ptr, gu_slab, down_row, h, d, out); return;
       XFD(T_FITQ_T2) XFD(T_FITQ_T2P5) XFD(T_FITQ_T3) XFD(T_FITQ_T3P5) XFD(T_FITQ_T4) XFD(T_FITQ_T5)
 #undef XFD
+      default: break;
+    }
+  }
+  if (quant::vtq::is_vtq(type) && d.ff > 0 && (d.ff % 128) == 0 && d.H > 0) {
+    const dim3 grid(static_cast<unsigned>((d.H + 7) / 8), static_cast<unsigned>(cells));
+    switch (type) {
+#define XVD(T) case T: vtq_k::vtq_expert_down2_kernel<T><<<grid, 256, 0, s>>>(hdr, cell_ptr, gu_slab, down_row, h, d, out); return;
+      XVD(T_VTQ_T2) XVD(T_VTQ_T2P5) XVD(T_VTQ_T3) XVD(T_VTQ_T3P5) XVD(T_VTQ_T4) XVD(T_VTQ_T5)
+#undef XVD
       default: break;
     }
   }

@@ -2786,8 +2786,9 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
       }
       uint8_t* dw = dev_copy(hw.data(), hw.size());
       const bool is_fq = quant::fitq::is_fitq(static_cast<int>(ftype));
+      const bool is_vq = quant::vtq::is_vtq(static_cast<int>(ftype));
 
-      double e_sk2 = 0.0, e_sh = 0.0;
+      double e_sk2 = 0.0, e_sh = 0.0, e_hi = 0.0;
       bool ran = false;
       for (int ntok : {12, 53}) {
         PfTile htl{reinterpret_cast<uint64_t>(dw), 0, ntok};
@@ -2825,6 +2826,13 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
           a_t64.xs = dgs;
           a_t64.xsum = dgsum;
           a_t64.fitq_prerot = 1;
+        } else if (is_vq) {
+          pf_vtq_gather_x_kernel<<<(ntok + 7) / 8, 256>>>(dxh, dxl, dxs, dord, ntok, K, 1, 1, dgh, dgl, dgs, dgsum, dnt);
+          a_t64.xh = dgh;
+          a_t64.xl = dgl;
+          a_t64.xs = dgs;
+          a_t64.xsum = dgsum;
+          a_t64.fitq_prerot = 1;
         }
         VX_CK(cudaMemset(dy_ref, 0, static_cast<size_t>(ntok) * M * sizeof(float)));
         VX_CK(cudaMemset(dy_t64, 0, static_cast<size_t>(ntok) * M * sizeof(float)));
@@ -2853,13 +2861,35 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
         const double rel = std::sqrt(se / std::max(sr, 1e-12));
         if (ntok == 12) e_sk2 = rel;
         else e_sh = rel;
+
+        if (is_vq) {
+          PfGemmArgs a_hi = a_t64;
+          a_hi.hilo = 0;
+          a_hi.xl = nullptr;
+          VX_CK(cudaMemset(dy_t64, 0, static_cast<size_t>(ntok) * M * sizeof(float)));
+          pf_launch_ampere_t64_kcheck(ftype, a_hi, g_t64, nullptr);
+          VX_CK(cudaGetLastError());
+          VX_CK(cudaMemcpy(ht.data(), dy_t64, ht.size() * sizeof(float), cudaMemcpyDeviceToHost));
+          double seh = 0.0;
+          for (size_t i = 0; i < hr.size(); ++i) {
+            const double dv = static_cast<double>(ht[i]) - static_cast<double>(hr[i]);
+            seh += dv * dv;
+          }
+          e_hi = std::max(e_hi, std::sqrt(seh / std::max(sr, 1e-12)));
+        }
         cudaFree(dtl);
         cudaFree(dnt);
       }
       if (ran) {
-        ck.line(e_sk2 < 1e-4 && e_sh < 1e-4,
-                std::format("ampere-pf-t64 {:8} 192x512 zero-shfl m16n8k16 rel-L2 sk2(12) {:.2e}, shared(53) {:.2e}",
-                            ggml_type_name(ftype), e_sk2, e_sh));
+        if (is_vq) {
+          ck.line(e_sk2 < 1e-4 && e_sh < 1e-4 && e_hi < 5e-3,
+                  std::format("volta-pf-vtq-t64 {:8} 192x512 canonical rel-L2 sk2(12) {:.2e}, shared(53) {:.2e}, 4way-hi {:.2e}",
+                              ggml_type_name(ftype), e_sk2, e_sh, e_hi));
+        } else {
+          ck.line(e_sk2 < 1e-4 && e_sh < 1e-4,
+                  std::format("ampere-pf-t64 {:8} 192x512 zero-shfl m16n8k16 rel-L2 sk2(12) {:.2e}, shared(53) {:.2e}",
+                              ggml_type_name(ftype), e_sk2, e_sh));
+        }
       }
       cudaFree(dw);
     };
@@ -2870,7 +2900,10 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
                         static_cast<uint32_t>(T_IQ4_NL), static_cast<uint32_t>(T_IQ2_S),
                         static_cast<uint32_t>(T_BF16), static_cast<uint32_t>(T_FITQ_T2),
                         static_cast<uint32_t>(T_FITQ_T3), static_cast<uint32_t>(T_FITQ_T4),
-                        static_cast<uint32_t>(T_FITQ_T5)}) {
+                        static_cast<uint32_t>(T_FITQ_T5), static_cast<uint32_t>(T_VTQ_T2),
+                        static_cast<uint32_t>(T_VTQ_T2P5), static_cast<uint32_t>(T_VTQ_T3),
+                        static_cast<uint32_t>(T_VTQ_T3P5), static_cast<uint32_t>(T_VTQ_T4),
+                        static_cast<uint32_t>(T_VTQ_T5)}) {
       run_pf_t64_check(ft);
     }
     cudaFree(dord);

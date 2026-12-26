@@ -39,7 +39,7 @@ inline M5FusedVerifyPlan plan_m5_fused_verify_batch(
     bool pp_hybrid) {
   M5FusedVerifyPlan plan;
   const int B = static_cast<int>(req_slots.size());
-  if (B < 1 || B > max_ver_chains || B > 8) return plan;
+  if (B < 1 || B > max_ver_chains || B > 16) return plan;
   if (pp_hybrid && B > 1) return plan;
   if (depth < 1) return plan;
   const int chain_len = depth + 1;
@@ -86,7 +86,7 @@ inline M5FusedVerifyPlan plan_m5_fused_verify_batch(
 // multi-slot 1-Graph fused MtpChain + Verify (returns 0 if depths are non-uniform or rows exceed max_ll8_rows).
 inline int resolve_m5_fused_wave_depth(const std::vector<int>& item_depths, int max_ll8_rows) {
   const int B = static_cast<int>(item_depths.size());
-  if (B < 1 || B > 8) return 0;
+  if (B < 1 || B > 16) return 0;
   const int d0 = item_depths[0];
   if (d0 < 1) return 0;
   for (int b = 1; b < B; ++b) {

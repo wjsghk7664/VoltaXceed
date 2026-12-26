@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <ctime>
 
@@ -66,6 +67,14 @@ void parse_ollama_options(const JsonValue& opts, CanonicalChatRequest& out) {
   if (const auto* v = opts.find("repeat_penalty"); v && v->is_number()) {
     out.has_repeat_penalty = true;
     out.repeat_penalty = static_cast<float>(v->as_double(1.0));
+  }
+  if (const auto* v = opts.find("presence_penalty"); v && v->is_number()) {
+    out.has_presence_penalty = true;
+    out.presence_penalty = static_cast<float>(std::clamp(v->as_double(0.0), -2.0, 2.0));
+  }
+  if (const auto* v = opts.find("frequency_penalty"); v && v->is_number()) {
+    out.has_frequency_penalty = true;
+    out.frequency_penalty = static_cast<float>(std::clamp(v->as_double(0.0), -2.0, 2.0));
   }
   if (const auto* v = opts.find("num_predict"); v && v->is_number()) {
     const int64_t np = v->as_int64(-1);
@@ -162,7 +171,8 @@ size_t ResponseStateStore::size() const {
 // ============================================================================
 bool parse_anthropic_messages_request(const JsonValue& body,
                                       CanonicalChatRequest& out,
-                                      std::string& err_out) {
+                                      std::string& err_out,
+                                      bool require_max_tokens) {
   out = CanonicalChatRequest{};
   err_out.clear();
   if (!body.is_object()) {
@@ -171,7 +181,11 @@ bool parse_anthropic_messages_request(const JsonValue& body,
   }
   if (const auto* m = body.find("model"); m && m->is_string()) out.model = m->str;
   if (const auto* st = body.find("stream"); st && st->is_bool()) out.stream = st->b;
-  if (const auto* mt = body.find("max_tokens"); mt && mt->is_number()) {
+  if (const auto* mt = body.find("max_tokens"); mt && !mt->is_null()) {
+    if (!mt->is_number()) {
+      err_out = "max_tokens must be a positive integer";
+      return false;
+    }
     const int64_t mv = mt->as_int64(-1);
     if (mv < 1) {
       err_out = "max_tokens must be >= 1";
@@ -179,6 +193,9 @@ bool parse_anthropic_messages_request(const JsonValue& body,
     }
     out.has_max_tokens = true;
     out.max_tokens = static_cast<int>(mv);
+  } else if (require_max_tokens) {
+    err_out = "max_tokens is required and must be >= 1";
+    return false;
   }
   if (const auto* t = body.find("temperature"); t && t->is_number()) {
     out.has_temperature = true;
@@ -187,6 +204,24 @@ bool parse_anthropic_messages_request(const JsonValue& body,
   if (const auto* tp = body.find("top_p"); tp && tp->is_number()) {
     out.has_top_p = true;
     out.top_p = static_cast<float>(tp->as_double(0.95));
+  }
+  if (const auto* pp = body.find("presence_penalty"); pp && pp->is_number()) {
+    const double d = pp->as_double(0.0);
+    if (!std::isfinite(d) || d < -2.0 || d > 2.0) {
+      err_out = "'presence_penalty' must be finite and in [-2.0, 2.0]";
+      return false;
+    }
+    out.has_presence_penalty = true;
+    out.presence_penalty = static_cast<float>(d);
+  }
+  if (const auto* fp = body.find("frequency_penalty"); fp && fp->is_number()) {
+    const double d = fp->as_double(0.0);
+    if (!std::isfinite(d) || d < -2.0 || d > 2.0) {
+      err_out = "'frequency_penalty' must be finite and in [-2.0, 2.0]";
+      return false;
+    }
+    out.has_frequency_penalty = true;
+    out.frequency_penalty = static_cast<float>(d);
   }
   if (const auto* tk = body.find("top_k"); tk && tk->is_number()) {
     out.has_top_k = true;
@@ -337,29 +372,55 @@ bool parse_anthropic_messages_request(const JsonValue& body,
         ChatMessage tr;
         tr.role = "tool";
         tr.tool_call_id = blk.find("tool_use_id") ? blk.find("tool_use_id")->as_string("") : "";
+        const bool is_err = blk.find("is_error") && blk.find("is_error")->is_bool() && blk.find("is_error")->b;
         if (const auto* rc = blk.find("content")) {
           if (rc->is_string()) {
             tr.content = rc->str;
           } else if (rc->is_array()) {
             for (const auto& sub : rc->arr) {
-              if (sub.is_object()) {
-                if (const auto* tx = sub.find("text"); tx && tx->is_string()) {
+              if (!sub.is_object()) continue;
+              const std::string stype = sub.find("type") ? sub.find("type")->as_string("") : "";
+              if (stype == "image") {
+                const std::string url = extract_image_url_from_part(sub);
+                if (!url.empty()) {
+                  tr.images.push_back(url);
                   if (!tr.content.empty()) tr.content += "\n";
-                  tr.content += tx->str;
+                  tr.content += kImagePlaceholderSentinel;
                 }
+              } else if (const auto* tx = sub.find("text"); tx && tx->is_string()) {
+                if (!tr.content.empty()) tr.content += "\n";
+                tr.content += tx->str;
               }
             }
-          } else {
+          } else if (!rc->is_null()) {
             tr.content = rc->dump();
           }
         }
+        if (is_err) {
+          tr.content = tr.content.empty() ? std::string("[Tool Error]") : (std::string("[Tool Error]\n") + tr.content);
+        }
         tool_results.push_back(std::move(tr));
+      } else if (btype == "document") {
+        // Gracefully extract plain-text Anthropic document blocks
+        if (const auto* src = blk.find("source"); src && src->is_object()) {
+          if (const auto* data = src->find("data"); data && data->is_string() && !data->str.empty()) {
+            const std::string st = src->find("type") ? src->find("type")->as_string("") : "";
+            if (st == "text" || st == "content") {
+              if (!cur.content.empty()) cur.content += "\n";
+              cur.content += data->str;
+              cur_has_data = true;
+            }
+          }
+        }
       }
+      // Unknown non-critical Anthropic block types (e.g. redacted_thinking, server_tool_use,
+      // web_search_tool_result) are tolerated and skipped gracefully.
     }
+    // Preserve Anthropic wire ordering: tool_result messages precede trailing user text/images.
+    for (auto& tr : tool_results) out.messages.push_back(std::move(tr));
     if (cur_has_data || tool_results.empty()) {
       out.messages.push_back(std::move(cur));
     }
-    for (auto& tr : tool_results) out.messages.push_back(std::move(tr));
   }
   return true;
 }
@@ -378,6 +439,7 @@ std::string format_anthropic_messages_response(const std::string& msg_id,
     jw.begin_object();
     jw.key("type").value("thinking");
     jw.key("thinking").value(res.reasoning);
+    jw.key("signature").value("");
     jw.end_object();
   }
   if (!res.content.empty() || (res.reasoning.empty() && res.tool_calls.empty())) {
@@ -403,16 +465,34 @@ std::string format_anthropic_messages_response(const std::string& msg_id,
   }
   jw.end_array();
   const char* stop_reason = "end_turn";
+  const bool emit_stop_seq = !res.matched_stop.empty() && res.tool_calls.empty() && res.finish_reason != "tool_calls";
   if (res.finish_reason == "tool_calls" || !res.tool_calls.empty()) stop_reason = "tool_use";
+  else if (emit_stop_seq) stop_reason = "stop_sequence";
   else if (res.finish_reason == "length") stop_reason = "max_tokens";
   jw.key("stop_reason").value(stop_reason);
-  jw.key("stop_sequence").null();
+  if (emit_stop_seq) jw.key("stop_sequence").value(res.matched_stop);
+  else jw.key("stop_sequence").null();
+  const AnthropicUsageSplit usage =
+      split_anthropic_usage(res.prompt_tokens, res.reused_prefix_tokens, res.completion_tokens);
   jw.key("usage").begin_object();
-  jw.key("input_tokens").value(res.prompt_tokens);
-  jw.key("output_tokens").value(res.completion_tokens);
+  jw.key("input_tokens").value(usage.input_tokens);
+  jw.key("output_tokens").value(usage.output_tokens);
+  jw.key("cache_creation_input_tokens").value(usage.cache_creation_input_tokens);
+  jw.key("cache_read_input_tokens").value(usage.cache_read_input_tokens);
   jw.end_object();
   jw.end_object();
   return jw.str();
+}
+
+AnthropicUsageSplit split_anthropic_usage(int prompt_tokens, int reused_prefix_tokens, int completion_tokens) {
+  const int safe_total = std::max(0, prompt_tokens);
+  const int clamped_cached = std::clamp(reused_prefix_tokens, 0, safe_total);
+  return AnthropicUsageSplit{
+      safe_total - clamped_cached,
+      std::max(0, completion_tokens),
+      0,
+      clamped_cached,
+  };
 }
 
 std::string format_anthropic_error(std::string_view err_type, std::string_view message) {
@@ -470,6 +550,24 @@ bool parse_openai_responses_request(const JsonValue& body,
   if (const auto* tp = body.find("top_p"); tp && tp->is_number()) {
     out.has_top_p = true;
     out.top_p = static_cast<float>(tp->as_double(0.95));
+  }
+  if (const auto* pp = body.find("presence_penalty"); pp && pp->is_number()) {
+    const double d = pp->as_double(0.0);
+    if (!std::isfinite(d) || d < -2.0 || d > 2.0) {
+      err_out = "'presence_penalty' must be finite and in [-2.0, 2.0]";
+      return false;
+    }
+    out.has_presence_penalty = true;
+    out.presence_penalty = static_cast<float>(d);
+  }
+  if (const auto* fp = body.find("frequency_penalty"); fp && fp->is_number()) {
+    const double d = fp->as_double(0.0);
+    if (!std::isfinite(d) || d < -2.0 || d > 2.0) {
+      err_out = "'frequency_penalty' must be finite and in [-2.0, 2.0]";
+      return false;
+    }
+    out.has_frequency_penalty = true;
+    out.frequency_penalty = static_cast<float>(d);
   }
   if (const auto* re = body.find("reasoning"); re && re->is_object()) {
     if (const auto* eff = re->find("effort"); eff && eff->is_string()) {

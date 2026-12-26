@@ -414,6 +414,11 @@ int main() {
     check(!vx::gpu::pf_skip_sparse_vtq(56 * 512 - 1, 512, false, false, true, 56));
     check(!vx::gpu::pf_skip_sparse_vtq(56 * 512 - 1, 512, false, true, false, 56));
     check(!vx::gpu::pf_skip_sparse_vtq(4096 * 10, 512, false, true, true, 56));
+    check(!vx::gpu::pf_skip_sparse_vtq(0, 512, false, true, true, 56));
+    check(!vx::gpu::pf_skip_sparse_vtq(56 * 512 - 1, 0, false, true, true, 56));
+    check(!vx::gpu::pf_skip_sparse_vtq(56 * 512 - 1, 512, false, true, true, -1));
+    check(vx::gpu::pf_skip_sparse_vtq(56 * 256 - 1, 256, false, true, true, 56));
+    check(!vx::gpu::pf_skip_sparse_vtq(56 * 256, 256, false, true, true, 56));
     test_cublas_once_loader_concurrent_success();
     test_cublas_once_loader_concurrent_failure();
     test_stream_bind_state_reattaches_workspace();

@@ -1134,7 +1134,13 @@ void configure_startup_budget(PlanIn& in, const gguf::ModelFiles& mf, const mode
   if (!base) {
     cfg.expert_vram_gb = parse_double_strict(get("expert-vram-gb", std::to_string(cfg.expert_vram_gb)), "--expert-vram-gb");
     cfg.expert_ram_gb = parse_double_strict(get("expert-ram-gb", std::to_string(cfg.expert_ram_gb)), "--expert-ram-gb");
-    cfg.ple_cache_gb = parse_double_strict(get("ple-cache-gb", std::to_string(cfg.ple_cache_gb)), "--ple-cache-gb");
+    const std::string ple_raw = get("ple-cache-gb", std::to_string(cfg.ple_cache_gb));
+    if (ple_raw == "auto" || ple_raw == "AUTO") {
+      cfg.ple_cache_gb = 0.5;
+      cfg.ple_cache_explicit = false;
+    } else {
+      cfg.ple_cache_gb = parse_double_strict(ple_raw, "--ple-cache-gb");
+    }
     cfg.ple_direct = get("ple-direct", cfg.ple_direct ? "1" : "0") != "0";
     if (options.count("mode")) {
       const kern::ModePreset mp = kern::parse_mode_preset(get("mode", "default"), "--mode");

@@ -58,6 +58,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <sstream>
 
 namespace vx::offload {
 #include "offload/moe_stage_numa.cuh"
@@ -1958,18 +1959,20 @@ namespace vx::offload {
   bool pre_cancelled = false;
   uint32_t pre_cancelled_epoch = 0;
   std::exception_ptr pre_quiesce_capture() {
-    std::exception_ptr after_err = wait_async_after_nothrow();
-    if (!pre.live) return after_err;
-    {
+    std::exception_ptr before_err;
+    if (pre.live) {
+      {
+        std::lock_guard<std::mutex> lk(pre.mu);
+        pre.need.store(true, std::memory_order_release);  // ends a pre_launch 1 refill wait at once
+      }
+      pre.cv.notify_all();
+      while (!pre.done.load(std::memory_order_acquire)) std::this_thread::yield();
       std::lock_guard<std::mutex> lk(pre.mu);
-      pre.need.store(true, std::memory_order_release);  // ends a pre_launch 1 refill wait at once
+      before_err = pre.before_err;
+      pre.before_err = nullptr;
     }
-    pre.cv.notify_all();
-    while (!pre.done.load(std::memory_order_acquire)) std::this_thread::yield();
-    std::lock_guard<std::mutex> lk(pre.mu);
-    std::exception_ptr err = pre.err;
-    pre.err = nullptr;
-    return after_err ? after_err : err;
+    std::exception_ptr after_err = wait_async_after_nothrow();
+    return before_err ? before_err : after_err;
   }
   void pre_quiesce() {
     if (std::exception_ptr err = pre_quiesce_capture()) std::rethrow_exception(err);

@@ -8,11 +8,16 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <mutex>
 #include <numeric>
 #include <string>
 #include <thread>
 #include <vector>
+
+#if defined(__linux__)
+#include <sched.h>
+#endif
 
 #include "core/error.h"
 #include "platform/platform.h"
@@ -1313,7 +1318,44 @@ const char* cpu_isa_name(CpuIsa isa) {
   return (isa == CpuIsa::Avx2) ? "avx2" : "scalar";
 }
 
-int default_cpu_threads() {
+#if defined(__linux__)
+int linux_cgroup_cpu_quota_cores() {
+  int quota_cores = 0;
+  // cgroup v2: /sys/fs/cgroup/cpu.max -> "<quota_us> <period_us>" or "max <period_us>"
+  {
+    std::ifstream f("/sys/fs/cgroup/cpu.max");
+    std::string q_str;
+    int64_t period = 0;
+    if (f >> q_str >> period && q_str != "max" && period > 0) {
+      const int64_t q = std::atoll(q_str.c_str());
+      if (q > 0) {
+        quota_cores = static_cast<int>(std::max<int64_t>(1, q / period));
+      }
+    }
+  }
+  // cgroup v1 fallback: cpu.cfs_quota_us / cpu.cfs_period_us
+  if (quota_cores <= 0) {
+    std::ifstream fq("/sys/fs/cgroup/cpu/cpu.cfs_quota_us");
+    std::ifstream fp("/sys/fs/cgroup/cpu/cpu.cfs_period_us");
+    int64_t q = 0, period = 0;
+    if ((fq >> q) && (fp >> period) && q > 0 && period > 0) {
+      quota_cores = static_cast<int>(std::max<int64_t>(1, q / period));
+    }
+  }
+  // Respect Linux cpuset / sched_getaffinity mask too
+  cpu_set_t mask;
+  CPU_ZERO(&mask);
+  if (sched_getaffinity(0, sizeof(mask), &mask) == 0) {
+    const int aff = CPU_COUNT(&mask);
+    if (aff > 0) {
+      quota_cores = (quota_cores > 0) ? std::min(quota_cores, aff) : aff;
+    }
+  }
+  return quota_cores;
+}
+#endif
+
+int default_cpu_threads(bool include_e_cores) {
   if (const char* env = std::getenv("VX_M5_CPU_THREADS"); env && *env) {
     const int v = std::atoi(env);
     if (v > 0) return std::min(v, 128);
@@ -1332,13 +1374,23 @@ int default_cpu_threads() {
         }
       }
     }
-    p_cores = !seen_p.empty() ? static_cast<int>(seen_p.size()) : static_cast<int>(seen_all.size());
+    p_cores = (include_e_cores || seen_p.empty()) ? static_cast<int>(seen_all.size()) : static_cast<int>(seen_p.size());
   }
   if (p_cores <= 0) {
     p_cores = ci.physical_cores > 0 ? ci.physical_cores
                                     : std::max(1, static_cast<int>(std::thread::hardware_concurrency() / 2));
   }
+#if defined(__linux__)
+  // Pack #5G: Respect container cgroup v1/v2 CFS bandwidth quota (e.g. Vast.ai/Docker cpu.max) so
+  // spin-barrier worker pools NEVER oversubscribe the CFS quota and stall for 50ms/period!
+  const int cg_cores = linux_cgroup_cpu_quota_cores();
+  if (cg_cores > 0 && cg_cores < p_cores) {
+    const int safe_cg = (cg_cores >= 8) ? (cg_cores - 2) : std::max(1, cg_cores - 1);
+    return std::min(safe_cg, 64);
+  }
+#endif
   // Leave 1 physical core free for GPU driver/main submission loop on >= 6-core machines.
+  // Pack #5G: Allow up to 64 threads on bare-metal dual-socket EPYC / Threadripper hosts!
   if (p_cores >= 6) return std::min(p_cores - 1, 64);
   return std::max(1, p_cores);
 }

@@ -2527,7 +2527,7 @@ void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uin
       prep_kernel<<<1, 256, 0, s>>>(hdr, cell_ptr, cells, d.n_used, sc.groups, x, 0, sc.xq, nullptr);
     }
     if (vx::arch::blackwell::bw_try_launch_hc3_fp4_decode(
-            gu_type, down_type, sc.groups, x, d, slab, down_row, hbuf, dbuf, cells, s, cc)) {
+            gu_type, down_type, sc.groups, x, d, slab, down_row, hbuf, dbuf, cells, s, cc, 0.0f, sc.gate, sc.up)) {
       return;
     }
   }

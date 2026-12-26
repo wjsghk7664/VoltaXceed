@@ -14,6 +14,7 @@
 // and the Strata contributors): |A_tc - A| <= eps = C ||p|| qn + ABS (qn + 4 ||p||) with
 // A = sum_h relu(q_h . p), qn = sum_h ||q_h||, C = 1.125 x 2^-10, ABS = 2^-21 - fp16 rounding of q and p and any fp32
 // summation order inside it; the margin (>= 2^-10 relative) is far above the rounding of S1's final division.
+#include "gpu/launch_bounds.cuh"
 #include "kern/pf_ops.cuh"
 
 namespace vx::kern {
@@ -759,7 +760,7 @@ __global__ void __launch_bounds__(256, 2) pf_idx_select_kernel(
 
 // Compact per-row exact score fallback (2 KB SMEM -> 6 CTAs/SM, 1536 threads/SM fits sm_86 & sm_80, bit-identical to pf_qsa_scores_kernel).
 // Short-circuits immediately when *any_need == 0u so 0-fallback SelBlocks at 32K avoid heavy 64 KB-SMEM CTAs.
-__global__ void __launch_bounds__(256, 6) pf_idx_scores_fb_kernel(
+__global__ void __launch_bounds__(256, VX_CLAMP_MIN_BLOCKS(256, 6)) pf_idx_scores_fb_kernel(
     const Row* rows, int R, const RequestSlot* slots, Pools p, int ql,
     const float* iq, Dims d, float* scores, int64_t stride,
     const int32_t* need, const unsigned* any_need = nullptr) {

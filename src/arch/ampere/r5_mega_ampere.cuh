@@ -86,7 +86,9 @@ inline int r5_mega_mask_for(bool all_vram) {
     return -1;  // auto: All-VRAM (n_ram == 0) -> 15, S3 hybrid offload (n_ram > 0) -> 0
   }();
   if (env_mask >= 0) return env_mask;
-  (void)all_vram;
+  // On high-SM All-VRAM Blackwell (e.g. RTX 5090, 170 SMs), r5_qsa_mega (bit 3 = 8) eliminates per-layer
+  // QSA launch overhead (-20.5% QSA time, +4.1% R=1 AR), while GDN/MoE/HC mega kernels remain off.
+  if (all_vram && r5_device_cc() >= 120 && r5_device_sms() >= 100) return 8;
   // On 108-SM A100, cudaLaunchCooperativeKernel inside CUDA Graphs imposes full-GPU drain barriers
   // that outweigh launch savings vs non-cooperative CUDA Graph nodes. Keep opt-in via VX_R5_MEGA=<mask>.
   return 0;

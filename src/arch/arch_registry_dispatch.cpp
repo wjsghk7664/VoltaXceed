@@ -22,6 +22,9 @@ bool is_pack_compiled(std::string_view pack) {
 #if defined(CX_ARCH_PACK_VOLTA)
   if (pack == "volta") return true;
 #endif
+#if defined(CX_ARCH_PACK_TURING)
+  if (pack == "turing") return true;
+#endif
 #if defined(CX_ARCH_PACK_AMPERE)
   if (pack == "ampere") return true;
 #endif
@@ -38,6 +41,9 @@ void register_arch_pack_entries(vx::kern::Registry& reg) {
   register_portable_pack_entries(reg);
 #if defined(CX_ARCH_PACK_VOLTA)
   register_volta_pack_entries(reg);
+#endif
+#if defined(CX_ARCH_PACK_TURING)
+  register_turing_pack_entries(reg);
 #endif
 #if defined(CX_ARCH_PACK_AMPERE)
   register_ampere_pack_entries(reg);

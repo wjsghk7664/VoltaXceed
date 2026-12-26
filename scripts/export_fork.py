@@ -2,11 +2,11 @@
 """Deterministic SSOT Fork Exporter for the CUDAXceed v1.0.0 Ecosystem.
 
 Exports specialized repositories directly from the unified CUDAXceed source tree:
-  - MoE + Dense specialized repos (`voltaxceed`, `amperexceed`, `adaxceed`, `blackwellxceed`):
+  - MoE + Dense specialized repos (`voltaxceed`, `turingxceed`, `amperexceed`, `adaxceed`, `blackwellxceed`):
       Full CUDAXceed source tree + active `fork/profile.cmake` + architecture-tailored CI.
-  - Lean standalone Dense/VLM repos (`voltaxceed-dense`, `amperexceed-dense`,
+  - Lean standalone Dense/VLM repos (`voltaxceed-dense`, `turingxceed-dense`, `amperexceed-dense`,
     `adaxceed-dense`, `blackwellxceed-dense`):
-      Lightweight ~150-file Dense-only tree (`src/dense/*` -> `src/*` + exact shared core
+      Lightweight ~175-file Dense-only tree (`src/dense/*` -> `src/*` + exact shared core
       closure + standalone `CMakeLists.txt` v1.0.0 + unified CI + `ptxas` zero-spill gate),
       completely free of MoE source bloat.
 
@@ -39,8 +39,8 @@ class TargetSpec:
     brand_name: str
     cmake_project: str
     scope: str  # "dense" or "moe"
-    bin_name: str  # primary executable: vxd / axd / adx / bxd / vx
-    prefix: str  # CMake option prefix: VXD / AXD / ADX / BXD / VX
+    bin_name: str  # primary executable: vxd / txd / axd / adx / bxd / vx
+    prefix: str  # CMake option prefix: VXD / TXD / AXD / ADX / BXD / VX
     arch_packs: str  # semicolon-separated packs
     default_cuda_arch: str  # default CUDA arch spec
     arm64_cuda_arch: str  # optional ARM64 override (e.g. 121a-real for GB10)
@@ -68,6 +68,22 @@ TARGETS: dict[str, TargetSpec] = {
         ci_cuda_pkg="12-9",
         ci_cuda_dir="/usr/local/cuda-12.9",
         ci_cuda_arch="70-real",
+    ),
+    "turingxceed": TargetSpec(
+        slug="turingxceed",
+        repo_name="TuringXceed",
+        brand_name="TuringXceed",
+        cmake_project="TuringXceed",
+        scope="moe",
+        bin_name="vx",
+        prefix="VX",
+        arch_packs="turing;portable",
+        default_cuda_arch="75-real",
+        arm64_cuda_arch="",
+        cuda_desc="Turing sm_75 (Quadro RTX 6000/8000 / Titan RTX / RTX 2080 Ti / T4) MoE + Dense",
+        ci_cuda_pkg="12-9",
+        ci_cuda_dir="/usr/local/cuda-12.9",
+        ci_cuda_arch="75-real",
     ),
     "amperexceed": TargetSpec(
         slug="amperexceed",
@@ -135,6 +151,22 @@ TARGETS: dict[str, TargetSpec] = {
         ci_cuda_dir="/usr/local/cuda-12.9",
         ci_cuda_arch="70-real",
     ),
+    "turingxceed-dense": TargetSpec(
+        slug="turingxceed-dense",
+        repo_name="TuringXceed-Dense",
+        brand_name="TuringXceed-Dense",
+        cmake_project="TuringXceedDense",
+        scope="dense",
+        bin_name="txd",
+        prefix="TXD",
+        arch_packs="turing;portable",
+        default_cuda_arch="75-real",
+        arm64_cuda_arch="",
+        cuda_desc="Turing sm_75 (Quadro RTX 6000/8000 / Titan RTX / RTX 2080 Ti / T4) Universal Dense/VLM Engine",
+        ci_cuda_pkg="12-9",
+        ci_cuda_dir="/usr/local/cuda-12.9",
+        ci_cuda_arch="75-real",
+    ),
     "amperexceed-dense": TargetSpec(
         slug="amperexceed-dense",
         repo_name="AmpereXceed-Dense",
@@ -199,6 +231,7 @@ DENSE_SHARED_SRC_FILES = [
     "arch/ada/adapair_s8_imma_sm89.cuh",
     "arch/blackwell/gpu_mxfp8_gemm_sm120.cuh",
     "arch/blackwell/gpu_vtq_sm120.cuh",
+    "arch/turing/turingq_imma4_sm75.cuh",
     "core/cuda_arch_compat.h",
     "core/error.h",
     "core/ggml_types.cpp",
@@ -263,6 +296,10 @@ DENSE_SHARED_SCRIPT_FILES = [
 DENSE_COMMON_TOOL_DIRS = (
     "fitq128",
     "vtq128",
+)
+
+DENSE_TURING_TOOL_FILES = (
+    "turing/verify_turingq_imma4.py",
 )
 
 DENSE_BLACKWELL_TOOL_FILES = (
@@ -550,6 +587,7 @@ add_library({host_lib} STATIC
   src/quant/dequant.cpp
   src/tokenizer/tokenizer.cpp
   src/model/dense_model.cpp
+  src/model/engram_adapter.cpp
   src/model/lora.cpp
   src/lora/lora_adapter.cpp
   src/plan/dense_planner.cpp
@@ -577,7 +615,7 @@ else()
 endif()
 
 if({pfx}_CUDA)
-  target_compile_definitions({host_lib} PUBLIC AXD_HAVE_CUDA=1 VXD_HAVE_CUDA=1 BXD_HAVE_CUDA=1 VX_HAVE_CUDA=1)
+  target_compile_definitions({host_lib} PUBLIC AXD_HAVE_CUDA=1 VXD_HAVE_CUDA=1 TXD_HAVE_CUDA=1 ADX_HAVE_CUDA=1 BXD_HAVE_CUDA=1 VX_HAVE_CUDA=1)
   add_library({cuda_lib} STATIC
     src/probe/probe_cuda.cu
     src/quant/fitq_encoder_128.cu
@@ -594,7 +632,7 @@ if({pfx}_CUDA)
     src/spec/batch_scheduler.cpp
     src/cli/axd_kcheck.cu
   )
-  target_compile_definitions({cuda_lib} PUBLIC AXD_HAVE_CUDA=1 VXD_HAVE_CUDA=1 BXD_HAVE_CUDA=1 VX_HAVE_CUDA=1 {pack_defs_str})
+  target_compile_definitions({cuda_lib} PUBLIC AXD_HAVE_CUDA=1 VXD_HAVE_CUDA=1 TXD_HAVE_CUDA=1 ADX_HAVE_CUDA=1 BXD_HAVE_CUDA=1 VX_HAVE_CUDA=1 {pack_defs_str})
   if(DEFINED CUDAToolkit_LIBRARY_DIR AND NOT "${{CUDAToolkit_LIBRARY_DIR}}" STREQUAL "")
     target_compile_definitions({cuda_lib} PUBLIC "VXD_CUDATOOLKIT_LIBDIR=\\"${{CUDAToolkit_LIBRARY_DIR}}\\"")
   endif()
@@ -823,6 +861,12 @@ def export_dense_target(cx_root: Path, spec: TargetSpec, dest: Path, sync_existi
             rel = tf.relative_to(cx_root)
             copy_file_maybe_rewrite(tf, dest / rel)
             copied += 1
+    if spec.slug == "turingxceed-dense":
+        for rel_tt in DENSE_TURING_TOOL_FILES:
+            ttf = cx_root / "tools" / rel_tt
+            if ttf.is_file():
+                copy_file_maybe_rewrite(ttf, dest / "tools" / rel_tt)
+                copied += 1
     if spec.slug in ("adaxceed-dense", "blackwellxceed-dense"):
         for rel_bt in DENSE_BLACKWELL_TOOL_FILES:
             btf = cx_root / "tools" / rel_bt
@@ -836,6 +880,17 @@ def export_dense_target(cx_root: Path, spec: TargetSpec, dest: Path, sync_existi
         if tf.is_file():
             copy_file_maybe_rewrite(tf, dest / "tests" / rel_ts, rewrite_dense_inc=True)
             copied += 1
+
+    # 8b. Ensure MIT license, third-party notices, and LF attributes are always present.
+    for root_meta in ("LICENSE", "THIRD_PARTY_NOTICES.md", ".gitattributes"):
+        mf = cx_root / root_meta
+        if mf.is_file():
+            copy_file_maybe_rewrite(mf, dest / root_meta)
+            copied += 1
+    gi_src = cx_root / ".gitignore"
+    if gi_src.is_file() and not (dest / ".gitignore").exists():
+        copy_file_maybe_rewrite(gi_src, dest / ".gitignore")
+        copied += 1
 
     # 9. Generate standalone CMakeLists.txt & unified CI workflow
     write_text_lf(dest / "CMakeLists.txt", render_dense_cmakelists(spec))
@@ -882,9 +937,16 @@ def export_moe_target(cx_root: Path, spec: TargetSpec, dest: Path, sync_existing
             copy_file_maybe_rewrite(f, dest / rel, rewrite_dense_inc=False)
             copied += 1
 
-    # Copy top-level CMakeLists.txt
-    copy_file_maybe_rewrite(cx_root / "CMakeLists.txt", dest / "CMakeLists.txt")
-    copied += 1
+    # Copy top-level CMakeLists.txt, MIT license, third-party notices, and LF attributes.
+    for root_meta in ("CMakeLists.txt", "LICENSE", "THIRD_PARTY_NOTICES.md", ".gitattributes"):
+        mf = cx_root / root_meta
+        if mf.is_file():
+            copy_file_maybe_rewrite(mf, dest / root_meta)
+            copied += 1
+    gi_src = cx_root / ".gitignore"
+    if gi_src.is_file() and not (dest / ".gitignore").exists():
+        copy_file_maybe_rewrite(gi_src, dest / ".gitignore")
+        copied += 1
 
     # Activate the specialized fork profile (`fork/profile.cmake`)
     prof_src = cx_root / "fork" / "profiles" / f"{spec.slug}.cmake"
@@ -899,7 +961,7 @@ def export_moe_target(cx_root: Path, spec: TargetSpec, dest: Path, sync_existing
     if ci_src.is_file():
         ci_txt = ci_src.read_text(encoding="utf-8")
         ci_txt = re.sub(
-            r"\b(share|licenses)/(?:cudaxceed|voltaxceed|amperexceed|adaxceed|blackwellxceed)\b",
+            r"\b(share|licenses)/(?:cudaxceed|voltaxceed|turingxceed|amperexceed|adaxceed|blackwellxceed)\b",
             rf"\1/{spec.slug}",
             ci_txt,
         )
@@ -915,8 +977,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--target",
         required=True,
-        help="Target slug (voltaxceed, amperexceed, adaxceed, blackwellxceed, "
-        "voltaxceed-dense, amperexceed-dense, adaxceed-dense, blackwellxceed-dense, "
+        help="Target slug (voltaxceed, turingxceed, amperexceed, adaxceed, blackwellxceed, "
+        "voltaxceed-dense, turingxceed-dense, amperexceed-dense, adaxceed-dense, blackwellxceed-dense, "
         "all-dense, all-moe, or all)",
     )
     ap.add_argument("--dest", help="Destination directory (single target)")

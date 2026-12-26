@@ -209,6 +209,13 @@ inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_VISION_QUANT", "int8", "vision", "Host linear weight storage precision for Mistral 5 / Pixtral Vision encoder (int8 default saves 52% RAM, q4 saves 72% RAM, fp16 exact)."},
     {"VX_M5_OVERLAP_SC", "1", "mistral5", "Cross-stage Shortcut-MoE prelaunch overlapping router/routed_down/z_d2h and offloaded CPU-MoE/PCIe miss DMA with GDP/MQA mixers on offloaded Mistral 5 layers (1=on, 0=off; always off in exact/reproducible)."},
     {"VX_M5_PIN_PCT", "auto", "mistral5", "Override host RAM pinning cap percentage [1..90] for Mistral 5 offloaded FITQ 1.0 experts (auto=82% on >=128 GiB Linux with >=24 GiB headroom, 72% on smaller Linux, 60% on Windows WDDM)."},
+    {"VX_M5_PP_PEER", "", "mistral5", "Remote pipeline-parallel worker endpoint host:port for 2-server 40GbE RoCEv2 Mistral 5 PP (overridden by --pp-peer; none/off/0 disables)."},
+    {"VX_M5_PP", "0", "mistral5", "Enable general topology-adaptive multi-stage Hybrid TP x PP mode on Mistral 5 (1=hybrid, pure=1-GPU/stage pure PP-N, 0=off; auto-enabled by --pp-peer or --parallel pp)."},
+    {"VX_M5_PP_MB", "512", "mistral5", "Micro-batch size in rows [64..2048] for Mistral 5 multi-stage PP prefill waves (auto-uses 256 on short <=4K prompts when unset)."},
+    {"VX_M5_PP_STAGES", "", "mistral5", "Explicit local GPU stage grouping override for Mistral 5 multi-stage PP (e.g. '0,5|1,2,3,4'; empty=auto topology-adaptive grouping)."},
+    {"VX_M5_PP_REMOTE_STAGES", "", "mistral5", "Explicit remote worker GPU stage grouping override for Mistral 5 2-node PP (e.g. '0,1|2'; empty=auto topology-adaptive grouping)."},
+    {"VX_M5_PP_CUTS", "", "mistral5", "Explicit ascending layer cut boundaries for Mistral 5 multi-stage PP (e.g. '10,30,42'; empty=exact DP bottleneck-optimal cuts)."},
+    {"VX_M5_PP_FP32", "0", "mistral5", "Force FP32 wire transport for Mistral 5 multi-stage PP inter-stage & RoCEv2 activation handoffs (0 uses overflow-guarded FP16 in default mode; always FP32 in exact/reproducible)."},
 });
 
 }  // namespace vx

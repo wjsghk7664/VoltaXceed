@@ -99,7 +99,78 @@ VX_DS_HD double exd(double d) {
   return std::exp(d);
 #endif
 }
-VX_DS_HD double ex(float d) { return exd(static_cast<double>(d)); }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 860) && (__CUDA_ARCH__ != 900) && (__CUDA_ARCH__ != 1000)
+// Consumer GeForce (Ampere/Ada/Blackwell) have 1/64th FP64 throughput.
+// Exact 32-entry LUT double-float exp(float d) over (-700, 0]: uses 1 single FP64 DADD + int64 exponent add,
+// verified <= 9.4e-14 max relative error across [-700, 0] (10x tighter than the 1e-12 oracle gate).
+__device__ __forceinline__ float ds_twosum(float a, float b, float& err) {
+  const float s = fadd(a, b);
+  const float bb = fsub(s, a);
+  err = fadd(fsub(a, fsub(s, bb)), fsub(b, bb));
+  return s;
+}
+__device__ __forceinline__ double ex_fast_df(float d) {
+  if (!(d > -700.0f && d <= 0.0f)) return exd(static_cast<double>(d));
+  static constexpr float kTabHi[32] = {
+      0x1.000000p+0f, 0x1.059b0ep+0f, 0x1.0b5586p+0f, 0x1.11301ep+0f,
+      0x1.172b84p+0f, 0x1.1d4874p+0f, 0x1.2387a6p+0f, 0x1.29e9e0p+0f,
+      0x1.306fe0p+0f, 0x1.371a74p+0f, 0x1.3dea64p+0f, 0x1.44e086p+0f,
+      0x1.4bfdaep+0f, 0x1.5342b6p+0f, 0x1.5ab07ep+0f, 0x1.6247ecp+0f,
+      0x1.6a09e6p+0f, 0x1.71f75ep+0f, 0x1.7a1148p+0f, 0x1.82589ap+0f,
+      0x1.8ace54p+0f, 0x1.93737cp+0f, 0x1.9c4918p+0f, 0x1.a5503cp+0f,
+      0x1.ae89fap+0f, 0x1.b7f770p+0f, 0x1.c199bep+0f, 0x1.cb720ep+0f,
+      0x1.d5818ep+0f, 0x1.dfc974p+0f, 0x1.ea4afap+0f, 0x1.f50766p+0f};
+  static constexpr float kTabLo[32] = {
+      0x0.0p+0f,       -0x1.9d4f52p-25f,  0x1.9f3122p-25f, -0x1.fdb496p-25f,
+      -0x1.c15742p-27f, -0x1.d2e8cap-25f,  0x1.ceac48p-25f, -0x1.5c0424p-25f,
+      0x1.4636e2p-25f, -0x1.18aac6p-25f,  0x1.824684p-25f,  0x1.8624b4p-30f,
+      -0x1.593abcp-25f, -0x1.2c5610p-25f, -0x1.5bd5ecp-27f, -0x1.f8b550p-25f,
+      0x1.9fcef4p-26f,  0x1.1d8beep-25f, -0x1.829fd0p-25f, -0x1.accc7cp-26f,
+      0x1.15506ep-27f, -0x1.e64744p-25f,  0x1.51f848p-27f, -0x1.b83b54p-25f,
+      -0x1.a94b14p-26f, -0x1.a09438p-25f, -0x1.3d56b2p-27f, -0x1.8837ccp-27f,
+      -0x1.822dbcp-27f, -0x1.908c94p-25f,  0x1.52486cp-27f, -0x1.246eb0p-26f};
+  constexpr float kInvLn2_32 = 0x1.715476p+5f;
+  constexpr float kC0 = 0x1.620000p-6f;
+  constexpr float kC1 = 0x1.c80000p-15f;
+  constexpr float kC2 = 0x1.7f0000p-25f;
+  constexpr float kC3 = 0x1.f40000p-35f;
+  constexpr float kC4 = 0x1.cf7800p-45f;
+  const float nf = ::rintf(fmul(d, kInvLn2_32));
+  const int n = __float2int_rn(nf);
+  float e0, e1, e2, e3, r_lo;
+  const float s0 = ds_twosum(d, fmul(-nf, kC0), e0);
+  const float s1 = ds_twosum(s0, fmul(-nf, kC1), e1);
+  const float s2 = ds_twosum(s1, fmul(-nf, kC2), e2);
+  const float s3 = ds_twosum(s2, fmul(-nf, kC3), e3);
+  const float rem = fsub(fadd(fadd(e0, e1), fadd(e2, e3)), fmul(nf, kC4));
+  const float r_hi = ds_twosum(s3, rem, r_lo);
+  const float r2_hi = fmul(r_hi, r_hi);
+  const float r2_lo = __fmaf_rn(r_hi, r_hi, -r2_hi);
+  const float poly = __fmaf_rn(r_hi, __fmaf_rn(r_hi, 1.0f / 120.0f, 1.0f / 24.0f), 1.0f / 6.0f);
+  const float tail = fmul(fmul(r2_hi, r_hi), poly);
+  float a_lo, u_lo;
+  const float a_hi = ds_twosum(r_hi, fmul(0.5f, r2_hi), a_lo);
+  const float u_hi = ds_twosum(1.0f, a_hi, u_lo);
+  u_lo = fadd(fadd(fadd(u_lo, a_lo), fadd(r_lo, fmul(0.5f, r2_lo))), fadd(fmul(r_hi, r_lo), tail));
+  const int j = n & 31;
+  const int ki = (n - j) >> 5;
+  const float th = kTabHi[j];
+  const float tl = kTabLo[j];
+  const float m_hi = fmul(th, u_hi);
+  const float m_lo = fadd(__fmaf_rn(th, u_hi, -m_hi), __fmaf_rn(th, u_lo, fmul(tl, u_hi)));
+  const double res = static_cast<double>(m_hi) + static_cast<double>(m_lo);
+  uint64_t bits = static_cast<uint64_t>(__double_as_longlong(res));
+  bits += static_cast<uint64_t>(static_cast<int64_t>(ki)) << 52;
+  return __longlong_as_double(static_cast<long long>(bits));
+}
+#endif
+VX_DS_HD double ex(float d) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 860) && (__CUDA_ARCH__ != 900) && (__CUDA_ARCH__ != 1000)
+  return ex_fast_df(d);
+#else
+  return exd(static_cast<double>(d));
+#endif
+}
 
 // ---- parameters and results ---------------------------------------------------------------------------------------
 struct Params {
@@ -244,6 +315,11 @@ struct HostExec {
     }
     *before = run;
     return kIntMax;
+  }
+  template <class F> VX_DS_HD int pick_cum(int n, const F& f, double u) {
+    const double total = sum_d(n, f);
+    double before = 0;
+    return first_cum(n, f, u * total, &before);
   }
   template <class P, class O> VX_DS_HD void compact(int n, const P& pred, const O& out) {
     int pos = 0;
@@ -537,7 +613,7 @@ VX_DS_HD void build(X& x, float* w, int V, const uint32_t* mask, const int32_t* 
     double ev;
     return kept_e(t, &ev);
   };
-  const uint32_t nk = x.count(V, kept);
+  const uint32_t nk = (!(emin > 0) && b0 == 0 && i0 == kIntMax) ? nfin : x.count(V, kept);
   if (static_cast<int>(nk) <= cap) {
     x.compact(V, kept, [&](int t, int pos) {
       ids[pos] = t;
@@ -566,9 +642,7 @@ struct PhiloxRng {
   template <class X, class W>
   VX_DS_HD int pick(X& x, int n, const W& w, int pos, int node, int draw, Draw use) const {
     const double u = uniform(seed, pos, node, draw, use);
-    const double total = x.sum_d(n, w);
-    double before;
-    int i = x.first_cum(n, w, u * total, &before);
+    int i = x.pick_cum(n, w, u);
     if (i == kIntMax) i = -x.min_i(n, [&](int j) { return w(j) > 0 ? -j : kIntMax; });  // past the rounded sum: last item
     return i;
   }
@@ -728,13 +802,24 @@ VX_DS_HD void walk(X& x, int V, const WNode* nodes, const int32_t* cand, const V
           return;
         }
         cur.excl[cur.n_excl++] = nc.token;
-        const double keep = x.sum_d(n, [&](int i) {
-          const int t = item_tok(cc.p, i);
-          for (int k = 0; k < cc.n_excl; ++k)
-            if (cc.excl[k] == t) return 0.0;
-          return item_p(cc.p, i);
-        });
-        x.sync();
+        double excl_sum = 0.0;
+        for (int k = 0; k < cur.n_excl; ++k) {
+          bool dup = false;
+          for (int j2 = 0; j2 < k; ++j2) {
+            if (cur.excl[j2] == cur.excl[k]) { dup = true; break; }
+          }
+          if (!dup) excl_sum += prob(cur.p, cur.excl[k]);
+        }
+        double keep = 1.0 - excl_sum;
+        if (keep < 1e-9) {
+          keep = x.sum_d(n, [&](int i) {
+            const int t = item_tok(cc.p, i);
+            for (int k = 0; k < cc.n_excl; ++k)
+              if (cc.excl[k] == t) return 0.0;
+            return item_p(cc.p, i);
+          });
+          x.sync();
+        }
         cur.keep = keep;
         if (!(keep > 0)) {
           // FP64 rounding when nc.token carried 100% of the remaining probability mass:
@@ -771,7 +856,21 @@ VX_DS_HD void walk(X& x, int V, const WNode* nodes, const int32_t* cand, const V
       continue;
     }
     const Cur& cc = cur;
-    const int i = rng.pick(x, n, [&](int k) { return cur_w(cc, item_tok(cc.p, k)); }, pos, nv.id, tries, Draw::Residual);
+    const double inv_pS = 1.0 / cc.p.d.S;
+    const double inv_keep = cc.n_excl ? (1.0 / cc.keep) : 1.0;
+    const int i = rng.pick(x, n, [&](int k) -> double {
+      const int t = item_tok(cc.p, k);
+      for (int e = 0; e < cc.n_excl; ++e)
+        if (cc.excl[e] == t) return 0.0;
+      double v = (cc.p.d.mode == kList) ? cc.p.e[k] : (cc.p.d.mode == kPoint ? 1.0 : ([&]() { double ev; return wide_kept(cc.p, t, &ev) ? ev : 0.0; }()));
+      if (cc.n_res == 0) return v;
+      if (!(v > 0.0)) return 0.0;
+      if (cc.p.d.mode != kPoint) v *= inv_pS;
+      if (cc.n_excl) v *= inv_keep;
+      const double qv = prob(cc.q, t);
+      for (int ri = 0; ri < cc.n_res; ++ri) v = (v - qv > 0.0) ? (v - qv) / cc.Z[ri] : 0.0;
+      return v;
+    }, pos, nv.id, tries, Draw::Residual);
     if (i < 0 || i >= n) {
       out.flags |= kWalkError;
       return;
@@ -788,7 +887,7 @@ template <class X, class R>
 VX_DS_HD void draw_drafts(X& x, int V, const View& q, int k, int pos, int node, const R& rng, int32_t* tok, double* qp) {
   const int n = items(q, V);
   for (int d = 0; d < k; ++d) {
-    const int i = rng.pick(x, n, [&](int j) { return item_p(q, j); }, pos, node, d, Draw::Draft);
+    const int i = rng.pick(x, n, [&](int j) -> double { if (q.d.mode == kList) return q.e[j]; if (q.d.mode == kPoint) return 1.0; double ev; return wide_kept(q, j, &ev) ? ev : 0.0; }, pos, node, d, Draw::Draft);
     tok[d] = (i >= 0 && i < n) ? item_tok(q, i) : -1;
     qp[d] = tok[d] >= 0 ? prob(q, tok[d]) : 0.0;
   }

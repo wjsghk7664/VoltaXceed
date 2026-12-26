@@ -130,6 +130,7 @@ inline RankRoute resolve_rank_route(ModelFamily family,
   }
 
   const bool is_volta = (cc == 70);
+  const bool is_turing = (cc == 75);
   const bool is_ampere = (cc == 80 || cc == 86 || cc == 87);
   const bool is_ada = (cc == 89);
   const bool is_blackwell = (cc == 100 || cc == 120 || cc == 121);
@@ -146,6 +147,9 @@ inline RankRoute resolve_rank_route(ModelFamily family,
     r.mma_route = (cc == 80 || cc == 87)
                       ? "IMMA 16x8x32 / HMMA 16x8x16 + 3-stage cp.async"
                       : "IMMA 16x8x32 + 2-stage cp.async";
+  } else if (is_turing && is_pack_compiled("turing") && st.tier == ExecutionTier::NativeSpecialized) {
+    r.active_pack = "turing";
+    r.mma_route = "TuringQ IMMA.8832/8816 + HMMA.1688 + ldmatrix (64 KiB SMEM)";
   } else if (is_volta && is_pack_compiled("volta") &&
              st.tier == ExecutionTier::NativeSpecialized) {
     r.active_pack = "volta";

@@ -44,14 +44,24 @@ jobs:
           ./build-host/vx arch-matrix
           ./build-host/vx dense plan --preset llama3-70b --card rtx5090-32g,rtx3090-24g --ctx 8192 --drafter-mib 0
 
-      - name: Run CTest suite (20/20)
+      - name: Run CTest suite (30/30)
         run: ctest --test-dir build-host --output-on-failure
 
       - name: Run deterministic policy simulator (vx sim)
         run: ./build-host/vx sim
 
-      - name: Verify lightweight Dense-only fork profiles (amperexceed-dense & adaxceed-dense)
+      - name: Verify lightweight Dense-only fork profiles (turingxceed-dense, amperexceed-dense & adaxceed-dense)
         run: |
+          cmake -S . -B build-txd-host -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCX_FORK_PROFILE=turingxceed-dense \
+            -DVX_CUDA=OFF \
+            -DVX_WERROR=ON
+          cmake --build build-txd-host -j
+          test -x ./build-txd-host/vx
+          test -x ./build-txd-host/txd
+          ./build-txd-host/vx arch-matrix
+          ctest --test-dir build-txd-host --output-on-failure
           cmake -S . -B build-dense-host -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCX_FORK_PROFILE=amperexceed-dense \

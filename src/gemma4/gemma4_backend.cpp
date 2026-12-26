@@ -40,6 +40,7 @@
 #include "serve/selection_opts.h"
 #include "serve/tokenizer.h"
 #include "spec/philox.h"
+#include "spec/dsampler.h"
 #include "spec/sampler.h"
 #include "spec/suffix_drafter.h"
 #include "spec/tree.h"
@@ -130,6 +131,37 @@ bool strict_grammar_mode(const spec::SamplerConfig& cfg) {
     return !s || !*s || std::atoi(s) != 0;
   }();
   return strict_env || cfg.strict_grammar_on_premasked;
+}
+
+bool can_use_gpu_ds(const spec::SamplerConfig& cfg, bool use_relax, bool want_lp,
+                    bool allow_grammar_pen, uint64_t seed, spec::ds::Params& out_p) {
+  if (use_relax || want_lp) return false;
+  if (!std::isfinite(cfg.temperature) || cfg.temperature <= 0.0f) return false;
+  if (cfg.dry_multiplier > 0.0f || !cfg.logit_bias.empty() || cfg.top_nsigma > 0.0f || cfg.xtc_probability > 0.0f) {
+    return false;
+  }
+  if (!std::isfinite(cfg.top_p) || cfg.top_p < 0.0f || cfg.top_p > 1.0f) return false;
+  if (!std::isfinite(cfg.min_p) || cfg.min_p < 0.0f || cfg.min_p > 1.0f) return false;
+  const bool pen = cfg.penalty_last_n != 0 &&
+                   (cfg.repeat_penalty != 1.0f || cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f);
+  if (!allow_grammar_pen && (cfg.grammar != nullptr || pen)) return false;
+  if (cfg.grammar != nullptr && !strict_grammar_mode(cfg)) return false;
+  if (pen && (cfg.penalty_last_n < 0 || cfg.penalty_last_n > 64)) return false;
+  out_p = spec::ds::Params{};
+  out_p.temperature = cfg.temperature;
+  out_p.top_k = cfg.top_k;
+  out_p.top_p = cfg.top_p;
+  out_p.min_p = cfg.min_p;
+  if (pen) {
+    out_p.rep = cfg.repeat_penalty;
+    out_p.pres = cfg.presence_penalty;
+    out_p.freq = cfg.frequency_penalty;
+  }
+  out_p.q_min_p = 0.0f;
+  out_p.relax_r = -1.0f;
+  out_p.cap = spec::ds::kMaxList;
+  out_p.seed = seed;
+  return true;
 }
 
 bool can_use_gpu_shaped(const spec::SamplerConfig& cfg, bool use_relax, bool need_q_conf,
@@ -780,6 +812,62 @@ class Gemma4GpuBackend final : public serve::Backend {
     if (!plain_idx.empty()) {
       for (size_t p0 = 0; p0 < plain_idx.size(); p0 += static_cast<size_t>(max_wave_rows)) {
         const size_t pb = std::min(static_cast<size_t>(max_wave_rows), plain_idx.size() - p0);
+        // Single-GPU lossless T>0 GPU dsampler fast path (avoids D2H logits + CPU make_dist!)
+        if (eng_->info().world_size == 1 && !cfg_.exact_mode && !cfg_.reproducible) {
+          bool all_ds = true;
+          bool any_sampled = false;
+          std::vector<StepRowIn> ds_rows;
+          std::vector<spec::ds::Params> ds_params(pb);
+          std::vector<int32_t> ds_pos(pb);
+          ds_rows.reserve(pb);
+          for (size_t k = 0; k < pb; ++k) {
+            const auto& it = items[plain_idx[p0 + k]];
+            const spec::SamplerConfig dflt{};
+            const spec::SamplerConfig& cfg = it.cfg ? *it.cfg : dflt;
+            const bool want_lp = (it.want_top_logprobs >= 0);
+            if (!can_use_gpu_ds(cfg, false, want_lp, /*allow_grammar_pen=*/true, it.seed, ds_params[k])) {
+              all_ds = false;
+              break;
+            }
+            any_sampled = true;
+            StepRowIn row{};
+            row.slot = it.slot;
+            row.token = it.root;
+            try {
+              const spec::SamplerState base_st = it.st ? *it.st : spec::SamplerState{};
+              const spec::SamplerState cur_st = spec::advance(base_st, cfg, it.root);
+              build_logit_shape_row(cfg, cur_st, info_.n_vocab, row.shape);
+            } catch (const std::exception&) {
+              all_ds = false;
+              break;
+            }
+            ds_pos[k] = eng_->position(it.slot) + 1;
+            ds_rows.push_back(std::move(row));
+          }
+          if (all_ds && any_sampled) {
+            std::vector<int32_t> sampled_toks;
+            if (eng_->decode_batch_ds(ds_rows, ds_params, ds_pos, sampled_toks) && sampled_toks.size() == pb) {
+              for (size_t k = 0; k < pb; ++k) {
+                auto& it = items[plain_idx[p0 + k]];
+                const spec::SamplerConfig dflt{};
+                const spec::SamplerConfig& cfg = it.cfg ? *it.cfg : dflt;
+                if (sampled_toks[k] < 0) {
+                  append_slot_hist(it.slot, &it.root, 1);
+                  it.error_status = 400;
+                  it.error_msg = "sampler: every token is masked";
+                } else {
+                  commit_sampler_state(it.st, cfg, it.root, {});
+                  append_slot_hist(it.slot, &it.root, 1);
+                  it.out.push_back(sampled_toks[k]);
+                  it.flags = check_eos_flags(it, it.out);
+                }
+              }
+              st_.decode_rows += pb;
+              continue;
+            }
+          }
+        }
+
         std::vector<StepRowIn> rows;
         rows.reserve(pb);
         std::vector<uint8_t> fast_greedy(pb, 0);
@@ -899,6 +987,74 @@ class Gemma4GpuBackend final : public serve::Backend {
           if (wb > 0 && wave_rows + item_rows > max_wave_rows) break;
           wave_rows += item_rows;
           ++wb;
+        }
+
+        // Single-item lossless T>0 GPU dsampler DFlash fast path (eliminates 32.5 MB/round D2H + 31x CPU make_dist!)
+        if (wb == 1 && eng_->info().world_size == 1 && !cfg_.exact_mode && !cfg_.reproducible) {
+          const auto& sp0 = spec_plans[w0];
+          auto& it0 = items[sp0.item_idx];
+          const spec::SamplerConfig cfg0 = it0.cfg ? *it0.cfg : spec::SamplerConfig{};
+          const bool use_relax0 = cfg0.greedy() && it0.relax_r > 0.0f;
+          const bool want_lp0 = (it0.want_top_logprobs >= 0);
+          spec::ds::Params dp0{};
+          const bool has_pen0 = cfg0.penalty_last_n != 0 &&
+                                (cfg0.repeat_penalty != 1.0f || cfg0.presence_penalty != 0.0f || cfg0.frequency_penalty != 0.0f);
+          if (sp0.forced_toks.empty() && sp0.use_dflash && !has_pen0 &&
+              can_use_gpu_ds(cfg0, use_relax0, want_lp0, /*allow_grammar_pen=*/true, it0.seed, dp0)) {
+            const int cur_pos0 = eng_->position(it0.slot);
+            const int rem_ctx0 = info_.max_context - cur_pos0;
+            const int rem_tok0 = (it0.max_tokens_rem >= 0) ? it0.max_tokens_rem : rem_ctx0;
+            const int eff_cap0 = std::max(0, std::min({sp0.cap, std::max(0, std::min(rem_ctx0, rem_tok0) - 1),
+                                                       max_ver_d, std::max(0, max_wave_rows - 1)}));
+            if (rem_ctx0 > 0 && eff_cap0 > 0) {
+              std::vector<int32_t> chain_toks;
+              int n_acc_drafts = 0;
+              int32_t bonus = -1;
+              std::function<bool(int32_t, std::vector<uint32_t>&)> gram_fn;
+              spec::SamplerState gram_st;
+              if (cfg0.grammar != nullptr) {
+                gram_st = spec::advance(it0.st ? *it0.st : spec::SamplerState{}, cfg0, it0.root);
+                gram_fn = [&](int32_t adv_tok, std::vector<uint32_t>& out_m) -> bool {
+                  try {
+                    if (adv_tok >= 0) gram_st = spec::advance(gram_st, cfg0, adv_tok);
+                    LogitShapeRow sh{};
+                    build_logit_shape_row(cfg0, gram_st, info_.n_vocab, sh);
+                    if (!sh.has_mask()) return false;
+                    out_m = std::move(sh.mask_words);
+                    return true;
+                  } catch (const std::exception&) {
+                    return false;
+                  }
+                };
+              }
+              if (eng_->dflash_propose_and_verify_ds(it0.slot, it0.root, eff_cap0, cur_pos0, dp0,
+                                                     chain_toks, n_acc_drafts, bonus, gram_fn)) {
+                std::vector<int32_t> acc_draft_toks;
+                acc_draft_toks.reserve(static_cast<size_t>(n_acc_drafts));
+                for (int i = 0; i < n_acc_drafts; ++i) {
+                  acc_draft_toks.push_back(chain_toks[static_cast<size_t>(1 + i)]);
+                }
+                std::vector<int32_t> out_toks = acc_draft_toks;
+                out_toks.push_back(bonus);
+                commit_sampler_state(it0.st, cfg0, it0.root, acc_draft_toks);
+                append_slot_hist(it0.slot, &it0.root, 1);
+                if (!acc_draft_toks.empty()) {
+                  append_slot_hist(it0.slot, acc_draft_toks.data(), acc_draft_toks.size());
+                }
+                ChainCommitIn cm0{};
+                cm0.slot = it0.slot;
+                cm0.tokens = chain_toks;
+                cm0.n_accept_total = 1 + n_acc_drafts;
+                eng_->commit_chains({cm0});
+                st_.decode_rows += chain_toks.size();
+                it0.out = std::move(out_toks);
+                it0.drafted = static_cast<int>(chain_toks.size()) - 1;
+                it0.flags = check_eos_flags(it0, it0.out);
+                w0 += 1;
+                continue;
+              }
+            }
+          }
         }
 
         std::vector<spec::SamplerConfig> cfgs(wb);

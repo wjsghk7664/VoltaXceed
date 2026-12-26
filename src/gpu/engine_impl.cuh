@@ -179,11 +179,62 @@ bool s7_opt_env() {
   return on;
 }
 
+#if defined(__linux__)
+bool host_should_use_madv_hugepage(size_t bytes) {
+  const char* env = std::getenv("VX_THP");
+  if (env && *env) {
+    if (*env == '0') return false;
+    if (*env == '1') return true;
+  }
+  {
+    std::ifstream thp("/sys/kernel/mm/transparent_hugepage/enabled");
+    std::string line;
+    if (std::getline(thp, line)) {
+      if (line.find("[always]") != std::string::npos || line.find("[never]") != std::string::npos) return false;
+    }
+  }
+  bool sync_defrag = false;
+  {
+    std::ifstream df("/sys/kernel/mm/transparent_hugepage/defrag");
+    std::string line;
+    if (std::getline(df, line)) {
+      sync_defrag = (line.find("[madvise]") != std::string::npos || line.find("[always]") != std::string::npos);
+    }
+  }
+  if (sync_defrag && bytes > (256ull << 20)) return false;
+  {
+    std::ifstream bi("/proc/buddyinfo");
+    std::string line;
+    uint64_t free_huge_bytes = 0;
+    bool parsed_any = false;
+    while (std::getline(bi, line)) {
+      const size_t pos = line.find("zone");
+      if (pos == std::string::npos) continue;
+      std::istringstream ss(line.substr(pos + 4));
+      std::string zone_name;
+      if (!(ss >> zone_name)) continue;
+      uint64_t count = 0;
+      for (int order = 0; ss >> count; ++order) {
+        parsed_any = true;
+        if (order >= 9) free_huge_bytes += count * (4096ull << order);
+      }
+    }
+    const uint64_t need = sync_defrag ? static_cast<uint64_t>(bytes) : (static_cast<uint64_t>(bytes) / 2ull);
+    if (parsed_any && free_huge_bytes < need) return false;
+  }
+  return true;
+}
+#endif
+
 void* host_pool_alloc(size_t bytes) {
 #if defined(__linux__)
   void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (p == MAP_FAILED) fail("pinned pool: mmap of {} bytes failed", bytes);
-  madvise(p, bytes, MADV_HUGEPAGE);  // THP + cudaHostRegister (cudaHostAlloc is 15x slower to set up)
+  if (host_should_use_madv_hugepage(bytes)) {
+    madvise(p, bytes, MADV_HUGEPAGE);  // THP + cudaHostRegister only when buddyinfo avoids sync compaction stalls
+  } else {
+    madvise(p, bytes, MADV_NOHUGEPAGE);
+  }
   return p;
 #else
   void* p = _aligned_malloc(bytes, 2 * 1024 * 1024);
@@ -2431,8 +2482,23 @@ struct Engine::Impl {
       cfg.ple_direct = false;
     }
     if (cfg.ple_direct) {
-      if (!cfg.ple_cache_explicit && !s3_tier_ssd && !s3_ram_capped && avail_gb > margin_gb + 2.0)
-        cfg.ple_cache_gb = std::clamp((avail_gb - margin_gb) * 0.5, cfg.ple_cache_gb, 16.0);
+      const double ple_table_gb = static_cast<double>(ple_tensor->nbytes) / 1e9;
+      const double headroom_gb = std::max(0.0, avail_gb - margin_gb);
+      if (!cfg.ple_cache_explicit) {
+        if (!s3_tier_ssd && !s3_ram_capped && headroom_gb > 2.0) {
+          cfg.ple_cache_gb = std::clamp(headroom_gb * 0.5, std::max(0.5, cfg.ple_cache_gb), std::min(ple_table_gb, 24.0));
+        } else if (headroom_gb > 1.0) {
+          // VoltaXceed#73: even under RAM-capped/SSD-tiered expert offload, size the hot-row PLE cache
+          // from actual remaining host RAM headroom (measured after expert placement) rather than stranding at 0.5 GB.
+          cfg.ple_cache_gb = std::clamp(headroom_gb * 0.65, std::max(0.5, cfg.ple_cache_gb), std::min(ple_table_gb, 24.0));
+        }
+      }
+      if (headroom_gb < 2.0 && ple_table_gb > 4.0 && cfg.ple_cache_gb < 2.0) {
+        std::fprintf(stderr,
+                     "gpu: warning: low remaining host RAM (%.1f GB free, PLE table %.1f GB); direct PLE row cache "
+                     "limited to %.2f GB — reduce --expert-ram-gb or pass --ple-cache-gb <GB|auto> to raise hot-row hit rate\n",
+                     avail_gb, ple_table_gb, cfg.ple_cache_gb);
+      }
       open_ple_reader();
       return;
     }
@@ -3329,7 +3395,7 @@ struct Engine::Impl {
       const char* env_drg = std::getenv("VX_DENSE_R_GEMM");
       const bool drg_allow = (env_drg && *env_drg)
           ? (std::atoi(env_drg) != 0)
-          : (cfg.card.cc_major >= 8 && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance);
+          : ((cfg.card.cc_major * 10 + cfg.card.cc_minor) >= 75 && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance);
       const bool has_s2 = cfg.spec_stage != nullptr || cfg.loss_mtp_bytes > 0 || cfg.loss_workspace_bytes > 0;
       pf_r_max_rows = std::max(R, has_s2 ? kMaxWindowRows : R);
       size_t drg_free_b = 0, drg_tot_b = 0;
@@ -4586,7 +4652,9 @@ struct Engine::Impl {
 #endif
     const bool pre_normed = s1_hc_prenormed;
     const int bank = s1_hc_ss4_bank;
+#if defined(CX_ARCH_PACK_AMPERE)
     const bool r5_pre = r5_hc_rv_ready;
+#endif
     r5_hc_rv_ready = false;
     s1_hc_prenormed = false;
     s1_hc_ss4_bank = 0;

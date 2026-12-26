@@ -21,6 +21,7 @@
 #include "core/error.h"
 #include "dense/engine/paged_kv.h"
 #include "dense/model/dense_model.h"
+#include "dense/model/engram_adapter.h"
 #include "dense/model/lora.h"
 #include "dense/plan/dense_planner.h"
 #include "dense/ref/dense_ref.h"
@@ -55,6 +56,7 @@ struct EngineConfig {
   uint64_t reserved_vram_after_engine = 0;  // Optional VRAM reserved for post-init modules (e.g. VisionEncoder mmproj) so prefill max_batch doesn't starve them
   int prefill_superchunk_micro = 0;         // 0 = auto (`max_batch`), >0 = override micro-tile for Layer-First Super-Chunk tests
   std::vector<model::LoraAdapter> lora_adapters;  // Optional runtime LoRA adapters (`y += scale * B(Ax)`)
+  std::shared_ptr<model::EngramAdapter> engram_adapter;  // Optional post-hoc Conditional Memory Engram Adapter (.vxeg)
 };
 
 struct TreeWindow {
@@ -144,6 +146,7 @@ struct SharedHeadView {
   // Native FITQ 1.0 (`.fitq`) LM head view (valid when `is_fitq1 == true`):
   bool is_fitq1 = false;
   bool fitq1_is_plain8 = false;
+  bool fitq1_force_a16 = false;
   uint8_t fitq1_code = 0;
   const uint16_t* d_fitq1_s_row = nullptr;
   const uint32_t* d_fitq1_sign_in = nullptr;

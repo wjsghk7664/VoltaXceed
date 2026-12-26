@@ -93,6 +93,56 @@ __global__ void __launch_bounds__(256, 4) k_quantize_act_mxfp8_sm120(
   }
 }
 
+// Zero-extra-VRAM quantizer directly from rotated Quadpair INT8 `VtqAct128` (`d_xq`) -> MXFP8 (`a_codes`, `a_scales`).
+// 1 warp processes 1 `VtqAct128` block (128 elems = 4 quadpairs x 32 elems); 8 lanes per 32-elem MXFP8 block.
+static __global__ void __launch_bounds__(256, 4) k_quantize_vtq_act128_mxfp8_sm120(
+    const vtq_gpu::VtqAct128* __restrict__ xq, int M, int K,
+    uint8_t* __restrict__ a_codes, uint8_t* __restrict__ a_scales) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int gpr = K >> 7;
+  const int total_groups = M * gpr;
+  const int q = lane >> 3;
+  const int u = lane & 7;
+
+  for (int idx = static_cast<int>(blockIdx.x) * 8 + warp; idx < total_groups; idx += static_cast<int>(gridDim.x) * 8) {
+    const int r = idx / gpr;
+    const int g = idx - r * gpr;
+    const vtq_gpu::VtqAct128* xb = xq + static_cast<size_t>(r) * gpr + g;
+    const float sc = __ldg(&xb->scale);
+    const uint32_t q4 = static_cast<uint32_t>(__ldg(&xb->qs[q][u]));
+    const float v0 = static_cast<float>(static_cast<int8_t>(q4 & 0xFFu)) * sc;
+    const float v1 = static_cast<float>(static_cast<int8_t>((q4 >> 8) & 0xFFu)) * sc;
+    const float v2 = static_cast<float>(static_cast<int8_t>((q4 >> 16) & 0xFFu)) * sc;
+    const float v3 = static_cast<float>(static_cast<int8_t>((q4 >> 24) & 0xFFu)) * sc;
+
+    float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+
+    uint8_t sb = 0u;
+    float inv = 0.0f;
+    mxfp8_scale_from_amax(amax, sb, inv);
+
+    const uint16_t p0 = vx::gpu::cvt_f32x2_to_e4m3x2_u16(v0 * inv, v1 * inv);
+    const uint16_t p1 = vx::gpu::cvt_f32x2_to_e4m3x2_u16(v2 * inv, v3 * inv);
+    const int col = (g << 7) + (lane << 2);
+    *reinterpret_cast<uint32_t*>(a_codes + static_cast<size_t>(r) * K + col) =
+        static_cast<uint32_t>(p0) | (static_cast<uint32_t>(p1) << 16);
+
+    const uint32_t s0 = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(sb), 0);
+    const uint32_t s1 = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(sb), 8);
+    const uint32_t s2 = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(sb), 16);
+    const uint32_t s3 = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(sb), 24);
+    if (lane == 0) {
+      *reinterpret_cast<uint32_t*>(a_scales + static_cast<size_t>(r) * (K >> 5) + (g << 2)) =
+          s0 | (s1 << 8) | (s2 << 16) | (s3 << 24);
+    }
+  }
+}
+
 // Zero-Warp-Reduction `VTQ-QP` -> `MXFP8` Strip Unpacker (`w_codes[n_rows, K]` + `w_scales[n_rows, K/32]`)
 // in Quadpair `[q][z]` column order (100% matched to `x_rot_qp_f16`!).
 // Every warp lane ALREADY owns 1 exact 32-element MXFP8 block `mw[0..7]` -> 0 shuffles for amax, HALF the VRAM & BW of FP16!
@@ -102,7 +152,7 @@ __global__ void __launch_bounds__(256, 4) k_unpack_vtq_strip_mxfp8_sm120(
     uint8_t* __restrict__ w_codes_out, uint8_t* __restrict__ w_scales_out, bool is_qp) {
   using namespace vx::quant::vtq;
   static constexpr int TB = Traits<VTYPE>::kTileBytes;
-  __shared__ VtqSmemCb sm_cb;
+  __shared__ vtq_gpu::VtqFastLut<VTYPE> sm_lut;
   __shared__ uint4 sm_out[8][8][8];  // 8 warps x 8 rows x 128 B = 8.0 KiB!
   __shared__ uint8_t sm_sc[8][8][4];
 
@@ -114,7 +164,7 @@ __global__ void __launch_bounds__(256, 4) k_unpack_vtq_strip_mxfp8_sm120(
   const int nb = K >> 7;
   const int full_rows = N_total & ~7;
 
-  init_vtq_smem_cb(sm_cb, tid);
+  vtq_gpu::init_vtq_fast_lut<VTYPE>(sm_lut, tid, 256);
   __syncthreads();
 
   const int r_quarter = lane >> 3;  // 0..3 (4 rows per half-pass)
@@ -134,7 +184,7 @@ __global__ void __launch_bounds__(256, 4) k_unpack_vtq_strip_mxfp8_sm120(
       const uint8_t* tile_ptr = weight + (static_cast<size_t>(base_rg + rg_loc) * nb + b) * TB;
       vtq_gpu::VtqQpRaw<VTYPE> raw;
       vtq_gpu::vtq_qp_load_raw<VTYPE>(tile_ptr, lane, j, raw);
-      vtq_gpu::vtq_qp_decode_raw_cb<VTYPE>(raw, sm_cb, d_row, mw);
+      vtq_gpu::vtq_qp_decode_raw_fast<VTYPE>(raw, sm_lut, d_row, mw);
     } else {
       const int g_row = row_offset + rg_loc * 8 + j;
       if (g_row < N_total) {
@@ -144,7 +194,7 @@ __global__ void __launch_bounds__(256, 4) k_unpack_vtq_strip_mxfp8_sm120(
           const uint8_t* tile_ptr = weight + (static_cast<size_t>(mt) * nb + b) * TB;
           vtq_gpu::VtqQpRaw<VTYPE> raw;
           vtq_gpu::vtq_qp_load_raw<VTYPE>(tile_ptr, make_lane(rj, q), rj, raw);
-          vtq_gpu::vtq_qp_decode_raw_cb<VTYPE>(raw, sm_cb, d_row, mw);
+          vtq_gpu::vtq_qp_decode_raw_fast<VTYPE>(raw, sm_lut, d_row, mw);
         } else {
           constexpr int BB = Traits<VTYPE>::kBlockBytes;
           const uint8_t* blk = is_qp
@@ -182,11 +232,11 @@ __global__ void __launch_bounds__(256, 4) k_unpack_vtq_strip_mxfp8_sm120(
       uint32_t pk[4];
 #pragma unroll
       for (int k = 0; k < 4; ++k) {
-        const uint32_t w4 = mw[u * 4 + k];
-        const float f0 = static_cast<float>(static_cast<int>(w4 & 0xFFu) - 128) * mult;
-        const float f1 = static_cast<float>(static_cast<int>((w4 >> 8) & 0xFFu) - 128) * mult;
-        const float f2 = static_cast<float>(static_cast<int>((w4 >> 16) & 0xFFu) - 128) * mult;
-        const float f3 = static_cast<float>(static_cast<int>((w4 >> 24) & 0xFFu) - 128) * mult;
+        const uint32_t s4 = mw[u * 4 + k] ^ 0x80808080u;
+        const float f0 = static_cast<float>(static_cast<int8_t>(s4 & 0xFFu)) * mult;
+        const float f1 = static_cast<float>(static_cast<int8_t>((s4 >> 8) & 0xFFu)) * mult;
+        const float f2 = static_cast<float>(static_cast<int8_t>((s4 >> 16) & 0xFFu)) * mult;
+        const float f3 = static_cast<float>(static_cast<int8_t>((s4 >> 24) & 0xFFu)) * mult;
         const uint16_t p0 = vx::gpu::cvt_f32x2_to_e4m3x2_u16(f0, f1);
         const uint16_t p1 = vx::gpu::cvt_f32x2_to_e4m3x2_u16(f2, f3);
         pk[k] = static_cast<uint32_t>(p0) | (static_cast<uint32_t>(p1) << 16);
@@ -555,45 +605,66 @@ inline bool launch_vtq_mxfp8_prefill_sm120(
     const uint8_t* d_w, int N_total, int K,
     const __half* d_x_rot_qp_f16, int M,
     const OutSegT& out_segs, bool accumulate,
-    void* d_scratch, size_t scratch_bytes, bool is_qp) {
+    void* d_scratch, size_t scratch_bytes, bool is_qp,
+    const vtq_gpu::VtqAct128* d_xq = nullptr) {
   if (!vx::gpu::compiled_binary_has_sm120a_fp4(stream)) return false;
-  if (!d_w || !d_x_rot_qp_f16 || !d_scratch || N_total <= 0 || K <= 0 || M <= 0 || (K & 127) != 0) return false;
+  if (!d_w || !d_scratch || N_total <= 0 || K <= 0 || M <= 0 || (K & 127) != 0) return false;
+  const bool use_f16_act = (d_x_rot_qp_f16 != nullptr);
+  const bool use_xq_act = (!use_f16_act && is_qp && d_xq != nullptr);
+  if (!use_f16_act && !use_xq_act) return false;
+
   auto al256 = [](size_t n) { return (n + 255ull) & ~size_t(255ull); };
-  const size_t ac_b = al256(static_cast<size_t>(M) * static_cast<size_t>(K));
-  const size_t as_b = al256(static_cast<size_t>(M) * static_cast<size_t>(K >> 5));
+  const size_t row_w_bytes = static_cast<size_t>(K) + static_cast<size_t>(K >> 5);
+  const size_t min_w_bytes = al256(128ull * static_cast<size_t>(K)) + al256(128ull * static_cast<size_t>(K >> 5)) + 512ull;
+  if (scratch_bytes <= min_w_bytes + 4096ull) return false;
+
+  const size_t want_w_rows = static_cast<size_t>(std::min(N_total, 1024));
+  const size_t want_w_bytes = std::max<size_t>(
+      min_w_bytes,
+      std::min<size_t>(scratch_bytes / static_cast<size_t>(2),
+                       al256(want_w_rows * static_cast<size_t>(K)) + al256(want_w_rows * static_cast<size_t>(K >> 5)) + static_cast<size_t>(512)));
+
+  const size_t all_ac_b = al256(static_cast<size_t>(M) * static_cast<size_t>(K));
+  const size_t all_as_b = al256(static_cast<size_t>(M) * static_cast<size_t>(K >> 5));
+  int m_chunk = M;
+  if (all_ac_b + all_as_b + want_w_bytes > scratch_bytes) {
+    const size_t act_budget = (scratch_bytes > want_w_bytes + 512ull) ? (scratch_bytes - want_w_bytes - 512ull) : 0ull;
+    m_chunk = static_cast<int>(act_budget / row_w_bytes);
+    if (m_chunk >= 128) m_chunk &= ~127;
+    else if (m_chunk >= 64) m_chunk &= ~63;
+    else if (m_chunk >= 32) m_chunk &= ~31;
+    m_chunk = std::clamp(m_chunk, 32, M);
+  }
+  const size_t ac_b = al256(static_cast<size_t>(m_chunk) * static_cast<size_t>(K));
+  const size_t as_b = al256(static_cast<size_t>(m_chunk) * static_cast<size_t>(K >> 5));
   const size_t act_total = ac_b + as_b;
-  if (scratch_bytes <= act_total + 4096) return false;
+  if (scratch_bytes <= act_total + min_w_bytes) return false;
 
   const size_t w_avail = scratch_bytes - act_total;
-  const size_t row_w_bytes = static_cast<size_t>(K) + static_cast<size_t>(K >> 5);
-  const int max_strip_rows = static_cast<int>((w_avail - 512) / row_w_bytes) & ~127;
+  const int max_strip_rows = static_cast<int>((w_avail - 512ull) / row_w_bytes) & ~127;
   if (max_strip_rows < 128) return false;
+  // Tight-scratch guard (e.g. 70B with 64 MiB scratch): avoid >2x full-matrix weight re-unpacks vs on-the-fly IMMA64x64.
+  if (N_total > max_strip_rows && ((M + m_chunk - 1) / m_chunk) > 2) return false;
 
   uint8_t* d_a_codes = static_cast<uint8_t*>(d_scratch);
   uint8_t* d_a_scales = d_a_codes + ac_b;
   uint8_t* d_w_base = d_a_codes + act_total;
-
-  // 1) Quantize rotated Quadpair FP16 activations `[M, K]` -> MXFP8 ONCE for all strips & segments!
-  const int total_groups = M * (K >> 7);
-  const int q_grid = std::min(2048, (total_groups + 7) / 8);
-  k_quantize_act_mxfp8_sm120<__half><<<static_cast<unsigned>(q_grid), 256, 0, stream>>>(
-      d_x_rot_qp_f16, K, M, K, d_a_codes, d_a_scales);
-
-  // 2) Strip-unpack VTQ -> MXFP8 + run 185-TFLOPS `k_mxfp8_gemm_sm120<false>`.
-  //    Notice `OutSegT` handles multi-segment outputs in a single pass per strip!
   const int nb = K >> 7;
-  for (int r0 = 0; r0 < N_total; r0 += max_strip_rows) {
-    const int n_strip = std::min(max_strip_rows, N_total - r0);
-    const size_t wc_b = al256(static_cast<size_t>(n_strip) * static_cast<size_t>(K));
-    uint8_t* d_w_codes = d_w_base;
-    uint8_t* d_w_scales = d_w_base + wc_b;
 
-    const int total_tiles = ((n_strip + 7) >> 3) * nb;
-    const int up_grid = std::min(2048, (total_tiles + 7) / 8);
-    k_unpack_vtq_strip_mxfp8_sm120<VTYPE><<<static_cast<unsigned>(up_grid), 256, 0, stream>>>(
-        d_w, N_total, r0, n_strip, K, d_w_codes, d_w_scales, is_qp);
+  auto quant_act_chunk = [&](int m0, int mc) {
+    const int total_groups = mc * nb;
+    const int q_grid = std::min(2048, (total_groups + 7) / 8);
+    if (use_f16_act) {
+      k_quantize_act_mxfp8_sm120<__half><<<static_cast<unsigned>(q_grid), 256, 0, stream>>>(
+          d_x_rot_qp_f16 + static_cast<size_t>(m0) * K, K, mc, K, d_a_codes, d_a_scales);
+    } else {
+      k_quantize_vtq_act128_mxfp8_sm120<<<static_cast<unsigned>(q_grid), 256, 0, stream>>>(
+          d_xq + static_cast<size_t>(m0) * nb, mc, K, d_a_codes, d_a_scales);
+    }
+  };
 
-    // Slice `out_segs` to rows `[r0, r0 + n_strip)` so multi-segment `QKV+Gate` & `Gate+Up` run in ONE GEMM!
+  auto run_strip_gemm = [&](int r0, int n_strip, int m0, int mc,
+                            const uint8_t* d_w_codes, const uint8_t* d_w_scales) {
     OutSegT strip_segs;
     strip_segs.nseg = 0;
     int prev_end = 0;
@@ -605,7 +676,7 @@ inline bool launch_vtq_mxfp8_prefill_sm120(
       const int ov_hi = std::min(seg_hi, r0 + n_strip);
       if (ov_lo < ov_hi && out_segs.y[s] != nullptr) {
         const int idx = strip_segs.nseg++;
-        strip_segs.y[idx] = out_segs.y[s] + (ov_lo - seg_lo);
+        strip_segs.y[idx] = out_segs.y[s] + static_cast<size_t>(m0) * out_segs.ldy[s] + (ov_lo - seg_lo);
         strip_segs.end_row[idx] = ov_hi - r0;
         strip_segs.ldy[idx] = out_segs.ldy[s];
         strip_segs.scale[idx] = out_segs.scale[s];
@@ -613,7 +684,39 @@ inline bool launch_vtq_mxfp8_prefill_sm120(
     }
     if (strip_segs.nseg > 0) {
       launch_mxfp8_gemm_core_sm120<OutSegT, false>(
-          stream, d_w_codes, d_w_scales, 0, n_strip, K, d_a_codes, d_a_scales, M, strip_segs, accumulate);
+          stream, d_w_codes, d_w_scales, 0, n_strip, K, d_a_codes, d_a_scales, mc, strip_segs, accumulate);
+    }
+  };
+
+  if (N_total <= max_strip_rows) {
+    // Entire weight matrix fits in 1 strip -> unpack ONCE and stream all M-chunks against it!
+    const size_t wc_b = al256(static_cast<size_t>(N_total) * static_cast<size_t>(K));
+    uint8_t* d_w_codes = d_w_base;
+    uint8_t* d_w_scales = d_w_base + wc_b;
+    const int total_tiles = ((N_total + 7) >> 3) * nb;
+    const int up_grid = std::min(2048, (total_tiles + 7) / 8);
+    k_unpack_vtq_strip_mxfp8_sm120<VTYPE><<<static_cast<unsigned>(up_grid), 256, 0, stream>>>(
+        d_w, N_total, 0, N_total, K, d_w_codes, d_w_scales, is_qp);
+    for (int m0 = 0; m0 < M; m0 += m_chunk) {
+      const int mc = std::min(m_chunk, M - m0);
+      quant_act_chunk(m0, mc);
+      run_strip_gemm(0, N_total, m0, mc, d_w_codes, d_w_scales);
+    }
+  } else {
+    for (int m0 = 0; m0 < M; m0 += m_chunk) {
+      const int mc = std::min(m_chunk, M - m0);
+      quant_act_chunk(m0, mc);
+      for (int r0 = 0; r0 < N_total; r0 += max_strip_rows) {
+        const int n_strip = std::min(max_strip_rows, N_total - r0);
+        const size_t wc_b = al256(static_cast<size_t>(n_strip) * static_cast<size_t>(K));
+        uint8_t* d_w_codes = d_w_base;
+        uint8_t* d_w_scales = d_w_base + wc_b;
+        const int total_tiles = ((n_strip + 7) >> 3) * nb;
+        const int up_grid = std::min(2048, (total_tiles + 7) / 8);
+        k_unpack_vtq_strip_mxfp8_sm120<VTYPE><<<static_cast<unsigned>(up_grid), 256, 0, stream>>>(
+            d_w, N_total, r0, n_strip, K, d_w_codes, d_w_scales, is_qp);
+        run_strip_gemm(r0, n_strip, m0, mc, d_w_codes, d_w_scales);
+      }
     }
   }
   return true;

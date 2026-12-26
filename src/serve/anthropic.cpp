@@ -147,16 +147,57 @@ json build_openai_body(const json& j, const std::string& default_model, bool req
       json user_parts = json::array();
       std::string text_accum;
       bool has_images = false;
+      auto append_image_block = [&](const json& blk) {
+        if (!blk.contains("source") || !blk["source"].is_object())
+          throw std::runtime_error("image block requires object field 'source'");
+        const json& src = blk["source"];
+        const std::string stype = src.value("type", "");
+        std::string url;
+        if (stype == "base64") {
+          const std::string mt = src.value("media_type", "image/png");
+          const std::string data = src.value("data", "");
+          if (data.empty()) throw std::runtime_error("base64 image source requires non-empty data");
+          url = "data:" + mt + ";base64," + data;
+        } else if (stype == "url") {
+          url = src.value("url", "");
+          if (url.empty()) throw std::runtime_error("url image source requires non-empty url");
+        } else {
+          throw std::runtime_error("unsupported image source type '" + stype + "'");
+        }
+        has_images = true;
+        user_parts.push_back({{"type", "image_url"}, {"image_url", {{"url", url}}}});
+      };
       for (const auto& blk : content) {
         if (!blk.is_object()) throw std::runtime_error("each content block must be an object");
         const std::string bt = blk.value("type", "");
         if (bt == "tool_result") {
           const std::string tid = blk.value("tool_use_id", "");
           if (tid.empty()) throw std::runtime_error("tool_result block requires non-empty tool_use_id");
+          const bool is_err = blk.contains("is_error") && blk["is_error"].is_boolean() && blk["is_error"].get<bool>();
           std::string res_txt;
+          bool tr_had_image = false;
           if (blk.contains("content") && !blk["content"].is_null()) {
-            res_txt = extract_text_content(blk["content"]);
+            const json& trc = blk["content"];
+            if (trc.is_string()) {
+              res_txt = trc.get<std::string>();
+            } else if (trc.is_array()) {
+              for (const auto& sub : trc) {
+                if (!sub.is_object()) continue;
+                const std::string sbt = sub.value("type", "");
+                if (sbt == "text" && sub.contains("text") && sub["text"].is_string()) {
+                  if (!res_txt.empty()) res_txt.push_back('\n');
+                  res_txt += sub["text"].get<std::string>();
+                } else if (sbt == "image") {
+                  append_image_block(sub);
+                  tr_had_image = true;
+                }
+              }
+            } else {
+              throw std::runtime_error("tool_result content must be a string or array of content blocks");
+            }
           }
+          if (tr_had_image && res_txt.empty()) res_txt = "[image attached]";
+          if (is_err) res_txt = res_txt.empty() ? std::string("[Tool Error]") : ("[Tool Error]\n" + res_txt);
           tool_msgs.push_back({{"role", "tool"}, {"tool_call_id", tid}, {"content", res_txt}});
         } else if (bt == "text") {
           if (!blk.contains("text") || !blk["text"].is_string())
@@ -166,24 +207,7 @@ json build_openai_body(const json& j, const std::string& default_model, bool req
           text_accum += t;
           user_parts.push_back({{"type", "text"}, {"text", t}});
         } else if (bt == "image") {
-          if (!blk.contains("source") || !blk["source"].is_object())
-            throw std::runtime_error("image block requires object field 'source'");
-          const json& src = blk["source"];
-          const std::string stype = src.value("type", "");
-          std::string url;
-          if (stype == "base64") {
-            const std::string mt = src.value("media_type", "image/png");
-            const std::string data = src.value("data", "");
-            if (data.empty()) throw std::runtime_error("base64 image source requires non-empty data");
-            url = "data:" + mt + ";base64," + data;
-          } else if (stype == "url") {
-            url = src.value("url", "");
-            if (url.empty()) throw std::runtime_error("url image source requires non-empty url");
-          } else {
-            throw std::runtime_error("unsupported image source type '" + stype + "'");
-          }
-          has_images = true;
-          user_parts.push_back({{"type", "image_url"}, {"image_url", {{"url", url}}}});
+          append_image_block(blk);
         } else if (bt == "document") {
           // Best-effort text extraction for plain-text document blocks
           if (blk.contains("source") && blk["source"].is_object() &&
@@ -195,7 +219,13 @@ json build_openai_body(const json& j, const std::string& default_model, bool req
             user_parts.push_back({{"type", "text"}, {"text", t}});
           }
         } else {
-          throw std::runtime_error("unsupported user content block type '" + bt + "'");
+          // P1-3: Tolerate newer/opaque Claude Code content block types (e.g. citation, web_search_tool_result) gracefully.
+          if (blk.contains("text") && blk["text"].is_string() && !blk["text"].get<std::string>().empty()) {
+            const std::string t = blk["text"].get<std::string>();
+            if (!text_accum.empty()) text_accum.push_back('\n');
+            text_accum += t;
+            user_parts.push_back({{"type", "text"}, {"text", t}});
+          }
         }
       }
       for (auto& tm : tool_msgs) msgs.push_back(std::move(tm));
@@ -229,7 +259,7 @@ json build_openai_body(const json& j, const std::string& default_model, bool req
               {"function", {{"name", name}, {"arguments", dumps(input)}}},
           });
         } else {
-          throw std::runtime_error("unsupported assistant content block type '" + bt + "'");
+          // P1-3: Tolerate newer/opaque assistant content block types (e.g. server_tool_use, web_search_tool_result).
         }
       }
       json am = {{"role", "assistant"}, {"content", text_accum}};
@@ -381,7 +411,7 @@ AnthropicResult anthropic_messages(Api& api, const std::string& body, const std:
         const json& msg = ch["message"];
         if (msg.contains("reasoning_content") && msg["reasoning_content"].is_string()) {
           const std::string th = msg["reasoning_content"].get<std::string>();
-          if (!th.empty()) content.push_back({{"type", "thinking"}, {"thinking", th}});
+          if (!th.empty()) content.push_back({{"type", "thinking"}, {"thinking", th}, {"signature", ""}});
         }
         if (msg.contains("content") && msg["content"].is_string()) {
           const std::string txt = msg["content"].get<std::string>();
@@ -416,6 +446,12 @@ AnthropicResult anthropic_messages(Api& api, const std::string& body, const std:
       }
     }
 
+    json stop_seq_val = nullptr;
+    if (r.matched_stop && !r.matched_stop->empty() && stop_reason == "end_turn") {
+      stop_reason = "stop_sequence";
+      stop_seq_val = *r.matched_stop;
+    }
+
     json resp = {
         {"id", msg_id},
         {"type", "message"},
@@ -423,7 +459,7 @@ AnthropicResult anthropic_messages(Api& api, const std::string& body, const std:
         {"model", req_model},
         {"content", std::move(content)},
         {"stop_reason", stop_reason},
-        {"stop_sequence", nullptr},
+        {"stop_sequence", stop_seq_val},
         {"usage", make_anthropic_usage(in_tok, cached_tok, out_tok)},
     };
     return AnthropicResult{HttpReply{200, "application/json", dumps(resp)}, nullptr, nullptr, r.request};
@@ -445,6 +481,7 @@ AnthropicResult anthropic_messages(Api& api, const std::string& body, const std:
     int64_t out_tok = 0;
     int64_t cached_tok = 0;
     std::shared_ptr<const std::atomic<int64_t>> reused_tok_ptr;
+    std::shared_ptr<std::string> matched_stop_ptr;
 
     void ensure_started(std::string& out) {
       if (started) return;
@@ -482,9 +519,14 @@ AnthropicResult anthropic_messages(Api& api, const std::string& body, const std:
       }
       ensure_started(out);
       close_current_block(out);
+      json stop_seq_val = nullptr;
+      if (matched_stop_ptr && !matched_stop_ptr->empty() && stop_reason == "end_turn") {
+        stop_reason = "stop_sequence";
+        stop_seq_val = *matched_stop_ptr;
+      }
       json md = {
           {"type", "message_delta"},
-          {"delta", {{"stop_reason", stop_reason}, {"stop_sequence", nullptr}}},
+          {"delta", {{"stop_reason", stop_reason}, {"stop_sequence", stop_seq_val}}},
           {"usage", make_anthropic_usage(in_tok, cached_tok, out_tok)},
       };
       out += sse_event("message_delta", md);
@@ -497,11 +539,20 @@ AnthropicResult anthropic_messages(Api& api, const std::string& body, const std:
   st->model = req_model;
   st->in_tok = r.prompt_tokens;
   st->reused_tok_ptr = r.reused_tokens;
+  st->matched_stop_ptr = r.matched_stop;
 
   auto mapper = [st](const std::string& ev) -> std::string {
     std::string out;
     if (ev == "[DONE]") {
       st->finish_stream(out);
+      return out;
+    }
+    if (ev == "[STREAM_ABORTED]") {
+      if (!st->finished) {
+        st->finished = true;
+        st->close_current_block(out);
+        out += sse_event("error", {{"type", "error"}, {"error", {{"type", "api_error"}, {"message", "stream aborted"}}}});
+      }
       return out;
     }
     json j;
@@ -565,7 +616,7 @@ AnthropicResult anthropic_messages(Api& api, const std::string& body, const std:
           out += sse_event("content_block_start",
                            {{"type", "content_block_start"},
                             {"index", st->cur_index},
-                            {"content_block", {{"type", "thinking"}, {"thinking", ""}}}});
+                            {"content_block", {{"type", "thinking"}, {"thinking", ""}, {"signature", ""}}}});
         }
         out += sse_event("content_block_delta",
                          {{"type", "content_block_delta"},

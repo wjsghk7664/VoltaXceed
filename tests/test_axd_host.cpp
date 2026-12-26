@@ -1,3 +1,4 @@
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -38,6 +39,7 @@
 #include "gguf/gguf.h"
 #include "kern/cpu_fitq_avx2.h"
 #include "model/dense_model.h"
+#include "model/engram_adapter.h"
 #include "model/lora.h"
 #include "plan/dense_planner.h"
 #include "platform/platform.h"
@@ -47,6 +49,43 @@
 #include "kern/fitq_sp.cuh"
 #include "server/openai_server.h"
 #include "server/protocol_adapters.h"
+
+namespace axd::server {
+bool validate_openai_tool_strict_field(const JsonValue& tool_fn_obj, std::string& err_out);
+void resolve_dense_chat_spec_policy(bool is_muse,
+                                    const std::vector<ChatMessage>& messages,
+                                    const std::vector<ToolDef>& tools,
+                                    ToolChoiceMode tool_choice,
+                                    std::string_view forced_tool_name,
+                                    std::string_view response_schema_json,
+                                    bool explicit_thinking,
+                                    bool requested_enable_thinking,
+                                    std::string_view reasoning_effort,
+                                    float temperature,
+                                    int default_spec_window,
+                                    float default_relax_r,
+                                    float default_relax_r_prose,
+                                    bool& out_tools_active,
+                                    bool& out_forced_tool,
+                                    bool& out_enable_thinking,
+                                    std::string& out_grammar_schema,
+                                    bool& out_constrained_tool_grammar,
+                                    int& out_spec_window,
+                                    float& out_relax_r,
+                                    float& out_relax_r_prose,
+                                    bool& out_greedy_needs_full_logits);
+std::string format_req_spec_diagnostic(int spec_window,
+                                       int max_tokens,
+                                       bool has_dflash,
+                                       int dflash_max_slots,
+                                       bool has_companion,
+                                       int max_slots,
+                                       bool uses_paged_kv,
+                                       bool want_logprobs,
+                                       bool has_grammar,
+                                       bool constrained_tool_grammar,
+                                       bool tools_active);
+}  // namespace axd::server
 #include "server/webui_html.h"
 #include "spec/adaptive_relax.h"
 #include "spec/dflash_act_state.h"
@@ -57,6 +96,7 @@
 #include "tokenizer/tokenizer.h"
 #include "vision/vision_image.h"
 #if defined(AXD_HAVE_CUDA)
+#include "spec/dflash_drafter.h"
 #include "spec/speculative.h"
 #endif
 
@@ -667,6 +707,228 @@ void test_adaptive_relax_recycling_and_grammar_jump() {
   AXD_EXPECT(!ps_json.prose(), "ProseState rejects Korean JSON immediately via brace_depth");
 
   std::printf(" [PASS] AdaptiveRelaxState + TokenRecyclingCache + Top20 verify_relaxed + Grammar Jump-Forward + KO ProseState\n");
+}
+
+void test_v083_ddtree_pairwise_and_temp_unbiasedness() {
+  std::printf("Test: v0.8.3 Pairwise-Selector DDTree + T>0 Unbiasedness & High-Entropy Gain...\n");
+
+  // 1) Best-First topology, pairwise compat override, stop-token exclusion & invariant check:
+  {
+    axd::spec::DFlashProposal prop{};
+    prop.n_draft = 3;
+    axd::spec::DFlashDdTreeCandidates dd{};
+    dd.depth = 3;
+    dd.top_k = 3;
+    dd.has_compat = 1;
+    // Depth 0: tok 10 (u=-0.2), tok 11 (u=-0.5), tok 99 (EOS stop, u=5.0 -> MUST be excluded!)
+    // Depth 1: tok 20 (u=-0.1), tok 21 (u=-0.3), tok 22 (u=-1.2)
+    // Depth 2: tok 30 (u=-0.1), tok 31 (u=-0.2), tok 32 (u=-0.9)
+    const int32_t ids[9] = {10, 11, 99, 20, 21, 22, 30, 31, 32};
+    const float un[9] = {-0.2f, -0.5f, 5.0f, -0.1f, -0.3f, -1.2f, -0.1f, -0.2f, -0.9f};
+    for (int i = 0; i < 9; ++i) {
+      dd.cand_ids[i] = ids[i];
+      dd.cand_unary[i] = un[i];
+    }
+    dd.row_mass[0] = 0.95f;
+    dd.row_mass[1] = 0.92f;
+    dd.row_mass[2] = 0.90f;
+    // Compat stride = top_k + 1 = 4. Boost root->tok 11 by +3.0 so tok 11 beats tok 10!
+    // Boost (parent=tok 11 [p=1]) -> tok 21 [c=1] at depth 1 by +2.5!
+    const int stride = dd.top_k + 1;
+    dd.compat[(0 * stride + dd.top_k) * dd.top_k + 1] = 3.0f;  // d=0, parent=root -> child=tok 11
+    dd.compat[(1 * stride + 1) * dd.top_k + 1] = 2.5f;         // d=1, parent=tok 11 -> child=tok 21
+
+    axd::spec::DFlashTreeBuildInput tbi;
+    tbi.cur_tok = 7;
+    tbi.win_budget = 16;
+    tbi.greedy = true;
+    tbi.ddtree = &dd;
+    tbi.dms = 2.0;
+
+    axd::engine::TreeWindow tree;
+    std::vector<axd::spec::JsonGrammarState> gstates;
+    std::vector<int32_t> stoch;
+    int prim_len = 0, er_leaf = -1, er_step = -1;
+    axd::spec::build_dflash_verification_tree(
+        prop, tbi, [](int32_t t) { return t == 99; },
+        [](int) { return 22.0; },
+        tree, gstates, stoch, prim_len, er_leaf, er_step);
+
+    AXD_EXPECT(tree.tokens.size() == 16 && tree.tokens[0] == 7 && tree.parent[0] == -1,
+               "DDTree fills requested M=16 bucket starting at root");
+    AXD_EXPECT(tree.tokens[1] == 11 && tree.parent[1] == 0,
+               "DDTree pairwise compat promotes tok 11 over tok 10 at root");
+    AXD_EXPECT(tree.tokens[2] == 21 && tree.parent[2] == 1,
+               "DDTree pairwise compat promotes tok 21 under parent tok 11 at depth 2");
+    bool has_stop = false;
+    bool topo_ok = true;
+    for (size_t i = 1; i < tree.tokens.size(); ++i) {
+      if (tree.tokens[i] == 99) has_stop = true;
+      if (tree.parent[i] < 0 || tree.parent[i] >= static_cast<int32_t>(i)) topo_ok = false;
+      if (stoch[i] != -1) topo_ok = false;
+    }
+    AXD_EXPECT(!has_stop && topo_ok, "DDTree excludes stop tokens, keeps topological order & deterministic node_stoch=-1");
+  }
+
+  // 2) T=0.7 Multi-Branch M=16 DDTree Lossless Unbiasedness (120,000 Monte-Carlo trials) + E[tau] > linear chain:
+  {
+    constexpr int V = 6;
+    constexpr float temp = 0.7f;
+    const float root_logits[V] = {1.1f, 0.9f, 0.7f, 0.4f, 0.1f, -0.5f};
+    const float child_logits[V] = {0.8f, 1.0f, 0.6f, 0.3f, 0.0f, -0.4f};
+    auto exact_probs = [&](const float* lg) {
+      std::array<double, V> p{};
+      double mx = -1e30;
+      for (int i = 0; i < V; ++i) mx = std::max<double>(mx, lg[i] / temp);
+      double sum = 0.0;
+      for (int i = 0; i < V; ++i) {
+        p[static_cast<size_t>(i)] = std::exp(lg[i] / temp - mx);
+        sum += p[static_cast<size_t>(i)];
+      }
+      for (int i = 0; i < V; ++i) p[static_cast<size_t>(i)] /= sum;
+      return p;
+    };
+    const auto true_p0 = exact_probs(root_logits);
+    const auto true_p1 = exact_probs(child_logits);
+
+    axd::spec::DFlashProposal prop{};
+    prop.n_draft = 4;
+    axd::spec::DFlashDdTreeCandidates dd{};
+    dd.depth = 4;
+    dd.top_k = 4;
+    dd.has_compat = 0;
+    for (int d = 0; d < 4; ++d) {
+      dd.row_mass[d] = 0.92f;
+      for (int k = 0; k < 4; ++k) {
+        dd.cand_ids[d * 4 + k] = k;
+        dd.cand_unary[d * 4 + k] = 1.0f - 0.25f * static_cast<float>(k);
+      }
+    }
+
+    axd::spec::DFlashTreeBuildInput tbi;
+    tbi.cur_tok = 5;
+    tbi.win_budget = 16;
+    tbi.greedy = false;
+    tbi.temperature = temp;
+    tbi.ddtree = &dd;
+    tbi.dms = 2.0;
+
+    axd::engine::TreeWindow tree;
+    std::vector<axd::spec::JsonGrammarState> gstates;
+    std::vector<int32_t> stoch;
+    int prim_len = 0, er_leaf = -1, er_step = -1;
+    axd::spec::build_dflash_verification_tree(
+        prop, tbi, [](int32_t) { return false; },
+        [](int) { return 22.0; },
+        tree, gstates, stoch, prim_len, er_leaf, er_step);
+
+    const int M = static_cast<int>(tree.tokens.size());
+    AXD_EXPECT(M == 16, "DDTree T=0.7 builds full M=16 multi-branch tree");
+    int root_children = 0;
+    for (int i = 1; i < M; ++i) {
+      if (tree.parent[static_cast<size_t>(i)] == 0) ++root_children;
+    }
+    AXD_EXPECT(root_children >= 3, "DDTree T=0.7 fans out >= 3 children at root on high-entropy logits");
+
+    std::vector<float> all_logits(static_cast<size_t>(M) * V);
+    for (int m = 0; m < M; ++m) {
+      const float* src = (m == 0) ? root_logits : child_logits;
+      std::memcpy(all_logits.data() + static_cast<size_t>(m) * V, src, V * sizeof(float));
+    }
+
+    std::mt19937_64 rng(20261223ULL);
+    constexpr int kTrials = 120000;
+    std::array<int, V> cnt0{};
+    std::array<int, V> cnt1_given_tok1{};
+    int hit_tok1 = 0;
+    int64_t total_tau = 0;
+    std::vector<int32_t> acc;
+    for (int t = 0; t < kTrials; ++t) {
+      int32_t bonus = -1;
+      axd::spec::verify_specinfer_tree_sample(
+          tree, all_logits.data(), V, temp, stoch.data(),
+          nullptr, nullptr, 0, nullptr, er_leaf, er_step, 15,
+          [](int32_t) { return false; }, rng, acc, bonus);
+      total_tau += static_cast<int64_t>(acc.size());
+      const int32_t y0 = (acc.size() >= 2) ? tree.tokens[static_cast<size_t>(acc[1])] : bonus;
+      if (y0 >= 0 && y0 < V) ++cnt0[static_cast<size_t>(y0)];
+      if (y0 == 1 && acc.size() >= 2) {
+        ++hit_tok1;
+        const int32_t y1 = (acc.size() >= 3) ? tree.tokens[static_cast<size_t>(acc[2])] : bonus;
+        if (y1 >= 0 && y1 < V) ++cnt1_given_tok1[static_cast<size_t>(y1)];
+      }
+    }
+
+    double max_err0 = 0.0, max_err1 = 0.0;
+    for (int i = 0; i < V; ++i) {
+      const double e0 = std::fabs(static_cast<double>(cnt0[static_cast<size_t>(i)]) / kTrials - true_p0[static_cast<size_t>(i)]);
+      max_err0 = std::max(max_err0, e0);
+      if (hit_tok1 > 0) {
+        const double e1 = std::fabs(static_cast<double>(cnt1_given_tok1[static_cast<size_t>(i)]) / hit_tok1 - true_p1[static_cast<size_t>(i)]);
+        max_err1 = std::max(max_err1, e1);
+      }
+    }
+    const double mean_tau = static_cast<double>(total_tau) / kTrials;
+    AXD_EXPECT(max_err0 < 0.006 && max_err1 < 0.012 && mean_tau > 2.30,
+               "DDTree T=0.7 multi-branch tree preserves exact target distribution & beats chain E[tau]");
+    std::printf(" [PASS] v0.8.3 DDTree T=0.7 Lossless Unbiasedness (120K trials: max_err0=%.4f max_err1=%.4f E[tau]=%.2f root_br=%d)\n",
+                max_err0, max_err1, mean_tau, root_children);
+  }
+
+  // 3) DDTree UMiss Rescue via SuffixTreeDrafter when row_mass < 0.97 (100% deterministic & stop-safe)
+  {
+    axd::spec::SuffixTreeDrafter sfx;
+    const std::vector<int32_t> hist = {10, 20, 30, 999, 40, 20};
+    sfx.reset(hist);  // `cur_tok = 30` matches 2-gram `(20, 30) -> 999`!
+
+    axd::spec::DFlashProposal prop{};
+    prop.n_draft = 4;
+    axd::spec::DFlashDdTreeCandidates dd{};
+    dd.depth = 4;
+    dd.top_k = 4;
+    dd.has_compat = 0;
+    for (int d = 0; d < 4; ++d) {
+      dd.row_mass[d] = 0.70f;  // 30% mass outside top-K -> triggers UMiss rescue!
+      for (int k = 0; k < 4; ++k) {
+        dd.cand_ids[d * 4 + k] = 100 + d * 10 + k;  // 999 NOT in top-K
+        dd.cand_unary[d * 4 + k] = 3.0f - 0.6f * static_cast<float>(k);
+      }
+    }
+
+    axd::spec::DFlashTreeBuildInput tbi;
+    tbi.cur_tok = 30;
+    tbi.win_budget = 16;
+    tbi.greedy = true;
+    tbi.suffix_drafter = &sfx;
+    tbi.ddtree = &dd;
+    tbi.dms = 2.0;
+
+    axd::engine::TreeWindow tree;
+    std::vector<axd::spec::JsonGrammarState> gstates;
+    std::vector<int32_t> stoch;
+    int prim_len = 0, er_leaf = -1, er_step = -1;
+    axd::spec::build_dflash_verification_tree(
+        prop, tbi, [](int32_t tk) { return tk == 888; },
+        [](int) { return 22.0; },
+        tree, gstates, stoch, prim_len, er_leaf, er_step);
+    bool rescued_999 = false;
+    for (size_t i = 1; i < tree.tokens.size(); ++i) {
+      if (tree.parent[i] == 0 && tree.tokens[i] == 999) rescued_999 = true;
+    }
+    AXD_EXPECT(rescued_999, "DDTree rescues UMiss token 999 at root from SuffixTreeDrafter when row_mass < 0.97");
+
+    // Stop token must NEVER be injected via UMiss rescue
+    axd::spec::build_dflash_verification_tree(
+        prop, tbi, [](int32_t tk) { return tk == 999; },
+        [](int) { return 22.0; },
+        tree, gstates, stoch, prim_len, er_leaf, er_step);
+    bool leaked_stop = false;
+    for (size_t i = 1; i < tree.tokens.size(); ++i) {
+      if (tree.tokens[i] == 999) leaked_stop = true;
+    }
+    AXD_EXPECT(!leaked_stop, "DDTree UMiss rescue excludes stop tokens");
+    std::printf(" [PASS] v0.8.3 DDTree UMiss Suffix Rescue + Stop-Token Guard\n");
+  }
 }
 #endif
 
@@ -2371,13 +2633,21 @@ void test_v040_usability_suite() {
     axd::server::CanonicalChatResult cres;
     cres.content = "Hello!";
     cres.reasoning = "thought";
-    cres.prompt_tokens = 10;
+    cres.prompt_tokens = 1000;
+    cres.reused_prefix_tokens = 800;
     cres.completion_tokens = 5;
     const std::string anth_out = axd::server::format_anthropic_messages_response("msg_1", "gemma4", cres);
     AXD_EXPECT(anth_out.find("\"type\":\"message\"") != std::string::npos &&
                    anth_out.find("\"thinking\":\"thought\"") != std::string::npos &&
-                   anth_out.find("\"text\":\"Hello!\"") != std::string::npos,
-               "format_anthropic_messages_response formats thinking + text blocks");
+                   anth_out.find("\"text\":\"Hello!\"") != std::string::npos &&
+                   anth_out.find("\"input_tokens\":200") != std::string::npos &&
+                   anth_out.find("\"cache_read_input_tokens\":800") != std::string::npos &&
+                   anth_out.find("\"output_tokens\":5") != std::string::npos,
+               "format_anthropic_messages_response formats thinking + text blocks and subtracts cached input tokens");
+    const auto clamped_u = axd::server::split_anthropic_usage(50, 999, -3);
+    AXD_EXPECT(clamped_u.input_tokens == 0 && clamped_u.cache_read_input_tokens == 50 &&
+                   clamped_u.output_tokens == 0 && clamped_u.cache_creation_input_tokens == 0,
+               "split_anthropic_usage clamps out-of-range reused/output counts safely");
 
     // OpenAI Responses parse with previous_response_id + format
     store.put(axd::server::StoredResponse{"resp_prev", "gemma4", 200, R"({"id":"resp_prev"})",
@@ -3542,6 +3812,450 @@ void test_v040_usability_suite() {
   std::printf(" [PASS] v0.4.0 Dense Usability Suite + Codex R1-R12 Hardening\n");
 }
 
+void test_engram_adapter_vxeg_and_tree_gather() {
+  namespace fs = std::filesystem;
+  axd::model::DenseModelSpec spec;
+  spec.n_layer = 12;
+  spec.n_embd = 16;
+
+  axd::model::EngramAdapter src;
+  src.hidden_size = 16;
+  src.table_size = 97;
+  src.per_hash_dim = 4;
+  src.num_hashes = 4;
+  src.alpha = 0.25f;
+  src.ngram_orders = {2, 3};
+  src.prev_ngram_orders = {3};
+  src.inject_layers = {3, 7};
+  src.num_groups = 3;
+  src.num_tables = 12;
+  src.concat_dim = 48;
+  src.occ_row_bytes = (src.table_size + 7) / 8;
+  src.max_history_need = 3;
+  src.occ_bits.assign(static_cast<size_t>(src.num_tables) * static_cast<size_t>(src.occ_row_bytes), 0u);
+  src.tables_fp16.assign(static_cast<size_t>(src.num_tables) * static_cast<size_t>(src.table_size) *
+                             static_cast<size_t>(src.per_hash_dim),
+                         0u);
+
+  const uint16_t kF16Vals[4] = {0x3C00u, 0x3800u, 0xBC00u, 0x4000u};
+  for (size_t i = 0; i < src.tables_fp16.size(); ++i) {
+    src.tables_fp16[i] = kF16Vals[(i * 7u + 3u) & 3u];
+  }
+
+  for (int l : src.inject_layers) {
+    axd::model::EngramLayerWeights lw;
+    lw.layer = l;
+    lw.w_proj_fp16.assign(static_cast<size_t>(src.hidden_size) * static_cast<size_t>(src.concat_dim),
+                          (l == 3) ? uint16_t{0x3800u} : uint16_t{0x3C00u});
+    lw.w_m_f32.assign(static_cast<size_t>(src.concat_dim), 0.1f * static_cast<float>(l));
+    lw.w_u_f32.assign(static_cast<size_t>(src.hidden_size), -0.05f * static_cast<float>(l));
+    src.layers.push_back(std::move(lw));
+  }
+
+  // 1) Bit-exact hash_ngram parity against Python compute_engram_hashes_np
+  const int32_t rev2[2] = {42, 17};
+  const int32_t expected_h0 = static_cast<int32_t>((42LL * 1000003LL + 17LL * 1000100LL + 20000LL) % 97LL);
+  const int32_t expected_h3 = static_cast<int32_t>((42LL * 1000003LL + 17LL * 1000100LL + 20000LL + 3LL * 97LL) % 97LL);
+  AXD_EXPECT(src.hash_ngram(rev2, 2, 0, false) == expected_h0, "Engram hash_ngram matches Python int64 formula (h=0)");
+  AXD_EXPECT(src.hash_ngram(rev2, 2, 3, false) == expected_h3, "Engram hash_ngram matches Python int64 formula (h=3)");
+
+  const int32_t rev3[3] = {99, 42, 17};
+  const int32_t expected_prev =
+      static_cast<int32_t>((99LL * 1000003LL + 42LL * 1000100LL + 17LL * 1000197LL + 1000000LL + 30000LL + 194LL) % 97LL);
+  AXD_EXPECT(src.hash_ngram(rev3, 3, 2, true) == expected_prev, "Engram prev hash_ngram matches Python int64 formula");
+
+  // 2) Zero-occupancy OOD transparency
+  {
+    const std::vector<int32_t> hist = {10, 17};
+    const int32_t toks[2] = {42, 99};
+    std::vector<float> c(2u * static_cast<size_t>(src.concat_dim), 7.5f);
+    uint8_t act[2] = {1u, 1u};
+    const int n_act = src.gather_linear(hist, toks, 2, c.data(), act);
+    AXD_EXPECT(n_act == 0 && act[0] == 0u && act[1] == 0u, "Engram empty occupancy yields 0 active tokens");
+    bool all_zero = true;
+    for (float v : c) if (v != 0.0f) all_zero = false;
+    AXD_EXPECT(all_zero, "Engram inactive tokens zero output buffer");
+  }
+
+  auto mark_bucket = [&](int table_idx, int32_t bucket) {
+    src.occ_bits[static_cast<size_t>(table_idx) * static_cast<size_t>(src.occ_row_bytes) +
+                 static_cast<size_t>(bucket >> 3)] |= static_cast<uint8_t>(1u << (bucket & 7));
+  };
+  auto mark_group = [&](int g, const int32_t* rev, int n, bool is_prev) {
+    for (int h = 0; h < src.num_hashes; ++h) {
+      mark_bucket(g * src.num_hashes + h, src.hash_ngram(rev, n, h, is_prev));
+    }
+  };
+
+  // 3) Joint occupancy AND check: 3 of 4 hashes must stay inactive; 4 of 4 activates
+  for (int h = 0; h < 3; ++h) mark_bucket(h, src.hash_ngram(rev2, 2, h, false));
+  {
+    const std::vector<int32_t> hist = {10, 17};
+    const int32_t tok = 42;
+    std::vector<float> c(static_cast<size_t>(src.concat_dim), 0.0f);
+    uint8_t act = 1u;
+    AXD_EXPECT(src.gather_linear(hist, &tok, 1, c.data(), &act) == 0 && act == 0u,
+               "Engram joint occupancy requires ALL k=4 hash buckets occupied");
+  }
+  mark_bucket(3, src.hash_ngram(rev2, 2, 3, false));
+  mark_group(2, rev3, 3, true);
+
+  // 4) VXEG0001 binary write + load roundtrip
+  const fs::path tmp_vxeg = fs::temp_directory_path() / "vxd_test_engram_roundtrip.vxeg";
+  axd::model::write_engram_vxeg(tmp_vxeg, src);
+  auto loaded = axd::model::load_engram_vxeg(tmp_vxeg, spec);
+  std::error_code ec;
+  fs::remove(tmp_vxeg, ec);
+
+  AXD_EXPECT(loaded != nullptr, "load_engram_vxeg succeeds");
+  AXD_EXPECT(loaded->hidden_size == src.hidden_size && loaded->table_size == src.table_size &&
+                 loaded->per_hash_dim == src.per_hash_dim && loaded->concat_dim == src.concat_dim &&
+                 std::fabs(loaded->alpha - src.alpha) < 1e-6f,
+             "VXEG0001 header fields roundtrip cleanly");
+  AXD_EXPECT(loaded->occ_bits == src.occ_bits && loaded->tables_fp16 == src.tables_fp16,
+             "VXEG0001 occupancy bitsets and FP16 tables roundtrip bit-for-bit");
+  AXD_EXPECT(loaded->find_layer(3) != nullptr && loaded->find_layer(7) != nullptr && loaded->find_layer(5) == nullptr,
+             "EngramAdapter::find_layer returns exact injected layers");
+  AXD_EXPECT(loaded->find_layer(3)->w_proj_fp16 == src.layers[0].w_proj_fp16 &&
+                 loaded->find_layer(7)->w_u_f32 == src.layers[1].w_u_f32,
+             "VXEG0001 per-layer weights roundtrip bit-for-bit");
+  AXD_EXPECT(loaded->occupancy_fill_rate() > 0.0 && loaded->occupancy_fill_rate() < 0.05,
+             "EngramAdapter occupancy_fill_rate reports sane fraction");
+  AXD_EXPECT(loaded->estimate_vram_bytes(512) > 0, "EngramAdapter::estimate_vram_bytes positive");
+
+  // 5) Speculative tree gather_tree vs gather_linear bit-exactness
+  const std::vector<int32_t> hist = {5, 17, 42};
+  const int32_t tree_toks[5] = {99, 123, 17, 42, 77};
+  const int32_t tree_par[5] = {-1, 0, 0, 2, 1};
+  std::vector<float> tree_c(5u * static_cast<size_t>(loaded->concat_dim), 0.0f);
+  uint8_t tree_act[5] = {};
+  const int tree_n_act = loaded->gather_tree(hist, tree_toks, tree_par, 5, tree_c.data(), tree_act);
+  AXD_EXPECT(tree_n_act == 3 && tree_act[0] == 0u && tree_act[1] == 1u && tree_act[2] == 1u &&
+                 tree_act[3] == 1u && tree_act[4] == 0u,
+             "Engram gather_tree activates exact branching suffix + prev n-gram nodes");
+
+  const std::vector<std::vector<int32_t>> paths = {
+      {5, 17, 42, 99},
+      {5, 17, 42, 99, 123},
+      {5, 17, 42, 99, 17},
+      {5, 17, 42, 99, 17, 42},
+      {5, 17, 42, 99, 123, 77},
+  };
+  for (int m = 0; m < 5; ++m) {
+    const auto& p = paths[static_cast<size_t>(m)];
+    std::vector<int32_t> h_sub(p.begin(), p.end() - 1);
+    const int32_t last_t = p.back();
+    std::vector<float> ref_c(static_cast<size_t>(loaded->concat_dim), 0.0f);
+    uint8_t ref_act = 0u;
+    (void)loaded->gather_linear(h_sub, &last_t, 1, ref_c.data(), &ref_act);
+    AXD_EXPECT(ref_act == tree_act[m], "gather_tree active flag matches gather_linear");
+    bool row_eq = true;
+    for (int k = 0; k < loaded->concat_dim; ++k) {
+      if (ref_c[static_cast<size_t>(k)] != tree_c[static_cast<size_t>(m) * static_cast<size_t>(loaded->concat_dim) +
+                                                  static_cast<size_t>(k)]) {
+        row_eq = false;
+        break;
+      }
+    }
+    AXD_EXPECT(row_eq, "gather_tree FP32 gathered row matches gather_linear bit-for-bit");
+  }
+
+  // 6) Verify hash_mode == 1 (Independent SplitMix64 k=4 Bloom-Fixed) head independence & roundtrip
+  {
+    axd::model::EngramAdapter indep = src;
+    indep.hash_mode = 1u;
+    const int32_t b0 = indep.hash_ngram(rev2, 2, 0, false);
+    const int32_t b1 = indep.hash_ngram(rev2, 2, 1, false);
+    const int32_t b2 = indep.hash_ngram(rev2, 2, 2, false);
+    const int32_t b3 = indep.hash_ngram(rev2, 2, 3, false);
+    AXD_EXPECT(b0 >= 0 && b0 < indep.table_size && b1 >= 0 && b1 < indep.table_size &&
+                   b2 >= 0 && b2 < indep.table_size && b3 >= 0 && b3 < indep.table_size,
+               "hash_mode=1 SplitMix64 produces valid bucket indices");
+    AXD_EXPECT(!((b1 == (b0 + 97) % indep.table_size) && (b2 == (b0 + 194) % indep.table_size)),
+               "hash_mode=1 heads are independent (not Eq.2 constant shifts)");
+    axd::model::write_engram_vxeg(tmp_vxeg, indep);
+    auto indep_loaded = axd::model::load_engram_vxeg(tmp_vxeg, spec);
+    fs::remove(tmp_vxeg, ec);
+    AXD_EXPECT(indep_loaded->hash_mode == 1u && indep_loaded->hash_ngram(rev2, 2, 2, false) == b2,
+               "VXEG0001 preserves hash_mode=1 across write/load");
+  }
+
+  // 7) Verify hidden_size mismatch rejection
+  bool caught_mismatch = false;
+  try {
+    axd::model::DenseModelSpec bad_spec = spec;
+    bad_spec.n_embd = 32;
+    axd::model::write_engram_vxeg(tmp_vxeg, src);
+    (void)axd::model::load_engram_vxeg(tmp_vxeg, bad_spec);
+  } catch (const std::exception&) {
+    caught_mismatch = true;
+  }
+  fs::remove(tmp_vxeg, ec);
+  AXD_EXPECT(caught_mismatch, "load_engram_vxeg rejects hidden_size != model n_embd");
+
+  std::printf(" [PASS] Post-Hoc Engram Adapter (VXEG0001 roundtrip, int64 hash parity, joint occupancy & DFlash tree gather)\n");
+}
+
+void test_issue9_tools_spec_policy_and_diagnostics() {
+  axd::server::ToolDef weather_tool;
+  weather_tool.name = "get_weather";
+  weather_tool.description = "Get weather for a city";
+  weather_tool.parameters = axd::server::JsonValue::parse(
+      R"({"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}},"required":["city"],"additionalProperties":false})");
+
+  axd::server::ToolDef time_tool;
+  time_tool.name = "get_time";
+  time_tool.description = "Get current time";
+  time_tool.parameters = axd::server::JsonValue::parse(
+      R"({"type":"object","properties":{"tz":{"type":"string"}},"required":["tz"],"additionalProperties":false})");
+
+  axd::server::ChatMessage user_msg;
+  user_msg.role = "user";
+  user_msg.content = "What is 1+1? Answer in one sentence.";
+  const std::vector<axd::server::ChatMessage> msgs = {user_msg};
+  const std::vector<axd::server::ToolDef> tools = {weather_tool, time_tool};
+
+  // 1) Issue #9 core repro: Muse + tools[] + tool_choice="auto" (thinking + user phases)
+  //    MUST keep grammar_schema empty, full spec_window=16, relax_r intact, and greedy full-logits OFF!
+  {
+    bool tools_active = false, forced_tool = false, enable_thinking = false;
+    bool constrained_tool_grammar = false, greedy_needs_full_logits = true;
+    std::string grammar_schema;
+    int spec_window = 0;
+    float relax_r = -1.0f, relax_r_prose = -1.0f;
+    axd::server::resolve_dense_chat_spec_policy(
+        /*is_muse=*/true, msgs, tools, axd::server::ToolChoiceMode::Auto, "", "",
+        /*explicit_thinking=*/false, /*requested_enable_thinking=*/false, "auto",
+        /*temperature=*/0.0f, /*default_spec_window=*/16, /*default_relax_r=*/0.30f, /*default_relax_r_prose=*/0.10f,
+        tools_active, forced_tool, enable_thinking, grammar_schema, constrained_tool_grammar,
+        spec_window, relax_r, relax_r_prose, greedy_needs_full_logits);
+    AXD_EXPECT(tools_active && !forced_tool && enable_thinking,
+               "Issue #9: Muse tools[] + tool_choice=auto keeps tools_active and thinking enabled");
+    AXD_EXPECT(grammar_schema.empty() && !constrained_tool_grammar && !greedy_needs_full_logits,
+               "Issue #9: Muse tools[] + tool_choice=auto compiles NO upfront blocking tool grammar and needs NO greedy full-vocab logits D2H");
+    AXD_EXPECT(spec_window == 16 && std::fabs(relax_r - 0.30f) < 1e-6f && std::fabs(relax_r_prose - 0.10f) < 1e-6f,
+               "Issue #9: Muse tools[] + tool_choice=auto preserves full DFlash-2 spec_window=16 and relax_r at T=0");
+  }
+
+  // 2) Non-Muse + tools[] + tool_choice="auto" at T=0.7 -> no upfront grammar, full spec_window, relax_r=0 (stochastic)
+  {
+    bool tools_active = false, forced_tool = false, enable_thinking = false;
+    bool constrained_tool_grammar = false, greedy_needs_full_logits = true;
+    std::string grammar_schema;
+    int spec_window = 0;
+    float relax_r = -1.0f, relax_r_prose = -1.0f;
+    axd::server::resolve_dense_chat_spec_policy(
+        /*is_muse=*/false, msgs, tools, axd::server::ToolChoiceMode::Auto, "", "",
+        /*explicit_thinking=*/false, /*requested_enable_thinking=*/false, "",
+        /*temperature=*/0.7f, /*default_spec_window=*/16, /*default_relax_r=*/0.30f, /*default_relax_r_prose=*/0.10f,
+        tools_active, forced_tool, enable_thinking, grammar_schema, constrained_tool_grammar,
+        spec_window, relax_r, relax_r_prose, greedy_needs_full_logits);
+    AXD_EXPECT(tools_active && !forced_tool && grammar_schema.empty() && !constrained_tool_grammar &&
+                   spec_window == 16 && relax_r == 0.0f && relax_r_prose == 0.0f,
+               "Issue #9: Non-Muse tools[] + tool_choice=auto at T=0.7 keeps full spec_window=16 and relax_r=0");
+  }
+
+  // 3) tool_choice="none" -> tools_active=false, full spec_window & relax_r preserved; response_format still honored
+  {
+    bool tools_active = true, forced_tool = true, enable_thinking = true;
+    bool constrained_tool_grammar = true, greedy_needs_full_logits = true;
+    std::string grammar_schema;
+    int spec_window = 0;
+    float relax_r = -1.0f, relax_r_prose = -1.0f;
+    axd::server::resolve_dense_chat_spec_policy(
+        /*is_muse=*/true, msgs, tools, axd::server::ToolChoiceMode::None, "", "",
+        /*explicit_thinking=*/false, /*requested_enable_thinking=*/false, "auto",
+        /*temperature=*/0.0f, /*default_spec_window=*/16, /*default_relax_r=*/0.25f, /*default_relax_r_prose=*/0.10f,
+        tools_active, forced_tool, enable_thinking, grammar_schema, constrained_tool_grammar,
+        spec_window, relax_r, relax_r_prose, greedy_needs_full_logits);
+    AXD_EXPECT(!tools_active && !forced_tool && grammar_schema.empty() && !constrained_tool_grammar &&
+                   spec_window == 16 && std::fabs(relax_r - 0.25f) < 1e-6f && !greedy_needs_full_logits,
+               "Issue #9: tool_choice=none disables tools and keeps full DFlash-2 spec_window=16 + relax_r");
+
+    const std::string rf_schema = R"({"type":"object","properties":{"ans":{"type":"integer"}},"required":["ans"]})";
+    axd::server::resolve_dense_chat_spec_policy(
+        /*is_muse=*/true, msgs, tools, axd::server::ToolChoiceMode::None, "", rf_schema,
+        /*explicit_thinking=*/false, /*requested_enable_thinking=*/false, "auto",
+        /*temperature=*/0.0f, /*default_spec_window=*/16, /*default_relax_r=*/0.25f, /*default_relax_r_prose=*/0.10f,
+        tools_active, forced_tool, enable_thinking, grammar_schema, constrained_tool_grammar,
+        spec_window, relax_r, relax_r_prose, greedy_needs_full_logits);
+    AXD_EXPECT(!tools_active && !enable_thinking && grammar_schema == rf_schema && !constrained_tool_grammar &&
+                   spec_window == 16 && relax_r == 0.0f && relax_r_prose == 0.0f && greedy_needs_full_logits,
+               "Issue #9: tool_choice=none + response_format compiles schema with relax_r=0 and grammar-guided spec_window=16");
+  }
+
+  // 4) Forced tool_choice:
+  //    (a) Muse + Named + reasoning_effort="none" (canonical path!) -> enable_thinking=false, constrained grammar compiled,
+  //        relax_r=0, spec_window=16 (grammar-guided DFlash-2!).
+  //    (b) Muse + Named + reasoning_effort="auto" -> enable_thinking=true, unconstrained thinking with full DFlash-2!
+  //    (c) Non-Muse + Required -> enable_thinking=false, constrained union schema compiled, relax_r=0, spec_window=16.
+  {
+    bool tools_active = false, forced_tool = false, enable_thinking = true;
+    bool constrained_tool_grammar = false, greedy_needs_full_logits = false;
+    std::string grammar_schema;
+    int spec_window = 0;
+    float relax_r = -1.0f, relax_r_prose = -1.0f;
+    axd::server::resolve_dense_chat_spec_policy(
+        /*is_muse=*/true, msgs, tools, axd::server::ToolChoiceMode::Named, "get_weather", "",
+        /*explicit_thinking=*/false, /*requested_enable_thinking=*/false, "none",
+        /*temperature=*/0.0f, /*default_spec_window=*/16, /*default_relax_r=*/0.30f, /*default_relax_r_prose=*/0.10f,
+        tools_active, forced_tool, enable_thinking, grammar_schema, constrained_tool_grammar,
+        spec_window, relax_r, relax_r_prose, greedy_needs_full_logits);
+    AXD_EXPECT(tools_active && forced_tool && !enable_thinking && constrained_tool_grammar &&
+                   !grammar_schema.empty() && spec_window == 16 && relax_r == 0.0f &&
+                   relax_r_prose == 0.0f && greedy_needs_full_logits,
+               "Issue #9: Muse Named + reasoning_effort=none compiles constrained tool grammar with relax_r=0 & spec_window=16");
+
+    axd::server::resolve_dense_chat_spec_policy(
+        /*is_muse=*/true, msgs, tools, axd::server::ToolChoiceMode::Named, "get_weather", "",
+        /*explicit_thinking=*/false, /*requested_enable_thinking=*/false, "auto",
+        /*temperature=*/0.0f, /*default_spec_window=*/16, /*default_relax_r=*/0.30f, /*default_relax_r_prose=*/0.10f,
+        tools_active, forced_tool, enable_thinking, grammar_schema, constrained_tool_grammar,
+        spec_window, relax_r, relax_r_prose, greedy_needs_full_logits);
+    AXD_EXPECT(tools_active && forced_tool && enable_thinking && !constrained_tool_grammar &&
+                   grammar_schema.empty() && spec_window == 16 && std::fabs(relax_r - 0.30f) < 1e-6f &&
+                   !greedy_needs_full_logits,
+               "Issue #9: Muse Named + thinking keeps thinking phase unconstrained with full DFlash-2");
+
+    axd::server::resolve_dense_chat_spec_policy(
+        /*is_muse=*/false, msgs, tools, axd::server::ToolChoiceMode::Required, "", "",
+        /*explicit_thinking=*/true, /*requested_enable_thinking=*/true, "",
+        /*temperature=*/0.0f, /*default_spec_window=*/16, /*default_relax_r=*/0.30f, /*default_relax_r_prose=*/0.10f,
+        tools_active, forced_tool, enable_thinking, grammar_schema, constrained_tool_grammar,
+        spec_window, relax_r, relax_r_prose, greedy_needs_full_logits);
+    AXD_EXPECT(tools_active && forced_tool && !enable_thinking && constrained_tool_grammar &&
+                   !grammar_schema.empty() && spec_window == 16 && relax_r == 0.0f && greedy_needs_full_logits,
+               "Issue #9: Non-Muse Required compiles union tool grammar with relax_r=0 & grammar-guided spec_window=16");
+  }
+
+  // 5) Tool `strict` field validation (accepts bool/null/absent; rejects non-boolean)
+  {
+    std::string serr;
+    const auto fn_strict_true = axd::server::JsonValue::parse(R"({"name":"get_weather","strict":true})");
+    const auto fn_strict_false = axd::server::JsonValue::parse(R"({"name":"get_weather","strict":false})");
+    const auto fn_strict_null = axd::server::JsonValue::parse(R"({"name":"get_weather","strict":null})");
+    const auto fn_strict_absent = axd::server::JsonValue::parse(R"({"name":"get_weather"})");
+    const auto fn_strict_bad = axd::server::JsonValue::parse(R"({"name":"get_weather","strict":"yes"})");
+    AXD_EXPECT(axd::server::validate_openai_tool_strict_field(fn_strict_true, serr) &&
+                   axd::server::validate_openai_tool_strict_field(fn_strict_false, serr) &&
+                   axd::server::validate_openai_tool_strict_field(fn_strict_null, serr) &&
+                   axd::server::validate_openai_tool_strict_field(fn_strict_absent, serr),
+               "Issue #9: validate_openai_tool_strict_field accepts bool, null, and absent");
+    AXD_EXPECT(!axd::server::validate_openai_tool_strict_field(fn_strict_bad, serr) && !serr.empty(),
+               "Issue #9: validate_openai_tool_strict_field rejects non-boolean strict value");
+  }
+
+  // 6) Multi-token speculative batch transition (BodySelf -> BodyTool -> second BodyTool) + BodyTool schema enforcement
+  {
+    axd::tok::VocabConfig vc;
+    vc.model = "gpt2";
+    vc.tokens = {
+        "<|eot|>", "<|start|>", "<|eom|>", "<|message|>",
+        "assistant", " to=self", " to=get_weather", " to=get_time",
+        "Checking weather...",
+        "<atem:function_calls>", "<atem:invoke name=\"get_weather\">",
+        "<atem:parameter name=\"city\">Seoul</atem:parameter>", "</atem:invoke>", "</atem:function_calls>",
+        "<atem:invoke name=\"get_time\">", "<atem:parameter name=\"tz\">UTC</atem:parameter>",
+        "{", "\"city\"", ":", "\"Seoul\"", ",", "\"days\"", "3", "}", "\"bad\""
+    };
+    vc.types.assign(vc.tokens.size(), 1);
+    vc.types[0] = 3; vc.types[1] = 3; vc.types[2] = 3; vc.types[3] = 3;
+    vc.bos_id = -1;
+    vc.eos_id = 0;
+    vc.add_bos = false;
+    axd::tok::Tokenizer tok(vc);
+
+    // Simulate one multi-token DFlash-2 accepted round crossing Header -> BodySelf -> BodyTool #1 -> BodyTool #2
+    // under parallel_tool_calls=false: callback MUST halt immediately at tool #1 completion!
+    axd::server::MuseOutputStreamParser parser(
+        tok, /*start=*/1, /*eom=*/2, /*msg=*/3, axd::server::MuseInitialChannel::Header, "",
+        tools, /*tools_enabled=*/true, axd::server::ToolChoiceMode::Auto, "", /*parallel_tool_calls=*/false);
+    const std::vector<int32_t> spec_round = {
+        5, 3, 8,                       // to=self<|message|>Checking weather...
+        2, 1, 4, 6, 3,                 // <|eom|><|start|>assistant to=get_weather<|message|>
+        9, 10, 11, 12, 13, 2,          // <atem:function_calls>...get_weather...</atem:function_calls><|eom|>
+        1, 4, 7, 3, 9, 14, 15, 12, 13  // trailing speculative lookahead for get_time (MUST NOT emit!)
+    };
+    std::string reasoning, content;
+    std::vector<axd::server::ToolCall> emitted_tcs;
+    size_t halted_idx = spec_round.size();
+    for (size_t k = 0; k < spec_round.size(); ++k) {
+      axd::server::MuseParsedChunk ch;
+      parser.push_token(spec_round[k], ch);
+      reasoning += ch.reasoning_delta;
+      content += ch.content_delta;
+      emitted_tcs.insert(emitted_tcs.end(), ch.tool_calls.begin(), ch.tool_calls.end());
+      if (!emitted_tcs.empty()) {
+        halted_idx = k;
+        break;  // mirrors OpenAIServer on_token returning false under parallel_tool_calls=false
+      }
+    }
+    AXD_EXPECT(halted_idx == 13 && emitted_tcs.size() == 1 && emitted_tcs[0].name == "get_weather" &&
+                   reasoning == "Checking weather..." && content.empty(),
+               "Issue #9: Multi-token speculative round transitioning BodySelf->BodyTool emits exact tool #1 and halts before speculative tool #2");
+
+    // Forced Named JSON BodyTool grammar enforcement: first JSON argument token and every subsequent token
+    // MUST obey the compiled tool parameters schema (invalid type token rejected, valid chain accepted).
+    const std::string forced_schema =
+        axd::server::build_constrained_tool_schema(tools, axd::server::ToolChoiceMode::Named, "get_weather");
+    auto trie = axd::spec::VocabByteTrie::build(tok);
+    axd::spec::JsonSchemaGrammar tool_gram(forced_schema, trie, {0});
+    auto gs = tool_gram.start_state();
+    AXD_EXPECT(!tool_gram.is_token_allowed(gs, 9) && tool_gram.is_token_allowed(gs, 16),
+               "Issue #9: Active BodyTool JsonSchemaGrammar rejects non-JSON `<atem:function_calls>` and requires `{` at token 0");
+    // Advance valid prefix: {"city":"Seoul","days":
+    for (int32_t tid : {16, 17, 18, 19, 20, 21, 18}) {
+      AXD_EXPECT(tool_gram.is_token_allowed(gs, tid), "Issue #9: Active BodyTool grammar allows valid schema prefix token");
+      gs = tool_gram.advance(gs, tid);
+    }
+    AXD_EXPECT(!tool_gram.is_token_allowed(gs, 24) && tool_gram.is_token_allowed(gs, 22),
+               "Issue #9: Active BodyTool grammar rejects string `\"bad\"` for integer `days` and allows `3`");
+    gs = tool_gram.advance(gs, 22);
+    gs = tool_gram.advance(gs, 23);
+    AXD_EXPECT(tool_gram.can_end(gs) && tool_gram.is_token_allowed(gs, 0),
+               "Issue #9: Active BodyTool grammar completes cleanly on `}` and allows `<|eot|>`");
+  }
+
+  // 7) [REQ #...] diagnostic spec tag formatting matrix
+  {
+    using axd::server::format_req_spec_diagnostic;
+    // Normal DFlash without tools/grammar -> empty suffix (zero noise for existing parsers)
+    AXD_EXPECT(format_req_spec_diagnostic(16, 64, true, 2, false, 2, true, false, false, false, false).empty(),
+               "Issue #9 diag: normal DFlash request produces empty spec suffix");
+    // Issue #9 repro: DFlash + max_slots=2 + tools_active + tool_choice=auto -> spec=on(tools)
+    AXD_EXPECT(format_req_spec_diagnostic(16, 64, true, 2, false, 2, true, false, false, false, true) == " | spec=on(tools)",
+               "Issue #9 diag: DFlash + tools_active logs spec=on(tools)");
+    // DFlash + constrained tool grammar / response_format grammar / logprobs
+    AXD_EXPECT(format_req_spec_diagnostic(16, 64, true, 2, false, 2, true, false, true, true, true) == " | spec=on(tool_grammar)",
+               "Issue #9 diag: DFlash + forced tool grammar logs spec=on(tool_grammar)");
+    AXD_EXPECT(format_req_spec_diagnostic(16, 64, true, 2, false, 2, true, false, true, false, false) == " | spec=on(grammar)",
+               "Issue #9 diag: DFlash + response_format grammar logs spec=on(grammar)");
+    AXD_EXPECT(format_req_spec_diagnostic(16, 64, true, 2, false, 2, true, true, false, false, false) == " | spec=on(logprobs)",
+               "Issue #9 diag: DFlash + logprobs logs spec=on(logprobs)");
+    // Skip reasons
+    AXD_EXPECT(format_req_spec_diagnostic(1, 64, true, 2, false, 2, true, false, false, false, true) == " | spec=off(window=1)",
+               "Issue #9 diag: window=1 logs spec=off(window=1)");
+    AXD_EXPECT(format_req_spec_diagnostic(16, 1, true, 2, false, 2, true, false, false, false, true) == " | spec=off(max_tokens=1)",
+               "Issue #9 diag: max_tokens=1 logs spec=off(max_tokens=1)");
+    AXD_EXPECT(format_req_spec_diagnostic(16, 64, true, 1, false, 2, true, false, false, false, true) == " | spec=off(dflash_slots<max_slots)",
+               "Issue #9 diag: dflash_slots<max_slots logs spec=off(dflash_slots<max_slots)");
+    AXD_EXPECT(format_req_spec_diagnostic(16, 64, false, 0, true, 1, false, true, false, false, false) == " | spec=off(logprobs)",
+               "Issue #9 diag: companion-only + logprobs logs spec=off(logprobs)");
+    AXD_EXPECT(format_req_spec_diagnostic(16, 64, false, 0, true, 1, true, false, false, false, false) == " | spec=off(paged_kv_no_dflash)",
+               "Issue #9 diag: companion-only + paged_kv logs spec=off(paged_kv_no_dflash)");
+    AXD_EXPECT(format_req_spec_diagnostic(16, 64, false, 0, true, 2, false, false, false, false, false) == " | spec=off(batched_no_dflash)",
+               "Issue #9 diag: companion-only + max_slots>1 logs spec=off(batched_no_dflash)");
+    AXD_EXPECT(format_req_spec_diagnostic(16, 64, false, 0, false, 1, false, true, false, false, false) == " | spec=off(logprobs)",
+               "Issue #9 diag: suffix-only + logprobs logs spec=off(logprobs)");
+    AXD_EXPECT(format_req_spec_diagnostic(16, 64, false, 0, false, 2, true, false, false, false, false) == " | spec=off(no_drafter)",
+               "Issue #9 diag: no drafter in batched mode logs spec=off(no_drafter)");
+    AXD_EXPECT(format_req_spec_diagnostic(16, 64, false, 0, false, 1, false, false, false, false, true) == " | spec=on(suffix,tools)",
+               "Issue #9 diag: solo suffix + tools_active logs spec=on(suffix,tools)");
+  }
+
+  std::printf(" [PASS] Issue #9 Tool-Calling DFlash-2 Policy, Multi-Token BodyTool Transition & Spec Diagnostics\n");
+}
+
 }  // namespace
 
 int main() {
@@ -3566,9 +4280,12 @@ int main() {
     test_universal_rope_templates_and_think_parser();
     test_v070_commercial_features();
     test_v040_usability_suite();
+    test_engram_adapter_vxeg_and_tree_gather();
+    test_issue9_tools_spec_policy_and_diagnostics();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();
+    test_v083_ddtree_pairwise_and_temp_unbiasedness();
 #endif
   } catch (const std::exception& e) {
     std::fprintf(stderr, "[EXCEPTION] %s\n", e.what());

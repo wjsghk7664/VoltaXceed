@@ -148,6 +148,7 @@ __global__ void __launch_bounds__(256, 4) pf_imma_cast_x_f16_kernel(
 //      with exact 2B/4B boundary fallback for the first/last matrix edge.
 //    - X staging: 1 cp.async.cg.16B_pred per thread into XOR-swizzled sm_x, loaded via ldmatrix.m8n8.x4 (4 ops/step).
 // =================================================================================================
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ float fast_f16_to_f32(uint16_t u) {
   return __half2float(__ushort_as_half(u));
 }
@@ -155,14 +156,11 @@ __device__ __forceinline__ float fast_f16_to_f32(uint16_t u) {
 // Bit-exact int32 -> float conversion for |d| <= 2^22 - 1 (exact for any 32-element s8*s8 dot product, |d| <= 516,128).
 // Replaces slow XU-pipe I2FP.F32.S32 (4 lanes/subp/clk on sm_86) with 1 ALU IADD3 + 1 FP32 FADD (32 lanes/subp/clk).
 __device__ __forceinline__ float fast_i2f_s32_exact22(int32_t d) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   uint32_t ub;
   asm("add.u32 %0, %1, 0x4B400000;" : "=r"(ub) : "r"(static_cast<uint32_t>(d)));
   return __fsub_rn(__uint_as_float(ub), 12582912.0f);
-#else
-  return static_cast<float>(d);
-#endif
 }
+#endif
 
 // 2D L2-swizzled CTA tile coordinates: sweeps N within groups of GROUP_M M-tiles so W stays L2-resident across N.
 template <int GROUP_M>
@@ -177,6 +175,7 @@ __device__ __forceinline__ void swizzle_cta_mn(int num_m, int num_n, int& bm, in
   bn = rem / m_in_grp;
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ float smem_q8_d(const uint32_t* sm_row, int byte_off) {
   const int bw = byte_off >> 2;
   const uint32_t w0 = sm_row[bw];
@@ -211,6 +210,7 @@ __device__ __forceinline__ void stage_q8_row_safe_2blks(
     vx::gpu::cp_async_ca_4B(dst + i, s4 + i);
   }
 }
+#endif
 
 __global__ void __launch_bounds__(256, 2) pf_q8_imma_128x64_sm86_kernel(
     const uint8_t* __restrict__ w, int64_t row_bytes,
@@ -2409,86 +2409,50 @@ __global__ void __launch_bounds__(128, 3) pf_bf16_f16_tc_64x64_sm86_kernel(
 //     - Uses BF16 SMEM rotation buffer in Pass 1 -> ZERO FP16 underflow/overflow at arbitrary scales.
 //     - 100% coalesced uint32/uint16 SMEM staging for Q8_0 (4 blocks = 136 B per 128-element FWHT).
 // =================================================================================================
-__device__ __forceinline__ unsigned sm86_smem_u32(const void* p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ unsigned sm86_smem_u32(const void* p) {
   return static_cast<unsigned>(__cvta_generic_to_shared(p));
-#else
-  (void)p;
-  return 0u;
-#endif
 }
 
 __device__ __forceinline__ void sm86_ldsm4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned a) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
-#else
-  r0 = r1 = r2 = r3 = 0u; (void)a;
-#endif
 }
 
 __device__ __forceinline__ void sm86_ldsm2(unsigned& r0, unsigned& r1, unsigned a) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
                : "=r"(r0), "=r"(r1) : "r"(a));
-#else
-  r0 = r1 = 0u; (void)a;
-#endif
 }
 
 __device__ __forceinline__ void sm86_mma_s8_acc(int& c0, int& c1, int& c2, int& c3,
                                                 unsigned a0, unsigned a1, unsigned a2, unsigned a3,
                                                 unsigned b0, unsigned b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
       "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
       : "+r"(c0), "+r"(c1), "+r"(c2), "+r"(c3)
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-#else
-  (void)c0; (void)c1; (void)c2; (void)c3; (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
-#endif
 }
 
 __device__ __forceinline__ void sm86_mb_init(unsigned long long* b, unsigned n) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" :: "r"(sm86_smem_u32(b)), "r"(n) : "memory");
-#else
-  (void)b; (void)n;
-#endif
 }
 
 __device__ __forceinline__ void sm86_mb_wait(unsigned long long* b, unsigned phase) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("{\n.reg .pred d;\nw_%=:\nmbarrier.test_wait.parity.shared::cta.b64 d, [%0], %1;\n@!d bra w_%=;\n}\n"
                :: "r"(sm86_smem_u32(b)), "r"(phase) : "memory");
-#else
-  (void)b; (void)phase;
-#endif
 }
 
 __device__ __forceinline__ void sm86_mb_arrive(unsigned long long* b) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(sm86_smem_u32(b)) : "memory");
-#else
-  (void)b;
-#endif
 }
 
 __device__ __forceinline__ void sm86_cp_mb_arrive(unsigned long long* b) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" :: "r"(sm86_smem_u32(b)) : "memory");
-#else
-  (void)b;
-#endif
 }
 
 __device__ __forceinline__ void sm86_cp16cg_pred(void* dst, const void* src, bool ok) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
                :: "r"(sm86_smem_u32(dst)), "l"(src), "r"(ok ? 16 : 0) : "memory");
-#else
-  (void)dst; (void)src; (void)ok;
-#endif
 }
 
 // Fast in-register warp-32 orthogonal FWHT-128 with deterministic per-block sign pattern.
@@ -2526,6 +2490,7 @@ __device__ __forceinline__ void sm86_fwht128_sign_reg(
 __device__ __forceinline__ int8_t sm86_f_to_i8(float v) {
   return static_cast<int8_t>(max(-127, min(127, __float2int_rn(v))));
 }
+#endif
 
 // Coalesced Q8_0 [M, K] -> FWHT-128 Per-Row INT8 [M, K] + float scale [M].
 // Uses coalesced uint32 (or uint16 fallback) SMEM staging for 4 Q8_0 blocks (136 B) and BF16 SMEM

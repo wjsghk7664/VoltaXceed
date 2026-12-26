@@ -2,6 +2,9 @@
 #include "arch/rank_route.h"
 #include "core/env_registry.h"
 #include "core/parse_util.h"
+#include "mistral5/mistral5_env.h"
+#include "mistral5/mistral5_spec_plan.h"
+#include "mistral5/vtq_mod/mistral5_pp_plan.h"
 #include "serve/anthropic.h"
 #include "serve/backend.h"
 #include "serve/bundle_discovery.h"
@@ -554,6 +557,44 @@ void test_streaming_tool_calls_json_fallback_and_gbnf() {
   const json mf_j = json::parse(mf_res.reply.body);
   check(mf_j["choices"][0]["message"]["content"] == "Recovered text", "content after malformed parameter preserved");
 
+  // 7) P1-8 regression: truncated DSML <invoke>/<parameter> (e.g. max_tokens cut) must NOT fabricate tool_calls
+  const std::string dsml_trunc =
+      "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "calls>"
+      "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "invoke name=\"write_file\">"
+      "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "parameter name=\"path\" string=\"true\">app.ts";
+  auto dsml_trunc_toks = tok.encode(dsml_trunc, true);
+  dsml_trunc_toks.push_back(tok.data().eos);
+  backend.set_script(dsml_trunc_toks);
+  auto dt_res = api.chat(nonstream_req.dump());
+  check(dt_res.reply.status == 200, "truncated DSML status 200");
+  const json dt_j = json::parse(dt_res.reply.body);
+  check(!dt_j["choices"][0]["message"].contains("tool_calls") ||
+            dt_j["choices"][0]["message"]["tool_calls"].empty(),
+        "truncated DSML does not fabricate completed tool_calls");
+  check(dt_j["choices"][0]["message"]["content"].is_string() &&
+            dt_j["choices"][0]["message"]["content"].get<std::string>().find("app.ts") != std::string::npos,
+        "truncated DSML raw text preserved in content");
+
+  const std::string dsml_ok =
+      "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "calls>"
+      "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "invoke name=\"write_file\">"
+      "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "parameter name=\"path\" string=\"true\">app.ts"
+      "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "parameter>"
+      "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "invoke>"
+      "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "calls>";
+  auto dsml_ok_toks = tok.encode(dsml_ok, true);
+  dsml_ok_toks.push_back(tok.data().eos);
+  backend.set_script(dsml_ok_toks);
+  auto dok_res = api.chat(nonstream_req.dump());
+  check(dok_res.reply.status == 200, "complete DSML status 200");
+  const json dok_j = json::parse(dok_res.reply.body);
+  check(dok_j["choices"][0]["finish_reason"] == "tool_calls" &&
+            dok_j["choices"][0]["message"]["tool_calls"].size() == 1 &&
+            dok_j["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "write_file",
+        "complete DSML parsed into tool_calls");
+  const json dok_args = json::parse(dok_j["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"].get<std::string>());
+  check(dok_args["path"] == "app.ts", "complete DSML parameter value preserved");
+
   sched.stop();
 }
 
@@ -892,6 +933,48 @@ void test_parse_util_and_env_registry() {
   }
   check(seen.size() == vx::kPublicEnvVars.size() && seen.size() >= 45, "env registry populated");
   check(api_key_secret, "VX_API_KEY must be marked secret for redaction");
+
+  // Validate VoltaXceed v0.4.5 Mistral 5 Multi-Stage PP VX_M5_PP_* public env var entries & parsers
+  {
+    using namespace vx::mistral5;
+    int pp_checked = 0;
+    for (const auto& ev : vx::kPublicEnvVars) {
+      const std::string def_s(ev.default_val);
+      if (ev.name == "VX_M5_PP_PEER") {
+        std::string host;
+        uint16_t port = 0;
+        check(def_s.empty() && !parse_m5_pp_peer_spec(def_s, &host, &port),
+              "VX_M5_PP_PEER default is empty (disabled)");
+        check(parse_m5_pp_peer_spec("10.254.42.2:19810", &host, &port) &&
+                  host == "10.254.42.2" && port == 19810u,
+              "VX_M5_PP_PEER host:port parses cleanly");
+        ++pp_checked;
+      } else if (ev.name == "VX_M5_PP" || ev.name == "VX_M5_PP_FP32") {
+        const M5TriState ts = parse_m5_tristate_env(ev.name, def_s.c_str());
+        check(ts == M5TriState::Off, "VX_M5_PP / VX_M5_PP_FP32 default parses as Off");
+        ++pp_checked;
+      } else if (ev.name == "VX_M5_PP_MB") {
+        const auto v = parse_m5_auto_positive_int_env(ev.name, def_s.c_str());
+        check(v.has_value() && *v == 512, "VX_M5_PP_MB default parses as 512");
+        ++pp_checked;
+      } else if (ev.name == "VX_M5_PP_STAGES" || ev.name == "VX_M5_PP_REMOTE_STAGES") {
+        std::vector<std::vector<int>> stg;
+        check(def_s.empty() && !parse_m5_pp_stages_spec(def_s, stg),
+              "VX_M5_PP_*STAGES default is empty (auto)");
+        check(parse_m5_pp_stages_spec("0,5|1,2,3,4", stg) && stg.size() == 2,
+              "VX_M5_PP_*STAGES sample parses cleanly");
+        ++pp_checked;
+      } else if (ev.name == "VX_M5_PP_CUTS") {
+        std::vector<int> cuts;
+        check(def_s.empty() && !parse_m5_pp_cuts_spec(def_s, cuts),
+              "VX_M5_PP_CUTS default is empty (DP)");
+        check(parse_m5_pp_cuts_spec("8,24,32", cuts) && cuts.size() == 3,
+              "VX_M5_PP_CUTS sample parses cleanly");
+        ++pp_checked;
+      }
+    }
+    check(pp_checked == 7, "all 7 v0.4.5 public VX_M5_PP_* env vars registered and parsed");
+  }
 }
 
 void test_grammar_fast_helpers_exact_parity() {
@@ -2413,13 +2496,17 @@ void test_pr48_p1_15_anthropic_stream_input_and_cache_tokens() {
   }
 
   {
+    // P0-3: Streaming over-context MUST return synchronous HTTP 400 invalid_request_error
+    // BEFORE opening an SSE stream (never HTTP 200 SSE)!
     json req_huge = base_req;
     req_huge["stream"] = true;
     req_huge["messages"] = json::array({json{{"role", "user"}, {"content", std::string(1024, 'a')}}});
-    json ms, md;
-    bool saw_err = false;
-    run_stream(req_huge, ms, md, saw_err);
-    check(saw_err && ms.is_null(), "P1-15: admission error emits error event without spurious message_start");
+    auto ar_huge = vx::serve::anthropic_messages(api, req_huge.dump(), "qwen4-35b-a3b");
+    check(ar_huge.stream == nullptr && ar_huge.reply.status == 400,
+          "P1-15: streaming over-context returns HTTP 400 before SSE headers");
+    const json eh = json::parse(ar_huge.reply.body);
+    check(eh["type"] == "error" && eh["error"]["type"] == "invalid_request_error",
+          "P1-15: streaming over-context returns Anthropic invalid_request_error envelope");
   }
 
   sched.stop();
@@ -4097,7 +4184,7 @@ void test_mistral5_tekken_and_serve_protocol() {
             {"stop", json::array({"}"})},
             {"temperature", 0},
         }.dump());
-        check(res_stop.reply.status == 400, "mistral5 strict tool_choice + stop sequence rejected with 400");
+        check(res_stop.reply.status == 200, "P1-8: mistral5 strict tool_choice + stop sequence accepted cleanly (no hard 400)");
       }
 
       // Multi-token plain ASCII "[TOOL_CALLS]..." (WITHOUT single control token ID) must NOT be parsed as tool_calls
@@ -4369,8 +4456,8 @@ void test_mistral5_tekken_and_serve_protocol() {
             {"temperature", 0},
             {"enable_thinking", false},
         }.dump());
-        check(res_a.reply.status == 400,
-              "selecting strict function A with stop sequence is still rejected with 400");
+        check(res_a.reply.status == 200,
+              "P1-8: selecting strict function A with stop sequence accepted cleanly (no hard 400)");
       }
 
       // Prefilled [THINK] + strict tool_choice="required": multi-token ASCII "[/THINK][TOOL_CALLS]..." must NOT exit reasoning
@@ -7158,14 +7245,19 @@ void test_v040_usability_suite() {
     check(r_un501 && r_un501->status == 501,
           "P1-6(serve): POST /v1/models/unload returns 501 when swap_fn is absent");
 
-    // P1-8: unknown model on /v1/responses (non-stream + stream) -> 404 without unloading active model
-    auto r_unk1 = cli.Post("/v1/responses", R"({"model":"wrong-model","input":"hi"})", "application/json");
-    auto r_unk2 = cli.Post("/v1/responses", R"({"model":"wrong-model","input":"hi","stream":true})", "application/json");
-    check(r_unk1 && r_unk1->status == 404 && r_unk2 && r_unk2->status == 404,
-          "P1-8(serve): /v1/responses rejects unknown model with 404 (stream & non-stream)");
+    // P1-4: single-model mode /v1/responses accepts any model alias string (matching /v1/chat/completions)
+    // and records the actual runtime model_id; Router Mode (non-empty catalog) rejects unknown models with 404.
+    auto tok_alias = tok.encode("AliasOK", true);
+    tok_alias.push_back(tok.data().eos);
+    backend.set_script(tok_alias);
+    auto r_alias1 = cli.Post("/v1/responses", R"({"model":"codex-default-alias","input":"hi","temperature":0})", "application/json");
+    auto r_alias2 = cli.Post("/v1/responses", R"({"model":"codex-default-alias","input":"hi","temperature":0,"stream":true})", "application/json");
+    check(r_alias1 && r_alias1->status == 200 && json::parse(r_alias1->body)["model"] == "actual-runtime-model" &&
+              r_alias2 && r_alias2->status == 200,
+          "P1-4(serve): /v1/responses accepts single-model alias and reports actual runtime model_id");
     auto r_ok_health = cli.Get("/health");
     check(r_ok_health && r_ok_health->status == 200,
-          "P1-8(serve): live model remains healthy after unknown /v1/responses model request");
+          "P1-4(serve): live model remains healthy after aliased /v1/responses request");
 
     // P1-8: omitted model returns actual runtime model_id in non-stream and stream
     auto tok_hi = tok.encode("Hello", true);
@@ -7659,6 +7751,22 @@ void test_v100_wave2_serve_convergence() {
     check(found[0].model_id != found[1].model_id, "bundle_discovery: colliding IDs across roots are deterministically disambiguated");
     std::filesystem::remove_all(root, ec);
   }
+  // 5. VoltaXceed v0.4.5 Mistral 5 C=8 / 32-row fused MTP wave planner
+  {
+    using namespace vx::mistral5;
+    check(resolve_m5_fused_wave_depth({3, 3, 3, 3}, 16) == 3, "resolve_m5_fused_wave_depth accepts 4x d=3 (16 rows)");
+    check(resolve_m5_fused_wave_depth({3, 3, 3, 3, 3}, 16) == 0, "resolve_m5_fused_wave_depth rejects 5x d=3 (20 rows)");
+    check(resolve_m5_fused_wave_depth({3, 3, 3, 3, 3, 3, 3, 3}, 32) == 3,
+          "resolve_m5_fused_wave_depth accepts 8x d=3 (32 rows)");
+    check(resolve_m5_fused_wave_depth({3, 2, 3}, 16) == 0, "resolve_m5_fused_wave_depth rejects non-uniform depths");
+    check(resolve_m5_fused_wave_depth({0, 0}, 16) == 0, "resolve_m5_fused_wave_depth rejects zero depth");
+    const std::vector<int> slots8 = {0, 1, 2, 3, 4, 5, 6, 7};
+    const std::vector<int> pos8(8, 100);
+    const std::vector<uint8_t> act8(8, 1u);
+    const auto p8 = plan_m5_fused_verify_batch(slots8, pos8, act8, 3, 0, 32, 8, 8, 640, 10, 128, 8192, 2048, false);
+    check(p8.eligible && p8.batch_size == 8 && p8.total_rows == 32,
+          "plan_m5_fused_verify_batch supports C=8 (32 rows) in v0.4.5");
+  }
 }
 
 void test_v100_audit_moe_serve_regressions() {
@@ -7755,6 +7863,97 @@ void test_v100_audit_moe_serve_regressions() {
           "think_tracker: '<t\\n<thi' rescans at newline boundary");
     check(tt.feed_content_check_open_think("nk>", open_allowed, true),
           "think_tracker: newline-preceded '<think>' enters reasoning");
+  }
+
+  // 4. R3-4: Router Mode atomic model-ID verification + inflight lease under concurrent A/B requests
+  {
+    const std::string kSimpleTmpl = "{% for m in messages %}{{ m.content }}{% endfor %}";
+    const auto vd = make_test_vocab(kSimpleTmpl);
+    vx::serve::Tokenizer tok(vd);
+    vx::serve::ChatTemplate tmpl(kSimpleTmpl, "", "<|im_end|>");
+    vx::serve::MockConfig mc;
+    mc.n_vocab = tok.n_vocab();
+    mc.eos = {vd.eos};
+    mc.max_slots = 4;
+    mc.max_context = 256;
+    mc.max_rows = 4;
+    auto be_a = vx::serve::make_mock_backend(mc);
+    auto be_b = vx::serve::make_mock_backend(mc);
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    vx::serve::Scheduler sched_a(*be_a, sc);
+    vx::serve::Scheduler sched_b(*be_b, sc);
+    vx::serve::ApiConfig ac_a;
+    ac_a.model_id = "router-model-a";
+    ac_a.temperature = 0.0f;
+    vx::serve::ApiConfig ac_b;
+    ac_b.model_id = "router-model-b";
+    ac_b.temperature = 0.0f;
+    vx::serve::Api api_a(sched_a, tok, &tmpl, nullptr, ac_a);
+    vx::serve::Api api_b(sched_b, tok, &tmpl, nullptr, ac_b);
+
+    vx::serve::HttpConfig hc;
+    hc.host = "127.0.0.1";
+    hc.port = 0;
+    hc.threads = 8;
+    vx::serve::HttpServer svr(&api_a, hc);
+    vx::serve::HttpModelEntry e_a;
+    e_a.id = "router-model-a";
+    vx::serve::HttpModelEntry e_b;
+    e_b.id = "router-model-b";
+    svr.set_model_catalog({e_a, e_b});
+    svr.set_swap_handler([&](const std::string& body,
+                             const std::function<void(vx::serve::Api*)>& publish) -> vx::serve::HttpReply {
+      const json j = json::parse(body);
+      const std::string want = j.value("model", "");
+      if (want != "router-model-a" && want != "router-model-b") {
+        return {404, "application/json", R"({"error":{"message":"not found","type":"invalid_request_error"}})"};
+      }
+      publish(nullptr);
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      publish(want == "router-model-a" ? &api_a : &api_b);
+      return {200, "application/json", json{{"ok", true}, {"model", want}}.dump()};
+    });
+    svr.start();
+
+    std::atomic<int> mismatches{0};
+    std::atomic<int> bad_status{0};
+    auto worker = [&](const std::string& target_model) {
+      httplib::Client cli("127.0.0.1", svr.port());
+      cli.set_read_timeout(15, 0);
+      const std::string payload = json{
+          {"model", target_model},
+          {"messages", json::array({json{{"role", "user"}, {"content", "hi"}}})},
+          {"max_tokens", 2},
+          {"stream", false},
+      }.dump();
+      for (int i = 0; i < 8; ++i) {
+        auto r = cli.Post("/v1/chat/completions", payload, "application/json");
+        if (!r || r->status != 200) {
+          ++bad_status;
+          continue;
+        }
+        const json rj = json::parse(r->body);
+        if (rj.value("model", "") != target_model) ++mismatches;
+      }
+    };
+    std::thread ta(worker, "router-model-a");
+    std::thread tb(worker, "router-model-b");
+    ta.join();
+    tb.join();
+    check(bad_status.load() == 0, "router atomic lease: concurrent A/B requests all succeed with HTTP 200");
+    check(mismatches.load() == 0, "router atomic lease: every concurrent A/B response matches requested model_id");
+
+    httplib::Client cli("127.0.0.1", svr.port());
+    auto r404 = cli.Post("/v1/chat/completions",
+                         R"({"model":"router-unknown","messages":[{"role":"user","content":"hi"}],"stream":false})",
+                         "application/json");
+    check(r404 && r404->status == 404, "router atomic lease: unknown model returns 404 without unloading active model");
+
+    svr.stop();
+    sched_a.stop();
+    sched_b.stop();
   }
 }
 

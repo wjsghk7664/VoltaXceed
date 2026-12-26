@@ -417,14 +417,15 @@ fitq_hc3_gulop_imma16832_kernel(const unsigned long long* __restrict__ grp_ptr, 
                                 const int* __restrict__ n_groups_ptr, const int* __restrict__ ent_tok,
                                 const FitqAct128* __restrict__ xq, int64_t up_off, int64_t gu_row,
                                 int n_ff, int n_embd, float* __restrict__ gate_out, float* __restrict__ up_out) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   using Tr = quant::fitq::Traits<FTYPE>;
   constexpr int BB = Tr::kBlockBytes;
   constexpr int W_STRIDE = ((BB + 7) / 4) | 1;  // odd stride eliminates SMEM bank conflicts across 16 rows
   constexpr int GRP_NC_MAX = 16;
+  constexpr int kStages = (__CUDA_ARCH__ >= 800) ? 2 : 1;
 
-  __shared__ uint32_t sm_w[2][4][16][W_STRIDE];
-  __shared__ uint8_t sm_odd[2][4][16];
+  __shared__ uint32_t sm_w[kStages][4][16][W_STRIDE];
+  __shared__ uint8_t sm_odd[kStages][4][16];
   __shared__ __align__(16) uint32_t sm_q[4][128];
 
   const int n_groups = *n_groups_ptr;
@@ -477,11 +478,14 @@ fitq_hc3_gulop_imma16832_kernel(const unsigned long long* __restrict__ grp_ptr, 
           vx::gpu::cp_async_commit();
         };
 
+#if __CUDA_ARCH__ >= 800
         stage_blk(0, 0);
+#endif
 
         float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         for (int b = 0; b < nb; ++b) {
+#if __CUDA_ARCH__ >= 800
           const int cur = b & 1;
           if (b + 1 < nb) {
             stage_blk(b + 1, cur ^ 1);
@@ -489,6 +493,10 @@ fitq_hc3_gulop_imma16832_kernel(const unsigned long long* __restrict__ grp_ptr, 
           } else {
             vx::gpu::cp_async_wait<0>();
           }
+#else
+          constexpr int cur = 0;
+          stage_blk(b, 0);
+#endif
           __syncwarp();
 
           const FitqAct128* ax_g0 = xq_col0 + b;
@@ -592,14 +600,15 @@ fitq_hc3_exp_down_imma16832_kernel(const unsigned long long* __restrict__ grp_pt
                                    const int* __restrict__ n_groups_ptr, const int* __restrict__ ent_dst,
                                    const FitqAct128* __restrict__ hq, int64_t down_off, int64_t d_row,
                                    int n_ff, int n_embd, float* __restrict__ dbuf) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   using Tr = quant::fitq::Traits<FTYPE>;
   constexpr int BB = Tr::kBlockBytes;
   constexpr int W_STRIDE = ((BB + 7) / 4) | 1;
   constexpr int GRP_NC_MAX = 16;
+  constexpr int kStages = (__CUDA_ARCH__ >= 800) ? 2 : 1;
 
-  __shared__ uint32_t sm_w[2][4][16][W_STRIDE];
-  __shared__ uint8_t sm_odd[2][4][16];
+  __shared__ uint32_t sm_w[kStages][4][16][W_STRIDE];
+  __shared__ uint8_t sm_odd[kStages][4][16];
   __shared__ __align__(16) uint32_t sm_q[4][128];
 
   const int ng = *n_groups_ptr;
@@ -643,11 +652,14 @@ fitq_hc3_exp_down_imma16832_kernel(const unsigned long long* __restrict__ grp_pt
         vx::gpu::cp_async_commit();
       };
 
+#if __CUDA_ARCH__ >= 800
       stage_blk(0, 0);
+#endif
 
       float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
       float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
       for (int b = 0; b < nb; ++b) {
+#if __CUDA_ARCH__ >= 800
         const int cur = b & 1;
         if (b + 1 < nb) {
           stage_blk(b + 1, cur ^ 1);
@@ -655,6 +667,10 @@ fitq_hc3_exp_down_imma16832_kernel(const unsigned long long* __restrict__ grp_pt
         } else {
           vx::gpu::cp_async_wait<0>();
         }
+#else
+        constexpr int cur = 0;
+        stage_blk(b, 0);
+#endif
         __syncwarp();
 
         const FitqAct128* ah_g0 = hq_col0 + b;
@@ -766,12 +782,13 @@ fitq_hc3_gu_swiglu_ampere_kernel(
     const int* __restrict__ n_groups_ptr, const int* __restrict__ ent_tok,
     const FitqAct128* __restrict__ xq, int64_t up_off, int64_t gu_row,
     int n_ff, int n_embd, float* __restrict__ hbuf_entries) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   using Tr = quant::fitq::Traits<FTYPE>;
   constexpr int BB = Tr::kBlockBytes;
   constexpr int kSmW = (((8 * BB + 32) >> 4) << 2);
+  constexpr int kStages = (__CUDA_ARCH__ >= 800) ? 2 : 1;
 
-  __shared__ alignas(16) uint32_t sm_w[4][2][2][kSmW];
+  __shared__ alignas(16) uint32_t sm_w[4][kStages][2][kSmW];
 
   const int ng = *n_groups_ptr;
   if (static_cast<int>(blockIdx.y) >= ng) return;
@@ -799,16 +816,21 @@ fitq_hc3_gu_swiglu_ampere_kernel(
     if (SINGLE_TOK || nc == 1) {
       const FitqAct128* xq0 = xq + static_cast<int64_t>(ent_tok[ec]) * nb;
       float acc_g = 0.0f, acc_u = 0.0f;
+#if __CUDA_ARCH__ >= 800
       int lg_cur = stage_fitq_cg16_fast(wg, min(8, nb) * BB, lane, sm_w[warp][0][0]);
       int lu_cur = stage_fitq_cg16_fast(wu, min(8, nb) * BB, lane, sm_w[warp][0][1]);
       vx::gpu::cp_async_commit();
+#else
+      int lg_cur = 0, lu_cur = 0;
+#endif
 
 #pragma unroll 1
       for (int ch = 0; ch < nchunks; ++ch) {
-        const int cur = ch & 1;
-        const int nxt = cur ^ 1;
         const int b0 = ch * 8;
         const int rem = min(8, nb - b0);
+#if __CUDA_ARCH__ >= 800
+        const int cur = ch & 1;
+        const int nxt = cur ^ 1;
         int lg_nxt = 0, lu_nxt = 0;
         if (ch + 1 < nchunks) {
           const int bn = b0 + 8;
@@ -820,6 +842,12 @@ fitq_hc3_gu_swiglu_ampere_kernel(
         } else {
           vx::gpu::cp_async_wait<0>();
         }
+#else
+        constexpr int cur = 0;
+        int lg_nxt = 0, lu_nxt = 0;
+        lg_cur = stage_fitq_cg16_fast(wg + static_cast<int64_t>(b0) * BB, rem * BB, lane, sm_w[warp][0][0]);
+        lu_cur = stage_fitq_cg16_fast(wu + static_cast<int64_t>(b0) * BB, rem * BB, lane, sm_w[warp][0][1]);
+#endif
         __syncwarp();
 
 #pragma unroll
@@ -888,16 +916,21 @@ fitq_hc3_gu_swiglu_ampere_kernel(
 #pragma unroll
       for (int c = 0; c < GRP_NC_MAX; ++c) { acc_g[c] = 0.0f; acc_u[c] = 0.0f; }
 
+#if __CUDA_ARCH__ >= 800
       int lg_cur = stage_fitq_cg16_fast(wg, min(8, nb) * BB, lane, sm_w[warp][0][0]);
       int lu_cur = stage_fitq_cg16_fast(wu, min(8, nb) * BB, lane, sm_w[warp][0][1]);
       vx::gpu::cp_async_commit();
+#else
+      int lg_cur = 0, lu_cur = 0;
+#endif
 
 #pragma unroll 1
       for (int ch = 0; ch < nchunks; ++ch) {
-        const int cur = ch & 1;
-        const int nxt = cur ^ 1;
         const int b0 = ch * 8;
         const int rem = min(8, nb - b0);
+#if __CUDA_ARCH__ >= 800
+        const int cur = ch & 1;
+        const int nxt = cur ^ 1;
         int lg_nxt = 0, lu_nxt = 0;
         if (ch + 1 < nchunks) {
           const int bn = b0 + 8;
@@ -909,6 +942,12 @@ fitq_hc3_gu_swiglu_ampere_kernel(
         } else {
           vx::gpu::cp_async_wait<0>();
         }
+#else
+        constexpr int cur = 0;
+        int lg_nxt = 0, lu_nxt = 0;
+        lg_cur = stage_fitq_cg16_fast(wg + static_cast<int64_t>(b0) * BB, rem * BB, lane, sm_w[warp][0][0]);
+        lu_cur = stage_fitq_cg16_fast(wu + static_cast<int64_t>(b0) * BB, rem * BB, lane, sm_w[warp][0][1]);
+#endif
         __syncwarp();
 
 #pragma unroll 1
@@ -1009,12 +1048,13 @@ fitq_hc3_exp_down_fused_ampere_kernel(
     const int* __restrict__ n_groups_ptr, const int* __restrict__ ent_dst,
     const float* __restrict__ hbuf_entries, int64_t down_off, int64_t d_row,
     int n_ff, int n_embd, float* __restrict__ dbuf) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   using Tr = quant::fitq::Traits<FTYPE>;
   constexpr int BB = Tr::kBlockBytes;
   constexpr int kSmW = (((2 * 5 * BB + 31) >> 4) << 2);
+  constexpr int kStages = (__CUDA_ARCH__ >= 800) ? 2 : 1;
 
-  __shared__ alignas(16) uint32_t sm_w[4][2][kSmW];
+  __shared__ alignas(16) uint32_t sm_w[4][kStages][kSmW];
   __shared__ alignas(16) FitqAct128 sm_hq[5];
 
   const int ng = *n_groups_ptr;
@@ -1039,12 +1079,14 @@ fitq_hc3_exp_down_fused_ampere_kernel(
   for (int ec = e0; ec < e1; ++ec) {
     // Issue first 2-row weight cp.async BEFORE FWHT128+INT8 quantization so ~350-cycle HBM fetch hides FWHT128 completely!
     int lead_cur = 0;
+#if __CUDA_ARCH__ >= 800
     if (sr0 > 0) {
       lead_cur = stage_fitq_bytes_cg16(
           wbase + static_cast<int64_t>(o_base) * d_row, sr0 * row_bytes, lane, sm_w[warp][0],
           true, (o_base + sr0) < n_embd);
       vx::gpu::cp_async_commit();
     }
+#endif
 
     const float* hr = hbuf_entries + static_cast<int64_t>(ec) * n_ff;
     for (int b = warp; b < nb; b += 4) {
@@ -1067,6 +1109,7 @@ fitq_hc3_exp_down_fused_ampere_kernel(
         const int og = o_base + gi * 2;
         const int sr_cur = max(0, min(2, n_embd - og));
         if (sr_cur <= 0) break;
+#if __CUDA_ARCH__ >= 800
         const int cur = gi & 1;
         const int nxt = cur ^ 1;
         int lead_nxt = 0;
@@ -1081,6 +1124,13 @@ fitq_hc3_exp_down_fused_ampere_kernel(
         } else {
           vx::gpu::cp_async_wait<0>();
         }
+#else
+        constexpr int cur = 0;
+        int lead_nxt = 0;
+        lead_cur = stage_fitq_bytes_cg16(
+            wbase + static_cast<int64_t>(og) * d_row, sr_cur * row_bytes, lane, sm_w[warp][0],
+            true, (og + sr_cur) < n_embd);
+#endif
         __syncwarp();
         // Hold row r=0 sum in bi==0 (lane 0) and row r=1 sum in bi==1 (lane 8) with zero extra registers,
         // so trailing nb==5 block 4 decodes BOTH r=0 (bi==0) and r=1 (bi==1) in parallel (2x throughput!).
@@ -1187,14 +1237,15 @@ fitq_hc3_exp_down_ampere_v2_kernel(
     int n_ff, int n_embd, float* __restrict__ dbuf,
     const int* __restrict__ ent_tok = nullptr, const float* __restrict__ direct_wts = nullptr,
     float* __restrict__ direct_ybuf = nullptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   static_assert(SLAB_ROWS == 2 || SLAB_ROWS == 4, "SLAB_ROWS must be 2 or 4");
   using Tr = quant::fitq::Traits<FTYPE>;
   constexpr int BB = Tr::kBlockBytes;
   constexpr int kMaxNb = NB4 ? 4 : 5;
   constexpr int kSmW = (((SLAB_ROWS * kMaxNb * BB + 32) >> 4) << 2);
+  constexpr int kStages = (__CUDA_ARCH__ >= 800) ? 2 : 1;
 
-  __shared__ alignas(16) uint32_t sm_w[4][2][kSmW];
+  __shared__ alignas(16) uint32_t sm_w[4][kStages][kSmW];
 
   const int ng = *n_groups_ptr;
   const int nb = NB4 ? 4 : (n_ff >> 7);
@@ -1229,8 +1280,12 @@ fitq_hc3_exp_down_ampere_v2_kernel(
 
     for (int ec = e0; ec < e1; ec += (SINGLE_TOK ? 1 : GRP_NC_MAX)) {
     const int nc = SINGLE_TOK ? 1 : min(GRP_NC_MAX, e1 - ec);
+#if __CUDA_ARCH__ >= 800
     int lead_cur = stage_slab(o_base, sr0, 0);
     vx::gpu::cp_async_commit();
+#else
+    int lead_cur = 0;
+#endif
 
     if (SINGLE_TOK || nc == 1) {
       const FitqAct128* hq0 = hq + static_cast<int64_t>(ec) * nb;
@@ -1256,6 +1311,7 @@ fitq_hc3_exp_down_ampere_v2_kernel(
         const int og = o_base + gi * SLAB_ROWS;
         const int sr_cur = max(0, min(SLAB_ROWS, n_embd - og));
         if (sr_cur <= 0) break;
+#if __CUDA_ARCH__ >= 800
         const int cur = gi & 1;
         const int nxt = cur ^ 1;
         int lead_nxt = 0;
@@ -1268,6 +1324,11 @@ fitq_hc3_exp_down_ampere_v2_kernel(
         } else {
           vx::gpu::cp_async_wait<0>();
         }
+#else
+        constexpr int cur = 0;
+        int lead_nxt = 0;
+        lead_cur = stage_slab(og, sr_cur, 0);
+#endif
         __syncwarp();
 
         float acc_mine = 0.0f;
@@ -1361,6 +1422,7 @@ fitq_hc3_exp_down_ampere_v2_kernel(
         const int og = o_base + gi * SLAB_ROWS;
         const int sr_cur = max(0, min(SLAB_ROWS, n_embd - og));
         if (sr_cur <= 0) break;
+#if __CUDA_ARCH__ >= 800
         const int cur = gi & 1;
         const int nxt = cur ^ 1;
         int lead_nxt = 0;
@@ -1373,6 +1435,11 @@ fitq_hc3_exp_down_ampere_v2_kernel(
         } else {
           vx::gpu::cp_async_wait<0>();
         }
+#else
+        constexpr int cur = 0;
+        int lead_nxt = 0;
+        lead_cur = stage_slab(og, sr_cur, 0);
+#endif
         __syncwarp();
 
         float acc_mine[GRP_NC_MAX];
@@ -1533,7 +1600,7 @@ bool compiled_fitq_imma_sm80(int dev) {
     s_ok[dev].store(-1, std::memory_order_relaxed);
     return false;
   }
-  const bool ok = fa.binaryVersion >= 80 && fa.ptxVersion >= 80;
+  const bool ok = fa.binaryVersion >= 75 && fa.ptxVersion >= 75;
   s_ok[dev].store(ok ? 1 : -1, std::memory_order_relaxed);
   return ok;
 }
@@ -1555,20 +1622,35 @@ inline int fitq_imma_bps(int dev) {
   return bps;
 }
 
+inline int fitq_device_sms(int dev) {
+  if (dev < 0 || dev >= 64) return 0;
+  static std::atomic<int> s_sms[64] = {};
+  const int cached = s_sms[dev].load(std::memory_order_relaxed);
+  if (cached > 0) return cached;
+  int sms = 0;
+  if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms > 0) {
+    s_sms[dev].store(sms, std::memory_order_relaxed);
+    return sms;
+  }
+  return 0;
+}
+
 inline bool use_fitq_imma(int dev, int cc, int rows) {
   const int m = fitq_imma_mode();
-  if (m == 0 || cc < 80 || !compiled_fitq_imma_sm80(dev)) return false;
-  static const int min_r = [] {
+  if (m == 0 || cc < 75 || !compiled_fitq_imma_sm80(dev)) return false;
+  static const int env_min_r = [] {
     const char* s = std::getenv("VX_FITQ_IMMA_MIN_R");
-    return (s && *s) ? std::max(1, std::atoi(s)) : 65;
+    return (s && *s) ? std::max(1, std::atoi(s)) : -1;
   }();
-  // On 256E/512E MoE at R<=64, active experts average nc=1..2 tokens, so the fused 16B cp.async DP4A pair beats
-  // unfused 4B-cp.async 8-col IMMA; IMMA activates at R>=65 (tunable via VX_FITQ_IMMA_MIN_R).
+  // High-SM Blackwell (e.g. RTX 5090, 170 SMs): IMMA saturates SMs at R>=16 (+12.4% vs DP4A);
+  // low-SM Blackwell (e.g. RTX 5060 Ti, 36 SMs) and Ampere/Ada stay faster with fused DP4A NC=4/8 up to R=64.
+  const int default_min_r = (cc >= 120 && fitq_device_sms(dev) >= 100) ? 16 : 65;
+  const int min_r = (env_min_r > 0) ? env_min_r : default_min_r;
   return (m == 2) || (rows >= min_r);
 }
 
 inline bool use_fitq_ampere_fused_pair(int dev, int cc, int rows, int n_ff) {
-  return cc >= 80 && fitq_ampere_r1_enabled() && !use_fitq_imma(dev, cc, rows) &&
+  return cc >= 75 && fitq_ampere_r1_enabled() && !use_fitq_imma(dev, cc, rows) &&
          compiled_fitq_imma_sm80(dev) && rows > 0 && rows <= 64 && n_ff > 0 && (n_ff % 128) == 0 && n_ff <= 640;
 }
 
@@ -1692,7 +1774,7 @@ fitq_hc3_gu_swiglu_quant_ampere_kernel(
     const FitqAct128* __restrict__ xq, int64_t up_off, int64_t gu_row,
     int n_ff, int n_embd, float* __restrict__ hbuf_entries,
     FitqAct128* __restrict__ hq_out, int slot) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   static_assert(ROWS_PER_W == 1 || ROWS_PER_W == 2 || ROWS_PER_W == 4, "ROWS_PER_W must be 1, 2, or 4");
   using Tr = quant::fitq::Traits<FTYPE>;
   constexpr int BB = Tr::kBlockBytes;
@@ -1700,8 +1782,9 @@ fitq_hc3_gu_swiglu_quant_ampere_kernel(
   constexpr int kRowsPerW = ROWS_PER_W;
   constexpr int kRowsPerCta = 4 * kRowsPerW;
   constexpr int kCtasPer128 = 128 / kRowsPerCta;
+  constexpr int kStages = (__CUDA_ARCH__ >= 800) ? 2 : 1;
 
-  __shared__ alignas(16) uint32_t sm_w[4][2][2][kSmW];
+  __shared__ alignas(16) uint32_t sm_w[4][kStages][2][kSmW];
   __shared__ int s_last;
 
   const int ng = *n_groups_ptr;
@@ -1731,17 +1814,22 @@ fitq_hc3_gu_swiglu_quant_ampere_kernel(
     if (SINGLE_TOK || nc == 1) {
       const FitqAct128* xq0 = xq + static_cast<int64_t>(ent_tok[ec]) * nb;
       float acc_g = 0.0f, acc_u = 0.0f;
+#if __CUDA_ARCH__ >= 800
       int lg_cur = stage_fitq_cg16_fast(base + static_cast<int64_t>(j_base) * gu_row, min(8, nb) * BB, lane, sm_w[warp][0][0]);
       int lu_cur = stage_fitq_cg16_fast(base + up_off + static_cast<int64_t>(j_base) * gu_row, min(8, nb) * BB, lane, sm_w[warp][0][1]);
       vx::gpu::cp_async_commit();
+#else
+      int lg_cur = 0, lu_cur = 0;
+#endif
 
       int rw = 0, ch = 0;
 #pragma unroll 1
       for (int step = 0; step < total_steps; ++step) {
-        const int cur = step & 1;
-        const int nxt = cur ^ 1;
         const int b0 = ch * 8;
         const int rem = min(8, nb - b0);
+#if __CUDA_ARCH__ >= 800
+        const int cur = step & 1;
+        const int nxt = cur ^ 1;
         int lg_nxt = 0, lu_nxt = 0;
         if (step + 1 < total_steps) {
           const int ch_n = (ch + 1 < nchunks) ? (ch + 1) : 0;
@@ -1758,6 +1846,15 @@ fitq_hc3_gu_swiglu_quant_ampere_kernel(
         } else {
           vx::gpu::cp_async_wait<0>();
         }
+#else
+        constexpr int cur = 0;
+        int lg_nxt = 0, lu_nxt = 0;
+        const int jc = j_base + rw;
+        lg_cur = stage_fitq_cg16_fast(base + static_cast<int64_t>(jc) * gu_row + static_cast<int64_t>(b0) * BB,
+                                      rem * BB, lane, sm_w[warp][0][0]);
+        lu_cur = stage_fitq_cg16_fast(base + up_off + static_cast<int64_t>(jc) * gu_row + static_cast<int64_t>(b0) * BB,
+                                      rem * BB, lane, sm_w[warp][0][1]);
+#endif
         __syncwarp();
 
 #pragma unroll
@@ -1837,17 +1934,22 @@ fitq_hc3_gu_swiglu_quant_ampere_kernel(
 #pragma unroll
       for (int c = 0; c < GRP_NC_MAX; ++c) { acc_g[c] = 0.0f; acc_u[c] = 0.0f; }
 
+#if __CUDA_ARCH__ >= 800
       int lg_cur = stage_fitq_cg16_fast(base + static_cast<int64_t>(j_base) * gu_row, min(8, nb) * BB, lane, sm_w[warp][0][0]);
       int lu_cur = stage_fitq_cg16_fast(base + up_off + static_cast<int64_t>(j_base) * gu_row, min(8, nb) * BB, lane, sm_w[warp][0][1]);
       vx::gpu::cp_async_commit();
+#else
+      int lg_cur = 0, lu_cur = 0;
+#endif
 
       int rw = 0, ch = 0;
 #pragma unroll 1
       for (int step = 0; step < total_steps; ++step) {
-        const int cur = step & 1;
-        const int nxt = cur ^ 1;
         const int b0 = ch * 8;
         const int rem = min(8, nb - b0);
+#if __CUDA_ARCH__ >= 800
+        const int cur = step & 1;
+        const int nxt = cur ^ 1;
         int lg_nxt = 0, lu_nxt = 0;
         if (step + 1 < total_steps) {
           const int ch_n = (ch + 1 < nchunks) ? (ch + 1) : 0;
@@ -1864,6 +1966,15 @@ fitq_hc3_gu_swiglu_quant_ampere_kernel(
         } else {
           vx::gpu::cp_async_wait<0>();
         }
+#else
+        constexpr int cur = 0;
+        int lg_nxt = 0, lu_nxt = 0;
+        const int jc = j_base + rw;
+        lg_cur = stage_fitq_cg16_fast(base + static_cast<int64_t>(jc) * gu_row + static_cast<int64_t>(b0) * BB,
+                                      rem * BB, lane, sm_w[warp][0][0]);
+        lu_cur = stage_fitq_cg16_fast(base + up_off + static_cast<int64_t>(jc) * gu_row + static_cast<int64_t>(b0) * BB,
+                                      rem * BB, lane, sm_w[warp][0][1]);
+#endif
         __syncwarp();
 
 #pragma unroll 1

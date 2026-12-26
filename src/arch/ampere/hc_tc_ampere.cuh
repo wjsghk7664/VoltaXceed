@@ -24,6 +24,7 @@
 #include <cstring>
 
 #include "gpu/arch_policy.cuh"
+#include "gpu/launch_bounds.cuh"
 #include "kern/dense_tc2_dispatch.cuh"
 #include "kern/dense_ops.cuh"
 #include "multi/collective_policy.h"
@@ -412,7 +413,7 @@ inline void launch_moe_combine_ss4(
 }
 
 template <int H_DIM = 2560, bool USE_DP4A = false>
-__global__ void __launch_bounds__(4 * (H_DIM / 512) * 32, 2) hc_down_q8s_r1_ampere_kernel(
+__global__ void __launch_bounds__(4 * (H_DIM / 512) * 32, VX_CLAMP_MIN_BLOCKS(4 * (H_DIM / 512) * 32, 2)) hc_down_q8s_r1_ampere_kernel(
     const exec::WindowHeader* hdr, int row_off, int slot, float eps, int inj_blks,
     const uint8_t* __restrict__ wdn_q8s, const uint8_t* __restrict__ winj, int inj_type, int64_t inj_rb,
     const float* __restrict__ hyp4s, float* __restrict__ t320_off, float* __restrict__ inj_off,

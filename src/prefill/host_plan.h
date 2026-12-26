@@ -42,6 +42,10 @@ inline constexpr bool pf_arch_pack_is_ampere() {
   return kern::pf_arch_pack_is_ampere();
 }
 
+inline constexpr bool pf_arch_pack_is_turing() {
+  return kern::pf_arch_pack_is_turing();
+}
+
 // Delegates to the single source of truth in kern/registry.h (shared with gpu::pf_resolve_hilo and L3 compat hashing).
 inline bool pf_hi_auto_default(int cc_major, int cc_minor, const kern::Selection& sel) {
   return kern::pf_hi_auto_default(cc_major, cc_minor, sel);
@@ -62,24 +66,34 @@ inline bool pf_compiled_arch_supports_sm80(int cc_major, int cc_minor,
   return core::cuda_arch_list_supports(cc_major, cc_minor, 80, csv, /*empty_means_supported=*/false);
 }
 
-// Single source of truth for Ampere+ prefill workspace & external-scratch policy shared by
+inline bool pf_compiled_arch_supports_sm75(int cc_major, int cc_minor,
+                                           const char* csv = kPfCompiledCudaArchs) {
+  if (cc_major != 7 || cc_minor != 5) return false;
+  if (csv == nullptr) return pf_arch_pack_is_turing();
+  return core::cuda_arch_list_supports(cc_major, cc_minor, 75, csv, /*empty_means_supported=*/false);
+}
+
+// Single source of truth for Turing/Ampere+ prefill workspace & external-scratch policy shared by
 // host VRAM planning (pf_workspace_bytes) and runtime allocation (Prefiller::Impl::alloc_workspace).
 struct PfArchWsPolicy {
   bool sm80_compiled = false;
   bool sm86_opt = false;
   bool fitq_imma_ws = false;  // unified FITQ IMMA S4 scratch (omits PB/PG/gbuf/ubuf/yfx; binds ext_fitq_ws)
-  bool gdn_amp_ws = false;    // budgeted S4 scratch slice for 2-stage Ampere GDN recurrence (binds ext_gdn_ws)
+  bool gdn_amp_ws = false;    // budgeted S4 scratch slice for 2-stage Turing/Ampere GDN recurrence (binds ext_gdn_ws)
   bool q8_imma_ws = false;    // budgeted S4 workspace for Q8 native IMMA input quant (binds ext_q8_ws)
 };
 
 inline PfArchWsPolicy pf_arch_ws_policy(int cc_major, int cc_minor, bool hilo, bool shared_device,
                                         bool fitq_model_ok, bool gdn_shape_ok,
                                         const char* compiled_archs_csv = kPfCompiledCudaArchs,
-                                        bool ampere_pack = pf_arch_pack_is_ampere()) {
+                                        bool ampere_pack = pf_arch_pack_is_ampere(),
+                                        bool turing_pack = pf_arch_pack_is_turing()) {
   PfArchWsPolicy out{};
   out.sm86_opt = pf_use_sm86_opt_cc(cc_major, cc_minor);
-  out.sm80_compiled = ampere_pack && pf_compiled_arch_supports_sm80(cc_major, cc_minor, compiled_archs_csv);
-  if (!out.sm80_compiled || shared_device || cc_major < 8) return out;
+  const bool sm80_ok = ampere_pack && pf_compiled_arch_supports_sm80(cc_major, cc_minor, compiled_archs_csv);
+  const bool sm75_ok = turing_pack && pf_compiled_arch_supports_sm75(cc_major, cc_minor, compiled_archs_csv);
+  out.sm80_compiled = sm80_ok || sm75_ok;
+  if (!out.sm80_compiled || shared_device || (cc_major * 10 + cc_minor) < 75) return out;
 
   const char* env_fitq = std::getenv("VX_PF_FITQ_IMMA");
   const bool fitq_env_on = (!env_fitq || !*env_fitq) ? true : (std::atoi(env_fitq) != 0);
@@ -91,7 +105,7 @@ inline PfArchWsPolicy pf_arch_ws_policy(int cc_major, int cc_minor, bool hilo, b
 
   const char* env_q8 = std::getenv("VX_PF_Q8_IMMA");
   const int q8_mode = (!env_q8 || !*env_q8) ? -1 : (std::atoi(env_q8) != 0 ? 1 : 0);
-  // Budget Q8/HC INT8 IMMA & FP16 X workspace across ALL sm_80+ GPUs (A100/CMP 170HX 624 TOPS IMMA + sm_86+).
+  // Budget Q8/HC INT8 IMMA & FP16 X workspace across Turing sm_75 and ALL sm_80+ GPUs.
   out.q8_imma_ws = !hilo && (q8_mode != 0);
   return out;
 }
@@ -132,10 +146,10 @@ inline double pf_workspace_bytes(const model::ModelBinding& mb, const gpu::PfCon
     }
     all_routed_fitq = true;
   }
-  const bool fitq_model_ok = !h.is_mistral5() && !h.is_gemma4() && seen_routed && all_routed_fitq &&
+  const bool fitq_model_ok = !h.is_mistral5() && !h.is_gemma4() && !h.is_hy4() && seen_routed && all_routed_fitq &&
                              ((h.n_embd & 127) == 0) && ((h.expert_ff & 127) == 0) &&
                              h.n_expert > 0 && h.n_expert <= 512 && S <= 32767;
-  const bool gdn_shape_ok = !h.is_mistral5() && !h.is_gemma4() && h.ssm_state == 128 && h.ssm_group > 0 && h.ssm_dt_rank > 0 &&
+  const bool gdn_shape_ok = !h.is_mistral5() && !h.is_gemma4() && !h.is_hy4() && h.ssm_state == 128 && h.ssm_group > 0 && h.ssm_dt_rank > 0 &&
                             (h.ssm_dt_rank % h.ssm_group) == 0;
   const PfArchWsPolicy ws_pol = pf_arch_ws_policy(
       cc_major, cc_minor, p.hilo, shared_device, fitq_model_ok, gdn_shape_ok, compiled_archs_csv);

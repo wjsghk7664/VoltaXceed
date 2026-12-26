@@ -399,6 +399,18 @@ ContinuousBatchScheduler::ContinuousBatchScheduler(engine::HybridDenseEngine& ta
   metrics_.uses_int8_kv = target_.uses_int8_kv();
   metrics_.has_dflash = (dflash_drafter_ != nullptr);
 
+  const bool is_offload_init =
+      (target_.split_plan().host_pinned_dma_bytes + target_.split_plan().host_avx2_ram_bytes) > 0;
+  if (is_offload_init) {
+    const double off_prior[6] = {175.0, 175.0, 178.0, 183.0, 192.0, 202.0};
+    for (int bi = 0; bi < 6; ++bi) {
+      c1_bucket_prior_[bi] = off_prior[bi];
+      c1_bucket_ms_[bi] = off_prior[bi];
+      c1_bucket_cnt_[bi] = 0;
+    }
+  }
+  c1_ewma_init_ = true;
+
   if (use_dflash_batched_) {
     target_.configure_target_taps(
         dflash_drafter_->spec().target_layer_ids,
@@ -714,11 +726,8 @@ void ContinuousBatchScheduler::run_single_slot_fast(PendingJob& job) {
     if (allow_lcp) {
       lcp = compute_lcp(slot_last_tokens_[0], job.req.prompt_tokens, job.req.prompt_tokens.size() - 1);
       if (lcp > 0 && !target_.can_reuse_slot_kv_prefix(0, static_cast<int>(lcp))) lcp = 0;
-      if (lcp > 0 && dflash_drafter_ &&
-          !dflash_drafter_->can_reuse_slot_kv_prefix(0, static_cast<int>(lcp),
-                                                     static_cast<int>(job.req.prompt_tokens.size()))) {
-        lcp = 0;
-      }
+      // VoltaXceed-Dense#10: do NOT zero Target KV `lcp` when only DFlash SWA ring rolled back past 2048;
+      // `generate_speculative()` decouples Target truncate from DFlash reset + suffix re-warm cleanly.
     }
     scfg.reuse_prefix_len = static_cast<int>(lcp);
     scfg.preserve_kv_on_exit = true;
@@ -920,6 +929,11 @@ void ContinuousBatchScheduler::admit_pending_jobs(bool hold_slot0_for_embedding)
     if (slot.has_grammar) {
       slot.grammar_state = slot.req.cfg.grammar->start_state();
     }
+    slot.suffix_drafter.reset(slot.req.prompt_tokens);
+    slot.prev_root_tok = slot.req.prompt_tokens.empty() ? -1 : slot.req.prompt_tokens.back();
+    slot.ema_pred_p0 = 0.78;
+    slot.ema_true_hit0 = 0.78;
+    slot.cal_obs = 0;
     if (std::abs(slot.req.cfg.repetition_penalty - 1.0f) > 1e-6f) {
       slot.seen_all.reserve(slot.req.prompt_tokens.size() + 64);
       for (int32_t t : slot.req.prompt_tokens) slot.seen_all.insert(t);
@@ -959,32 +973,38 @@ void ContinuousBatchScheduler::admit_pending_jobs(bool hold_slot0_for_embedding)
               }
             }
           }
+          bool dflash_reused = false;
           if (best_donor >= 0 && best_df_shared >= engine::kKvBlockSize &&
               static_cast<size_t>(best_df_shared) < prompt_span.size()) {
             shared = target_.prepare_slot_prefix(
                 chosen_sid, prompt_span.subspan(0, static_cast<size_t>(best_df_shared) + 1), true);
             const int first_draft_pos = static_cast<int>(prompt_span.size());
-            if (shared > 0 && dflash_drafter_->copy_slot_kv_prefix(best_donor, chosen_sid, shared, first_draft_pos)) {
-              // Synchronized Target zero-copy Radix + DFlash D2D prefix reuse!
-            } else {
-              shared = target_.prepare_slot_prefix(chosen_sid, prompt_span, false);
-              dflash_drafter_->reset_slot_kv(chosen_sid);
-            }
-          } else {
-            shared = target_.prepare_slot_prefix(chosen_sid, prompt_span, false);
+            dflash_reused = (shared > 0 && dflash_drafter_->copy_slot_kv_prefix(best_donor, chosen_sid, shared, first_draft_pos));
+          }
+          if (!dflash_reused) {
+            // VoltaXceed-Dense#10: keep Target zero-copy Paged Radix prefix whenever DFlash is all-SWA;
+            // reset only DFlash so suffix tap ingestion advances slot_min_valid_pos and avoids reading stale KV.
+            const bool keep_target_prefix = allow_cache && dflash_drafter_->all_layers_swa();
+            shared = target_.prepare_slot_prefix(chosen_sid, prompt_span, keep_target_prefix);
             dflash_drafter_->reset_slot_kv(chosen_sid);
           }
         }
       } else {
-        // Contiguous multi-slot KV: same-slot LCP reuse
+        // Contiguous multi-slot KV: same-slot LCP reuse (decoupled from DFlash SWA rollback)
         if (allow_cache && best_lcp > 0) {
           const int cand_lcp = static_cast<int>(best_lcp);
           const int first_draft_pos = static_cast<int>(prompt_span.size());
           const bool ok_t = target_.can_reuse_slot_kv_prefix(chosen_sid, cand_lcp);
-          const bool ok_d = (!use_dflash_batched_ || dflash_drafter_->can_reuse_slot_kv_prefix(chosen_sid, cand_lcp, first_draft_pos));
-          if (ok_t && ok_d) {
+          const bool ok_df = !use_dflash_batched_ || dflash_drafter_->can_reuse_slot_kv_prefix(chosen_sid, cand_lcp, first_draft_pos);
+          if (ok_t && (ok_df || dflash_drafter_->all_layers_swa())) {
             target_.truncate_slot_kv(chosen_sid, cand_lcp);
-            if (use_dflash_batched_) dflash_drafter_->truncate_slot_kv(chosen_sid, cand_lcp);
+            if (use_dflash_batched_) {
+              if (ok_df) {
+                dflash_drafter_->truncate_slot_kv(chosen_sid, cand_lcp);
+              } else {
+                dflash_drafter_->reset_slot_kv(chosen_sid);
+              }
+            }
             shared = cand_lcp;
           }
         }
@@ -1416,13 +1436,105 @@ bool ContinuousBatchScheduler::step_batched_decode() {
   const bool run_dflash = use_dflash_batched_ && any_wants_dflash && (max_b_per_slot >= 2);
 
   try {
-    // 1. Optional Batched DFlash-2 Proposal Pass (ALL decoding slots in ONE fused launch!)
+    // 1. Optional Batched DFlash-2 Proposal Pass (or C=1 Full DDTree M=32 with Paged/Radix KV compatibility!)
     std::vector<BatchDraftRequest> df_reqs;
     std::vector<BatchDraftResult> df_outs;
     std::vector<int> slot_df_idx(static_cast<size_t>(eff_C), -1);
     double draft_ms = 0.0;
 
-    if (run_dflash) {
+    bool use_c1_ddtree = false;
+    DFlashProposal c1_df_prop{};
+    engine::TreeWindow c1_tree{};
+    std::vector<JsonGrammarState> c1_node_states;
+    std::vector<int32_t> c1_node_stoch;
+    if (eff_C == 1 && run_dflash && dflash_drafter_->supports_sparse_proposal()) {
+      auto& s0 = slots_[static_cast<size_t>(dec_sids[0])];
+      const bool has_mod0 = req_has_logit_modifiers(s0.req.cfg);
+      const bool greedy0 = (s0.req.cfg.temperature <= 0.0f);
+      const bool gpu_samp0 = (!greedy0) && !has_mod0 &&
+                             (s0.req.cfg.top_p >= 1.0f || s0.req.cfg.top_p <= 0.0f) &&
+                             (s0.req.cfg.top_k <= 0 || s0.req.cfg.top_k >= V);
+      const int rem_gen0 = s0.req.max_new_tokens - s0.generated_count;
+      const int rem_ctx0 = max_ctx - target_.slot_seq_len(s0.slot_id) - 1;
+      const int win_b0 = std::min({s0.req.cfg.window_size, engine::kMaxSpecWindow, max_b_per_slot,
+                                   std::max(1, rem_gen0 + 1), std::max(1, rem_ctx0)});
+      const bool ddtree_env = []() {
+        if (const char* e = std::getenv("AXD_DDTREE"); e && *e) return std::atoi(e) != 0;
+        if (const char* e = std::getenv("VXD_DDTREE"); e && *e) return std::atoi(e) != 0;
+        return true;
+      }();
+      if (ddtree_env && s0.slot_id == 0 && win_b0 >= 2 &&
+          !s0.req.want_logprobs && !has_mod0 && (greedy0 || gpu_samp0) &&
+          (dflash_drafter_->block_size() - 1 <= DFlashDdTreeCandidates::kMaxDepth) &&
+          (dflash_drafter_->proposal_top_k() <= DFlashDdTreeCandidates::kMaxTopK)) {
+        if (dflash_ingest_pending_ && last_decode_was_multi_slot_) {
+          ensure_dflash_ingest_synced();
+        }
+        const int df_run_sz = dflash_drafter_->block_size();
+        const int sel_k0 = dflash_drafter_->proposal_top_k();
+        std::vector<int32_t> c1_toks(static_cast<size_t>(std::max(df_run_sz, engine::kMaxSpecWindow)), 0);
+        std::vector<int32_t> c1_sids(s0.has_grammar ? static_cast<size_t>(df_run_sz * sel_k0) : 0, 0);
+        c1_ddtree_buf_.depth = 0;
+        c1_ddtree_buf_.top_k = 0;
+        c1_ddtree_buf_.has_compat = 0;
+
+        const auto td0 = std::chrono::steady_clock::now();
+        dflash_drafter_->propose_block(s0.pending_root, df_run_sz, c1_toks.data(),
+                                       nullptr, 0.0f, 0ULL,
+                                       s0.has_grammar ? c1_sids.data() : nullptr, nullptr,
+                                       &c1_df_prop, 0, &c1_ddtree_buf_);
+        dflash_ingest_pending_ = false;
+        const auto td1 = std::chrono::steady_clock::now();
+        draft_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+        prof_draft_ms_ += draft_ms;
+
+        if (c1_ddtree_buf_.depth > 0) {
+          DFlashTreeBuildInput tbi{};
+          tbi.cur_tok = s0.pending_root;
+          tbi.prev_root_tok = s0.prev_root_tok;
+          tbi.win_budget = win_b0;
+          tbi.greedy = greedy0;
+          tbi.force_full_chain = false;
+          tbi.prose_now = !s0.has_grammar;
+          tbi.is_target_offloading =
+              (target_.split_plan().host_pinned_dma_bytes + target_.split_plan().host_avx2_ram_bytes) > 0;
+          tbi.eff_relax_r = 0.0f;
+          tbi.gram_jump_on = true;
+          tbi.dflash_suffix_on = false;
+          tbi.grammar = s0.req.cfg.grammar;
+          tbi.g_state = s0.grammar_state;
+          tbi.df_sparse_ids = c1_sids.empty() ? nullptr : c1_sids.data();
+          tbi.sel_top_k = sel_k0;
+          tbi.suffix_drafter = &s0.suffix_drafter;
+          tbi.recycling = nullptr;
+          tbi.dms = draft_ms;
+          tbi.ema_pred_p0 = s0.ema_pred_p0;
+          tbi.ema_true_hit0 = s0.ema_true_hit0;
+          tbi.cal_obs = s0.cal_obs;
+          tbi.ddtree = &c1_ddtree_buf_;
+          tbi.temperature = s0.req.cfg.temperature;
+
+          auto est_ms_fn = [&](int actual_rows) -> double {
+            const int b = (actual_rows <= 2) ? 0
+                          : ((actual_rows <= 4) ? 1
+                             : ((actual_rows <= 8) ? 2
+                                : ((actual_rows <= 16) ? 3
+                                   : ((actual_rows <= 24) ? 4 : 5))));
+            return c1_bucket_ms_[b];
+          };
+          auto stop_fn = [&](int32_t tk) -> bool { return is_stop_token(s0.req, tk); };
+          int prim_len = 0, er_leaf = -1, er_step = -1;
+          build_dflash_verification_tree(c1_df_prop, tbi, stop_fn, est_ms_fn,
+                                         c1_tree, c1_node_states, c1_node_stoch,
+                                         prim_len, er_leaf, er_step);
+          if (!c1_tree.tokens.empty()) {
+            use_c1_ddtree = true;
+          }
+        }
+      }
+    }
+
+    if (run_dflash && !use_c1_ddtree) {
       const int df_block_cap = dflash_drafter_->block_size();
       df_reqs.reserve(static_cast<size_t>(eff_C));
       std::vector<SlotDraftBudget> budgets;
@@ -1480,7 +1592,7 @@ bool ContinuousBatchScheduler::step_batched_decode() {
         prof_draft_ms_ += draft_ms;
       }
     }
-    if (df_reqs.empty()) {
+    if (!use_c1_ddtree && df_reqs.empty()) {
       ensure_dflash_ingest_synced();
     }
 
@@ -1490,43 +1602,92 @@ bool ContinuousBatchScheduler::step_batched_decode() {
     std::vector<int> kv_pos_before(static_cast<size_t>(eff_C), 0);
     int total_m = 0;
 
-    for (int i = 0; i < eff_C; ++i) {
-      auto& s = slots_[static_cast<size_t>(dec_sids[static_cast<size_t>(i)])];
-      row_offsets[static_cast<size_t>(i)] = total_m;
-      kv_pos_before[static_cast<size_t>(i)] = target_.slot_seq_len(s.slot_id);
-      auto& w = windows[static_cast<size_t>(i)];
-      w.slot_id = s.slot_id;
-      w.tokens.push_back(s.pending_root);
-      const int di = slot_df_idx[static_cast<size_t>(i)];
-      if (di >= 0 && di < static_cast<int>(df_outs.size())) {
-        const auto& dout = df_outs[static_cast<size_t>(di)];
-        if (s.has_grammar && s.req.cfg.grammar) {
-          // Prune draft chain at first token violating JSON grammar so every verified node stays grammar-valid!
-          JsonGrammarState gst = s.grammar_state;
-          for (int k = 0; k < dout.n_draft; ++k) {
-            const int32_t dt = dout.tokens[k];
-            if (!s.req.cfg.grammar->is_token_allowed(gst, dt)) break;
-            w.tokens.push_back(dt);
-            gst = s.req.cfg.grammar->advance(gst, dt);
-          }
-        } else {
-          for (int k = 0; k < dout.n_draft; ++k) {
-            w.tokens.push_back(dout.tokens[k]);
+    if (use_c1_ddtree) {
+      auto& s = slots_[static_cast<size_t>(dec_sids[0])];
+      row_offsets[0] = 0;
+      kv_pos_before[0] = target_.slot_seq_len(s.slot_id);
+      windows[0].slot_id = s.slot_id;
+      windows[0].tokens = c1_tree.tokens;
+      windows[0].parent = c1_tree.parent;
+      total_m = static_cast<int>(windows[0].tokens.size());
+    } else {
+      for (int i = 0; i < eff_C; ++i) {
+        auto& s = slots_[static_cast<size_t>(dec_sids[static_cast<size_t>(i)])];
+        row_offsets[static_cast<size_t>(i)] = total_m;
+        kv_pos_before[static_cast<size_t>(i)] = target_.slot_seq_len(s.slot_id);
+        auto& w = windows[static_cast<size_t>(i)];
+        w.slot_id = s.slot_id;
+        w.tokens.push_back(s.pending_root);
+        const int di = slot_df_idx[static_cast<size_t>(i)];
+        if (di >= 0 && di < static_cast<int>(df_outs.size())) {
+          const auto& dout = df_outs[static_cast<size_t>(di)];
+          if (s.has_grammar && s.req.cfg.grammar) {
+            // Prune draft chain at first token violating JSON grammar so every verified node stays grammar-valid!
+            JsonGrammarState gst = s.grammar_state;
+            for (int k = 0; k < dout.n_draft; ++k) {
+              const int32_t dt = dout.tokens[k];
+              if (!s.req.cfg.grammar->is_token_allowed(gst, dt)) break;
+              w.tokens.push_back(dt);
+              gst = s.req.cfg.grammar->advance(gst, dt);
+            }
+          } else {
+            for (int k = 0; k < dout.n_draft; ++k) {
+              w.tokens.push_back(dout.tokens[k]);
+            }
           }
         }
+        total_m += static_cast<int>(w.tokens.size());
       }
-      total_m += static_cast<int>(w.tokens.size());
     }
 
     // 3. Single Batched Target Forward Pass!
+    bool any_needs_argmax = false;
+    for (int i = 0; i < eff_C; ++i) {
+      if (slots_[static_cast<size_t>(dec_sids[static_cast<size_t>(i)])].req.cfg.temperature <= 0.0f) {
+        any_needs_argmax = true;
+        break;
+      }
+    }
     std::vector<int32_t> argmax_all(static_cast<size_t>(total_m), 0);
     const auto te0 = std::chrono::steady_clock::now();
-    target_.evaluate_batch(windows, argmax_all.data(), /*keep_device_logits=*/any_needs_logits);
+    target_.evaluate_batch(windows, any_needs_argmax ? argmax_all.data() : nullptr,
+                           /*keep_device_logits=*/any_needs_logits);
     const auto te1 = std::chrono::steady_clock::now();
-    prof_target_ms_ += std::chrono::duration<double, std::milli>(te1 - te0).count();
+    const double step_target_ms = std::chrono::duration<double, std::milli>(te1 - te0).count();
+    prof_target_ms_ += step_target_ms;
     prof_dec_rounds_ += 1;
     prof_dec_slots_sum_ += static_cast<uint64_t>(eff_C);
     prof_dec_m_sum_ += static_cast<uint64_t>(total_m);
+    if (use_c1_ddtree && total_m >= 2 && std::isfinite(step_target_ms) &&
+        step_target_ms >= 0.25 && step_target_ms <= 5000.0) {
+      const int bi = (total_m <= 2) ? 0
+                     : ((total_m <= 4) ? 1
+                        : ((total_m <= 8) ? 2
+                           : ((total_m <= 16) ? 3
+                              : ((total_m <= 24) ? 4 : 5))));
+      if (c1_bucket_cnt_[bi] == 0) {
+        c1_bucket_ms_[bi] = step_target_ms;
+      } else {
+        const double x = std::min(step_target_ms, 2.0 * c1_bucket_ms_[bi]);
+        const double a = (c1_bucket_cnt_[bi] < 4) ? 0.30 : 0.16;
+        c1_bucket_ms_[bi] = (1.0 - a) * c1_bucket_ms_[bi] + a * x;
+      }
+      c1_bucket_cnt_[bi] += 1;
+      double rsum = 0.0;
+      int rcnt = 0;
+      for (int k = 0; k < 6; ++k) {
+        if (c1_bucket_cnt_[k] > 0 && c1_bucket_prior_[k] > 0.1) {
+          rsum += c1_bucket_ms_[k] / c1_bucket_prior_[k];
+          ++rcnt;
+        }
+      }
+      if (rcnt > 0) {
+        const double sc = std::clamp(rsum / rcnt, 0.15, 30.0);
+        for (int k = 0; k < 6; ++k) {
+          if (c1_bucket_cnt_[k] == 0) c1_bucket_ms_[k] = c1_bucket_prior_[k] * sc;
+        }
+      }
+    }
 
     // 4. Exact 100% Lossless Verification per slot (Greedy + Grammar + SpecInfer Theorem 3.1 T>0 + Logprobs!)
     std::vector<engine::BatchSlotCommit> commits;
@@ -1563,7 +1724,65 @@ bool ContinuousBatchScheduler::step_batched_decode() {
       const bool use_gpu_sampling = (cfg.temperature > 0.0f) && !has_mod &&
                                     (cfg.top_p >= 1.0f) && (cfg.top_k <= 0);
 
-      if (cfg.temperature <= 0.0f && !has_mod && !s.has_grammar) {
+      if (use_c1_ddtree) {
+        // 100% Lossless C=1 DDTree Verification (Greedy, Grammar-Guided Greedy, & T>0 GPU SpecInfer Theorem 3.1!)
+        int32_t bonus = -1;
+        if (cfg.temperature <= 0.0f) {
+          int cur_node = 0;
+          while (true) {
+            int32_t want = argmax_all[static_cast<size_t>(cur_node)];
+            if (s.has_grammar && cfg.grammar) {
+              if (static_cast<int>(host_logits_buf_.size()) < V) host_logits_buf_.resize(static_cast<size_t>(V));
+              target_.copy_logit_row(cur_node, host_logits_buf_.data());
+              want = cfg.grammar->mask_logits(c1_node_states[static_cast<size_t>(cur_node)],
+                                              host_logits_buf_.data(), V);
+            }
+            if (cur_node == 0 && B >= 2) {
+              const double obs_p0 = std::clamp(static_cast<double>(c1_df_prop.probs[0]), 1e-4, 0.9999);
+              const double obs_hit0 = (want == c1_df_prop.toks[0]) ? 1.0 : 0.0;
+              const double a = (s.cal_obs == 0) ? 0.50 : ((s.cal_obs < 5) ? 0.35 : 0.18);
+              s.ema_pred_p0 = (1.0 - a) * s.ema_pred_p0 + a * obs_p0;
+              s.ema_true_hit0 = (1.0 - a) * s.ema_true_hit0 + a * obs_hit0;
+              ++s.cal_obs;
+            }
+            int matched_child = -1;
+            for (int c = cur_node + 1; c < B; ++c) {
+              if (c1_tree.parent[static_cast<size_t>(c)] == cur_node &&
+                  c1_tree.tokens[static_cast<size_t>(c)] == want) {
+                matched_child = c;
+                break;
+              }
+            }
+            if (matched_child >= 0 && static_cast<int>(cm.accepted_nodes.size()) <= max_accept_draft) {
+              if (is_stop_token(s.req, want)) {
+                bonus = want;
+                break;
+              }
+              cm.accepted_nodes.push_back(matched_child);
+              em.new_toks.push_back(want);
+              cur_node = matched_child;
+            } else {
+              bonus = want;
+              break;
+            }
+          }
+          em.bonus_tok = bonus;
+          em.new_toks.push_back(bonus);
+        } else {
+          std::vector<float> p_fallback;
+          auto stop_fn = [&](int32_t tk) -> bool { return is_stop_token(s.req, tk); };
+          verify_specinfer_tree_sample_gpu(
+              target_, c1_tree, V, cfg.temperature, cfg.min_p,
+              c1_node_stoch.data(), nullptr, nullptr, 0, -1, -1,
+              max_accept_draft, cfg.grammar, s.has_grammar ? &c1_node_states : nullptr,
+              stop_fn, s.rng, host_logits_buf_, p_fallback, cm.accepted_nodes, bonus);
+          for (size_t k = 1; k < cm.accepted_nodes.size(); ++k) {
+            em.new_toks.push_back(c1_tree.tokens[static_cast<size_t>(cm.accepted_nodes[k])]);
+          }
+          em.bonus_tok = bonus;
+          em.new_toks.push_back(bonus);
+        }
+      } else if (cfg.temperature <= 0.0f && !has_mod && !s.has_grammar) {
         // Ultra-fast 100% Exact Lossless Greedy Verification (Zero host logit copy!)
         int32_t bonus = argmax_all[static_cast<size_t>(r0)];
         for (int step = 0; step < B - 1; ++step) {
@@ -1858,6 +2077,7 @@ bool ContinuousBatchScheduler::step_batched_decode() {
       const auto tt0 = std::chrono::steady_clock::now();
       dflash_drafter_->ingest_batch_indexed_taps(target_.tap_buffer_bf16(), tap_items, /*sync_after=*/false);
       dflash_ingest_pending_ = true;
+      last_decode_was_multi_slot_ = (eff_C > 1);
       const auto tt1 = std::chrono::steady_clock::now();
       prof_tap_ms_ += std::chrono::duration<double, std::milli>(tt1 - tt0).count();
     }
@@ -1880,6 +2100,8 @@ bool ContinuousBatchScheduler::step_batched_decode() {
       for (int32_t local_idx : cm.accepted_nodes) {
         const int32_t t = w.tokens[static_cast<size_t>(local_idx)];
         s.committed_tokens.push_back(t);
+        s.suffix_drafter.append(t);
+        s.prev_root_tok = t;
         newly_committed.push_back(t);
       }
       if (target_.uses_paged_kv() && !newly_committed.empty()) {

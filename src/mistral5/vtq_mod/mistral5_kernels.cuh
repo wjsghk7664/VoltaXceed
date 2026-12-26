@@ -222,9 +222,9 @@ void launch_m5_gdp_conv_chain_fused(const float* qkv_in, const float* conv_w,
                                     M5GdpNormBar* d_norm_bar);
 
 // Wave 6A Rank #6: Single-launch commit reconstruction of 3-frame GDP conv history across ALL n_gdp layers
-// from compact 1x `qkv_ver_pool` (replaces n_gdp separate cudaMemcpyAsync calls!).
+// from compact 1x flat-row `qkv_ver_pool` (replaces n_gdp separate cudaMemcpyAsync calls!).
 void launch_m5_gdp_conv_commit_all(float* conv_state_pool, const float* qkv_ver_pool,
-                                   int slot, int ci, int n_acc, int max_chain_len,
+                                   int slot, int row_off, int n_acc,
                                    int n_gdp_layers, int conv_C, cudaStream_t s);
 
 // Fast Volta chunked parallel WY prefill for GDP (M=16 tokens, C=48 substeps, exact FP32 state S).
@@ -346,6 +346,12 @@ void launch_m5_moe_vtq_nm_down(int vtype, int ng_max, int K, int M, float clamp_
                                const float* h_in, float* z_out, cudaStream_t s,
                                const int* d_counts = nullptr, bool decode_fast = false,
                                const int32_t* g_ff = nullptr);
+// Prefill fast path: VTQ_NM HMMA down consuming pre-activated contiguous FP16 h_in (2x less HBM + VRAM!).
+void launch_m5_moe_vtq_nm_down_f16(int vtype, int ng_max, int K, int M,
+                                   const uint64_t* ptr_down, const int* starts,
+                                   const int* cell_row, const float* cell_w,
+                                   const __half* h_in_f16, float* z_out, cudaStream_t s,
+                                   const int* d_counts = nullptr, const int32_t* g_ff = nullptr);
 void launch_m5_moe_vtq_quant_act_from_f16(const __half* x_f16, VtqAct128* dst, int n_rows, int K, cudaStream_t s);
 void launch_m5_moe_vtq_rot_f16_from_f16(const __half* x_f16, __half* dst_qp_f16, int n_rows, int K, cudaStream_t s);
 // Threshold nc >= min_nc for Volta Tensor Core cuBLAS VTQ prefill (env VX_M5_VTQ_CUBLAS_MIN_NC, default 48; 0 disables).
@@ -366,14 +372,37 @@ bool launch_m5_moe_vtq_nm_cublas_down_f16(CublasCtx* cb, int vtype, const uint8_
                                           const float* h_f32_seg, int ld_h, float clamp_c,
                                           const int32_t* d_cell_row_seg, const float* d_cell_w_seg, int nc,
                                           float* d_z_out, cudaStream_t s, int* out_done_cells = nullptr);
+// Wave 1C-1: Sorted-Bucket StridedBatched cuBLAS VTQ Up+Down (batches up to 8 same-ff experts in 7 launches!).
+struct M5VtqCublasBatchItem {
+  uint64_t w_up;
+  uint64_t w_dn;
+  int32_t c_off;
+  int32_t nc;
+  int32_t ff_e = 0;  // 0 => uniform ff_pad; >0 (mult of 128 <= ff_pad) => ragged per-expert ff (VTQ_NM)
+};
+bool launch_m5_moe_vtq_cublas_batched_up_down_f16(
+    CublasCtx* cb, int vtype_up, int vtype_dn, bool w_dn_nm,
+    const M5VtqCublasBatchItem* items, int g_cnt, int n_pad, int ff_e, int D_lat, float clamp_c,
+    const __half* z_rot_f16, const int32_t* d_cell_row, const float* d_cell_w,
+    float* d_exp_h_scratch, __half* d_exp_h_rot_f16_scratch, float* d_z_out, cudaStream_t s);
 // Stream-ordered 2-int write for partial cuBLAS Down fallback start/end bounds (0 sync, 0 host lifetime dependency).
 void launch_m5_set_i32_pair(int32_t* d_pair, int32_t a, int32_t b, cudaStream_t s);
 // Overflow-checked GPU FP32 -> FP16 conversion (sets *d_overflow_flag = 1 if any element is non-finite or |v| > 32768).
 void launch_m5_f32_to_f16_checked(const float* src, __half* dst, uint32_t* d_overflow_flag, int64_t n, cudaStream_t s);
+void launch_m5_f16_to_f32(const __half* src, float* dst, int64_t n, cudaStream_t s);
 void launch_m5_moe_vtq_up_f16(int vtype, int ng_max, int K, int M,
                               const uint64_t* ptr_up, const int* starts, const int* cell_row,
                               const __half* act_f16, float* h_out, cudaStream_t s,
                               const int* d_counts = nullptr, const int32_t* g_ff = nullptr);
+bool m5_vtq_bm64_enabled();
+void launch_m5_moe_vtq_up_f16_relu2_rot(int vtype, int ng_max, int K, int M, float clamp_c,
+                                        const uint64_t* ptr_up, const int* starts, const int* cell_row,
+                                        const __half* act_f16, __half* h_rot_f16_out, cudaStream_t s,
+                                        const int* d_counts = nullptr);
+void launch_m5_moe_vtq_up_f16_relu2_f16(int vtype, int ng_max, int K, int M, float clamp_c,
+                                        const uint64_t* ptr_up, const int* starts, const int* cell_row,
+                                        const __half* act_f16, __half* h_f16_out, cudaStream_t s,
+                                        const int* d_counts = nullptr, const int32_t* g_ff = nullptr);
 void launch_m5_moe_vtq_down_f16(int vtype, int ng_max, int K, int M, bool atomic_out,
                                 const uint64_t* ptr_down, const int* starts,
                                 const int* cell_row, const float* cell_w,
@@ -561,6 +590,16 @@ void launch_m5_p2p_rs_f16(PeerPtrs8 peers_in_f16, int rank, int world, float* ds
                           int64_t n, cudaStream_t s);
 void launch_m5_p2p_ag_f16(PeerPtrs8 peers_rs_f16, int rank, int world, float* dst_f32,
                           int64_t n, cudaStream_t s);
+// Sequence-Parallel Prefill Fused RS (or local u1+u2) + WideResWrite + [Dual]ReadRMSNorm on 1/world rows -> FP16 rs_out!
+void launch_m5_p2p_rs_wide_res_rmsnorm_f16(
+    bool has_ar, PeerPtrs8 peers_in_f16, int rank, int world,
+    const float* u1_local, const float* u2_local,
+    float* streams,
+    float ret0, float ret1, float ret2,
+    float wr0, float wr1, float wr2,
+    float r0a, float r1a, float r2a, const float* nwa, float* out_a, __half* rs_out_a,
+    float r0b, float r1b, float r2b, const float* nwb, float* out_b, __half* rs_out_b,
+    float eps, int R, int D, cudaStream_t s);
 // 1-Root FP16 P2P reduce + round-back: writes FP16 broadcast into `bcast_f16` and the exact
 // FP16-rounded FP32 values into `dst_f32` so Root and all non-root ranks stay bit-exact identical.
 void launch_m5_p2p_allreduce_f16_root(PeerPtrs8 peers, int world, float* dst_f32, __half* bcast_f16,
@@ -634,4 +673,4 @@ void launch_m5_tap_readout_f16(const float* streams, float r0, float r1, float r
 void launch_m5_tap_copy_f16(const float* h_final, void* tap_buf_f16, int tap_slot, int row_layers,
                             int R, int D, cudaStream_t s);
 
-}  // namespace vx::mistral5::vtq_mod::vtq_mod::vtq_mod::kern
+}  // namespace vx::mistral5::vtq_mod::kern

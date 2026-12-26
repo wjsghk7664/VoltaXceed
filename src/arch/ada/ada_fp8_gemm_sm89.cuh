@@ -109,8 +109,8 @@ __global__ void __launch_bounds__(256, 4) k_quantize_act_e4m3_128_sm89(
 //   - `BM in {64, 128}`, `BN in {64, 128}`, 8 warps (`2` M-warps x `4` N-warps).
 //   - `USE_F16_ACC = true`:  4x `mma_m16n8k32_f16_e4m3` per K=128 (2 stages x 2 k-steps) -> exact FP32 promotion!
 //   - `USE_F16_ACC = false`: 4x `mma_m16n8k32_f32_e4m3` per K=128 -> direct FP32 accumulation (L40S rate!).
-template <typename OutSegT, bool USE_F16_ACC, int BM = 128, int BN = 128>
-__global__ void __launch_bounds__(256, 2) k_ada_fp8_block128_gemm_sm89(
+template <typename OutSegT, bool USE_F16_ACC, int BM = 128, int BN = 128, int MIN_BLOCKS = 2>
+__global__ void __launch_bounds__(256, MIN_BLOCKS) k_ada_fp8_block128_gemm_sm89(
     const uint8_t* __restrict__ b_codes,
     const float* __restrict__ b_scales,
     int N, int K, int row_offset,
@@ -263,26 +263,87 @@ __global__ void __launch_bounds__(256, 2) k_ada_fp8_block128_gemm_sm89(
         const uint8_t* sa = stage_a(st);
         const uint8_t* sb = stage_b(st);
 
-#pragma unroll
-        for (int ks = 0; ks < 2; ++ks) {
-          const int k_byte = ks * 32;
-          uint32_t bf[kBNPairs][4];
+        if constexpr (MIN_BLOCKS == 1 && kMmaM >= 2 && ((kMmaM & 1) == 0)) {
+          uint32_t bf[2][kBNPairs][4];
+          uint32_t af[2][4];
 #pragma unroll
           for (int ip = 0; ip < kBNPairs; ++ip) {
             const int br = wn * kWN + ip * 16 + b_ld_row;
-            vx::gpu::ldmatrix_m8n8_x4_b16(bf[ip], sb + ada_sw64_byte(br, k_byte + b_ld_half * 16));
+            vx::gpu::ldmatrix_m8n8_x4_b16(bf[0][ip], sb + ada_sw64_byte(br, b_ld_half * 16));
           }
+          vx::gpu::ldmatrix_m8n8_x4_b16(af[0], sa + ada_sw64_byte(wm * kWM + a_ld_row, a_ld_half * 16));
 #pragma unroll
-          for (int im = 0; im < kMmaM; ++im) {
-            uint32_t af[4];
-            const int r = wm * kWM + im * 16 + a_ld_row;
-            vx::gpu::ldmatrix_m8n8_x4_b16(af, sa + ada_sw64_byte(r, k_byte + a_ld_half * 16));
+          for (int ks = 0; ks < 2; ++ks) {
+            const int k_byte = ks * 32;
+#pragma unroll
+            for (int im = 0; im < kMmaM; ++im) {
+              if (im + 1 < kMmaM) {
+                const int r_next = wm * kWM + (im + 1) * 16 + a_ld_row;
+                vx::gpu::ldmatrix_m8n8_x4_b16(af[(im + 1) & 1], sa + ada_sw64_byte(r_next, k_byte + a_ld_half * 16));
+              } else if (ks == 0) {
+#pragma unroll
+                for (int ip = 0; ip < kBNPairs; ++ip) {
+                  const int br = wn * kWN + ip * 16 + b_ld_row;
+                  vx::gpu::ldmatrix_m8n8_x4_b16(bf[1][ip], sb + ada_sw64_byte(br, 32 + b_ld_half * 16));
+                }
+                vx::gpu::ldmatrix_m8n8_x4_b16(af[(im + 1) & 1],
+                                              sa + ada_sw64_byte(wm * kWM + a_ld_row, 32 + a_ld_half * 16));
+              }
+              const uint32_t* a_cur = af[im & 1];
+#pragma unroll
+              for (int ip = 0; ip < kBNPairs; ++ip) {
+                vx::gpu::mma_m16n8k32_f16_e4m3(sub_h[im][2 * ip][0], sub_h[im][2 * ip][1],
+                                               a_cur[0], a_cur[1], a_cur[2], a_cur[3],
+                                               bf[ks][ip][0], bf[ks][ip][1]);
+                vx::gpu::mma_m16n8k32_f16_e4m3(sub_h[im][2 * ip + 1][0], sub_h[im][2 * ip + 1][1],
+                                               a_cur[0], a_cur[1], a_cur[2], a_cur[3],
+                                               bf[ks][ip][2], bf[ks][ip][3]);
+              }
+            }
+          }
+        } else {
+#pragma unroll
+          for (int ks = 0; ks < 2; ++ks) {
+            const int k_byte = ks * 32;
+            uint32_t bf[kBNPairs][4];
 #pragma unroll
             for (int ip = 0; ip < kBNPairs; ++ip) {
-              vx::gpu::mma_m16n8k32_f16_e4m3(sub_h[im][2 * ip][0], sub_h[im][2 * ip][1],
-                                             af[0], af[1], af[2], af[3], bf[ip][0], bf[ip][1]);
-              vx::gpu::mma_m16n8k32_f16_e4m3(sub_h[im][2 * ip + 1][0], sub_h[im][2 * ip + 1][1],
-                                             af[0], af[1], af[2], af[3], bf[ip][2], bf[ip][3]);
+              const int br = wn * kWN + ip * 16 + b_ld_row;
+              vx::gpu::ldmatrix_m8n8_x4_b16(bf[ip], sb + ada_sw64_byte(br, k_byte + b_ld_half * 16));
+            }
+            if constexpr (kMmaM >= 2) {
+              uint32_t af[2][4];
+              vx::gpu::ldmatrix_m8n8_x4_b16(af[0], sa + ada_sw64_byte(wm * kWM + a_ld_row, k_byte + a_ld_half * 16));
+#pragma unroll
+              for (int im = 0; im < kMmaM; ++im) {
+                if (im + 1 < kMmaM) {
+                  const int r_next = wm * kWM + (im + 1) * 16 + a_ld_row;
+                  vx::gpu::ldmatrix_m8n8_x4_b16(af[(im + 1) & 1],
+                                                sa + ada_sw64_byte(r_next, k_byte + a_ld_half * 16));
+                }
+                const uint32_t* a_cur = af[im & 1];
+#pragma unroll
+                for (int ip = 0; ip < kBNPairs; ++ip) {
+                  vx::gpu::mma_m16n8k32_f16_e4m3(sub_h[im][2 * ip][0], sub_h[im][2 * ip][1],
+                                                 a_cur[0], a_cur[1], a_cur[2], a_cur[3], bf[ip][0], bf[ip][1]);
+                  vx::gpu::mma_m16n8k32_f16_e4m3(sub_h[im][2 * ip + 1][0], sub_h[im][2 * ip + 1][1],
+                                                 a_cur[0], a_cur[1], a_cur[2], a_cur[3], bf[ip][2], bf[ip][3]);
+                }
+              }
+            } else {
+#pragma unroll
+              for (int im = 0; im < kMmaM; ++im) {
+                uint32_t af[4];
+                const int r = wm * kWM + im * 16 + a_ld_row;
+                vx::gpu::ldmatrix_m8n8_x4_b16(af, sa + ada_sw64_byte(r, k_byte + a_ld_half * 16));
+#pragma unroll
+                for (int ip = 0; ip < kBNPairs; ++ip) {
+                  vx::gpu::mma_m16n8k32_f16_e4m3(sub_h[im][2 * ip][0], sub_h[im][2 * ip][1],
+                                                 af[0], af[1], af[2], af[3], bf[ip][0], bf[ip][1]);
+                  vx::gpu::mma_m16n8k32_f16_e4m3(sub_h[im][2 * ip + 1][0], sub_h[im][2 * ip + 1][1],
+                                                 af[0], af[1], af[2], af[3], bf[ip][2], bf[ip][3]);
+                }
+              }
             }
           }
         }
@@ -339,19 +400,42 @@ __global__ void __launch_bounds__(256, 2) k_ada_fp8_block128_gemm_sm89(
           const int br = wn * kWN + ip * 16 + b_ld_row;
           vx::gpu::ldmatrix_m8n8_x4_b16(bf[ip], sb + ada_sw64_byte(br, k_byte + b_ld_half * 16));
         }
+        if constexpr (kMmaM >= 2 && BM == 64) {
+          uint32_t af[2][4];
+          vx::gpu::ldmatrix_m8n8_x4_b16(af[0], sa + ada_sw64_byte(wm * kWM + a_ld_row, k_byte + a_ld_half * 16));
 #pragma unroll
-        for (int im = 0; im < kMmaM; ++im) {
-          uint32_t af[4];
-          const int r = wm * kWM + im * 16 + a_ld_row;
-          vx::gpu::ldmatrix_m8n8_x4_b16(af, sa + ada_sw64_byte(r, k_byte + a_ld_half * 16));
+          for (int im = 0; im < kMmaM; ++im) {
+            if (im + 1 < kMmaM) {
+              const int r_next = wm * kWM + (im + 1) * 16 + a_ld_row;
+              vx::gpu::ldmatrix_m8n8_x4_b16(af[(im + 1) & 1],
+                                            sa + ada_sw64_byte(r_next, k_byte + a_ld_half * 16));
+            }
+            const uint32_t* a_cur = af[im & 1];
 #pragma unroll
-          for (int ip = 0; ip < kBNPairs; ++ip) {
-            vx::gpu::mma_m16n8k32_f32_e4m3(sub_f[im][2 * ip][0], sub_f[im][2 * ip][1],
-                                           sub_f[im][2 * ip][2], sub_f[im][2 * ip][3],
-                                           af[0], af[1], af[2], af[3], bf[ip][0], bf[ip][1]);
-            vx::gpu::mma_m16n8k32_f32_e4m3(sub_f[im][2 * ip + 1][0], sub_f[im][2 * ip + 1][1],
-                                           sub_f[im][2 * ip + 1][2], sub_f[im][2 * ip + 1][3],
-                                           af[0], af[1], af[2], af[3], bf[ip][2], bf[ip][3]);
+            for (int ip = 0; ip < kBNPairs; ++ip) {
+              vx::gpu::mma_m16n8k32_f32_e4m3(sub_f[im][2 * ip][0], sub_f[im][2 * ip][1],
+                                             sub_f[im][2 * ip][2], sub_f[im][2 * ip][3],
+                                             a_cur[0], a_cur[1], a_cur[2], a_cur[3], bf[ip][0], bf[ip][1]);
+              vx::gpu::mma_m16n8k32_f32_e4m3(sub_f[im][2 * ip + 1][0], sub_f[im][2 * ip + 1][1],
+                                             sub_f[im][2 * ip + 1][2], sub_f[im][2 * ip + 1][3],
+                                             a_cur[0], a_cur[1], a_cur[2], a_cur[3], bf[ip][2], bf[ip][3]);
+            }
+          }
+        } else {
+#pragma unroll
+          for (int im = 0; im < kMmaM; ++im) {
+            uint32_t af[4];
+            const int r = wm * kWM + im * 16 + a_ld_row;
+            vx::gpu::ldmatrix_m8n8_x4_b16(af, sa + ada_sw64_byte(r, k_byte + a_ld_half * 16));
+#pragma unroll
+            for (int ip = 0; ip < kBNPairs; ++ip) {
+              vx::gpu::mma_m16n8k32_f32_e4m3(sub_f[im][2 * ip][0], sub_f[im][2 * ip][1],
+                                             sub_f[im][2 * ip][2], sub_f[im][2 * ip][3],
+                                             af[0], af[1], af[2], af[3], bf[ip][0], bf[ip][1]);
+              vx::gpu::mma_m16n8k32_f32_e4m3(sub_f[im][2 * ip + 1][0], sub_f[im][2 * ip + 1][1],
+                                             sub_f[im][2 * ip + 1][2], sub_f[im][2 * ip + 1][3],
+                                             af[0], af[1], af[2], af[3], bf[ip][2], bf[ip][3]);
+            }
           }
         }
       }
@@ -440,16 +524,16 @@ inline bool launch_ada_fp8_block128_gemm(
   const AdaFp8TilePlan tp = plan_ada_fp8_tile(M, N_strip, K, tel, env);
   const int dev = tel.device;
 
-  auto launch_cfg = [&]<bool USE_F16, int BM, int BN>() -> bool {
+  auto launch_cfg = [&]<bool USE_F16, int BM, int BN, int MIN_BLK>() -> bool {
     constexpr size_t kSmem = 3ull * (static_cast<size_t>(BM) * 64ull + static_cast<size_t>(BN) * 64ull);
     static vx::gpu::PerDeviceOnce attr_done;
     if (attr_done.needs_init(dev, stream)) {
       if (kSmem > 49152ull) {
-        (void)cudaFuncSetAttribute(k_ada_fp8_block128_gemm_sm89<OutSegT, USE_F16, BM, BN>,
+        (void)cudaFuncSetAttribute(k_ada_fp8_block128_gemm_sm89<OutSegT, USE_F16, BM, BN, MIN_BLK>,
                                    cudaFuncAttributeMaxDynamicSharedMemorySize,
                                    static_cast<int>(kSmem));
       }
-      (void)cudaFuncSetAttribute(k_ada_fp8_block128_gemm_sm89<OutSegT, USE_F16, BM, BN>,
+      (void)cudaFuncSetAttribute(k_ada_fp8_block128_gemm_sm89<OutSegT, USE_F16, BM, BN, MIN_BLK>,
                                  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
       attr_done.mark_done(dev);
     }
@@ -457,7 +541,7 @@ inline bool launch_ada_fp8_block128_gemm(
                     static_cast<unsigned>((M + BM - 1) / BM));
     ada_launch_kernel_or_throw(
         "k_ada_fp8_block128_gemm_sm89",
-        &k_ada_fp8_block128_gemm_sm89<OutSegT, USE_F16, BM, BN>,
+        &k_ada_fp8_block128_gemm_sm89<OutSegT, USE_F16, BM, BN, MIN_BLK>,
         grid, dim3(256), kSmem, stream,
         d_b_codes, d_b_scales, N_strip, K, row_offset,
         d_a_codes, d_a_scales, M, out_segs, accumulate, m_offset);
@@ -465,12 +549,13 @@ inline bool launch_ada_fp8_block128_gemm(
   };
 
   if (tp.use_f16_acc) {
-    if (tp.bm == 64 && tp.bn == 128) return launch_cfg.template operator()<true, 64, 128>();
-    if (tp.bm == 128 && tp.bn == 64) return launch_cfg.template operator()<true, 128, 64>();
-    return launch_cfg.template operator()<true, 64, 64>();
+    if (tp.bm == 128 && tp.bn == 128) return launch_cfg.template operator()<true, 128, 128, 1>();
+    if (tp.bm == 64 && tp.bn == 128) return launch_cfg.template operator()<true, 64, 128, 2>();
+    if (tp.bm == 128 && tp.bn == 64) return launch_cfg.template operator()<true, 128, 64, 2>();
+    return launch_cfg.template operator()<true, 64, 64, 2>();
   } else {
-    if (tp.bm == 128) return launch_cfg.template operator()<false, 128, 64>();
-    return launch_cfg.template operator()<false, 64, 64>();
+    if (tp.bm == 128) return launch_cfg.template operator()<false, 128, 64, 2>();
+    return launch_cfg.template operator()<false, 64, 64, 2>();
   }
 }
 

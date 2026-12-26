@@ -57,6 +57,7 @@ struct Ds41TopologyInput {
   // and a 4-GPU native-atomic NVLink clique on indices `{0, 1, 2, 3}` for >= 4 GPUs
   // (plus bidirectional P2P between extras `{4, 5}` for 6x what-if when `VXDS_EP_AUX=0`).
   bool has_link_info = false;
+  bool host_mapped_tp2_ok = false;
   std::vector<uint8_t> p2p_matrix;
   std::vector<uint8_t> native_atomic_matrix;
   std::vector<int> perf_rank_matrix;
@@ -362,7 +363,8 @@ inline Ds41TopologyChoice ds41_select_host_topology(const Ds41TopologyInput& in)
       has_p2p = true;
       ch.assumption_note = "assumed bidirectional P2P between the 2 what-if GPUs (TP+EP-2; set VXDS_FORCE_PP=1 for PP-2)";
     }
-    if (has_p2p) {
+    const bool host_tp2 = !has_p2p && in.host_mapped_tp2_ok && resolve_flag(-1, "VXDS_HOST_TP2", true);
+    if (has_p2p || host_tp2) {
       ch.kind = Ds41TopologyKind::TpEp2;
       ch.primary_indices = {0, 1};
       ch.pre_tp2_indices = {0, 1};
@@ -377,7 +379,7 @@ inline Ds41TopologyChoice ds41_select_host_topology(const Ds41TopologyInput& in)
         cp.layer_begin = 0;
         cp.layer_end = Config::kNumLayers;
       }
-      ch.name = "TP+EP-2 (P2P)";
+      ch.name = has_p2p ? "TP+EP-2 (P2P)" : "TP+EP-2 (Host-Mapped)";
       return ds41_validate_topology_choice(std::move(ch));
     }
   }

@@ -133,5 +133,7 @@ void pf_tpep_cublas_prepare_x_and_gemm(TpCublasDev& D, const kern::PfGemmArgs& a
 void pf_tpep_cublas_prepare_x_and_gemm_locked(TpCublasDev& D, const kern::PfGemmArgs& a, const __half* w_f16,
                                               bool hilo, cudaStream_t s, float alpha = 1.0f, bool out_f16 = false);
 bool pf_tpep_cublas_try_f32_dense(const kern::PfGemmArgs& a, cudaStream_t s);
+const __half* pf_tpep_cublas_get_ext_f16(int dev, const float* raw_x, int64_t raw_ldx, int n_tok, int K, cudaStream_t s);
+void pf_tpep_cublas_sync_after_bw(int dev, const float* raw_x, const void* y_dst);
 
 }  // namespace vx::gpu

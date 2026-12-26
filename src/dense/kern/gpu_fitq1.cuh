@@ -215,6 +215,29 @@ void launch_m5_fitq1_plain8_linear_split2(const uint8_t* u8_w, const uint16_t* s
                                           float* y1, int ld_y1, float* y2, int ld_y2,
                                           bool exact_mode, bool det_mode, cudaStream_t s);
 
+// Returns true if the current CUDA device supports scaled Plain8 GPU-unpack kernels (Ampere sm_80+).
+bool fitq1_plain8_scaled_supported();
+
+// Bit-exact GPU unpack of a FITQ 1.0 packed trellis matrix (t2..t6) into row-major uint8_t[M, K].
+// Requires (M % 16) == 0 and (K % 16) == 0.
+void launch_m5_fitq1_unpack_to_u8(uint8_t code, const uint32_t* streams, int M, int K,
+                                  uint8_t* u8_out, cudaStream_t s);
+
+// Scaled Plain8 linear with full FITQ 1.0 epilogue (unit, c256, fused rot_out=128 + out_signs, Fitq1OutSeg4).
+// Bit-exact equivalent of launch_m5_fitq1_packed_linear_segs on GPU-unpacked u8 weights (zero trellis decode).
+// Requires Ampere sm_80+ (`fitq1_plain8_scaled_supported()`).
+void launch_m5_fitq1_plain8_scaled_linear_segs(const uint8_t* u8_w, const uint16_t* s_row,
+                                               const uint32_t* out_signs, float unit, int32_t c256, int rot_out,
+                                               const int8_t* x_i8, const float* x_scale, const int32_t* x_sum,
+                                               int R, int M, int K, const Fitq1OutSeg4& segs,
+                                               bool add_to_y, cudaStream_t s);
+
+void launch_m5_fitq1_plain8_scaled_linear(const uint8_t* u8_w, const uint16_t* s_row,
+                                          const uint32_t* out_signs, float unit, int32_t c256, int rot_out,
+                                          const int8_t* x_i8, const float* x_scale, const int32_t* x_sum,
+                                          int R, int M, int K, int ld_y, bool add_to_y,
+                                          float* y_out, float* y_tmp, cudaStream_t s);
+
 // Fused vocab-sharded Plain8 LM head (rot_out == 1) + 2-stage Argmax (zero global d_logits traffic!).
 // Returns true if handled natively (R <= 16 && (K & 15) == 0 && rot_out == 1).
 bool launch_m5_fitq1_plain8_lm_argmax(const uint8_t* u8_w, const uint16_t* s_row,

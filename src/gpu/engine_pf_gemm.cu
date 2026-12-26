@@ -536,8 +536,26 @@ bool pf_try_tpep_cublas_dense(const PfGemmArgs& a, bool hilo, cudaStream_t s) {
 
 template <int T, bool HILO, bool L4 = false>
 void pf_launch_h(PfGemmArgs a, dim3 grid, cudaStream_t s, int cc) {
+#if defined(CX_ARCH_PACK_BLACKWELL)
+  // Pack #6A: Blackwell 838 TFLOPS MXFP8 dense prefill MUST precede 419-TFLOPS Ampere HMMA/IMMA & 209-TFLOPS cuBLAS!
   if constexpr (!L4 && !HILO && (T == T_Q8_0 || T == T_BF16 || T == T_F16)) {
-    if (cc >= 80 && pf_ampere_dense_imma_try(T, a, s, cc)) return;
+    if (cc >= 120 && !a.tiles && a.mode == PF_OUT_STORE && a.w && a.raw_x && a.y && a.M >= 64 && a.n_tok >= 64) {
+      cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+      const bool capturing = (cudaStreamIsCapturing(s, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone);
+      int dev = 0;
+      if (!capturing && cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 &&
+          !pf_tpep_device_shared(dev) && pf_tpep_cublas_is_tpep_active(dev)) {
+        const __half* ext_f16 = pf_tpep_cublas_get_ext_f16(dev, a.raw_x, a.raw_ldx, a.n_tok, a.K, s);
+        if (vx::arch::blackwell::bw_try_launch_pf_dense_mxfp8(T, a, ext_f16, s, cc)) {
+          pf_tpep_cublas_sync_after_bw(dev, a.raw_x, a.y);
+          return;
+        }
+      }
+    }
+  }
+#endif
+  if constexpr (!L4 && !HILO && (T == T_Q8_0 || T == T_BF16 || T == T_F16)) {
+    if (cc >= 75 && pf_ampere_dense_imma_try(T, a, s, cc)) return;
   }
   if constexpr (!L4) {
     if (!a.tiles && cc >= 70 && pf_try_tpep_cublas_dense<T>(a, HILO && (a.xl != nullptr), s)) return;
@@ -714,6 +732,15 @@ bool pf_tpep_launch_moe_gu_silu(uint32_t, const PfGemmArgs&, int64_t, float*, di
 }
 
 bool pf_fitq_t64_available(int cc_major) {
+  int dev = 0;
+  if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0) {
+    int maj = 0, minr = 0;
+    if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&minr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+        maj == cc_major) {
+      return vx::arch::pf_fitq_t64_supported(maj * 10 + minr);
+    }
+  }
   return vx::arch::pf_fitq_t64_supported(cc_major * 10);
 }
 
@@ -798,6 +825,8 @@ void pf_launch(uint32_t type, const PfGemmArgs& a, dim3 grid, cudaStream_t s) {
 #undef XPVQ
       default: break;
     }
+    if (av.fitq_prerot != 0)
+      fail("prefill: fitq_prerot set without active VTQ T64 kernel for {}", ggml_type_name(type));
   }
   if (lane::is_nl3(static_cast<int>(type)) || lane::is_nl4(static_cast<int>(type))) {
     if (a.K != quant::nl3::kCols || a.M <= 0 || a.M % 4)

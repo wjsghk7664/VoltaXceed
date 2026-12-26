@@ -725,20 +725,17 @@ void Gemma4DFlash::ingest_taps(int slot, const uint16_t* d_taps_bf16, int start_
   impl_->committed[static_cast<size_t>(slot)] = start_pos + n_tokens;
 }
 
-void Gemma4DFlash::propose_block(int slot, int32_t root_token, int n_draft,
-                                 std::vector<int32_t>& draft_out,
-                                 bool want_logits, std::vector<float>* logits_out,
-                                 cudaStream_t s) {
-  draft_out.clear();
-  if (n_draft <= 0 || slot < 0 || slot >= impl_->max_slots) return;
+float* Gemma4DFlash::d_logits_ptr() const { return impl_->d_logits; }
+
+int Gemma4DFlash::propose_block_gpu_logits(int slot, int32_t root_token, int n_draft, cudaStream_t s) {
+  if (n_draft <= 0 || slot < 0 || slot >= impl_->max_slots) return 0;
   G4DF_CK(cudaSetDevice(impl_->device));
   const auto& sp = impl_->spec;
   const int eff_draft = std::min(n_draft, sp.block_size - 1);
   const int q_len = eff_draft + 1;
   const int start = impl_->committed[static_cast<size_t>(slot)];
-  if (start < 0) return;
+  if (start < 0) return 0;
 
-  // Row 0 = root_token embedding, Rows 1..q_len-1 = mask_token embedding (stream-ordered on GPU).
   kern::launch_g4_fill_slot_pos(impl_->d_slots, impl_->d_pos, slot, start, q_len, s, impl_->d_tok_buf, root_token);
   impl_->hooks.embed_fn(impl_->d_tok_buf, 1, impl_->eff_embd_scale, impl_->d_x, s);
   kern::launch_g4_fill_rows(impl_->d_mask_embd, eff_draft, sp.n_embd, impl_->d_x + sp.n_embd, s);
@@ -751,7 +748,6 @@ void Gemma4DFlash::propose_block(int slot, int32_t root_token, int n_draft,
       vx::fail("gemma4 DFlash: propose_block context overflow at pos {} (cap={})", start + q_len, lg.kv_cap);
     }
 
-    // Attention sublayer (bidirectional across the draft block, attending over context + draft block).
     kern::launch_g4_rmsnorm(impl_->d_x, lg.d_attn_norm, sp.rms_eps, impl_->d_x_norm, q_len, sp.n_embd, s);
     kern::launch_g4_linear(&impl_->cublas, lg.wq.type, lg.wq.ptr, lg.wq.row_bytes,
                            impl_->d_x_norm, impl_->d_q,
@@ -785,7 +781,6 @@ void Gemma4DFlash::propose_block(int slot, int32_t root_token, int n_draft,
     kern::launch_g4_add2(impl_->d_x, impl_->d_proj_tmp, impl_->d_x,
                          static_cast<int64_t>(q_len) * sp.n_embd, s);
 
-    // SwiGLU MLP sublayer
     kern::launch_g4_rmsnorm(impl_->d_x, lg.d_ffn_norm, sp.rms_eps, impl_->d_x_norm, q_len, sp.n_embd, s);
     kern::launch_g4_linear(&impl_->cublas, lg.wgate.type, lg.wgate.ptr, lg.wgate.row_bytes,
                            impl_->d_x_norm, impl_->d_gate_buf,
@@ -802,7 +797,6 @@ void Gemma4DFlash::propose_block(int slot, int32_t root_token, int n_draft,
                          static_cast<int64_t>(q_len) * sp.n_embd, s);
   }
 
-  // Final norm on draft rows [1 .. eff_draft] -> shared target LM head + optional softcap.
   kern::launch_g4_rmsnorm(impl_->d_x + sp.n_embd, impl_->d_output_norm, sp.rms_eps,
                           impl_->d_x_norm, eff_draft, sp.n_embd, s);
   impl_->hooks.lm_head_fn(impl_->d_x_norm, eff_draft, impl_->d_logits, s);
@@ -810,6 +804,16 @@ void Gemma4DFlash::propose_block(int slot, int32_t root_token, int n_draft,
     kern::launch_g4_softcap_inplace(
         impl_->d_logits, static_cast<int64_t>(eff_draft) * impl_->hooks.n_vocab, sp.final_logit_softcap, s);
   }
+  return eff_draft;
+}
+
+void Gemma4DFlash::propose_block(int slot, int32_t root_token, int n_draft,
+                                 std::vector<int32_t>& draft_out,
+                                 bool want_logits, std::vector<float>* logits_out,
+                                 cudaStream_t s) {
+  draft_out.clear();
+  const int eff_draft = propose_block_gpu_logits(slot, root_token, n_draft, s);
+  if (eff_draft <= 0) return;
   kern::launch_g4_argmax_simple(impl_->d_logits, eff_draft, impl_->hooks.n_vocab, impl_->d_argmax, s);
 
   draft_out.resize(static_cast<size_t>(eff_draft));

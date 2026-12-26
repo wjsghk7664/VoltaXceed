@@ -72,7 +72,7 @@ bool hi_only_enabled() {
   static const bool on = [] {
     const char* e = std::getenv("VX_TC2_1LIMB");
     if (e && *e) return std::atoi(e) != 0;
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_TURING)
     return true;
 #else
     return false;
@@ -709,7 +709,7 @@ inline bool q8_imma_enabled() {
     const char* e = std::getenv("VX_TC2_Q8_IMMA");
     return (e && *e) ? (std::atoi(e) != 0 ? 1 : 0) : 0;
   }();
-  return env != 0 && device_cc() >= 80;
+  return env != 0 && device_cc() >= 75;
 }
 
 __device__ __forceinline__ int32_t tc2_pack_s8x4(int q0, int q1, int q2, int q3) {
@@ -754,7 +754,7 @@ __device__ __forceinline__ void tc2_quant32_2limb_warp(
 template <int F, int R_CAP, class EP>
 __global__ void __launch_bounds__(kThreads, (R_CAP <= 8) ? 4 : 3)
     tc2_q8_imma16832_kernel(const GemvArgs a, const EP ep, int S, int slot) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   static_assert(F == T_Q8_0 || F == kFmtQ8_0_128, "tc2_q8_imma16832_kernel is for Q8_0 / Q8_0_128 only");
   static_assert(R_CAP == 4 || R_CAP == 8 || R_CAP == 16, "R_CAP must be 4, 8, or 16");
   using D = Fmt16816<F>;
@@ -987,7 +987,7 @@ inline bool compiled_q8_imma_sm80() {
     s_ok[dev].store(-1, std::memory_order_relaxed);
     return false;
   }
-  const bool ok = fa.binaryVersion >= 80 && fa.ptxVersion >= 80;
+  const bool ok = fa.binaryVersion >= 75 && fa.ptxVersion >= 75;
   s_ok[dev].store(ok ? 1 : -1, std::memory_order_relaxed);
   return ok;
 }
@@ -2158,7 +2158,7 @@ inline int splits(int ncols, int total_rows, int qk = 256, int row_cap = 8, int 
   const int64_t rc = static_cast<int64_t>(std::max(1, row_cap));
   const int ws_cap = static_cast<int>(tc2v3::kTc2WsFloats / (rc * std::max(1, total_rows)));
   const int max_s = std::min(8, std::min(std::max(1, nb / 2), std::max(1, ws_cap)));
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_TURING)
   // Wave-aware Split-K optimizer for 108-SM GA100 / Ampere:
   // Eliminates tail-wave quantization (e.g. 2560x10240 R=8 picks S=2 -> 320<=324 CTAs in 1 wave instead of S=3 -> 2 waves).
   int best_s = 1;
@@ -2241,7 +2241,7 @@ inline constexpr int effective_qk(int type, int ncols) {
 bool supported(int type, const GemvArgs& a, int R) {
   if (!enabled() || R < 2 || R > 16 || device_cc() < 75 || !compiled_sm75()) return false;
   if (R > 8) {
-    if (!r16_enabled() || device_cc() < 80 || !is_r16_fmt(type)) return false;
+    if (!r16_enabled() || device_cc() < 75 || !is_r16_fmt(type)) return false;
   } else if (!is_supported_fmt(type)) {
     return false;
   }
@@ -2309,7 +2309,7 @@ inline int launch_f_ret_grid(const GemvArgs& a, int T, cudaStream_t st, const EP
                                 ? ::vx::kern::dense::tc2_bps_cap_tls()
                                 : bps;
         const int max_per_s = std::max(1, bps_run * ::vx::kern::dense::tc2_sms() / S);
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_TURING)
         const int per_s = (ntiles <= 2 * max_per_s) ? ntiles : max_per_s;
 #else
         const int per_s = std::min(ntiles, max_per_s);
@@ -2339,7 +2339,7 @@ inline int launch_f_ret_grid(const GemvArgs& a, int T, cudaStream_t st, const EP
                                 ? ::vx::kern::dense::tc2_bps_cap_tls()
                                 : bps;
         const int max_per_s = std::max(1, bps_run * ::vx::kern::dense::tc2_sms() / S);
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_TURING)
         int per_s = (ntiles <= 2 * max_per_s) ? ntiles : max_per_s;
 #else
         int per_s = std::min(ntiles, max_per_s);
@@ -2374,7 +2374,7 @@ inline int launch_f_ret_grid(const GemvArgs& a, int T, cudaStream_t st, const EP
                             ? ::vx::kern::dense::tc2_bps_cap_tls()
                             : bps;
     const int max_per_s = std::max(1, bps_run * ::vx::kern::dense::tc2_sms() / S);
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_TURING)
     // Avoid static 2x tail-chaining when ntiles slightly exceeds max_per_s (e.g. 2560x12288 R=8: 192 vs 162 ->
     // launching all 192*2=384 CTAs lets hardware dynamically schedule the 60 tail CTAs instead of 2x serializing 30 CTAs).
     int per_s = (ntiles <= 2 * max_per_s) ? ntiles : max_per_s;

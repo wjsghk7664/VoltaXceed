@@ -58,7 +58,8 @@ bool launch_m5_lm_head_q8_0_argmax(const void* W, const float* X, int R, int V_l
                                    bool exact_mode, void* q8_x_scratch,
                                    float* blk_val_scratch, int32_t* blk_idx_scratch,
                                    float* max_val_out, int32_t* argmax_out, cudaStream_t s,
-                                   const uint32_t* mask_words = nullptr, int mask_stride_words = 0);
+                                   const uint32_t* mask_words = nullptr, int mask_stride_words = 0,
+                                   float* blk_lse_scratch = nullptr, float* sum_exp_out = nullptr);
 
 // ---- Wide Residual & Normalization ----
 void launch_m5_init_streams(const float* emb, float* streams, int R, int D, cudaStream_t s);
@@ -241,13 +242,13 @@ void launch_m5_moe_std_up(uint32_t w_type, int ng_max, int K, int M, bool exact_
                           const uint64_t* ptr_up, const int* starts, const int* cell_row,
                           const float* x_f32, const void* x_q8, float* h_out, cudaStream_t s,
                           const int* d_counts = nullptr,
-                          const int* exp_ff_opt = nullptr, int h_stride = 0, int R_hint = 1);
+                          const int* exp_ff_opt = nullptr, int h_stride = 0, int R_hint = 1, int n_cells_hint = 0);
 void launch_m5_moe_std_down(uint32_t w_type, int ng_max, int K, int M, bool exact_mode, bool atomic_out,
                             const uint64_t* ptr_down, const int* starts,
                             const int* cell_row, const float* cell_w,
                             const float* h_f32, const void* h_q8, float* z_out, cudaStream_t s,
                             const int* d_counts = nullptr,
-                            const int* exp_ff_opt = nullptr, int h_stride = 0, int R_hint = 1);
+                            const int* exp_ff_opt = nullptr, int h_stride = 0, int R_hint = 1, int n_cells_hint = 0);
 
 void launch_m5_moe_reduce_cells(const float* cell_out, const int* cell_row, int n_cells,
                                 int R, int D_lat, float* z_out, cudaStream_t s,
@@ -267,14 +268,14 @@ void launch_m5_bump_epoch(uint32_t* d_epoch, cudaStream_t s);
 
 void launch_m5_ll8_allreduce(Ll8Peers8 peers, int rank, int world, bool is_host_ring,
                              const uint32_t* d_epoch, int sync_id, size_t ll8_stride,
-                             float* ar_buf, int64_t n, cudaStream_t s, bool use_f16 = false);
+                             float* ar_buf, int64_t n, cudaStream_t s, bool use_f16 = false, bool use_fp8 = false);
 
 void launch_m5_ll8_allreduce_wide_res_write(Ll8Peers8 peers, int rank, int world, bool is_host_ring,
                                             const uint32_t* d_epoch, int sync_id, size_t ll8_stride,
                                             const float* ar_buf, float* streams,
                                             float ret0, float ret1, float ret2,
                                             float wr0, float wr1, float wr2,
-                                            int R, int D, cudaStream_t s, bool use_f16 = false);
+                                            int R, int D, cudaStream_t s, bool use_f16 = false, bool use_fp8 = false);
 
 // Self-resetting deterministic multi-CTA row reduction barrier (0 cudaMemset, CUDA-Graph safe, bit-exact across ranks).
 struct alignas(16) M5RowBar {
@@ -343,9 +344,19 @@ void launch_m5_apply_logit_penalties(float* logits, int R, int V_local, int v0,
                                      const M5PenaltyDesc* pen_descs, cudaStream_t s);
 
 // Computes per-row (max_val, global_argmax) over local vocab shard [v0, v0 + V_local) with optional bitmask.
+// When `sum_exp_out != nullptr`, also writes exact local sum_{i} exp(logit_i - max_val) in one pass (0 extra kernels).
 void launch_m5_argmax(const float* logits, int R, int V_local, int v0,
                       float* max_val_out, int32_t* argmax_out, cudaStream_t s,
-                      const uint32_t* mask_words = nullptr, int mask_stride_words = 0);
+                      const uint32_t* mask_words = nullptr, int mask_stride_words = 0,
+                      float* sum_exp_out = nullptr);
+
+// Exact double-precision per-row temperature stats over local vocab shard [v0, v0 + V_local):
+// writes local max(z * inv_t), local sum_i exp(double(z_i * inv_t) - double(local_max)),
+// and local logit z[probe_tok[r] - v0] (or -INF if probe_tok[r] is outside this shard).
+void launch_m5_temp_verify_stats(const float* logits, int R, int V_local, int v0, float inv_t,
+                                 const int32_t* d_probe_tok,
+                                 double* max_out, double* sum_exp_out, float* probe_val_out,
+                                 cudaStream_t s);
 
 // Extracts exact local Top-K (1 <= K_req <= 128) finite allowed (val, global_id) pairs per row
 // using 3-pass 11-11-10 radix histogram (deterministic lowest-id tie-break, zero full-vocab D2H).

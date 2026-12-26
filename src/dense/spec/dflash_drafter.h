@@ -100,6 +100,27 @@ struct DFlashProposal {
   float step3_rank_prob[kStep3TopK] = {};
 };
 
+// Pairwise `CandidateSelector` compatibility matrix for Best-First Dynamic Draft Trees (`DDTree` / `DForkTree`, M <= 32).
+// Populated on GPU in ~15 us (`~19.5 KiB` pinned D2H) without inflating `DFlashProposal` (`<= 4 KiB` invariant preserved!).
+struct DFlashDdTreeCandidates {
+  static constexpr int kMaxDepth = 16;
+  static constexpr int kMaxTopK = 16;
+  static constexpr int kParentStride = kMaxTopK + 1;  // [0..top_k-1] = prev-depth top-k; [top_k] = root_token
+
+  int32_t depth = 0;       // Valid draft depths (0..kMaxDepth)
+  int32_t top_k = 0;       // Candidates per depth (0..kMaxTopK)
+  int32_t has_compat = 0;  // 1 when DFlash-2 pairwise `compat` is valid; 0 for DFlash-1 unary-only
+  int32_t pad0 = 0;
+
+  int32_t cand_ids[kMaxDepth * kMaxTopK] = {};
+  float cand_unary[kMaxDepth * kMaxTopK] = {};
+  float row_mass[kMaxDepth] = {};
+  // Layout: compat[((d * (top_k + 1) + p) * top_k) + c]
+  // For d == 0 or p == top_k: parent is `root_token`.
+  // For d > 0 and p < top_k: parent is `cand_ids[(d - 1) * top_k + p]`.
+  float compat[kMaxDepth * kParentStride * kMaxTopK] = {};
+};
+
 struct BatchTapIngestItem {
   int slot_id = 0;
   int start_pos = 0;
@@ -126,6 +147,7 @@ struct BatchDraftResult {
 
 bool is_dflash_gguf(const vx::gguf::ModelFiles& mf);
 uint64_t estimate_dflash_vram_bytes(const vx::gguf::ModelFiles& mf, int max_context, int max_slots = 1);
+int run_dflash_svd_and_ddtree_kcheck(int device);
 
 class DFlashDrafter {
  public:
@@ -133,7 +155,8 @@ class DFlashDrafter {
                 engine::HybridDenseEngine& target,
                 int device = 0,
                 int max_context = 4096,
-                int max_slots = 1);
+                int max_slots = 1,
+                std::string svd_head_path = {});
   ~DFlashDrafter();
   DFlashDrafter(const DFlashDrafter&) = delete;
   DFlashDrafter& operator=(const DFlashDrafter&) = delete;
@@ -141,6 +164,7 @@ class DFlashDrafter {
   const DFlashSpec& spec() const;
   int block_size() const;
   bool has_candidate_selector() const;
+  bool has_svd_draft_head() const;
   int selector_top_k() const;
   bool supports_sparse_proposal() const;
   int proposal_top_k() const;
@@ -206,7 +230,8 @@ class DFlashDrafter {
                      int32_t* sparse_cand_ids_out = nullptr,
                      float* sparse_cand_probs_out = nullptr,
                      DFlashProposal* proposal_out = nullptr,
-                     int max_draft_out = 0);
+                     int max_draft_out = 0,
+                     DFlashDdTreeCandidates* ddtree_out = nullptr);
 
   // 2-Step Semi-Autoregressive Block-Diffusion Continuation (`M = 32` single-read Target verification!):
   // Conditions `[root_token, prefix_draft_tokens...]` (`1 + P` concrete embeddings, clean prefix mask) followed by
@@ -231,7 +256,8 @@ class DFlashDrafter {
                 int device,
                 int tp_rank,
                 int max_context,
-                int max_slots);
+                int max_slots,
+                std::string svd_head_path = {});
 
   void ingest_batch_indexed_taps_single(const uint16_t* d_taps_bf16,
                                         std::span<const BatchTapIngestItem> items,

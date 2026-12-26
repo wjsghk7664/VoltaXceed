@@ -7,8 +7,10 @@
 #   40GbE RemoteAux + 1-Graph MTP/DFlash2/DMTP + LoRA hot-load.
 target_sources(vxhost PRIVATE
   ${CMAKE_CURRENT_LIST_DIR}/mistral5_fitq1_cpu.cpp
+  ${CMAKE_CURRENT_LIST_DIR}/mistral5_mxfp4_cpu.cpp
   ${CMAKE_CURRENT_LIST_DIR}/mistral5_cpu_moe.cpp
   ${CMAKE_CURRENT_LIST_DIR}/mistral5_remote_aux_proto.cpp
+  ${CMAKE_CURRENT_LIST_DIR}/vtq_mod/mistral5_pp_client.cpp
 )
 
 # Include from top-level CMakeLists.txt after src/serve/serve.cmake and
@@ -22,6 +24,7 @@ if(VX_CUDA)
     ${CMAKE_CURRENT_LIST_DIR}/mistral5_engine.cu
     ${CMAKE_CURRENT_LIST_DIR}/mistral5_backend.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mistral5_remote_aux.cu
+    ${CMAKE_CURRENT_LIST_DIR}/vtq_mod/mistral5_pp_worker.cu
     ${CMAKE_CURRENT_LIST_DIR}/vtq_mod/mistral5_kernels.cu
     ${CMAKE_CURRENT_LIST_DIR}/vtq_mod/mistral5_engine.cu
     ${CMAKE_CURRENT_LIST_DIR}/vtq_mod/mistral5_engine_load.cu

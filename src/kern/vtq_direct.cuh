@@ -298,6 +298,7 @@ __global__ void __launch_bounds__(128, 4) vtq_direct_kernel(
   const int ra = (lane & 1) + 4 * (lane >> 4);
   const int ca = 4 * q + (lane & 2);
   const int rr = 4 * q + (lane & 1) + (lane & 16);
+  (void)ra; (void)ca; (void)rr;
 
   for (int g = static_cast<int>(blockIdx.y); g < ng; g += static_cast<int>(gridDim.y)) {
     const uint8_t* w = reinterpret_cast<const uint8_t*>(ptr[g]) + offs;
@@ -351,6 +352,35 @@ __global__ void __launch_bounds__(128, 4) vtq_direct_kernel(
         const int src = ec + (j < nc ? j : 0);
         const int id = Down ? src : index[src];
         const VtqAct128* ax_base = x + static_cast<int64_t>(id) * NB;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+        float acc0 = 0.0f, acc1 = 0.0f;
+#pragma unroll 1
+        for (int b = 0; b < NB; ++b) {
+          float d;
+          uint32_t mw[8];
+          if constexpr (Register) direct_decode_reg<VTYPE>(w + static_cast<int64_t>(b) * TB, lane, rbook, d, mw);
+          else vtq_load_decode_lane_qp_lut<VTYPE, true>(w + static_cast<int64_t>(b) * TB, lane, shared_table, d, mw);
+          vtq_accum_block_imma8816_sm75(acc0, acc1, mw, d, ax_base + b, lane, q);
+        }
+        const int r_out = lane >> 2;
+        const int c0_out = (lane & 3) * 2;
+        auto emit_vd = [&](int c, float val) {
+          if (c >= nc) return;
+          if constexpr (Down) {
+            if (ybuf_accum_opt) {
+              const int cell = index[ec + c];
+              atomicAdd(ybuf_accum_opt + static_cast<int64_t>(ent_tok_opt[ec + c]) * M + row + r_out,
+                        __ldg(wts_opt + cell) * val);
+            } else {
+              out[static_cast<int64_t>(index[ec + c]) * M + r_out] = val;
+            }
+          } else {
+            out[static_cast<int64_t>(ec + c) * M + r_out] = val;
+          }
+        };
+        emit_vd(c0_out, acc0);
+        emit_vd(c0_out + 1, acc1);
+#else
         float acc[8] = {};
 #pragma unroll 1
         for (int b = 0; b < NB; ++b) {
@@ -400,6 +430,7 @@ __global__ void __launch_bounds__(128, 4) vtq_direct_kernel(
             }
           }
         }
+#endif
       } else {
         const int nc1 = nc - 8;
         const int src0 = ec + j;
@@ -408,6 +439,37 @@ __global__ void __launch_bounds__(128, 4) vtq_direct_kernel(
         const int id1 = Down ? src1 : index[src1];
         const VtqAct128* ax0_base = x + static_cast<int64_t>(id0) * NB;
         const VtqAct128* ax1_base = x + static_cast<int64_t>(id1) * NB;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+        float acc0_0 = 0.0f, acc0_1 = 0.0f, acc1_0 = 0.0f, acc1_1 = 0.0f;
+#pragma unroll 1
+        for (int b = 0; b < NB; ++b) {
+          float d;
+          uint32_t mw[8];
+          if constexpr (Register) direct_decode_reg<VTYPE>(w + static_cast<int64_t>(b) * TB, lane, rbook, d, mw);
+          else vtq_load_decode_lane_qp_lut<VTYPE, true>(w + static_cast<int64_t>(b) * TB, lane, shared_table, d, mw);
+          vtq_accum_block_imma8816_sm75(acc0_0, acc0_1, mw, d, ax0_base + b, lane, q);
+          vtq_accum_block_imma8816_sm75(acc1_0, acc1_1, mw, d, ax1_base + b, lane, q);
+        }
+        const int r_out = lane >> 2;
+        const int c0_out = (lane & 3) * 2;
+        auto emit_vd2 = [&](int c_abs, float val) {
+          if constexpr (Down) {
+            if (ybuf_accum_opt) {
+              const int cell = index[ec + c_abs];
+              atomicAdd(ybuf_accum_opt + static_cast<int64_t>(ent_tok_opt[ec + c_abs]) * M + row + r_out,
+                        __ldg(wts_opt + cell) * val);
+            } else {
+              out[static_cast<int64_t>(index[ec + c_abs]) * M + r_out] = val;
+            }
+          } else {
+            out[static_cast<int64_t>(ec + c_abs) * M + r_out] = val;
+          }
+        };
+        emit_vd2(c0_out, acc0_0);
+        emit_vd2(c0_out + 1, acc0_1);
+        if (c0_out < nc1) emit_vd2(8 + c0_out, acc1_0);
+        if (c0_out + 1 < nc1) emit_vd2(8 + c0_out + 1, acc1_1);
+#else
         float acc0[8] = {}, acc1[8] = {};
 #pragma unroll 1
         for (int b = 0; b < NB; ++b) {
@@ -477,6 +539,7 @@ __global__ void __launch_bounds__(128, 4) vtq_direct_kernel(
             }
           }
         }
+#endif
       }
       ec = next_ec;
     }

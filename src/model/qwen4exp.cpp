@@ -102,6 +102,7 @@ const char* layer_kind_name(LayerKind k) { return k == LayerKind::GDN ? "GDN" : 
 const char* layer_kind_name(LayerKind k, ArchKind arch) {
   if (arch == ArchKind::Mistral5) return k == LayerKind::GDN ? "GDP" : "DSA";
   if (arch == ArchKind::Gemma4) return k == LayerKind::GDN ? "SWA" : "Global";
+  if (arch == ArchKind::HyV4Flash) return k == LayerKind::GDN ? "SWA" : "DSA";
   return layer_kind_name(k);
 }
 
@@ -119,9 +120,10 @@ ModelBinding bind_model(const gguf::ModelFiles& mf) {
   if (!arch) fail("no general.architecture in the model files");
   const std::string& a = arch->as_string();
   if (a == "qwen4exp") return bind_qwen4exp(mf);
-  if (a == "mistral5") return bind_mistral5(mf);
+  if (a == "mistral5" || a == "nemochonk") return bind_mistral5(mf);
   if (a == "gemma4" || a == "gemma4_text") return bind_gemma4(mf);
-  fail("unsupported model architecture '{}' (supported: qwen4exp, mistral5, gemma4)", a);
+  if (a == "hy_v4_flash") return bind_hy4(mf);
+  fail("unsupported model architecture '{}' (supported: qwen4exp, mistral5, nemochonk, gemma4, hy_v4_flash)", a);
 }
 
 const char* category_name(Category c) {

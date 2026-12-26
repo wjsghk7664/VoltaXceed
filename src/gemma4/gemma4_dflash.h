@@ -104,6 +104,10 @@ class Gemma4DFlash {
                      bool want_logits, std::vector<float>* logits_out,
                      cudaStream_t s);
 
+  // Zero-D2H GPU logits path for lossless GPU dsampler (returns eff_draft; post-softcap logits stay in d_logits_ptr()).
+  int propose_block_gpu_logits(int slot, int32_t root_token, int n_draft, cudaStream_t s);
+  float* d_logits_ptr() const;
+
  private:
   struct Impl;
   std::unique_ptr<Impl> impl_;

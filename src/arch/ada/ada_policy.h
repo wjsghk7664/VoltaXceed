@@ -99,6 +99,7 @@ struct AdaEnvConfig {
   AdaTriState enable_vtq_fp8_pf = AdaTriState::Auto;
   AdaTriState enable_l2_persist = AdaTriState::Auto;
   AdaTriState enable_nvfp4_m1_2st = AdaTriState::Auto;
+  AdaTriState enable_fp8_128x128 = AdaTriState::Auto;
   Fp8AccumPref fp8_accum_pref = Fp8AccumPref::Auto;
   double l2_persist_frac_override = -1.0;  // < 0 => auto (0.50 WDDM, 0.70 Linux/TCC)
   int strip_rows_override = 0;             // <= 0 => auto from L2 bytes
@@ -123,6 +124,7 @@ inline AdaEnvConfig read_ada_env_config() {
   cfg.enable_vtq_fp8_pf = parse_tri_env("VX_ADA_VTQ_FP8_PF");
   cfg.enable_l2_persist = parse_tri_env("VX_ADA_L2_PERSIST");
   cfg.enable_nvfp4_m1_2st = parse_tri_env("VX_ADA_NVFP4_M1_2ST");
+  cfg.enable_fp8_128x128 = parse_tri_env("VX_ADA_FP8_128X128");
   if (const char* acc = std::getenv("VX_ADA_FP8_ACC"); acc && *acc) {
     if (std::strcmp(acc, "f16") == 0 || std::strcmp(acc, "fp16") == 0 || std::strcmp(acc, "16") == 0) {
       cfg.fp8_accum_pref = Fp8AccumPref::ForceF16;
@@ -353,7 +355,14 @@ inline AdaFp8TilePlan plan_ada_fp8_tile(int M, int N, int K,
   //   - Large prefill (`M >= 384`, datacenter f32-acc):  `128x64` (36 KiB SMEM, 124 regs, 0 spills)
   //   - Batched spec verify (`M < 384`):                 `64x64`  (24 KiB SMEM,  72 regs, 0 spills -> 3+ CTAs/SM, +31% on Down!)
   const size_t smem_64x128_3s = 3ull * (64ull * 64ull + 128ull * 64ull);  // 36,864 B
-  if (p.use_f16_acc && M >= 384 && N >= 128 && static_cast<size_t>(t.optin_smem_bytes) >= smem_64x128_3s * 2ull) {
+  const int ctas_128x128 = ((M + 127) / 128) * ((N + 127) / 128);
+  const bool want_128x128 =
+      (env.enable_fp8_128x128 == AdaTriState::On && M >= 384) ||
+      (env.enable_fp8_128x128 == AdaTriState::Auto && M >= 1024 && ctas_128x128 >= std::max(1, t.sm_count * 2));
+  if (want_128x128 && p.use_f16_acc && N >= 128) {
+    p.bm = 128;
+    p.bn = 128;
+  } else if (p.use_f16_acc && M >= 384 && N >= 128 && static_cast<size_t>(t.optin_smem_bytes) >= smem_64x128_3s * 2ull) {
     p.bm = 64;
     p.bn = 128;
   } else if (!p.use_f16_acc && M >= 384 && static_cast<size_t>(t.optin_smem_bytes) >= smem_64x128_3s * 2ull) {

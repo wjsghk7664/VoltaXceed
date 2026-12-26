@@ -57,14 +57,15 @@
     std::atomic_ref<uint32_t>(reinterpret_cast<GlobalWords*>(sh_host)->window_open).store(0u, std::memory_order_release);
   }
   void before_launch(uint32_t epoch) {
-    wait_async_after();
     if (pre.live) {
       if (vx_s7_opt_on()) {
         pre_join(epoch);
         return;
       }
+      wait_async_after();
       fail("s3: before_launch while the pre-launched window {} waits for its join", pre.epoch);
     }
+    wait_async_after();
     before_launch_body(epoch, true);
   }
   void before_launch_body(uint32_t epoch, bool on_owner = false) {
@@ -104,10 +105,11 @@
     poll_ws_bg(epoch);
     const double h1 = st_now_s();
     const int ncls = static_cast<int>(cls_bytes.size());
-    std::vector<int> free_c(ncls, 0);
+    std::vector<int> free_c;
+    std::vector<double> rent;
+    mk->class_free_and_rent(epoch - 1, free_c, rent);
     bool any_free = false;
     for (int c = 0; c < ncls; ++c) {
-      free_c[static_cast<size_t>(c)] = mk->free_slots(c, epoch - 1);
       if (free_c[static_cast<size_t>(c)] > 0) any_free = true;
     }
     if (tier_fill_only && !cfg.no_demand_land && !any_free) {
@@ -125,19 +127,9 @@
     // fixed placement: the per-path checks, reproducible mode, and a prefill pass that holds the placement (hold())
     const bool fixed = held > 0 || cfg.reproducible || cfg.force == PathForce::Fallback || cfg.force == PathForce::Cpu;
     if ((g2b > 0 || (sc->single() && (!tier_fill_only || any_free))) && !fixed && !refill_in_flight && !ws_bg_in_flight) {  // single mode: also the margin when the budget is 0
-      std::vector<double> rent(ncls, 1e300);
-      for (int c = 0; c < ncls; ++c)
-        if (free_c[static_cast<size_t>(c)] > 0) rent[static_cast<size_t>(c)] = 0.0;
-      for (int l = 0; l < NL; ++l) {
-        const size_t c = static_cast<size_t>(cls_of_layer[l]);
-        if (free_c[c] > 0) continue;
-        const double inv_b = 1.0 / static_cast<double>(L[l].blob);
-        double min_v = 1e300;
-        for (int e = 0; e < E; ++e)
-          if (mk->resident(l, e) && !mk->pinned(l, e))
-            min_v = std::min(min_v, mk->value(l, e));
-        if (min_v < 1e299) rent[c] = std::min(rent[c], min_v * inv_b);
-      }
+      const double* mk_vals = mk->raw_values();
+      const int* mk_slots = mk->raw_slot_of();
+      const uint64_t* hptrs = host_ptr.data();
       for (int l = 0; l < NL; ++l) {
         const size_t c = static_cast<size_t>(cls_of_layer[l]);
         if (tier_fill_only && free_c[c] <= 0) continue;
@@ -147,10 +139,10 @@
         const double val_thr = std::max(0.0, cfg.sched.g2_hyst * rent[c] * b);
         const size_t base_i = static_cast<size_t>(l) * E;
         for (int e = 0; e < E; ++e) {
-          const double v = mk->value(l, e);
-          if (v <= val_thr) continue;
           const size_t i = base_i + e;
-          if (mk->ptr(l, e) || !host_ptr[i]) continue;
+          const double v = mk_vals[i];
+          if (v <= val_thr) continue;
+          if (mk_slots[i] >= 0 || !hptrs[i]) continue;
           g2c.push_back({v * inv_b, i});
         }
       }
@@ -312,12 +304,14 @@
 
   void abort_window(cudaStream_t main_st, bool victims_untouched) noexcept {
     if (all_vram_static_fast()) return;
-    try { wait_async_after(); } catch (...) {}
     if (pre.live) {
       try { pre_wait(); } catch (...) { pre.live = false; }
       pre_cancelled = false;
       std::lock_guard<std::mutex> lk(pre.mu);
-      pre.err = nullptr;
+      pre.before_err = nullptr;
+      pre.after_err = nullptr;
+    } else {
+      try { wait_async_after(); } catch (...) {}
     }
     if (lane && sh_host)
       std::atomic_ref<uint32_t>(reinterpret_cast<GlobalWords*>(sh_host)->window_open).store(0, std::memory_order_release);
@@ -594,12 +588,13 @@
     bool q_before = false;
     bool stop = false;
     bool live = false;        // owner's view: between pre_begin and pre_join
-    bool async_after = false; // owner's view: async after_sync_body + flush_deferred_body in flight
+    bool async_after = false; // owner's view: async after_sync_body + after_sync_rest in flight
     uint32_t epoch = 0;
     uint32_t after_epoch = 0;
     double after_us = 0;
     std::atomic<bool> need{false}, done{false}, after_done{true}, ready{false};
-    std::exception_ptr err;
+    std::exception_ptr before_err;
+    std::exception_ptr after_err;
   } pre;
   static bool prewarm_on() {
     static const bool on = [] {
@@ -610,9 +605,24 @@
   }
   bool pre_launch_on() const { return !all_vram_static_fast() && cfg.pre_launch > 0 && defer_after(); }
 
+  void snapshot_rep_for_rest() {
+    if (!pend_rep_snap) pend_rep_snap = std::make_unique<RestRepSnap>();
+    RestRepSnap& dst = *pend_rep_snap;
+    const size_t nl = static_cast<size_t>(NL);
+    std::memcpy(dst.st, rep->st, nl * sizeof(gpu::LayerStatDev));
+    std::memcpy(dst.used_bits, rep->used_bits, nl * sizeof(rep->used_bits[0]));
+    dst.cnt_bad = rep->cnt_bad;
+    if (D.mrh) std::memcpy(dst.mrh, rep->mrh, nl * sizeof(rep->mrh[0]));
+    if (D.tdef) {
+      std::memcpy(dst.dstat, rep->dstat, nl * sizeof(rep->dstat[0]));
+      std::memcpy(dst.dtime, rep->dtime, nl * sizeof(rep->dtime[0]));
+    }
+    if (D.late) std::memcpy(dst.lstat, rep->lstat, nl * sizeof(rep->lstat[0]));
+  }
+
   void pre_loop() {
     if (lane && cfg.host_pin) pin_host_thread(true);
-    (void)cudaSetDevice(device);
+    const cudaError_t init_dev_err = cudaSetDevice(device);
     pre.ready.store(true, std::memory_order_release);
     for (;;) {
       uint32_t ep = 0, aep = 0;
@@ -627,22 +637,70 @@
           do_after = true;
           aep = pre.after_epoch;
           aus = pre.after_us;
-        } else if (pre.q_before) {
+        }
+        if (pre.q_before) {
           pre.q_before = false;
           do_before = true;
           ep = pre.epoch;
         }
       }
+      const bool overlap_rest = do_after && do_before && !cfg.reproducible && !slog &&
+                                cfg.win_log.empty() && !cfg.tier && !all_vram_static_fast();
+      if (overlap_rest) {
+        uint32_t rest_ep = 0;
+        double rest_us = 0.0;
+        bool rest_prefill = false;
+        bool have_rest = false;
+        bool stage_ok = false;
+        try {
+          if (init_dev_err != cudaSuccess) VX_CK(cudaSetDevice(device));
+          const double t0 = st_now_s();
+          after_sync_body(aep, aus);
+          if (pend_after.live) {
+            rest_ep = pend_after.epoch;
+            rest_us = pend_after.window_us;
+            rest_prefill = prefill_window;
+            pend_after.live = false;
+            snapshot_rep_for_rest();
+            have_rest = true;
+          }
+          before_launch_body(ep, false);
+          acc.pre_work_us += (st_now_s() - t0) * 1e6;
+          stage_ok = true;
+        } catch (...) {
+          std::lock_guard<std::mutex> lk(pre.mu);
+          if (!pre.before_err) pre.before_err = std::current_exception();
+        }
+        if (!stage_ok || !have_rest) {
+          pre.after_done.store(true, std::memory_order_release);
+          pre.done.store(true, std::memory_order_release);
+        } else {
+          // Publish before_launch immediately so pre_join unblocks without waiting for after_sync_rest;
+          // run EWMA + scheduler updates against pend_rep_snap concurrently with GPU window N+1.
+          pre.done.store(true, std::memory_order_release);
+          try {
+            const double t1 = st_now_s();
+            after_sync_rest(rest_ep, rest_us, pend_rep_snap.get(), rest_prefill ? 1 : 0);
+            acc.pre_work_us += (st_now_s() - t1) * 1e6;
+          } catch (...) {
+            std::lock_guard<std::mutex> lk(pre.mu);
+            if (!pre.after_err) pre.after_err = std::current_exception();
+          }
+          pre.after_done.store(true, std::memory_order_release);
+        }
+        continue;
+      }
       try {
-        VX_CK(cudaSetDevice(device));
-        const double t0 = st_now_s();
+        if (init_dev_err != cudaSuccess) VX_CK(cudaSetDevice(device));
         if (do_after) {
+          const double t0 = st_now_s();
           after_sync_body(aep, aus);
           flush_deferred_body();
           acc.pre_work_us += (st_now_s() - t0) * 1e6;
         }
         if (do_before) {
-          flush_deferred_body();
+          const double t0 = st_now_s();
+          if (!do_after) flush_deferred_body();
           const double t1 = st_now_s();
           // the refill in flight: wait for its event, as the serial boundary poll ~3 ms later would see it complete,
           // unless the join comes first (then the poll sees it in flight, as a late refill does in the serial order);
@@ -661,7 +719,11 @@
         bool cancel_queued_before = false;
         {
           std::lock_guard<std::mutex> lk(pre.mu);
-          if (!pre.err) pre.err = std::current_exception();
+          if (do_before) {
+            if (!pre.before_err) pre.before_err = std::current_exception();
+          } else {
+            if (!pre.after_err) pre.after_err = std::current_exception();
+          }
           if (do_after && pre.q_before) {
             pre.q_before = false;
             cancel_queued_before = true;
@@ -685,7 +747,7 @@
     pre.after_done.store(false, std::memory_order_relaxed);
     {
       std::lock_guard<std::mutex> lk(pre.mu);
-      pre.err = nullptr;
+      pre.after_err = nullptr;
       pre.after_epoch = done_epoch;
       pre.after_us = window_us;
       pre.q_after = true;
@@ -701,8 +763,8 @@
     std::exception_ptr err;
     {
       std::lock_guard<std::mutex> lk(self->pre.mu);
-      err = self->pre.err;
-      self->pre.err = nullptr;
+      err = self->pre.after_err;
+      self->pre.after_err = nullptr;
     }
     return err;
   }
@@ -722,7 +784,7 @@
       wait_async_after();
       const double t0 = st_now_s();
       pre.epoch = epoch;
-      pre.err = nullptr;
+      pre.before_err = nullptr;
       flush_deferred_body();
       before_launch_body(epoch, false);
       acc.pre_work_us += (st_now_s() - t0) * 1e6;
@@ -737,7 +799,8 @@
     if (has_after) pre.after_done.store(false, std::memory_order_relaxed);
     {
       std::lock_guard<std::mutex> lk(pre.mu);
-      pre.err = nullptr;
+      pre.before_err = nullptr;
+      pre.after_err = nullptr;
       if (has_after) {
         pre.after_epoch = done_epoch;
         pre.after_us = window_us;
@@ -750,21 +813,25 @@
     pre.cv.notify_all();
     pre.live = true;
   }
-  std::exception_ptr pre_wait_nothrow() noexcept {  // owner: end the helper's refill wait and wait for both after & before
+  std::exception_ptr pre_join_before_nothrow() noexcept {  // owner: wait only for before_launch (`pre.done`)
     {
       std::lock_guard<std::mutex> lk(pre.mu);
       pre.need.store(true, std::memory_order_release);
     }
     pre.cv.notify_all();
-    std::exception_ptr first_err = wait_async_after_nothrow();
     while (!pre.done.load(std::memory_order_acquire)) std::this_thread::yield();
     pre.live = false;
-    std::exception_ptr second_err;
+    std::exception_ptr err;
     {
       std::lock_guard<std::mutex> lk(pre.mu);
-      second_err = pre.err;
-      pre.err = nullptr;
+      err = pre.before_err;
+      pre.before_err = nullptr;
     }
+    return err;
+  }
+  std::exception_ptr pre_wait_nothrow() noexcept {  // owner: end helper wait and join both before & overlapped after
+    std::exception_ptr first_err = pre_join_before_nothrow();
+    std::exception_ptr second_err = wait_async_after_nothrow();
     return first_err ? first_err : second_err;
   }
   void pre_wait() {
@@ -773,8 +840,8 @@
   void pre_join(uint32_t epoch) {
     if (!pre.live) fail("s3: pre_join without pre_begin");
     const double t0 = st_now_s();
-    const bool late = !pre.after_done.load(std::memory_order_acquire) || !pre.done.load(std::memory_order_acquire);
-    std::exception_ptr err = pre_wait_nothrow();
+    const bool late = !pre.done.load(std::memory_order_acquire);
+    std::exception_ptr err = pre_join_before_nothrow();
     acc.pre_join_us += (st_now_s() - t0) * 1e6;
     ++acc.pre_jobs;
     acc.pre_late += late ? 1 : 0;
@@ -810,14 +877,22 @@
   }
 
   // the rest: market values, scheduler tables and counters from the window's report (rep stays until the next window)
-  void after_sync_rest(uint32_t epoch, double window_us) {
+  void after_sync_rest(uint32_t epoch, double window_us, const RestRepSnap* snap = nullptr, int prefill_override = -1) {
     const double h0 = st_now_s();
+    const gpu::LayerStatDev* st_src = snap ? snap->st : rep->st;
+    const uint32_t (*ub_src)[16] = snap ? snap->used_bits : rep->used_bits;
+    const uint32_t cnt_bad_val = snap ? snap->cnt_bad : rep->cnt_bad;
+    const uint32_t (*mrh_src)[32] = snap ? snap->mrh : rep->mrh;
+    const uint32_t (*dstat_src)[8] = snap ? snap->dstat : rep->dstat;
+    const unsigned long long (*dtime_src)[4] = snap ? snap->dtime : rep->dtime;
+    const uint32_t (*lstat_src)[4] = snap ? snap->lstat : rep->lstat;
+    const bool is_prefill_win = (prefill_override >= 0) ? (prefill_override != 0) : prefill_window;
     std::vector<LayerObs> obs(NL);
     auto d = [](unsigned long long a, unsigned long long b) {
       return b > a ? static_cast<uint32_t>(std::min<unsigned long long>(b - a, 0xffffffffull)) : 0u;
     };
     for (int l = 0; l < NL; ++l) {
-      const gpu::LayerStatDev& s = rep->st[l];
+      const gpu::LayerStatDev& s = st_src[l];
       LayerObs& o = obs[l];
       o.cells = s.cells, o.misses = s.misses, o.cpu_items = s.cpu_items, o.link_pulls = s.link_pulls;
       o.pf_hits = s.pf_hits, o.pf_issued = s.pf_issued, o.fallback_chunks = s.fallback, o.cpu_sums = s.cpu_sums;
@@ -826,40 +901,83 @@
       o.wait_ns = d(s.t_join0, s.t_join1);
       o.pull_ns = d(s.t_pull0, s.t_pull1);
       o.fb_ns = d(s.t_fb0, s.t_fb1);
-      o.layer_ns = l + 1 < NL ? d(s.t_plan0, rep->st[l + 1].t_plan0) : d(s.t_plan0, s.t_join1);
+      o.layer_ns = l + 1 < NL ? d(s.t_plan0, st_src[l + 1].t_plan0) : d(s.t_plan0, s.t_join1);
     }
     // Update P(used in a window) and market utility (saved PCIe link time weighted by the layer's critical-path exposure ratio)
     const double a = cfg.p_use_ewma, one_minus_a = 1.0 - a;
     const bool has_prior = cfg.prior_floor > 0.0 && p_prior.size() >= static_cast<size_t>(NL) * E;
+    const bool has_short = p_short.size() >= static_cast<size_t>(NL) * E;
+    const bool has_tier = (cfg.tier != nullptr);
+    const bool need_note = (mk->evict_policy() != EvictPolicy::Value);
     const double pf = cfg.prior_floor;
     const uint32_t ep1 = epoch + 1;
     const uint32_t rec_w = cfg.land_rec > 0 ? static_cast<uint32_t>(cfg.land_rec) : 0u;
     const double rec_p = cfg.land_rec_p;
+    double* pu_arr = p_use.data();
+    double* ps_arr = has_short ? p_short.data() : nullptr;
+    const double* pr_arr = has_prior ? p_prior.data() : nullptr;
+    uint32_t* lu_arr = last_use.data();
+    double* val_arr = mk->raw_values_mut();
+    const int nw = (E + 31) / 32;
+    constexpr double kDenormFlush = 1e-30;
     for (int l = 0; l < NL; ++l) {
-      const double lu = sc->link_us(l) * sc->exposure(l);
-      const double ssd_lu = cfg.tier ? cfg.tier->ssd_us(l) * cfg.tier->exposure() : 0.0;
+      const double raw_lu = sc->link_us(l) * sc->exposure(l);
+      const double lu = (std::isfinite(raw_lu) && raw_lu >= 0.0) ? raw_lu : 0.0;
+      const double raw_ssd_lu = has_tier ? (cfg.tier->ssd_us(l) * cfg.tier->exposure()) : 0.0;
+      const double ssd_lu = (std::isfinite(raw_ssd_lu) && raw_ssd_lu >= 0.0) ? raw_ssd_lu : 0.0;
       uint32_t uwords[16];
-      const int nw = (E + 31) / 32;
-      for (int w = 0; w < nw; ++w) uwords[w] = rep->used_bits[l][w];
-      const bool has_short = p_short.size() >= static_cast<size_t>(NL) * E;
+      for (int w = 0; w < nw; ++w) uwords[w] = ub_src[l][w];
+      const size_t base = static_cast<size_t>(l) * E;
+      // 1) Fast flat-pointer decay pass over all E experts (flushes IEEE-754 subnormals < 1e-30 to 0.0!)
       for (int e = 0; e < E; ++e) {
-        const size_t i = static_cast<size_t>(l) * E + e;
-        const bool u = (uwords[e >> 5] >> (e & 31)) & 1u;
-        double pu = one_minus_a * p_use[i] + (u ? a : 0.0);
-        p_use[i] = pu;
-        if (has_short) {
-          const double ps = 0.75 * p_short[i] + (u ? 0.25 : 0.0);
-          p_short[i] = ps;
-          pu = std::max(pu, 0.70 * pu + 0.30 * ps);
+        const size_t i = base + static_cast<size_t>(e);
+        double pu = one_minus_a * pu_arr[i];
+        if (pu < kDenormFlush) pu = 0.0;
+        pu_arr[i] = pu;
+        if (ps_arr) {
+          double ps = 0.75 * ps_arr[i];
+          if (ps < kDenormFlush) ps = 0.0;
+          ps_arr[i] = ps;
+          const double blend = 0.70 * pu + 0.30 * ps;
+          if (blend > pu) pu = blend;
         }
-        const double back = (cfg.tier && !cfg.tier->in_ram(i)) ? ssd_lu : 0.0;
-        if (has_prior) pu = std::max(pu, pf * p_prior[i]);
-        if (u) {
-          last_use[i] = ep1;
-          mk->note_access(l, e, epoch);
+        if (pr_arr) {
+          const double floor_v = pf * pr_arr[i];
+          if (floor_v > pu) pu = floor_v;
         }
-        if (rec_w && last_use[i] && ep1 - last_use[i] < rec_w) pu = std::max(pu, rec_p);
-        mk->set_value(l, e, pu * (lu + back));
+        if (rec_w && lu_arr[i] && ep1 - lu_arr[i] < rec_w) {
+          if (rec_p > pu) pu = rec_p;
+        }
+        const double mult = (has_tier && !cfg.tier->in_ram(i)) ? (lu + ssd_lu) : lu;
+        val_arr[i] = pu * mult;
+      }
+      // 2) Sparse pass over ONLY the ~8 active experts set in `uwords`!
+      for (int w = 0; w < nw; ++w) {
+        uint32_t mask = uwords[w];
+        while (mask) {
+          const int bit = std::countr_zero(mask);
+          mask &= (mask - 1u);
+          const int e = (w << 5) + bit;
+          if (e >= E) break;
+          const size_t i = base + static_cast<size_t>(e);
+          double pu = pu_arr[i] + a;
+          pu_arr[i] = pu;
+          if (ps_arr) {
+            const double ps = ps_arr[i] + 0.25;
+            ps_arr[i] = ps;
+            const double blend = 0.70 * pu + 0.30 * ps;
+            if (blend > pu) pu = blend;
+          }
+          if (pr_arr) {
+            const double floor_v = pf * pr_arr[i];
+            if (floor_v > pu) pu = floor_v;
+          }
+          lu_arr[i] = ep1;
+          if (need_note) mk->note_access(l, e, epoch);
+          if (rec_w && rec_p > pu) pu = rec_p;
+          const double mult = (has_tier && !cfg.tier->in_ram(i)) ? (lu + ssd_lu) : lu;
+          val_arr[i] = pu * mult;
+        }
       }
     }
     double busy = 0;
@@ -939,34 +1057,34 @@
     }
     ++acc.windows;
     for (int l = 0; l < NL; ++l)
-      acc.pruned_rows += rep->st[l].pruned, acc.in_place += rep->st[l].in_place, acc.q2_skipped += rep->st[l].q2_skip,
-      acc.p1_swapped += rep->st[l].p1_swap, acc.pf_joined += rep->st[l].pf_join, acc.pf_promoted += rep->st[l].pf_promo,
-      acc.pf_cancelled += rep->st[l].pf_cancel, acc.pf_late += rep->st[l].pf_late;
+      acc.pruned_rows += st_src[l].pruned, acc.in_place += st_src[l].in_place, acc.q2_skipped += st_src[l].q2_skip,
+      acc.p1_swapped += st_src[l].p1_swap, acc.pf_joined += st_src[l].pf_join, acc.pf_promoted += st_src[l].pf_promo,
+      acc.pf_cancelled += st_src[l].pf_cancel, acc.pf_late += st_src[l].pf_late;
     for (int l = 0; l < NL; ++l) {  // link timing (own stamps): pull issue behind the plan, prefetch copy start
-      const gpu::LayerStatDev& s = rep->st[l];
+      const gpu::LayerStatDev& s = st_src[l];
       if (s.t_pull0 && s.t_plan1) acc.pull_issue_us += d(s.t_plan1, s.t_pull0) * 1e-3, ++acc.pull_layers;
-      if (s.t_pfc0 && l > 0 && rep->st[l - 1].t_plan1)
-        acc.pf_start_us += d(rep->st[l - 1].t_plan1, s.t_pfc0) * 1e-3, ++acc.pf_layers;
+      if (s.t_pfc0 && l > 0 && st_src[l - 1].t_plan1)
+        acc.pf_start_us += d(st_src[l - 1].t_plan1, s.t_pfc0) * 1e-3, ++acc.pf_layers;
     }
     if (D.mrh)
       for (int l = 0; l < NL; ++l)
-        for (int q = 0; q < 16; ++q) acc.mr_cells[q] += rep->mrh[l][q], acc.mr_exp[q] += rep->mrh[l][16 + q];
+        for (int q = 0; q < 16; ++q) acc.mr_cells[q] += mrh_src[l][q], acc.mr_exp[q] += mrh_src[l][16 + q];
     if (D.tdef)
       for (int l = 0; l < NL; ++l) {
-        acc.def_cells += rep->dstat[l][0], acc.def_inline += rep->dstat[l][1];
-        acc.def_copied += rep->dstat[l][2], acc.def_inplace += rep->dstat[l][3];
-        acc.dq_pub += rep->dstat[l][4], acc.dq_busy += rep->dstat[l][5];
-        acc.dq_done += rep->dstat[l][6], acc.dq_cancel += rep->dstat[l][7];
-        const unsigned long long* t = rep->dtime[l];
+        acc.def_cells += dstat_src[l][0], acc.def_inline += dstat_src[l][1];
+        acc.def_copied += dstat_src[l][2], acc.def_inplace += dstat_src[l][3];
+        acc.dq_pub += dstat_src[l][4], acc.dq_busy += dstat_src[l][5];
+        acc.dq_done += dstat_src[l][6], acc.dq_cancel += dstat_src[l][7];
+        const unsigned long long* t = dtime_src[l];
         if (t[0] && t[1] > t[0]) acc.def_copy_us += (t[1] - t[0]) * 1e-3;
         if (t[2] && t[3] > t[2]) acc.def_wait_us += (t[3] - t[2]) * 1e-3;
       }
     if (D.late)
       for (int l = 0; l < NL; ++l)
-        acc.late_items += rep->lstat[l][0], acc.late_done += rep->lstat[l][1], acc.late_drop += rep->lstat[l][2];
+        acc.late_items += lstat_src[l][0], acc.late_done += lstat_src[l][1], acc.late_drop += lstat_src[l][2];
     if (cfg.plan_ts)
       for (int l = 0; l < NL; ++l) {
-        const gpu::LayerStatDev& s = rep->st[l];
+        const gpu::LayerStatDev& s = st_src[l];
         const int k = s.cpu_items > 0 ? 1 : 0;
         for (int q = 0; q < 8; ++q) acc.ph_us[k][q] += s.ph_ns[q] * 1e-3;
         acc.ph_n[k] += 1;
@@ -975,7 +1093,7 @@
     if (cfg.diag) {
       auto us = [](unsigned long long a, unsigned long long b) { return b > a && a ? (b - a) * 1e-3 : 0.0; };
       for (int l = 0; l < NL; ++l) {
-        const gpu::LayerStatDev& s = rep->st[l];
+        const gpu::LayerStatDev& s = st_src[l];
         acc.plan_us += us(s.t_plan0, s.t_plan1), acc.shared_us += us(s.t_sh0, s.t_join0), acc.join_us += us(s.t_join0, s.t_join1);
         acc.fb_asm_us += us(s.t_join1, s.t_asm1), acc.down_us += us(s.t_asm1, s.t_end);
         const LayerObs& o = obs[l];
@@ -992,7 +1110,7 @@
       win_wait_us += o.wait_ns * 1e-3;
     }
     last_win_wait_us = NL > 0 ? win_wait_us / static_cast<double>(NL) : 0.0;
-    acc.sum_violations = rep->cnt_bad;
+    acc.sum_violations = cnt_bad_val;
     if (!cfg.win_log.empty()) {  // the windows in order (the bench line's counters mix prompt and generated windows)
       if (!wlog && !(wlog = std::fopen(cfg.win_log.c_str(), "w"))) fail("s3: cannot write win_log {}", cfg.win_log);
       unsigned long long c = 0, m = 0, k = 0, j = 0;
@@ -1026,7 +1144,7 @@
       tier_last_meter_busy_s = ts_now.meter_busy_s;
       tier_last_memcpy_us = ts_now.memcpy_us;
     }
-    if (!prefill_window) {
+    if (!is_prefill_win) {
       ++dec_acc.windows;
       dec_acc.window_us += window_us;
       dec_acc.ewma_us = dec_acc.ewma_us > 0.0 ? (0.875 * dec_acc.ewma_us + 0.125 * window_us) : window_us;
@@ -1093,8 +1211,8 @@
         const double win_cpu_gbs = (W_cpu > 0 && busy >= 200.0 && win_cpu_bytes > 0.0)
                                        ? std::clamp(static_cast<double>(W_cpu) * win_cpu_bytes / (busy * 1e3), 1.0, bw_dram)
                                        : cum_cpu_gbs;
-        const double R_w = (NU > 0 && rep->st[0].policy_raw > 0)
-                               ? std::max(1.0, static_cast<double>(rep->st[0].policy_raw) / static_cast<double>(NU))
+        const double R_w = (NU > 0 && st_src[0].policy_raw > 0)
+                               ? std::max(1.0, static_cast<double>(st_src[0].policy_raw) / static_cast<double>(NU))
                                : 1.0;
         const double t_dense_all_ms = cfg.roofline_dense_ms > 0.0 ? cfg.roofline_dense_ms : cfg.roofline_vram_ms;
         double shexp_sum_b = 0.0;
@@ -1166,7 +1284,7 @@
           const double b_l = static_cast<double>(L[l].blob);
           int u_l = 0;
           for (int w = 0; w < nw_bits; ++w) {
-            uint32_t v = rep->used_bits[l][w];
+            uint32_t v = ub_src[l][w];
             while (v) {
               v &= (v - 1u);
               ++u_l;
@@ -1206,7 +1324,7 @@
       (void)last_pop_save_win;  // EWMA popularity cache is persisted outside decode windows on stage unload
     }
     for (int l = 0; l < NL; ++l) {
-      const auto& ps = rep->st[l];
+      const auto& ps = st_src[l];
       acc.policy_raw += ps.policy_raw;
       acc.policy_invalid += ps.policy_invalid;
       acc.policy_pruned += ps.policy_pruned;
@@ -1827,15 +1945,16 @@ void MoeStage::ws_uncarve() {
 void MoeStage::window_tail(cudaStream_t st, const void* hdr) { impl_->window_tail(st, hdr); }
 void MoeStage::window_end(cudaStream_t st) { impl_->window_end(st); }
 void MoeStage::before_launch(uint32_t epoch, int rows) {
-  impl_->wait_async_after();
   if (impl_->pre.live && Impl::vx_s7_opt_on()) {
     impl_->pre_join(epoch);
-    if (impl_->sc && rows > 0) {
+    if (impl_->sc && rows > 0 && impl_->sc->would_change_rows(rows)) {
+      impl_->wait_async_after();
       impl_->sc->set_rows(rows);
       if (impl_->ctl) impl_->ctl->params = impl_->sc->params();
     }
     return;
   }
+  impl_->wait_async_after();
   if (impl_->all_vram_static_fast()) {
     impl_->acc.cells += static_cast<uint64_t>(std::max(0, rows)) * static_cast<uint64_t>(impl_->NL * impl_->NU);
     return;

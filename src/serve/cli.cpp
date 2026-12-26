@@ -59,6 +59,8 @@ extern char** environ;
 #include "kern/registry.h"
 #include "lora/lora.h"
 #include "core/kv_mode.h"
+#include "mistral5/mistral5_remote_aux.h"
+#include "mistral5/vtq_mod/mistral5_pp_plan.h"
 #include "model/qwen4exp.h"
 #include "platform/platform.h"
 #include "platform/ram_probe.h"
@@ -199,7 +201,7 @@ const std::set<std::string> kValueOpts = {
     "max-rows", "mtp-rows", "max-save", "s3-staging", "staging-slots", "mock-window-ms", "mock-row-ms",
     "mock-prefill-ms", "mock-eos-after", "mock-lanes", "mock-miss-ms", "mock-kv-pages", "stages", "device",
     "replicas", "parallel", "gpu-mode", "gpu-share", "n", "concurrency", "max-active", "max-queue", "queue-timeout-s", "ram-guard-gb",
-    "repeat-stop", "max-think-tokens", "reasoning-budget-tokens", "mix", "decode-gap-ms", "chunk-min", "chunk-max", "debug-prefill-path",
+    "repeat-stop", "max-think-tokens", "reasoning-budget-tokens", "reasoning-replay", "mix", "decode-gap-ms", "chunk-min", "chunk-max", "debug-prefill-path",
     "min-reuse", "snapshots", "park", "idle-sleep", "prefix-cache-dir", "prefix-cache-ram", "prefix-cache-max-gb",
     "lora", "draft", "draft-conf", "depth-rule", "debug-stagger",
     "model-id", "default-max-tokens", "temperature", "top-p", "top-k", "min-p", "top-nsigma", "xtc-probability", "xtc-threshold",
@@ -215,7 +217,8 @@ const std::set<std::string> kValueOpts = {
     "relax-prose", "route-tau", "pf-far-topk", "pf-far-near", "seed", "item-idx", "reps", "cancel-after", "turns", "turns-items", "out", "python", "swap-dir",
     "conns", "tool", "dir", "rev", "ram", "mtp-gb", "bw-cpu", "cards", "what-if", "storage", "plan-margin-gb",
     "plan-hit-threshold", "vision-max-tokens", "vision-quant", "dflash2-dir",
-    "config", "models-dir", "cors-origin", "alias", "cache-dir", "tensor-split"};
+    "config", "models-dir", "cors-origin", "alias", "cache-dir", "tensor-split",
+    "aux-peer", "pp-peer", "remote-aux"};
 
 std::vector<std::string> all_serve_option_names() {
   std::vector<std::string> out;
@@ -829,7 +832,8 @@ void load_model(const Args& a, ModelCtx& m, bool need_model) {
       } else {
         fail("deepseek_v41: tokenizer.json or GGUF vocab not found near '{}' (pass --tok-dir DIR)", mpath);
       }
-      if (v.chat_template.empty()) {
+      // Official DeepSeek-V4.1 chat_template.jinja uses Python `dict(msg, ...)` kwargs which minja cannot evaluate.
+      if (v.chat_template.empty() || v.chat_template.find("dict(") != std::string::npos) {
         v.chat_template = default_deepseek_v41_chat_template();
       }
     } else
@@ -886,12 +890,13 @@ void load_model(const Args& a, ModelCtx& m, bool need_model) {
   } else {
     const bool is_m5 = m.mb && m.mb->hp.is_mistral5();
     bool is_g4 = m.mb && m.mb->hp.is_gemma4();
+    const bool is_h4 = m.mb && m.mb->hp.is_hy4();
 #if defined(CX_ENABLE_DENSE_MODELS)
     if (!is_g4 && m.is_dense && m.dense_meta.arch.find("gemma4") != std::string::npos) {
       is_g4 = true;
     }
 #endif
-    m.tmpl = make_fallback_chat_template(*m.tok, is_m5, is_g4);
+    m.tmpl = make_fallback_chat_template(*m.tok, is_m5, is_g4, is_h4);
     std::fprintf(stderr, "[vx] note: GGUF has no tokenizer.chat_template; using built-in fallback chat template\n");
   }
   int32_t trie_vocab = m.tok->n_vocab();
@@ -918,7 +923,8 @@ std::vector<int32_t> end_tokens(const Tokenizer& t, int32_t max_vocab = 0) {
   const int32_t lim = (max_vocab > 0 && max_vocab < t.n_vocab()) ? max_vocab : t.n_vocab();
   std::vector<int32_t> e;
   for (const char* s : {"<|im_end|>", "<|endoftext|>", "</s>", "<turn|>", "<eos>", "<|tool_response>",
-                        "<\xEF\xBD\x9C" "end\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C>", "<|EOT|>"})
+                        "<\xEF\xBD\x9C" "end\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C>", "<|EOT|>",
+                        "<\xEF\xBD\x9C" "hy_end:opensource\xEF\xBD\x9C>"})
     if (int32_t id = t.find(s); id >= 0 && id < lim) e.push_back(id);
   if (t.data().eos >= 0 && t.data().eos < lim && std::find(e.begin(), e.end(), t.data().eos) == e.end())
     e.push_back(t.data().eos);
@@ -956,6 +962,52 @@ std::unique_ptr<Backend> make_backend(const Args& a, ModelCtx& m, const GpuHooks
 #endif
   mc.n_vocab = mock_vocab;
   mc.eos = end_tokens(*m.tok, mock_vocab);
+  {
+    auto is_clean_utf8_mock_piece = [](std::string_view sv) -> bool {
+      if (sv.empty()) return false;
+      const auto* p = reinterpret_cast<const unsigned char*>(sv.data());
+      const size_t n = sv.size();
+      for (size_t i = 0; i < n;) {
+        const unsigned char c = p[i];
+        if (c < 0x20) {
+          if (c != '\n' && c != '\t') return false;
+          ++i;
+        } else if (c == 0x7F) {
+          return false;
+        } else if (c < 0x80) {
+          ++i;
+        } else if ((c & 0xE0) == 0xC0) {
+          if (i + 1 >= n || (p[i + 1] & 0xC0) != 0x80 || c < 0xC2) return false;
+          i += 2;
+        } else if ((c & 0xF0) == 0xE0) {
+          if (i + 2 >= n || (p[i + 1] & 0xC0) != 0x80 || (p[i + 2] & 0xC0) != 0x80) return false;
+          const uint32_t cp = ((c & 0x0Fu) << 12) | ((p[i + 1] & 0x3Fu) << 6) | (p[i + 2] & 0x3Fu);
+          if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) return false;
+          i += 3;
+        } else if ((c & 0xF8) == 0xF0) {
+          if (i + 3 >= n || (p[i + 1] & 0xC0) != 0x80 || (p[i + 2] & 0xC0) != 0x80 || (p[i + 3] & 0xC0) != 0x80)
+            return false;
+          const uint32_t cp = ((c & 0x07u) << 18) | ((p[i + 1] & 0x3Fu) << 12) |
+                              ((p[i + 2] & 0x3Fu) << 6) | (p[i + 3] & 0x3Fu);
+          if (cp < 0x10000u || cp > 0x10FFFFu) return false;
+          i += 4;
+        } else {
+          return false;
+        }
+      }
+      return true;
+    };
+    const int32_t scan_lim = std::min<int32_t>(mock_vocab, 150000);
+    for (int32_t tid = 0; tid < scan_lim; ++tid) {
+      const std::string piece = m.tok->token_bytes(tid);
+      if (!is_clean_utf8_mock_piece(piece) ||
+          piece == "<|im_start|>" || piece == "<|endoftext|>" ||
+          piece == "</think>" || piece == "<think>" ||
+          piece == "</tool_call>" || piece == "<tool_call>") {
+        mc.avoid_tokens.push_back(tid);
+      }
+    }
+  }
   mc.max_slots = a.geti("slots", 16);
   mc.max_context = a.geti("ctx", 32768);
   mc.max_rows = a.geti("rows", 16);
@@ -1060,9 +1112,24 @@ ReplicaPlan resolve_replica_plan(const Args& a, const ModelCtx& m, const GpuHook
       auto_devs.push_back(std::to_string(g.index));
     }
   }
+  const bool m5_ra_active =
+      !m.is_ds41 && (!m.mb.has_value() || m.mb->hp.is_mistral5()) &&
+      !mistral5::resolve_m5_remote_aux_spec(
+           a.has("remote-aux") ? a.get("remote-aux") : std::string{},
+           a.has("aux-peer") ? a.get("aux-peer") : std::string{},
+           platform::env_utf8("VX_M5_REMOTE_AUX")).empty();
+  const bool ra_single_session = m5_ra_active ||
+      (!m.is_ds41 && m.mb.has_value() && m.mb->hp.is_mistral5() &&
+       !mistral5::resolve_m5_pp_peer_spec(a.has("pp-peer") ? a.get("pp-peer") : std::string{},
+                                          platform::env_utf8("VX_M5_PP_PEER")).empty());
   if (p.stages_opt.find(';') != std::string::npos) {
     const auto groups = split_ch(p.stages_opt, ';');
     p.n_rep = std::max(1, static_cast<int>(groups.size()));
+    if (ra_single_session && p.n_rep > 1) {
+      fail("mistral5: --remote-aux / --pp-peer connects to a single-session worker and does not support multiple replicas "
+           "({} replica groups in --stages); use a single replica (--replicas 1)",
+           p.n_rep);
+    }
     for (const auto& grp : groups) {
       for (const auto& dv : split_ch(grp, ',')) p.all_devs.push_back(dv);
     }
@@ -1137,7 +1204,7 @@ ReplicaPlan resolve_replica_plan(const Args& a, const ModelCtx& m, const GpuHook
       else if (c == '-') s.push_back('_');
       else s.push_back(c);
     }
-    return s == "auto" || s == "pp" || s == "pipeline" || s == "split" || s == "tp_ep" || s == "tpep" || s == "tp+ep" ||
+    return s == "auto" || s == "pp" || s == "pp_pure" || s == "pure_pp" || s == "pipeline" || s == "split" || s == "tp_ep" || s == "tpep" || s == "tp+ep" ||
            s == "tensor" || s == "hybrid" || s == "pp_tpep" || s == "hybrid_tpep" || s == "peer" || s == "peer_tier" || s == "pool";
   };
   const bool has_num_parallel = a.has("parallel") && !is_parallel_mode_str(a.get("parallel"));
@@ -1193,12 +1260,17 @@ ReplicaPlan resolve_replica_plan(const Args& a, const ModelCtx& m, const GpuHook
           dense_b, routed_b, link_gbs, host_bw_gbs, phys_cores, hbm_gbs, req_slots, max_stages,
           card_vrams.size() == static_cast<size_t>(n_cards) ? card_vrams.data() : nullptr,
           card_vrams.size());
-      p.n_rep = choice.n_rep;
+      p.n_rep = ra_single_session ? 1 : choice.n_rep;
       p.ram_ok = choice.ram_ok;
     }
   } else {
     const int rep_v = parse_strict_int(rep_str, "--replicas");
     if (rep_v < 1 || rep_v > 64) fail("--replicas {}: expected 'auto' or integer in [1, 64]", rep_str);
+    if (ra_single_session && rep_v > 1) {
+      fail("mistral5: --remote-aux / --pp-peer connects to a single-session worker and does not support --replicas {} "
+           "(use --replicas 1)",
+           rep_v);
+    }
     p.n_rep = rep_v;
   }
   return p;
@@ -1520,6 +1592,15 @@ ApiConfig api_config(const Args& a, const ModelCtx* m = nullptr, const Backend* 
           def_model_id = gname->s;
         }
       }
+    } else if (hp.is_hy4()) {
+      def_model_id = "hy4.1-flash";
+      c.model_meta.parameter_size = "214B-A12B";
+      if (m->mf) {
+        if (const auto* gname = m->mf->kv("general.name");
+            gname && gname->type == gguf::ValueType::STRING && !gname->s.empty()) {
+          def_model_id = gname->s;
+        }
+      }
     } else if (hp.n_embd == 2048 && hp.n_layer == 40) {
       def_model_id = "qwen4-35b-a3b";
       c.model_meta.parameter_size = "35B";
@@ -1586,6 +1667,13 @@ ApiConfig api_config(const Args& a, const ModelCtx* m = nullptr, const Backend* 
   }
   c.max_think_tokens = a.geti("max-think-tokens", 0);
   if (c.max_think_tokens < 0) fail("--max-think-tokens {}: expected >= 0", c.max_think_tokens);
+  if (a.has("reasoning-replay")) {
+    const std::string rr = to_lower_copy(a.get("reasoning-replay"));
+    if (rr != "auto" && rr != "all" && rr != "last-turn" && rr != "none") {
+      fail("--reasoning-replay '{}': expected auto, all, last-turn, or none", rr);
+    }
+    c.reasoning_replay = rr;
+  }
   // Quality-safe default sampling for `vx serve` / `vx chat` when requests omit sampling parameters:
   // unfiltered T=1.0 / top_p=1.0 / top_k=0 / min_p=0.0 samples low-probability multilingual tail tokens
   // (CJK/Cyrillic leaks & gibberish words). All 4 fields remain 100% overridable via CLI or per-request JSON.
@@ -1709,7 +1797,7 @@ plan::Inputs plan_inputs(const ModelCtx& m, const probe::Result* p, const Args& 
     if (m.mb) {
       const bool eff_tp_ep =
           (bi && bi->tp_ep) || plan::resolve_cli_parallel_is_tp_ep(a.get("parallel", ""), in.cards.size()) ||
-          ((m.mb->hp.is_mistral5() || m.mb->hp.is_gemma4()) && in.cards.size() > 1);
+          ((m.mb->hp.is_mistral5() || m.mb->hp.is_gemma4() || m.mb->hp.is_hy4()) && in.cards.size() > 1);
       plan::set_ledger_kv_policy(in, *m.mb, km, m5_mtp, eff_tp_ep);
     }
     const auto rp = platform::ram_probe();
@@ -1741,6 +1829,34 @@ extern "C" void on_signal(int sig) {
   }
   g_stop.store(true, std::memory_order_relaxed);
 }
+
+#if defined(_WIN32)
+BOOL WINAPI on_win_console_ctrl(DWORD ctrl_type) {
+  if (ctrl_type == CTRL_C_EVENT && g_generating.load(std::memory_order_relaxed)) {
+    g_interrupt.store(true, std::memory_order_relaxed);
+    return TRUE;
+  }
+  if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT ||
+      ctrl_type == CTRL_CLOSE_EVENT || ctrl_type == CTRL_SHUTDOWN_EVENT) {
+    g_stop.store(true, std::memory_order_relaxed);
+    return TRUE;
+  }
+  return FALSE;
+}
+#endif
+
+struct ScopedWinCtrlHandler {
+  ScopedWinCtrlHandler() {
+#if defined(_WIN32)
+    SetConsoleCtrlHandler(on_win_console_ctrl, TRUE);
+#endif
+  }
+  ~ScopedWinCtrlHandler() {
+#if defined(_WIN32)
+    SetConsoleCtrlHandler(on_win_console_ctrl, FALSE);
+#endif
+  }
+};
 
 // ---- vx serve ---------------------------------------------------------------------------------------------------------
 int cmd_serve(const Args& a, const GpuHooks* gpu) {
@@ -1789,6 +1905,37 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       entry.loaded = false;
       http_catalog.push_back(std::move(entry));
       catalog_map.emplace(b.model_id, std::move(b));
+    }
+    // P0-2: In `--backend mock --models-dir <dir>` mode, also discover tokenizer-only mock subdirectories.
+    if (!want_gpu) {
+      for (const auto& mdir : models_dirs) {
+        std::error_code ec;
+        if (!fs::is_directory(mdir, ec)) continue;
+        std::vector<fs::path> subdirs;
+        for (const auto& ent : fs::directory_iterator(mdir, ec)) {
+          if (ec) break;
+          if (ent.is_directory(ec)) subdirs.push_back(ent.path());
+        }
+        std::sort(subdirs.begin(), subdirs.end());
+        for (const auto& sd : subdirs) {
+          std::error_code sec;
+          if (!fs::is_regular_file(sd / "tokenizer.json", sec) || sec) continue;
+          const std::string mid = path_to_utf8(sd.filename());
+          if (mid.empty() || catalog_map.count(mid)) continue;
+          DiscoveredServeBundle b{};
+          b.model_id = mid;
+          b.display_name = mid;
+          b.model_path = sd;
+          b.source_dir = path_to_utf8(mdir);
+          b.quant_tag = "MOCK";
+          HttpModelEntry entry;
+          entry.id = b.model_id;
+          entry.meta.quantization_level = b.quant_tag;
+          entry.loaded = false;
+          http_catalog.push_back(std::move(entry));
+          catalog_map.emplace(b.model_id, std::move(b));
+        }
+      }
     }
   }
   if (!has_initial_model && catalog_map.empty()) {
@@ -1983,21 +2130,31 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
     Args next_a = cur_args;
     next_a.opt.erase("model");
     next_a.opt.erase("model-id");
+    bool swapped_to_mock_tok_dir = false;
     if (auto cat_it = catalog_map.find(new_model); cat_it != catalog_map.end()) {
       // Trusted `--models-dir` catalog lookup by model ID
       const auto& b = cat_it->second;
-      new_model = path_to_utf8(b.model_path);
-      next_a.opt["model-id"] = b.model_id;
-      if (!no_drafter_cli && !b.drafter_path.empty()) {
-        next_a.opt["drafter"] = path_to_utf8(b.drafter_path);
-        next_a.opt.erase("no-drafter");
+      std::error_code sec;
+      if (!want_gpu && fs::is_directory(b.model_path, sec) &&
+          fs::is_regular_file(b.model_path / "tokenizer.json", sec)) {
+        next_a.opt["tok-dir"] = path_to_utf8(b.model_path);
+        next_a.opt["model-id"] = b.model_id;
+        next_a.pos.clear();
+        swapped_to_mock_tok_dir = true;
       } else {
-        next_a.opt.erase("drafter");
-      }
-      if (!no_vision_cli && !b.vision_path.empty()) {
-        next_a.opt["mmproj"] = path_to_utf8(b.vision_path);
-      } else {
-        next_a.opt.erase("mmproj");
+        new_model = path_to_utf8(b.model_path);
+        next_a.opt["model-id"] = b.model_id;
+        if (!no_drafter_cli && !b.drafter_path.empty()) {
+          next_a.opt["drafter"] = path_to_utf8(b.drafter_path);
+          next_a.opt.erase("no-drafter");
+        } else {
+          next_a.opt.erase("drafter");
+        }
+        if (!no_vision_cli && !b.vision_path.empty()) {
+          next_a.opt["mmproj"] = path_to_utf8(b.vision_path);
+        } else {
+          next_a.opt.erase("mmproj");
+        }
       }
     } else {
       std::string perr;
@@ -2005,8 +2162,10 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
         return swap_err(400, perr, "invalid_request_error");
       }
     }
-    if (next_a.pos.empty()) next_a.pos.push_back(new_model);
-    else next_a.pos[0] = new_model;
+    if (!swapped_to_mock_tok_dir) {
+      if (next_a.pos.empty()) next_a.pos.push_back(new_model);
+      else next_a.pos[0] = new_model;
+    }
     if (j.contains("model_id") && !j["model_id"].is_null()) {
       if (!j["model_id"].is_string() || j["model_id"].get<std::string>().empty()) {
         return swap_err(400, "'model_id' must be a non-empty string", "invalid_request_error");
@@ -2141,6 +2300,9 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       } else if (next_rt->m.mb && next_rt->m.mb->hp.is_gemma4()) {
         const kern::Selection next_sel = parse_selection(next_a);
         plan::validate_gemma4_cli_opts(next_a.opt, next_sel);
+      } else if (next_rt->m.mb && next_rt->m.mb->hp.is_hy4()) {
+        const kern::Selection next_sel = parse_selection(next_a);
+        plan::validate_hy4_cli_opts(next_a.opt, next_sel);
       }
       (void)api_config(next_a, &next_rt->m, nullptr);
       if (want_gpu && next_a.has("drafter") && spec::is_embedded_drafter_spec(next_a.get("drafter"))) {
@@ -2233,6 +2395,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   g_stop.store(false, std::memory_order_relaxed);
   std::signal(SIGINT, on_signal);
   std::signal(SIGTERM, on_signal);
+  ScopedWinCtrlHandler win_ctrl_guard;
 
   std::thread loader_thread;
   if (has_initial_model) {
@@ -2246,6 +2409,8 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
               plan::validate_mistral5_cli_opts(a_serve.opt, sel);
             } else if (init_rt->m.mb && init_rt->m.mb->hp.is_gemma4()) {
               plan::validate_gemma4_cli_opts(a_serve.opt, sel);
+            } else if (init_rt->m.mb && init_rt->m.mb->hp.is_hy4()) {
+              plan::validate_hy4_cli_opts(a_serve.opt, sel);
             }
             if (want_gpu && active_pr && active_pr->model_storage.kind == platform::StorageKind::Hdd && init_rt->m.mb) {
               const plan::Inputs pin = plan_inputs(init_rt->m, &*active_pr, a_serve, nullptr);
@@ -2465,8 +2630,9 @@ std::pair<std::string, int> split_url(const std::string& url, std::string& base)
 int cmd_chat_direct(const Args& a, const GpuHooks* gpu) {
   const kern::Selection sel = parse_selection(a);
   kern::validate_lossy_env_gates(sel, cli_prefill_allowed(a));
-  const int max_tokens = a.geti("max-tokens", 512);
+  int max_tokens = a.geti("max-tokens", 512);
   if (max_tokens < 1) fail("--max-tokens {}: expected >= 1", max_tokens);
+  std::optional<double> chat_temp_override;
   const std::optional<int64_t> chat_seed = a.has("seed") ? std::optional<int64_t>(a.geti64("seed", -1)) : std::nullopt;
   Args a_chat = a;
   apply_serve_bundle_discovery(a_chat);
@@ -2487,6 +2653,7 @@ int cmd_chat_direct(const Args& a, const GpuHooks* gpu) {
   g_stop.store(false, std::memory_order_relaxed);
   std::signal(SIGINT, on_signal);
   std::signal(SIGTERM, on_signal);
+  ScopedWinCtrlHandler win_ctrl_guard;
 
   std::string system_prompt = a_chat.get("system", "You are a helpful assistant.");
   json messages = json::array();
@@ -2526,7 +2693,7 @@ int cmd_chat_direct(const Args& a, const GpuHooks* gpu) {
     }
     return "data:image/octet-stream;base64," + b64;
   };
-  std::printf("vx chat (%s%s): commands: /reset, /system <prompt>, /image <path>, /ml (or trailing \\), /quit or /exit (Ctrl-C interrupts reply)\n",
+  std::printf("vx chat (%s%s): commands: /reset, /system <prompt>, /temp <v>, /max-tokens <n>, /image <path>, /ml (or trailing \\), /quit or /exit (Ctrl-C interrupts reply)\n",
               backend->info().name.c_str(), backend->info().has_vision ? ", vision" : "");
   if (!pending_image_path.empty()) {
     std::printf("[attached image for next message: %s]\n", pending_image_path.c_str());
@@ -2543,6 +2710,36 @@ int cmd_chat_direct(const Args& a, const GpuHooks* gpu) {
       if (!system_prompt.empty()) messages.push_back({{"role", "system"}, {"content", system_prompt}});
       pending_image_path.clear();
       std::printf("[conversation reset]\n");
+      continue;
+    }
+    if (line == "/temp" || line.rfind("/temp ", 0) == 0) {
+      const std::string raw = line.size() > 6 ? line.substr(6) : std::string();
+      try {
+        const double tv = vx::cli::parse_strict_double(raw, "/temp");
+        if (!std::isfinite(tv) || tv < 0.0 || tv > 100.0) {
+          std::printf("[invalid /temp '%s': expected finite number in [0, 100]]\n", raw.c_str());
+        } else {
+          chat_temp_override = tv;
+          std::printf("[temperature = %.3g]\n", tv);
+        }
+      } catch (const std::exception&) {
+        std::printf("[invalid /temp '%s': expected finite number in [0, 100]]\n", raw.c_str());
+      }
+      continue;
+    }
+    if (line == "/max-tokens" || line.rfind("/max-tokens ", 0) == 0) {
+      const std::string raw = line.size() > 12 ? line.substr(12) : std::string();
+      try {
+        const int mv = vx::cli::parse_strict_int(raw, "/max-tokens");
+        if (mv < 1) {
+          std::printf("[invalid /max-tokens '%s': expected integer >= 1]\n", raw.c_str());
+        } else {
+          max_tokens = mv;
+          std::printf("[max_tokens = %d]\n", max_tokens);
+        }
+      } catch (const std::exception&) {
+        std::printf("[invalid /max-tokens '%s': expected integer >= 1]\n", raw.c_str());
+      }
       continue;
     }
     if (line.rfind("/image ", 0) == 0) {
@@ -2575,6 +2772,7 @@ int cmd_chat_direct(const Args& a, const GpuHooks* gpu) {
       messages.push_back({{"role", "user"}, {"content", line}});
     }
     json body = {{"model", ac.model_id}, {"messages", messages}, {"stream", true}, {"stream_options", {{"include_usage", true}}}, {"max_tokens", max_tokens}};
+    if (chat_temp_override.has_value()) body["temperature"] = *chat_temp_override;
     if (a_chat.has("no-think")) body["chat_template_kwargs"] = {{"enable_thinking", false}};
     if (chat_seed.has_value()) body["seed"] = *chat_seed;
 
@@ -2670,7 +2868,7 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
     return cmd_chat_direct(a, gpu);
   }
   (void)parse_selection(a);
-  const std::optional<double> opt_temp = a.has("temperature") ? std::optional<double>(a.getd("temperature", 1.0)) : std::nullopt;
+  std::optional<double> opt_temp = a.has("temperature") ? std::optional<double>(a.getd("temperature", 1.0)) : std::nullopt;
   const std::optional<double> opt_top_p = a.has("top-p") ? std::optional<double>(a.getd("top-p", 1.0)) : std::nullopt;
   const std::optional<int> opt_top_k = a.has("top-k") ? std::optional<int>(a.geti("top-k", 0)) : std::nullopt;
   const std::optional<double> opt_min_p = a.has("min-p") ? std::optional<double>(a.getd("min-p", 0.0)) : std::nullopt;
@@ -2687,7 +2885,7 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
   }
   const bool chat_no_reuse = a.has("no-reuse");
   const std::optional<int64_t> opt_seed = a.has("seed") ? std::optional<int64_t>(a.geti64("seed", -1)) : std::nullopt;
-  const std::optional<int> opt_max_tokens = a.has("max-tokens") ? std::optional<int>(a.geti("max-tokens", 512)) : std::nullopt;
+  std::optional<int> opt_max_tokens = a.has("max-tokens") ? std::optional<int>(a.geti("max-tokens", 512)) : std::nullopt;
   const bool chat_relax_auto = a.has("relax") && a.get("relax") == "auto";
   const std::optional<double> opt_relax = (a.has("relax") && !chat_relax_auto) ? std::optional<double>(a.getd("relax", 0.0)) : std::nullopt;
   const std::optional<double> opt_relax_prose = a.has("relax-prose") ? std::optional<double>(a.getd("relax-prose", -1.0)) : std::nullopt;
@@ -2758,6 +2956,7 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
   g_stop.store(false, std::memory_order_relaxed);
   std::signal(SIGINT, on_signal);
   std::signal(SIGTERM, on_signal);
+  ScopedWinCtrlHandler win_ctrl_guard;
   std::printf("vx chat: %s:%d%s (model %s) - /quit or /exit to leave, /reset, /system <prompt>, /image <path>, /ml (or trailing \\), Ctrl-C interrupts reply\n",
               host.c_str(), port, base.c_str(), disp_model.c_str());
   if (!pending_image_path.empty()) {
@@ -2773,6 +2972,36 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
       messages = json::array();
       if (!system_prompt.empty()) messages.push_back({{"role", "system"}, {"content", system_prompt}});
       pending_image_path.clear();
+      continue;
+    }
+    if (line == "/temp" || line.rfind("/temp ", 0) == 0) {
+      const std::string raw = line.size() > 6 ? line.substr(6) : std::string();
+      try {
+        const double tv = vx::cli::parse_strict_double(raw, "/temp");
+        if (!std::isfinite(tv) || tv < 0.0 || tv > 100.0) {
+          std::printf("[invalid /temp '%s': expected finite number in [0, 100]]\n", raw.c_str());
+        } else {
+          opt_temp = tv;
+          std::printf("[temperature = %.3g]\n", tv);
+        }
+      } catch (const std::exception&) {
+        std::printf("[invalid /temp '%s': expected finite number in [0, 100]]\n", raw.c_str());
+      }
+      continue;
+    }
+    if (line == "/max-tokens" || line.rfind("/max-tokens ", 0) == 0) {
+      const std::string raw = line.size() > 12 ? line.substr(12) : std::string();
+      try {
+        const int mv = vx::cli::parse_strict_int(raw, "/max-tokens");
+        if (mv < 1) {
+          std::printf("[invalid /max-tokens '%s': expected integer >= 1]\n", raw.c_str());
+        } else {
+          opt_max_tokens = mv;
+          std::printf("[max_tokens = %d]\n", mv);
+        }
+      } catch (const std::exception&) {
+        std::printf("[invalid /max-tokens '%s': expected integer >= 1]\n", raw.c_str());
+      }
       continue;
     }
     if (line.rfind("/image ", 0) == 0) {
@@ -3152,7 +3381,7 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
   const auto mvp = plan::evaluate_cli_vram_plan(*m.mf, *m.mb, plan_cards, sel, cli_vp);
   bi.tp_ep =
       plan::resolve_cli_parallel_is_tp_ep(par_s, plan_cards.size()) ||
-      ((m.mb->hp.is_mistral5() || m.mb->hp.is_gemma4()) && plan_cards.size() > 1);
+      ((m.mb->hp.is_mistral5() || m.mb->hp.is_gemma4() || m.mb->hp.is_hy4()) && plan_cards.size() > 1);
   if (m.mb->hp.is_mistral5()) {
     bi.drafter = mvp.mistral5_mtp_active;
     ni.mtp_found = mvp.mistral5_mtp_active;
@@ -3835,12 +4064,16 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
     const bool is_gemma4 = !is_mistral &&
                            ((m.mb && m.mb->hp.is_gemma4()) ||
                             (m.tok->find("<|turn>") >= 0 && m.tok->find("<|im_start|>") < 0));
+    const bool is_hy4 = !is_mistral && !is_gemma4 &&
+                        ((m.mb && m.mb->hp.is_hy4()) ||
+                         m.tok->find("<\xEF\xBD\x9C" "hy_start:opensource\xEF\xBD\x9C>") >= 0);
     const auto fu = m.tok->encode(
         m.is_ds41
             ? "<\xEF\xBD\x9C" "end\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C><\xEF\xBD\x9C" "User\xEF\xBD\x9C>Go on, in two more sentences.<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C></think>"
-            : (is_gemma4 ? "<turn|>\n<|turn>user\nGo on, in two more sentences.<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
-                         : (is_mistral ? "</s>[INST]Go on, in two more sentences.[/INST]"
-                                       : "<|im_end|>\n<|im_start|>user\nGo on, in two more sentences.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")),
+            : (is_hy4 ? "<\xEF\xBD\x9C" "hy_end:opensource\xEF\xBD\x9C><\xEF\xBD\x9C" "hy_start:opensource\xEF\xBD\x9C>user<\xEF\xBD\x9C" "hy_middle:opensource\xEF\xBD\x9C>Go on, in two more sentences.<\xEF\xBD\x9C" "hy_end:opensource\xEF\xBD\x9C><\xEF\xBD\x9C" "hy_start:opensource\xEF\xBD\x9C>assistant<\xEF\xBD\x9C" "hy_middle:opensource\xEF\xBD\x9C><think:opensource>\n\n</think:opensource>\n\n"
+                      : (is_gemma4 ? "<turn|>\n<|turn>user\nGo on, in two more sentences.<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+                                   : (is_mistral ? "</s>[INST]Go on, in two more sentences.[/INST]"
+                                                 : "<|im_end|>\n<|im_start|>user\nGo on, in two more sentences.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"))),
         true);
     json turns = json::array();
     for (size_t i = 0; i < std::min<size_t>(items.size(), static_cast<size_t>(turns_items)); ++i) {

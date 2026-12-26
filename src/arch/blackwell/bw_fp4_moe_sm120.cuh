@@ -475,11 +475,23 @@ __device__ __forceinline__ void bw_stage_fp4_b_tile(
       if (gr < N) {
         const uint8_t* bp = w_codes_or_raw + static_cast<int64_t>(gr) * row_bytes +
                             static_cast<int64_t>(kt * 4 + b32) * 17;
-        sb = __ldg(bp);
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(bp);
+        const unsigned off = static_cast<unsigned>(addr & 3u);
+        const uint32_t* base = reinterpret_cast<const uint32_t*>(addr & ~uintptr_t(3));
+        const uint32_t w0 = __ldg(base + 0);
+        const uint32_t w1 = __ldg(base + 1);
+        const uint32_t w2 = __ldg(base + 2);
+        const uint32_t w3 = __ldg(base + 3);
+        const uint32_t w4 = __ldg(base + 4);
+        sb = static_cast<uint8_t>((w0 >> (off * 8u)) & 0xFFu);
         if (sb == 0xFFu) sb = 0u;
-        const uint8_t* qp = bp + 1;
-        qv = make_uint4(ld_unaligned_u32(qp + 0), ld_unaligned_u32(qp + 4),
-                        ld_unaligned_u32(qp + 8), ld_unaligned_u32(qp + 12));
+        if (off == 3u) {
+          qv = make_uint4(w1, w2, w3, w4);
+        } else {
+          const unsigned sh = (off + 1u) * 8u;
+          qv = make_uint4(__funnelshift_r(w0, w1, sh), __funnelshift_r(w1, w2, sh),
+                          __funnelshift_r(w2, w3, sh), __funnelshift_r(w3, w4, sh));
+        }
       }
       *reinterpret_cast<uint4*>(sm_b_codes + sw64_byte(r, b32 * 16)) = qv;
       reinterpret_cast<uint8_t*>(&sm_b_scales[0][r])[b32] = sb;
@@ -803,8 +815,9 @@ __global__ void __launch_bounds__(256, 2) k_bw_fp4_dense_sm120(
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
           float sum = 0.0f;
+#pragma unroll 1
           for (int s = 0; s < eff_sk; ++s) {
-            const float* p_val = d_split_partial + tile_base + static_cast<size_t>(s) * kTileElems + ridx * 256 + tid;
+            const float* p_val = d_split_partial + tile_base + static_cast<size_t>(s) * kTileElems + static_cast<size_t>(ridx) * 256 + tid;
             float val;
             asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(val) : "l"(p_val));
             sum += val;
@@ -1541,6 +1554,23 @@ __global__ void __launch_bounds__(256, 2) k_bw_fp4_moe_pfx4_sm120(const vx::kern
 //    Streams L1-cached activations directly via `__ldg` per 8-element micro-chunk (ZERO `xh[4][32]`
 //    local-memory spills, ZERO stack frame, 38-52 regs/thread, 100% single-read GDDR7 weights!).
 // =================================================================================================
+// Exact FP32 dot product over 8 weights (unpacked from 1-cycle cvt.rn.f16x2.e2m1x2) x 8 FP32 activations:
+// Eliminates FP16x2 rounding/overflow on Mistral 5 clamped_relu2 ([0..256]) at zero decode latency cost!
+__device__ __forceinline__ float bw_dot_w8_stream_f32(const __half2 (&w)[4], const float* __restrict__ xp, int off) {
+  const float4* p = reinterpret_cast<const float4*>(xp + off);
+  const float4 a = __ldg(p + 0);
+  const float4 b = __ldg(p + 1);
+  const float2 w0 = __half22float2(w[0]);
+  const float2 w1 = __half22float2(w[1]);
+  const float2 w2 = __half22float2(w[2]);
+  const float2 w3 = __half22float2(w[3]);
+  float s = fmaf(w0.x, a.x, w0.y * a.y);
+  s = fmaf(w1.x, a.z, fmaf(w1.y, a.w, s));
+  s = fmaf(w2.x, b.x, fmaf(w2.y, b.y, s));
+  s = fmaf(w3.x, b.z, fmaf(w3.y, b.w, s));
+  return s;
+}
+
 template <typename SrcT>
 __device__ __forceinline__ __half2 bw_dot_w8_stream(const __half2 (&w)[4], const SrcT* __restrict__ xp, int off) {
   if constexpr (std::is_same_v<SrcT, float>) {
@@ -1610,43 +1640,102 @@ __device__ __forceinline__ void bw_fp4_dot_block64_stream(
 #pragma unroll 1
     for (int h = 0; h < 2; ++h) {
       const uint8_t* bp = w_ptr + static_cast<int64_t>(b64 * 2 + h) * 17;
-      const float sc = ue8m0_to_f32_dev(__ldg(bp));
-      __half2 pt[NT];
+      const uintptr_t addr = reinterpret_cast<uintptr_t>(bp);
+      const unsigned off = static_cast<unsigned>(addr & 3u);
+      const uint32_t* base = reinterpret_cast<const uint32_t*>(addr & ~uintptr_t(3));
+      const uint32_t r0 = ld_nc_noalloc_u32(base + 0);
+      const uint32_t r1 = ld_nc_noalloc_u32(base + 1);
+      const uint32_t r2 = ld_nc_noalloc_u32(base + 2);
+      const uint32_t r3 = ld_nc_noalloc_u32(base + 3);
+      const uint32_t r4 = ld_nc_noalloc_u32(base + 4);
+      const uint8_t sb = static_cast<uint8_t>((r0 >> (off * 8u)) & 0xFFu);
+      const float sc = ue8m0_to_f32_dev(sb);
+      uint32_t qw[4];
+      if (off == 3u) {
+        qw[0] = r1; qw[1] = r2; qw[2] = r3; qw[3] = r4;
+      } else {
+        const unsigned sh = (off + 1u) * 8u;
+        qw[0] = __funnelshift_r(r0, r1, sh);
+        qw[1] = __funnelshift_r(r1, r2, sh);
+        qw[2] = __funnelshift_r(r2, r3, sh);
+        qw[3] = __funnelshift_r(r3, r4, sh);
+      }
+      if constexpr (std::is_same_v<SrcT, float>) {
+        float pt[NT];
 #pragma unroll
-      for (int t = 0; t < NT; ++t) pt[t] = __float2half2_rn(0.0f);
+        for (int t = 0; t < NT; ++t) pt[t] = 0.0f;
 #pragma unroll
-      for (int c = 0; c < 2; ++c) {
-        const uint32_t q0 = ld_unaligned_u32(bp + 1 + c * 8);
-        const uint32_t q1 = ld_unaligned_u32(bp + 5 + c * 8);
-        const __half2 h0 = fp4x2_to_half2_dev(static_cast<uint8_t>(q0 & 0xFFu));
-        const __half2 h1 = fp4x2_to_half2_dev(static_cast<uint8_t>((q0 >> 8) & 0xFFu));
-        const __half2 h2 = fp4x2_to_half2_dev(static_cast<uint8_t>((q0 >> 16) & 0xFFu));
-        const __half2 h3 = fp4x2_to_half2_dev(static_cast<uint8_t>((q0 >> 24) & 0xFFu));
-        const __half2 h4 = fp4x2_to_half2_dev(static_cast<uint8_t>(q1 & 0xFFu));
-        const __half2 h5 = fp4x2_to_half2_dev(static_cast<uint8_t>((q1 >> 8) & 0xFFu));
-        const __half2 h6 = fp4x2_to_half2_dev(static_cast<uint8_t>((q1 >> 16) & 0xFFu));
-        const __half2 h7 = fp4x2_to_half2_dev(static_cast<uint8_t>((q1 >> 24) & 0xFFu));
-        const __half2 w_lo[4] = {
-            __halves2half2(__low2half(h0), __low2half(h1)),
-            __halves2half2(__low2half(h2), __low2half(h3)),
-            __halves2half2(__low2half(h4), __low2half(h5)),
-            __halves2half2(__low2half(h6), __low2half(h7))};
-        const __half2 w_hi[4] = {
-            __halves2half2(__high2half(h0), __high2half(h1)),
-            __halves2half2(__high2half(h2), __high2half(h3)),
-            __halves2half2(__high2half(h4), __high2half(h5)),
-            __halves2half2(__high2half(h6), __high2half(h7))};
+        for (int c = 0; c < 2; ++c) {
+          const uint32_t q0 = qw[c * 2 + 0];
+          const uint32_t q1 = qw[c * 2 + 1];
+          const __half2 h0 = fp4x2_to_half2_dev(static_cast<uint8_t>(q0 & 0xFFu));
+          const __half2 h1 = fp4x2_to_half2_dev(static_cast<uint8_t>((q0 >> 8) & 0xFFu));
+          const __half2 h2 = fp4x2_to_half2_dev(static_cast<uint8_t>((q0 >> 16) & 0xFFu));
+          const __half2 h3 = fp4x2_to_half2_dev(static_cast<uint8_t>((q0 >> 24) & 0xFFu));
+          const __half2 h4 = fp4x2_to_half2_dev(static_cast<uint8_t>(q1 & 0xFFu));
+          const __half2 h5 = fp4x2_to_half2_dev(static_cast<uint8_t>((q1 >> 8) & 0xFFu));
+          const __half2 h6 = fp4x2_to_half2_dev(static_cast<uint8_t>((q1 >> 16) & 0xFFu));
+          const __half2 h7 = fp4x2_to_half2_dev(static_cast<uint8_t>((q1 >> 24) & 0xFFu));
+          const __half2 w_lo[4] = {
+              __halves2half2(__low2half(h0), __low2half(h1)),
+              __halves2half2(__low2half(h2), __low2half(h3)),
+              __halves2half2(__low2half(h4), __low2half(h5)),
+              __halves2half2(__low2half(h6), __low2half(h7))};
+          const __half2 w_hi[4] = {
+              __halves2half2(__high2half(h0), __high2half(h1)),
+              __halves2half2(__high2half(h2), __high2half(h3)),
+              __halves2half2(__high2half(h4), __high2half(h5)),
+              __halves2half2(__high2half(h6), __high2half(h7))};
 #pragma unroll
-        for (int t = 0; t < NT; ++t) {
-          if (t < cnt) {
-            pt[t] = __hadd2(pt[t], bw_dot_w8_stream(w_lo, x_blk[t], h * 32 + c * 8));
-            pt[t] = __hadd2(pt[t], bw_dot_w8_stream(w_hi, x_blk[t], h * 32 + 16 + c * 8));
+          for (int t = 0; t < NT; ++t) {
+            if (t < cnt) {
+              pt[t] += bw_dot_w8_stream_f32(w_lo, x_blk[t], h * 32 + c * 8);
+              pt[t] += bw_dot_w8_stream_f32(w_hi, x_blk[t], h * 32 + 16 + c * 8);
+            }
           }
         }
-      }
 #pragma unroll
-      for (int t = 0; t < NT; ++t) {
-        if (t < cnt) acc[t] = fmaf(sc, __low2float(pt[t]) + __high2float(pt[t]), acc[t]);
+        for (int t = 0; t < NT; ++t) {
+          if (t < cnt) acc[t] = fmaf(sc, pt[t], acc[t]);
+        }
+      } else {
+        __half2 pt[NT];
+#pragma unroll
+        for (int t = 0; t < NT; ++t) pt[t] = __float2half2_rn(0.0f);
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+          const uint32_t q0 = qw[c * 2 + 0];
+          const uint32_t q1 = qw[c * 2 + 1];
+          const __half2 h0 = fp4x2_to_half2_dev(static_cast<uint8_t>(q0 & 0xFFu));
+          const __half2 h1 = fp4x2_to_half2_dev(static_cast<uint8_t>((q0 >> 8) & 0xFFu));
+          const __half2 h2 = fp4x2_to_half2_dev(static_cast<uint8_t>((q0 >> 16) & 0xFFu));
+          const __half2 h3 = fp4x2_to_half2_dev(static_cast<uint8_t>((q0 >> 24) & 0xFFu));
+          const __half2 h4 = fp4x2_to_half2_dev(static_cast<uint8_t>(q1 & 0xFFu));
+          const __half2 h5 = fp4x2_to_half2_dev(static_cast<uint8_t>((q1 >> 8) & 0xFFu));
+          const __half2 h6 = fp4x2_to_half2_dev(static_cast<uint8_t>((q1 >> 16) & 0xFFu));
+          const __half2 h7 = fp4x2_to_half2_dev(static_cast<uint8_t>((q1 >> 24) & 0xFFu));
+          const __half2 w_lo[4] = {
+              __halves2half2(__low2half(h0), __low2half(h1)),
+              __halves2half2(__low2half(h2), __low2half(h3)),
+              __halves2half2(__low2half(h4), __low2half(h5)),
+              __halves2half2(__low2half(h6), __low2half(h7))};
+          const __half2 w_hi[4] = {
+              __halves2half2(__high2half(h0), __high2half(h1)),
+              __halves2half2(__high2half(h2), __high2half(h3)),
+              __halves2half2(__high2half(h4), __high2half(h5)),
+              __halves2half2(__high2half(h6), __high2half(h7))};
+#pragma unroll
+          for (int t = 0; t < NT; ++t) {
+            if (t < cnt) {
+              pt[t] = __hadd2(pt[t], bw_dot_w8_stream(w_lo, x_blk[t], h * 32 + c * 8));
+              pt[t] = __hadd2(pt[t], bw_dot_w8_stream(w_hi, x_blk[t], h * 32 + 16 + c * 8));
+            }
+          }
+        }
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+          if (t < cnt) acc[t] = fmaf(sc, __low2float(pt[t]) + __high2float(pt[t]), acc[t]);
+        }
       }
     }
   } else if constexpr (WLAY == Fp4WeightLayout::VxNvfp4) {
@@ -1984,6 +2073,14 @@ struct BwFp4Scratch {
   uint8_t* a2_scales = nullptr;
   size_t cap_codes = 0;
   size_t cap_scales = 0;
+  uint8_t* up_codes = nullptr;
+  uint8_t* up_scales = nullptr;
+  size_t cap_up_codes = 0;
+  size_t cap_up_scales = 0;
+  const float* up_src = nullptr;
+  int up_R = 0;
+  int up_K = 0;
+  uint32_t up_wtype = 0;
   const void* last_src = nullptr;
   int64_t last_ldx = 0;
   int last_rows = 0;
@@ -1993,7 +2090,41 @@ struct BwFp4Scratch {
   bool last_two_term = false;
   bool last_from_pfx4 = false;
 
-  bool ensure(size_t need_codes, size_t need_scales) {
+  bool ensure_up(size_t need_codes, size_t need_scales) {
+    if (need_codes > cap_up_codes) {
+      if (up_codes) cudaFree(up_codes);
+      up_codes = nullptr;
+      cap_up_codes = 0;
+      const size_t alloc_c = std::max<size_t>(need_codes, 4u * 1024u * 1024u);
+      if (cudaMalloc(&up_codes, alloc_c) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+      cap_up_codes = alloc_c;
+      clear_up();
+    }
+    if (need_scales > cap_up_scales) {
+      if (up_scales) cudaFree(up_scales);
+      up_scales = nullptr;
+      cap_up_scales = 0;
+      const size_t alloc_s = std::max<size_t>(need_scales, 256u * 1024u);
+      if (cudaMalloc(&up_scales, alloc_s) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+      cap_up_scales = alloc_s;
+      clear_up();
+    }
+    return true;
+  }
+
+  bool up_matches(const float* src, int R, int K, uint32_t wtype) const {
+    return up_codes != nullptr && up_scales != nullptr &&
+           up_src == src && up_R == R && up_K == K && up_wtype == wtype;
+  }
+
+  void clear_up() {
+    up_src = nullptr;
+    up_R = 0;
+    up_K = 0;
+    up_wtype = 0;
+  }
+
+  bool ensure(size_t need_codes, size_t need_scales, bool need_two_term = true) {
     if (need_codes > cap_codes) {
       if (a1_codes) cudaFree(a1_codes);
       if (a2_codes) cudaFree(a2_codes);
@@ -2001,13 +2132,19 @@ struct BwFp4Scratch {
       a2_codes = nullptr;
       cap_codes = 0;
       const size_t alloc_c = std::max<size_t>(need_codes, 4u * 1024u * 1024u);
-      if (cudaMalloc(&a1_codes, alloc_c) != cudaSuccess) return false;
-      if (cudaMalloc(&a2_codes, alloc_c) != cudaSuccess) {
-        cudaFree(a1_codes);
-        a1_codes = nullptr;
-        return false;
+      if (cudaMalloc(&a1_codes, alloc_c) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+      if (need_two_term) {
+        if (cudaMalloc(&a2_codes, alloc_c) != cudaSuccess) {
+          (void)cudaGetLastError();
+          cudaFree(a1_codes);
+          a1_codes = nullptr;
+          return false;
+        }
       }
       cap_codes = alloc_c;
+      invalidate();
+    } else if (need_two_term && !a2_codes) {
+      if (cudaMalloc(&a2_codes, cap_codes) != cudaSuccess) { (void)cudaGetLastError(); return false; }
       invalidate();
     }
     if (need_scales > cap_scales) {
@@ -2017,13 +2154,19 @@ struct BwFp4Scratch {
       a2_scales = nullptr;
       cap_scales = 0;
       const size_t alloc_s = std::max<size_t>(need_scales, 512u * 1024u);
-      if (cudaMalloc(&a1_scales, alloc_s) != cudaSuccess) return false;
-      if (cudaMalloc(&a2_scales, alloc_s) != cudaSuccess) {
-        cudaFree(a1_scales);
-        a1_scales = nullptr;
-        return false;
+      if (cudaMalloc(&a1_scales, alloc_s) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+      if (need_two_term) {
+        if (cudaMalloc(&a2_scales, alloc_s) != cudaSuccess) {
+          (void)cudaGetLastError();
+          cudaFree(a1_scales);
+          a1_scales = nullptr;
+          return false;
+        }
       }
       cap_scales = alloc_s;
+      invalidate();
+    } else if (need_two_term && !a2_scales) {
+      if (cudaMalloc(&a2_scales, cap_scales) != cudaSuccess) { (void)cudaGetLastError(); return false; }
       invalidate();
     }
     return true;

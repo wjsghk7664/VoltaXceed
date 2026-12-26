@@ -75,6 +75,8 @@ struct ApiConfig {
   std::function<bool(const std::string& path, std::string& err_out)> validate_lora_path;
   // Optional server-lifetime Responses API state store (shared across hot-swaps; null creates a private per-Api store).
   std::shared_ptr<ResponseStore> response_store;
+  // Historical assistant reasoning_content replay policy: "auto" | "all" | "last-turn" | "none" (VoltaXceed-Dense#10).
+  std::string reasoning_replay = "auto";
 };
 
 struct HttpReply {
@@ -121,6 +123,7 @@ class Api {
     uint64_t request = 0;                  // scheduler request id (first choice when n > 1)
     int64_t prompt_tokens = 0;             // tokenized prompt length
     std::shared_ptr<const std::atomic<int64_t>> reused_tokens;  // populated by Sink::on_admit() before first token
+    std::shared_ptr<std::string> matched_stop;                  // populated before completion/[DONE] when stop sequence hits
     std::vector<uint64_t> requests = {};   // all scheduler request ids when n > 1 or multi-prompt
   };
   struct ResponsesResult {

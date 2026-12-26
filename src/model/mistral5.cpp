@@ -121,7 +121,30 @@ const std::set<std::string> kMoeOptional = {"ffn_exp_ff"};
 const std::set<std::string> kGlobal = {
     "token_embd", "output", "output_norm", "wide_res_readout"};
 
-std::string mistral5_dense_group(const std::string& role, int layer, const std::vector<LayerKind>& kinds) {
+std::string canonical_m5_role(const std::string& role, int layer, const std::vector<LayerKind>& kinds) {
+  if (layer < 0) {
+    if (role == "hc_head_read") return "wide_res_readout";
+    return role;
+  }
+  if (role == "hc_attn_read") return "attn_wide_res_read";
+  if (role == "hc_attn_write") return "attn_wide_res_write";
+  if (role == "hc_attn_mix") return "attn_wide_res_retention";
+  if (role == "hc_ffn_read") return "ffn_wide_res_read";
+  if (role == "hc_ffn_write") return "ffn_wide_res_write";
+  if (role == "hc_ffn_mix") return "ffn_wide_res_retention";
+  if (role == "hc_moe_read") return "ffn_shortcut_wide_res_read";
+  if (role == "ffn_pre_exp_norm") return "ffn_shortcut_norm";
+  if (role == "ffn_latent_down") return "ffn_routed_down";
+  if (role == "ffn_latent_up") return "ffn_routed_up";
+  if (role == "attn_output" && layer < static_cast<int>(kinds.size()) &&
+      kinds[static_cast<size_t>(layer)] == LayerKind::GDN) {
+    return "ssm_out";
+  }
+  return role;
+}
+
+std::string mistral5_dense_group(const std::string& raw_role, int layer, const std::vector<LayerKind>& kinds) {
+  const std::string role = canonical_m5_role(raw_role, layer, kinds);
   if (layer < 0) {
     if (role == "output" || role == "output_norm" || role == "wide_res_readout") return "output";
     return "other";
@@ -497,7 +520,9 @@ ModelBinding bind_mistral5(const gguf::ModelFiles& mf) {
   const auto* arch = mf.kv("general.architecture");
   if (!arch) fail("no general.architecture in the model files");
   hp.arch = arch->as_string();
-  if (hp.arch != "mistral5") fail("architecture {} is not Mistral 5 (mistral5)", hp.arch);
+  if (hp.arch != "mistral5" && hp.arch != "nemochonk") {
+    fail("architecture {} is not Mistral 5 / NemoChonk (mistral5, nemochonk)", hp.arch);
+  }
   hp.arch_kind = ArchKind::Mistral5;
   hp.ungated_experts = true;
   hp.nope = true;
@@ -505,8 +530,12 @@ ModelBinding bind_mistral5(const gguf::ModelFiles& mf) {
 
   const std::string a = hp.arch + ".";
   hp.n_layer_all = require_int_range(mf, a + "block_count", 1, 256);
-  hp.n_layer_nextn = 0;  // sidecar MTP is a separate GGUF
-  hp.n_layer = hp.n_layer_all;
+  hp.n_layer_nextn = optional_int_range(mf, a + "nextn_predict_layers", 0, 0, 16);
+  if (hp.n_layer_nextn >= hp.n_layer_all) {
+    fail("model metadata key '{}nextn_predict_layers'={} must be < '{}block_count'={}",
+         a, hp.n_layer_nextn, a, hp.n_layer_all);
+  }
+  hp.n_layer = hp.n_layer_all - hp.n_layer_nextn;
   hp.n_embd = require_int_range(mf, a + "embedding_length", 4, 65536);
   if ((hp.n_embd % 4) != 0) {
     fail("model metadata key '{}embedding_length'={} must be divisible by 4", a, hp.n_embd);
@@ -515,10 +544,12 @@ ModelBinding bind_mistral5(const gguf::ModelFiles& mf) {
 
   hp.n_head = require_int_range(mf, a + "attention.head_count", 1, 32);
   hp.head_count_kv_arr = kv_ints_range(mf, a + "attention.head_count_kv", 0, 1);
-  if (static_cast<int>(hp.head_count_kv_arr.size()) != hp.n_layer) {
-    fail("model metadata key '{}attention.head_count_kv' has {} entries, expected {}",
-         a, hp.head_count_kv_arr.size(), hp.n_layer);
+  if (static_cast<int>(hp.head_count_kv_arr.size()) != hp.n_layer &&
+      static_cast<int>(hp.head_count_kv_arr.size()) != hp.n_layer_all) {
+    fail("model metadata key '{}attention.head_count_kv' has {} entries, expected {} or {}",
+         a, hp.head_count_kv_arr.size(), hp.n_layer, hp.n_layer_all);
   }
+  hp.head_count_kv_arr.resize(static_cast<size_t>(hp.n_layer));
   hp.n_head_kv = 0;
   hp.compress_ratios.assign(static_cast<size_t>(hp.n_layer), 0);
   for (int l = 0; l < hp.n_layer; ++l) {
@@ -535,16 +566,22 @@ ModelBinding bind_mistral5(const gguf::ModelFiles& mf) {
   hp.ff_lengths = kv_ints_range(mf, a + "feed_forward_length", 0, 262144);
   if (hp.ff_lengths.empty()) {
     hp.ff_lengths.assign(static_cast<size_t>(hp.n_layer), 0);
-  } else if (static_cast<int>(hp.ff_lengths.size()) != hp.n_layer) {
-    fail("model metadata key '{}feed_forward_length' has {} entries, expected {}",
-         a, hp.ff_lengths.size(), hp.n_layer);
+  } else if (static_cast<int>(hp.ff_lengths.size()) != hp.n_layer &&
+             static_cast<int>(hp.ff_lengths.size()) != hp.n_layer_all) {
+    fail("model metadata key '{}feed_forward_length' has {} entries, expected {} or {}",
+         a, hp.ff_lengths.size(), hp.n_layer, hp.n_layer_all);
+  } else {
+    hp.ff_lengths.resize(static_cast<size_t>(hp.n_layer));
   }
   hp.exp_ff_lengths = kv_ints_range(mf, a + "expert_feed_forward_length", 0, 262144);
   if (hp.exp_ff_lengths.empty()) {
     hp.exp_ff_lengths.assign(static_cast<size_t>(hp.n_layer), 0);
-  } else if (static_cast<int>(hp.exp_ff_lengths.size()) != hp.n_layer) {
-    fail("model metadata key '{}expert_feed_forward_length' has {} entries, expected {}",
-         a, hp.exp_ff_lengths.size(), hp.n_layer);
+  } else if (static_cast<int>(hp.exp_ff_lengths.size()) != hp.n_layer &&
+             static_cast<int>(hp.exp_ff_lengths.size()) != hp.n_layer_all) {
+    fail("model metadata key '{}expert_feed_forward_length' has {} entries, expected {} or {}",
+         a, hp.exp_ff_lengths.size(), hp.n_layer, hp.n_layer_all);
+  } else {
+    hp.exp_ff_lengths.resize(static_cast<size_t>(hp.n_layer));
   }
 
   hp.dense_ff = 0;
@@ -560,8 +597,8 @@ ModelBinding bind_mistral5(const gguf::ModelFiles& mf) {
       fail("layer {} cannot specify both feed_forward_length={} and expert_feed_forward_length={}", l, dff, eff);
     }
     if (eff > 0) {
-      if (eff < 128 || (eff % 128) != 0) {
-        fail("layer {}: '{}expert_feed_forward_length'={} must be >= 128 and divisible by 128", l, a, eff);
+      if (eff < 64 || (eff % 64) != 0) {
+        fail("layer {}: '{}expert_feed_forward_length'={} must be >= 64 and divisible by 64", l, a, eff);
       }
       mb.ffn_kinds[static_cast<size_t>(l)] = FfnKind::MoE;
       hp.expert_ff = std::max(hp.expert_ff, eff);
@@ -601,7 +638,9 @@ ModelBinding bind_mistral5(const gguf::ModelFiles& mf) {
   hp.gdp_householder = optional_int_range(mf, a + "gdp.householder_count", 3, 3, 3);
   hp.ssm_decay_min = optional_finite_float(mf, a + "ssm.decay_min", 0.0);
 
-  hp.hc_count = require_int_range(mf, a + "wide_residual.stream_count", 3, 3);
+  hp.hc_count = mf.kv(a + "wide_residual.stream_count")
+                    ? require_int_range(mf, a + "wide_residual.stream_count", 3, 3)
+                    : require_int_range(mf, a + "hyper_connection.count", 3, 3);
   hp.wide_res_max_forget = optional_nonneg_float(mf, a + "wide_residual.max_forget", 0.1);
   hp.relu_sqr_clamp = optional_nonneg_float(mf, a + "activation.relu_sqr_clamp", 16.0);
 
@@ -616,7 +655,24 @@ ModelBinding bind_mistral5(const gguf::ModelFiles& mf) {
       fail("model metadata key '{}expert_used_count'={} exceeds '{}expert_count'={}",
            a, hp.n_expert_used, a, hp.n_expert);
     }
-    hp.shared_ff = require_int_range(mf, a + "expert_shared_feed_forward_length", 32, 262144);
+    if (mf.kv(a + "expert_shared_feed_forward_length")) {
+      hp.shared_ff = require_int_range(mf, a + "expert_shared_feed_forward_length", 32, 262144);
+    } else {
+      // Upstream llama.cpp "nemochonk" GGUF omits expert_shared_feed_forward_length (uses expert_shared_count=1);
+      // infer shared_ff directly from blk.*.ffn_up_shexp.weight shape[1], falling back to hp.expert_ff.
+      int inferred_sff = 0;
+      for (const auto* t : mf.tensors()) {
+        if (t->name.find(".ffn_up_shexp") != std::string::npos && t->shape.size() >= 2 &&
+            t->shape[1] >= 32 && t->shape[1] <= 262144) {
+          inferred_sff = static_cast<int>(t->shape[1]);
+          break;
+        }
+      }
+      hp.shared_ff = inferred_sff > 0 ? inferred_sff : hp.expert_ff;
+      if (hp.shared_ff < 32 || hp.shared_ff > 262144) {
+        fail("model metadata missing '{}expert_shared_feed_forward_length' and could not infer valid shared_ff", a);
+      }
+    }
     if ((hp.shared_ff % 32) != 0) {
       fail("model metadata key '{}expert_shared_feed_forward_length'={} must be divisible by 32", a, hp.shared_ff);
     }
@@ -630,7 +686,9 @@ ModelBinding bind_mistral5(const gguf::ModelFiles& mf) {
   }
   hp.routed_scale = optional_pos_float(mf, a + "expert_weights_scale", 1.0);
   hp.expert_weights_norm = optional_bool(mf, a + "expert_weights_norm", true);
-  hp.moe_latent_dim = optional_int_range(mf, a + "expert_latent_length", 0, 0, 65536);
+  hp.moe_latent_dim = mf.kv(a + "expert_latent_length")
+                          ? optional_int_range(mf, a + "expert_latent_length", 0, 0, 65536)
+                          : optional_int_range(mf, a + "moe_latent_size", 0, 0, 65536);
   if (hp.n_moe_layer > 0) {
     const int eff_lat = hp.moe_latent_dim > 0 ? hp.moe_latent_dim : hp.n_embd;
     if (eff_lat < 128 || (eff_lat % 128) != 0) {
@@ -638,7 +696,13 @@ ModelBinding bind_mistral5(const gguf::ModelFiles& mf) {
            a, eff_lat);
     }
   }
-  hp.expert_bias_in_logits = optional_bool(mf, a + "expert_bias_in_logits", false);
+  if (mf.kv(a + "expert_bias_in_logits")) {
+    hp.expert_bias_in_logits = optional_bool(mf, a + "expert_bias_in_logits", false);
+  } else if (const auto* rbs = mf.kv(a + "router_bias_space")) {
+    hp.expert_bias_in_logits = (rbs->as_string() == "logit");
+  } else {
+    hp.expert_bias_in_logits = false;
+  }
 
   hp.mtp_depth = optional_int_range(mf, a + "mtp.depth", 3, 0, 32);
   if (const auto* mv = mf.kv(a + "mtp.file")) {
@@ -688,14 +752,17 @@ ModelBinding bind_mistral5(const gguf::ModelFiles& mf) {
         bt.role = "mtp." + bt.role;
         bt.category = Category::Mtp;
       } else {
-        roles[static_cast<size_t>(bt.layer)].insert(bt.role);
-        if (!kBlockCommon.count(bt.role) && !kGdp.count(bt.role) && !kDsa.count(bt.role) &&
-            !kDsaNorms.count(bt.role) && !kDenseFfn.count(bt.role) && !kMoeFfn.count(bt.role) &&
-            !kMoeOptional.count(bt.role)) {
+        const std::string canon = canonical_m5_role(bt.role, bt.layer, mb.kinds);
+        roles[static_cast<size_t>(bt.layer)].insert(canon);
+        if (!kBlockCommon.count(canon) && !kGdp.count(canon) && !kDsa.count(canon) &&
+            !kDsaNorms.count(canon) && !kDenseFfn.count(canon) && !kMoeFfn.count(canon) &&
+            !kMoeOptional.count(canon)) {
           mb.unknown.push_back(t->name);
         }
-        if (bt.role == "ffn_exp_ff") {
-          if (t->type != static_cast<uint32_t>(GgmlType::I32) || t->shape.size() != 1 ||
+        if (canon == "ffn_exp_ff") {
+          size_t erank = t->shape.size();
+          while (erank > 1 && t->shape[erank - 1] == 1) --erank;
+          if (t->type != static_cast<uint32_t>(GgmlType::I32) || erank != 1 ||
               (hp.n_expert > 0 && t->shape[0] != static_cast<uint64_t>(hp.n_expert))) {
             fail("model: {} must be 1D I32[{}] (got {} rank {} dim0={})",
                  t->name, hp.n_expert, ggml_type_name(t->type), t->shape.size(),
@@ -705,7 +772,8 @@ ModelBinding bind_mistral5(const gguf::ModelFiles& mf) {
       }
     } else {
       bt.role = name;
-      if (!kGlobal.count(name)) {
+      const std::string canon = canonical_m5_role(name, -1, mb.kinds);
+      if (!kGlobal.count(canon)) {
         if (name.find("mtp") != std::string::npos || name.find("nextn") != std::string::npos) {
           mb.has_mtp = true;
           bt.category = Category::Mtp;
@@ -731,8 +799,8 @@ ModelBinding bind_mistral5(const gguf::ModelFiles& mf) {
   for (int l = 0; l < hp.n_layer; ++l) {
     const auto& rl = roles[static_cast<size_t>(l)];
     const bool meta_dsa = (mb.kinds[static_cast<size_t>(l)] == LayerKind::QSA);
-    const bool ten_dsa = rl.count("attn_output") > 0 || rl.count("indexer.proj") > 0;
     const bool ten_gdp = rl.count("ssm_out") > 0 || rl.count("ssm_a") > 0;
+    const bool ten_dsa = rl.count("indexer.proj") > 0 || (rl.count("attn_output") > 0 && !ten_gdp);
     if (ten_dsa != ten_gdp && ten_dsa != meta_dsa) {
       mb.notes.push_back(std::format("layer {}: metadata says {}, tensors say {}",
                                      l, meta_dsa ? "DSA" : "GDP", ten_dsa ? "DSA" : "GDP"));
@@ -769,14 +837,23 @@ ModelBinding bind_mistral5(const gguf::ModelFiles& mf) {
     }
   }
   for (const auto& g : kGlobal) {
-    if (!mf.tensor(g + ".weight") && !mf.tensor(g)) mb.missing.push_back(g);
+    bool found = mf.tensor(g + ".weight") || mf.tensor(g);
+    if (!found && g == "wide_res_readout") {
+      found = mf.tensor("hc_head_read.weight") || mf.tensor("hc_head_read");
+    }
+    if (!found) mb.missing.push_back(g);
   }
 
+  auto effective_rank = [](const std::vector<uint64_t>& sh) -> size_t {
+    size_t r = sh.size();
+    while (r > 1 && sh[r - 1] == 1) --r;
+    return r;
+  };
   auto check_global_2d_width = [&](const char* base) {
     const auto* t = mf.tensor(std::string(base) + ".weight");
     if (!t) t = mf.tensor(base);
     if (!t) return;
-    if (t->shape.size() != 2 || t->shape[0] != static_cast<uint64_t>(hp.n_embd) || t->shape[1] == 0) {
+    if (effective_rank(t->shape) != 2 || t->shape[0] != static_cast<uint64_t>(hp.n_embd) || t->shape[1] == 0) {
       fail("model: {} shape [{}, {}] (rank {}) invalid (expected 2D [n_embd={}, >0])",
            t->name, t->shape.empty() ? 0ull : t->shape[0],
            t->shape.size() > 1 ? t->shape[1] : 0ull, t->shape.size(), hp.n_embd);
@@ -794,7 +871,7 @@ ModelBinding bind_mistral5(const gguf::ModelFiles& mf) {
     auto clamp_rows = [&](const char* base) {
       const auto* t = mf.tensor(std::string(base) + ".weight");
       if (!t) t = mf.tensor(base);
-      if (t && t->shape.size() == 2 && t->shape[1] > 0 &&
+      if (t && effective_rank(t->shape) == 2 && t->shape[1] > 0 &&
           t->shape[1] <= static_cast<uint64_t>(std::numeric_limits<int>::max())) {
         const int rows = static_cast<int>(t->shape[1]);
         eff_v = (eff_v > 0) ? std::min(eff_v, rows) : rows;

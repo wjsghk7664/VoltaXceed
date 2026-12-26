@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include "core/kv_mode.h"
+#include "spec/dsampler.h"
 
 namespace vx::gemma4::kern {
 
@@ -119,7 +120,8 @@ void launch_g4_attention(
     cudaStream_t s,
     bool bidirectional_block = false, int block_start_pos = 0, int block_len = 0,
     bool det_mode = false,
-    const int32_t* img_bidir_end_opt = nullptr);
+    const int32_t* img_bidir_end_opt = nullptr,
+    int contig_slot = -1, int contig_pos0 = 0);
 
 // ---- Gemma 4 Router Top-K + L1 Renorm + Per-Expert Down Scale ----
 // router_logits: [R, n_exp] FP32
@@ -128,6 +130,16 @@ void launch_g4_attention(
 void launch_g4_router_topk(const float* router_logits, const float* per_exp_scale_opt,
                            int R, int n_exp, int K_top,
                            int32_t* top_ids, float* top_w, cudaStream_t s);
+
+// Build sorted-ascending GPU MoE groups directly on-device when all local experts live in a contiguous static slab.
+// Eliminates per-layer host cudaStreamSynchronize + D2H top_ids/top_w + 6x H2D pointer/index copies!
+void launch_g4_build_moe_groups(
+    const int32_t* top_ids, const float* top_w,
+    int R, int K_top, int E_l, int e0, int ng_launch,
+    uint64_t static_slab_base, size_t one_tot, size_t off_up, size_t off_down,
+    uint64_t* d_ptrs_gate, uint64_t* d_ptrs_up, uint64_t* d_ptrs_down,
+    int32_t* d_starts, int32_t* d_cell_row, float* d_cell_w, cudaStream_t s,
+    bool det_mode = true);
 
 // ---- Gemma 4 Grouped MoE (All GGML Formats, Fused gate_up OR Split gate+up) ----
 // Each group g in [0, ng) owns cells [starts[g], starts[g+1]).
@@ -142,7 +154,7 @@ void launch_g4_moe_gate_up_geglu(
     const uint64_t* d_ptrs_gate, const uint64_t* d_ptrs_up,
     const int32_t* d_starts, const int32_t* d_cell_row,
     const float* e_in, float* h_act_out, cudaStream_t s,
-    float* tmp_up_scratch = nullptr);
+    float* tmp_up_scratch = nullptr, bool det_mode = false);
 
 // Computes z_out[cell_row[cell], :] += cell_w[cell] * (h_act[cell] @ W_down[g]^T).
 // When `atomic_out == false`, writes weighted per-cell output into `cell_out[cell, H]` for deterministic reduction.
@@ -170,5 +182,56 @@ void launch_g4_fill_slot_pos(int32_t* d_slots, int32_t* d_pos, int32_t slot, int
 
 // ---- Helper: Copy specific KV slot/range for snapshot/restore ----
 void launch_g4_argmax_simple(const float* logits, int R, int V, int32_t* argmax_out, cudaStream_t s);
+
+
+// ---- GPU Device Sampler (Lossless T>0 RAW + DFlash Verification) ----
+struct G4DsBuildJob {
+  int32_t row;
+  int32_t mask;
+  int32_t pen_off;
+  int32_t pen_n;
+  int32_t param;
+  int32_t drafter;
+  int32_t out;
+  int32_t reserved;
+};
+
+struct G4DsPlainDrawJob {
+  int32_t q;
+  int32_t pos;
+  int32_t param;
+  int32_t out;
+};
+
+struct G4DsDraftDrawJob {
+  int32_t q;
+  int32_t pos;
+  int32_t node;
+  int32_t param;
+  int32_t out;
+  int32_t reserved;
+};
+
+void launch_g4_ds_build(
+    const G4DsBuildJob* jobs, int n_jobs, const vx::spec::ds::Params* params,
+    float* rows, int V, const uint32_t* masks, const int32_t* pen_tok, const int32_t* pen_cnt,
+    vx::spec::ds::RowDist* dists, int32_t* list_ids, double* list_e, int cap, cudaStream_t s);
+
+void launch_g4_ds_draw_plain(
+    const G4DsPlainDrawJob* jobs, int n_jobs, const vx::spec::ds::Params* params,
+    const vx::spec::ds::RowDist* dists, const float* rows, const int32_t* ids, const double* e,
+    int cap, int V, int32_t* out_tok, cudaStream_t s);
+
+void launch_g4_ds_draw_draft(
+    const G4DsDraftDrawJob* jobs, int n_jobs, const vx::spec::ds::Params* params,
+    const vx::spec::ds::RowDist* dists, const float* rows, const int32_t* ids, const double* e,
+    int cap, int V, int32_t* out_tok, cudaStream_t s);
+
+void launch_g4_ds_walk_chain(
+    const vx::spec::ds::WNode* nodes, const int32_t* cand,
+    const vx::spec::ds::Params* param, int root_pos, int V, int cap,
+    const vx::spec::ds::RowDist* tgt_dists, const float* tgt_rows, const int32_t* tgt_ids, const double* tgt_e,
+    const vx::spec::ds::RowDist* q_dists, const float* q_rows, const int32_t* q_ids, const double* q_e,
+    vx::spec::ds::WalkOut* out, cudaStream_t s);
 
 }  // namespace vx::gemma4::kern

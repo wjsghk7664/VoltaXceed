@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <csignal>
@@ -31,6 +32,7 @@
 #include "gguf/gguf.h"
 #include "gguf/gguf_writer.h"
 #include "model/dense_model.h"
+#include "model/engram_adapter.h"
 #include "model/lora.h"
 #include "plan/dense_planner.h"
 #include "platform/platform.h"
@@ -332,6 +334,61 @@ std::vector<axd::model::LoraAdapter> load_lora_specs(const std::vector<std::stri
     out.push_back(std::move(ad));
   }
   return out;
+}
+
+std::shared_ptr<axd::model::EngramAdapter> load_cli_engram_adapter(const std::string& path,
+                                                                   const axd::model::DenseModelSpec& mspec) {
+  if (path.empty()) return nullptr;
+  auto ad = axd::model::load_engram_vxeg(vx::platform::utf8_path(path), mspec);
+  const uint64_t ram_bytes = ad->occ_bits.size() + ad->tables_fp16.size() * sizeof(uint16_t);
+  const uint64_t vram_bytes = ad->estimate_vram_bytes(axd::engine::kPrefillChunkSize);
+  std::printf("[ENGRAM] Loaded '%s' (layers=%zu, M=%d, d_h=%d, C=%d, alpha=%.3f, occ_fill=%.2f%%, RAM=%.1f MiB, VRAM=%.1f MiB/GPU)\n",
+              path.c_str(), ad->layers.size(), ad->table_size, ad->per_hash_dim, ad->concat_dim,
+              ad->alpha, ad->occupancy_fill_rate() * 100.0,
+              ram_bytes / 1048576.0, vram_bytes / 1048576.0);
+  return ad;
+}
+
+std::string resolve_draft_svd_head_path(const std::string& cli_arg,
+                                        const std::string& model_path,
+                                        bool is_fitq1_model,
+                                        uint64_t* out_vram_extra = nullptr) {
+  if (out_vram_extra) *out_vram_extra = 0;
+  std::string raw = cli_arg;
+  if (raw.empty()) {
+    if (const char* env = std::getenv("AXD_DRAFT_SVD_HEAD"); env && *env) raw = env;
+  }
+  auto is_off = [](const std::string& s) {
+    return s == "0" || s == "off" || s == "OFF" || s == "none" || s == "NONE" || s == "false" || s == "FALSE";
+  };
+  if (is_off(raw)) return {};
+
+  std::string found;
+  if (!raw.empty()) {
+    std::error_code ec;
+    if (std::filesystem::exists(vx::platform::utf8_path(raw), ec)) {
+      found = raw;
+    } else {
+      std::fprintf(stderr, "[DFLASH-SVD] WARNING: --draft-svd-head '%s' not found; using full draft LM head\n",
+                   raw.c_str());
+    }
+  } else if (is_fitq1_model && !model_path.empty()) {
+    const auto parent = vx::platform::utf8_path(model_path).parent_path();
+    for (const char* name : {"lmhead_svd512.bin", "lmhead_svd384.bin", "lmhead_svd256.bin"}) {
+      const auto cand = parent / name;
+      std::error_code ec;
+      if (std::filesystem::exists(cand, ec)) {
+        found = vx::platform::path_to_utf8(cand);
+        break;
+      }
+    }
+  }
+  if (!found.empty() && out_vram_extra) {
+    std::error_code ec;
+    const auto sz = std::filesystem::file_size(vx::platform::utf8_path(found), ec);
+    if (!ec && sz > 0) *out_vram_extra = static_cast<uint64_t>(sz) + (16ull << 20);
+  }
+  return found;
 }
 #endif  // AXD_HAVE_CUDA
 
@@ -1468,7 +1525,8 @@ std::unique_ptr<axd::spec::DFlashDrafter> maybe_create_dflash_drafter(
     int max_slots,
     uint64_t drafter_vram_reserve,
     bool& use_dflash,
-    int* spec_window_to_reset_ar = nullptr) {
+    int* spec_window_to_reset_ar = nullptr,
+    const std::string& svd_head_path = {}) {
   if (!use_dflash || !draft_mf) return nullptr;
   if (!target_eng.supports_dflash()) {
     if (parallel_pref == axd::plan::ParallelPref::Pipeline) {
@@ -1487,15 +1545,16 @@ std::unique_ptr<axd::spec::DFlashDrafter> maybe_create_dflash_drafter(
     return nullptr;
   }
   const auto td0 = std::chrono::steady_clock::now();
-  auto dflash_eng = std::make_unique<axd::spec::DFlashDrafter>(*draft_mf, target_eng, device, max_ctx, max_slots);
+  auto dflash_eng = std::make_unique<axd::spec::DFlashDrafter>(*draft_mf, target_eng, device, max_ctx, max_slots, svd_head_path);
   draft_mf.reset();
   const auto td1 = std::chrono::steady_clock::now();
-  std::printf("[DFLASH] Ready '%s' (%dL, B=%d, slots=%d, mask=%d, reserve=%.1f MiB) in %.2f s\n",
+  std::printf("[DFLASH] Ready '%s' (%dL, B=%d, slots=%d, mask=%d, svd_head=%s, reserve=%.1f MiB) in %.2f s\n",
               dflash_eng->spec().name.c_str(),
               dflash_eng->spec().n_layer,
               dflash_eng->block_size(),
               dflash_eng->max_slots(),
               dflash_eng->spec().mask_token_id,
+              dflash_eng->has_svd_draft_head() ? "on" : "off",
               drafter_vram_reserve / 1048576.0,
               std::chrono::duration<double>(td1 - td0).count());
   return dflash_eng;
@@ -1513,6 +1572,7 @@ int cmd_run(int argc, char** argv) {
           "  --config <file.toml|.json>   Load defaults from config file (CLI flags override)\n"
           "  --cache-dir <dir>            Override local model cache directory\n"
           "  --drafter <path|suffix|none> Speculative drafter (auto-discovered unless --no-drafter)\n"
+          "  --draft-svd-head <bin|off>   Optional SVD low-rank shortlist head for DFlash drafter\n"
           "  --no-drafter                 Disable drafter auto-discovery & speculative decoding\n"
           "  --mmproj <vision.gguf>       Vision projector (auto-discovered unless --no-vision)\n"
           "  --no-vision                  Disable vision auto-discovery\n"
@@ -1521,7 +1581,7 @@ int cmd_run(int argc, char** argv) {
           "  --max-tokens <N>             Max generated tokens (default: 128)\n"
           "  --temp <float>               Sampling temperature (repeatable, default: 0.0)\n"
           "  --device <idx> | --devices <0,1> [--tensor-split|--gpu-share auto|70:30]\n"
-          "  --kv-q8|--kv-f16|--kv-fp4|--kv-mode <mode>  --lora <adapter.gguf[:scale]>\n");
+          "  --kv-q8|--kv-f16|--kv-fp4|--kv-mode <mode>  --lora <adapter.gguf[:scale]>  --engram-adapter <file.vxeg>\n");
       return 0;
     }
     if (a == "--config" && i + 1 < argc) config_path = argv[++i];
@@ -1529,6 +1589,7 @@ int cmd_run(int argc, char** argv) {
 
   std::string model_path;
   std::string drafter_arg = "suffix";
+  std::string draft_svd_head_arg;
   bool explicit_drafter = false;
   bool no_drafter = false;
   std::string mmproj_path;
@@ -1553,6 +1614,7 @@ int cmd_run(int argc, char** argv) {
   axd::plan::TpLinkMode tp_link_mode = axd::plan::TpLinkMode::Auto;
   std::vector<double> gpu_share;
   std::vector<std::string> lora_specs;
+  std::string engram_adapter_path;
   bool allow_remote_images = false;
   int threads = 0;
   int spec_m = 0;  // 0 = auto (32 on 3-Way Offload for Wide SpecTree, 16 on Full-VRAM!)
@@ -1622,6 +1684,7 @@ int cmd_run(int argc, char** argv) {
     else if (a == "--cache-dir") cache_dir = vx::platform::utf8_path(std::string(next()));
     else if (a == "--model") model_path = std::string(next());
     else if (a == "--drafter") { drafter_arg = std::string(next()); explicit_drafter = true; no_drafter = (drafter_arg == "none"); }
+    else if (a == "--draft-svd-head") draft_svd_head_arg = std::string(next());
     else if (a == "--no-drafter") { no_drafter = true; drafter_arg = "none"; explicit_drafter = true; }
     else if (a == "--mmproj") { mmproj_path = std::string(next()); explicit_mmproj = true; no_vision = mmproj_path.empty(); }
     else if (a == "--no-vision") { no_vision = true; mmproj_path.clear(); explicit_mmproj = true; }
@@ -1653,6 +1716,7 @@ int cmd_run(int argc, char** argv) {
     else if (a == "--dflash-slots") dflash_slots_req = parse_dflash_slots_arg(next(), "--dflash-slots");
     else if (a == "--unlock-concurrency" || a == "--max-slots-unlock") unlock_concurrency = true;
     else if (a == "--lora") lora_specs.push_back(std::string(next()));
+    else if (a == "--engram-adapter") engram_adapter_path = std::string(next());
     else if (a == "--allow-remote-images") allow_remote_images = true;
     else if (a == "--threads") threads = axd::cli::parse_strict_int_flag(next(), "--threads");
     else if (a == "--prefill-only") prefill_only_lens.push_back(axd::cli::parse_strict_int_flag(next(), "--prefill-only"));
@@ -1681,11 +1745,11 @@ int cmd_run(int argc, char** argv) {
     else if (!a.empty() && a[0] != '-' && !cli_positional_model_seen) { model_path = std::string(a); cli_positional_model_seen = true; }
     else {
       static const std::vector<std::string> kRunFlags = {
-          "--model", "--config", "--cache-dir", "--drafter", "--no-drafter", "--mmproj", "--no-vision",
+          "--model", "--config", "--cache-dir", "--drafter", "--draft-svd-head", "--no-drafter", "--mmproj", "--no-vision",
           "--vision-mode", "--vision-vram-layers", "--vision-tokens", "--max-soft-tokens", "--image", "--prompt", "--prompt-file", "--max-tokens",
           "--ctx", "--device", "--devices", "--parallel", "--pp", "--tp", "--tp-link", "--gpu-share", "--tensor-split",
           "--paged-kv", "--paged-kv-tokens", "--kv-pool-tokens", "--chunked-prefill", "--prefill-chunk",
-          "--dflash-slots", "--unlock-concurrency", "--max-slots-unlock", "--lora", "--allow-remote-images",
+          "--dflash-slots", "--unlock-concurrency", "--max-slots-unlock", "--lora", "--engram-adapter", "--allow-remote-images",
           "--threads", "--prefill-only", "--spec-m", "--reps", "--cooldown-temp", "--cooldown-sec", "--temp",
           "--relax", "--relax-prose", "--no-relax", "--geglu-skip", "--dma-ratio", "--vram-margin-mb",
           "--wddm-margin-mib", "--kv-q8", "--kv-f16", "--kv-fp4", "--kv-q4", "--kv-nvfp4", "--kv-nvfp4-raw",
@@ -1793,6 +1857,8 @@ int cmd_run(int argc, char** argv) {
   bool use_dflash = false;
 
   uint64_t drafter_vram_reserve = 0;
+  uint64_t svd_head_vram_extra = 0;
+  std::string resolved_svd_head;
   const bool use_companion = (!drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none");
   if (use_companion) {
     draft_mf = std::make_unique<vx::gguf::ModelFiles>(
@@ -1800,6 +1866,8 @@ int cmd_run(int argc, char** argv) {
     if (axd::spec::is_dflash_gguf(*draft_mf)) {
       use_dflash = true;
       drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, 1);
+      resolved_svd_head = resolve_draft_svd_head_path(draft_svd_head_arg, model_path, is_fitq1_model, &svd_head_vram_extra);
+      drafter_vram_reserve += svd_head_vram_extra;
     } else {
       const auto d_bound = axd::model::bind_dense_gguf(*draft_mf);
       if (d_bound.spec.n_vocab != model_spec.n_vocab) {
@@ -1818,6 +1886,9 @@ int cmd_run(int argc, char** argv) {
     const auto mm_sz = std::filesystem::file_size(vx::platform::utf8_path(mmproj_path), ec);
     if (!ec && mm_sz > 0) vision_vram_reserve = mm_sz + (256ull * 1024 * 1024);
   }
+
+  auto engram_adapter = load_cli_engram_adapter(engram_adapter_path, model_spec);
+  const uint64_t engram_vram_reserve = engram_adapter ? engram_adapter->estimate_vram_bytes(512) : 0ull;
 
   axd::plan::PlanOptions popts;
   popts.max_context = max_ctx;
@@ -1838,6 +1909,7 @@ int cmd_run(int argc, char** argv) {
   popts.gpu_share = gpu_share;
   populate_dense_device_hints(popts, pr);
   popts.drafter_vram_bytes = drafter_vram_reserve;
+  popts.lora_vram_bytes += engram_vram_reserve;
   popts.vision_vram_bytes = vision_vram_reserve;
   popts.wddm_margin_bytes = vram_margin_bytes;
   popts.cpu_geglu_skip_ratio = geglu_skip;
@@ -1847,7 +1919,7 @@ int cmd_run(int argc, char** argv) {
     max_ctx = rec.recommended_context;
     popts.max_context = max_ctx;
     if (use_dflash && draft_mf) {
-      drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, 1);
+      drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, 1) + svd_head_vram_extra;
       popts.drafter_vram_bytes = drafter_vram_reserve;
     }
     std::printf("[CTX] Auto-selected --ctx %d for %s (%s)\n",
@@ -1855,7 +1927,7 @@ int cmd_run(int argc, char** argv) {
   }
   auto splan = axd::plan::build_split_plan(model_spec, hw, popts);
   const bool auto_wide_spec = (drafter_arg != "none") && (spec_m <= 0) &&
-                              ((splan.host_pinned_dma_bytes + splan.host_avx2_ram_bytes) > 0);
+                              (use_dflash || (splan.host_pinned_dma_bytes + splan.host_avx2_ram_bytes) > 0);
   const int eff_spec_m = (drafter_arg == "none") ? 1 : (auto_wide_spec ? 32 : ((spec_m > 0) ? spec_m : 16));
   if (auto_wide_spec) {
     popts.spec_window_m = eff_spec_m;
@@ -1876,6 +1948,7 @@ int cmd_run(int argc, char** argv) {
   ecfg.kv_fp4 = kv_fp4;
   ecfg.cpu_threads = threads;
   ecfg.lora_adapters = load_lora_specs(lora_specs, model_spec);
+  ecfg.engram_adapter = engram_adapter;
   ecfg.reserved_vram_after_engine = drafter_vram_reserve + vision_vram_reserve;
   if (!mmproj_path.empty() && vision_mode != axd::vision::VisionOffloadMode::Stream && vision_vram_reserve == 0) {
     std::error_code ec;
@@ -1935,11 +2008,12 @@ int cmd_run(int argc, char** argv) {
   if (use_dflash && draft_mf) {
     dflash_eng = maybe_create_dflash_drafter(
         "vx dense run", parallel_pref, draft_mf, target_eng, device, max_ctx, 1,
-        drafter_vram_reserve, use_dflash, nullptr);
+        drafter_vram_reserve, use_dflash, nullptr, resolved_svd_head);
   } else if (use_companion && draft_rw) {
     const auto dplan = build_companion_drafter_plan(
         draft_rw->spec, hw, splan, max_ctx, kv_q8, vram_margin_bytes);
     axd::engine::EngineConfig decfg = ecfg;
+    decfg.engram_adapter.reset();
     decfg.reserved_vram_after_engine = vision_vram_reserve;
     draft_eng = std::make_unique<axd::engine::HybridDenseEngine>(*draft_rw, dplan, decfg);
     draft_rw.reset();
@@ -2185,18 +2259,80 @@ int cmd_run(int argc, char** argv) {
 }
 
 std::atomic<axd::server::OpenAIServer*> g_active_server{nullptr};
+std::atomic<bool> g_chat_generating{false};
+std::atomic<bool> g_chat_cancel{false};
+std::atomic<bool> g_chat_exit{false};
 void handle_shutdown_signal(int) {
   if (auto* s = g_active_server.load(std::memory_order_acquire)) s->request_stop();
 }
+void handle_chat_signal(int) {
+  if (g_chat_generating.load(std::memory_order_acquire)) {
+    g_chat_cancel.store(true, std::memory_order_release);
+  } else {
+    g_chat_exit.store(true, std::memory_order_release);
+  }
+}
 #if defined(_WIN32)
 BOOL WINAPI handle_win_ctrl(DWORD ctrl_type) {
-  if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT || ctrl_type == CTRL_CLOSE_EVENT) {
+  if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT || ctrl_type == CTRL_CLOSE_EVENT ||
+      ctrl_type == CTRL_SHUTDOWN_EVENT) {
     if (auto* s = g_active_server.load(std::memory_order_acquire)) s->request_stop();
     return TRUE;
   }
   return FALSE;
 }
+BOOL WINAPI handle_chat_win_ctrl(DWORD ctrl_type) {
+  if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT) {
+    if (g_chat_generating.load(std::memory_order_acquire)) {
+      g_chat_cancel.store(true, std::memory_order_release);
+    } else {
+      g_chat_exit.store(true, std::memory_order_release);
+    }
+    return TRUE;
+  }
+  if (ctrl_type == CTRL_CLOSE_EVENT || ctrl_type == CTRL_SHUTDOWN_EVENT) {
+    g_chat_cancel.store(true, std::memory_order_release);
+    g_chat_exit.store(true, std::memory_order_release);
+    return TRUE;
+  }
+  return FALSE;
+}
 #endif
+
+bool read_chat_line_utf8(std::string& out) {
+  out.clear();
+#if defined(_WIN32)
+  HANDLE h_in = GetStdHandle(STD_INPUT_HANDLE);
+  DWORD cmode = 0;
+  if (h_in != nullptr && h_in != INVALID_HANDLE_VALUE && GetConsoleMode(h_in, &cmode)) {
+    std::wstring wbuf;
+    wchar_t chunk[512];
+    while (true) {
+      DWORD nread = 0;
+      if (!ReadConsoleW(h_in, chunk, static_cast<DWORD>(std::size(chunk)), &nread, nullptr) || nread == 0) {
+        if (wbuf.empty()) return false;
+        break;
+      }
+      wbuf.append(chunk, nread);
+      if (wbuf.back() == L'\n') break;
+    }
+    while (!wbuf.empty() && (wbuf.back() == L'\r' || wbuf.back() == L'\n')) wbuf.pop_back();
+    if (!wbuf.empty()) {
+      const int need = WideCharToMultiByte(CP_UTF8, 0, wbuf.data(), static_cast<int>(wbuf.size()),
+                                           nullptr, 0, nullptr, nullptr);
+      if (need > 0) {
+        out.resize(static_cast<size_t>(need));
+        WideCharToMultiByte(CP_UTF8, 0, wbuf.data(), static_cast<int>(wbuf.size()),
+                            out.data(), need, nullptr, nullptr);
+      }
+    }
+    return true;
+  }
+#endif
+  if (!std::getline(std::cin, out)) return false;
+  while (!out.empty() && (out.back() == '\r' || out.back() == '\n')) out.pop_back();
+  return true;
+}
 
 struct DenseServeLoadParams {
   int device = 0;
@@ -2219,6 +2355,8 @@ struct DenseServeLoadParams {
   bool kv_q8 = true;
   bool kv_fp4 = false;
   std::vector<std::string> lora_specs;
+  std::string draft_svd_head_arg;
+  std::string engram_adapter_path;
   axd::vision::VisionOffloadMode vision_mode = axd::vision::VisionOffloadMode::Auto;
   int vision_vram_layers = -1;
   int vision_tokens = 0;
@@ -2271,6 +2409,8 @@ std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
   std::unique_ptr<axd::ref::RawDenseWeights> draft_rw;
   bool use_dflash = false;
   uint64_t drafter_vram_reserve = 0;
+  uint64_t svd_head_vram_extra = 0;
+  std::string resolved_svd_head;
   const bool use_companion = (!drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none");
   if (use_companion) {
     draft_mf = std::make_unique<vx::gguf::ModelFiles>(
@@ -2278,6 +2418,8 @@ std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
     if (axd::spec::is_dflash_gguf(*draft_mf)) {
       use_dflash = true;
       drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, lp.max_slots);
+      resolved_svd_head = resolve_draft_svd_head_path(lp.draft_svd_head_arg, model_path, is_fitq1_model, &svd_head_vram_extra);
+      drafter_vram_reserve += svd_head_vram_extra;
     } else {
       const auto d_bound = axd::model::bind_dense_gguf(*draft_mf);
       if (d_bound.spec.n_vocab != model_spec.n_vocab) {
@@ -2306,6 +2448,9 @@ std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
     }
   }
 
+  auto engram_adapter = load_cli_engram_adapter(lp.engram_adapter_path, model_spec);
+  const uint64_t engram_vram_reserve = engram_adapter ? engram_adapter->estimate_vram_bytes(512) : 0ull;
+
   const int eff_paged_kv_tokens =
       (lp.force_paged_kv && lp.paged_kv_tokens == 0)
           ? std::max(1, max_ctx * std::max(1, lp.max_slots))
@@ -2330,6 +2475,7 @@ std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
   popts.gpu_share = lp.gpu_share;
   populate_dense_device_hints(popts, pr);
   popts.drafter_vram_bytes = drafter_vram_reserve;
+  popts.lora_vram_bytes += engram_vram_reserve;
   popts.vision_vram_bytes = vision_vram_reserve;
   popts.wddm_margin_bytes = lp.vram_margin_bytes;
   popts.cpu_geglu_skip_ratio = lp.geglu_skip;
@@ -2340,7 +2486,7 @@ std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
     max_ctx = rec.recommended_context;
     popts.max_context = max_ctx;
     if (use_dflash && draft_mf) {
-      drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, lp.max_slots);
+      drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, lp.max_slots) + svd_head_vram_extra;
       popts.drafter_vram_bytes = drafter_vram_reserve;
     }
     std::printf("[CTX] Auto-selected --ctx %d for '%s' on %s (%s)\n",
@@ -2349,7 +2495,7 @@ std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
 
   auto splan = axd::plan::build_split_plan(model_spec, hw, popts);
   const bool auto_wide_spec = (drafter_arg != "none") && (lp.spec_m <= 0) &&
-                              ((splan.host_pinned_dma_bytes + splan.host_avx2_ram_bytes) > 0);
+                              (use_dflash || (splan.host_pinned_dma_bytes + splan.host_avx2_ram_bytes) > 0);
   if (auto_wide_spec) {
     eff_spec_w = 32;
     popts.spec_window_m = 32;
@@ -2373,6 +2519,7 @@ std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
   ecfg.kv_fp4 = lp.kv_fp4;
   ecfg.cpu_threads = lp.threads;
   ecfg.lora_adapters = load_lora_specs(lp.lora_specs, model_spec);
+  ecfg.engram_adapter = engram_adapter;
   ecfg.reserved_vram_after_engine = drafter_vram_reserve + vision_vram_reserve;
   if (const char* ef = getenv_axd_vxd("AXD_EXACT_FP32", "VXD_EXACT_FP32"); ef && std::atoi(ef) != 0) {
     ecfg.exact_fp32_fitq = true;
@@ -2404,11 +2551,12 @@ std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
     const int eff_df_slots = (lp.dflash_slots > 0) ? std::min(lp.dflash_slots, lp.max_slots) : lp.max_slots;
     rt->dflash_drafter = maybe_create_dflash_drafter(
         "vx dense serve", lp.parallel_pref, draft_mf, *rt->target, lp.device, max_ctx, eff_df_slots,
-        drafter_vram_reserve, use_dflash, &eff_spec_w);
+        drafter_vram_reserve, use_dflash, &eff_spec_w, resolved_svd_head);
   } else if (use_companion && draft_rw) {
     const auto dplan = build_companion_drafter_plan(
         draft_rw->spec, hw, splan, max_ctx, lp.kv_q8, lp.vram_margin_bytes);
     axd::engine::EngineConfig decfg = ecfg;
+    decfg.engram_adapter.reset();
     decfg.reserved_vram_after_engine = vision_vram_reserve;
     rt->companion_drafter = std::make_unique<axd::engine::HybridDenseEngine>(*draft_rw, dplan, decfg);
     draft_rw.reset();
@@ -2459,10 +2607,12 @@ int cmd_serve(int argc, char** argv) {
           "    --model <path|dir|hf:...>    Primary model GGUF/FITQ, directory bundle, or HuggingFace repo\n"
           "    --alias / --model-id <name>  Public API model identifier\n"
           "    --drafter <path|suffix|none> Speculative drafter (auto-discovered unless --no-drafter)\n"
+          "    --draft-svd-head <bin|off>   Optional SVD low-rank shortlist head for DFlash drafter\n"
           "    --no-drafter                 Disable drafter auto-discovery & speculative decoding\n"
           "    --mmproj <vision.gguf>       Vision projector (auto-discovered unless --no-vision)\n"
           "    --no-vision                  Disable vision encoder\n"
           "    --lora <adapter.gguf[:scale]> Runtime LoRA adapter(s)\n"
+          "    --engram-adapter <file.vxeg> Post-hoc Conditional Memory Engram Adapter\n"
           "    --models-dir <dir>           Router Mode: discover & hot-swap models on demand (repeatable)\n"
           "    --models-max <N>             Max resident models in Router Mode (default: 1)\n"
           "    --config <file.toml|.json>   Load defaults from config file (CLI flags override)\n"
@@ -2471,7 +2621,8 @@ int cmd_serve(int argc, char** argv) {
           "    --host <addr>                Listen address (default: 127.0.0.1)\n"
           "    --port <port>                Listen port (default: 8080)\n"
           "    --api-key <key>              Require Bearer or x-api-key auth\n"
-          "    --cors-origin <origin>       Access-Control-Allow-Origin header (default: *, 'none' disables)\n"
+          "    --cors-origin <origin>       Access-Control-Allow-Origin header (default: *, 'none' disables; alias: --cors-allow-origin)\n"
+          "    --reasoning-replay <mode>    Historical thinking replay policy: auto | all | last-turn | none (default: auto)\n"
           "    --allow-local-images         Permit local filesystem image URLs\n"
           "    --allow-remote-images        Permit remote HTTP(S) image fetches\n"
           "  Engine & Multi-GPU:\n"
@@ -2537,6 +2688,8 @@ int cmd_serve(int argc, char** argv) {
     if (auto v = get_k("model-id"); !v.empty()) { srv_cfg.model_id = v; explicit_alias = true; }
     if (auto v = get_k("api-key"); !v.empty()) srv_cfg.api_key = v;
     if (auto v = get_k("cors-origin"); !v.empty()) srv_cfg.cors_origin = v;
+    if (auto v = get_k("cors-allow-origin"); !v.empty()) srv_cfg.cors_origin = v;
+    if (auto v = get_k("reasoning-replay"); !v.empty()) srv_cfg.reasoning_replay = v;
     if (auto v = get_k("ctx"); !v.empty()) {
       std::string err;
       if (!axd::cli::parse_ctx_flag(v, lp.max_ctx, lp.auto_ctx, err)) vx::fail("config:ctx: {}", err);
@@ -2577,6 +2730,7 @@ int cmd_serve(int argc, char** argv) {
     else if (a == "--cache-dir") cache_dir = vx::platform::utf8_path(std::string(next()));
     else if (a == "--model") model_path = std::string(next());
     else if (a == "--drafter") { drafter_arg = std::string(next()); explicit_drafter = true; no_drafter = (drafter_arg == "none"); }
+    else if (a == "--draft-svd-head") lp.draft_svd_head_arg = std::string(next());
     else if (a == "--no-drafter") { no_drafter = true; drafter_arg = "none"; explicit_drafter = true; }
     else if (a == "--mmproj") { mmproj_path = std::string(next()); explicit_mmproj = true; no_vision = mmproj_path.empty(); }
     else if (a == "--no-vision") { no_vision = true; mmproj_path.clear(); explicit_mmproj = true; }
@@ -2597,7 +2751,8 @@ int cmd_serve(int argc, char** argv) {
     else if (a == "--port") port_int = axd::cli::parse_strict_int_flag(next(), "--port");
     else if (a == "--model-id" || a == "--alias") { srv_cfg.model_id = std::string(next()); explicit_alias = true; }
     else if (a == "--api-key") srv_cfg.api_key = std::string(next());
-    else if (a == "--cors-origin") srv_cfg.cors_origin = std::string(next());
+    else if (a == "--cors-origin" || a == "--cors-allow-origin") srv_cfg.cors_origin = std::string(next());
+    else if (a == "--reasoning-replay") srv_cfg.reasoning_replay = std::string(next());
     else if (a == "--ctx") {
       std::string err;
       if (!axd::cli::parse_ctx_flag(next(), lp.max_ctx, lp.auto_ctx, err)) vx::fail("vx dense serve: {}", err);
@@ -2623,6 +2778,7 @@ int cmd_serve(int argc, char** argv) {
     else if (a == "--tp-link") lp.tp_link_mode = axd::plan::parse_tp_link_mode(next());
     else if (a == "--gpu-share" || a == "--tensor-split") lp.gpu_share = parse_double_csv(next());
     else if (a == "--lora") lp.lora_specs.push_back(std::string(next()));
+    else if (a == "--engram-adapter") lp.engram_adapter_path = std::string(next());
     else if (a == "--threads") lp.threads = axd::cli::parse_strict_int_flag(next(), "--threads");
     else if (a == "--spec-m") lp.spec_m = axd::cli::parse_strict_int_flag(next(), "--spec-m");
     else if (a == "--relax") {
@@ -2649,14 +2805,15 @@ int cmd_serve(int argc, char** argv) {
     else if (!a.empty() && a[0] != '-' && !cli_positional_model_seen) { model_path = std::string(a); cli_positional_model_seen = true; }
     else {
       static const std::vector<std::string> kServeFlags = {
-          "--model", "--alias", "--model-id", "--drafter", "--no-drafter", "--mmproj", "--no-vision",
+          "--model", "--alias", "--model-id", "--drafter", "--draft-svd-head", "--no-drafter", "--mmproj", "--no-vision",
           "--models-dir", "--models-max", "--config", "--cache-dir", "--vision-mode", "--vision-vram-layers",
           "--vision-tokens", "--max-soft-tokens",
           "--allow-local-images", "--allow-remote-images", "--host", "--port", "--api-key", "--cors-origin",
+          "--cors-allow-origin", "--reasoning-replay",
           "--ctx", "--max-slots", "--unlock-concurrency", "--max-slots-unlock", "--paged-kv",
           "--paged-kv-tokens", "--kv-pool-tokens", "--prefill-chunk", "--chunked-prefill", "--dflash-slots",
           "--device", "--devices", "--parallel", "--pp", "--tp", "--tp-link",
-          "--gpu-share", "--tensor-split", "--lora", "--threads", "--spec-m", "--relax", "--relax-prose",
+          "--gpu-share", "--tensor-split", "--lora", "--engram-adapter", "--threads", "--spec-m", "--relax", "--relax-prose",
           "--no-relax", "--geglu-skip", "--dma-ratio", "--vram-margin-mb", "--wddm-margin-mib",
           "--kv-q8", "--kv-f16", "--kv-fp4", "--kv-q4", "--kv-nvfp4", "--kv-nvfp4-raw", "--kv-mode", "--help"};
       fail_unknown_flag("vx dense serve", a, kServeFlags);
@@ -2667,6 +2824,10 @@ int cmd_serve(int argc, char** argv) {
   if (!lp.auto_ctx && lp.max_ctx < 128) vx::fail("vx dense serve: --ctx must be >= 128");
   if (lp.spec_m < 0 || lp.spec_m > 32) vx::fail("vx dense serve: --spec-m must be 0 (auto) or in [1, 32]");
   if (lp.device < 0) vx::fail("vx dense serve: --device must be >= 0");
+  if (srv_cfg.reasoning_replay != "auto" && srv_cfg.reasoning_replay != "all" &&
+      srv_cfg.reasoning_replay != "last-turn" && srv_cfg.reasoning_replay != "none") {
+    vx::fail("vx dense serve: --reasoning-replay '{}' must be auto, all, last-turn, or none", srv_cfg.reasoning_replay);
+  }
   srv_cfg.port = static_cast<uint16_t>(port_int);
   srv_cfg.max_context = lp.max_ctx;
   srv_cfg.default_spec_window = (drafter_arg == "none") ? 1 : ((lp.spec_m > 0) ? lp.spec_m : 16);
@@ -2918,6 +3079,7 @@ int cmd_chat(int argc, char** argv) {
           "  --config <file.toml|.json>   Load defaults from config file (CLI flags override)\n"
           "  --cache-dir <dir>            Override local model cache directory\n"
           "  --drafter <path|suffix|none> Speculative drafter (auto-discovered unless --no-drafter)\n"
+          "  --draft-svd-head <bin|off>   Optional SVD low-rank shortlist head for DFlash drafter\n"
           "  --no-drafter                 Disable drafter auto-discovery\n"
           "  --no-vision                  Disable vision auto-discovery\n"
           "  --system <text>              System prompt\n"
@@ -2926,7 +3088,7 @@ int cmd_chat(int argc, char** argv) {
           "  --max-tokens <N>             Max generated tokens per turn (default: 1024)\n"
           "  --reasoning-effort <mode>    auto|low|medium|high|none\n"
           "  --device 0 | --devices 0,1 [--tensor-split|--gpu-share auto|70:30]\n"
-          "  --kv-q8|--kv-f16|--kv-fp4|--kv-mode <mode>  --lora <adapter.gguf[:scale]>\n");
+          "  --kv-q8|--kv-f16|--kv-fp4|--kv-mode <mode>  --lora <adapter.gguf[:scale]>  --engram-adapter <file.vxeg>\n");
       return 0;
     }
     if (a == "--config" && i + 1 < argc) config_path = argv[++i];
@@ -2934,6 +3096,7 @@ int cmd_chat(int argc, char** argv) {
 
   std::string model_path;
   std::string drafter_arg = "suffix";
+  std::string draft_svd_head_arg;
   bool explicit_drafter = false;
   bool no_drafter = false;
   std::string mmproj_path;
@@ -2953,6 +3116,7 @@ int cmd_chat(int argc, char** argv) {
   axd::plan::TpLinkMode tp_link_mode = axd::plan::TpLinkMode::Auto;
   std::vector<double> gpu_share;
   std::vector<std::string> lora_specs;
+  std::string engram_adapter_path;
   int threads = 0;
   int spec_m = 0;
   uint64_t vram_margin_bytes = 640ull * 1024 * 1024;
@@ -3002,6 +3166,7 @@ int cmd_chat(int argc, char** argv) {
     else if (a == "--cache-dir") cache_dir = vx::platform::utf8_path(std::string(next()));
     else if (a == "--model") model_path = std::string(next());
     else if (a == "--drafter") { drafter_arg = std::string(next()); explicit_drafter = true; no_drafter = (drafter_arg == "none"); }
+    else if (a == "--draft-svd-head") draft_svd_head_arg = std::string(next());
     else if (a == "--no-drafter") { no_drafter = true; drafter_arg = "none"; explicit_drafter = true; }
     else if (a == "--mmproj") { mmproj_path = std::string(next()); explicit_mmproj = true; no_vision = mmproj_path.empty(); }
     else if (a == "--no-vision") { no_vision = true; mmproj_path.clear(); explicit_mmproj = true; }
@@ -3025,6 +3190,7 @@ int cmd_chat(int argc, char** argv) {
       paged_kv_tokens = std::max(0, axd::cli::parse_strict_int_flag(next(), std::string(a).c_str()));
     }
     else if (a == "--lora") lora_specs.push_back(std::string(next()));
+    else if (a == "--engram-adapter") engram_adapter_path = std::string(next());
     else if (a == "--threads") threads = axd::cli::parse_strict_int_flag(next(), "--threads");
     else if (a == "--spec-m") spec_m = axd::cli::parse_strict_int_flag(next(), "--spec-m");
     else if (a == "--vram-margin-mb" || a == "--wddm-margin-mib") {
@@ -3039,11 +3205,11 @@ int cmd_chat(int argc, char** argv) {
     else if (!a.empty() && a[0] != '-' && !cli_positional_model_seen) { model_path = std::string(a); cli_positional_model_seen = true; }
     else {
       static const std::vector<std::string> kChatFlags = {
-          "--model", "--config", "--cache-dir", "--drafter", "--no-drafter", "--mmproj", "--no-vision",
+          "--model", "--config", "--cache-dir", "--drafter", "--draft-svd-head", "--no-drafter", "--mmproj", "--no-vision",
           "--system", "--reasoning-effort", "--temp", "--max-tokens", "--ctx", "--device", "--devices",
           "--parallel", "--pp", "--tp", "--tp-link",
           "--gpu-share", "--tensor-split", "--paged-kv", "--paged-kv-tokens", "--kv-pool-tokens",
-          "--lora", "--threads", "--spec-m", "--vram-margin-mb",
+          "--lora", "--engram-adapter", "--threads", "--spec-m", "--vram-margin-mb",
           "--wddm-margin-mib", "--kv-q8", "--kv-f16", "--kv-fp4", "--kv-q4", "--kv-nvfp4", "--kv-nvfp4-raw",
           "--kv-mode", "--help"};
       fail_unknown_flag("vx dense chat", a, kChatFlags);
@@ -3084,14 +3250,21 @@ int cmd_chat(int argc, char** argv) {
   std::unique_ptr<vx::gguf::ModelFiles> draft_mf;
   std::unique_ptr<axd::spec::DFlashDrafter> dflash_eng;
   uint64_t drafter_vram_reserve = 0;
+  uint64_t svd_head_vram_extra = 0;
+  std::string resolved_svd_head;
   bool use_dflash = false;
   if (!drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none") {
     draft_mf = std::make_unique<vx::gguf::ModelFiles>(vx::gguf::ModelFiles::open(vx::platform::utf8_path(drafter_arg)));
     if (axd::spec::is_dflash_gguf(*draft_mf)) {
       use_dflash = true;
       drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, 1);
+      resolved_svd_head = resolve_draft_svd_head_path(draft_svd_head_arg, model_path, is_fitq1_model, &svd_head_vram_extra);
+      drafter_vram_reserve += svd_head_vram_extra;
     }
   }
+
+  auto engram_adapter = load_cli_engram_adapter(engram_adapter_path, model_spec);
+  const uint64_t engram_vram_reserve = engram_adapter ? engram_adapter->estimate_vram_bytes(512) : 0ull;
 
   axd::plan::PlanOptions popts;
   popts.max_context = max_ctx;
@@ -3112,19 +3285,26 @@ int cmd_chat(int argc, char** argv) {
   popts.gpu_share = gpu_share;
   populate_dense_device_hints(popts, pr);
   popts.drafter_vram_bytes = drafter_vram_reserve;
+  popts.lora_vram_bytes += engram_vram_reserve;
   popts.wddm_margin_bytes = vram_margin_bytes;
   if (auto_ctx) {
     const auto rec = axd::plan::recommend_auto_context_length(model_spec, hw, popts);
     max_ctx = rec.recommended_context;
     popts.max_context = max_ctx;
     if (use_dflash && draft_mf) {
-      drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, 1);
+      drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, 1) + svd_head_vram_extra;
       popts.drafter_vram_bytes = drafter_vram_reserve;
     }
     std::printf("[CTX] Auto-selected --ctx %d for %s (%s)\n",
                 max_ctx, hw.gpu_name.c_str(), rec.reason.c_str());
   }
   auto splan = axd::plan::build_split_plan(model_spec, hw, popts);
+  const bool auto_wide_spec = (drafter_arg != "none") && (spec_m <= 0) &&
+                              (use_dflash || (splan.host_pinned_dma_bytes + splan.host_avx2_ram_bytes) > 0);
+  if (auto_wide_spec) {
+    popts.spec_window_m = 32;
+    splan = axd::plan::build_split_plan(model_spec, hw, popts);
+  }
 
   axd::engine::EngineConfig ecfg;
   ecfg.device = device;
@@ -3137,7 +3317,11 @@ int cmd_chat(int argc, char** argv) {
   ecfg.kv_fp4 = kv_fp4;
   ecfg.cpu_threads = threads;
   ecfg.lora_adapters = load_lora_specs(lora_specs, model_spec);
+  ecfg.engram_adapter = engram_adapter;
   ecfg.reserved_vram_after_engine = drafter_vram_reserve;
+  if (const char* ef = getenv_axd_vxd("AXD_EXACT_FP32", "VXD_EXACT_FP32"); ef && std::atoi(ef) != 0) {
+    ecfg.exact_fp32_fitq = true;
+  }
   std::unique_ptr<axd::engine::HybridDenseEngine> target_eng;
   if (is_fitq1_model) {
     target_eng = std::make_unique<axd::engine::HybridDenseEngine>(*fitq1_weights, splan, ecfg);
@@ -3151,7 +3335,7 @@ int cmd_chat(int argc, char** argv) {
   if (use_dflash && draft_mf) {
     dflash_eng = maybe_create_dflash_drafter(
         "vx dense chat", parallel_pref, draft_mf, *target_eng, device, max_ctx, 1,
-        drafter_vram_reserve, use_dflash, nullptr);
+        drafter_vram_reserve, use_dflash, &popts.spec_window_m, resolved_svd_head);
   }
 
   axd::spec::ContinuousBatchScheduler sched(*target_eng, nullptr, dflash_eng.get());
@@ -3186,12 +3370,36 @@ int cmd_chat(int argc, char** argv) {
               model_spec.name.c_str(), max_ctx, kv_fp4 ? "fp4" : (kv_q8 ? "int8" : "fp16"), temperature);
   std::printf("================================================================================\n");
 
+  g_chat_generating.store(false, std::memory_order_release);
+  g_chat_cancel.store(false, std::memory_order_release);
+  g_chat_exit.store(false, std::memory_order_release);
+  struct ScopedChatSignalGuard {
+    ScopedChatSignalGuard() {
+      std::signal(SIGINT, handle_chat_signal);
+#if defined(SIGTERM)
+      std::signal(SIGTERM, handle_chat_signal);
+#endif
+#if defined(_WIN32)
+      SetConsoleCtrlHandler(handle_chat_win_ctrl, TRUE);
+#endif
+    }
+    ~ScopedChatSignalGuard() {
+#if defined(_WIN32)
+      SetConsoleCtrlHandler(handle_chat_win_ctrl, FALSE);
+#endif
+      std::signal(SIGINT, SIG_DFL);
+#if defined(SIGTERM)
+      std::signal(SIGTERM, SIG_DFL);
+#endif
+    }
+  } chat_sig_guard;
+
   std::string line;
-  while (true) {
+  while (!g_chat_exit.load(std::memory_order_acquire)) {
     std::printf("\nYou> ");
     std::fflush(stdout);
-    if (!std::getline(std::cin, line)) break;
-    while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+    if (!read_chat_line_utf8(line)) break;
+    if (g_chat_exit.load(std::memory_order_acquire)) break;
     if (line.empty()) continue;
 
     if (line == "/exit" || line == "/quit") break;
@@ -3213,13 +3421,37 @@ int cmd_chat(int argc, char** argv) {
       continue;
     }
     if (line.starts_with("/temp ")) {
-      temperature = std::clamp(std::stof(line.substr(6)), 0.0f, 2.0f);
-      std::printf("[CHAT] temperature = %.2f\n", temperature);
+      try {
+        size_t idx = 0;
+        const std::string arg = line.substr(6);
+        const float parsed = std::stof(arg, &idx);
+        while (idx < arg.size() && std::isspace(static_cast<unsigned char>(arg[idx]))) ++idx;
+        if (idx != arg.size() || !std::isfinite(parsed)) {
+          std::printf("[CHAT] Invalid /temp value '%s' (expected finite number in [0, 2]).\n", arg.c_str());
+          continue;
+        }
+        temperature = std::clamp(parsed, 0.0f, 2.0f);
+        std::printf("[CHAT] temperature = %.2f\n", temperature);
+      } catch (const std::exception&) {
+        std::printf("[CHAT] Invalid /temp value '%s' (expected finite number in [0, 2]).\n", line.substr(6).c_str());
+      }
       continue;
     }
     if (line.starts_with("/max-tokens ")) {
-      max_tokens = std::max(1, std::stoi(line.substr(12)));
-      std::printf("[CHAT] max_tokens = %d\n", max_tokens);
+      try {
+        size_t idx = 0;
+        const std::string arg = line.substr(12);
+        const int parsed = std::stoi(arg, &idx);
+        while (idx < arg.size() && std::isspace(static_cast<unsigned char>(arg[idx]))) ++idx;
+        if (idx != arg.size() || parsed < 1) {
+          std::printf("[CHAT] Invalid /max-tokens value '%s' (expected integer >= 1).\n", arg.c_str());
+          continue;
+        }
+        max_tokens = parsed;
+        std::printf("[CHAT] max_tokens = %d\n", max_tokens);
+      } catch (const std::exception&) {
+        std::printf("[CHAT] Invalid /max-tokens value '%s' (expected integer >= 1).\n", line.substr(12).c_str());
+      }
       continue;
     }
     if (line.starts_with("/reasoning ")) {
@@ -3318,7 +3550,15 @@ int cmd_chat(int argc, char** argv) {
     breq.cfg.seed = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
     breq.cfg.extra_eos_ids = extra_eos;
     breq.cfg.tokenizer = &tok;
+    g_chat_cancel.store(false, std::memory_order_release);
+    g_chat_generating.store(true, std::memory_order_release);
+    breq.is_cancelled = []() -> bool {
+      return g_chat_cancel.load(std::memory_order_acquire) || g_chat_exit.load(std::memory_order_acquire);
+    };
     breq.on_token = [&](int32_t tid, const axd::spec::TokenLogprobInfo*) -> bool {
+      if (g_chat_cancel.load(std::memory_order_acquire) || g_chat_exit.load(std::memory_order_acquire)) {
+        return false;
+      }
       if (mparser) {
         axd::server::MuseParsedChunk ch;
         mparser->push_token(tid, ch);
@@ -3343,6 +3583,10 @@ int cmd_chat(int argc, char** argv) {
     };
 
     const auto job_res = sched.run(std::move(breq));
+    g_chat_generating.store(false, std::memory_order_release);
+    if (g_chat_cancel.exchange(false, std::memory_order_acq_rel)) {
+      std::printf("\n[CHAT] Generation interrupted.\n");
+    }
     if (!job_res.error.empty()) {
       std::printf("\n[ERROR] %s\n", job_res.error.c_str());
       history.pop_back();
@@ -3380,6 +3624,7 @@ int cmd_chat(int argc, char** argv) {
 int cmd_bench_serve(int argc, char** argv) {
   std::string model_path;
   std::string drafter_arg = "none";
+  std::string draft_svd_head_arg;
   std::string prompt_file;
   std::vector<int> concurrencies = {1, 4, 8, 16};
   int max_slots = 0;
@@ -3388,7 +3633,7 @@ int cmd_bench_serve(int argc, char** argv) {
   int max_tokens = 256;
   int max_ctx = 4096;
   int reps = 3;
-  int spec_m = 16;
+  int spec_m = 0;  // 0 = auto (M=32 DDTree for C=1, capped to block_size=16 per slot for C>=2)
   float temperature = 0.0f;
   int device = 0;
   std::vector<int> devices_list;
@@ -3397,6 +3642,7 @@ int cmd_bench_serve(int argc, char** argv) {
   axd::plan::TpLinkMode tp_link_mode = axd::plan::TpLinkMode::Auto;
   std::vector<double> gpu_share;
   std::vector<std::string> lora_specs;
+  std::string engram_adapter_path;
   int threads = 0;
   uint64_t vram_margin_bytes = 640ull * 1024 * 1024;
   bool kv_q8 = true;
@@ -3417,6 +3663,7 @@ int cmd_bench_serve(int argc, char** argv) {
     };
     if (a == "--model") model_path = std::string(next());
     else if (a == "--drafter") drafter_arg = std::string(next());
+    else if (a == "--draft-svd-head") draft_svd_head_arg = std::string(next());
     else if (a == "--prompt-file") prompt_file = std::string(next());
     else if (a == "--concurrency") concurrencies = parse_int_csv(next());
     else if (a == "--max-slots") max_slots = std::clamp(std::stoi(std::string(next())), 1, axd::engine::kMaxBatchSlots);
@@ -3431,9 +3678,13 @@ int cmd_bench_serve(int argc, char** argv) {
     else if (a == "--max-tokens") max_tokens = std::max(1, std::stoi(std::string(next())));
     else if (a == "--ctx") max_ctx = std::stoi(std::string(next()));
     else if (a == "--reps") reps = std::max(1, std::stoi(std::string(next())));
-    else if (a == "--spec-m") spec_m = std::clamp(std::stoi(std::string(next())), 1, 32);
+    else if (a == "--spec-m") {
+      auto sv = next();
+      spec_m = (sv == "auto") ? 0 : std::clamp(std::stoi(std::string(sv)), 1, 32);
+    }
     else if (a == "--temp") temperature = std::stof(std::string(next()));
     else if (a == "--no-relax") {}  // ContinuousBatchScheduler is always 100% strict lossless
+    else if (a == "--no-vision") {}  // Text-only serve bench never loads vision mmproj
     else if (a == "--verify-parity") verify_parity = true;
     else if (a == "--chat") use_chat = true;
     else if (a == "--no-chat") use_chat = false;
@@ -3447,6 +3698,7 @@ int cmd_bench_serve(int argc, char** argv) {
     else if (a == "--tp-link") tp_link_mode = axd::plan::parse_tp_link_mode(next());
     else if (a == "--gpu-share" || a == "--tensor-split") gpu_share = parse_double_csv(next());
     else if (a == "--lora") lora_specs.push_back(std::string(next()));
+    else if (a == "--engram-adapter") engram_adapter_path = std::string(next());
     else if (a == "--threads") threads = std::stoi(std::string(next()));
     else if (a == "--vram-margin-mb" || a == "--wddm-margin-mib") {
       vram_margin_bytes = static_cast<uint64_t>(std::stoull(std::string(next()))) * 1024ull * 1024ull;
@@ -3502,20 +3754,28 @@ int cmd_bench_serve(int argc, char** argv) {
   std::unique_ptr<vx::gguf::ModelFiles> draft_mf;
   std::unique_ptr<axd::spec::DFlashDrafter> dflash_eng;
   uint64_t drafter_vram_reserve = 0;
+  uint64_t svd_head_vram_extra = 0;
+  std::string resolved_svd_head;
   bool use_dflash = false;
   if (!drafter_arg.empty() && drafter_arg != "none" && drafter_arg != "suffix") {
     draft_mf = std::make_unique<vx::gguf::ModelFiles>(vx::gguf::ModelFiles::open(vx::platform::utf8_path(drafter_arg)));
     if (axd::spec::is_dflash_gguf(*draft_mf)) {
       use_dflash = true;
       drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, max_slots);
+      resolved_svd_head = resolve_draft_svd_head_path(draft_svd_head_arg, model_path, is_fitq1_model, &svd_head_vram_extra);
+      drafter_vram_reserve += svd_head_vram_extra;
     }
   }
 
+  auto engram_adapter = load_cli_engram_adapter(engram_adapter_path, model_spec);
+  const uint64_t engram_vram_reserve = engram_adapter ? engram_adapter->estimate_vram_bytes(512) : 0ull;
+
+  const int eff_spec_m = use_dflash ? ((spec_m > 0) ? spec_m : 32) : 1;
   axd::plan::PlanOptions popts;
   popts.max_context = max_ctx;
   popts.max_slots = max_slots;
   popts.paged_kv_pool_tokens = paged_kv_tokens;
-  popts.spec_window_m = use_dflash ? spec_m : 1;
+  popts.spec_window_m = eff_spec_m;
   popts.kv_fp8_or_q8 = kv_q8;
   popts.kv_fp4 = kv_fp4;
   popts.devices = devices_list;
@@ -3531,6 +3791,7 @@ int cmd_bench_serve(int argc, char** argv) {
   popts.gpu_share = gpu_share;
   populate_dense_device_hints(popts, pr);
   popts.drafter_vram_bytes = drafter_vram_reserve;
+  popts.lora_vram_bytes += engram_vram_reserve;
   popts.wddm_margin_bytes = vram_margin_bytes;
   auto splan = axd::plan::build_split_plan(model_spec, hw, popts);
   const std::string plan_txt = axd::plan::format_split_plan(model_spec, splan);
@@ -3548,7 +3809,11 @@ int cmd_bench_serve(int argc, char** argv) {
   ecfg.kv_fp4 = kv_fp4;
   ecfg.cpu_threads = threads;
   ecfg.lora_adapters = load_lora_specs(lora_specs, model_spec);
+  ecfg.engram_adapter = engram_adapter;
   ecfg.reserved_vram_after_engine = drafter_vram_reserve;
+  if (const char* ef = getenv_axd_vxd("AXD_EXACT_FP32", "VXD_EXACT_FP32"); ef && std::atoi(ef) != 0) {
+    ecfg.exact_fp32_fitq = true;
+  }
   std::unique_ptr<axd::engine::HybridDenseEngine> target_eng;
   if (is_fitq1_model) {
     target_eng = std::make_unique<axd::engine::HybridDenseEngine>(*fitq1_weights, splan, ecfg);
@@ -3563,7 +3828,7 @@ int cmd_bench_serve(int argc, char** argv) {
     const int eff_df_slots = (dflash_slots_req > 0) ? std::min(dflash_slots_req, max_slots) : max_slots;
     dflash_eng = maybe_create_dflash_drafter(
         "vx dense bench-serve", parallel_pref, draft_mf, *target_eng, device, max_ctx, eff_df_slots,
-        drafter_vram_reserve, use_dflash, nullptr);
+        drafter_vram_reserve, use_dflash, nullptr, resolved_svd_head);
   }
 
   // Encode all prompt items (optionally prepending a shared system prefix to exercise Radix Prefix Sharing)
@@ -3581,7 +3846,17 @@ int cmd_bench_serve(int argc, char** argv) {
       if (!shared_sys.empty()) msgs.push_back(axd::server::ChatMessage{"system", shared_sys, "", "", "", {}, {}});
       msgs.push_back(axd::server::ChatMessage{"user", it.text, "", "", "", {}, {}});
       axd::server::ChatFormatOptions fopts;
-      fopts.enable_thinking = (reasoning_effort != "none" && reasoning_effort != "off" && reasoning_effort != "auto");
+      if (model_spec.family == axd::model::Family::MuseGlimmer) {
+        if (reasoning_effort == "none" || reasoning_effort == "off") {
+          fopts.enable_thinking = false;
+        } else if (reasoning_effort == "auto") {
+          fopts.enable_thinking = axd::server::should_use_muse_thinking_auto(msgs, false);
+        } else {
+          fopts.enable_thinking = true;
+        }
+      } else {
+        fopts.enable_thinking = (reasoning_effort != "none" && reasoning_effort != "off" && reasoning_effort != "auto");
+      }
       fopts.reasoning_effort = reasoning_effort;
       fopts.template_hint = model_spec.chat_template_hint;
       full_text = axd::server::format_chat_messages(model_spec.family, msgs, fopts);
@@ -3599,7 +3874,7 @@ int cmd_bench_serve(int argc, char** argv) {
     wreq.prompt_tokens = encoded_prompts[0];
     wreq.max_new_tokens = std::min(16, max_tokens);
     wreq.eos_id = tok.eos_id();
-    wreq.cfg.window_size = use_dflash ? spec_m : 1;
+    wreq.cfg.window_size = use_dflash ? eff_spec_m : 1;
     wreq.cfg.temperature = temperature;
     wreq.cfg.extra_eos_ids = extra_eos;
     wreq.allow_prefix_cache = (shared_prefix_repeats > 0);
@@ -3616,7 +3891,7 @@ int cmd_bench_serve(int argc, char** argv) {
       rreq.prompt_tokens = encoded_prompts[i];
       rreq.max_new_tokens = max_tokens;
       rreq.eos_id = tok.eos_id();
-      rreq.cfg.window_size = use_dflash ? spec_m : 1;
+      rreq.cfg.window_size = use_dflash ? eff_spec_m : 1;
       rreq.cfg.temperature = 0.0f;
       rreq.cfg.seed = 42 + i;
       rreq.cfg.extra_eos_ids = extra_eos;
@@ -3656,7 +3931,7 @@ int cmd_bench_serve(int argc, char** argv) {
         breq.prompt_tokens = encoded_prompts[pidx];
         breq.max_new_tokens = max_tokens;
         breq.eos_id = tok.eos_id();
-        breq.cfg.window_size = use_dflash ? spec_m : 1;
+        breq.cfg.window_size = use_dflash ? eff_spec_m : 1;
         breq.cfg.temperature = temperature;
         breq.cfg.seed = 42 + static_cast<uint64_t>(i);
         breq.cfg.extra_eos_ids = extra_eos;
@@ -3734,6 +4009,7 @@ bool is_dense_gguf(const vx::gguf::ModelFiles& mf) {
     std::string arch_lo = arch;
     for (char& c : arch_lo) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     if (arch_lo.empty() || arch_lo == "clip" || arch_lo == "qwen4exp" || arch_lo == "mistral5" ||
+        arch_lo == "hy_v4_flash" || arch_lo == "hy_v4_dfly" || arch_lo == "hy_v4_engram" ||
         arch_lo.rfind("deepseek_v41", 0) == 0 ||
         arch_lo.find("moe") != std::string::npos ||
         arch_lo.find("dflash") != std::string::npos ||

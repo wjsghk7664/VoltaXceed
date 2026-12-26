@@ -16,6 +16,7 @@ struct ThinkFenceTracker {
   enum class ToolBlockKind : uint8_t {
     None = 0,
     QwenXml,        // <tool_call> ... </tool_call>
+    Hy4Xml,         // <tool_call:opensource> ... </tool_call:opensource>
     Dsml,           // <｜DSML｜( )?(calls|function_calls)> ... </｜DSML｜( )?(calls|function_calls)>
     MistralHeader,  // [TOOL_CALLS] ... [ARGS]
     MistralArgs,    // [ARGS] { balanced JSON object }
@@ -30,6 +31,7 @@ struct ThinkFenceTracker {
 
   bool track_tools = false;
   bool mistral_dialect = false;
+  bool hy4_dialect = false;
   ToolBlockKind tool_kind = ToolBlockKind::None;
   bool m_json_started = false;
   int m_json_depth = 0;
@@ -39,7 +41,7 @@ struct ThinkFenceTracker {
   std::string think_tag_tail;
   int pending_close_toks = 0;
 
-  void reset(bool start_in_think, bool enable_tool_tracking = false, bool is_mistral = false) {
+  void reset(bool start_in_think, bool enable_tool_tracking = false, bool is_mistral = false, bool is_hy4 = false) {
     in_code_fence = false;
     inline_code_ticks = 0;
     bt_run = 0;
@@ -48,6 +50,7 @@ struct ThinkFenceTracker {
     seen_think_or_tool = start_in_think;
     track_tools = enable_tool_tracking;
     mistral_dialect = is_mistral;
+    hy4_dialect = is_hy4;
     tool_kind = ToolBlockKind::None;
     m_json_started = false;
     m_json_depth = 0;
@@ -103,7 +106,9 @@ struct ThinkFenceTracker {
 
   ReasoningCloseStep feed_reasoning_token(std::string_view sv) {
     ReasoningCloseStep res{};
-    const std::string_view close_tag = mistral_dialect ? std::string_view("[/THINK]") : std::string_view("</think>");
+    const std::string_view close_tag =
+        hy4_dialect ? std::string_view("</think:opensource>")
+                    : (mistral_dialect ? std::string_view("[/THINK]") : std::string_view("</think>"));
     const char lead = close_tag.front();
     bool saw_non_tag_byte = false;
     for (size_t i = 0; i < sv.size(); ++i) {
@@ -155,7 +160,9 @@ struct ThinkFenceTracker {
   // Byte-stream detector for split-token opening tags (`<think>` or `[THINK]`) when think_start_id < 0.
   // Returns true iff an eligible opening tag completed inside `sv` (updating tracker state to match Router).
   bool feed_content_check_open_think(std::string_view sv, bool& think_open_allowed, bool allow_mid_think) {
-    const std::string_view open_tag = mistral_dialect ? std::string_view("[THINK]") : std::string_view("<think>");
+    const std::string_view open_tag =
+        hy4_dialect ? std::string_view("<think:opensource>")
+                    : (mistral_dialect ? std::string_view("[THINK]") : std::string_view("<think>"));
     const char lead = open_tag.front();
     for (size_t i = 0; i < sv.size(); ++i) {
       const char ch = sv[i];
@@ -326,6 +333,14 @@ struct ThinkFenceTracker {
       }
       return;
     }
+    if (hy4_dialect) {
+      static constexpr std::array<std::string_view, 1> kHy4Open = {"<tool_call:opensource>"};
+      if (match_tag_stream(ch, '<', kHy4Open) == 0) {
+        tool_kind = ToolBlockKind::Hy4Xml;
+        seen_think_or_tool = true;
+      }
+      return;
+    }
     static constexpr std::array<std::string_view, 5> kOpenTags = {
         "<tool_call>",
         "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>",
@@ -348,6 +363,11 @@ struct ThinkFenceTracker {
       case ToolBlockKind::QwenXml: {
         static constexpr std::array<std::string_view, 1> kQwenClose = {"</tool_call>"};
         if (match_tag_stream(ch, '<', kQwenClose) == 0) exit_tool_block();
+        return;
+      }
+      case ToolBlockKind::Hy4Xml: {
+        static constexpr std::array<std::string_view, 1> kHy4Close = {"</tool_call:opensource>"};
+        if (match_tag_stream(ch, '<', kHy4Close) == 0) exit_tool_block();
         return;
       }
       case ToolBlockKind::Dsml: {

@@ -33,6 +33,7 @@
 #include "quant/fitq.h"
 #include "quant/nl3.h"
 #include "quant/nl4.h"
+#include "quant/vtq.h"
 
 namespace vx::kern {
 
@@ -2336,14 +2337,15 @@ __device__ __forceinline__ void pf_fwht128_sign_reg(float& v0, float& v1, float&
   v3 *= quant::fitq::kInvSqrt128;
 }
 
-// Fused expert-order gather + block-128 FWHT pre-rotation for FITQ gate/up GEMMs.
+// Fused expert-order gather + block-128 pre-rotation for FITQ (128-pt FWHT) or VTQ (2x64 R_64) gate/up GEMMs.
 // Grid: (npos + 7) / 8 blocks of 256 threads (8 warps = 1 exact pf_x4 8-row group).
 // 4 KB SMEM transpose converts 12.5% scattered stores into 100% coalesced 128-byte cache-line writes (bit-identical!).
-[[maybe_unused]] static __global__ void __launch_bounds__(256, 4) pf_fitq_gather_x_kernel(
+template <bool VTQ_ROT>
+__device__ __forceinline__ void pf_prerot_gather_x_impl(
     const __half* __restrict__ sh, const __half* __restrict__ sl, const float* __restrict__ ss,
     const int32_t* __restrict__ order, int n_pos, int K, int div, int hl,
     __half* __restrict__ dh, __half* __restrict__ dl, float* __restrict__ ds, float* __restrict__ dsum,
-    const int32_t* __restrict__ n_tiles = nullptr) {
+    const int32_t* __restrict__ n_tiles) {
   __shared__ uint2 sm_dh[8][33];
   __shared__ uint2 sm_dl[8][33];
   __shared__ uint8_t sm_ok[8];
@@ -2395,7 +2397,11 @@ __device__ __forceinline__ void pf_fwht128_sign_reg(float& v0, float& v1, float&
         v2 += l1.x;
         v3 += l1.y;
       }
-      pf_fwht128_sign_reg(v0, v1, v2, v3, lane);
+      if constexpr (VTQ_ROT) {
+        quant::vtq::rot128_2x64_in_reg(v0, v1, v2, v3, lane);
+      } else {
+        pf_fwht128_sign_reg(v0, v1, v2, v3, lane);
+      }
       v0 *= 0.0625f;
       v1 *= 0.0625f;
       v2 *= 0.0625f;
@@ -2409,10 +2415,14 @@ __device__ __forceinline__ void pf_fwht128_sign_reg(float& v0, float& v1, float&
         const __half2 lp0 = __halves2half2(l0, l1), lp1 = __halves2half2(l2, l3);
         sm_dl[warp][lane] = make_uint2(*reinterpret_cast<const uint32_t*>(&lp0), *reinterpret_cast<const uint32_t*>(&lp1));
       }
-      float sum = v0 + v1 + v2 + v3;
+      if constexpr (!VTQ_ROT) {
+        float sum = v0 + v1 + v2 + v3;
 #pragma unroll
-      for (int m = 16; m > 0; m >>= 1) sum += __shfl_xor_sync(0xFFFFFFFFu, sum, m);
-      if (lane == 0 && dsum) dsum[static_cast<int64_t>(p) * B128 + b] = sum;
+        for (int m = 16; m > 0; m >>= 1) sum += __shfl_xor_sync(0xFFFFFFFFu, sum, m);
+        if (lane == 0 && dsum) dsum[static_cast<int64_t>(p) * B128 + b] = sum;
+      } else {
+        (void)dsum;
+      }
     }
     __syncthreads();
     if (w_active) {
@@ -2424,9 +2434,26 @@ __device__ __forceinline__ void pf_fwht128_sign_reg(float& v0, float& v1, float&
   }
 }
 
-// Fused SiLU(g)*u + per-row scale + block-128 FWHT pre-rotation for FITQ down GEMMs.
+[[maybe_unused]] static __global__ void __launch_bounds__(256, 4) pf_fitq_gather_x_kernel(
+    const __half* __restrict__ sh, const __half* __restrict__ sl, const float* __restrict__ ss,
+    const int32_t* __restrict__ order, int n_pos, int K, int div, int hl,
+    __half* __restrict__ dh, __half* __restrict__ dl, float* __restrict__ ds, float* __restrict__ dsum,
+    const int32_t* __restrict__ n_tiles = nullptr) {
+  pf_prerot_gather_x_impl<false>(sh, sl, ss, order, n_pos, K, div, hl, dh, dl, ds, dsum, n_tiles);
+}
+
+[[maybe_unused]] static __global__ void __launch_bounds__(256, 4) pf_vtq_gather_x_kernel(
+    const __half* __restrict__ sh, const __half* __restrict__ sl, const float* __restrict__ ss,
+    const int32_t* __restrict__ order, int n_pos, int K, int div, int hl,
+    __half* __restrict__ dh, __half* __restrict__ dl, float* __restrict__ ds, float* __restrict__ dsum,
+    const int32_t* __restrict__ n_tiles = nullptr) {
+  pf_prerot_gather_x_impl<true>(sh, sl, ss, order, n_pos, K, div, hl, dh, dl, ds, dsum, n_tiles);
+}
+
+// Fused SiLU(g)*u + per-row scale + block-128 pre-rotation for FITQ (128-pt FWHT) or VTQ (2x64 R_64) down GEMMs.
 // 4 KB SMEM transpose produces 100% coalesced 128-byte stores into pf_x4 xh/xl (bit-identical!).
-[[maybe_unused]] static __global__ void __launch_bounds__(256, 4) pf_fitq_silu_mul_prep_kernel(
+template <bool VTQ_ROT>
+__device__ __forceinline__ void pf_prerot_silu_mul_prep_impl(
     const float* __restrict__ gbuf, const float* __restrict__ ubuf, int K, int max_npos,
     const int32_t* __restrict__ n_tiles, const int32_t* __restrict__ order,
     __half* __restrict__ xh, __half* __restrict__ xl, float* __restrict__ xs, float* __restrict__ xsum) {
@@ -2488,7 +2515,11 @@ __device__ __forceinline__ void pf_fwht128_sign_reg(float& v0, float& v1, float&
         hv = make_float4(silu_f(gv.x) * uv.x, silu_f(gv.y) * uv.y, silu_f(gv.z) * uv.z, silu_f(gv.w) * uv.w);
       }
       float v0 = hv.x * sc, v1 = hv.y * sc, v2 = hv.z * sc, v3 = hv.w * sc;
-      pf_fwht128_sign_reg(v0, v1, v2, v3, lane);
+      if constexpr (VTQ_ROT) {
+        quant::vtq::rot128_2x64_in_reg(v0, v1, v2, v3, lane);
+      } else {
+        pf_fwht128_sign_reg(v0, v1, v2, v3, lane);
+      }
       v0 *= 0.0625f;
       v1 *= 0.0625f;
       v2 *= 0.0625f;
@@ -2502,10 +2533,14 @@ __device__ __forceinline__ void pf_fwht128_sign_reg(float& v0, float& v1, float&
         const __half2 lp0 = __halves2half2(l0, l1), lp1 = __halves2half2(l2, l3);
         sm_dl[warp][lane] = make_uint2(*reinterpret_cast<const uint32_t*>(&lp0), *reinterpret_cast<const uint32_t*>(&lp1));
       }
-      float sum = v0 + v1 + v2 + v3;
+      if constexpr (!VTQ_ROT) {
+        float sum = v0 + v1 + v2 + v3;
 #pragma unroll
-      for (int m = 16; m > 0; m >>= 1) sum += __shfl_xor_sync(0xFFFFFFFFu, sum, m);
-      if (lane == 0 && xsum) xsum[static_cast<int64_t>(t) * B128 + b] = sum;
+        for (int m = 16; m > 0; m >>= 1) sum += __shfl_xor_sync(0xFFFFFFFFu, sum, m);
+        if (lane == 0 && xsum) xsum[static_cast<int64_t>(t) * B128 + b] = sum;
+      } else {
+        (void)xsum;
+      }
     }
     __syncthreads();
     if (w_active) {
@@ -2515,6 +2550,20 @@ __device__ __forceinline__ void pf_fwht128_sign_reg(float& v0, float& v1, float&
     }
     __syncthreads();
   }
+}
+
+[[maybe_unused]] static __global__ void __launch_bounds__(256, 4) pf_fitq_silu_mul_prep_kernel(
+    const float* __restrict__ gbuf, const float* __restrict__ ubuf, int K, int max_npos,
+    const int32_t* __restrict__ n_tiles, const int32_t* __restrict__ order,
+    __half* __restrict__ xh, __half* __restrict__ xl, float* __restrict__ xs, float* __restrict__ xsum) {
+  pf_prerot_silu_mul_prep_impl<false>(gbuf, ubuf, K, max_npos, n_tiles, order, xh, xl, xs, xsum);
+}
+
+[[maybe_unused]] static __global__ void __launch_bounds__(256, 4) pf_vtq_silu_mul_prep_kernel(
+    const float* __restrict__ gbuf, const float* __restrict__ ubuf, int K, int max_npos,
+    const int32_t* __restrict__ n_tiles, const int32_t* __restrict__ order,
+    __half* __restrict__ xh, __half* __restrict__ xl, float* __restrict__ xs, float* __restrict__ xsum) {
+  pf_prerot_silu_mul_prep_impl<true>(gbuf, ubuf, K, max_npos, n_tiles, order, xh, xl, xs, xsum);
 }
 
 template <int FTYPE, bool HILO>

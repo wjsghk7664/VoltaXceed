@@ -27,6 +27,9 @@
 #include "offload/moe_stage.h"
 #include "prefill/host_plan.h"
 #include "arch/arch_hooks.h"
+#if defined(CX_ARCH_PACK_BLACKWELL)
+#include "arch/blackwell/bw_moe_kernels_sm120.h"
+#endif
 #include "prefill/prefill.h"
 #include "prefill/pf_wave2_policy.h"
 #include "prefill/tpep_cublas_policy.h"
@@ -3119,7 +3122,9 @@ struct Prefiller::Impl {
         const bool ffn_in_cublas = w_cublas_or_f32_ok(w.router) && w_cublas_or_f32_ok(w.shg) &&
                                    w_cublas_or_f32_ok(w.gate_sh) && w_cublas_or_f32_ok(w.up_sh);
         const bool defer_pa_prep = !eff_hilo() && !pf_repro_or_exact() && (ffn_in_native || ffn_in_cublas) &&
-                                   quant::fitq::is_fitq(static_cast<int>(w.t_gu)) && quant::fitq::is_fitq(static_cast<int>(w.t_down));
+                                   ((quant::fitq::is_fitq(static_cast<int>(w.t_gu)) && quant::fitq::is_fitq(static_cast<int>(w.t_down))) ||
+                                    (I.cfg.card.cc_major >= 12 &&
+                                     quant::vtq::is_vtq(static_cast<int>(w.t_gu)) && quant::vtq::is_vtq(static_cast<int>(w.t_down))));
         if (defer_pa_prep) {
           const size_t ffn_in_w = std::max({
               static_cast<size_t>(w.router.nrows) * static_cast<size_t>(w.router.ncols),
@@ -3195,13 +3200,31 @@ struct Prefiller::Impl {
           cells, D.n_expert, tpep != nullptr, fitq_t64_ok, vtq_direct_ok,
           pf_vtq_min_cells(I.n_model_layers, D));
       const bool fitq_cublas_moe = !skip_sparse_vtq && !use_hilo && !pf_repro_or_exact() && !dev_shared &&
-                                   !prefer_zerosync_t64 &&
+                                   !w.exp_tp && !prefer_zerosync_t64 &&
                                    (w.slab_gu == static_cast<int64_t>(D.ff) * (w.slab_gu / D.ff)) &&
                                    pf_ampere_fitq_cublas_moe_available(I.cfg.device, I.cfg.card.cc_major,
                                                                        w.t_gu, w.t_down, n_f, moe_n_local, D.H, D.ff, k_keep, npos);
       const bool fitq_gu_prerot = fitq_t64_ok && quant::fitq::is_fitq(static_cast<int>(w.t_gu)) && ((D.H % 128) == 0);
       const bool fitq_dn_prerot = fitq_t64_ok && quant::fitq::is_fitq(static_cast<int>(w.t_down)) && ((D.ff % 128) == 0);
-      if (!fitq_cublas_moe) {
+      const bool vtq_gu_prerot = fitq_t64_ok && I.cfg.card.cc_major == 7 && I.cfg.card.cc_minor == 0 &&
+                                 gu_is_vtq && ((D.H % 128) == 0) &&
+                                 (((w.slab_gu / D.ff) & 1) == 0) && ((w.slab_gu & 1) == 0);
+      const bool vtq_dn_prerot = fitq_t64_ok && I.cfg.card.cc_major == 7 && I.cfg.card.cc_minor == 0 &&
+                                 dn_is_vtq && ((D.ff % 128) == 0) &&
+                                 ((w.down_row & 1) == 0) && (((2 * w.slab_gu) & 1) == 0);
+#if defined(CX_ARCH_PACK_BLACKWELL)
+      const bool bw_vtq_moe =
+          !use_hilo && !pf_repro_or_exact() && !dev_shared &&
+          I.cfg.card.cc_major >= 12 &&
+          allow_t64_tiles && use_tpep_moe_plan && pf_tpep_is_t64_ntiles(n_tiles) &&
+          quant::vtq::is_vtq(static_cast<int>(w.t_gu)) && quant::vtq::is_vtq(static_cast<int>(w.t_down)) &&
+          (D.H % 128) == 0 && (D.ff % 128) == 0 &&
+          (w.slab_gu == static_cast<int64_t>(D.ff) * (w.slab_gu / D.ff)) &&
+          PG.h && PB.h && hbuf && yfx;
+#else
+      const bool bw_vtq_moe = false;
+#endif
+      if (!fitq_cublas_moe && !bw_vtq_moe) {
         if (fitq_imma_ws_on || !PB.h || !PG.h || !yfx || !gbuf || !ubuf || !hbuf)
           fail("prefill: FITQ IMMA unified workspace fallback unavailable (fitq_imma_ws_on={})", fitq_imma_ws_on ? 1 : 0);
         if (!ffn_pa_prepped_full) {
@@ -3211,6 +3234,9 @@ struct Prefiller::Impl {
         if (fitq_gu_prerot) {
           pf_fitq_gather_x_kernel<<<(npos + 7) / 8, 256, 0, cs>>>(PA.h, PA.l, PA.s, order, npos, D.H, k_keep, use_hilo,
                                                                   PG.h, PG.l, PG.s, PG.sum, n_tiles);
+        } else if (vtq_gu_prerot) {
+          pf_vtq_gather_x_kernel<<<(npos + 7) / 8, 256, 0, cs>>>(PA.h, PA.l, PA.s, order, npos, D.H, k_keep, use_hilo,
+                                                                 PG.h, PG.l, PG.s, PG.sum, n_tiles);
         } else {
           pf_gather_x_kernel<<<(npos + 7) / 8, 256, 0, cs>>>(PA.h, PA.l, PA.s, PA.sum, order, npos, D.H, k_keep, use_hilo,
                                                              PG.h, PG.l, PG.s, PG.sum, n_tiles);
@@ -3272,6 +3298,9 @@ struct Prefiller::Impl {
           if (fitq_gu_prerot) {
             pf_fitq_gather_x_kernel<<<(npos + 7) / 8, 256, 0, cs>>>(PA.h, PA.l, PA.s, order, npos, D.H, k_keep, use_hilo,
                                                                     PG.h, PG.l, PG.s, PG.sum, n_tiles);
+          } else if (vtq_gu_prerot) {
+            pf_vtq_gather_x_kernel<<<(npos + 7) / 8, 256, 0, cs>>>(PA.h, PA.l, PA.s, order, npos, D.H, k_keep, use_hilo,
+                                                                   PG.h, PG.l, PG.s, PG.sum, n_tiles);
           } else {
             pf_gather_x_kernel<<<(npos + 7) / 8, 256, 0, cs>>>(PA.h, PA.l, PA.s, PA.sum, order, npos, D.H, k_keep, use_hilo,
                                                                PG.h, PG.l, PG.s, PG.sum, n_tiles);
@@ -3279,7 +3308,39 @@ struct Prefiller::Impl {
           VX_CK(cudaGetLastError());
         }
       }
-      if (!used_fitq_cublas_moe) {
+      bool used_bw_vtq_moe = false;
+      bool bw_vtq_f32_out = false;
+#if defined(CX_ARCH_PACK_BLACKWELL)
+      if (!used_fitq_cublas_moe && bw_vtq_moe) {
+        static const int env_bw_f32 = [] {
+          const char* s = std::getenv("VX_BW_VTQ_F32_OUT");
+          return (s && *s) ? std::atoi(s) : 1;
+        }();
+        bw_vtq_f32_out = (env_bw_f32 != 0) && !tpep && !pf_repro_or_exact() && !dbg && ((D.H & 3) == 0);
+        const int bw_n_exp = tpep ? n_ep_local : D.n_expert;
+        const unsigned gy_bw = static_cast<unsigned>(
+            std::min(max_tiles, (cells + kPfTok - 1) / kPfTok + bw_n_exp));
+        const int bw_cc = I.cfg.card.cc_major * 10 + I.cfg.card.cc_minor;
+        used_bw_vtq_moe = vx::arch::blackwell::bw_try_run_vtq_moe_prefill(
+            static_cast<int>(w.t_gu), static_cast<int>(w.t_down),
+            mixed, tiles, n_tiles, order, wts,
+            PG.h, PB.h, hbuf, yfx, d_flags,
+            w.slab_gu, w.down_row,
+            n_f, D.H, D.ff, k_keep, npos, gy_bw, cs, bw_cc, bw_n_exp, bw_vtq_f32_out);
+        if (used_bw_vtq_moe) {
+          VX_CK(cudaGetLastError());
+        } else {
+          if (!ffn_pa_prepped_full) {
+            prep(mixed, D.H, D.H, n_f, PA);
+            ffn_pa_prepped_full = true;
+          }
+          pf_gather_x_kernel<<<(npos + 7) / 8, 256, 0, cs>>>(PA.h, PA.l, PA.s, PA.sum, order, npos, D.H, k_keep, use_hilo,
+                                                             PG.h, PG.l, PG.s, PG.sum, n_tiles);
+          VX_CK(cudaGetLastError());
+        }
+      }
+#endif
+      if (!used_fitq_cublas_moe && !used_bw_vtq_moe) {
         if (fitq_imma_ws_on || !PB.h || !PG.h || !yfx || !gbuf || !ubuf || !hbuf)
           fail("prefill: FITQ IMMA unified workspace fallback unavailable (fitq_imma_ws_on={})", fitq_imma_ws_on ? 1 : 0);
         const unsigned gy = static_cast<unsigned>(std::min(max_tiles, (cells + kPfTok - 1) / kPfTok + (tpep ? n_ep_local : D.n_expert)));
@@ -3290,7 +3351,7 @@ struct Prefiller::Impl {
         a.xh = PG.h, a.xl = PG.l, a.xs = PG.s, a.xsum = PG.sum;
         a.tiles = tiles, a.n_tiles = n_tiles, a.order = order;
         a.pos_x = 1, a.pos_o = 1;  // the gathered row in, one h row per position out
-        a.fitq_prerot = fitq_gu_prerot ? 1 : 0;
+        a.fitq_prerot = (fitq_gu_prerot || vtq_gu_prerot) ? 1 : 0;
         a.exact_f32 = pf_f32_tc_active() ? 0 : 1;
         if (w.t_gu == T_F32 && a.exact_f32) {
           a.raw_x = PA.raw_x, a.raw_ldx = PA.raw_ldx;
@@ -3301,7 +3362,7 @@ struct Prefiller::Impl {
         a.sm61_dp4a = pf_repro_or_exact() ? 0 : -1;
         a.flags = d_flags;
         const dim3 gu_grid((D.ff + kPfRows - 1) / kPfRows, gy);
-        if (tpep && !fitq_gu_prerot && pf_tpep_launch_moe_gu_silu(w.t_gu, a, w.slab_gu, hbuf, gu_grid, cs)) {
+        if (tpep && !fitq_gu_prerot && !vtq_gu_prerot && pf_tpep_launch_moe_gu_silu(w.t_gu, a, w.slab_gu, hbuf, gu_grid, cs)) {
           PB.raw_x = hbuf;
           PB.raw_ldx = D.ff;
           pf_tpep_prep_x_dyn(hbuf, D.ff, npos, n_tiles, order, PB.h, use_hilo ? PB.l : nullptr, PB.s, PB.sum, cs);
@@ -3316,6 +3377,12 @@ struct Prefiller::Impl {
             PB.raw_x = nullptr;
             PB.raw_ldx = 0;
             pf_fitq_silu_mul_prep_kernel<<<(npos + 7) / 8, 256, 0, cs>>>(
+                gbuf, ubuf, D.ff, npos, n_tiles, order, PB.h, use_hilo ? PB.l : nullptr, PB.s, PB.sum);
+            VX_CK(cudaGetLastError());
+          } else if (vtq_dn_prerot) {
+            PB.raw_x = nullptr;
+            PB.raw_ldx = 0;
+            pf_vtq_silu_mul_prep_kernel<<<(npos + 7) / 8, 256, 0, cs>>>(
                 gbuf, ubuf, D.ff, npos, n_tiles, order, PB.h, use_hilo ? PB.l : nullptr, PB.s, PB.sum);
             VX_CK(cudaGetLastError());
           } else if (use_tpep_moe_plan) {
@@ -3337,7 +3404,7 @@ struct Prefiller::Impl {
         dn.xh = PB.h, dn.xl = PB.l, dn.xs = PB.s, dn.xsum = PB.sum;
         dn.tiles = tiles, dn.n_tiles = n_tiles, dn.order = order;
         dn.pos_x = 1, dn.o_div = k_keep;  // the position's h in, added into the cell's token row
-        dn.fitq_prerot = fitq_dn_prerot ? 1 : 0;
+        dn.fitq_prerot = (fitq_dn_prerot || vtq_dn_prerot) ? 1 : 0;
         dn.exact_f32 = pf_f32_tc_active() ? 0 : 1;
         dn.mode = PF_OUT_FX;
         dn.yfx = yfx;
@@ -3407,6 +3474,10 @@ struct Prefiller::Impl {
         } else {
           pf_ampere_fitq_cublas_combine(I.cfg.device, hk_f, n_f, k_keep, wts, sg, ds, inj, D, hy_f, cs);
         }
+      } else if (used_bw_vtq_moe && bw_vtq_f32_out) {
+        pf_combine_f32_kernel<<<dim3(((D.H >> 2) + 255) / 256, n_f), 256, 0, cs>>>(
+            hk_f, reinterpret_cast<float*>(yfx), sg, ds, inj, D, hy_f);
+        VX_CK(cudaGetLastError());
       } else {
         pf_combine_kernel<<<dim3((D.H + 255) / 256, n_f), 256, 0, cs>>>(hk_f, yfx, sg, ds, inj, D, hy_f);
         VX_CK(cudaGetLastError());

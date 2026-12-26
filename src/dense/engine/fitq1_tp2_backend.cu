@@ -928,6 +928,9 @@ class Fitq1Tp2Backend final : public EngineBackend {
     if (cfg_.devices.size() != 2) {
       vx::fail("Fitq1Tp2Backend: requires exactly 2 devices (got {})", cfg_.devices.size());
     }
+    if (cfg_.engram_adapter != nullptr) {
+      vx::fail("Fitq1Tp2Backend: --engram-adapter (.vxeg) is currently supported on GGUF models only");
+    }
     try {
       init(fw);
     } catch (...) {
@@ -5252,6 +5255,10 @@ bool can_use_fitq1_tp2(const fitq::Fitq1DenseWeights& weights,
   }
   if (!cfg.lora_adapters.empty()) {
     if (why_not) *why_not = "runtime LoRA adapters are not supported in TP=2";
+    return false;
+  }
+  if (cfg.engram_adapter != nullptr) {
+    if (why_not) *why_not = "--engram-adapter (.vxeg) is currently supported on GGUF models only";
     return false;
   }
   if (split_plan.tp_world != 2) {

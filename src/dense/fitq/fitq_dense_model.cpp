@@ -302,9 +302,9 @@ Fitq1DenseWeights bind_dense_fitq(const std::filesystem::path& path,
   out.file = std::make_shared<vx::fitq::FitqFile>(vx::fitq::FitqFile::open(path, open_opts));
   const auto& ff = *out.file;
 
-  if (ff.activation_route() != "a8" && !ff.activation_route().empty()) {
-    vx::fail("bind_dense_fitq: unsupported activation_route '{}' (expected 'a8')", ff.activation_route());
-  }
+  // FORMAT.md §4.2 / §11.1: readers MUST NOT refuse files because of unknown `meta` keys or values.
+  // Honor explicit "a16" activation_route by forcing A16 (FP32) activations; default to A8 otherwise.
+  const bool force_a16 = (ff.activation_route() == "a16");
 
   // Load companion config.json (preferred) or fall back to meta.model JSON inside container header.
   nlohmann::json root_cfg;
@@ -337,6 +337,7 @@ Fitq1DenseWeights bind_dense_fitq(const std::filesystem::path& path,
 
   auto& s = out.spec;
   s.is_fitq1_container = true;
+  s.fitq1_force_a16 = force_a16;
   s.name = vx::platform::path_to_utf8(ff.folder().filename());
   if (s.name.empty()) s.name = vx::platform::path_to_utf8(ff.path().stem());
   s.arch_str = tc.value("model_type", root_cfg.value("model_type", ff.model_type()));

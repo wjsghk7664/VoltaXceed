@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT
+# Core test runner
+pytest>=8.0.0
+
+# Optional wire/SDK/schema packages (helpers.py degrades gracefully to Python stdlib when absent)
+httpx>=0.27.0
+openai>=1.60.0
+anthropic>=0.45.0
+jsonschema>=4.20.0

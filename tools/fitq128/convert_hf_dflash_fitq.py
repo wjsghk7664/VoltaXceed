@@ -90,12 +90,18 @@ def main():
     ap.add_argument("out_gguf", help="Output FITQ-128 GGUF path (e.g. D:\\fitq_models\\muse_glimmer_1_5_30b_dflash2_fitq_t3p5.gguf)")
     ap.add_argument("--dll", default="", help="Path to fitq_encoder.dll / libfitq_encoder.so")
     ap.add_argument("--type", default="FITQ_T3P5", choices=list(FITQ_TYPES.keys()))
+    ap.add_argument("--ffn-type", default="", help="Optional separate FITQ tier for MLP gate/up/down weights (defaults to --type)")
     ap.add_argument("--fc-type", default="", help="Optional separate FITQ tier for fc.weight (defaults to --type)")
     ap.add_argument("--codebook-type", default="Q8_0", choices=["Q8_0", "F32"])
     ap.add_argument("--device", type=int, default=0)
     args = ap.parse_args()
 
     fc_tier = args.fc_type if args.fc_type else args.type
+    ffn_tier = args.ffn_type if args.ffn_type else args.type
+    if ffn_tier not in FITQ_TYPES:
+        raise ValueError(f"Unknown --ffn-type '{ffn_tier}' (expected one of {list(FITQ_TYPES.keys())})")
+    if fc_tier not in FITQ_TYPES:
+        raise ValueError(f"Unknown --fc-type '{fc_tier}' (expected one of {list(FITQ_TYPES.keys())})")
     model_dir = Path(args.hf_dir)
     out_path = Path(args.out_gguf)
 
@@ -232,9 +238,9 @@ def main():
         add_tensor(lp + "self_attn.k_proj.weight", f"blk.{l}.attn_k.weight", args.type)
         add_tensor(lp + "self_attn.v_proj.weight", f"blk.{l}.attn_v.weight", args.type)
         add_tensor(lp + "self_attn.o_proj.weight", f"blk.{l}.attn_output.weight", args.type)
-        add_tensor(lp + "mlp.gate_proj.weight", f"blk.{l}.ffn_gate.weight", args.type)
-        add_tensor(lp + "mlp.up_proj.weight", f"blk.{l}.ffn_up.weight", args.type)
-        add_tensor(lp + "mlp.down_proj.weight", f"blk.{l}.ffn_down.weight", args.type)
+        add_tensor(lp + "mlp.gate_proj.weight", f"blk.{l}.ffn_gate.weight", ffn_tier)
+        add_tensor(lp + "mlp.up_proj.weight", f"blk.{l}.ffn_up.weight", ffn_tier)
+        add_tensor(lp + "mlp.down_proj.weight", f"blk.{l}.ffn_down.weight", ffn_tier)
 
         if (lp + "attention_conv.base_kernel") in tensors:
             add_tensor(lp + "attention_conv.base_kernel", f"blk.{l}.attn_conv_base.weight", None, flatten_1d=True)
@@ -258,7 +264,7 @@ def main():
         cur_off += p["dst_nbytes"]
 
     print(f"[Plan] {len(plan)} {'DFlash-2' if is_dflash2 else 'DFlash'} tensors -> {out_path} "
-          f"(~{cur_off / (1024**2):.1f} MiB, tier={args.type}, codebooks={args.codebook_type})")
+          f"(~{cur_off / (1024**2):.1f} MiB, attn={args.type}, ffn={ffn_tier}, fc={fc_tier}, codebooks={args.codebook_type})")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
 

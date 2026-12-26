@@ -388,6 +388,10 @@ struct Gemma4Engine::Impl {
     std::vector<uint8_t*> d_down;
     // Single contiguous VRAM slab for static resident experts of this layer
     uint8_t* d_static_slab = nullptr;
+    bool all_static_resident = false;
+    size_t static_one_tot = 0;
+    size_t static_off_up = 0;
+    size_t static_off_down = 0;
   };
 
   struct LruSlot {
@@ -482,7 +486,70 @@ struct Gemma4Engine::Impl {
     cudaEvent_t ar_h2d_done[2] = {nullptr, nullptr};
     bool ar_h2d_pending[2] = {false, false};
     cudaEvent_t p2p_bcast_done = nullptr;
+    cudaEvent_t h2d_img_done = nullptr;
+    bool h2d_img_pending = false;
   };
+
+  struct DsCtx {
+    bool ready = false;
+    int cap_rows = 0;
+    int q_slots = 16;
+    kern::G4DsBuildJob* d_jobs = nullptr;
+    spec::ds::Params* d_params = nullptr;
+    int32_t* d_pen_tok = nullptr;
+    int32_t* d_pen_cnt = nullptr;
+    spec::ds::RowDist* d_p_dists = nullptr;
+    int32_t* d_p_ids = nullptr;
+    double* d_p_e = nullptr;
+    spec::ds::RowDist* d_q_dists = nullptr;
+    int32_t* d_q_ids = nullptr;
+    double* d_q_e = nullptr;
+    kern::G4DsPlainDrawJob* d_plain_jobs = nullptr;
+    kern::G4DsDraftDrawJob* d_draft_jobs = nullptr;
+    int32_t* d_draw_out = nullptr;
+    spec::ds::WNode* d_wnodes = nullptr;
+    int32_t* d_cand = nullptr;
+    spec::ds::WalkOut* d_walk_out = nullptr;
+  } ds_ctx;
+
+  void ensure_ds_ctx(int need_rows) {
+    const int want = std::max(need_rows, 32);
+    if (ds_ctx.ready && ds_ctx.cap_rows >= want) return;
+    free_ds_ctx();
+    G4_CK(cudaSetDevice(ranks[0].dev));
+    constexpr int kCap = spec::ds::kMaxList;
+    ds_ctx.cap_rows = want;
+    G4_CK(cudaMalloc(&ds_ctx.d_jobs, static_cast<size_t>(want) * sizeof(kern::G4DsBuildJob)));
+    G4_CK(cudaMalloc(&ds_ctx.d_params, static_cast<size_t>(want) * sizeof(spec::ds::Params)));
+    G4_CK(cudaMalloc(&ds_ctx.d_pen_tok, static_cast<size_t>(want) * 64u * sizeof(int32_t)));
+    G4_CK(cudaMalloc(&ds_ctx.d_pen_cnt, static_cast<size_t>(want) * 64u * sizeof(int32_t)));
+    G4_CK(cudaMalloc(&ds_ctx.d_p_dists, static_cast<size_t>(want) * sizeof(spec::ds::RowDist)));
+    G4_CK(cudaMalloc(&ds_ctx.d_p_ids, static_cast<size_t>(want) * kCap * sizeof(int32_t)));
+    G4_CK(cudaMalloc(&ds_ctx.d_p_e, static_cast<size_t>(want) * kCap * sizeof(double)));
+    G4_CK(cudaMalloc(&ds_ctx.d_q_dists, static_cast<size_t>(ds_ctx.q_slots) * sizeof(spec::ds::RowDist)));
+    G4_CK(cudaMalloc(&ds_ctx.d_q_ids, static_cast<size_t>(ds_ctx.q_slots) * kCap * sizeof(int32_t)));
+    G4_CK(cudaMalloc(&ds_ctx.d_q_e, static_cast<size_t>(ds_ctx.q_slots) * kCap * sizeof(double)));
+    G4_CK(cudaMalloc(&ds_ctx.d_plain_jobs, static_cast<size_t>(want) * sizeof(kern::G4DsPlainDrawJob)));
+    G4_CK(cudaMalloc(&ds_ctx.d_draft_jobs, static_cast<size_t>(ds_ctx.q_slots) * sizeof(kern::G4DsDraftDrawJob)));
+    G4_CK(cudaMalloc(&ds_ctx.d_draw_out, static_cast<size_t>(want) * sizeof(int32_t)));
+    G4_CK(cudaMalloc(&ds_ctx.d_wnodes, 32u * sizeof(spec::ds::WNode)));
+    G4_CK(cudaMalloc(&ds_ctx.d_cand, 32u * sizeof(int32_t)));
+    G4_CK(cudaMalloc(&ds_ctx.d_walk_out, sizeof(spec::ds::WalkOut)));
+    ds_ctx.ready = true;
+  }
+
+  void free_ds_ctx() {
+    if (!ds_ctx.ready) return;
+    if (!ranks.empty()) (void)cudaSetDevice(ranks[0].dev);
+    auto cf = [](auto*& ptr) { if (ptr) { (void)cudaFree(ptr); ptr = nullptr; } };
+    cf(ds_ctx.d_jobs); cf(ds_ctx.d_params); cf(ds_ctx.d_pen_tok); cf(ds_ctx.d_pen_cnt);
+    cf(ds_ctx.d_p_dists); cf(ds_ctx.d_p_ids); cf(ds_ctx.d_p_e);
+    cf(ds_ctx.d_q_dists); cf(ds_ctx.d_q_ids); cf(ds_ctx.d_q_e);
+    cf(ds_ctx.d_plain_jobs); cf(ds_ctx.d_draft_jobs); cf(ds_ctx.d_draw_out);
+    cf(ds_ctx.d_wnodes); cf(ds_ctx.d_cand); cf(ds_ctx.d_walk_out);
+    ds_ctx.ready = false;
+    ds_ctx.cap_rows = 0;
+  }
 
   struct SlotSnapshot {
     int pos = 0;
@@ -511,6 +578,7 @@ struct Gemma4Engine::Impl {
   bool cpu_hybrid = true;
   int cpu_threads = 1;
   bool det_mode = false;
+  bool fitq1_force_a16 = false;
   float embd_scale = 1.0f;
 
   std::vector<RankCtx> ranks;
@@ -557,19 +625,25 @@ struct Gemma4Engine::Impl {
                              R, m.nrows, m.ncols, ld_x, ld_y, add_to_y, cfg.exact_mode, det_mode, rc.stream);
       return;
     }
-    if (cfg.exact_mode) {
-      mistral5::fitq1::launch_m5_fitq1_rot_f32(
-          X, m.d_sign_in, R, m.ncols, m.fitq1_rot_in, false, 0.0f, rc.fitq1_scratch.x_rot_f32, rc.stream);
+    // FORMAT.md §9.2: matrices with rot_in == 1 (or meta.activation_route == "a16") MUST use A16 (FP32).
+    const bool use_a16 = cfg.exact_mode || fitq1_force_a16 || (m.fitq1_rot_in <= 1);
+    if (use_a16) {
+      const float* x_f32 = X;
+      if (m.fitq1_rot_in > 1 || m.d_sign_in != nullptr) {
+        mistral5::fitq1::launch_m5_fitq1_rot_f32(
+            X, m.d_sign_in, R, m.ncols, m.fitq1_rot_in, false, 0.0f, rc.fitq1_scratch.x_rot_f32, rc.stream);
+        x_f32 = rc.fitq1_scratch.x_rot_f32;
+      }
       if (m.fitq1_plain8) {
         mistral5::fitq1::launch_m5_fitq1_plain8_linear(
             m.d_ptr, m.d_s_row, m.d_out_signs, m.fitq1_rot_out,
-            nullptr, nullptr, nullptr, rc.fitq1_scratch.x_rot_f32,
+            nullptr, nullptr, nullptr, x_f32,
             R, m.nrows, m.ncols, ld_y, add_to_y, true, det_mode, Y, rc.fitq1_scratch.y_tmp, rc.stream);
       } else {
         mistral5::fitq1::launch_m5_fitq1_packed_linear(
             m.fitq1_code, reinterpret_cast<const uint32_t*>(m.d_ptr), m.d_s_row, m.d_out_signs,
             m.fitq1_unit, m.fitq1_c256, m.fitq1_rot_out,
-            nullptr, nullptr, nullptr, rc.fitq1_scratch.x_rot_f32,
+            nullptr, nullptr, nullptr, x_f32,
             R, m.nrows, m.ncols, ld_y, add_to_y, true, det_mode, Y, rc.fitq1_scratch.y_tmp, rc.stream);
       }
     } else {
@@ -712,6 +786,7 @@ struct Gemma4Engine::Impl {
     const double t0 = now_ms();
     if (!hp.is_gemma4()) vx::fail("gemma4: Gemma4Engine requires general.architecture == 'gemma4'");
     det_mode = cfg.exact_mode || cfg.reproducible;
+    fitq1_force_a16 = mf.is_fitq() && mf.fitq() && (mf.fitq()->activation_route() == "a16");
     embd_scale = std::sqrt(static_cast<float>(hp.n_embd));
     if (cfg.exact_mode) cfg.kv_mode = KvMode::F32;
 
@@ -874,7 +949,7 @@ struct Gemma4Engine::Impl {
       (void)cudaGetLastError();
       rk_free_vram[static_cast<size_t>(rk)] = static_cast<uint64_t>(free_b > 0 ? free_b : tot_b);
       const double spd = static_cast<double>(std::max(1, dinfo.sm_count)) *
-                         (dinfo.cc >= 120 ? 1.8 : (dinfo.cc >= 89 ? 1.35 : (dinfo.cc >= 80 ? 1.0 : 0.75)));
+                         (dinfo.cc >= 120 ? 1.8 : (dinfo.cc >= 89 ? 1.35 : (dinfo.cc >= 80 ? 1.0 : (dinfo.cc >= 75 ? 0.90 : 0.75))));
       rk_speed[static_cast<size_t>(rk)] = spd;
       min_vram = std::min(min_vram, static_cast<uint64_t>(tot_b));
       max_vram = std::max(max_vram, static_cast<uint64_t>(tot_b));
@@ -938,6 +1013,7 @@ struct Gemma4Engine::Impl {
       G4_CK(cudaEventCreateWithFlags(&rc.ar_h2d_done[0], cudaEventDisableTiming));
       G4_CK(cudaEventCreateWithFlags(&rc.ar_h2d_done[1], cudaEventDisableTiming));
       G4_CK(cudaEventCreateWithFlags(&rc.p2p_bcast_done, cudaEventDisableTiming));
+      G4_CK(cudaEventCreateWithFlags(&rc.h2d_img_done, cudaEventDisableTiming));
       kern::cublas_init(rc.cublas, rc.dev, rc.stream);
 
       // 1) Upload Embeddings, Output Norm & LM Head (vocab-sharded across ranks)
@@ -1418,6 +1494,10 @@ struct Gemma4Engine::Impl {
         total_exp_all += static_cast<uint64_t>(rc.E_l);
         total_exp_res += static_cast<uint64_t>(n_res);
         if (n_res > 0) {
+          lg.all_static_resident = (n_res == rc.E_l);
+          lg.static_one_tot = one_tot;
+          lg.static_off_up = one_g;
+          lg.static_off_down = one_g + one_u;
           lg.d_static_slab = alloc_dev_padded(static_cast<size_t>(n_res) * one_tot);
           for (int le = 0; le < n_res; ++le) {
             uint8_t* dst = lg.d_static_slab + static_cast<size_t>(le) * one_tot;
@@ -1511,6 +1591,7 @@ struct Gemma4Engine::Impl {
   }
 
   void cleanup() noexcept {
+    free_ds_ctx();
     dflash.reset();
     dflash_mf.reset();
     auto cfh = [](auto*& p) { if (p) { (void)cudaFreeHost(p); p = nullptr; } };
@@ -1574,6 +1655,8 @@ struct Gemma4Engine::Impl {
         rc.ar_h2d_pending[b] = false;
       }
       if (rc.p2p_bcast_done) { (void)cudaEventDestroy(rc.p2p_bcast_done); rc.p2p_bcast_done = nullptr; }
+      if (rc.h2d_img_done) { (void)cudaEventDestroy(rc.h2d_img_done); rc.h2d_img_done = nullptr; }
+      rc.h2d_img_pending = false;
       if (rc.stream) { (void)cudaStreamDestroy(rc.stream); rc.stream = nullptr; }
     }
     ranks.clear();
@@ -1625,11 +1708,23 @@ struct Gemma4Engine::Impl {
                      int chunk_tok_offset = 0) {
     if (R <= 0) return;
     int max_kv_len = 1;
-    for (int r = 0; r < R; ++r) max_kv_len = std::max(max_kv_len, h_pos[r] + 1);
+    bool is_contig_seq = (R >= 16);
+    for (int r = 0; r < R; ++r) {
+      max_kv_len = std::max(max_kv_len, h_pos[r] + 1);
+      if (is_contig_seq && r > 0 && (h_slots[r] != h_slots[0] || h_pos[r] != h_pos[0] + r)) {
+        is_contig_seq = false;
+      }
+    }
+    const int contig_slot = is_contig_seq ? h_slots[0] : -1;
+    const int contig_pos0 = is_contig_seq ? h_pos[0] : 0;
 
     // Optional per-row bidirectional image end positions (preserving SWA window in k_g4_attn_splitkv!)
     bool has_bidir_img = false;
     if (vision_spans && !vision_spans->empty()) {
+      if (ranks[0].h2d_img_pending) {
+        G4_CK(cudaEventSynchronize(ranks[0].h2d_img_done));
+        ranks[0].h2d_img_pending = false;
+      }
       for (int r = 0; r < R; ++r) ranks[0].h_img_bidir_pin[r] = -1;
       for (const auto& sp : *vision_spans) {
         if (sp.n_tokens <= 0) continue;
@@ -1657,6 +1752,10 @@ struct Gemma4Engine::Impl {
       if (has_bidir_img) {
         G4_CK(cudaMemcpyAsync(rc.d_img_bidir_end, ranks[0].h_img_bidir_pin,
                               static_cast<size_t>(R) * sizeof(int32_t), cudaMemcpyHostToDevice, rc.stream));
+        if (rk == world - 1) {
+          G4_CK(cudaEventRecord(ranks[0].h2d_img_done, rc.stream));
+          ranks[0].h2d_img_pending = true;
+        }
       }
     }
     {
@@ -1731,7 +1830,8 @@ struct Gemma4Engine::Impl {
             max_kv_len, cfg.kv_mode,
             rc.d_split_scratch, rc.split_scratch_floats, rc.d_attn_out, rc.stream,
             /*bidirectional_block=*/false, 0, 0, det_mode,
-            has_bidir_img ? rc.d_img_bidir_end : nullptr);
+            has_bidir_img ? rc.d_img_bidir_end : nullptr,
+            contig_slot, contig_pos0);
         run_linear(rc, lg.wo, rc.d_attn_out, rc.d_proj_tmp, R, q_dim, H, false);
         ar_ptrs[static_cast<size_t>(rk)] = rc.d_proj_tmp;
       }
@@ -1778,6 +1878,36 @@ struct Gemma4Engine::Impl {
         G4_CK(cudaMemsetAsync(rc.d_moe_out, 0, static_cast<size_t>(R) * H * sizeof(float), rc.stream));
       }
 
+      // Fast zero-sync single-GPU resident MoE path: eliminates all 30x cudaStreamSynchronize + 60x D2H + 180x H2D!
+      const bool fast_gpu_moe = (world == 1 && ranks[0].layers[static_cast<size_t>(l)].all_static_resident &&
+                                 ranks[0].E_l > 0 && ranks[0].E_l <= 256);
+      if (fast_gpu_moe) {
+        auto& rc = ranks[0];
+        auto& lg = rc.layers[static_cast<size_t>(l)];
+        const int nc = R * K_top;
+        const int ng_launch = std::min(rc.E_l, nc);
+        stats.expert_cells += static_cast<uint64_t>(nc);
+        kern::launch_g4_build_moe_groups(
+            rc.d_top_ids, rc.d_top_w, R, K_top, rc.E_l, rc.e0, ng_launch,
+            reinterpret_cast<uint64_t>(lg.d_static_slab), lg.static_one_tot, lg.static_off_up, lg.static_off_down,
+            rc.d_ptrs_gate, rc.d_ptrs_up, rc.d_ptrs_down, rc.d_starts, rc.d_cell_row, rc.d_cell_w, rc.stream, det_mode);
+        kern::launch_g4_moe_gate_up_geglu(
+            lg.gate_type, lg.gate_rb, lg.up_type, lg.up_rb,
+            ng_launch, nc, H, hp.expert_ff,
+            rc.d_ptrs_gate, rc.d_ptrs_up, rc.d_starts, rc.d_cell_row,
+            rc.d_e_in, rc.d_moe_act, rc.stream, rc.d_moe_up_tmp, det_mode);
+        kern::launch_g4_moe_down(
+            lg.down_type, lg.down_rb,
+            ng_launch, nc, hp.expert_ff, H,
+            /*atomic_out=*/!det_mode,
+            rc.d_ptrs_down, rc.d_starts, rc.d_cell_row, rc.d_cell_w,
+            rc.d_moe_act,
+            det_mode ? rc.d_moe_cell_out : nullptr,
+            rc.d_moe_out, rc.stream);
+        if (det_mode && nc > 0) {
+          kern::launch_g4_moe_reduce_cells(rc.d_moe_cell_out, rc.d_cell_row, nc, R, H, rc.d_moe_out, rc.stream);
+        }
+      } else {
       // Copy router top-K to pinned host buffer (tiny: R * 8 * 8 bytes)
       const int32_t* h_top_ids = ranks[0].h_top_ids_pin;
       const float* h_top_w = ranks[0].h_top_w_pin;
@@ -1906,7 +2036,7 @@ struct Gemma4Engine::Impl {
                 lg.gate_type, lg.gate_rb, lg.up_type, lg.up_rb,
                 ng, nc, H, hp.expert_ff,
                 rc.d_ptrs_gate, rc.d_ptrs_up, rc.d_starts, rc.d_cell_row,
-                rc.d_e_in, rc.d_moe_act, rc.stream, rc.d_moe_up_tmp);
+                rc.d_e_in, rc.d_moe_act, rc.stream, rc.d_moe_up_tmp, det_mode);
             kern::launch_g4_moe_down(
                 lg.down_type, lg.down_rb,
                 ng, nc, hp.expert_ff, H,
@@ -1966,6 +2096,7 @@ struct Gemma4Engine::Impl {
         }
         ar_ptrs[static_cast<size_t>(rk)] = rc.d_moe_out;
       }
+      }  // !fast_gpu_moe
 
       if (world > 1) allreduce_f32(ar_ptrs, static_cast<size_t>(R) * H);
 
@@ -2448,6 +2579,303 @@ void Gemma4Engine::decode_batch(const std::vector<StepRowIn>& rows, StepOut& out
   impl_->stats.decode_tokens += static_cast<uint64_t>(R);
   impl_->stats.decode_windows += 1;
   impl_->stats.decode_ms += (now_ms() - t0);
+}
+
+bool Gemma4Engine::decode_batch_ds(const std::vector<StepRowIn>& rows,
+                                   const std::vector<spec::ds::Params>& params,
+                                   const std::vector<int32_t>& draw_pos,
+                                   std::vector<int32_t>& out_tokens) {
+  out_tokens.clear();
+  if (rows.empty()) return true;
+  if (impl_->world != 1 || params.size() != rows.size() || draw_pos.size() != rows.size()) return false;
+
+  const double t0 = now_ms();
+  const int R = static_cast<int>(rows.size());
+  const int logit_cap = std::min(impl_->ranks[0].max_batch, std::max(impl_->cfg.max_rows, kMaxVerifyChain));
+  if (R > logit_cap) return false;
+
+  std::vector<int32_t> toks(static_cast<size_t>(R)), slots(static_cast<size_t>(R)), pos(static_cast<size_t>(R));
+  for (int r = 0; r < R; ++r) {
+    const int sl = rows[static_cast<size_t>(r)].slot;
+    if (sl < 0 || sl >= impl_->cfg.max_requests || !impl_->slot_open[static_cast<size_t>(sl)]) {
+      vx::fail("gemma4: decode_batch_ds on invalid/closed slot {}", sl);
+    }
+    const int p = impl_->slot_pos[static_cast<size_t>(sl)];
+    if (p >= impl_->cfg.max_context) {
+      vx::fail_request(sl, "gemma4: slot {} reached max_context {}", sl, impl_->cfg.max_context);
+    }
+    toks[static_cast<size_t>(r)] = rows[static_cast<size_t>(r)].token;
+    slots[static_cast<size_t>(r)] = sl;
+    pos[static_cast<size_t>(r)] = p;
+  }
+
+  const bool want_taps = (impl_->dflash != nullptr);
+  impl_->forward_trunk(toks.data(), slots.data(), pos.data(), R, want_taps);
+
+  auto& rc = impl_->ranks[0];
+  G4_CK(cudaSetDevice(rc.dev));
+  if (want_taps) {
+    const size_t tap_elems = static_cast<size_t>(impl_->n_taps) * impl_->hp.n_embd;
+    for (int r = 0; r < R; ++r) {
+      impl_->dflash->ingest_taps(slots[static_cast<size_t>(r)],
+                                 rc.d_taps_bf16 + static_cast<size_t>(r) * tap_elems,
+                                 pos[static_cast<size_t>(r)], 1, rc.stream);
+    }
+  }
+
+  const int H = impl_->hp.n_embd;
+  const int V = impl_->hp.effective_vocab();
+  const float rms_eps = static_cast<float>(impl_->hp.rms_eps);
+  const float softcap = static_cast<float>(impl_->hp.final_logit_softcap);
+  const int mask_words = (V + 31) / 32;
+
+  kern::launch_g4_rmsnorm(rc.d_x, rc.d_out_norm, rms_eps, rc.d_x_norm, R, H, rc.stream);
+  impl_->run_linear(rc, rc.w_lm_head, rc.d_x_norm, rc.d_logits, R, H, rc.V_l, false);
+  if (softcap > 0.0f) {
+    kern::launch_g4_softcap_inplace(rc.d_logits, static_cast<int64_t>(R) * rc.V_l, softcap, rc.stream);
+  }
+
+  impl_->ensure_ds_ctx(R);
+  std::vector<kern::G4DsBuildJob> jobs(static_cast<size_t>(R));
+  std::vector<kern::G4DsPlainDrawJob> djobs(static_cast<size_t>(R));
+  std::vector<uint32_t> h_masks;
+  std::vector<int32_t> h_pt, h_pc;
+  int n_masks = 0;
+  for (int r = 0; r < R; ++r) {
+    const auto& sh = rows[static_cast<size_t>(r)].shape;
+    int mask_idx = -1;
+    if (sh.has_mask()) {
+      mask_idx = n_masks++;
+      const size_t old_sz = h_masks.size();
+      h_masks.resize(old_sz + static_cast<size_t>(mask_words), 0u);
+      const size_t cp = std::min(sh.mask_words.size(), static_cast<size_t>(mask_words));
+      std::memcpy(h_masks.data() + old_sz, sh.mask_words.data(), cp * sizeof(uint32_t));
+    }
+    const int pen_off = static_cast<int>(h_pt.size());
+    int pen_n = 0;
+    if (sh.has_penalties()) {
+      pen_n = std::min<int>(64, static_cast<int>(std::min(sh.pen_ids.size(), sh.pen_cnts.size())));
+      for (int i = 0; i < pen_n; ++i) {
+        h_pt.push_back(sh.pen_ids[static_cast<size_t>(i)]);
+        h_pc.push_back(sh.pen_cnts[static_cast<size_t>(i)]);
+      }
+    }
+    jobs[static_cast<size_t>(r)] = kern::G4DsBuildJob{r, mask_idx, pen_off, pen_n, r, 0, r, 0};
+    djobs[static_cast<size_t>(r)] = kern::G4DsPlainDrawJob{r, draw_pos[static_cast<size_t>(r)], r, r};
+  }
+
+  G4_CK(cudaMemcpyAsync(impl_->ds_ctx.d_jobs, jobs.data(), jobs.size() * sizeof(kern::G4DsBuildJob), cudaMemcpyHostToDevice, rc.stream));
+  G4_CK(cudaMemcpyAsync(impl_->ds_ctx.d_params, params.data(), params.size() * sizeof(spec::ds::Params), cudaMemcpyHostToDevice, rc.stream));
+  G4_CK(cudaMemcpyAsync(impl_->ds_ctx.d_plain_jobs, djobs.data(), djobs.size() * sizeof(kern::G4DsPlainDrawJob), cudaMemcpyHostToDevice, rc.stream));
+  if (n_masks > 0) {
+    G4_CK(cudaMemcpyAsync(rc.d_mask_words, h_masks.data(), h_masks.size() * sizeof(uint32_t), cudaMemcpyHostToDevice, rc.stream));
+  }
+  if (!h_pt.empty()) {
+    G4_CK(cudaMemcpyAsync(impl_->ds_ctx.d_pen_tok, h_pt.data(), h_pt.size() * sizeof(int32_t), cudaMemcpyHostToDevice, rc.stream));
+    G4_CK(cudaMemcpyAsync(impl_->ds_ctx.d_pen_cnt, h_pc.data(), h_pc.size() * sizeof(int32_t), cudaMemcpyHostToDevice, rc.stream));
+  }
+
+  kern::launch_g4_ds_build(
+      impl_->ds_ctx.d_jobs, R, impl_->ds_ctx.d_params, rc.d_logits, V,
+      n_masks > 0 ? rc.d_mask_words : nullptr,
+      impl_->ds_ctx.d_pen_tok, impl_->ds_ctx.d_pen_cnt,
+      impl_->ds_ctx.d_p_dists, impl_->ds_ctx.d_p_ids, impl_->ds_ctx.d_p_e, spec::ds::kMaxList, rc.stream);
+  kern::launch_g4_ds_draw_plain(
+      impl_->ds_ctx.d_plain_jobs, R, impl_->ds_ctx.d_params,
+      impl_->ds_ctx.d_p_dists, rc.d_logits, impl_->ds_ctx.d_p_ids, impl_->ds_ctx.d_p_e,
+      spec::ds::kMaxList, V, impl_->ds_ctx.d_draw_out, rc.stream);
+
+  out_tokens.resize(static_cast<size_t>(R));
+  G4_CK(cudaMemcpyAsync(out_tokens.data(), impl_->ds_ctx.d_draw_out,
+                        static_cast<size_t>(R) * sizeof(int32_t), cudaMemcpyDeviceToHost, rc.stream));
+  G4_CK(cudaStreamSynchronize(rc.stream));
+
+  for (int r = 0; r < R; ++r) impl_->slot_pos[static_cast<size_t>(slots[static_cast<size_t>(r)])] += 1;
+  impl_->stats.decode_tokens += static_cast<uint64_t>(R);
+  impl_->stats.decode_windows += 1;
+  impl_->stats.decode_ms += (now_ms() - t0);
+  return true;
+}
+
+bool Gemma4Engine::dflash_propose_and_verify_ds(int slot, int32_t root_token, int n_draft, int root_pos,
+                                                const spec::ds::Params& param,
+                                                std::vector<int32_t>& out_chain_toks,
+                                                int& out_n_accept_drafts, int32_t& out_bonus,
+                                                const std::function<bool(int32_t, std::vector<uint32_t>&)>& grammar_step_fn) {
+  out_chain_toks.clear();
+  out_n_accept_drafts = 0;
+  out_bonus = -1;
+  if (impl_->world != 1 || !can_dflash(slot) || n_draft <= 0 || n_draft > 15) return false;
+  if (slot < 0 || slot >= impl_->cfg.max_requests || !impl_->slot_open[static_cast<size_t>(slot)]) return false;
+  const int p0 = impl_->slot_pos[static_cast<size_t>(slot)];
+  if (p0 < 0 || p0 + 1 + n_draft > impl_->cfg.max_context) return false;
+
+  const double t0 = now_ms();
+  auto& rc = impl_->ranks[0];
+  G4_CK(cudaSetDevice(rc.dev));
+  const int H = impl_->hp.n_embd;
+  const int V = impl_->hp.effective_vocab();
+  const int mask_words = (V + 31) / 32;
+  const float rms_eps = static_cast<float>(impl_->hp.rms_eps);
+  const float softcap = static_cast<float>(impl_->hp.final_logit_softcap);
+
+  // 1) DFlash forward -> post-softcap logits remain on GPU in dflash->d_logits_ptr()
+  const int eff_draft = impl_->dflash->propose_block_gpu_logits(slot, root_token, n_draft, rc.stream);
+  if (eff_draft <= 0 || eff_draft > 15) return false;
+  const int L = 1 + eff_draft;
+  impl_->ensure_ds_ctx(std::max(L, 32));
+
+  G4_CK(cudaMemcpyAsync(impl_->ds_ctx.d_params, &param, sizeof(spec::ds::Params), cudaMemcpyHostToDevice, rc.stream));
+  float* d_q_logits = impl_->dflash->d_logits_ptr();
+  std::vector<int32_t> h_drafts(static_cast<size_t>(eff_draft), -1);
+  const bool use_gram = static_cast<bool>(grammar_step_fn);
+
+  // 2) Build q' distributions & draw draft tokens on GPU
+  if (!use_gram) {
+    std::vector<kern::G4DsBuildJob> qjobs(static_cast<size_t>(eff_draft));
+    std::vector<kern::G4DsDraftDrawJob> djobs(static_cast<size_t>(eff_draft));
+    for (int i = 0; i < eff_draft; ++i) {
+      qjobs[static_cast<size_t>(i)] = kern::G4DsBuildJob{i, -1, 0, 0, 0, 1, i, 0};
+      djobs[static_cast<size_t>(i)] = kern::G4DsDraftDrawJob{i, root_pos + 1 + i, i, 0, i, 0};
+    }
+    G4_CK(cudaMemcpyAsync(impl_->ds_ctx.d_jobs, qjobs.data(), qjobs.size() * sizeof(kern::G4DsBuildJob), cudaMemcpyHostToDevice, rc.stream));
+    G4_CK(cudaMemcpyAsync(impl_->ds_ctx.d_draft_jobs, djobs.data(), djobs.size() * sizeof(kern::G4DsDraftDrawJob), cudaMemcpyHostToDevice, rc.stream));
+
+    kern::launch_g4_ds_build(
+        impl_->ds_ctx.d_jobs, eff_draft, impl_->ds_ctx.d_params, d_q_logits, V,
+        nullptr, impl_->ds_ctx.d_pen_tok, impl_->ds_ctx.d_pen_cnt,
+        impl_->ds_ctx.d_q_dists, impl_->ds_ctx.d_q_ids, impl_->ds_ctx.d_q_e, spec::ds::kMaxList, rc.stream);
+    kern::launch_g4_ds_draw_draft(
+        impl_->ds_ctx.d_draft_jobs, eff_draft, impl_->ds_ctx.d_params,
+        impl_->ds_ctx.d_q_dists, d_q_logits, impl_->ds_ctx.d_q_ids, impl_->ds_ctx.d_q_e,
+        spec::ds::kMaxList, V, impl_->ds_ctx.d_draw_out, rc.stream);
+
+    G4_CK(cudaMemcpyAsync(h_drafts.data(), impl_->ds_ctx.d_draw_out,
+                          static_cast<size_t>(eff_draft) * sizeof(int32_t), cudaMemcpyDeviceToHost, rc.stream));
+    G4_CK(cudaStreamSynchronize(rc.stream));
+  } else {
+    // Grammar-guided sequential GPU draw (32 KB bitmask H2D + 4B token D2H per step -> ~5ms vs 170ms CPU make_dist!)
+    std::vector<uint32_t> h_mask;
+    for (int i = 0; i < eff_draft; ++i) {
+      if (!grammar_step_fn(i == 0 ? -1 : h_drafts[static_cast<size_t>(i - 1)], h_mask) ||
+          h_mask.size() < static_cast<size_t>(mask_words)) {
+        return false;
+      }
+      G4_CK(cudaMemcpyAsync(rc.d_mask_words + static_cast<size_t>(i) * mask_words,
+                            h_mask.data(), static_cast<size_t>(mask_words) * sizeof(uint32_t),
+                            cudaMemcpyHostToDevice, rc.stream));
+      const kern::G4DsBuildJob qj{i, i, 0, 0, 0, 1, i, 0};
+      const kern::G4DsDraftDrawJob dj{i, root_pos + 1 + i, i, 0, 0, 0};
+      G4_CK(cudaMemcpyAsync(impl_->ds_ctx.d_jobs, &qj, sizeof(qj), cudaMemcpyHostToDevice, rc.stream));
+      G4_CK(cudaMemcpyAsync(impl_->ds_ctx.d_draft_jobs, &dj, sizeof(dj), cudaMemcpyHostToDevice, rc.stream));
+      kern::launch_g4_ds_build(
+          impl_->ds_ctx.d_jobs, 1, impl_->ds_ctx.d_params, d_q_logits, V,
+          rc.d_mask_words, impl_->ds_ctx.d_pen_tok, impl_->ds_ctx.d_pen_cnt,
+          impl_->ds_ctx.d_q_dists, impl_->ds_ctx.d_q_ids, impl_->ds_ctx.d_q_e, spec::ds::kMaxList, rc.stream);
+      kern::launch_g4_ds_draw_draft(
+          impl_->ds_ctx.d_draft_jobs, 1, impl_->ds_ctx.d_params,
+          impl_->ds_ctx.d_q_dists, d_q_logits, impl_->ds_ctx.d_q_ids, impl_->ds_ctx.d_q_e,
+          spec::ds::kMaxList, V, impl_->ds_ctx.d_draw_out, rc.stream);
+      int32_t dt = -1;
+      G4_CK(cudaMemcpyAsync(&dt, impl_->ds_ctx.d_draw_out, sizeof(int32_t), cudaMemcpyDeviceToHost, rc.stream));
+      G4_CK(cudaStreamSynchronize(rc.stream));
+      if (dt < 0 || dt >= V) return false;
+      h_drafts[static_cast<size_t>(i)] = dt;
+    }
+    // Upload L-th (bonus) grammar mask after last drafted token
+    if (!grammar_step_fn(h_drafts[static_cast<size_t>(eff_draft - 1)], h_mask) ||
+        h_mask.size() < static_cast<size_t>(mask_words)) {
+      return false;
+    }
+    G4_CK(cudaMemcpyAsync(rc.d_mask_words + static_cast<size_t>(eff_draft) * mask_words,
+                          h_mask.data(), static_cast<size_t>(mask_words) * sizeof(uint32_t),
+                          cudaMemcpyHostToDevice, rc.stream));
+  }
+  for (int32_t dt : h_drafts) {
+    if (dt < 0 || dt >= V) return false;
+  }
+
+  // 3) Target forward over chain [root_token, draft_0 .. draft_{eff_draft-1}] + tap capture + LM head
+  out_chain_toks.reserve(static_cast<size_t>(L));
+  out_chain_toks.push_back(root_token);
+  out_chain_toks.insert(out_chain_toks.end(), h_drafts.begin(), h_drafts.end());
+
+  std::vector<int32_t> slots(static_cast<size_t>(L), slot);
+  std::vector<int32_t> pos(static_cast<size_t>(L));
+  for (int i = 0; i < L; ++i) pos[static_cast<size_t>(i)] = p0 + i;
+
+  const bool capture_taps = (impl_->dflash != nullptr && impl_->h_verify_taps_pin != nullptr);
+  impl_->forward_trunk(out_chain_toks.data(), slots.data(), pos.data(), L, capture_taps);
+
+  for (auto& vt : impl_->verify_tap_slots) vt = Impl::VerifyTapSlot{};
+  if (capture_taps) {
+    const size_t tap_elems_per_row = static_cast<size_t>(impl_->n_taps) * impl_->hp.n_embd;
+    const size_t n_bf16 = static_cast<size_t>(L) * tap_elems_per_row;
+    if (n_bf16 <= impl_->verify_taps_pin_cap) {
+      G4_CK(cudaMemcpyAsync(impl_->h_verify_taps_pin, rc.d_taps_bf16,
+                            n_bf16 * sizeof(uint16_t), cudaMemcpyDeviceToHost, rc.stream));
+      auto& vt = impl_->verify_tap_slots[static_cast<size_t>(slot)];
+      vt.start_pos = p0;
+      vt.len = L;
+      vt.row_off = 0;
+    }
+  }
+
+  kern::launch_g4_rmsnorm(rc.d_x, rc.d_out_norm, rms_eps, rc.d_x_norm, L, H, rc.stream);
+  impl_->run_linear(rc, rc.w_lm_head, rc.d_x_norm, rc.d_logits, L, H, rc.V_l, false);
+  if (softcap > 0.0f) {
+    kern::launch_g4_softcap_inplace(rc.d_logits, static_cast<int64_t>(L) * rc.V_l, softcap, rc.stream);
+  }
+
+  // 4) Build target p distributions + lossless speculative walk on GPU (copies only WalkOut ~144B D2H!)
+  std::vector<kern::G4DsBuildJob> pjobs(static_cast<size_t>(L));
+  std::vector<spec::ds::WNode> wnodes(static_cast<size_t>(L));
+  std::vector<int32_t> cand(static_cast<size_t>(eff_draft));
+  for (int i = 0; i < L; ++i) {
+    pjobs[static_cast<size_t>(i)] = kern::G4DsBuildJob{i, use_gram ? i : -1, 0, 0, 0, 0, i, 0};
+    spec::ds::WNode nd{};
+    nd.token = out_chain_toks[static_cast<size_t>(i)];
+    nd.depth = i;
+    nd.id = i;
+    nd.row = i;
+    nd.qrow = (i < eff_draft) ? i : -1;
+    nd.first_ch = (i < eff_draft) ? i : 0;
+    nd.n_ch = (i < eff_draft) ? 1 : 0;
+    nd.sampled = 1;
+    nd.pruned = 0;
+    nd.reserved = 0;
+    wnodes[static_cast<size_t>(i)] = nd;
+    if (i < eff_draft) cand[static_cast<size_t>(i)] = i + 1;
+  }
+
+  G4_CK(cudaMemcpyAsync(impl_->ds_ctx.d_jobs, pjobs.data(), pjobs.size() * sizeof(kern::G4DsBuildJob), cudaMemcpyHostToDevice, rc.stream));
+  G4_CK(cudaMemcpyAsync(impl_->ds_ctx.d_wnodes, wnodes.data(), wnodes.size() * sizeof(spec::ds::WNode), cudaMemcpyHostToDevice, rc.stream));
+  G4_CK(cudaMemcpyAsync(impl_->ds_ctx.d_cand, cand.data(), cand.size() * sizeof(int32_t), cudaMemcpyHostToDevice, rc.stream));
+
+  kern::launch_g4_ds_build(
+      impl_->ds_ctx.d_jobs, L, impl_->ds_ctx.d_params, rc.d_logits, V,
+      use_gram ? rc.d_mask_words : nullptr, impl_->ds_ctx.d_pen_tok, impl_->ds_ctx.d_pen_cnt,
+      impl_->ds_ctx.d_p_dists, impl_->ds_ctx.d_p_ids, impl_->ds_ctx.d_p_e, spec::ds::kMaxList, rc.stream);
+  kern::launch_g4_ds_walk_chain(
+      impl_->ds_ctx.d_wnodes, impl_->ds_ctx.d_cand, impl_->ds_ctx.d_params, root_pos, V, spec::ds::kMaxList,
+      impl_->ds_ctx.d_p_dists, rc.d_logits, impl_->ds_ctx.d_p_ids, impl_->ds_ctx.d_p_e,
+      impl_->ds_ctx.d_q_dists, d_q_logits, impl_->ds_ctx.d_q_ids, impl_->ds_ctx.d_q_e,
+      impl_->ds_ctx.d_walk_out, rc.stream);
+
+  spec::ds::WalkOut wo{};
+  G4_CK(cudaMemcpyAsync(&wo, impl_->ds_ctx.d_walk_out, sizeof(spec::ds::WalkOut), cudaMemcpyDeviceToHost, rc.stream));
+  G4_CK(cudaStreamSynchronize(rc.stream));
+
+  if ((wo.flags & spec::ds::kWalkError) != 0 || wo.bonus < 0 || wo.bonus >= V ||
+      wo.n_accept < 0 || wo.n_accept > eff_draft) {
+    return false;
+  }
+
+  out_n_accept_drafts = wo.n_accept;
+  out_bonus = wo.bonus;
+  impl_->stats.decode_windows += 1;
+  impl_->stats.decode_ms += (now_ms() - t0);
+  return true;
 }
 
 bool Gemma4Engine::has_dflash() const { return impl_->dflash != nullptr; }

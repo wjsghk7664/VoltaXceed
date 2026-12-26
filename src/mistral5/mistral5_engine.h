@@ -268,12 +268,17 @@ struct ChainVerifyIn {
   bool want_logits = true;            // compute and return full vocab logits for every token in chain
   int top_k = 0;                      // when !want_logits: 0 = argmax only; 1..128 = exact global top-K per token
   std::vector<LogitShapeRow> shapes;  // optional per-token GPU shaping (empty or size == tokens.size())
+  float temp_inv = 0.0f;              // when !want_logits && top_k == 0 && temp_inv > 0: GPU exact T>0 verify stats
+  std::vector<int32_t> temp_probe_toks{};  // [tokens.size()]: target draft token to probe per node (-1 for leaf)
 };
 
 struct ChainVerifyOut {
   std::vector<int32_t> argmax;             // [chain_len]
   std::vector<std::vector<float>> logits;  // [chain_len][V] if want_logits
   std::vector<TopKRow> topk;               // [chain_len] if !want_logits && top_k > 0
+  std::vector<double> temp_probe_prob;     // [chain_len] exact full-vocab p_v(probe_tok) when temp_inv > 0
+  std::vector<double> temp_row_max;        // [chain_len] exact global max(z * temp_inv)
+  std::vector<double> temp_row_zsum;       // [chain_len] exact global sum_v exp(z_v * temp_inv - max)
 };
 
 struct ChainCommitIn {
@@ -292,7 +297,10 @@ struct EngineInfo {
   int max_rows = 0;
   int world_size = 1;
   int mtp_depth = 0;
+  int num_experts = 0;
+  int experts_per_tok = 0;
   bool has_mtp = false;
+  bool draft_lm_enabled = false;
   bool offloading = false;
   bool tp_ep = false;
   bool p2p_nvlink = false;
@@ -356,14 +364,17 @@ class Mistral5Engine {
   void mtp_draft_batch(const std::vector<int>& slots, const std::vector<int32_t>& tokens,
                        bool use_trunk_h, bool want_logits,
                        std::vector<std::vector<float>>& logits_out,
-                       std::vector<int32_t>& argmax_out);
+                       std::vector<int32_t>& argmax_out,
+                       std::vector<float>* conf_out = nullptr);
   // Zero-copy GPU-shaped MTP draft step (masked argmax when top_k == 0, or exact global top-K when 1..128).
   void mtp_draft_batch_shaped(const std::vector<int>& slots, const std::vector<int32_t>& tokens,
                               bool use_trunk_h, int top_k,
                               const std::vector<LogitShapeRow>& shapes,
                               std::vector<TopKRow>& topk_out,
-                              std::vector<int32_t>& argmax_out);
+                              std::vector<int32_t>& argmax_out,
+                              std::vector<float>* conf_out = nullptr);
   void verify_chains(const std::vector<ChainVerifyIn>& chains, std::vector<ChainVerifyOut>& out);
+  void fetch_last_verify_row_logits(int chain_idx, int row_in_chain, std::vector<float>& logits_out);
   void commit_chains(const std::vector<ChainCommitIn>& commits);
 
   // Host-RAM slot snapshots (GDP S, conv state, KV cache, Indexer K cache, MTP KV cache, h_final).

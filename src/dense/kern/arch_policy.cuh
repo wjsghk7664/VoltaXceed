@@ -241,6 +241,17 @@ __device__ __forceinline__ void cp_async_ca_4B_pred(void* smem_dst, const void* 
 #endif
 }
 
+// Predicated 8-byte global -> shared copy cached in L1, zero-filling smem when !pred (sm_80+)
+__device__ __forceinline__ void cp_async_ca_8B_pred(void* smem_dst, const void* gmem_src, bool pred) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  const uint32_t dst_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
+  const int src_sz = pred ? 8 : 0;
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" :: "r"(dst_addr), "l"(gmem_src), "r"(src_sz));
+#else
+  *reinterpret_cast<uint2*>(smem_dst) = pred ? *reinterpret_cast<const uint2*>(gmem_src) : make_uint2(0u, 0u);
+#endif
+}
+
 __device__ __forceinline__ void cp_async_commit() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("cp.async.commit_group;\n" ::: "memory");
@@ -309,7 +320,8 @@ __device__ __forceinline__ void ldmatrix_m8n8_x4_trans_b16(uint32_t (&r)[4], con
 #endif
 }
 
-// Full-rate Ampere / Ada / Blackwell INT8 Tensor Core mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 (sm_80+)
+// Full-rate Ampere / Ada / Blackwell INT8 Tensor Core mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 (sm_80+),
+// plus Turing sm_75 native 4x mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 (bit-identical register/lane layout).
 __device__ __forceinline__ void mma_m16n8k32_s32_s8(
     int32_t& d0, int32_t& d1, int32_t& d2, int32_t& d3,
     int32_t a0, int32_t a1, int32_t a2, int32_t a3,
@@ -320,6 +332,14 @@ __device__ __forceinline__ void mma_m16n8k32_s32_s8(
       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
       : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+  asm volatile(
+      "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%4}, {%8}, {%0, %1};\n"
+      "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%2, %3}, {%5}, {%8}, {%2, %3};\n"
+      "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%6}, {%9}, {%0, %1};\n"
+      "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%2, %3}, {%7}, {%9}, {%2, %3};\n"
+      : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 #else
   (void)d0; (void)d1; (void)d2; (void)d3;
   (void)a0; (void)a1; (void)a2; (void)a3;
@@ -327,7 +347,8 @@ __device__ __forceinline__ void mma_m16n8k32_s32_s8(
 #endif
 }
 
-// Full-rate Ampere / Ada / Blackwell INT4 Tensor Core (2x raw TOP/s of INT8 IMMA: 569 TOP/s on RTX 3090, 202 TOP/s on RTX 3060!)
+// Full-rate Ampere / Ada / Blackwell INT4 Tensor Core (2x raw TOP/s of INT8 IMMA: 569 TOP/s on RTX 3090, 202 TOP/s on RTX 3060!),
+// plus Turing sm_75 native 4x mma.sync.aligned.m8n8k32.row.col.s32.s4.s4.s32 (IMMA.8832: 522 TOPS on Quadro RTX 8000!).
 // PTX ISA 9.7.14.5.12: A is 16x64 row-major s4 (4 x u32, 8 nibbles/reg), B is 64x8 col-major s4 (2 x u32), D/C is 16x8 s32.
 __device__ __forceinline__ void mma_m16n8k64_s32_s4(
     int32_t& d0, int32_t& d1, int32_t& d2, int32_t& d3,
@@ -339,6 +360,14 @@ __device__ __forceinline__ void mma_m16n8k64_s32_s4(
       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
       : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+  asm volatile(
+      "mma.sync.aligned.m8n8k32.row.col.s32.s4.s4.s32 {%0, %1}, {%4}, {%8}, {%0, %1};\n"
+      "mma.sync.aligned.m8n8k32.row.col.s32.s4.s4.s32 {%2, %3}, {%5}, {%8}, {%2, %3};\n"
+      "mma.sync.aligned.m8n8k32.row.col.s32.s4.s4.s32 {%0, %1}, {%6}, {%9}, {%0, %1};\n"
+      "mma.sync.aligned.m8n8k32.row.col.s32.s4.s4.s32 {%2, %3}, {%7}, {%9}, {%2, %3};\n"
+      : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 #else
   (void)d0; (void)d1; (void)d2; (void)d3;
   (void)a0; (void)a1; (void)a2; (void)a3;
@@ -346,7 +375,7 @@ __device__ __forceinline__ void mma_m16n8k64_s32_s4(
 #endif
 }
 
-// Mixed-sign Ampere INT4 Tensor Core: signed A (s4) x unsigned B (u4) -> s32 (for multi-plane exact activation splits).
+// Mixed-sign Ampere / Turing INT4 Tensor Core: signed A (s4) x unsigned B (u4) -> s32 (for multi-plane exact activation splits).
 __device__ __forceinline__ void mma_m16n8k64_s32_s4_u4(
     int32_t& d0, int32_t& d1, int32_t& d2, int32_t& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -357,6 +386,14 @@ __device__ __forceinline__ void mma_m16n8k64_s32_s4_u4(
       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
       : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+  asm volatile(
+      "mma.sync.aligned.m8n8k32.row.col.s32.s4.u4.s32 {%0, %1}, {%4}, {%8}, {%0, %1};\n"
+      "mma.sync.aligned.m8n8k32.row.col.s32.s4.u4.s32 {%2, %3}, {%5}, {%8}, {%2, %3};\n"
+      "mma.sync.aligned.m8n8k32.row.col.s32.s4.u4.s32 {%0, %1}, {%6}, {%9}, {%0, %1};\n"
+      "mma.sync.aligned.m8n8k32.row.col.s32.s4.u4.s32 {%2, %3}, {%7}, {%9}, {%2, %3};\n"
+      : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 #else
   (void)d0; (void)d1; (void)d2; (void)d3;
   (void)a0; (void)a1; (void)a2; (void)a3;
@@ -364,7 +401,7 @@ __device__ __forceinline__ void mma_m16n8k64_s32_s4_u4(
 #endif
 }
 
-// Mixed-sign Ampere INT4 Tensor Core: unsigned A (u4) x signed B (s4) -> s32.
+// Mixed-sign Ampere / Turing INT4 Tensor Core: unsigned A (u4) x signed B (s4) -> s32.
 __device__ __forceinline__ void mma_m16n8k64_s32_u4_s4(
     int32_t& d0, int32_t& d1, int32_t& d2, int32_t& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -373,6 +410,14 @@ __device__ __forceinline__ void mma_m16n8k64_s32_u4_s4(
   asm volatile(
       "mma.sync.aligned.m16n8k64.row.col.s32.u4.s4.s32 "
       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+      : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+  asm volatile(
+      "mma.sync.aligned.m8n8k32.row.col.s32.u4.s4.s32 {%0, %1}, {%4}, {%8}, {%0, %1};\n"
+      "mma.sync.aligned.m8n8k32.row.col.s32.u4.s4.s32 {%2, %3}, {%5}, {%8}, {%2, %3};\n"
+      "mma.sync.aligned.m8n8k32.row.col.s32.u4.s4.s32 {%0, %1}, {%6}, {%9}, {%0, %1};\n"
+      "mma.sync.aligned.m8n8k32.row.col.s32.u4.s4.s32 {%2, %3}, {%7}, {%9}, {%2, %3};\n"
       : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 #else
@@ -433,7 +478,8 @@ __device__ __forceinline__ void mma_m16n8k16_f32_f16(
 #endif
 }
 
-// Full-rate Ampere / Ada / Blackwell mixed-sign UINT8 x INT8 Tensor Core (ideal for FITQ-128 unsigned codes x s8 acts)
+// Full-rate Ampere / Ada / Blackwell mixed-sign UINT8 x INT8 Tensor Core (ideal for FITQ-128 unsigned codes x s8 acts),
+// plus Turing sm_75 native 4x mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 (bit-identical register/lane layout).
 __device__ __forceinline__ void mma_m16n8k32_s32_u8_s8(
     int32_t& d0, int32_t& d1, int32_t& d2, int32_t& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -444,6 +490,14 @@ __device__ __forceinline__ void mma_m16n8k32_s32_u8_s8(
       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
       : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+  asm volatile(
+      "mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0, %1}, {%4}, {%8}, {%0, %1};\n"
+      "mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%2, %3}, {%5}, {%8}, {%2, %3};\n"
+      "mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0, %1}, {%6}, {%9}, {%0, %1};\n"
+      "mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%2, %3}, {%7}, {%9}, {%2, %3};\n"
+      : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 #else
   (void)d0; (void)d1; (void)d2; (void)d3;
   (void)a0; (void)a1; (void)a2; (void)a3;
@@ -451,8 +505,8 @@ __device__ __forceinline__ void mma_m16n8k32_s32_u8_s8(
 #endif
 }
 
-// Full-rate GeForce Ampere / Ada / Blackwell FP16->FP16 Tensor Core `mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16`
-// (2x faster than FP32-accum on consumer GeForce GPUs: 93 TFLOPS vs 48 TFLOPS on RTX 5060 Ti!).
+// Full-rate GeForce Ampere / Ada / Blackwell FP16->FP16 Tensor Core `mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16`,
+// plus Turing sm_75 native 2x `mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16` (2x faster than FP32-acc on TU102/TU104!).
 // `d0` packs (row g, cols 2*t4..+1), `d1` packs (row g+8, cols 2*t4..+1) as `__half2`.
 __device__ __forceinline__ void mma_m16n8k16_f16_f16(
     uint32_t& d0, uint32_t& d1,
@@ -464,6 +518,14 @@ __device__ __forceinline__ void mma_m16n8k16_f16_f16(
       "{%0, %1}, {%2, %3, %4, %5}, {%6, %7}, {%0, %1};\n"
       : "+r"(d0), "+r"(d1)
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+  asm volatile(
+      "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 "
+      "{%0, %1}, {%2, %3}, {%4}, {%0, %1};\n"
+      "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 "
+      "{%0, %1}, {%5, %6}, {%7}, {%0, %1};\n"
+      : "+r"(d0), "+r"(d1)
+      : "r"(a0), "r"(a1), "r"(b0), "r"(a2), "r"(a3), "r"(b1));
 #else
   (void)d0; (void)d1;
   (void)a0; (void)a1; (void)a2; (void)a3;

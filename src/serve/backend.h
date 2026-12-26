@@ -399,6 +399,7 @@ struct MockConfig {
   bool clear_snapshots_on_sleep = false;      // simulate Gemma4/Mistral5 engine teardown on sleep() (resetting snapshot IDs)
   bool exact_prompt_reuse_only = false;  // simulate S4 pf_far exact-full-prompt-only cache contract
   bool logprobs = true;                  // simulate backend decode logprobs support (false matches DS4.1)
+  std::vector<int32_t> avoid_tokens;     // optional token IDs penalized in free mock generation (e.g. non-UTF-8 raw bytes)
 };
 std::unique_ptr<Backend> make_mock_backend(const MockConfig& c);
 

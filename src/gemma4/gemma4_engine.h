@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "core/kv_mode.h"
+#include "spec/dsampler.h"
 #include "mistral5/mistral5_engine.h"
 #include "vision/vision_types.h"
 
@@ -124,6 +125,17 @@ class Gemma4Engine {
   void embed(const std::vector<int32_t>& tokens, std::vector<float>& out_hidden);
 
   void decode_batch(const std::vector<StepRowIn>& rows, StepOut& out);
+
+  // Single-GPU lossless GPU dsampler fast paths (eliminates 32.5 MB/round D2H + CPU make_dist at T>0!).
+  bool decode_batch_ds(const std::vector<StepRowIn>& rows,
+                       const std::vector<spec::ds::Params>& params,
+                       const std::vector<int32_t>& draw_pos,
+                       std::vector<int32_t>& out_tokens);
+  bool dflash_propose_and_verify_ds(int slot, int32_t root_token, int n_draft, int root_pos,
+                                    const spec::ds::Params& param,
+                                    std::vector<int32_t>& out_chain_toks,
+                                    int& out_n_accept_drafts, int32_t& out_bonus,
+                                    const std::function<bool(int32_t, std::vector<uint32_t>&)>& grammar_step_fn = {});
 
   // Speculative verify + commit/rollback (used by both DFlash B=16 and Suffix Decoding 2.0).
   bool has_dflash() const;

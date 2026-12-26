@@ -27,6 +27,7 @@ using vx::exec::RequestSlot;
 using vx::exec::Row;
 using vx::exec::WindowHeader;
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ int sw32_e(int row, int col) {
   return ((row << 2) + (((col >> 3) ^ ((row >> 1) & 3)))) * 8 + (col & 7);
 }
@@ -54,7 +55,6 @@ __device__ __forceinline__ long long kv_row_enc(const QsaSm86Params& qp, int pag
   return static_cast<long long>(page_id * qp.page + rem) * static_cast<long long>(sstep);
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* gmem_ptr, bool pred) {
   const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
   const int src_bytes = pred ? 16 : 0;

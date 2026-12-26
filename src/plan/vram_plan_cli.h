@@ -364,7 +364,7 @@ inline ModelVramPlanResult evaluate_cli_vram_plan(const gguf::ModelFiles& mf,
   const size_t n_cards = cards.size();
   const bool multi = n_cards > 1;
   const bool is_tp_ep = resolve_cli_parallel_is_tp_ep(cli_in.parallel_opt, n_cards) ||
-                        ((mb.hp.is_mistral5() || mb.hp.is_gemma4()) && multi);
+                        ((mb.hp.is_mistral5() || mb.hp.is_gemma4() || mb.hp.is_hy4()) && multi);
   const ResolvedCliKv rkv = resolve_cli_kv_policy(sel, cli_in.cli_kv, cli_in.cli_kv_was_set);
   ModelVramPlanOptions opts{};
   opts.avail_vram_bytes = min_vram;
@@ -615,6 +615,32 @@ inline void validate_gemma4_cli_opts(const std::map<std::string, std::string>& o
   }
   const ResolvedCliKv rkv = resolve_cli_kv_policy(sel, cli_kv, cli_kv_was_set);
   validate_arch_kv_mode(model::ArchKind::Gemma4, rkv.mode, "gemma4");
+}
+
+inline void validate_hy4_cli_opts(const std::map<std::string, std::string>& opts,
+                                  const kern::Selection& sel) {
+  auto find_opt = [&](const char* k) -> const std::string* {
+    auto it = opts.find(k);
+    return it == opts.end() ? nullptr : &it->second;
+  };
+  if (const auto* dr = find_opt("draft")) (void)parse_cli_draft_nodes(*dr);
+  else if (const auto* drd = find_opt("draft-depth")) (void)parse_cli_draft_nodes(*drd);
+  std::optional<KvMode> cli_kv;
+  bool cli_kv_was_set = false;
+  if (const auto* kv = find_opt("kv")) {
+    std::string kv_low = *kv;
+    for (char& ch : kv_low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (!kv_low.empty() && kv_low != "auto") {
+      cli_kv = parse_kv_mode(kv_low);
+      if (!cli_kv.has_value()) {
+        fail("hy4: unknown --kv mode '{}' (supported: f16, k32, f32, i8, auto)", *kv);
+      }
+      validate_arch_kv_mode(model::ArchKind::HyV4Flash, *cli_kv, "hy4");
+      cli_kv_was_set = true;
+    }
+  }
+  const ResolvedCliKv rkv = resolve_cli_kv_policy(sel, cli_kv, cli_kv_was_set);
+  validate_arch_kv_mode(model::ArchKind::HyV4Flash, rkv.mode, "hy4");
 }
 
 }  // namespace vx::plan

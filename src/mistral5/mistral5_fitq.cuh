@@ -553,7 +553,7 @@ __global__ void __launch_bounds__(128, 4) m5_fitq_imma16832_kernel(
     const int* __restrict__ cell_row, const float* __restrict__ cell_w,
     const FitqAct128* __restrict__ xq, float* __restrict__ out,
     int ng_max, int K, int M, const int* __restrict__ d_counts) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   using Tr = vx::quant::fitq::Traits<FTYPE>;
   constexpr int BB = Tr::kBlockBytes;
   constexpr int kWStride = ((BB + 7) / 4) | 1;  // odd stride -> zero SMEM bank conflicts

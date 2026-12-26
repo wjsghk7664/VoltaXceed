@@ -229,18 +229,12 @@ inline DeviceTraits query_device_traits(int dev = -1, cudaStream_t stream = null
   }
 
   if (dev >= 0 && dev < 64) {
-    // Only cache permanently once has_fp4_tc could actually be probed outside stream capture.
-    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    const bool capturing = (stream != nullptr && cudaStreamIsCapturing(stream, &cap) == cudaSuccess &&
-                            cap != cudaStreamCaptureStatusNone);
-    if (!capturing) {
-      int expected = 0;
-      if (s_init[dev].compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
-        s_cache[dev] = t;
-        s_init[dev].store(2, std::memory_order_release);
-      } else if (s_init[dev].load(std::memory_order_acquire) == 2) {
-        return s_cache[dev];
-      }
+    int expected = 0;
+    if (s_init[dev].compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+      s_cache[dev] = t;
+      s_init[dev].store(2, std::memory_order_release);
+    } else if (s_init[dev].load(std::memory_order_acquire) == 2) {
+      return s_cache[dev];
     }
   }
   return t;

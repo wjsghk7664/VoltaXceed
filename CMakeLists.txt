@@ -68,6 +68,9 @@ if(NOT DEFINED CX_BRAND_NAME OR "${CX_BRAND_NAME}" STREQUAL "")
   if(CX_ARCH_PACK STREQUAL "volta")
     set(CX_BRAND_NAME "VoltaXceed")
     set(CX_BRAND_SLUG "voltaxceed")
+  elseif(CX_ARCH_PACK STREQUAL "turing")
+    set(CX_BRAND_NAME "TuringXceed")
+    set(CX_BRAND_SLUG "turingxceed")
   elseif(CX_ARCH_PACK STREQUAL "ampere")
     set(CX_BRAND_NAME "AmpereXceed")
     set(CX_BRAND_SLUG "amperexceed")
@@ -670,6 +673,7 @@ add_library(vxhost STATIC
   src/model/qwen4exp.cpp
   src/model/mistral5.cpp
   src/model/gemma4.cpp
+  src/model/hy4.cpp
   src/probe/probe_host.cpp
   src/plan/ledger.cpp
   src/plan/vram_budget.cpp
@@ -746,6 +750,9 @@ include(src/mistral5/mistral5.cmake)
 include(src/gemma4/gemma4.cmake)
 if(CX_ENABLE_MOE_MODELS AND CX_ENABLE_DS41)
   include(src/ds41/ds41.cmake)
+endif()
+if(CX_ENABLE_MOE_MODELS AND CX_ENABLE_HY4)
+  include(src/hy4/hy4.cmake)
 endif()
 if(CX_ENABLE_DENSE_MODELS)
   include(src/dense/dense.cmake)
@@ -867,6 +874,17 @@ target_link_libraries(vx-blackwell-profile-fixture PRIVATE vxhost)
 add_test(NAME vx-blackwell-profile-fixture COMMAND vx-blackwell-profile-fixture)
 set_tests_properties(vx-blackwell-profile-fixture PROPERTIES TIMEOUT 60)
 
+add_executable(vx-m5-mxfp4-cpu-fixture tests/m5_mxfp4_cpu_fixture.cpp)
+target_include_directories(vx-m5-mxfp4-cpu-fixture PRIVATE src)
+target_link_libraries(vx-m5-mxfp4-cpu-fixture PRIVATE vxhost)
+add_test(NAME vx-m5-mxfp4-cpu-fixture COMMAND vx-m5-mxfp4-cpu-fixture)
+set_tests_properties(vx-m5-mxfp4-cpu-fixture PROPERTIES TIMEOUT 30)
+
+add_executable(vx-offload-spec-policy-fixture tests/offload_spec_policy_fixture.cpp)
+target_include_directories(vx-offload-spec-policy-fixture PRIVATE src)
+add_test(NAME vx-offload-spec-policy-fixture COMMAND vx-offload-spec-policy-fixture)
+set_tests_properties(vx-offload-spec-policy-fixture PROPERTIES TIMEOUT 30)
+
 add_executable(vx-tpep-cublas-fixture tests/tpep_cublas_fixture.cpp)
 target_include_directories(vx-tpep-cublas-fixture PRIVATE src)
 target_link_libraries(vx-tpep-cublas-fixture PRIVATE vxhost)
@@ -897,6 +915,17 @@ if(CX_ENABLE_MOE_MODELS AND CX_ENABLE_DS41)
   target_link_libraries(vx-ds41-rdma-fixture PRIVATE vxhost)
   add_test(NAME vx-ds41-rdma-fixture COMMAND vx-ds41-rdma-fixture)
   set_tests_properties(vx-ds41-rdma-fixture PROPERTIES TIMEOUT 60)
+endif()
+
+if(CX_ENABLE_MOE_MODELS AND CX_ENABLE_HY4)
+  add_executable(vx-hy4-model-engram-fixture tests/hy4_model_engram_fixture.cpp)
+  target_include_directories(vx-hy4-model-engram-fixture PRIVATE src)
+  target_link_libraries(vx-hy4-model-engram-fixture PRIVATE vxhost vxserve)
+  if(VX_CUDA)
+    target_link_libraries(vx-hy4-model-engram-fixture PRIVATE vxcuda)
+  endif()
+  add_test(NAME vx-hy4-model-engram-fixture COMMAND vx-hy4-model-engram-fixture)
+  set_tests_properties(vx-hy4-model-engram-fixture PROPERTIES TIMEOUT 60)
 endif()
 
 if(CX_ENABLE_DENSE_MODELS)

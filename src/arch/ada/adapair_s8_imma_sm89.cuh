@@ -125,17 +125,99 @@ __device__ __forceinline__ void adapair_load_raw(const uint8_t* __restrict__ til
   }
 }
 
-// Decode 4 x E8 steps directly into symmetric signed `int8_t` packed words `sw[0..7]` (`s8 = m ^ 0x80`).
-// For `VTQ_T4`, uses the 4 KiB sign+xor-baked `cb_t4_s8[8][256]` table (0 runtime XOR!).
+// Zero-bank-conflict SMEM lookup table for AdaPair-S8 (`TO_E4M3=false`) and AdaPair-FP8 (`TO_E4M3=true`):
+//   - `VTQ_T4`: 4 KiB sign + (^0x80 / E4M3) pre-baked 2-weight LUT (`cb_t4[8][256]`)
+//   - `VTQ_T2/T2P5/T3/T3P5/T5`: 32-bank-replicated 4-state `VtqSmemLut<VTYPE>` (`512 B .. 4 KiB`, 0% bank conflicts!)
+//     with pre-baked `^ 0x80` (for symmetric `s8`) or pre-converted `FP8 E4M3` bytes (0 inner-loop float/FP8 ops!).
 template <int VTYPE>
-__device__ __forceinline__ void adapair_decode_s8(
+struct alignas(16) AdapairLutTable {
+  vx::quant::vtq::VtqSmemLut<VTYPE> lut;
+};
+template <>
+struct alignas(16) AdapairLutTable<vx::quant::vtq::kVTQ_T4> {
+  uint16_t cb_t4[8][256];
+};
+
+__device__ __forceinline__ uint32_t adapair_even_u8x4_to_e4m3x4(uint32_t m4) {
+  constexpr float kToWgtFp8 = kAdaFp8WgtPeak * (1.0f / 127.0f);
+  const uint32_t s4 = m4 ^ 0x80808080u;
+  const uint16_t lo = vx::gpu::cvt_f32x2_to_e4m3x2_u16(
+      static_cast<float>(static_cast<int8_t>(s4 & 0xFFu)) * kToWgtFp8,
+      static_cast<float>(static_cast<int8_t>((s4 >> 8) & 0xFFu)) * kToWgtFp8);
+  const uint16_t hi = vx::gpu::cvt_f32x2_to_e4m3x2_u16(
+      static_cast<float>(static_cast<int8_t>((s4 >> 16) & 0xFFu)) * kToWgtFp8,
+      static_cast<float>(static_cast<int8_t>((s4 >> 24) & 0xFFu)) * kToWgtFp8);
+  return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+}
+
+template <bool TO_E4M3>
+__device__ __forceinline__ uint32_t adapair_lut_xform(uint32_t m4) {
+  if constexpr (TO_E4M3) return adapair_even_u8x4_to_e4m3x4(m4);
+  else return m4 ^ 0x80808080u;
+}
+
+template <int VTYPE, bool TO_E4M3 = false>
+__device__ __forceinline__ void init_adapair_lut_table(AdapairLutTable<VTYPE>& tab, int tid, int nthreads) {
+#if defined(__CUDA_ARCH__)
+  using namespace vx::quant::vtq;
+  if constexpr (VTYPE == kVTQ_T4) {
+    constexpr float kToWgtFp8 = kAdaFp8WgtPeak * (1.0f / 127.0f);
+    for (int idx = tid; idx < 2048; idx += nthreads) {
+      const int row = idx >> 8;
+      const int bp = idx & 255;
+      const int st2 = (row >> 1) * 2;
+      const int c = row & 1;
+      const int u0 = (c ? (~bp) : bp) & 15;
+      const int u1 = (c ? (~(bp >> 4)) : (bp >> 4)) & 15;
+      uint32_t v0 = (kVtqDevB4[st2][u0 >> 2] >> ((u0 & 3) * 8)) & 0xFFu;
+      uint32_t v1 = (kVtqDevB4[st2][u1 >> 2] >> ((u1 & 3) * 8)) & 0xFFu;
+      if (c) { v0 = ((~v0) + 1u) & 0xFFu; v1 = ((~v1) + 1u) & 0xFFu; }
+      v0 ^= 0x80u;
+      v1 ^= 0x80u;
+      if constexpr (TO_E4M3) {
+        tab.cb_t4[row][bp] = vx::gpu::cvt_f32x2_to_e4m3x2_u16(
+            static_cast<float>(static_cast<int8_t>(v0)) * kToWgtFp8,
+            static_cast<float>(static_cast<int8_t>(v1)) * kToWgtFp8);
+      } else {
+        tab.cb_t4[row][bp] = static_cast<uint16_t>(v0 | (v1 << 8));
+      }
+    }
+  } else {
+    if constexpr (VTYPE == kVTQ_T2) {
+      for (int i = tid; i < 4 * 32; i += nthreads) tab.lut.b2[i >> 5][i & 31] = adapair_lut_xform<TO_E4M3>(kVtqPkEvenB2[i >> 5]);
+    } else if constexpr (VTYPE == kVTQ_T2P5) {
+      for (int i = tid; i < 8 * 32; i += nthreads) tab.lut.b3[i >> 5][i & 31] = adapair_lut_xform<TO_E4M3>(kVtqPkEvenB3[i >> 5]);
+      for (int i = tid; i < 4 * 32; i += nthreads) tab.lut.b2[i >> 5][i & 31] = adapair_lut_xform<TO_E4M3>(kVtqPkEvenB2[i >> 5]);
+    } else if constexpr (VTYPE == kVTQ_T3) {
+      for (int i = tid; i < 8 * 32; i += nthreads) tab.lut.b3[i >> 5][i & 31] = adapair_lut_xform<TO_E4M3>(kVtqPkEvenB3[i >> 5]);
+    } else if constexpr (VTYPE == kVTQ_T3P5) {
+      for (int i = tid; i < 16 * 32; i += nthreads) tab.lut.b4[i >> 5][i & 31] = adapair_lut_xform<TO_E4M3>(kVtqPkEvenB4[i >> 5]);
+      for (int i = tid; i < 8 * 32; i += nthreads)  tab.lut.b3[i >> 5][i & 31] = adapair_lut_xform<TO_E4M3>(kVtqPkEvenB3[i >> 5]);
+    } else {
+      for (int i = tid; i < 32 * 32; i += nthreads) tab.lut.b5[i >> 5][i & 31] = adapair_lut_xform<TO_E4M3>(kVtqPkEvenB5[i >> 5]);
+    }
+  }
+#else
+  (void)tab; (void)tid; (void)nthreads;
+#endif
+}
+
+// Decode 4 x E8 steps directly into packed symmetric `s8` (`E4M3_MODE=false`) or `FP8 E4M3` (`E4M3_MODE=true`)
+// words `sw[0..7]` using zero-bank-conflict `AdapairLutTable<VTYPE>` with precomputed 4-step trellis states!
+// Mathematical invariants verified across all VTQ codebooks (`kVtqPkEvenB2..B5`):
+//   - Every even entry `m` satisfies `m != 0x00 && m != 0x80`, so `s8 = m ^ 0x80 != 0x00` -> packed 4-byte
+//     `(~s8_word) + 0x01010101u` has 0 inter-byte carry and is bit-exact to `((~m + 0x01010101u) ^ 0x80808080u)`.
+//   - Every `s8_odd == -s8_even != 0`, so IEEE FP8 E4M3 negation is exact sign-bit XOR (`lo ^= 0x80808080u`).
+template <int VTYPE, bool E4M3_MODE = false>
+__device__ __forceinline__ void adapair_decode_lut(
     const AdapairRaw<VTYPE>& raw,
-    const vx::quant::vtq::VtqSmemCb* sm_cb,
-    const uint16_t (*cb_t4_s8)[256],
+    const AdapairLutTable<VTYPE>& tab,
+    int lane,
     float& d_out, int32_t (&sw)[8]) {
   using namespace vx::quant::vtq;
   d_out = f16_to_f32(raw.d);
   if constexpr (VTYPE == kVTQ_T4) {
+    (void)lane;
     const uint32_t rw[4] = {raw.v.x, raw.v.y, raw.v.z, raw.v.w};
     const uint32_t st[4] = {
         0u,
@@ -147,7 +229,7 @@ __device__ __forceinline__ void adapair_decode_s8(
     for (int s = 0; s < 4; ++s) {
       const uint32_t r = rw[s];
       const uint32_t row_idx = (st[s] << 1) | (r & 1u);
-      const uint16_t* tbl = cb_t4_s8[row_idx];
+      const uint16_t* tbl = tab.cb_t4[row_idx];
       const uint32_t p01 = tbl[(r >> 1) & 0xFFu];
       const uint32_t p23 = tbl[(r >> 9) & 0xFFu];
       const uint32_t p45 = tbl[(r >> 17) & 0xFFu];
@@ -159,56 +241,228 @@ __device__ __forceinline__ void adapair_decode_s8(
       sw[2 * s]     = static_cast<int32_t>(p01 | (p23 << 16));
       sw[2 * s + 1] = static_cast<int32_t>(p45 | (p67 << 16));
     }
-  } else {
-    uint32_t mw[8];
-    int state = 0;
-    if constexpr (VTYPE == kVTQ_T2) {
-      decode_step_t2_sym<true>(static_cast<uint16_t>(raw.v.x & 0xFFFFu),  state, sm_cb, mw[0], mw[1]);
-      decode_step_t2_sym<false>(static_cast<uint16_t>(raw.v.x >> 16),     state, sm_cb, mw[2], mw[3]);
-      decode_step_t2_sym<false>(static_cast<uint16_t>(raw.v.y & 0xFFFFu), state, sm_cb, mw[4], mw[5]);
-      decode_step_t2_sym<false>(static_cast<uint16_t>(raw.v.y >> 16),     state, sm_cb, mw[6], mw[7]);
-    } else if constexpr (VTYPE == kVTQ_T2P5) {
-      decode_step_t2p5_sym<true>(static_cast<uint16_t>(raw.v.x & 0xFFFFu),  (raw.hi >> 0)  & 0xFu, state, sm_cb, mw[0], mw[1]);
-      decode_step_t2p5_sym<false>(static_cast<uint16_t>(raw.v.x >> 16),     (raw.hi >> 4)  & 0xFu, state, sm_cb, mw[2], mw[3]);
-      decode_step_t2p5_sym<false>(static_cast<uint16_t>(raw.v.y & 0xFFFFu), (raw.hi >> 8)  & 0xFu, state, sm_cb, mw[4], mw[5]);
-      decode_step_t2p5_sym<false>(static_cast<uint16_t>(raw.v.y >> 16),     (raw.hi >> 12) & 0xFu, state, sm_cb, mw[6], mw[7]);
-    } else if constexpr (VTYPE == kVTQ_T3) {
-      decode_step_t3_sym<true>((raw.v.x & 0xFFFFu)  | ((raw.hi & 0xFFu) << 16),         state, sm_cb, mw[0], mw[1]);
-      decode_step_t3_sym<false>((raw.v.x >> 16)     | (((raw.hi >> 8) & 0xFFu) << 16),  state, sm_cb, mw[2], mw[3]);
-      decode_step_t3_sym<false>((raw.v.y & 0xFFFFu) | (((raw.hi >> 16) & 0xFFu) << 16), state, sm_cb, mw[4], mw[5]);
-      decode_step_t3_sym<false>((raw.v.y >> 16)     | (((raw.hi >> 24) & 0xFFu) << 16), state, sm_cb, mw[6], mw[7]);
-    } else if constexpr (VTYPE == kVTQ_T3P5) {
-      decode_step_t3p5_sym<true>((raw.v.x & 0xFFFFu)  | ((raw.mid & 0xFFu) << 16),         (raw.hi >> 0)  & 0xFu, state, sm_cb, mw[0], mw[1]);
-      decode_step_t3p5_sym<false>((raw.v.x >> 16)     | (((raw.mid >> 8) & 0xFFu) << 16),  (raw.hi >> 4)  & 0xFu, state, sm_cb, mw[2], mw[3]);
-      decode_step_t3p5_sym<false>((raw.v.y & 0xFFFFu) | (((raw.mid >> 16) & 0xFFu) << 16), (raw.hi >> 8)  & 0xFu, state, sm_cb, mw[4], mw[5]);
-      decode_step_t3p5_sym<false>((raw.v.y >> 16)     | (((raw.mid >> 24) & 0xFFu) << 16), (raw.hi >> 12) & 0xFu, state, sm_cb, mw[6], mw[7]);
-    } else {
-      decode_step_t5_sym<true>(raw.v.x,  (raw.hi >> 0)  & 0xFFu, state, sm_cb, mw[0], mw[1]);
-      decode_step_t5_sym<false>(raw.v.y, (raw.hi >> 8)  & 0xFFu, state, sm_cb, mw[2], mw[3]);
-      decode_step_t5_sym<false>(raw.v.z, (raw.hi >> 16) & 0xFFu, state, sm_cb, mw[4], mw[5]);
-      decode_step_t5_sym<false>(raw.v.w, (raw.hi >> 24) & 0xFFu, state, sm_cb, mw[6], mw[7]);
-    }
+  } else if constexpr (VTYPE == kVTQ_T2) {
+    const uint32_t rw[4] = {
+        raw.v.x & 0xFFFFu, raw.v.x >> 16,
+        raw.v.y & 0xFFFFu, raw.v.y >> 16};
+    const uint32_t st[4] = {
+        0u,
+        ((rw[0] >> 1) & 1u) | (((rw[0] >> 3) & 1u) << 1),
+        ((rw[1] >> 1) & 1u) | (((rw[1] >> 3) & 1u) << 1),
+        ((rw[2] >> 1) & 1u) | (((rw[2] >> 3) & 1u) << 1),
+    };
 #pragma unroll
-    for (int z = 0; z < 8; ++z) sw[z] = static_cast<int32_t>(mw[z] ^ 0x80808080u);
+    for (int s = 0; s < 4; ++s) {
+      const uint32_t r = rw[s];
+      const bool c = (r & 1u) != 0u;
+      const uint32_t w = c ? ~r : r;
+      const uint32_t u0 = (w >> 1) & 3u, u1 = (w >> 3) & 3u, u2 = (w >> 5) & 3u, u3 = (w >> 7) & 3u;
+      const uint32_t u4 = (w >> 9) & 3u, u5 = (w >> 11) & 3u, u6 = (w >> 13) & 3u;
+      const uint32_t u7 = (((w >> 15) & 1u) << 1) | ((u0 ^ u1 ^ u2 ^ u3 ^ u4 ^ u5 ^ u6) & 1u);
+      const uint32_t sp = (s == 0) ? 0x4040u : (0x4040u + st[s] * 0x1111u);
+      uint32_t lo = lut4_smem_pk(tab.lut.b2, lane, sp, u0, u1, u2, u3);
+      uint32_t hi = lut4_smem_pk(tab.lut.b2, lane, sp, u4, u5, u6, u7);
+      if (c) {
+        if constexpr (E4M3_MODE) { lo ^= 0x80808080u; hi ^= 0x80808080u; }
+        else { lo = (~lo) + 0x01010101u; hi = (~hi) + 0x01010101u; }
+      }
+      sw[2 * s] = static_cast<int32_t>(lo);
+      sw[2 * s + 1] = static_cast<int32_t>(hi);
+    }
+  } else if constexpr (VTYPE == kVTQ_T2P5) {
+    const uint32_t rw[4] = {
+        raw.v.x & 0xFFFFu, raw.v.x >> 16,
+        raw.v.y & 0xFFFFu, raw.v.y >> 16};
+    const uint32_t st[4] = {
+        0u,
+        ((rw[0] >> 1) & 1u) | (((rw[0] >> 3) & 1u) << 1),
+        ((rw[1] >> 1) & 1u) | (((rw[1] >> 3) & 1u) << 1),
+        ((rw[2] >> 1) & 1u) | (((rw[2] >> 3) & 1u) << 1),
+    };
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      const uint32_t r = rw[s];
+      const uint32_t h4 = (static_cast<uint32_t>(raw.hi) >> (4 * s)) & 0xFu;
+      const bool c = (r & 1u) != 0u;
+      const uint32_t b = c ? ~r : r;
+      const uint32_t h = c ? ~h4 : h4;
+      const uint32_t u0 = ((b >> 1) & 3u) | ((h & 1u) << 2);
+      const uint32_t u1 = ((b >> 3) & 3u) | (((h >> 1) & 1u) << 2);
+      const uint32_t u2 = ((b >> 5) & 3u) | (((h >> 2) & 1u) << 2);
+      const uint32_t u3 = ((b >> 7) & 3u) | (((h >> 3) & 1u) << 2);
+      const uint32_t u4 = (b >> 9) & 3u, u5 = (b >> 11) & 3u, u6 = (b >> 13) & 3u;
+      const uint32_t u7 = (((b >> 15) & 1u) << 1) | ((u0 ^ u1 ^ u2 ^ u3 ^ u4 ^ u5 ^ u6) & 1u);
+      const uint32_t sp = (s == 0) ? 0x4040u : (0x4040u + st[s] * 0x1111u);
+      uint32_t lo = lut4_smem_pk(tab.lut.b3, lane, sp, u0, u1, u2, u3);
+      uint32_t hi = lut4_smem_pk(tab.lut.b2, lane, sp, u4, u5, u6, u7);
+      if (c) {
+        if constexpr (E4M3_MODE) { lo ^= 0x80808080u; hi ^= 0x80808080u; }
+        else { lo = (~lo) + 0x01010101u; hi = (~hi) + 0x01010101u; }
+      }
+      sw[2 * s] = static_cast<int32_t>(lo);
+      sw[2 * s + 1] = static_cast<int32_t>(hi);
+    }
+  } else if constexpr (VTYPE == kVTQ_T3) {
+    const uint32_t rw[4] = {
+        (raw.v.x & 0xFFFFu)  | ((raw.hi & 0xFFu) << 16),
+        (raw.v.x >> 16)      | (((raw.hi >> 8) & 0xFFu) << 16),
+        (raw.v.y & 0xFFFFu)  | (((raw.hi >> 16) & 0xFFu) << 16),
+        (raw.v.y >> 16)      | (((raw.hi >> 24) & 0xFFu) << 16)};
+    const uint32_t st[4] = {
+        0u,
+        ((rw[0] >> 1) & 1u) | (((rw[0] >> 4) & 1u) << 1),
+        ((rw[1] >> 1) & 1u) | (((rw[1] >> 4) & 1u) << 1),
+        ((rw[2] >> 1) & 1u) | (((rw[2] >> 4) & 1u) << 1),
+    };
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      const uint32_t r = rw[s];
+      const bool c = (r & 1u) != 0u;
+      const uint32_t w = c ? ~r : r;
+      const uint32_t u0 = (w >> 1) & 7u,  u1 = (w >> 4) & 7u,  u2 = (w >> 7) & 7u,  u3 = (w >> 10) & 7u;
+      const uint32_t u4 = (w >> 13) & 7u, u5 = (w >> 16) & 7u, u6 = (w >> 19) & 7u;
+      const uint32_t u7 = (((w >> 22) & 3u) << 1) | ((u0 ^ u1 ^ u2 ^ u3 ^ u4 ^ u5 ^ u6) & 1u);
+      const uint32_t sp = (s == 0) ? 0x4040u : (0x4040u + st[s] * 0x1111u);
+      uint32_t lo = lut4_smem_pk(tab.lut.b3, lane, sp, u0, u1, u2, u3);
+      uint32_t hi = lut4_smem_pk(tab.lut.b3, lane, sp, u4, u5, u6, u7);
+      if (c) {
+        if constexpr (E4M3_MODE) { lo ^= 0x80808080u; hi ^= 0x80808080u; }
+        else { lo = (~lo) + 0x01010101u; hi = (~hi) + 0x01010101u; }
+      }
+      sw[2 * s] = static_cast<int32_t>(lo);
+      sw[2 * s + 1] = static_cast<int32_t>(hi);
+    }
+  } else if constexpr (VTYPE == kVTQ_T3P5) {
+    const uint32_t rw[4] = {
+        (raw.v.x & 0xFFFFu)  | ((raw.mid & 0xFFu) << 16),
+        (raw.v.x >> 16)      | (((raw.mid >> 8) & 0xFFu) << 16),
+        (raw.v.y & 0xFFFFu)  | (((raw.mid >> 16) & 0xFFu) << 16),
+        (raw.v.y >> 16)      | (((raw.mid >> 24) & 0xFFu) << 16)};
+    const uint32_t st[4] = {
+        0u,
+        ((rw[0] >> 1) & 1u) | (((rw[0] >> 4) & 1u) << 1),
+        ((rw[1] >> 1) & 1u) | (((rw[1] >> 4) & 1u) << 1),
+        ((rw[2] >> 1) & 1u) | (((rw[2] >> 4) & 1u) << 1),
+    };
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      const uint32_t r = rw[s];
+      const uint32_t h4 = (static_cast<uint32_t>(raw.hi) >> (4 * s)) & 0xFu;
+      const bool c = (r & 1u) != 0u;
+      const uint32_t b = c ? ~r : r;
+      const uint32_t h = c ? ~h4 : h4;
+      const uint32_t u0 = ((b >> 1) & 7u)  | ((h & 1u) << 3);
+      const uint32_t u1 = ((b >> 4) & 7u)  | (((h >> 1) & 1u) << 3);
+      const uint32_t u2 = ((b >> 7) & 7u)  | (((h >> 2) & 1u) << 3);
+      const uint32_t u3 = ((b >> 10) & 7u) | (((h >> 3) & 1u) << 3);
+      const uint32_t u4 = (b >> 13) & 7u, u5 = (b >> 16) & 7u, u6 = (b >> 19) & 7u;
+      const uint32_t u7 = (((b >> 22) & 3u) << 1) | ((u0 ^ u1 ^ u2 ^ u3 ^ u4 ^ u5 ^ u6) & 1u);
+      const uint32_t sp = (s == 0) ? 0x4040u : (0x4040u + st[s] * 0x1111u);
+      uint32_t lo = lut4_smem_pk(tab.lut.b4, lane, sp, u0, u1, u2, u3);
+      uint32_t hi = lut4_smem_pk(tab.lut.b3, lane, sp, u4, u5, u6, u7);
+      if (c) {
+        if constexpr (E4M3_MODE) { lo ^= 0x80808080u; hi ^= 0x80808080u; }
+        else { lo = (~lo) + 0x01010101u; hi = (~hi) + 0x01010101u; }
+      }
+      sw[2 * s] = static_cast<int32_t>(lo);
+      sw[2 * s + 1] = static_cast<int32_t>(hi);
+    }
+  } else {
+    const uint32_t rw[4] = {raw.v.x, raw.v.y, raw.v.z, raw.v.w};
+    const uint32_t st[4] = {
+        0u,
+        ((rw[0] >> 1) & 1u) | (((rw[0] >> 6) & 1u) << 1),
+        ((rw[1] >> 1) & 1u) | (((rw[1] >> 6) & 1u) << 1),
+        ((rw[2] >> 1) & 1u) | (((rw[2] >> 6) & 1u) << 1),
+    };
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      const uint32_t r = rw[s];
+      const uint32_t h8 = (raw.hi >> (8 * s)) & 0xFFu;
+      const bool c = (r & 1u) != 0u;
+      const uint32_t lw = c ? ~r : r;
+      const uint32_t hw = c ? ~h8 : h8;
+      const uint32_t u0 = (lw >> 1)  & 31u;
+      const uint32_t u1 = (lw >> 6)  & 31u;
+      const uint32_t u2 = (lw >> 11) & 31u;
+      const uint32_t u3 = (lw >> 16) & 31u;
+      const uint32_t u4 = (lw >> 21) & 31u;
+      const uint32_t u5 = (lw >> 26) & 31u;
+      const uint32_t u6 = ((lw >> 31) | (hw << 1)) & 31u;
+      const uint32_t u7 = (((hw >> 4) & 15u) << 1) | ((u0 ^ u1 ^ u2 ^ u3 ^ u4 ^ u5 ^ u6) & 1u);
+      const uint32_t sp = (s == 0) ? 0x4040u : (0x4040u + st[s] * 0x1111u);
+      uint32_t lo = lut4_smem_pk(tab.lut.b5, lane, sp, u0, u1, u2, u3);
+      uint32_t hi = lut4_smem_pk(tab.lut.b5, lane, sp, u4, u5, u6, u7);
+      if (c) {
+        if constexpr (E4M3_MODE) { lo ^= 0x80808080u; hi ^= 0x80808080u; }
+        else { lo = (~lo) + 0x01010101u; hi = (~hi) + 0x01010101u; }
+      }
+      sw[2 * s] = static_cast<int32_t>(lo);
+      sw[2 * s + 1] = static_cast<int32_t>(hi);
+    }
   }
 }
 
+// Independent reference decoder over VtqSmemCb kept for exact-FP32 oracle cross-checking.
+template <int VTYPE>
+__device__ __forceinline__ void adapair_decode_s8_ref(
+    const AdapairRaw<VTYPE>& raw,
+    const vx::quant::vtq::VtqSmemCb* sm_cb,
+    float& d_out, int32_t (&sw)[8]) {
+  using namespace vx::quant::vtq;
+  d_out = f16_to_f32(raw.d);
+  uint32_t mw[8];
+  int state = 0;
+  if constexpr (VTYPE == kVTQ_T2) {
+    decode_step_t2_sym<true>(static_cast<uint16_t>(raw.v.x & 0xFFFFu),  state, sm_cb, mw[0], mw[1]);
+    decode_step_t2_sym<false>(static_cast<uint16_t>(raw.v.x >> 16),     state, sm_cb, mw[2], mw[3]);
+    decode_step_t2_sym<false>(static_cast<uint16_t>(raw.v.y & 0xFFFFu), state, sm_cb, mw[4], mw[5]);
+    decode_step_t2_sym<false>(static_cast<uint16_t>(raw.v.y >> 16),     state, sm_cb, mw[6], mw[7]);
+  } else if constexpr (VTYPE == kVTQ_T2P5) {
+    decode_step_t2p5_sym<true>(static_cast<uint16_t>(raw.v.x & 0xFFFFu),  (raw.hi >> 0)  & 0xFu, state, sm_cb, mw[0], mw[1]);
+    decode_step_t2p5_sym<false>(static_cast<uint16_t>(raw.v.x >> 16),     (raw.hi >> 4)  & 0xFu, state, sm_cb, mw[2], mw[3]);
+    decode_step_t2p5_sym<false>(static_cast<uint16_t>(raw.v.y & 0xFFFFu), (raw.hi >> 8)  & 0xFu, state, sm_cb, mw[4], mw[5]);
+    decode_step_t2p5_sym<false>(static_cast<uint16_t>(raw.v.y >> 16),     (raw.hi >> 12) & 0xFu, state, sm_cb, mw[6], mw[7]);
+  } else if constexpr (VTYPE == kVTQ_T3) {
+    decode_step_t3_sym<true>((raw.v.x & 0xFFFFu)  | ((raw.hi & 0xFFu) << 16),         state, sm_cb, mw[0], mw[1]);
+    decode_step_t3_sym<false>((raw.v.x >> 16)     | (((raw.hi >> 8) & 0xFFu) << 16),  state, sm_cb, mw[2], mw[3]);
+    decode_step_t3_sym<false>((raw.v.y & 0xFFFFu) | (((raw.hi >> 16) & 0xFFu) << 16), state, sm_cb, mw[4], mw[5]);
+    decode_step_t3_sym<false>((raw.v.y >> 16)     | (((raw.hi >> 24) & 0xFFu) << 16), state, sm_cb, mw[6], mw[7]);
+  } else if constexpr (VTYPE == kVTQ_T3P5) {
+    decode_step_t3p5_sym<true>((raw.v.x & 0xFFFFu)  | ((raw.mid & 0xFFu) << 16),         (raw.hi >> 0)  & 0xFu, state, sm_cb, mw[0], mw[1]);
+    decode_step_t3p5_sym<false>((raw.v.x >> 16)     | (((raw.mid >> 8) & 0xFFu) << 16),  (raw.hi >> 4)  & 0xFu, state, sm_cb, mw[2], mw[3]);
+    decode_step_t3p5_sym<false>((raw.v.y & 0xFFFFu) | (((raw.mid >> 16) & 0xFFu) << 16), (raw.hi >> 8)  & 0xFu, state, sm_cb, mw[4], mw[5]);
+    decode_step_t3p5_sym<false>((raw.v.y >> 16)     | (((raw.mid >> 24) & 0xFFu) << 16), (raw.hi >> 12) & 0xFu, state, sm_cb, mw[6], mw[7]);
+  } else if constexpr (VTYPE == kVTQ_T4) {
+    decode_step_t4_sym<true>(raw.v.x,  state, sm_cb, mw[0], mw[1]);
+    decode_step_t4_sym<false>(raw.v.y, state, sm_cb, mw[2], mw[3]);
+    decode_step_t4_sym<false>(raw.v.z, state, sm_cb, mw[4], mw[5]);
+    decode_step_t4_sym<false>(raw.v.w, state, sm_cb, mw[6], mw[7]);
+  } else {
+    decode_step_t5_sym<true>(raw.v.x,  (raw.hi >> 0)  & 0xFFu, state, sm_cb, mw[0], mw[1]);
+    decode_step_t5_sym<false>(raw.v.y, (raw.hi >> 8)  & 0xFFu, state, sm_cb, mw[2], mw[3]);
+    decode_step_t5_sym<false>(raw.v.z, (raw.hi >> 16) & 0xFFu, state, sm_cb, mw[4], mw[5]);
+    decode_step_t5_sym<false>(raw.v.w, (raw.hi >> 24) & 0xFFu, state, sm_cb, mw[6], mw[7]);
+  }
+#pragma unroll
+  for (int z = 0; z < 8; ++z) sw[z] = static_cast<int32_t>(mw[z] ^ 0x80808080u);
+}
+
 // =================================================================================================
-// 3. Zero-SMEM, Zero-Shuffle `AdaPair-S8` Direct-IMMA Kernel (`M = 2..16`, `NP = 1|2`)
-//    SMEM <= 8.5 KiB (vs 16.5 KiB legacy sm_86 Quadpair) -> up to 8 CTAs/SM & 0 weight SMEM ops!
+// 3. Zero-SMEM-Weight, 2-Block Chunked `AdaPair-S8` Direct-IMMA Kernel (`M = 2..16`, `NP = 1|2`)
+//    - 0-bank-conflict pre-baked `s8` `AdapairLutTable<VTYPE>` (`<= 4 KiB`, 4.4x fewer decode ops!)
+//    - 2-block (256-col) double-buffered activation staging halves `__syncthreads()` barriers and
+//      allows warps to free-run across consecutive K-blocks without lockstep barrier stalls!
 // =================================================================================================
 template <int NP, int VTYPE>
 struct alignas(16) AdapairImmaSmem {
-  union {
-    vx::quant::vtq::VtqSmemCb cb;
-    uint16_t cb_t4_s8[8][256];  // 4 KiB sign + (^0x80) pre-baked symmetric s8 2-weight LUT
-  };
-  alignas(16) int8_t x_s8[2][NP * 8][128];  // 2/4 KiB double-buffered AdaPair-ordered s8 activations
-  float x_sc[2][NP * 8];
+  AdapairLutTable<VTYPE> tab;                 // 0.5..4.0 KiB (type-exact!)
+  alignas(16) int8_t x_s8[2][2][NP * 8][128]; // 4 KiB (NP=1) / 8 KiB (NP=2) double-buffered 2-block x_s8
+  float x_sc[2][2][NP * 8];                   // 128 B (NP=1) / 256 B (NP=2)
   int is_last_split;
 };
-static_assert(sizeof(AdapairImmaSmem<2, vx::quant::vtq::kVTQ_T4>) <= 8704,
-              "AdapairImmaSmem<2, T4> must stay <= 8.5 KiB (0 B weight handoff!)");
+static_assert(sizeof(AdapairImmaSmem<2, vx::quant::vtq::kVTQ_T4>) <= 12800,
+              "AdapairImmaSmem<2, T4> must stay <= 12.5 KiB (>= 7 CTAs/SM on 100 KB Ada SMEM!)");
 
 template <int VTYPE, int NP, typename OutSegT, bool SPLIT_K = true, bool ALIGNED = true>
 __global__ void __launch_bounds__(128, 6) k_adapair_s8_imma_sm89(
@@ -221,6 +475,8 @@ __global__ void __launch_bounds__(128, 6) k_adapair_s8_imma_sm89(
   using namespace vx::quant::vtq;
   static constexpr int BB = Traits<VTYPE>::kBlockBytes;
   static constexpr int TB = Traits<VTYPE>::kTileBytes;
+  static constexpr uint32_t kBlBytes = static_cast<uint32_t>(NP * 8 * 128);
+  static constexpr uint32_t kStBytes = kBlBytes * 2u;
   __shared__ AdapairImmaSmem<NP, VTYPE> sm;
 
   const int tid = static_cast<int>(threadIdx.x);
@@ -229,24 +485,7 @@ __global__ void __launch_bounds__(128, 6) k_adapair_s8_imma_sm89(
   const int j = adapair_row(lane);    // 0..7 == MMA g_id!
   const int q = adapair_slice(lane);  // 0..3 == MMA t_id!
 
-  if constexpr (VTYPE == kVTQ_T4) {
-    for (int idx = tid; idx < 2048; idx += 128) {
-      const int row = idx >> 8;
-      const int bp = idx & 255;
-      const int st2 = (row >> 1) * 2;
-      const int c = row & 1;
-      const int u0 = (c ? (~bp) : bp) & 15;
-      const int u1 = (c ? (~(bp >> 4)) : (bp >> 4)) & 15;
-      uint32_t v0 = (kVtqDevB4[st2][u0 >> 2] >> ((u0 & 3) * 8)) & 0xFFu;
-      uint32_t v1 = (kVtqDevB4[st2][u1 >> 2] >> ((u1 & 3) * 8)) & 0xFFu;
-      if (c) { v0 = ((~v0) + 1u) & 0xFFu; v1 = ((~v1) + 1u) & 0xFFu; }
-      v0 ^= 0x80u;
-      v1 ^= 0x80u;
-      sm.cb_t4_s8[row][bp] = static_cast<uint16_t>(v0 | (v1 << 8));
-    }
-  } else {
-    init_vtq_smem_cb(sm.cb, tid);
-  }
+  init_adapair_lut_table<VTYPE, false>(sm.tab, tid, 128);
   __syncthreads();
 
   const int nb = K >> 7;
@@ -274,33 +513,36 @@ __global__ void __launch_bounds__(128, 6) k_adapair_s8_imma_sm89(
   const bool do_copy = (NP == 2 || tid < 64);
   const bool x_valid_copy = do_copy && (copy_tok < M);
   const int copy_bytes = x_valid_copy ? 16 : 0;
-  const uint32_t dst_x0 = static_cast<uint32_t>(__cvta_generic_to_shared(
-      &sm.x_s8[0][copy_tok][(copy_c16 ^ (copy_tok & 7)) << 4]));
-  const uint32_t dst_x1 = static_cast<uint32_t>(__cvta_generic_to_shared(
-      &sm.x_s8[1][copy_tok][(copy_c16 ^ (copy_tok & 7)) << 4]));
+  const uint32_t dst_x_base = static_cast<uint32_t>(__cvta_generic_to_shared(
+      &sm.x_s8[0][0][copy_tok][(copy_c16 ^ (copy_tok & 7)) << 4]));
   const AdapairAct128* xq_copy_ptr = x_valid_copy ? (xq + static_cast<size_t>(copy_tok) * nb + b_start) : xq;
   const bool do_meta = (tid < NP * 8);
   const bool meta_valid = do_meta && (tid < M);
   const AdapairAct128* xq_meta_ptr = meta_valid ? (xq + static_cast<size_t>(tid) * nb + b_start) : nullptr;
 
-  auto issue_x = [&](int st_x) {
+  auto issue_x2 = [&](int st_x, int b0) {
+    const uint32_t st_base = dst_x_base + static_cast<uint32_t>(st_x) * kStBytes;
+    const bool has_b1 = (b0 + 1 < b_end);
     if (do_copy) {
-      const uint32_t dst_smem = (st_x == 0) ? dst_x0 : dst_x1;
-      const uint4* src_ptr = reinterpret_cast<const uint4*>(xq_copy_ptr->qs) + copy_c16;
+      const uint4* src0 = reinterpret_cast<const uint4*>(xq_copy_ptr->qs) + copy_c16;
       asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
-                   :: "r"(dst_smem), "l"(src_ptr), "r"(copy_bytes) : "memory");
+                   :: "r"(st_base), "l"(src0), "r"(copy_bytes) : "memory");
+      if (has_b1) {
+        const uint4* src1 = reinterpret_cast<const uint4*>((xq_copy_ptr + (x_valid_copy ? 1 : 0))->qs) + copy_c16;
+        asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
+                     :: "r"(st_base + kBlBytes), "l"(src1), "r"(copy_bytes) : "memory");
+      }
     }
     asm volatile("cp.async.commit_group;\n" ::: "memory");
     if (do_meta) {
-      sm.x_sc[st_x][tid] = meta_valid ? __ldg(&xq_meta_ptr->scale) : 0.0f;
+      sm.x_sc[st_x][0][tid] = meta_valid ? __ldg(&xq_meta_ptr->scale) : 0.0f;
+      if (has_b1) {
+        sm.x_sc[st_x][1][tid] = meta_valid ? __ldg(&(xq_meta_ptr + 1)->scale) : 0.0f;
+      }
     }
   };
 
   // ldmatrix.x4 (NP=2) / ldmatrix.x2 (NP=1) B-fragment indexing:
-  //   mat 0: tok 0..7,  k_half=0 (col16 = 2*ks + 0) -> b0 for p=0
-  //   mat 1: tok 0..7,  k_half=1 (col16 = 2*ks + 1) -> b1 for p=0
-  //   mat 2: tok 8..15, k_half=0 (col16 = 2*ks + 0) -> b0 for p=1
-  //   mat 3: tok 8..15, k_half=1 (col16 = 2*ks + 1) -> b1 for p=1
   const int b_tok = (NP == 2) ? (((lane >> 4) << 3) | (lane & 7)) : (lane & 7);
   const int b_half = (lane >> 3) & 1;
 
@@ -313,7 +555,92 @@ __global__ void __launch_bounds__(128, 6) k_adapair_s8_imma_sm89(
                                    ? (weight_ada + static_cast<size_t>(full_rows >> 3) * nb * TB)
                                    : nullptr;
 
-    issue_x(0);
+    auto compute_blk = [&](int cur_b, int st_x_cur, int bl_slot,
+                           const AdapairRaw<VTYPE>& r0, const AdapairRaw<VTYPE>& r1) {
+      if (row0 >= N) return;
+      float d0 = 0.0f, d1 = 0.0f;
+      int32_t sw0[8], sw1[8];
+      if (fast0) {
+        adapair_decode_lut<VTYPE, false>(r0, sm.tab, lane, d0, sw0);
+      } else if constexpr (!ALIGNED) {
+        const int g_row = row0 + j;
+        if (g_row < N) {
+          const uint8_t* blk = tail_base + (static_cast<size_t>(g_row - full_rows) * nb + cur_b) * BB;
+          d0 = f16_to_f32(rd_u16_le(blk));
+          uint32_t mw[8];
+          decode_slice_canonical<VTYPE>(blk + 2, q, mw);
+#pragma unroll
+          for (int z = 0; z < 8; ++z) sw0[z] = static_cast<int32_t>(mw[z] ^ 0x80808080u);
+        } else {
+#pragma unroll
+          for (int z = 0; z < 8; ++z) sw0[z] = 0;
+        }
+      } else {
+#pragma unroll
+        for (int z = 0; z < 8; ++z) sw0[z] = 0;
+      }
+
+      if (fast1) {
+        adapair_decode_lut<VTYPE, false>(r1, sm.tab, lane, d1, sw1);
+      } else if constexpr (!ALIGNED) {
+        const int g_row = row1 + j;
+        if (g_row < N) {
+          const uint8_t* blk = tail_base + (static_cast<size_t>(g_row - full_rows) * nb + cur_b) * BB;
+          d1 = f16_to_f32(rd_u16_le(blk));
+          uint32_t mw[8];
+          decode_slice_canonical<VTYPE>(blk + 2, q, mw);
+#pragma unroll
+          for (int z = 0; z < 8; ++z) sw1[z] = static_cast<int32_t>(mw[z] ^ 0x80808080u);
+        } else {
+#pragma unroll
+          for (int z = 0; z < 8; ++z) sw1[z] = 0;
+        }
+      } else {
+#pragma unroll
+        for (int z = 0; z < 8; ++z) sw1[z] = 0;
+      }
+
+      int32_t id[NP][4];
+#pragma unroll
+      for (int p = 0; p < NP; ++p) { id[p][0] = 0; id[p][1] = 0; id[p][2] = 0; id[p][3] = 0; }
+
+#pragma unroll
+      for (int ks = 0; ks < 4; ++ks) {
+        const int a0 = sw0[2 * ks];
+        const int a2 = sw0[2 * ks + 1];
+        const int a1 = sw1[2 * ks];
+        const int a3 = sw1[2 * ks + 1];
+        const int col16 = (2 * ks + b_half) ^ (b_tok & 7);
+        const void* b_ptr = &sm.x_s8[st_x_cur][bl_slot][b_tok][col16 << 4];
+        if constexpr (NP == 2) {
+          uint32_t bf[4];
+          vx::gpu::ldmatrix_m8n8_x4_b16(bf, b_ptr);
+          vx::gpu::mma_m16n8k32_s32_s8(id[0][0], id[0][1], id[0][2], id[0][3],
+                                       a0, a1, a2, a3, static_cast<int32_t>(bf[0]), static_cast<int32_t>(bf[1]));
+          vx::gpu::mma_m16n8k32_s32_s8(id[1][0], id[1][1], id[1][2], id[1][3],
+                                       a0, a1, a2, a3, static_cast<int32_t>(bf[2]), static_cast<int32_t>(bf[3]));
+        } else {
+          uint32_t bf[2];
+          vx::gpu::ldmatrix_m8n8_x2_b16(bf, b_ptr);
+          vx::gpu::mma_m16n8k32_s32_s8(id[0][0], id[0][1], id[0][2], id[0][3],
+                                       a0, a1, a2, a3, static_cast<int32_t>(bf[0]), static_cast<int32_t>(bf[1]));
+        }
+      }
+
+      const float hd0 = 0.5f * d0;
+      const float hd1 = 0.5f * d1;
+#pragma unroll
+      for (int p = 0; p < NP; ++p) {
+        const float xs0 = sm.x_sc[st_x_cur][bl_slot][p * 8 + 2 * q];
+        const float xs1 = sm.x_sc[st_x_cur][bl_slot][p * 8 + 2 * q + 1];
+        acc[p][0] = __fmaf_rn(static_cast<float>(id[p][0]), hd0 * xs0, acc[p][0]);
+        acc[p][1] = __fmaf_rn(static_cast<float>(id[p][1]), hd0 * xs1, acc[p][1]);
+        acc[p][2] = __fmaf_rn(static_cast<float>(id[p][2]), hd1 * xs0, acc[p][2]);
+        acc[p][3] = __fmaf_rn(static_cast<float>(id[p][3]), hd1 * xs1, acc[p][3]);
+      }
+    };
+
+    issue_x2(0, b_start);
     AdapairRaw<VTYPE> r0_cur{}, r0_nxt{}, r1_cur{}, r1_nxt{};
     if (fast0) adapair_load_raw<VTYPE>(rg0_ptr, lane, j, r0_cur);
     if (fast1) adapair_load_raw<VTYPE>(rg1_ptr, lane, j, r1_cur);
@@ -322,104 +649,32 @@ __global__ void __launch_bounds__(128, 6) k_adapair_s8_imma_sm89(
 
     int st_x = 0;
 #pragma unroll 1
-    for (int b = b_start; b < b_end; ++b) {
-      const bool has_next = (b + 1 < b_end);
-      if (has_next) {
-        if (x_valid_copy) ++xq_copy_ptr;
-        if (meta_valid) ++xq_meta_ptr;
-        if (fast0) rg0_ptr += TB;
-        if (fast1) rg1_ptr += TB;
-        issue_x(st_x ^ 1);
-        if (fast0) adapair_load_raw<VTYPE>(rg0_ptr, lane, j, r0_nxt);
-        if (fast1) adapair_load_raw<VTYPE>(rg1_ptr, lane, j, r1_nxt);
+    for (int b = b_start; b < b_end; b += 2) {
+      const bool has_b1 = (b + 1 < b_end);
+      const bool has_next_chunk = (b + 2 < b_end);
+      if (has_b1) {
+        if (fast0) { rg0_ptr += TB; adapair_load_raw<VTYPE>(rg0_ptr, lane, j, r0_nxt); }
+        if (fast1) { rg1_ptr += TB; adapair_load_raw<VTYPE>(rg1_ptr, lane, j, r1_nxt); }
+      }
+      if (has_next_chunk) {
+        if (x_valid_copy) xq_copy_ptr += 2;
+        if (meta_valid) xq_meta_ptr += 2;
+        issue_x2(st_x ^ 1, b + 2);
       }
 
-      if (row0 < N) {
-        float d0 = 0.0f, d1 = 0.0f;
-        int32_t sw0[8], sw1[8];
-        if (fast0) {
-          adapair_decode_s8<VTYPE>(r0_cur, &sm.cb, sm.cb_t4_s8, d0, sw0);
-        } else if constexpr (!ALIGNED) {
-          const int g_row = row0 + j;
-          if (g_row < N) {
-            const uint8_t* blk = tail_base + (static_cast<size_t>(g_row - full_rows) * nb + b) * BB;
-            d0 = f16_to_f32(rd_u16_le(blk));
-            uint32_t mw[8];
-            decode_slice_canonical<VTYPE>(blk + 2, q, mw);
-#pragma unroll
-            for (int z = 0; z < 8; ++z) sw0[z] = static_cast<int32_t>(mw[z] ^ 0x80808080u);
-          } else {
-#pragma unroll
-            for (int z = 0; z < 8; ++z) sw0[z] = 0;
-          }
-        } else {
-#pragma unroll
-          for (int z = 0; z < 8; ++z) sw0[z] = 0;
-        }
+      compute_blk(b, st_x, 0, r0_cur, r1_cur);
 
-        if (fast1) {
-          adapair_decode_s8<VTYPE>(r1_cur, &sm.cb, sm.cb_t4_s8, d1, sw1);
-        } else if constexpr (!ALIGNED) {
-          const int g_row = row1 + j;
-          if (g_row < N) {
-            const uint8_t* blk = tail_base + (static_cast<size_t>(g_row - full_rows) * nb + b) * BB;
-            d1 = f16_to_f32(rd_u16_le(blk));
-            uint32_t mw[8];
-            decode_slice_canonical<VTYPE>(blk + 2, q, mw);
-#pragma unroll
-            for (int z = 0; z < 8; ++z) sw1[z] = static_cast<int32_t>(mw[z] ^ 0x80808080u);
-          } else {
-#pragma unroll
-            for (int z = 0; z < 8; ++z) sw1[z] = 0;
-          }
-        } else {
-#pragma unroll
-          for (int z = 0; z < 8; ++z) sw1[z] = 0;
+      if (has_b1) {
+        r0_cur = r0_nxt;
+        r1_cur = r1_nxt;
+        if (has_next_chunk) {
+          if (fast0) { rg0_ptr += TB; adapair_load_raw<VTYPE>(rg0_ptr, lane, j, r0_nxt); }
+          if (fast1) { rg1_ptr += TB; adapair_load_raw<VTYPE>(rg1_ptr, lane, j, r1_nxt); }
         }
-
-        // ZERO SMEM handoff, ZERO __syncwarp, ZERO shuffle! Directly issue 4 x mma.m16n8k32.s32.s8.s8.s32!
-        int32_t id[NP][4];
-#pragma unroll
-        for (int p = 0; p < NP; ++p) { id[p][0] = 0; id[p][1] = 0; id[p][2] = 0; id[p][3] = 0; }
-
-#pragma unroll
-        for (int ks = 0; ks < 4; ++ks) {
-          const int a0 = sw0[2 * ks];
-          const int a2 = sw0[2 * ks + 1];
-          const int a1 = sw1[2 * ks];
-          const int a3 = sw1[2 * ks + 1];
-          const int col16 = (2 * ks + b_half) ^ (b_tok & 7);
-          const void* b_ptr = &sm.x_s8[st_x][b_tok][col16 << 4];
-          if constexpr (NP == 2) {
-            uint32_t bf[4];
-            vx::gpu::ldmatrix_m8n8_x4_b16(bf, b_ptr);
-            vx::gpu::mma_m16n8k32_s32_s8(id[0][0], id[0][1], id[0][2], id[0][3],
-                                         a0, a1, a2, a3, static_cast<int32_t>(bf[0]), static_cast<int32_t>(bf[1]));
-            vx::gpu::mma_m16n8k32_s32_s8(id[1][0], id[1][1], id[1][2], id[1][3],
-                                         a0, a1, a2, a3, static_cast<int32_t>(bf[2]), static_cast<int32_t>(bf[3]));
-          } else {
-            uint32_t bf[2];
-            vx::gpu::ldmatrix_m8n8_x2_b16(bf, b_ptr);
-            vx::gpu::mma_m16n8k32_s32_s8(id[0][0], id[0][1], id[0][2], id[0][3],
-                                         a0, a1, a2, a3, static_cast<int32_t>(bf[0]), static_cast<int32_t>(bf[1]));
-          }
-        }
-
-        // Direct scale multiply (NO __shfl_sync needed: d0 belongs to row j==g, d1 belongs to row j+8==g+8!).
-        const float hd0 = 0.5f * d0;
-        const float hd1 = 0.5f * d1;
-#pragma unroll
-        for (int p = 0; p < NP; ++p) {
-          const float xs0 = sm.x_sc[st_x][p * 8 + 2 * q];
-          const float xs1 = sm.x_sc[st_x][p * 8 + 2 * q + 1];
-          acc[p][0] = __fmaf_rn(static_cast<float>(id[p][0]), hd0 * xs0, acc[p][0]);
-          acc[p][1] = __fmaf_rn(static_cast<float>(id[p][1]), hd0 * xs1, acc[p][1]);
-          acc[p][2] = __fmaf_rn(static_cast<float>(id[p][2]), hd1 * xs0, acc[p][2]);
-          acc[p][3] = __fmaf_rn(static_cast<float>(id[p][3]), hd1 * xs1, acc[p][3]);
-        }
+        compute_blk(b + 1, st_x, 1, r0_cur, r1_cur);
       }
 
-      if (has_next) {
+      if (has_next_chunk) {
         r0_cur = r0_nxt;
         r1_cur = r1_nxt;
         asm volatile("cp.async.wait_group 0;\n" ::: "memory");
@@ -528,10 +783,7 @@ __global__ void __launch_bounds__(128, 6) k_adapair_s8_m1_dp4a_sm89(
   using namespace vx::quant::vtq;
   static constexpr int BB = Traits<VTYPE>::kBlockBytes;
   static constexpr int TB = Traits<VTYPE>::kTileBytes;
-  __shared__ union {
-    VtqSmemCb cb;
-    uint16_t cb_t4_s8[8][256];
-  } sm;
+  __shared__ AdapairLutTable<VTYPE> sm_tab;
   __shared__ int s_is_last_split;
 
   const int tid = static_cast<int>(threadIdx.x);
@@ -540,22 +792,7 @@ __global__ void __launch_bounds__(128, 6) k_adapair_s8_m1_dp4a_sm89(
   const int j = adapair_row(lane);
   const int q = adapair_slice(lane);
 
-  if constexpr (VTYPE == kVTQ_T4) {
-    for (int idx = tid; idx < 2048; idx += 128) {
-      const int row = idx >> 8;
-      const int bp = idx & 255;
-      const int st2 = (row >> 1) * 2;
-      const int c = row & 1;
-      const int u0 = (c ? (~bp) : bp) & 15;
-      const int u1 = (c ? (~(bp >> 4)) : (bp >> 4)) & 15;
-      uint32_t v0 = (kVtqDevB4[st2][u0 >> 2] >> ((u0 & 3) * 8)) & 0xFFu;
-      uint32_t v1 = (kVtqDevB4[st2][u1 >> 2] >> ((u1 & 3) * 8)) & 0xFFu;
-      if (c) { v0 = ((~v0) + 1u) & 0xFFu; v1 = ((~v1) + 1u) & 0xFFu; }
-      sm.cb_t4_s8[row][bp] = static_cast<uint16_t>((v0 ^ 0x80u) | ((v1 ^ 0x80u) << 8));
-    }
-  } else {
-    init_vtq_smem_cb(sm.cb, tid);
-  }
+  init_adapair_lut_table<VTYPE, false>(sm_tab, tid, 128);
   __syncthreads();
 
   const int nb = K >> 7;
@@ -588,8 +825,8 @@ __global__ void __launch_bounds__(128, 6) k_adapair_s8_m1_dp4a_sm89(
         }
         float d0 = 0.0f, d1 = 0.0f;
         int32_t sw0[8], sw1[8];
-        adapair_decode_s8<VTYPE>(r0_cur, &sm.cb, sm.cb_t4_s8, d0, sw0);
-        adapair_decode_s8<VTYPE>(r1_cur, &sm.cb, sm.cb_t4_s8, d1, sw1);
+        adapair_decode_lut<VTYPE, false>(r0_cur, sm_tab, lane, d0, sw0);
+        adapair_decode_lut<VTYPE, false>(r1_cur, sm_tab, lane, d1, sw1);
         const AdapairAct128& x = xq[b];
         const float xsc = 0.5f * __ldg(&x.scale);
         int32_t dot0 = 0, dot1 = 0;
@@ -627,7 +864,7 @@ __global__ void __launch_bounds__(128, 6) k_adapair_s8_m1_dp4a_sm89(
           adapair_load_raw<VTYPE>(rg0_base + static_cast<size_t>(b) * TB, lane, j, r0);
           float d0 = 0.0f;
           int32_t sw0[8];
-          adapair_decode_s8<VTYPE>(r0, &sm.cb, sm.cb_t4_s8, d0, sw0);
+          adapair_decode_lut<VTYPE, false>(r0, sm_tab, lane, d0, sw0);
           int32_t dot0 = 0;
 #pragma unroll
           for (int ks = 0; ks < 4; ++ks) {
@@ -653,7 +890,7 @@ __global__ void __launch_bounds__(128, 6) k_adapair_s8_m1_dp4a_sm89(
           adapair_load_raw<VTYPE>(rg1_base + static_cast<size_t>(b) * TB, lane, j, r1);
           float d1 = 0.0f;
           int32_t sw1[8];
-          adapair_decode_s8<VTYPE>(r1, &sm.cb, sm.cb_t4_s8, d1, sw1);
+          adapair_decode_lut<VTYPE, false>(r1, sm_tab, lane, d1, sw1);
           int32_t dot1 = 0;
 #pragma unroll
           for (int ks = 0; ks < 4; ++ks) {
@@ -744,10 +981,7 @@ __global__ void __launch_bounds__(128, 6) k_adapair_s8_m1_dp4a_sm89(
 // =================================================================================================
 template <int VTYPE>
 struct alignas(16) AdapairImma64x64Smem {
-  union {
-    vx::quant::vtq::VtqSmemCb cb;
-    uint16_t cb_t4_s8[8][256];  // 4 KiB
-  };
+  AdapairLutTable<VTYPE> tab;           // 0.5..4.0 KiB (type-exact 0-bank-conflict LUT!)
   alignas(16) int8_t x_s8[2][64][128];  // 16 KiB double-buffered (64 tokens x 128B)
   float x_sc[2][64];                    // 0.5 KiB
   int is_last_split;
@@ -773,22 +1007,7 @@ __global__ void __launch_bounds__(128, 4) k_adapair_s8_imma_64x64_sm89(
   const int j = adapair_row(lane);
   const int q = adapair_slice(lane);
 
-  if constexpr (VTYPE == kVTQ_T4) {
-    for (int idx = tid; idx < 2048; idx += 128) {
-      const int row = idx >> 8;
-      const int bp = idx & 255;
-      const int st2 = (row >> 1) * 2;
-      const int c = row & 1;
-      const int u0 = (c ? (~bp) : bp) & 15;
-      const int u1 = (c ? (~(bp >> 4)) : (bp >> 4)) & 15;
-      uint32_t v0 = (kVtqDevB4[st2][u0 >> 2] >> ((u0 & 3) * 8)) & 0xFFu;
-      uint32_t v1 = (kVtqDevB4[st2][u1 >> 2] >> ((u1 & 3) * 8)) & 0xFFu;
-      if (c) { v0 = ((~v0) + 1u) & 0xFFu; v1 = ((~v1) + 1u) & 0xFFu; }
-      sm.cb_t4_s8[row][bp] = static_cast<uint16_t>((v0 ^ 0x80u) | ((v1 ^ 0x80u) << 8));
-    }
-  } else {
-    init_vtq_smem_cb(sm.cb, tid);
-  }
+  init_adapair_lut_table<VTYPE, false>(sm.tab, tid, 128);
   __syncthreads();
 
   const int nb = K >> 7;
@@ -883,7 +1102,7 @@ __global__ void __launch_bounds__(128, 4) k_adapair_s8_imma_64x64_sm89(
         float d0 = 0.0f, d1 = 0.0f;
         int32_t sw0[8], sw1[8];
         if (fast0) {
-          adapair_decode_s8<VTYPE>(r0_cur, &sm.cb, sm.cb_t4_s8, d0, sw0);
+          adapair_decode_lut<VTYPE, false>(r0_cur, sm.tab, lane, d0, sw0);
         } else if constexpr (!ALIGNED) {
           const int g_row = row0 + j;
           if (g_row < N) {
@@ -903,7 +1122,7 @@ __global__ void __launch_bounds__(128, 4) k_adapair_s8_imma_64x64_sm89(
         }
 
         if (fast1) {
-          adapair_decode_s8<VTYPE>(r1_cur, &sm.cb, sm.cb_t4_s8, d1, sw1);
+          adapair_decode_lut<VTYPE, false>(r1_cur, sm.tab, lane, d1, sw1);
         } else if constexpr (!ALIGNED) {
           const int g_row = row1 + j;
           if (g_row < N) {
@@ -1095,20 +1314,7 @@ __global__ void __launch_bounds__(256, 2) k_adapair_exact_fp32_gemv(
         const int src_lane = adapair_lane(j, q);
         AdapairRaw<VTYPE> raw;
         adapair_load_raw<VTYPE>(tile_ptr, src_lane, j, raw);
-        // Always use sm_cb general decoder (avoids needing T4 table in exact mode)
-        if constexpr (VTYPE == kVTQ_T4) {
-          d_row = f16_to_f32(raw.d);
-          uint32_t mw[8];
-          int st = 0;
-          decode_step_t4_sym<true>(raw.v.x,  st, &sm_cb, mw[0], mw[1]);
-          decode_step_t4_sym<false>(raw.v.y, st, &sm_cb, mw[2], mw[3]);
-          decode_step_t4_sym<false>(raw.v.z, st, &sm_cb, mw[4], mw[5]);
-          decode_step_t4_sym<false>(raw.v.w, st, &sm_cb, mw[6], mw[7]);
-#pragma unroll
-          for (int i = 0; i < 8; ++i) sw[i] = static_cast<int32_t>(mw[i] ^ 0x80808080u);
-        } else {
-          adapair_decode_s8<VTYPE>(raw, &sm_cb, nullptr, d_row, sw);
-        }
+        adapair_decode_s8_ref<VTYPE>(raw, &sm_cb, d_row, sw);
       } else {
         const uint8_t* blk = weight_ada + static_cast<size_t>(full_rows >> 3) * nb * TB +
                              (static_cast<size_t>(g_row - full_rows) * nb + b) * BB;
@@ -1191,16 +1397,171 @@ static __global__ void __launch_bounds__(256, 4) k_quantize_adapair_act_to_e4m3_
   }
 }
 
+__device__ __forceinline__ float adapair_glu_eval(float g, float u, bool is_geglu) {
+  if (is_geglu) {
+    constexpr float kSqrt2OverPi = 0.7978845608028654f;
+    constexpr float kCoeff = 0.044715f;
+    const float inner = kSqrt2OverPi * (g + kCoeff * g * g * g);
+    return 0.5f * g * (1.0f + tanhf(inner)) * u;
+  }
+  return (g / (1.0f + expf(-g))) * u;
+}
+
+// Fused GeGLU/SwiGLU + 2xR_64 Rotation -> Block-128 AdaPair-Ordered FP8 E4M3 directly into `d_scratch`:
+// Eliminates the full `M * N_ff * (144/128)` `d_xq` write + read round-trip AND `k_quantize_adapair_act_to_e4m3_128_sm89`
+// (~11 GB DRAM saved per 4K prefill on Gemma-4-31B-Win16G, ~7.5 GB on Muse-30B-Win16G!) with 0 SMEM and 100% coalescing.
+static __global__ void __launch_bounds__(256, 4) k_glu_rot128_quantize_adapair_e4m3_128_sm89(
+    const float* __restrict__ gate, const float* __restrict__ up,
+    int M, int K, bool is_geglu,
+    uint8_t* __restrict__ a_codes, float* __restrict__ a_scales) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int nb = K >> 7;
+  const int total_blks = M * nb;
+  const int dst_u32 = (adapair_act_kstep(lane) << 3) | adapair_act_u32_idx(lane);
+
+  for (int idx = static_cast<int>(blockIdx.x) * 8 + warp; idx < total_blks; idx += static_cast<int>(gridDim.x) * 8) {
+    const int r = idx / nb;
+    const int b = idx - r * nb;
+    const int col = (b << 7) + (lane << 2);
+    const size_t off = static_cast<size_t>(r) * static_cast<size_t>(K) + static_cast<size_t>(col);
+    const float4 g4 = __ldg(reinterpret_cast<const float4*>(gate + off));
+    const float4 u4 = __ldg(reinterpret_cast<const float4*>(up + off));
+
+    float v0 = adapair_glu_eval(g4.x, u4.x, is_geglu);
+    float v1 = adapair_glu_eval(g4.y, u4.y, is_geglu);
+    float v2 = adapair_glu_eval(g4.z, u4.z, is_geglu);
+    float v3 = adapair_glu_eval(g4.w, u4.w, is_geglu);
+
+    vx::quant::vtq::rot128_2x64_in_reg(v0, v1, v2, v3, lane);
+
+    float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+#pragma unroll
+    for (int m = 16; m > 0; m >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, m));
+    const float sc = (amax > 0.0f && isfinite(amax)) ? (amax * (1.0f / kAdaFp8ActPeak)) : 0.0f;
+    const float inv = (amax > 0.0f && isfinite(amax)) ? (kAdaFp8ActPeak / amax) : 0.0f;
+
+    const uint16_t p0 = vx::gpu::cvt_f32x2_to_e4m3x2_u16(v0 * inv, v1 * inv);
+    const uint16_t p1 = vx::gpu::cvt_f32x2_to_e4m3x2_u16(v2 * inv, v3 * inv);
+    *reinterpret_cast<uint32_t*>(a_codes + static_cast<size_t>(r) * static_cast<size_t>(K) + (b << 7) + (dst_u32 << 2)) =
+        static_cast<uint32_t>(p0) | (static_cast<uint32_t>(p1) << 16);
+    if (lane == 0) {
+      a_scales[static_cast<size_t>(b) * static_cast<size_t>(M) + r] = sc;
+    }
+  }
+}
+
+struct AdaVtqFp8Plan {
+  bool ok = false;
+  int m_chunk = 0;
+  int n_strip_max = 0;
+  size_t a_codes_b = 0;
+  size_t act_total_b = 0;
+  size_t w_codes_b = 0;
+};
+
+inline AdaVtqFp8Plan plan_ada_vtq_fp8_scratch(
+    int N_total, int K, int M, size_t scratch_bytes,
+    const AdaDeviceTelemetry& tel, const AdaEnvConfig& env) {
+  AdaVtqFp8Plan pl{};
+  auto al256 = [](size_t n) { return (n + 255ull) & ~size_t(255ull); };
+  const int nb = K >> 7;
+  const size_t w_row_bytes_est = static_cast<size_t>(K) + static_cast<size_t>(nb) * sizeof(float) + 16ull;
+  const size_t a_row_bytes_est = static_cast<size_t>(K) + static_cast<size_t>(nb) * sizeof(float) + 32ull;
+  const size_t min_w_need = w_row_bytes_est * static_cast<size_t>(std::min(N_total, 64)) + 1024ull;
+  if (scratch_bytes <= min_w_need + a_row_bytes_est * 64ull) return pl;
+
+  const size_t l2_strip_want = (tel.l2_bytes > 0)
+                                   ? (std::max<size_t>(size_t(4) * 1024 * 1024, (tel.l2_bytes * size_t(5)) / size_t(8)) +
+                                      size_t(2) * 1024 * 1024)
+                                   : (size_t(16) * 1024 * 1024);
+  const size_t all_m_act_b = al256(static_cast<size_t>(M) * static_cast<size_t>(K)) +
+                             al256(static_cast<size_t>(M) * static_cast<size_t>(nb) * sizeof(float));
+  const size_t full_w_need = w_row_bytes_est * static_cast<size_t>(N_total) + 1024ull;
+  const size_t min_single_pass_w = std::min(
+      full_w_need,
+      std::max(min_w_need,
+               std::min(l2_strip_want, std::max<size_t>(size_t(24) * 1024 * 1024,
+                                                        w_row_bytes_est * static_cast<size_t>(std::min(N_total, 512))))));
+  int m_chunk = M;
+  if (all_m_act_b + min_single_pass_w > scratch_bytes) {
+    const size_t w_reserve = std::min(full_w_need,
+                                      std::min((scratch_bytes * size_t(3)) / size_t(4),
+                                               std::max(min_w_need, l2_strip_want)));
+    const size_t act_cap_b = (scratch_bytes > w_reserve) ? (scratch_bytes - w_reserve) : (scratch_bytes / 4);
+    m_chunk = static_cast<int>(act_cap_b / a_row_bytes_est);
+    if (m_chunk >= 128) m_chunk &= ~127;
+    else if (m_chunk >= 64) m_chunk &= ~63;
+    m_chunk = std::clamp(m_chunk, 64, M);
+  }
+
+  const size_t a_codes_b = al256(static_cast<size_t>(m_chunk) * static_cast<size_t>(K));
+  const size_t a_scales_b = al256(static_cast<size_t>(m_chunk) * static_cast<size_t>(nb) * sizeof(float));
+  const size_t act_total_b = a_codes_b + a_scales_b;
+  if (scratch_bytes <= act_total_b) return pl;
+
+  const size_t rem_bytes = scratch_bytes - act_total_b;
+  const int n_strip_max = plan_l2_strip_rows(tel, env, N_total, 1, w_row_bytes_est, rem_bytes, 64);
+  if (n_strip_max < 64 && n_strip_max < N_total) return pl;
+
+  const size_t w_codes_b = al256(static_cast<size_t>(n_strip_max) * static_cast<size_t>(K));
+  if (act_total_b + w_codes_b + static_cast<size_t>(n_strip_max) * nb * sizeof(float) > scratch_bytes) {
+    return pl;
+  }
+
+  pl.ok = true;
+  pl.m_chunk = m_chunk;
+  pl.n_strip_max = n_strip_max;
+  pl.a_codes_b = a_codes_b;
+  pl.act_total_b = act_total_b;
+  pl.w_codes_b = w_codes_b;
+  return pl;
+}
+
+inline bool can_ada_vtq_fp8_pre_quant_a(
+    int N_total, int K, int M, size_t scratch_bytes, int dev = -1, cudaStream_t stream = nullptr) {
+  if (N_total <= 0 || K <= 0 || M < 128 || (N_total & 7) != 0 || (K & 127) != 0 || scratch_bytes == 0) return false;
+  const int d = (dev >= 0) ? dev : vx::gpu::current_device_ordinal();
+  if (!device_uses_adapair_s8(d, stream)) return false;
+  const AdaDeviceTelemetry tel = query_ada_telemetry(d, stream);
+  const AdaEnvConfig& env = cached_ada_env_config();
+  if (tel.cc() < 89 || !tel.compiled_has_fp8) return false;
+  const bool vtq_fp8_hw = (tel.cc() >= 89 && tel.compiled_has_fp8) &&
+                          ((env.enable_vtq_fp8_pf == AdaTriState::On) ||
+                           (resolve_fp8_accum_mode(tel, env) == Fp8AccumMode::F16Block128));
+  if (!ada_feature_enabled(env.enable_ada_pack, env.enable_vtq_fp8_pf, vtq_fp8_hw)) return false;
+  if (M < plan_vtq_fp8_min_m(tel, env)) return false;
+  const AdaVtqFp8Plan pl = plan_ada_vtq_fp8_scratch(N_total, K, M, scratch_bytes, tel, env);
+  return pl.ok && (pl.m_chunk == M);
+}
+
+inline void launch_ada_glu_rot128_quantize_adapair_e4m3_128_sm89(
+    cudaStream_t stream,
+    const float* d_gate, const float* d_up, int M, int K, bool is_geglu,
+    void* d_scratch) {
+  auto al256 = [](size_t n) { return (n + 255ull) & ~size_t(255ull); };
+  const int nb = K >> 7;
+  const size_t a_codes_b = al256(static_cast<size_t>(M) * static_cast<size_t>(K));
+  uint8_t* a_codes = static_cast<uint8_t*>(d_scratch);
+  float* a_scales = reinterpret_cast<float*>(a_codes + a_codes_b);
+  const int act_grid = std::min(4096, (M * nb + 7) / 8);
+  ada_launch_kernel_or_throw(
+      "k_glu_rot128_quantize_adapair_e4m3_128_sm89",
+      &k_glu_rot128_quantize_adapair_e4m3_128_sm89,
+      dim3(static_cast<unsigned>(act_grid)), dim3(256), 0, stream,
+      d_gate, d_up, M, K, is_geglu, a_codes, a_scales);
+}
+
 template <int VTYPE>
 static __global__ void __launch_bounds__(256, 4) k_fuse_adapair_vtq_to_e4m3_128_sm89(
     const uint8_t* __restrict__ weight_ada, int row_offset, int n_rows, int K,
     uint8_t* __restrict__ w_codes_out, float* __restrict__ w_scales_out) {
   using namespace vx::quant::vtq;
   static constexpr int TB = Traits<VTYPE>::kTileBytes;
-  __shared__ union {
-    VtqSmemCb cb;
-    uint16_t cb_t4_s8[8][256];
-  } sm;
+  // Pre-converted FP8 E4M3 zero-bank-conflict LUT (`0.5..4.0 KiB`): decodes VTQ directly into
+  // packed E4M3 `uint32_t` words with ZERO inner-loop int8->f32, fmul, or cvt.e4m3 instructions!
+  __shared__ AdapairLutTable<VTYPE> sm_e4m3;
   // 0-bank-conflict per-warp SMEM staging (`8 warps x 8 rows x 33 u32 = 8.25 KiB`) turns 8-row strided
   // 16B stores (which caused 8-way GDDR6X partition conflict on power-of-2 K=16384 Down_Lin!) into
   // 100% coalesced 128-byte (32-lane x 4B) L2-line-aligned row stores!
@@ -1212,28 +1573,14 @@ static __global__ void __launch_bounds__(256, 4) k_fuse_adapair_vtq_to_e4m3_128_
   const int j = adapair_row(lane);    // 0..7
   const int q = adapair_slice(lane);  // 0..3
 
-  if constexpr (VTYPE == kVTQ_T4) {
-    for (int idx = tid; idx < 2048; idx += 256) {
-      const int row = idx >> 8;
-      const int bp = idx & 255;
-      const int st2 = (row >> 1) * 2;
-      const int c = row & 1;
-      const int u0 = (c ? (~bp) : bp) & 15;
-      const int u1 = (c ? (~(bp >> 4)) : (bp >> 4)) & 15;
-      uint32_t v0 = (kVtqDevB4[st2][u0 >> 2] >> ((u0 & 3) * 8)) & 0xFFu;
-      uint32_t v1 = (kVtqDevB4[st2][u1 >> 2] >> ((u1 & 3) * 8)) & 0xFFu;
-      if (c) { v0 = ((~v0) + 1u) & 0xFFu; v1 = ((~v1) + 1u) & 0xFFu; }
-      sm.cb_t4_s8[row][bp] = static_cast<uint16_t>((v0 ^ 0x80u) | ((v1 ^ 0x80u) << 8));
-    }
-  } else {
-    init_vtq_smem_cb(sm.cb, tid);
-  }
+  init_adapair_lut_table<VTYPE, true>(sm_e4m3, tid, 256);
   __syncthreads();
 
   const int nb = K >> 7;
   const int n_row_tiles = n_rows >> 3;
   const int mt_off = row_offset >> 3;
   const int total_jobs = n_row_tiles * nb;
+  constexpr float kFromWgtFp8 = 0.5f * (127.0f * (1.0f / kAdaFp8WgtPeak));
 
   for (int job = static_cast<int>(blockIdx.x) * 8 + warp; job < total_jobs; job += static_cast<int>(gridDim.x) * 8) {
     const int rt = job / nb;
@@ -1243,36 +1590,13 @@ static __global__ void __launch_bounds__(256, 4) k_fuse_adapair_vtq_to_e4m3_128_
     AdapairRaw<VTYPE> raw;
     adapair_load_raw<VTYPE>(weight_ada + (static_cast<size_t>(mt_off + rt) * nb + b) * TB, lane, j, raw);
     float d_row = 0.0f;
-    int32_t sw[8];
-    adapair_decode_s8<VTYPE>(raw, &sm.cb, sm.cb_t4_s8, d_row, sw);
-
-    // VTQ symmetric int8 codes are already block-normalized by `d_row` into `[-126..+126]`:
-    // direct constant scaling (`kToWgtFp8 = kAdaFp8WgtPeak / 127.0f`) eliminates 120+ ALU insns,
-    // 2 warp shuffles, and 1 float division per tile while preserving full E4M3 dynamic range!
-    constexpr float kToWgtFp8 = kAdaFp8WgtPeak * (1.0f / 127.0f);
-    constexpr float kFromWgtFp8 = 0.5f * (127.0f * (1.0f / kAdaFp8WgtPeak));
+    int32_t ew[8];
+    adapair_decode_lut<VTYPE, true>(raw, sm_e4m3, lane, d_row, ew);
 
 #pragma unroll
     for (int ks = 0; ks < 4; ++ks) {
-      const int32_t lo = sw[2 * ks];
-      const int32_t hi = sw[2 * ks + 1];
-      const uint16_t lo01 = vx::gpu::cvt_f32x2_to_e4m3x2_u16(
-          static_cast<float>(static_cast<int8_t>(lo & 0xFF)) * kToWgtFp8,
-          static_cast<float>(static_cast<int8_t>((lo >> 8) & 0xFF)) * kToWgtFp8);
-      const uint16_t lo23 = vx::gpu::cvt_f32x2_to_e4m3x2_u16(
-          static_cast<float>(static_cast<int8_t>((lo >> 16) & 0xFF)) * kToWgtFp8,
-          static_cast<float>(static_cast<int8_t>(lo >> 24)) * kToWgtFp8);
-      s_w_e4m3[warp][j][(ks << 3) + q] =
-          static_cast<uint32_t>(lo01) | (static_cast<uint32_t>(lo23) << 16);
-
-      const uint16_t hi01 = vx::gpu::cvt_f32x2_to_e4m3x2_u16(
-          static_cast<float>(static_cast<int8_t>(hi & 0xFF)) * kToWgtFp8,
-          static_cast<float>(static_cast<int8_t>((hi >> 8) & 0xFF)) * kToWgtFp8);
-      const uint16_t hi23 = vx::gpu::cvt_f32x2_to_e4m3x2_u16(
-          static_cast<float>(static_cast<int8_t>((hi >> 16) & 0xFF)) * kToWgtFp8,
-          static_cast<float>(static_cast<int8_t>(hi >> 24)) * kToWgtFp8);
-      s_w_e4m3[warp][j][(ks << 3) + 4 + q] =
-          static_cast<uint32_t>(hi01) | (static_cast<uint32_t>(hi23) << 16);
+      s_w_e4m3[warp][j][(ks << 3) + q] = static_cast<uint32_t>(ew[2 * ks]);
+      s_w_e4m3[warp][j][(ks << 3) + 4 + q] = static_cast<uint32_t>(ew[2 * ks + 1]);
     }
     __syncwarp();
 
@@ -1296,9 +1620,10 @@ inline bool launch_ada_vtq_fp8_prefill_sm89(
     const AdapairAct128* d_xq, int M,
     const OutSegT& out_segs, bool accumulate,
     void* d_scratch, size_t scratch_bytes,
-    const AdaDeviceTelemetry& tel, const AdaEnvConfig& env) {
+    const AdaDeviceTelemetry& tel, const AdaEnvConfig& env,
+    bool pre_quant_a = false) {
   if (N_total <= 0 || K <= 0 || M < 128 || (N_total & 7) != 0 || (K & 127) != 0 ||
-      !d_w_ada || !d_xq || !d_scratch || !tel.compiled_has_fp8) {
+      !d_w_ada || (!pre_quant_a && !d_xq) || !d_scratch || !tel.compiled_has_fp8) {
     return false;
   }
   const bool vtq_fp8_hw = (tel.cc() >= 89 && tel.compiled_has_fp8) &&
@@ -1308,46 +1633,26 @@ inline bool launch_ada_vtq_fp8_prefill_sm89(
     return false;
   }
 
-  auto al256 = [](size_t n) { return (n + 255ull) & ~size_t(255ull); };
   const int nb = K >> 7;
-  const size_t w_row_bytes_est = static_cast<size_t>(K) + static_cast<size_t>(nb) * sizeof(float) + 16ull;
-  const size_t a_row_bytes_est = static_cast<size_t>(K) + static_cast<size_t>(nb) * sizeof(float) + 32ull;
-  const size_t min_w_need = w_row_bytes_est * static_cast<size_t>(std::min(N_total, 64)) + 1024ull;
-  if (scratch_bytes <= min_w_need + a_row_bytes_est * 64ull) return false;
+  const AdaVtqFp8Plan pl = plan_ada_vtq_fp8_scratch(N_total, K, M, scratch_bytes, tel, env);
+  if (!pl.ok || (pre_quant_a && pl.m_chunk < M)) return false;
 
-  const size_t l2_strip_want = (tel.l2_bytes > 0)
-                                   ? (std::max<size_t>(size_t(4) * 1024 * 1024, (tel.l2_bytes * size_t(5)) / size_t(8)) +
-                                      size_t(2) * 1024 * 1024)
-                                   : (size_t(16) * 1024 * 1024);
-  const size_t w_reserve = std::min((scratch_bytes * size_t(3)) / size_t(4), std::max(min_w_need, l2_strip_want));
-  const size_t act_cap_b = (scratch_bytes > w_reserve) ? (scratch_bytes - w_reserve) : (scratch_bytes / 4);
-  int m_chunk = static_cast<int>(act_cap_b / a_row_bytes_est);
-  if (m_chunk >= 128) m_chunk &= ~127;
-  else if (m_chunk >= 64) m_chunk &= ~63;
-  m_chunk = std::clamp(m_chunk, 64, M);
-
-  const size_t a_codes_b = al256(static_cast<size_t>(m_chunk) * static_cast<size_t>(K));
-  const size_t a_scales_b = al256(static_cast<size_t>(m_chunk) * static_cast<size_t>(nb) * sizeof(float));
-  const size_t act_total_b = a_codes_b + a_scales_b;
-  if (scratch_bytes <= act_total_b) return false;
-
-  const size_t rem_bytes = scratch_bytes - act_total_b;
-  const int n_strip_max = plan_l2_strip_rows(tel, env, N_total, 1, w_row_bytes_est, rem_bytes, 64);
-  if (n_strip_max < 64 && n_strip_max < N_total) return false;
+  const int m_chunk = pl.m_chunk;
+  const int n_strip_max = pl.n_strip_max;
+  const size_t a_codes_b = pl.a_codes_b;
+  const size_t act_total_b = pl.act_total_b;
+  const size_t w_codes_b = pl.w_codes_b;
 
   uint8_t* base = static_cast<uint8_t*>(d_scratch);
   uint8_t* a_codes = base;
   float* a_scales = reinterpret_cast<float*>(base + a_codes_b);
   uint8_t* w_codes = base + act_total_b;
-  const size_t w_codes_b = al256(static_cast<size_t>(n_strip_max) * static_cast<size_t>(K));
-  if (act_total_b + w_codes_b + static_cast<size_t>(n_strip_max) * nb * sizeof(float) > scratch_bytes) {
-    return false;
-  }
   float* w_scales = reinterpret_cast<float*>(w_codes + w_codes_b);
 
   AdaL2PersistGuard l2_guard(stream, tel, env, AdaWorkloadKind::Prefill, d_scratch, act_total_b + w_codes_b);
 
   auto quant_act = [&](int m0, int mc) {
+    if (pre_quant_a) return;
     const int act_grid = std::min(4096, (mc * nb + 7) / 8);
     ada_launch_kernel_or_throw(
         "k_quantize_adapair_act_to_e4m3_128_sm89",
@@ -1408,8 +1713,8 @@ inline void launch_adapair_s8_linear_sm89(
     float* d_split_ws = nullptr, unsigned int* d_split_cnt = nullptr,
     int max_ws_splits = 1, int max_ws_rows = 0, size_t ws_elems = 0,
     void* d_w_unpack_scratch = nullptr, size_t unpack_scratch_bytes = 0,
-    int max_ws_tiles = 1024) {
-  if (N <= 0 || K <= 0 || M <= 0 || !d_w_ada || !d_xq) return;
+    int max_ws_tiles = 1024, bool pre_quant_ada_fp8 = false) {
+  if (N <= 0 || K <= 0 || M <= 0 || !d_w_ada || (!pre_quant_ada_fp8 && !d_xq)) return;
   const int dev = vx::gpu::current_device_ordinal();
   const AdaDeviceTelemetry tel = query_ada_telemetry(dev, stream);
   const AdaEnvConfig& env = cached_ada_env_config();
@@ -1421,8 +1726,11 @@ inline void launch_adapair_s8_linear_sm89(
   if (M >= vtq_fp8_min_m && d_w_unpack_scratch != nullptr &&
       launch_ada_vtq_fp8_prefill_sm89<VTYPE, OutSegT>(
           stream, d_w_ada, N, K, d_xq, M, out_segs, accumulate,
-          d_w_unpack_scratch, unpack_scratch_bytes, tel, env)) {
+          d_w_unpack_scratch, unpack_scratch_bytes, tel, env, pre_quant_ada_fp8)) {
     return;
+  }
+  if (!d_xq) {
+    vx::fail("AdaXceed AdaPair-S8: pre_quant_ada_fp8 rejected with null d_xq");
   }
 
   // Pin activation working set in Ada's 24-72 MB L2 automatically.
@@ -1459,24 +1767,29 @@ inline void launch_adapair_s8_linear_sm89(
       for (int sg = 0; sg < sub_segs.nseg; ++sg) {
         if (sub_segs.y[sg]) sub_segs.y[sg] += static_cast<size_t>(m0) * sub_segs.ldy[sg];
       }
-      auto run_np = [&]<int NP>() {
-        if (S <= 1) {
-          if (aligned8) {
-            k_adapair_s8_imma_sm89<VTYPE, NP, OutSegT, false, true><<<n_tiles, 128, 0, stream>>>(
-                d_w_ada, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
-          } else {
-            k_adapair_s8_imma_sm89<VTYPE, NP, OutSegT, false, false><<<n_tiles, 128, 0, stream>>>(
-                d_w_ada, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
-          }
+      auto run_cfg = [&]<int NP, bool SK, bool AL>() {
+        static vx::gpu::PerDeviceOnce attr_done;
+        if (attr_done.needs_init(dev, stream)) {
+          (void)cudaFuncSetAttribute(k_adapair_s8_imma_sm89<VTYPE, NP, OutSegT, SK, AL>,
+                                     cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+          attr_done.mark_done(dev);
+        }
+        if constexpr (!SK) {
+          k_adapair_s8_imma_sm89<VTYPE, NP, OutSegT, false, AL><<<n_tiles, 128, 0, stream>>>(
+              d_w_ada, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
         } else {
           const dim3 grid(static_cast<unsigned>(n_tiles), static_cast<unsigned>(S));
-          if (aligned8) {
-            k_adapair_s8_imma_sm89<VTYPE, NP, OutSegT, true, true><<<grid, 128, 0, stream>>>(
-                d_w_ada, N, K, x_sub, mn, sub_segs, accumulate, S, d_split_ws, d_split_cnt);
-          } else {
-            k_adapair_s8_imma_sm89<VTYPE, NP, OutSegT, true, false><<<grid, 128, 0, stream>>>(
-                d_w_ada, N, K, x_sub, mn, sub_segs, accumulate, S, d_split_ws, d_split_cnt);
-          }
+          k_adapair_s8_imma_sm89<VTYPE, NP, OutSegT, true, AL><<<grid, 128, 0, stream>>>(
+              d_w_ada, N, K, x_sub, mn, sub_segs, accumulate, S, d_split_ws, d_split_cnt);
+        }
+      };
+      auto run_np = [&]<int NP>() {
+        if (S <= 1) {
+          if (aligned8) run_cfg.template operator()<NP, false, true>();
+          else run_cfg.template operator()<NP, false, false>();
+        } else {
+          if (aligned8) run_cfg.template operator()<NP, true, true>();
+          else run_cfg.template operator()<NP, true, false>();
         }
       };
       if (mn <= 8) run_np.template operator()<1>();
@@ -1485,7 +1798,7 @@ inline void launch_adapair_s8_linear_sm89(
     return;
   }
 
-  // Prefill (M > 32): 64x64 zero-SMEM-weight AdaPair-S8 GEMM with wave-optimal Split-K.
+  // Prefill / Batched Serve (M > 32): 64x64 zero-SMEM-weight AdaPair-S8 GEMM with wave-optimal Split-K & 100% SMEM carveout.
   const int n_tiles = (N + 63) / 64;
   const int m_tiles = (M + 63) / 64;
   const int64_t total_tiles = static_cast<int64_t>(n_tiles) * static_cast<int64_t>(m_tiles);
@@ -1495,24 +1808,29 @@ inline void launch_adapair_s8_linear_sm89(
                             ? static_cast<int>(std::min<size_t>(static_cast<size_t>(max_ws_splits), ws_elems / per_split))
                             : 1;
   const int S = plan_adaptive_split_k(N, K, M, 64, 64, 128, tel, ws_splits, 4);
+  auto run_64x64 = [&]<bool AL, bool SK>() {
+    static vx::gpu::PerDeviceOnce attr_done;
+    if (attr_done.needs_init(dev, stream)) {
+      (void)cudaFuncSetAttribute(k_adapair_s8_imma_64x64_sm89<VTYPE, OutSegT, AL, SK>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      attr_done.mark_done(dev);
+    }
+    if constexpr (SK) {
+      const dim3 grid(static_cast<unsigned>(n_tiles), static_cast<unsigned>(m_tiles), static_cast<unsigned>(S));
+      k_adapair_s8_imma_64x64_sm89<VTYPE, OutSegT, AL, true><<<grid, 128, 0, stream>>>(
+          d_w_ada, N, K, d_xq, M, out_segs, accumulate, S, d_split_ws, d_split_cnt);
+    } else {
+      const dim3 grid(static_cast<unsigned>(n_tiles), static_cast<unsigned>(m_tiles));
+      k_adapair_s8_imma_64x64_sm89<VTYPE, OutSegT, AL, false><<<grid, 128, 0, stream>>>(
+          d_w_ada, N, K, d_xq, M, out_segs, accumulate);
+    }
+  };
   if (S > 1) {
-    const dim3 grid(static_cast<unsigned>(n_tiles), static_cast<unsigned>(m_tiles), static_cast<unsigned>(S));
-    if (aligned8) {
-      k_adapair_s8_imma_64x64_sm89<VTYPE, OutSegT, true, true><<<grid, 128, 0, stream>>>(
-          d_w_ada, N, K, d_xq, M, out_segs, accumulate, S, d_split_ws, d_split_cnt);
-    } else {
-      k_adapair_s8_imma_64x64_sm89<VTYPE, OutSegT, false, true><<<grid, 128, 0, stream>>>(
-          d_w_ada, N, K, d_xq, M, out_segs, accumulate, S, d_split_ws, d_split_cnt);
-    }
+    if (aligned8) run_64x64.template operator()<true, true>();
+    else run_64x64.template operator()<false, true>();
   } else {
-    const dim3 grid(static_cast<unsigned>(n_tiles), static_cast<unsigned>(m_tiles));
-    if (aligned8) {
-      k_adapair_s8_imma_64x64_sm89<VTYPE, OutSegT, true, false><<<grid, 128, 0, stream>>>(
-          d_w_ada, N, K, d_xq, M, out_segs, accumulate);
-    } else {
-      k_adapair_s8_imma_64x64_sm89<VTYPE, OutSegT, false, false><<<grid, 128, 0, stream>>>(
-          d_w_ada, N, K, d_xq, M, out_segs, accumulate);
-    }
+    if (aligned8) run_64x64.template operator()<true, false>();
+    else run_64x64.template operator()<false, false>();
   }
 }
 

@@ -71,7 +71,8 @@ void launch_m5_fitq1_moe_rot_a8(const float* h_in, const Fitq1ExpertDesc* dn_des
                                 bool apply_relu2, float clamp_c,
                                 int8_t* x_i8_out, float* x_scale_out, int32_t* x_sum_out,
                                 float* f32_tmp, cudaStream_t s, const int32_t* d_counts = nullptr,
-                                int known_rot_in = 0);
+                                int known_rot_in = 0,
+                                const Fitq1ExpertDesc* up_descs_invrot = nullptr);
 
 void launch_m5_fitq1_moe_rot_f32(const float* h_in, const Fitq1ExpertDesc* dn_descs,
                                  const int32_t* starts, int ng_max, int cells_max, int K,
@@ -132,15 +133,26 @@ bool launch_m5_fitq1_plain8_lm_argmax(const uint8_t* u8_w, const uint16_t* s_row
                                       int R, int V_local, int v0, int K, bool exact_mode,
                                       float* blk_val_scratch, int32_t* blk_idx_scratch,
                                       float* max_val_out, int32_t* argmax_out, cudaStream_t s,
-                                      const uint32_t* mask_words = nullptr, int mask_stride_words = 0);
+                                      const uint32_t* mask_words = nullptr, int mask_stride_words = 0,
+                                      float* blk_lse_scratch = nullptr, float* sum_exp_out = nullptr);
 
-// ---- Draft-Only Compact Group-32 Q4 Shortlist LM Head (MTP drafting only; target verify stays full Plain8!) ----
+// ---- Draft-Only Compact Group-32 Q4 Shortlist LM Head (MTP drafting only; target verify stays full!) ----
 
 // Quantizes `V_draft` rows of `u8_w` (indexed by `d_ids[i] - v0`) into group-32 symmetric 4-bit nibbles + FP16 scales.
 // Entries with `d_ids[i] < 0` are skipped (unused dynamic tail slots).
 void launch_m5_fitq1_build_q4_draft_lm(const uint8_t* u8_w, const uint16_t* s_row,
                                        const int32_t* d_ids, int V_draft, int v0, int K,
                                        uint8_t* q4_out, uint16_t* sblk_out, cudaStream_t s);
+
+// Quantizes `V_draft` rows of GGML `Q8_0` LM head (34 B per 32 elems, indexed by `d_ids[i] - v0`)
+// into the exact same group-32 symmetric 4-bit format (`q4_out` + `sblk_out`) for MTP Q4 draft speedup!
+void launch_m5_q8_0_build_q4_draft_lm(const uint8_t* q8_w,
+                                      const int32_t* d_ids, int V_draft, int v0, int K,
+                                      uint8_t* q4_out, uint16_t* sblk_out, cudaStream_t s);
+
+// Direct row-wise symmetric FP32 -> INT8 activation quantizer (rot_in == 1, arbitrary K) for Q8_0-backed Q4 draft LM.
+void launch_m5_q4_draft_quant_x(const float* x, int R, int K,
+                                int8_t* x_i8_out, float* x_scale_out, cudaStream_t s);
 
 // Fused Q4 Draft LM Head + 2-stage Masked Argmax (outputs global token IDs from `d_ids`; skips `d_ids[i] < 0`).
 // Handles V_draft == 0 cleanly (emits -FLT_MAX / -1 on ranks without shortlist rows).
@@ -149,7 +161,8 @@ bool launch_m5_fitq1_q4_draft_lm_argmax(const uint8_t* q4_w, const uint16_t* s_b
                                         int R, int V_draft, int K,
                                         float* blk_val_scratch, int32_t* blk_idx_scratch,
                                         float* max_val_out, int32_t* argmax_out, cudaStream_t s,
-                                        const uint32_t* mask_words = nullptr, int mask_stride_words = 0);
+                                        const uint32_t* mask_words = nullptr, int mask_stride_words = 0,
+                                        float* blk_lse_scratch = nullptr, float* sum_exp_out = nullptr);
 
 // Q4 Draft LM Head mapped logits [R, V_draft] for GPU Top-K sampling / grammar-guided drafting (emits -INF for d_ids[i] < 0).
 bool launch_m5_fitq1_q4_draft_lm_logits(const uint8_t* q4_w, const uint16_t* s_blk, const int32_t* d_ids,
@@ -172,16 +185,23 @@ void launch_m5_fitq1_router_topk_bucket_resident(
     int32_t* d_counts, float* d_ar_buf_zero, cudaStream_t s);
 
 // Grouped MoE Up: h_out [cell, M] = R_out^-1(W~_up[g] * z_in_rot[cell_row[cell]])
+// When `skip_inv_rot` is true on decode_fast (dp4a_ks4), leaves raw y~ in `h_out` so
+// `launch_m5_fitq1_moe_rot_a8(..., up_descs_invrot)` fuses R_out^-1 + ReLU^2 + R_in + A8 in 1 pass.
 void launch_m5_fitq1_moe_up(int ng_max, int cells_max, int K, int M,
                             bool exact_mode, bool det_mode, bool decode_fast,
                             const Fitq1ExpertDesc* d_up_descs, const int32_t* d_starts,
                             const int32_t* d_cell_row,
                             const int8_t* z_i8, const float* z_scale, const int32_t* z_sum,
                             const float* z_rot_f32,
-                            float* h_out, cudaStream_t s, const int32_t* d_counts = nullptr);
+                            float* h_out, cudaStream_t s, const int32_t* d_counts = nullptr,
+                            int est_cells_per_exp = 0, bool skip_inv_rot = false,
+                            const Fitq1ExpertDesc* h_up_descs = nullptr,
+                            const int32_t* h_starts = nullptr);
 
 // Grouped MoE Down: z_out += cell_w[cell] * R_out^-1(W~_dn[g] * h_rot[cell])
 // `cell_tmp` must hold at least `cells_max * M` floats (used for intermediate y~ before R_out^-1 + weighted scatter).
+// When `R_reduce > 0` and `!atomic_out`, fuses R_out^-1 + cell_w + deterministic row reduction straight into `z_out`
+// and sets `*fused_reduced_out = true` (eliminating `d_exp_cell_out` traffic and `launch_m5_moe_reduce_cells`).
 void launch_m5_fitq1_moe_down(int ng_max, int cells_max, int K, int M,
                               bool exact_mode, bool det_mode, bool atomic_out, bool decode_fast,
                               const Fitq1ExpertDesc* d_dn_descs, const int32_t* d_starts,
@@ -189,9 +209,16 @@ void launch_m5_fitq1_moe_down(int ng_max, int cells_max, int K, int M,
                               const int8_t* h_i8, const float* h_scale, const int32_t* h_sum,
                               const float* h_rot_f32,
                               float* cell_tmp, float* z_out, cudaStream_t s,
-                              const int32_t* d_counts = nullptr);
+                              const int32_t* d_counts = nullptr,
+                              int est_cells_per_exp = 0, int R_reduce = 0,
+                              bool* fused_reduced_out = nullptr,
+                              const Fitq1ExpertDesc* h_dn_descs = nullptr,
+                              const int32_t* h_starts = nullptr);
 
 // Synthetic Ampere GPU verification for all FITQ 1.0 kernels (returns 0 on pass).
 int run_fitq1_synthetic_kcheck(int dev);
+
+// Pre-allocate & zero per-(device, stream) bit-exact int32 Grid-Z Split-K scratch BEFORE CUDA Graph capture.
+void prewarm_splitk_scratch(cudaStream_t s);
 
 }  // namespace vx::mistral5::fitq1

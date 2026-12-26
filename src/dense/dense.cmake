@@ -10,6 +10,7 @@ add_library(vxdense_host STATIC
   src/dense/engine/kv_page_pool.cpp
   src/dense/tokenizer/tokenizer.cpp
   src/dense/model/dense_model.cpp
+  src/dense/model/engram_adapter.cpp
   src/dense/model/lora.cpp
   src/dense/lora/lora_adapter.cpp
   src/dense/plan/dense_planner.cpp
@@ -82,7 +83,7 @@ if(VX_CUDA)
     )
   endif()
   target_link_libraries(vxdense_cuda PUBLIC vxdense_host CUDA::cudart_static)
-  target_link_libraries(vxdense_host PUBLIC CUDA::cudart_static)
+  target_link_libraries(vxdense_host PUBLIC vxdense_cuda CUDA::cudart_static)
   if(TARGET vxserve)
     target_link_libraries(vxdense_cuda PUBLIC vxserve)
   endif()

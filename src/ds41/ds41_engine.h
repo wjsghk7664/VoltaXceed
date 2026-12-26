@@ -363,16 +363,20 @@ struct SpecTree {
   int8_t parent[Config::kMaxSpecWindow] = {};
   int8_t depth[Config::kMaxSpecWindow] = {};
   uint16_t anc_mask[Config::kMaxSpecWindow] = {};
+  float log_prob[Config::kMaxSpecWindow] = {};
+  bool has_log_prob = false;
   bool is_tree = false;
 
   void init_linear(const int32_t* ids, int n) {
     M = (n > Config::kMaxSpecWindow) ? Config::kMaxSpecWindow : ((n < 1) ? 1 : n);
     is_tree = false;
+    has_log_prob = false;
     for (int i = 0; i < M; ++i) {
       tok[i] = ids[i];
       parent[i] = static_cast<int8_t>(i - 1);
       depth[i] = static_cast<int8_t>(i);
       anc_mask[i] = static_cast<uint16_t>((1u << (i + 1)) - 1u);
+      log_prob[i] = 0.0f;
     }
   }
 
@@ -637,6 +641,7 @@ class DsparkEngine {
   bool has_raw_mmap_cold_refs() const;
   void collect_raw_cold_ptrs(std::unordered_set<const uint8_t*>* out) const;
   void set_default_tree_max_m(int m) { default_tree_max_m_ = std::clamp(m, 4, Config::kMaxSpecWindow); }
+  void set_default_tree_min_m(int m) { default_tree_min_m_ = std::clamp(m, 1, Config::kMaxSpecWindow); }
   void set_use_ll128(bool en) {
     use_ll128_ = en;
     if (en) collective_mode_ = Ds41CollectiveMode::Ll128Bf16;
@@ -783,6 +788,7 @@ class DsparkEngine {
   uint32_t top2_ll8_flag_ = 0;
   uint32_t top4z_ll8_flag_ = 0;
   int default_tree_max_m_ = 12;
+  int default_tree_min_m_ = 3;
   bool use_ll128_ = false;
   bool strict_lossless_ = false;
   Ds41CollectiveMode collective_mode_ = Ds41CollectiveMode::Ll16;
@@ -1189,11 +1195,13 @@ class Ds41StagePipeline {
     __half* d_sub_local[2] = {nullptr, nullptr};
     float* d_y_accum_buf[2] = {nullptr, nullptr};
     uint2* d_ll8_buf = nullptr;  // Track 8 LL8 NVLink Direct-PUSH ring [kLl8Slots, 4, kMaxSpecWindow, kDim]
+    bool d_ll8_is_host = false;
     cudaEvent_t attn_ready_ev[2] = {nullptr, nullptr};
     cudaEvent_t attn_ar_done_ev[2] = {nullptr, nullptr};
     cudaEvent_t ffn_ready_ev[2] = {nullptr, nullptr};
     cudaEvent_t ffn_ar_done_ev[2] = {nullptr, nullptr};
     float* y_cold_pin_tp = nullptr;
+    float* d_y_cold_mapped_tp = nullptr;
     float* y_cold_dev_tp[2] = {nullptr, nullptr};
     cudaEvent_t y_cold_h2d_ev = nullptr;
     bool y_cold_h2d_pending = false;
@@ -1454,6 +1462,9 @@ class Ds41StagePipeline {
     bool p2p_from_sup_rank = false;
     cudaEvent_t p2p_sup_read_ev = nullptr;
     bool p2p_sup_read_pending = false;
+    float* d_aux_sup_recv = nullptr;
+    int aux_sup_recv_elems = 0;
+    int aux_sup_recv_dev = -1;
     cudaEvent_t preload_done_ev = nullptr;  // P1-2: Tracks Phase-1 P2P X-slice DMA independently of active_this_layer
     bool preload_dma_pending = false;
     bool preload_ev_recorded = false;
@@ -1662,6 +1673,7 @@ class Ds41StagePipeline {
   std::vector<uint8_t> layer_has_local_aux_;   // [n_layers]
   std::vector<uint8_t> layer_has_remote_aux_;  // [n_layers]
   bool pre_tpep_enabled_ = false;
+  bool pre_p2p_direct_ = false;
   bool tpep_enabled_ = false;
   bool term_is_tpep4_ = false;
   static constexpr int kLl8Slots = 4;
@@ -1669,6 +1681,7 @@ class Ds41StagePipeline {
   bool ll8_enabled_ = false;
   bool ll16_enabled_ = true;
   bool ll128_enabled_ = false;
+  bool lamport_enabled_ = false;
   bool pre_ll16_enabled_ = false;
   Ds41CollectiveMode collective_mode_ = Ds41CollectiveMode::Ll16;
   bool cuda_graph_enabled_ = true;
@@ -1682,6 +1695,15 @@ class Ds41StagePipeline {
   Ds41CollLaunchGate* h_pre_coll_gate_ = nullptr;
   uint64_t* d_pre_coll_gate_[2] = {nullptr, nullptr};
   uint32_t pre_coll_gate_gen_ = 0u;
+  void* h_pre_ll8_host_[2] = {nullptr, nullptr};
+  __half* h_pre_ar_f16_[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
+  __half* d_pre_ar_f16_[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
+  float* h_pre_ar_f32_[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
+  float* d_pre_ar_f32_[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
+  float* h_pre_ar_f32_sup_[2] = {nullptr, nullptr};
+  float* d_pre_ar_f32_sup_[2] = {nullptr, nullptr};
+  int pre_ar_f32_sup_cap_ = 0;
+  bool ensure_pre_ar_f32_sup(int need_rows, std::string* err);
   bool coll_launch_aborted_ = false;
   bool pipeline_poisoned_ = false;
   uint32_t ll8_flag_ = 0;

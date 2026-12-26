@@ -135,7 +135,7 @@ inline bool tc2_dispatch_use_v3(int type, const GemvArgs& a, int R) {
     const int b = R <= 2 ? 0 : R <= 4 ? 1 : 2;
     return st.win[sc][b] == 2 && tc2v3::tc2_supported(type, a, R);
   }
-  return vx::arch::tc2_static_use_v3(R, a.ncols, a.total_rows, tc2_out_r2_on()) &&
+  return vx::arch::tc2_static_use_v3(R, a.ncols, a.total_rows, tc2_out_r2_on(), st.cc_major, st.cc_minor) &&
          tc2_dispatch_winner(type, a.ncols, a.total_rows, R) &&
          tc2v3::tc2_supported(type, a, R);
 }
@@ -157,10 +157,10 @@ inline int tc2_dispatch_variant(int type, const GemvArgs& one, int R) {
 #endif
     return 0;
   }
-#if defined(CX_ARCH_PACK_AMPERE) && !defined(CX_ARCH_PACK_VOLTA)
+#if (defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_TURING)) && !defined(CX_ARCH_PACK_VOLTA)
   return 0;
 #else
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_TURING)
   if (st.cc_major != 7 || st.cc_minor != 0) return 0;
 #endif
   if (type != T_Q6_K) return 0;
@@ -767,16 +767,16 @@ void tc2_maybe_autotune(cudaStream_t st, Registry* reg, const CardKey* card, uin
           }
         };
 
-#if !defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_VOLTA)
+#if (!defined(CX_ARCH_PACK_AMPERE) && !defined(CX_ARCH_PACK_TURING)) || defined(CX_ARCH_PACK_VOLTA)
         if (
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_TURING)
             cc == 70 &&
 #endif
             fmt == T_Q6_K && tc2_supported(T_Q6_K, vK, vM) && tc2_np_fits(vK, vM, Tc2<T_Q6_K>::QK, T > 4 ? 2 : 1)) {
           check_cand(1, [&] { launch_tc2_ep(T_Q6_K, va, T, EpStore{}, st); });
         }
         if (
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_TURING)
             cc == 70 &&
 #endif
             fmt == T_Q6_K && T <= 4 && tc2v3::tc2_supported(T_Q6_K, va, T)) {
@@ -814,9 +814,9 @@ void tc2_maybe_autotune(cudaStream_t st, Registry* reg, const CardKey* card, uin
         launch_gemv2_ep(fmt, a, T, EpStore{}, st);
         cands[b][n_cands[b]++].code = 0;
 
-#if !defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_VOLTA)
+#if (!defined(CX_ARCH_PACK_AMPERE) && !defined(CX_ARCH_PACK_TURING)) || defined(CX_ARCH_PACK_VOLTA)
         if (
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_TURING)
             cc == 70 &&
 #endif
             valid_code[b][1] && fmt == T_Q6_K && tc2_supported(T_Q6_K, K, M) && tc2_np_fits(K, M, Tc2<T_Q6_K>::QK, T > 4 ? 2 : 1)) {
@@ -824,7 +824,7 @@ void tc2_maybe_autotune(cudaStream_t st, Registry* reg, const CardKey* card, uin
           cands[b][n_cands[b]++].code = 1;
         }
         if (
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_TURING)
             cc == 70 &&
 #endif
             valid_code[b][2] && fmt == T_Q6_K && T <= 4 && tc2v3::tc2_supported(T_Q6_K, a, T)) {
@@ -959,7 +959,7 @@ void tc2_maybe_autotune(cudaStream_t st, Registry* reg, const CardKey* card, uin
 inline bool tc2_fuse_segs_enabled() {
   static const bool on = [] {
     const char* e = std::getenv("VX_TC2_FUSE_SEGS");
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_TURING)
     return !(e && e[0] == '0');
 #else
     return e && *e && std::atoi(e) != 0;

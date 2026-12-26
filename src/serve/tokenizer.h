@@ -110,7 +110,7 @@ size_t utf8_complete_prefix(std::string_view s);
 
 // Built-in fallback chat template for models whose GGUF metadata omits `tokenizer.chat_template`.
 std::unique_ptr<ChatTemplate> make_fallback_chat_template(
-    const Tokenizer& tok, bool is_mistral5 = false, bool is_gemma4 = false);
+    const Tokenizer& tok, bool is_mistral5 = false, bool is_gemma4 = false, bool is_hy4 = false);
 
 struct CliPromptSeq {
   std::string name;
@@ -125,6 +125,6 @@ struct CliPromptSeq {
 //         (string prompts are rendered via the GGUF chat template unless `raw=true`, then tokenized via `mf`).
 std::vector<CliPromptSeq> load_cli_prompt_file(
     const std::string& path, const gguf::ModelFiles* mf = nullptr, bool raw = false, bool think = false,
-    int32_t max_vocab = 0, bool is_mistral5 = false, bool is_gemma4 = false);
+    int32_t max_vocab = 0, bool is_mistral5 = false, bool is_gemma4 = false, bool is_hy4 = false);
 
 }  // namespace vx::serve

@@ -1837,6 +1837,12 @@ struct GgufTpState {
     bool has_ffn_lora() const {
       return !lora_ffn_gate.empty() || !lora_ffn_up.empty() || !lora_ffn_down.empty();
     }
+
+    // Post-hoc Conditional Memory Engram Adapter (replicated per rank, 0 NVLink comm):
+    bool has_engram_adapter = false;
+    __half* d_engram_wproj_f16 = nullptr;
+    float* d_engram_wm = nullptr;
+    float* d_engram_wu = nullptr;
   };
 
   struct RankState {
@@ -1922,6 +1928,10 @@ struct GgufTpState {
 
     // Runtime GGUF LoRA per-rank scratch (zero VRAM when unused):
     float* d_lora_tmp = nullptr;
+
+    // Post-hoc Conditional Memory Engram Adapter per-rank staging (zero VRAM when unused):
+    float* d_engram_c = nullptr;
+    uint8_t* d_engram_active = nullptr;
 
     kern::gpu::FitqAct128* d_xq = nullptr;
     float* d_x_rot = nullptr;
@@ -2052,6 +2062,16 @@ struct GgufTpState {
   bool has_lora = false;
   int max_lora_rank = 0;
 
+  // Post-hoc Conditional Memory Engram Adapter host state (shared across all ranks, 0 redundant CPU gather):
+  std::shared_ptr<model::EngramAdapter> engram_adapter;
+  bool has_engram_adapter = false;
+  bool engram_step_active = false;
+  int engram_concat_dim = 0;
+  float engram_alpha = 0.2f;
+  std::vector<float> h_engram_c_stage;
+  std::vector<uint8_t> h_engram_active_stage;
+  std::vector<std::vector<int32_t>> slot_tok_history;
+
   uint32_t embd_type = 0;
   size_t embd_rb = 0;
   std::vector<uint8_t> h_token_embd;
@@ -2063,7 +2083,7 @@ struct GgufTpState {
   bool cuda_graph_disabled = false;
   bool pf_prof_enabled = false;
   bool dec_prof_enabled = false;
-  int decode_split_S = 0;  // VXD_DECODE_SPLIT: split-K flash-decoding split factor (>0 = enabled).
+  int decode_split_S = 0;  // CX_DECODE_SPLIT / VXD_DECODE_SPLIT: split-K flash-decoding split factor (>1 = enabled).
   int pf_prof_chunks = 0;
   int pf_prof_tokens = 0;
   int dec_prof_steps = 0;
@@ -2150,6 +2170,7 @@ struct GgufTpState {
     slot_seq_len.assign(static_cast<size_t>(num_slots), 0);
     slot_max_seq_since_reset.assign(static_cast<size_t>(num_slots), 0);
     slot_swa_valid_from.assign(static_cast<size_t>(num_slots), 0);
+    slot_tok_history.assign(static_cast<size_t>(num_slots), {});
     for (const auto& ls : spec.layers) {
       if (ls.is_sliding) { any_sliding_layers = true; break; }
     }
@@ -2203,6 +2224,16 @@ struct GgufTpState {
         has_lora = true;
         max_lora_rank = std::max(max_lora_rank, std::max(1, lp.rank));
       }
+    }
+    if (cfg.engram_adapter) {
+      if (cfg.engram_adapter->hidden_size != spec.n_embd) {
+        vx::fail("Tp2Impl: Engram adapter hidden_size {} != model n_embd {}",
+                 cfg.engram_adapter->hidden_size, spec.n_embd);
+      }
+      engram_adapter = cfg.engram_adapter;
+      engram_concat_dim = engram_adapter->concat_dim;
+      engram_alpha = engram_adapter->alpha;
+      has_engram_adapter = !engram_adapter->layers.empty();
     }
 
     // Validate TP=W Full-VRAM plan & tensor uniformity/bounds BEFORE touching GPU memory.
@@ -2422,6 +2453,9 @@ struct GgufTpState {
       }
       if (has_lora) {
         act_bytes_per_tok += static_cast<uint64_t>(std::max(1, max_lora_rank)) * sizeof(float);
+      }
+      if (cfg.engram_adapter) {
+        act_bytes_per_tok += static_cast<uint64_t>(cfg.engram_adapter->concat_dim) * sizeof(float) + sizeof(uint8_t);
       }
       const uint64_t tap_bytes_per_tok =
           (plan.drafter_vram_bytes > 0) ? (8ull * static_cast<uint64_t>(spec.n_embd) * sizeof(uint16_t)) : 0ull;
@@ -2817,6 +2851,17 @@ struct GgufTpState {
             }
           }
         }
+
+        if (has_engram_adapter && engram_adapter) {
+          if (const auto* ew = engram_adapter->find_layer(l)) {
+            const size_t wp_bytes = ew->w_proj_fp16.size() * sizeof(uint16_t);
+            AXD_TP2_CK(cudaMalloc(&rt.d_engram_wproj_f16, wp_bytes));
+            AXD_TP2_CK(cudaMemcpy(rt.d_engram_wproj_f16, ew->w_proj_fp16.data(), wp_bytes, cudaMemcpyHostToDevice));
+            rt.d_engram_wm = upload_fp32_slice(ew->w_m_f32);
+            rt.d_engram_wu = upload_fp32_slice(ew->w_u_f32);
+            rt.has_engram_adapter = true;
+          }
+        }
       }
       if (rs.kv_arena.cursor != rs.kv_arena.total || rs.w_arena.cursor != rs.w_arena.total) {
         vx::fail("Tp2DenseEngine: rank {} DeviceArena size mismatch (kv {}/{}, w {}/{})",
@@ -2870,12 +2915,12 @@ struct GgufTpState {
       if (any_attn_gate) {
         AXD_TP2_CK(cudaMalloc(&rs.d_attn_gate, mb * rs.max_q_local * sizeof(float)));
       }
-      if (decode_split_S > 0) {
+      if (decode_split_S > 1 && rs.max_n_head_local > 0 && rs.max_q_local > 0) {
         const size_t split_m_max = static_cast<size_t>(kMaxSpecWindow);
         AXD_TP2_CK(cudaMalloc(&rs.d_split_val, static_cast<size_t>(decode_split_S) * split_m_max *
-                                                   rs.max_q_local * sizeof(float)));
+                                                   static_cast<size_t>(rs.max_q_local) * sizeof(float)));
         AXD_TP2_CK(cudaMalloc(&rs.d_split_meta, static_cast<size_t>(decode_split_S) * split_m_max *
-                                                   rs.max_n_head_local * 2 * sizeof(float)));
+                                                    static_cast<size_t>(rs.max_n_head_local) * 2u * sizeof(float)));
       }
       AXD_TP2_CK(cudaMalloc(&rs.d_proj_tmp, mb * spec.n_embd * sizeof(float)));
       rs.gate_up_slab_bytes = 2ull * mb * rs.max_ff_local * sizeof(float);
@@ -2919,6 +2964,14 @@ struct GgufTpState {
       }
       if (has_lora) {
         AXD_TP2_CK(cudaMalloc(&rs.d_lora_tmp, mb * static_cast<size_t>(max_lora_rank) * sizeof(float)));
+      }
+      if (has_engram_adapter && engram_concat_dim > 0) {
+        AXD_TP2_CK(cudaMalloc(&rs.d_engram_c, mb * static_cast<size_t>(engram_concat_dim) * sizeof(float)));
+        AXD_TP2_CK(cudaMalloc(&rs.d_engram_active, mb * sizeof(uint8_t)));
+        if (r == 0) {
+          h_engram_c_stage.resize(mb * static_cast<size_t>(engram_concat_dim));
+          h_engram_active_stage.resize(mb);
+        }
       }
 
       // Multi-GPU collective inboxes, deterministic row barriers (used by ALL 3 fused transports!),
@@ -3091,6 +3144,7 @@ struct GgufTpState {
         auto chf = [](void* p) { if (p) (void)cudaFreeHost(p); };
         for (auto& rt : rs.layers) {
           cf(rt.d_ple_inp_gate); cf(rt.d_ple_proj); cf(rt.d_ple_post_norm);
+          cf(rt.d_engram_wproj_f16); cf(rt.d_engram_wm); cf(rt.d_engram_wu);
           auto free_lora = [&](std::vector<Tp2LoraGpuPair>& vec) {
             for (auto& gp : vec) { cf(gp.d_a); cf(gp.d_b); }
           };
@@ -3103,6 +3157,7 @@ struct GgufTpState {
         cf(rs.d_output_norm); cf(rs.d_output_head);
         cf(rs.d_kv_commit_descs); cf(rs.d_all_tree_slots_swa);
         cf(rs.d_x); cf(rs.d_x_norm); cf(rs.d_q); cf(rs.d_k_raw); cf(rs.d_v_raw); cf(rs.d_attn_gate);
+        cf(rs.d_split_val); cf(rs.d_split_meta);
         cf(rs.d_proj_tmp); cf(rs.d_gate_buf); cf(rs.d_ffn_accum); cf(rs.d_logits);
         cf(rs.d_argmax); cf(rs.d_argmax_val); cf(rs.d_argmax_pval); cf(rs.d_argmax_pidx);
         cf(rs.d_top20_s1_val); cf(rs.d_top20_s1_idx); cf(rs.d_top20_val); cf(rs.d_top20_idx);
@@ -3110,6 +3165,7 @@ struct GgufTpState {
         cf(rs.d_ple_model_proj); cf(rs.d_ple_proj_norm); cf(rs.d_ple_tok); cf(rs.d_ple_all); cf(rs.d_ple_gate);
         chf(rs.h_ple_tok_pin);
         cf(rs.d_lora_tmp);
+        cf(rs.d_engram_c); cf(rs.d_engram_active);
         cf(rs.d_xq); cf(rs.d_x_rot); cf(rs.d_x_sum); cf(rs.d_x_rot_f16); cf(rs.d_w_full_f16);
         for (int p = 0; p < kern::tp2::kMaxTpPeers; ++p) {
           cf(rs.d_comm_data[p]);
@@ -3392,7 +3448,8 @@ struct GgufTpState {
   void maybe_prefetch_vtq_strip0(int r, uint32_t type, const uint8_t* d_w, int N_total, int K,
                                  int first_seg_rows, bool is_qp, bool is_prefill_chunk, int M) {
     const auto& rs = rk[r];
-    if (!is_prefill_chunk || M < 32 || !is_vtq_type(type) || !rs.use_wmma_fp16 || cfg.exact_fp32_fitq || !cfg.allow_imma) return;
+    if (!is_prefill_chunk || !is_vtq_type(type) || !rs.use_wmma_fp16 || cfg.exact_fp32_fitq || !cfg.allow_imma) return;
+    if (M < kern::gpu::vtq_unpack_min_m_for_device(is_qp)) return;
     if (rs.d_w_full_f16 == nullptr || rs.w_full_f16_bytes == 0) return;
     kern::gpu::prefetch_vtq_strip0_cuda(rs.compute_stream, type, d_w, N_total, K, first_seg_rows,
                                         rs.d_w_full_f16, rs.w_full_f16_bytes, is_qp);
@@ -4113,7 +4170,7 @@ struct GgufTpState {
                             (rk[0].d_tap_bf16 != nullptr) && (!tap_layer_ids.empty());
     const bool use_ll16 = (!is_prefill_chunk) && chunk_mm_spans.empty() &&
                           (M >= 1 && M <= kMaxSpecWindow);
-    const bool can_graph = use_ll16 && (!cuda_graph_disabled) && (kv_slot_id == 0);
+    const bool can_graph = use_ll16 && (!cuda_graph_disabled) && (!engram_step_active) && (kv_slot_id == 0);
 
     // Ensure all sharded argmax ranks compute values in the exact same scale (raw vs scaled/softcapped).
     bool all_v_mult4 = true;
@@ -4199,6 +4256,14 @@ struct GgufTpState {
       auto& rs = rk[r];
       bool gpu_vtq_deq = false;
       stage_embeddings_h2d_only(r, tokens, M, gpu_vtq_deq);
+      if (engram_step_active && rs.d_engram_c != nullptr && rs.d_engram_active != nullptr) {
+        AXD_TP2_CK(cudaMemcpyAsync(rs.d_engram_c, h_engram_c_stage.data(),
+                                   static_cast<size_t>(M) * static_cast<size_t>(engram_concat_dim) * sizeof(float),
+                                   cudaMemcpyHostToDevice, rs.compute_stream));
+        AXD_TP2_CK(cudaMemcpyAsync(rs.d_engram_active, h_engram_active_stage.data(),
+                                   static_cast<size_t>(M) * sizeof(uint8_t),
+                                   cudaMemcpyHostToDevice, rs.compute_stream));
+      }
       if (need_pt_sync && rs.d_page_tables != nullptr) {
         AXD_TP2_CK(cudaMemcpyAsync(rs.d_page_tables, h_page_tables_pin, pt_bytes,
                                    cudaMemcpyHostToDevice, rs.compute_stream));
@@ -4290,6 +4355,15 @@ struct GgufTpState {
           const bool layer_attn_lora = rt.has_attn_lora();
           const bool layer_ffn_lora = rt.has_ffn_lora();
           const bool layer_has_ple = has_ple && rt.d_ple_inp_gate != nullptr && rt.d_ple_proj != nullptr;
+
+          // ---- 0. Post-Hoc Conditional Memory Engram Adapter (replicated per rank, 0 NVLink comm) ----
+          if (engram_step_active && rt.has_engram_adapter) {
+            kern::gpu::launch_engram_adapter_inject(
+                rs.compute_stream, rs.d_x, spec.n_embd,
+                rs.d_engram_c, rs.d_engram_active,
+                rt.d_engram_wproj_f16, rt.d_engram_wm, rt.d_engram_wu,
+                rs.d_proj_tmp, M, spec.n_embd, engram_concat_dim, engram_alpha);
+          }
 
           // ---- 1. Attention Sub-Layer (Sharded Q/K/V/Gate + Local FlashAttn + Row-Parallel Wo) ----
           const int qkvg_nseg = 2 + (ls.k_eq_v ? 0 : 1) + (ls.has_attn_gate ? 1 : 0);
@@ -4456,10 +4530,11 @@ struct GgufTpState {
             } else {
               bool did_split = false;
               if constexpr (KVF == kKvFmtInt8) {
-                const bool split_ok = (decode_split_S > 0) && !is_prefill_chunk && ls.head_dim == 128 &&
-                                      !can_fuse_attn_vtq;
+                const bool split_ok = (decode_split_S > 1) && !is_prefill_chunk && !ls.is_sliding &&
+                                      (M > 0 && M <= kMaxSpecWindow) && ls.head_dim == 128 &&
+                                      rs.d_split_val != nullptr && rs.d_split_meta != nullptr;
                 if (split_ok) {
-                  kern::gpu::launch_flash_decode_split(
+                  did_split = kern::gpu::launch_flash_decode_split(
                       rs.compute_stream, rs.d_q, layer_k_cache, layer_v_cache,
                       M, prefix_before, rt.n_head_local, rt.n_head_kv_local, ls.head_dim,
                       ls.attn_scale, ls.attn_softcap, ls.is_sliding, ls.sliding_window, ring_or_cap,
@@ -4467,7 +4542,6 @@ struct GgufTpState {
                       layer_pt, layer_pt_stride, layer_kv_slot_id,
                       layer_k_scale, layer_v_scale,
                       decode_split_S, rs.d_split_val, rs.d_split_meta, rs.d_attn_out);
-                  did_split = true;
                 }
               }
               if (!did_split) {
@@ -4671,8 +4745,10 @@ struct GgufTpState {
           }
 
           const bool nxt_has_attn_lora = (l + 1 < spec.n_layer) && rs.layers[static_cast<size_t>(l + 1)].has_attn_lora();
+          const bool nxt_has_engram =
+              engram_step_active && (l + 1 < spec.n_layer) && rs.layers[static_cast<size_t>(l + 1)].has_engram_adapter;
           const bool can_fuse_next_attn =
-              (!layer_has_ple) && (!nxt_has_attn_lora) && (l + 1 < spec.n_layer) &&
+              (!layer_has_ple) && (!nxt_has_attn_lora) && (!nxt_has_engram) && (l + 1 < spec.n_layer) &&
               is_trellis128_type(rs.layers[static_cast<size_t>(l + 1)].attn_type) &&
               (spec.n_embd % 128 == 0);
           const bool can_fuse_final =
@@ -5160,6 +5236,9 @@ class GgufTpEngineBackend final : public EngineBackend {
     st_->slot_seq_len[static_cast<size_t>(slot_id)] = 0;
     st_->slot_max_seq_since_reset[static_cast<size_t>(slot_id)] = 0;
     st_->slot_swa_valid_from[static_cast<size_t>(slot_id)] = 0;
+    if (st_->has_engram_adapter) {
+      st_->slot_tok_history[static_cast<size_t>(slot_id)].clear();
+    }
     st_->kv_pool.release_slot(slot_id);
     st_->page_table_dirty = true;
     if (slot_id == 0) st_->last_tree_m = 0;
@@ -5169,6 +5248,10 @@ class GgufTpEngineBackend final : public EngineBackend {
     st_->validate_slot_id(slot_id, "truncate_slot_kv");
     int& sl = st_->slot_seq_len[static_cast<size_t>(slot_id)];
     sl = std::clamp(new_seq_len, 0, sl);
+    if (st_->has_engram_adapter) {
+      auto& hist = st_->slot_tok_history[static_cast<size_t>(slot_id)];
+      if (hist.size() > static_cast<size_t>(sl)) hist.resize(static_cast<size_t>(sl));
+    }
     st_->kv_pool.truncate_slot(slot_id, sl);
     st_->page_table_dirty = true;
     if (slot_id == 0) st_->last_tree_m = 0;
@@ -5262,6 +5345,11 @@ class GgufTpEngineBackend final : public EngineBackend {
     st_->kv_pool.attach_prefix_blocks(slot_id, matched_blocks, prompt_tokens, {});
     st_->slot_seq_len[static_cast<size_t>(slot_id)] = matched_toks;
     st_->slot_max_seq_since_reset[static_cast<size_t>(slot_id)] = matched_toks;
+    if (st_->has_engram_adapter) {
+      auto& hist = st_->slot_tok_history[static_cast<size_t>(slot_id)];
+      const size_t keep = std::min<size_t>(static_cast<size_t>(matched_toks), prompt_tokens.size());
+      hist.assign(prompt_tokens.begin(), prompt_tokens.begin() + static_cast<std::ptrdiff_t>(keep));
+    }
     st_->page_table_dirty = true;
     if (slot_id == 0) st_->last_tree_m = 0;
     return matched_toks;
@@ -5420,6 +5508,14 @@ class GgufTpEngineBackend final : public EngineBackend {
       st_->page_table_dirty = true;
       GgufTpState::Tp2FetchOut fetch{};
       fetch.sync = true;
+      if (st_->has_engram_adapter && st_->engram_adapter) {
+        const int n_act = st_->engram_adapter->gather_linear(
+            st_->slot_tok_history[0], tokens.data() + off, chunk,
+            st_->h_engram_c_stage.data(), st_->h_engram_active_stage.data());
+        st_->engram_step_active = (n_act > 0);
+      } else {
+        st_->engram_step_active = false;
+      }
       st_->forward_body(tokens.data() + off, chunk, cur_seq,
                         pos.data(), /*use_tree_swa_slots=*/false, nullptr, nullptr,
                         /*is_prefill_chunk=*/(chunk > 16),
@@ -5429,6 +5525,10 @@ class GgufTpEngineBackend final : public EngineBackend {
                         /*skip_lm_head=*/true,
                         {}, fetch, nullptr, 0);
       st_->kv_pool.advance_seq_len_unhashed(0, cur_seq + chunk);
+      if (st_->has_engram_adapter) {
+        auto& hist = st_->slot_tok_history[0];
+        hist.insert(hist.end(), tokens.data() + off, tokens.data() + off + chunk);
+      }
       cur_seq += chunk;
       if (mean_pool || is_last) {
         AXD_TP2_CK(cudaSetDevice(st_->rk[0].dev));
@@ -5528,6 +5628,14 @@ class GgufTpEngineBackend final : public EngineBackend {
         fetch.logits_out = last_logits_out;
         fetch.logit_rows = 1;
       }
+      if (st_->has_engram_adapter && st_->engram_adapter) {
+        const int n_act = st_->engram_adapter->gather_linear(
+            st_->slot_tok_history[static_cast<size_t>(slot_id)], prompt_tokens.data() + off, chunk,
+            st_->h_engram_c_stage.data(), st_->h_engram_active_stage.data());
+        st_->engram_step_active = (n_act > 0);
+      } else {
+        st_->engram_step_active = false;
+      }
       st_->forward_body(prompt_tokens.data() + off, chunk, cur_seq,
                         pos.data(), /*use_tree_swa_slots=*/false, nullptr, nullptr,
                         /*is_prefill_chunk=*/(chunk > 16),
@@ -5543,6 +5651,10 @@ class GgufTpEngineBackend final : public EngineBackend {
       st_->page_table_dirty = true;
       cur_seq += chunk;
       cur_max_seq = std::max(cur_max_seq, cur_seq);
+      if (st_->has_engram_adapter) {
+        auto& hist = st_->slot_tok_history[static_cast<size_t>(slot_id)];
+        hist.insert(hist.end(), prompt_tokens.data() + off, prompt_tokens.data() + off + chunk);
+      }
 
       if (want_slot_taps) {
         if (!fetch.sync) {
@@ -5593,6 +5705,14 @@ class GgufTpEngineBackend final : public EngineBackend {
     fetch.fetch_argmax = true;
     fetch.logits_out = logits_out;
     fetch.logit_rows = 1;
+    if (st_->has_engram_adapter && st_->engram_adapter) {
+      const int n_act = st_->engram_adapter->gather_linear(
+          st_->slot_tok_history[0], &token_id, 1,
+          st_->h_engram_c_stage.data(), st_->h_engram_active_stage.data());
+      st_->engram_step_active = (n_act > 0);
+    } else {
+      st_->engram_step_active = false;
+    }
     st_->forward_body(&token_id, 1, cur_seq, &pos, /*use_tree_swa_slots=*/false, nullptr, nullptr,
                       /*is_prefill_chunk=*/false, /*last_token_logits_only=*/false,
                       /*need_host_logits=*/(logits_out != nullptr),
@@ -5603,6 +5723,9 @@ class GgufTpEngineBackend final : public EngineBackend {
     st_->kv_pool.commit_tokens(0, cur_seq, std::span<const int32_t>(&token_id, 1));
     st_->page_table_dirty = true;
     cur_seq += 1;
+    if (st_->has_engram_adapter) {
+      st_->slot_tok_history[0].push_back(token_id);
+    }
     st_->slot_max_seq_since_reset[0] = std::max(st_->slot_max_seq_since_reset[0], cur_seq);
 
     const auto t1 = std::chrono::steady_clock::now();
@@ -5662,6 +5785,14 @@ class GgufTpEngineBackend final : public EngineBackend {
     fetch.fetch_top20 = want_top20;
     fetch.logits_out = logits_out;
     fetch.logit_rows = M;
+    if (st_->has_engram_adapter && st_->engram_adapter) {
+      const int n_act = st_->engram_adapter->gather_tree(
+          st_->slot_tok_history[0], tree.tokens.data(), tree.parent.data(), M,
+          st_->h_engram_c_stage.data(), st_->h_engram_active_stage.data());
+      st_->engram_step_active = (n_act > 0);
+    } else {
+      st_->engram_step_active = false;
+    }
     st_->forward_body(tree.tokens.data(), M, cur_seq,
                       pos.data(), /*use_tree_swa_slots=*/true, st_->last_slots_glob.data(),
                       mask.data(), /*is_prefill_chunk=*/false, /*last_token_logits_only=*/false,
@@ -5719,6 +5850,11 @@ class GgufTpEngineBackend final : public EngineBackend {
     });
 
     st_->kv_pool.commit_tokens(0, cur_seq, std::span<const int32_t>(accepted_toks, static_cast<size_t>(K)));
+    if (st_->has_engram_adapter) {
+      auto& hist = st_->slot_tok_history[0];
+      if (hist.size() > static_cast<size_t>(cur_seq)) hist.resize(static_cast<size_t>(cur_seq));
+      hist.insert(hist.end(), accepted_toks, accepted_toks + K);
+    }
     st_->page_table_dirty = true;
     cur_seq += K;
     st_->slot_max_seq_since_reset[0] = std::max(st_->slot_max_seq_since_reset[0], cur_seq);
@@ -5770,6 +5906,26 @@ class GgufTpEngineBackend final : public EngineBackend {
     fetch.sync = true;
     fetch.fetch_argmax = (argmax_out != nullptr);
     fetch.logit_rows = M;
+    if (st_->has_engram_adapter && st_->engram_adapter) {
+      int n_act = 0;
+      int off_m = 0;
+      for (const auto& w : windows) {
+        const int cnt = static_cast<int>(w.tokens.size());
+        float* c_dst =
+            st_->h_engram_c_stage.data() + static_cast<size_t>(off_m) * static_cast<size_t>(st_->engram_concat_dim);
+        uint8_t* a_dst = st_->h_engram_active_stage.data() + off_m;
+        const auto& hist = st_->slot_tok_history[static_cast<size_t>(w.slot_id)];
+        if (w.parent.empty()) {
+          n_act += st_->engram_adapter->gather_linear(hist, w.tokens.data(), cnt, c_dst, a_dst);
+        } else {
+          n_act += st_->engram_adapter->gather_tree(hist, w.tokens.data(), w.parent.data(), cnt, c_dst, a_dst);
+        }
+        off_m += cnt;
+      }
+      st_->engram_step_active = (n_act > 0);
+    } else {
+      st_->engram_step_active = false;
+    }
     st_->forward_body(tokens, M, /*prefix_before=*/0,
                       positions, /*use_tree_swa_slots=*/false, nullptr, nullptr,
                       /*is_prefill_chunk=*/false, /*last_token_logits_only=*/false,
@@ -5804,6 +5960,11 @@ class GgufTpEngineBackend final : public EngineBackend {
           }
         }
         st_->kv_pool.commit_tokens(c.slot_id, base_pos, acc_toks);
+        if (st_->has_engram_adapter) {
+          auto& hist = st_->slot_tok_history[static_cast<size_t>(c.slot_id)];
+          if (hist.size() > static_cast<size_t>(base_pos)) hist.resize(static_cast<size_t>(base_pos));
+          hist.insert(hist.end(), acc_toks.begin(), acc_toks.end());
+        }
       }
       st_->kv_pool.truncate_slot(c.slot_id, base_pos + acc);
       st_->slot_seq_len[static_cast<size_t>(c.slot_id)] = base_pos + acc;

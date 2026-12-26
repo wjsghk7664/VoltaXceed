@@ -171,6 +171,13 @@ footer{background:var(--panel);border-top:1px solid var(--border);padding:10px 1
               <option value="xhigh">xhigh</option><option value="none">none</option>
             </select>
           </div>
+          <div class="field"><label>Reasoning Replay</label>
+            <select id="reasonReplaySel">
+              <option value="last-turn" selected>last-turn</option>
+              <option value="none">none</option>
+              <option value="all">all</option>
+            </select>
+          </div>
         </div>
         <div class="field"><label>API Key (Bearer / x-api-key)</label><input id="apiKey" type="password" placeholder="optional"/></div>
         <div class="field"><label data-i18n="jsonSchema">JSON Schema (Structured Outputs)</label>
@@ -1598,19 +1605,30 @@ function authHeaders(){
   const apiMessages = [];
   const sys = ($("sysPrompt").value || "").trim();
   if (sys) apiMessages.push({ role: "system", content: sys });
+  const replayMode = ($("reasonReplaySel") && $("reasonReplaySel").value) || "last-turn";
+  const pendingHist = [];
   for (const m of c.messages){
     if (replaceMsgId && m.id === replaceMsgId) break;
+    pendingHist.push(m);
+    if (pinnedUserMsgId && m.id === pinnedUserMsgId) break;
+  }
+  let lastAsstIdx = -1;
+  for (let i = pendingHist.length - 1; i >= 0; i--){
+    if (pendingHist[i] && pendingHist[i].role === "assistant"){ lastAsstIdx = i; break; }
+  }
+  for (let i = 0; i < pendingHist.length; i++){
+    const m = pendingHist[i];
     if (m.role === "user" && m.images && m.images.length){
       const parts = m.images.map(u => ({ type: "image_url", image_url: { url: u } }));
       if (m.text) parts.push({ type: "text", text: m.text });
       apiMessages.push({ role: "user", content: parts });
     } else {
       const o = { role: m.role, content: m.text || "" };
-      if (m.reasoning) o.reasoning_content = m.reasoning;
+      const keepReason = m.reasoning && (replayMode === "all" || (replayMode === "last-turn" && i === lastAsstIdx));
+      if (keepReason) o.reasoning_content = m.reasoning;
       if (m.tool_calls && m.tool_calls.length) o.tool_calls = m.tool_calls;
       apiMessages.push(o);
     }
-    if (pinnedUserMsgId && m.id === pinnedUserMsgId) break;
   }
 
   const selectedModel = $("modelSelect").value || serverInfo.model || "";

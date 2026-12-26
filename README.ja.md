@@ -1,0 +1,132 @@
+# VoltaXceed
+
+<p align="center">
+  <a href="README.md">English</a> &nbsp;|&nbsp; <a href="README.ko.md">한국어</a> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <strong>日本語</strong>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Version-v1.0.0-10B981.svg" alt="Version: v1.0.0" />
+  <img src="https://img.shields.io/badge/Arch-Volta%20(sm_70)-76B900.svg" alt="Volta sm_70" />
+  <img src="https://img.shields.io/badge/Scope-MoE%20%2B%20Dense-0D9488.svg" alt="Scope" />
+  <img src="https://img.shields.io/badge/Upstream-CUDAXceed%20v1.0.0-2563EB.svg" alt="Upstream CUDAXceed v1.0.0" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-F59E0B.svg" alt="License: MIT" /></a>
+</p>
+
+アップストリーム **[CUDAXceed v1.0.0](https://github.com/wjsghk7664/CUDAXceed)** から決定論的にエクスポートされたアーキテクチャ特化派生リポジトリです（`CX_ARCH_PACKS=volta;portable`、`CX_MODEL_SCOPE=all`）。
+
+> [!NOTE]
+> **次期 `v1.1` 量子化ロードマップ**：専用 **`FITQ 2.0`** 量子化フォーマットのサポートは、次期 **`v1.1`** パッチ/マイナーリリースにて `CUDAXceed` および全 10 アーキテクチャフォークへ導入予定です。`v1.0.0` では検証済みの VTQ 1.0 (`HMMA.884` DirectRegBook), FITQ 1.0 / FITQ-128, 30+ GGUF を提供します。
+
+---
+
+## アーキテクチャ主要特長
+
+- **Volta `sm_70` ネイティブ PTX/SASS 特化**：`HMMA.884` Tensor Core プリフィル／デコード、DirectRegBook `VTQ 1.0`、ゼロスピル `ptxas` 監査、6× V100 NV2/PCIe `Lamport Hier-6` コレクティブ。
+- **最先端 MoE/ハイブリッド + 汎用 Dense/VLM 統合スイート**：`Hy4.1-flash`（`220B`）、`DeepSeek-V4.1-Flash`、`NemoChonk-Flash-422B`、`Qwen4-35B-A3B`、`VX-P6-120B` および Dense/VLM（`Muse-Glimmer-1.5-30B`、`Gemma 4 12B/31B`）を単一の `vx` CLI で実行。
+- **3 階層 `VRAM ↔ RAM ↔ NVMe` & ロスレス投機デコーディング**：ゼロスワップマルチ GPU オフロード、`DFly2.1` / `DSpark` / `DFlash-2` / `Native MTP`、OpenAI / Anthropic / Responses / Ollama HTTP サービング。
+
+---
+
+## リポジトリ仕様
+
+| 項目 | 仕様 |
+| :--- | :--- |
+| **リリースバージョン** | **`v1.0.0`**（`CUDAXceed v1.0.0` SSOT 同期） |
+| **対象アーキテクチャ** | **Volta（`sm_70`）** — Tesla V100 SXM2/PCIe (16GB / 32GB), Titan V |
+| **モデル範囲** | **フル MoE/ハイブリッド + 汎用 Dense/VLM**（`Hy4.1-flash`、`Qwen4`、`Mistral 5`、`Gemma 4`、`DeepSeek-V4.1`、`Muse-Glimmer`、`Llama 3.3`、`Qwen 3`） |
+| **CMake 軸設定** | `CX_ARCH_PACKS=volta;portable` · `CX_MODEL_SCOPE=all` |
+| **出力バイナリ** | `vx`, `vx-serve`, `vx-prefill`, `vx-spec`, `vx-tier` |
+| **CUDA ツールキット** | CUDA 12.8 / 12.9 |
+| **同一アーキテクチャ姉妹フォーク** | **VoltaXceed-Dense** |
+| **量子化コーデック（`v1.0.0`）** | VTQ 1.0 (`HMMA.884` DirectRegBook), FITQ 1.0 / FITQ-128, 30+ GGUF *（`FITQ 2.0` は `v1.1` 対応予定）* |
+
+---
+
+## クイックスタート
+
+### 1. ビルドとテスト
+
+```bash
+# CUDA build (sm_70 profile pre-activated via fork/profile.cmake, -Werror)
+cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_WERROR=ON
+cmake --build build-cuda -j
+
+# Host-only unit tests (30/30 CTests, no GPU required)
+cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF -DVX_WERROR=ON
+cmake --build build-host -j && ctest --test-dir build-host --output-on-failure
+```
+
+### 2. 実行とサービング
+
+```bash
+# Verify compiled Architecture x Model matrix & GPU kernel self-checks (0 failures expected)
+./build-cuda/vx arch-matrix --live
+./build-cuda/vx gpu-kcheck --synthetic
+./build-cuda/vx dense kcheck
+
+# Probe GPUs & inspect VRAM/offload plan
+./build-cuda/vx probe
+./build-cuda/vx plan /path/to/model-00001.gguf --notice
+
+# OpenAI / Anthropic / Responses / Ollama HTTP server (lossless default + DFlash2)
+VX_DFLASH2_MODEL=./models/drafter_dflash2 \
+  ./build-cuda/vx serve /path/to/model-00001.gguf --stages auto --lang-guard auto --host 127.0.0.1 --port 8080
+
+# TTFT-separated pure prefill benchmark (opt-in hi-throughput prefill kernels)
+./build-cuda/vx-prefill prefill /path/to/model-00001.gguf \
+  --prompts benchmarks/prompts/qwen38_flash_next/en_16k.tok \
+  --kv f16 --context 16384 --opt-in pf_hi,pf_far --bench 4
+
+# Optional: explicit kernel opt-in/disable examples
+./build-cuda/vx serve /path/to/model-00001.gguf --opt-in hobbit --disable */dense2 --port 8080
+```
+
+---
+
+## 検証済み実機ベンチマーク（`v1.0.0`）
+
+以下の全数値は凍結された `CUDAXceed v1.0.0` キャンペーンにおいてフル TDP の実機 **Volta（`sm_70`）** ハードウェアで直接計測した原数値であり、TensorFold `sparkDash`（EN）+ `sparkDash-KO`（KO）、TTFT 分離 `vx-prefill`、ウォームアップ除外 Best-of-3（`--reps 4`）、厳密ロスレス検証（`--no-relax`）に基づきます。
+
+### Volta (`sm_70`) — 1x Tesla V100 (SXM2 16GB 300W / PCIe 32GB 250W)
+
+| モデル | 量子化・メモリ配置 | 純粋プリフィル（`tok/s`） | ロスレス RAW デコード（`T=0.0`、`tok/s`） | ロスレス投機デコード（`T=0.0`、`tok/s` & `E[τ]`） | マルチユーザーサービング（`tok/s`） | C1 → 最終 / 収束実証 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`Muse-Glimmer-1.5-30B`** | VTQ T3.5 (~3.5 bpw, V100-SXM2-16GB 300W) | — | mean `41.89` / max `42.50` (10p) | DFlash2 (Lossless): mean `192.72` / max `322.72`, E[τ] mean 9.69 / max 15.94 | — | RAW `25.33→41.89` (1.65×); Spec `146.80→192.72` (1.31×) |
+| **`Muse-Glimmer-1.5-30B`** | VTQ T4 (4.0 bpw, V100-PCIE-32GB 250W, int8 KV) | 4K: `1,351.4` / 16K: `1,265.4` / 32K: `1,100.1` | EN Struct `36.26` | DFlash2 (Lossless): mean `180.38` / max `339.94`, E[τ] mean 9.25 / max 15.94 | C=4 `186.32 → 330.51`; C=16 agg `420.29` / pure `544.76` | — |
+| **`VX-P6-120B (MoE)`** | VTQ 3.4 bpw (V100-PCIE-32GB 250W, f16 KV) | 4K: `898.8` / 16K: `857.5` / 32K: `840.0` | EN Struct `35.70` / EN Code `40.52` | DFlash2 (Lossless): mean `56.84` / max `77.02`, E[τ] mean 6.32 / max 11.09 | — | C1 P0 hang fixed |
+| **`Qwen4-35B-A3B`** | FITQ 4.2 bpw (V100-PCIE-32GB 250W) | 4K: `3,937.8` | — | — | C=1 `328.80` · C=16 steady `809.59` / overlap `891.61` | — |
+
+### Volta (`sm_70`) — 6x Tesla V100 SXM2 16GB (96 GiB HBM2, NV2 4-GPU + 2 PCIe, Dual EPYC 7452 1 TiB RAM)
+
+| モデル | 量子化・メモリ配置 | 純粋プリフィル（`tok/s`） | ロスレス RAW デコード（`T=0.0`、`tok/s`） | ロスレス投機デコード（`T=0.0`、`tok/s` & `E[τ]`） | マルチユーザーサービング（`tok/s`） | C1 → 最終 / 収束実証 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`DeepSeek-V4.1-Flash-1214`** | VTQ-T3 + Engram-FP8 + DSpark (Zero-Swap Offload) | 4K: `855.2` / 16K: `1,100.3` / 32K: `1,141.1` | mean `47.65` / max `73.21` (10p) | DSpark (Lossless): mean `109.66` / max `148.10`, E[τ] mean 5.70 / max 6.83 | — | 4K PF `749.5→855.2` (1.14×); Spec `97.66→109.66` (1.12×) |
+| **`NemoChonk-Flash-422B-Pruned`** | VTQ-mixed + Native MTP (Zero-Swap Offload) | 4K: `1,393.9` / 16K: `1,391.9` / 32K: `1,396.4` | mean `53.25` / max `66.74` (10p) | Native MTP (Lossless): mean `64.89` / max `121.85`, E[τ] mean 2.95 / max 3.96 | — | 4K PF `390.1→1,393.9` (3.57×); RAW `29.85→53.25` (1.78×); Spec `45.04→64.89` (1.44×) |
+| **`Hy4.1-flash (220B MoE)`** | VTQ 3.1 bpw (100% HBM2 Experts + 0-VRAM Engram RAM) | 4K: `1,741.8` / 8K: `1,656.2` / 16K: `1,585.3` / 32K: `1,488.6` | mean `85.47` / max `87.55` (10p) | DFly2.1 (Lossless): mean `130.46` / max `180.91`, E[τ] mean 3.51 / max 5.77 | — | 4K PF `111.1→1,741.8` (15.68×); RAW `14.88→85.47` (5.74×); Spec `19.66→130.46` (6.64×); `CUPTI dropped=0` |
+
+### `Hy4.1-flash`（`220B MoE`）：`CUDAXceed v1.0.0` vs Project Maya v1.2.39 リファレンス
+
+| Engine & Hardware | 8K Pure Prefill (`tok/s`) | Lossless RAW Decode (`T=0.0`, `tok/s`) | Lossless DFly2.1 Spec (`mean / max tok/s`) |
+| :--- | ---: | ---: | ---: |
+| Project Maya v1.2.39 (1x CMP 170HX 80GB sm_80) | **`1,219.0`** | **`72.60`** | — |
+| CUDAXceed v1.0.0 (6x V100 SXM2 16GB sm_70, 2017 Volta) | **`1,656.2`** | **`85.47`** | `130.46` / **`180.91`** (E[τ]=3.51) |
+| CUDAXceed v1.0.0 (1x A100 SXM4 80GB sm_80) | **`2,400.7`** | **`75.80`** | `101.05` / **`157.11`** |
+| CUDAXceed v1.0.0 (2x A100 SXM4 80GB NV12 sm_80) | **`3,889.5`** | **`94.59`** | `137.55` / **`217.53`** |
+
+---
+
+## 検証・リリースゲート総括
+
+| 検証ゲート | 検証結果 |
+| :--- | :--- |
+| **アップストリーム Linux 6 アーキテクチャ CUDA 12.9（`-DVX_WERROR=ON`）** | **247/247 ターゲット**、0 エラー、0 警告、**30/30 CTest**、`119,938` カーネル（64 KiB 超静的 SMEM `0` 件） |
+| **Windows MSVC 19.44 `/W4 /WX` + CUDA 12.9** | **236/236 ターゲット**、0 エラー、0 警告、**30/30 CTest** |
+| **3-Lane 実運用 E2E QA（`0 failed`）** | **178/178 合格**：Lane A Mock（`39/39`）、Lane B 実機 V100（`48/48` + `44/44`）、Lane C 実機 Win11 RTX 3060 WDDM（`47/47`） |
+| **Codex PR レビューゲート v2.1（`gpt-6.3-astra`）** | 有界 3 ラウンド + 最終 P1 5 件クローズ & 自己監査 → **`P0=0 / P1=0`** |
+| **ライセンス・帰属衛生** | **MIT ライセンス**（[LICENSE](LICENSE)）+ [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) + 禁止ライセンス検査 **0 ヒット** |
+
+---
+
+## ライセンス
+
+**MIT License** — [LICENSE](LICENSE) および [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) を参照してください。

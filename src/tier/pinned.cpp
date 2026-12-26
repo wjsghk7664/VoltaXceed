@@ -32,9 +32,11 @@ constexpr uint64_t k2M = 2ull << 20;
 // hosts. VX_THP=0 disables MADV_HUGEPAGE unconditionally.
 bool should_use_madv_hugepage(uint64_t bytes) {
   const char* env = std::getenv("VX_THP");
-  if (!env || !*env || *env == '1') return true;
-  if (*env == '0') return false;
-  if (std::strcmp(env, "auto") != 0) return true;
+  if (env && *env) {
+    if (*env == '0') return false;
+    if (*env == '1') return true;
+    if (std::strcmp(env, "auto") != 0) return true;
+  }
   {
     std::ifstream thp("/sys/kernel/mm/transparent_hugepage/enabled");
     std::string line;
@@ -42,6 +44,18 @@ bool should_use_madv_hugepage(uint64_t bytes) {
       if (line.find("[always]") != std::string::npos || line.find("[never]") != std::string::npos) return false;
     }
   }
+  bool sync_defrag = false;
+  {
+    std::ifstream df("/sys/kernel/mm/transparent_hugepage/defrag");
+    std::string line;
+    if (std::getline(df, line)) {
+      sync_defrag = (line.find("[madvise]") != std::string::npos || line.find("[always]") != std::string::npos);
+    }
+  }
+  // On multi-NUMA / container hosts with defrag=[madvise]|[always], MADV_HUGEPAGE on multi-GB arenas
+  // triggers synchronous kernel direct-compaction spinlock storms (3-5 min stalls) even when global
+  // /proc/buddyinfo appears sufficient across remote nodes; keep 4 KB pages + MADV_NOHUGEPAGE instead.
+  if (sync_defrag && bytes > (256ull << 20)) return false;
   {
     std::ifstream bi("/proc/buddyinfo");
     std::string line;
@@ -59,7 +73,8 @@ bool should_use_madv_hugepage(uint64_t bytes) {
         if (order >= 9) free_huge_bytes += count * (4096ull << order);
       }
     }
-    if (parsed_any && free_huge_bytes < bytes / 2) return false;
+    const uint64_t need = sync_defrag ? bytes : (bytes / 2ull);
+    if (parsed_any && free_huge_bytes < need) return false;
   }
   return true;
 }
@@ -75,6 +90,7 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<platform::LogicalCpu>
   void* p = mmap(nullptr, bytes_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (p == MAP_FAILED) fail("tier: mmap of {:.2f} GB failed", static_cast<double>(bytes_) / 1e9);
   if (should_use_madv_hugepage(bytes_)) madvise(p, bytes_, MADV_HUGEPAGE);
+  else madvise(p, bytes_, MADV_NOHUGEPAGE);
 #else
   void* p = _aligned_malloc(bytes_, k2M);
   if (!p) fail("tier: allocation of {:.2f} GB failed", static_cast<double>(bytes_) / 1e9);

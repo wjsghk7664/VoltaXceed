@@ -112,7 +112,7 @@ inline M5CollectivePlan plan_m5_fused_collective(const vx::multi::ExecTopologyDe
   if (!env_fused_on || det_mode || !ll8_enabled || ll8_is_host || has_hier_bridge || !bf16_pack_ok ||
       topo.link_kind == vx::multi::CommLinkKind::HostMailbox ||
       topo.link_kind == vx::multi::CommLinkKind::PipelineHop ||
-      R <= 0 || R > 16 || topo.world > 8) {
+      R <= 0 || R > 32 || topo.world > 8) {
     plan.mode = M5FusedArMode::FallbackUnfused;
     return plan;
   }

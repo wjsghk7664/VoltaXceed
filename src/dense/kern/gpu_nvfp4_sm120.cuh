@@ -297,9 +297,8 @@ __global__ void __launch_bounds__(128, 6) k_nvfp4_sp_m1_sm120(
   if (tile * 32 >= N) return;
   const int full_rows = N & ~7;
   const int s = SPLIT_K ? static_cast<int>(blockIdx.y) : 0;
-  const int blks_per_split = SPLIT_K ? (((nb + S - 1) / S + 3) & ~3) : nb;
-  const int b_start = SPLIT_K ? (s * blks_per_split) : 0;
-  const int b_end = SPLIT_K ? min(nb, b_start + blks_per_split) : nb;
+  const int b_start = SPLIT_K ? ((s * nb) / S) : 0;
+  const int b_end = SPLIT_K ? (((s + 1) * nb) / S) : nb;
 
   const int row0 = tile * 32 + warp * 8;
   const int g_row = row0 + r_loc;
@@ -410,8 +409,9 @@ __global__ void __launch_bounds__(128, 6) k_nvfp4_sp_m1_sm120(
       if (tid < tile_rows) {
         const int r = tile * 32 + tid;
         float sum = 0.0f;
+#pragma unroll 1
         for (int ks = 0; ks < S; ++ks) {
-          const float* p_ws = split_ws + static_cast<size_t>(ks) * N + r;
+          const float* p_ws = split_ws + static_cast<size_t>(ks) * static_cast<size_t>(N) + r;
 #if defined(__CUDA_ARCH__)
           float val;
           asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(val) : "l"(p_ws));
@@ -433,11 +433,11 @@ __global__ void __launch_bounds__(128, 6) k_nvfp4_sp_m1_sm120(
 // Notice `NVFP4-SP` lane row `r = lane >> 2` MATCHES `mma_m16n8k16` row `g = lane >> 2` identically!
 // `NP = 4` (`M = 17..32`) stages `32 x 256` FP16 activations (`16.5 KiB` SMEM, 0 bank conflicts) and evaluates all
 // 32 speculative tree nodes in ONE single weight read across LPDDR5X / GDDR7 (cutting `M=17..32` latency in half on GB10!).
-template <int NP>
+template <int NP, bool kHalfChunk = (NP == 4)>
 struct alignas(16) Nvfp4TcSmem {
-  static constexpr int kChunkBlks = (NP == 4) ? 4 : 8;          // 256 cols (NP=4) or 512 cols (NP=1,2) per barrier
-  static constexpr int kTokStrideU32 = kChunkBlks * 32 + 4;     // 132 (NP=4) or 260 (NP=1,2) uint32 (16B aligned, 0 bank conflicts!)
-  uint32_t x_h2[NP * 8][kTokStrideU32];                         // 8.3 KiB (NP=1), 16.6 KiB (NP=2), or 16.5 KiB (NP=4)
+  static constexpr int kChunkBlks = kHalfChunk ? 4 : 8;         // 256 cols (half-chunk) or 512 cols (full-chunk) per barrier
+  static constexpr int kTokStrideU32 = kChunkBlks * 32 + 4;     // 132 or 260 uint32 (16B aligned, 0 bank conflicts!)
+  uint32_t x_h2[NP * 8][kTokStrideU32];                         // 8.3 KiB (NP=1), 8.4/16.6 KiB (NP=2), or 16.5 KiB (NP=4)
   int is_last_split;
 };
 
@@ -448,11 +448,18 @@ __global__ void __launch_bounds__(128, (NP == 4) ? 5 : 6) k_nvfp4_sp_tc_sm120(
     OutSegT out_segs, bool accumulate,
     int S, float* __restrict__ split_ws, unsigned int* __restrict__ split_cnt) {
   static_assert(NP == 1 || NP == 2 || NP == 4, "NP must be 1 (M<=8), 2 (M<=16), or 4 (M<=32)");
-  static constexpr int kChunkBlks = Nvfp4TcSmem<NP>::kChunkBlks;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 1000)
+  // On Ada sm_89, halving NP=2 SMEM (16.6 -> 8.4 KiB) unlocks 6+ CTAs/SM (+8.5% DFlash);
+  // on Blackwell sm_120a (170 SMs), full 8-block chunks avoid 2x barrier overhead (+4-8% at M=16!).
+  static constexpr bool kHalfChunk = (NP >= 2);
+#else
+  static constexpr bool kHalfChunk = (NP == 4);
+#endif
+  static constexpr int kChunkBlks = Nvfp4TcSmem<NP, kHalfChunk>::kChunkBlks;
   static constexpr int kChunkU4 = kChunkBlks * 8;
-  static constexpr int kChunkU4Shift = (NP == 4) ? 5 : 6;
+  static constexpr int kChunkU4Shift = kHalfChunk ? 5 : 6;
   static constexpr int kStageIters = (NP * 8 * kChunkU4) / 128;
-  __shared__ Nvfp4TcSmem<NP> sm;
+  __shared__ Nvfp4TcSmem<NP, kHalfChunk> sm;
 
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
@@ -467,9 +474,15 @@ __global__ void __launch_bounds__(128, (NP == 4) ? 5 : 6) k_nvfp4_sp_tc_sm120(
   (void)full_rows;
 
   const int s = SPLIT_K ? static_cast<int>(blockIdx.y) : 0;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 1000)
+  const int n_chunks = (nb + kChunkBlks - 1) / kChunkBlks;
+  const int b_start = SPLIT_K ? (((s * n_chunks) / S) * kChunkBlks) : 0;
+  const int b_end = SPLIT_K ? min(nb, (((s + 1) * n_chunks) / S) * kChunkBlks) : nb;
+#else
   const int blks_per_split = SPLIT_K ? (((nb + S - 1) / S + 7) & ~7) : nb;
   const int b_start = SPLIT_K ? (s * blks_per_split) : 0;
   const int b_end = SPLIT_K ? min(nb, b_start + blks_per_split) : nb;
+#endif
 
   const int row0 = tile * 64 + warp * 16;
   const int row1 = row0 + 8;
@@ -575,8 +588,16 @@ __global__ void __launch_bounds__(128, (NP == 4) ? 5 : 6) k_nvfp4_sp_tc_sm120(
           // Sprint C Full-Rate `mma_m16n8k16_f16_f16` (104 TFLOPS on 5060 Ti / 419 TFLOPS on 5090 — 2x faster!):
           // Pure E2M1 in [-6,+6] feeds directly into `mma_m16n8k16_f16_f16` (0 `__hmul2` weight scaling!),
           // then exact `4.0f * ue4m3` scale is applied in FP32 (`0` overflow even when `ue4m3 == 448.0`!).
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890) && (__CUDA_ARCH__ < 1000)
+          const uint32_t sc01_h2 = vx::gpu::cvt_ue4m3x2_to_f16x2_u32(
+              static_cast<uint16_t>(sc0_cur) | (static_cast<uint16_t>(sc1_cur) << 8));
+          const float2 sc01_f = __half22float2(*reinterpret_cast<const __half2*>(&sc01_h2));
+          const float sc0_f32_lane = sc01_f.x * 4.0f;
+          const float sc1_f32_lane = sc01_f.y * 4.0f;
+#else
           const float sc0_f32_lane = ue4m3_to_f32_dev(sc0_cur) * 4.0f;
           const float sc1_f32_lane = ue4m3_to_f32_dev(sc1_cur) * 4.0f;
+#endif
 
           const uint32_t* x_ldm_blk = &sm.x_h2[ldm_tok][bl * 32 + ldm_k4];
 
@@ -737,7 +758,7 @@ __global__ void __launch_bounds__(128, (NP == 4) ? 5 : 6) k_nvfp4_sp_tc_sm120(
         const int g_row = tile * 64 + r_loc;
         float sum = 0.0f;
         for (int ks = 0; ks < S; ++ks) {
-          const float* p_ws = split_ws + (static_cast<size_t>(ks) * kSplitTokStride + t) * N + g_row;
+          const float* p_ws = split_ws + (static_cast<size_t>(ks) * kSplitTokStride + t) * static_cast<size_t>(N) + g_row;
 #if defined(__CUDA_ARCH__)
           float val;
           asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(val) : "l"(p_ws));
@@ -764,11 +785,16 @@ __global__ void __launch_bounds__(128, 5) k_f16_tc_sm120(
     OutSegT out_segs, bool accumulate,
     int S, float* __restrict__ split_ws, unsigned int* __restrict__ split_cnt) {
   static_assert(NP == 1 || NP == 2 || NP == 4, "NP must be 1, 2, or 4");
-  static constexpr int kChunkBlks = Nvfp4TcSmem<NP>::kChunkBlks;  // 8 (NP=1,2) or 4 (NP=4) blocks of 64 cols
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 1000)
+  static constexpr bool kHalfChunk = (NP >= 2);
+#else
+  static constexpr bool kHalfChunk = (NP == 4);
+#endif
+  static constexpr int kChunkBlks = Nvfp4TcSmem<NP, kHalfChunk>::kChunkBlks;
   static constexpr int kChunkU4 = kChunkBlks * 8;
-  static constexpr int kChunkU4Shift = (NP == 4) ? 5 : 6;
+  static constexpr int kChunkU4Shift = kHalfChunk ? 5 : 6;
   static constexpr int kStageIters = (NP * 8 * kChunkU4) / 128;
-  __shared__ Nvfp4TcSmem<NP> sm;
+  __shared__ Nvfp4TcSmem<NP, kHalfChunk> sm;
   __shared__ alignas(16) __half w_sm[4][16][24];  // 3,072 B, stride 48B (12 banks -> gcd(12,32)=4 -> 0 bank conflicts!)
 
   const int tid = static_cast<int>(threadIdx.x);
@@ -782,9 +808,15 @@ __global__ void __launch_bounds__(128, 5) k_f16_tc_sm120(
   if (tile * 64 >= N) return;
 
   const int s = SPLIT_K ? static_cast<int>(blockIdx.y) : 0;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 1000)
+  const int n_chunks = (nb + kChunkBlks - 1) / kChunkBlks;
+  const int b_start = SPLIT_K ? (((s * n_chunks) / S) * kChunkBlks) : 0;
+  const int b_end = SPLIT_K ? min(nb, (((s + 1) * n_chunks) / S) * kChunkBlks) : nb;
+#else
   const int blks_per_split = SPLIT_K ? (((nb + S - 1) / S + 3) & ~3) : nb;
   const int b_start = SPLIT_K ? (s * blks_per_split) : 0;
   const int b_end = SPLIT_K ? min(nb, b_start + blks_per_split) : nb;
+#endif
 
   const int row0 = tile * 64 + warp * 16;
   const int row1 = row0 + 8;
@@ -926,7 +958,7 @@ __global__ void __launch_bounds__(128, 5) k_f16_tc_sm120(
         const int g_row = tile * 64 + r_loc;
         float sum = 0.0f;
         for (int ks = 0; ks < S; ++ks) {
-          const float* p_ws = split_ws + (static_cast<size_t>(ks) * kSplitTokStride + t) * N + g_row;
+          const float* p_ws = split_ws + (static_cast<size_t>(ks) * kSplitTokStride + t) * static_cast<size_t>(N) + g_row;
 #if defined(__CUDA_ARCH__)
           float val;
           asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(val) : "l"(p_ws));

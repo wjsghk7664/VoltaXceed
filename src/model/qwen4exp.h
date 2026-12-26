@@ -3,6 +3,7 @@
 //   - Qwen3.8-Flash-Next / Qwen4 (GGUF arch "qwen4exp")
 //   - Mistral 5 / NemoChonk (GGUF arch "mistral5")
 //   - Gemma 4 MoE 26B-A4B (GGUF arch "gemma4")
+//   - Tencent Hy4.1-flash (GGUF arch "hy_v4_flash")
 // Hyperparameters from GGUF metadata, per-layer mixer/FFN kinds, and tensor roles feed the memory ledger
 // (plan/ledger.h), planners, GPU engines, and serving stack.
 #include <array>
@@ -15,7 +16,7 @@
 
 namespace vx::model {
 
-enum class ArchKind : uint8_t { Qwen4Exp = 0, Mistral5 = 1, Gemma4 = 2 };
+enum class ArchKind : uint8_t { Qwen4Exp = 0, Mistral5 = 1, Gemma4 = 2, HyV4Flash = 3 };
 
 enum class FfnKind : uint8_t { MoE = 0, DenseReLU2 = 1, None = 2 };
 
@@ -24,6 +25,7 @@ struct HParams {
   ArchKind arch_kind = ArchKind::Qwen4Exp;
   bool is_mistral5() const { return arch_kind == ArchKind::Mistral5; }
   bool is_gemma4() const { return arch_kind == ArchKind::Gemma4; }
+  bool is_hy4() const { return arch_kind == ArchKind::HyV4Flash; }
   int n_layer = 0, n_layer_all = 0, n_layer_nextn = 0;
   int n_moe_layer = 0, n_dense_ffn_layer = 0, n_mixer_only_layer = 0;
   int n_embd = 0, n_vocab = 0, active_vocab = 0, ctx_train = 0;
@@ -67,6 +69,17 @@ struct HParams {
   bool attention_k_eq_v = false;       // Global layers reuse K_raw for V_raw (before k_norm/RoPE)
   bool tied_embeddings = false;        // output.weight absent -> tied to token_embd.weight
   std::vector<uint8_t> layer_is_swa;   // [n_layer]: 1 = SWA, 0 = Global
+  // Hy4.1-flash (hy_v4_flash) Hybrid Gated-MLA + Compressed DSA Indexer + LatentMoE + Engram + DFly2.1
+  int q_lora_rank = 0;                 // 1024
+  int kv_lora_rank = 0;                // 512
+  int qk_nope_head_dim = 0;            // 192
+  int qk_rope_head_dim = 0;            // 64
+  int n_head_swa = 0;                  // 64 (vs n_head = 32 on DSA layers)
+  int indexer_compress_ratio = 4;      // 4-token gated pooling group size
+  int indexer_group_topk = 0;          // 512 groups (= 2048 tokens)
+  double swiglu_limit = 0.0;           // 10.0 clamped SwiGLU on routed experts
+  std::string engram_file;             // sidecar Engram Q8_0 GGUF filename
+  std::string dfly_file;               // sidecar DFly2.1 drafter GGUF filename
 };
 
 enum class LayerKind { GDN, QSA };
@@ -115,6 +128,7 @@ struct ModelBinding {
 ModelBinding bind_qwen4exp(const gguf::ModelFiles& mf);
 ModelBinding bind_mistral5(const gguf::ModelFiles& mf);
 ModelBinding bind_gemma4(const gguf::ModelFiles& mf);
+ModelBinding bind_hy4(const gguf::ModelFiles& mf);
 ModelBinding bind_model(const gguf::ModelFiles& mf);
 
 const char* layer_kind_name(LayerKind k);

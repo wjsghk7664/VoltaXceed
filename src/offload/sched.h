@@ -152,6 +152,7 @@ class Scheduler {
   int expected_landings(int layer) const;
   // split_model: the coming window's rows; rebuilds the tables when its R bucket differs from the one they were built for
   void set_rows(int rows);
+  bool would_change_rows(int rows) const { return rbucket(rows) != rb_; }
   int g2_budget() const { return g2_; }
   // the moving market's rent (us of critical path per VRAM byte and window): what a prefetched blob's slot costs
   void set_rent(double us_per_byte) {
@@ -227,6 +228,8 @@ class Scheduler {
   double pred_win_ms_ = 0.0, ewma_win_ms_ = 0.0;
   double cpu_ewma_us_ = 0.0, pull_ewma_us_ = 0.0, stall_ewma_us_ = 0.0;
   double cpu_wait_ewma_us_ = 0.0, cpu_items_ewma_ = 1.0;
+  std::array<double, kMaxItems + 1> max_rounds_{};
+  bool all_c1_fixed_ = false;
   uint32_t drift_windows_ = 0, calm_windows_ = 0, replan_cooldown_ = 0;
   uint64_t replan_count_ = 0;
 };

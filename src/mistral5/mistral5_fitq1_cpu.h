@@ -23,7 +23,7 @@ CpuIsa select_cpu_isa();
 const char* cpu_isa_name(CpuIsa isa);
 
 // Recommended physical-core worker count (honors VX_M5_CPU_THREADS; leaves 1 core for GPU driver on >= 6-core CPUs).
-int default_cpu_threads();
+int default_cpu_threads(bool include_e_cores = false);
 
 // Zero-copy host descriptor for one FITQ 1.0 routed MoE expert (Up [exp_ff, D_lat] + Down [D_lat, exp_ff]).
 struct HostExpertDesc {

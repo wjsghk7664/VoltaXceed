@@ -107,6 +107,44 @@ StateShape state_shape(const model::ModelBinding& mb) {
   s.key_len = hp.key_length;
   s.value_len = hp.value_length > 0 ? hp.value_length : hp.key_length;
   s.ix_dim = hp.indexer_key_length;
+  if (hp.is_hy4()) {
+    s.n_qsa = 0;
+    s.n_gdn = 0;
+    s.n_swa = 0;
+    for (int l = 0; l < hp.n_layer; ++l) {
+      const bool swa = (static_cast<size_t>(l) < hp.layer_is_swa.size()) ? (hp.layer_is_swa[static_cast<size_t>(l)] != 0) : false;
+      if (swa) ++s.n_swa;
+      else ++s.n_qsa;
+    }
+    // Compressed MLA K_cache stores ONLY kv_lora + qk_rope (576 floats/token, single KV head, no separate V cache!)
+    const int k_lat = (hp.kv_lora_rank > 0 ? hp.kv_lora_rank : 512) + (hp.qk_rope_head_dim > 0 ? hp.qk_rope_head_dim : 64);
+    s.kv_heads = 1;
+    s.key_len = k_lat;
+    s.value_len = 0;
+    s.swa_kv_heads = 1;
+    s.swa_key_len = k_lat;
+    s.swa_value_len = 0;
+    s.swa_window = hp.sliding_window > 0 ? hp.sliding_window : 512;
+    s.ix_dim = hp.indexer_key_length > 0 ? hp.indexer_key_length : 128;
+    s.ix_ratio = std::max(1, hp.indexer_compress_ratio);
+    s.ix_matches_kv_dtype = false;
+    s.has_ix_ring = true;
+    s.ple_slots = 0;  // 0-VRAM host Engram
+    s.hch = hp.n_embd * std::max(1, hp.hc_count);
+    const uint64_t H = static_cast<uint64_t>(hp.n_embd);
+    const uint64_t HCH = static_cast<uint64_t>(s.hch);
+    const uint64_t max_h = static_cast<uint64_t>(std::max(hp.n_head, hp.n_head_swa));
+    const uint64_t qq = max_h * static_cast<uint64_t>(hp.key_length > 0 ? hp.key_length : 256);
+    const uint64_t K = static_cast<uint64_t>(hp.n_expert_used);
+    const uint64_t ff = static_cast<uint64_t>(hp.expert_ff);
+    const uint64_t fs = static_cast<uint64_t>(std::max(hp.shared_ff, hp.dense_ff));
+    const uint64_t D = static_cast<uint64_t>(hp.moe_latent_dim > 0 ? hp.moe_latent_dim : hp.n_embd);
+    s.act_floats_per_row = 4 * HCH + 6 * H + 3 * qq + static_cast<uint64_t>(k_lat) * 2 +
+                           static_cast<uint64_t>(hp.indexer_heads) * static_cast<uint64_t>(s.ix_dim) +
+                           static_cast<uint64_t>(hp.n_expert) + 4 * K + 2 * D + K * (2 * ff + D) + 2 * fs + 128;
+    s.vocab = hp.effective_vocab();
+    return s;
+  }
   if (hp.is_gemma4()) {
     s.n_qsa = 0;
     s.n_gdn = 0;

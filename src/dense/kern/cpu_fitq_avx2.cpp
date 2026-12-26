@@ -460,7 +460,7 @@ inline void fitq_dot_row_multi_i8_avx2(const uint8_t* row, int nb,
       const float d_xd = d * x_d8[static_cast<size_t>(r) * nb + b];
       v_acc[r] = _mm256_fmadd_ps(v_dot, _mm256_set1_ps(d_xd), v_acc[r]);
       if constexpr (Tr::kCentreRem != 0.0f) {
-        c_acc[r] += d * x_sum[static_cast<size_t>(r) * nb + b];
+        if (x_sum) c_acc[r] += d * x_sum[static_cast<size_t>(r) * nb + b];
       }
     }
   }
@@ -1937,7 +1937,9 @@ void CpuFfnPool::run_phase1_worker(int tid) {
     const float* xd = exact_fp32_ ? nullptr : x_d8_.data();
     const int32_t* xqs = exact_fp32_ ? nullptr : x_qsum_.data();
     const float* xr = exact_fp32_ ? x_rot_.data() : nullptr;
-    const float* xs = (exact_fp32_ || job_has_x_sum_) ? x_sum_.data() : nullptr;
+    // Packed FITQ path (`!up_s8`) has no `x_qsum` parameter and always requires `x_sum_`
+    // (which `fitq_unpack_gpu_prequant_avx2` already populates as `scale * sum_a`).
+    const float* xs = (exact_fp32_ || job_has_x_sum_ || !up_s8) ? x_sum_.data() : nullptr;
     const float* thr_ptr = job_gate_thr_per_m_.empty() ? nullptr : job_gate_thr_per_m_.data();
     switch (job_slice_.type) {
       case vx::quant::fitq::kFITQ_T2:

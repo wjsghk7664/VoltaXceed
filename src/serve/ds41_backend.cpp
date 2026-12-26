@@ -59,6 +59,7 @@
 #include "serve/tokenizer.h"
 #include "spec/adaptive_relax.h"
 #include "spec/lang_guard.h"
+#include "spec/offload_spec_policy.h"
 #include "spec/philox.h"
 #include "spec/prose.h"
 #include "spec/sampler.h"
@@ -754,6 +755,9 @@ class Ds41Backend final : public Backend {
       pcfg.pp_peer = trim_ws(epp);
     }
     pcfg.pin_host_ram = true;
+    if (const char* ep = std::getenv("VXDS_PIN_HOST_RAM"); ep && *ep) {
+      pcfg.pin_host_ram = (std::atoi(ep) != 0);
+    }
 
     const Ds41ResolvedPolicy pol = resolve_and_apply_ds41_policy(eff_opt, sel_, pcfg);
 
@@ -772,9 +776,11 @@ class Ds41Backend final : public Backend {
     }
     if (const char* emd = std::getenv("VXDS_DSPARK_MIN_DRAFT")) {
       dspark_min_draft_ = std::clamp(std::atoi(emd), 0, ds41::Config::kMaxDsparkBlock);
+      dspark_legacy_prune_explicit_ = true;
     }
     if (const char* emc = std::getenv("VXDS_DSPARK_MIN_CONF")) {
       dspark_min_conf_ = std::clamp(static_cast<float>(std::atof(emc)), 0.0f, 1.0f);
+      dspark_legacy_prune_explicit_ = true;
     }
     if (drafter_disabled) {
       suffix_draft_on_ = false;
@@ -1013,13 +1019,35 @@ class Ds41Backend final : public Backend {
         adaptive_relax_on_ ? 1 : 0, gpu_sampler_enabled_ ? 1 : 0, grammar_jump_on_ ? 1 : 0);
     info_.expert_residency = pipeline_.vram_residency_ratio();
     info_.offloading = true;
+
+    // Pack #DS5: Closed-loop offload-aware speculative tree/chain pruner (default ON unless
+    // VXDS_OFFLOAD_SPEC=0 or legacy VXDS_DSPARK_MIN_DRAFT/VXDS_DSPARK_MIN_CONF was explicitly pinned).
+    {
+      bool os_en = !dspark_legacy_prune_explicit_;
+      if (const auto eos = parse_env_bool_opt("VXDS_OFFLOAD_SPEC"); eos.has_value()) {
+        os_en = *eos;
+      }
+      offload_spec_cfg_.num_experts = ds41::Config::kNumRoutedExperts;
+      offload_spec_cfg_.experts_per_tok = ds41::Config::kNumExpertsPerTok;
+      offload_spec_cfg_.vram_residency = info_.expert_residency;
+      offload_spec_cfg_.fixed_cost_frac = 0.22;
+      offload_spec_cfg_.cold_slope_scale = 0.56;
+      offload_spec_cfg_.draft_base_rel = 0.14;
+      offload_spec_cfg_.draft_step_rel = 0.015;
+      offload_spec_cfg_.probe_interval = 6;
+      offload_spec_cfg_.enabled = os_en;
+    }
+
     slots_.resize(static_cast<size_t>(max_slots_));
     for (auto& sl : slots_) {
       sl.cur_dspark_b = dspark_b_;
       sl.prose_state = spec::ProseState(prose_tab_);
+      sl.offload_spec.configure(offload_spec_cfg_);
     }
 
-    notes = topo + (topo.empty() || topo.back() == '\n' ? "" : "\n") + pol_line;
+    const bool os_active = !slots_.empty() && slots_[0].offload_spec.is_offload_active();
+    notes = topo + (topo.empty() || topo.back() == '\n' ? "" : "\n") + pol_line +
+            std::format(" offload_spec={}", os_active ? 1 : 0);
   }
 
   const BackendInfo& info() const override { return info_; }
@@ -1195,6 +1223,7 @@ class Ds41Backend final : public Backend {
     sl.need_initial_draft = false;
     sl.lg_code = spec::encode_lang_guard_slot(lg_mode_ == spec::LangGuardMode::Force && !lg_mask_.empty(), 0.0f);
     sl.adaptive_relax.reset();
+    sl.offload_spec.reset_request();
     sl.prose_state = spec::ProseState(prose_tab_);
     sl.first_decode_tok = true;
     sl.suffix.reset({});
@@ -1218,6 +1247,7 @@ class Ds41Backend final : public Backend {
     sl.need_initial_draft = false;
     sl.lg_code = 0;
     sl.adaptive_relax.reset();
+    sl.offload_spec.reset_request();
     sl.prose_state = spec::ProseState(prose_tab_);
     sl.first_decode_tok = true;
     sl.suffix.reset({});
@@ -1261,6 +1291,7 @@ class Ds41Backend final : public Backend {
     // of EVERY request (including parked-slot hits where sl.pos > 0); reset per-request adaptive state here.
     sl.cur_dspark_b = dspark_b_;
     sl.adaptive_relax.reset();
+    sl.offload_spec.reset_request();
     sl.prose_state = spec::ProseState(prose_tab_);
     sl.first_decode_tok = true;
     if (sl.lg_code != 0 && !logits.empty()) {
@@ -1637,10 +1668,55 @@ class Ds41Backend final : public Backend {
           float cur_draft_conf[ds41::Config::kMaxSpecWindow] = {};
           int cur_dspark_drafts = 0;
           float cum_p = 1.0f;
+          double pred_drafts_this_win = 0.0;
           if (sl.has_pending_tree && max_win > 1 && sl.pending_tree.M > 1 && sl.pending_tree.tok[0] == it.root) {
             active_tree = sl.pending_tree;
             for (int i = 0; i < std::max(0, active_tree.M - 1); ++i) cur_draft_conf[i] = sl.draft_conf[i];
-            if (!active_tree.is_tree) {
+            if (sl.offload_spec.is_offload_active()) {
+              // Pack #DS5: Unified optimal offload-aware pruning for BOTH TreeSpark trees AND linear DSpark chains!
+              // Uses exact per-node joint log_prob[u] from GPU TreeSpark (or logistic confidence head for linear)
+              // against online-calibrated coupon-collector verify latency T_hat(M) to maximize lossless E[tau]/T(M).
+              float node_lp[ds41::Config::kMaxSpecWindow] = {};
+              node_lp[0] = 0.0f;
+              if (active_tree.has_log_prob) {
+                for (int i = 1; i < active_tree.M; ++i) node_lp[i] = active_tree.log_prob[i];
+              } else {
+                float acc_lp = 0.0f;
+                for (int i = 1; i < active_tree.M; ++i) {
+                  const float pr = std::clamp(1.0f / (1.0f + std::exp(-sl.draft_conf[i - 1])), 1e-6f, 0.9999f);
+                  acc_lp += std::log(pr);
+                  node_lp[i] = acc_lp;
+                }
+              }
+              const spec::TreePruneResult pr = sl.offload_spec.prune_tree(
+                  active_tree.M, active_tree.parent, node_lp, max_win,
+                  cfg.greedy(), static_cast<double>(samp.relax_r),
+                  /*allow_zero_draft=*/true, /*include_draft_base=*/false);
+
+              ds41::SpecTree pruned_tree;
+              pruned_tree.M = pr.keep_m;
+              pruned_tree.has_log_prob = true;
+              for (int i = 0; i < pr.keep_m; ++i) {
+                const int old_u = static_cast<int>(pr.old_idx[static_cast<size_t>(i)]);
+                pruned_tree.tok[i] = active_tree.tok[old_u];
+                pruned_tree.parent[i] = pr.parent[static_cast<size_t>(i)];
+                pruned_tree.log_prob[i] = node_lp[old_u];
+              }
+              pruned_tree.finalize_masks();
+              if (!pruned_tree.is_tree && pruned_tree.M > 1) {
+                // Trim linear tail immediately after the first EOS/stop token.
+                for (int i = 1; i < pruned_tree.M; ++i) {
+                  if (is_stop_or_eos(pruned_tree.tok[i])) {
+                    pruned_tree.M = i + 1;
+                    pruned_tree.finalize_masks();
+                    break;
+                  }
+                }
+                cum_p = std::exp(std::clamp(pruned_tree.log_prob[pruned_tree.M - 1], -30.0f, 0.0f));
+              }
+              active_tree = pruned_tree;
+              pred_drafts_this_win = std::max(0.0, pr.pred_etau - 1.0);
+            } else if (!active_tree.is_tree) {
               // Wave-8F confidence-calibrated pruning: drop low-confidence tail drafts to save CPU cold MoE!
               int keep_m = 1;
               const int max_d = std::min(active_tree.M - 1, max_win - 1);
@@ -1678,17 +1754,23 @@ class Ds41Backend final : public Backend {
             active_tree.init_linear(&it.root, 1);
           }
 
-          // Wave-8F confidence-gated suffix extension (prevents blind M=12 low-confidence stalls!)
-          if (!active_tree.is_tree && suffix_draft_on_ && max_win > active_tree.M &&
+          // Wave-8F + Pack #DS5 confidence-gated & offload-capped suffix extension
+          const int eff_sfx_win = sl.offload_spec.is_offload_active()
+                                      ? std::min(max_win, 1 + sl.offload_spec.optimal_forced_draft_cap(max_win - 1, 0.88))
+                                      : max_win;
+          if (!active_tree.is_tree && suffix_draft_on_ && eff_sfx_win > active_tree.M &&
               (active_tree.M == 1 || cum_p >= 0.45f)) {
-            sl.suffix.extend_linear_tree(active_tree, max_win, is_stop_or_eos);
+            sl.suffix.extend_linear_tree(active_tree, eff_sfx_win, is_stop_or_eos);
           }
 
-          // Wave-4B + Extreme Squeeze Pillar 3 (`VX_GRAMMAR_JUMP=1`, default ON when grammar active):
+          // Wave-4B + Extreme Squeeze Pillar 3 + Pack #DS5 (`VX_GRAMMAR_JUMP=1`, default ON when grammar active):
           // validate linear OR TreeSpark draft branches against the grammar DFA and extend deterministic
-          // forced literal spans (JSON keys/punctuation) along the primary branch up to M<=8 cleanly & losslessly!
-          if (cfg.grammar != nullptr && grammar_jump_on_ && max_win > 1) {
-            extend_and_filter_grammar_tree(active_tree, cfg, *it.st, eff_lg_code, max_win, cur_dspark_drafts,
+          // forced literal spans (capped by offload-aware optimal length on low-VRAM GPUs).
+          const int eff_gram_win = sl.offload_spec.is_offload_active()
+                                       ? std::min(max_win, 1 + sl.offload_spec.optimal_forced_draft_cap(max_win - 1, 0.99))
+                                       : max_win;
+          if (cfg.grammar != nullptr && grammar_jump_on_ && eff_gram_win > 1) {
+            extend_and_filter_grammar_tree(active_tree, cfg, *it.st, eff_lg_code, eff_gram_win, cur_dspark_drafts,
                                            it.stop_tokens);
           }
 
@@ -2155,15 +2237,21 @@ class Ds41Backend final : public Backend {
           static const bool step_prof = (std::getenv("VXDS_STEP_PROFILE") != nullptr &&
                                          std::atoi(std::getenv("VXDS_STEP_PROFILE")) != 0);
           ds41::SingleNodeStepProfile sprof {};
+          const bool need_sprof = step_prof || sl.offload_spec.is_offload_active();
           if (!pipeline_.forward_single_node(
                   active_tree.tok, active_tree.M, sl.pos,
                   /*image_mask=*/nullptr, /*vision_override_f16=*/nullptr,
                   /*is_prefill=*/false, want_next_draft, samp,
                   is_tree_win ? &active_tree : nullptr,
                   &n_acc, acc, want_next_draft ? &next_tree : nullptr, sl.draft_conf,
-                  &ferr, step_prof ? &sprof : nullptr, /*out_last_logits=*/nullptr,
+                  &ferr, need_sprof ? &sprof : nullptr, /*out_last_logits=*/nullptr,
                   host_cb_ptr, /*prompt_total_end_pos=*/-1, gpu_cb_ptr)) {
             throw_forward_error(it.slot, "decode", ferr);
+          }
+          if (sl.offload_spec.is_offload_active()) {
+            const double ver_ms = static_cast<double>(sprof.pre_ms + sprof.tpep_ms + sprof.post_ms + sprof.head_ms);
+            sl.offload_spec.observe_step_timing(active_tree.M, ver_ms, static_cast<double>(sprof.dspark_ms),
+                                                want_next_draft ? sl.cur_dspark_b : 0);
           }
           if (step_prof) {
             const float tot_ms = sprof.pre_ms + sprof.tpep_ms + sprof.post_ms + sprof.head_ms + sprof.dspark_ms;
@@ -2179,11 +2267,17 @@ class Ds41Backend final : public Backend {
                                               : (0.75 * sl.acc_ema + 0.25 * static_cast<double>(n_acc));
           ++sl.acc_steps;
 
-          // Wave-8F adaptive DSpark block size: boost B=5->8 on full-accept streaks, revert when n_acc < 4.
+          // Wave-8F + Pack #DS5 adaptive DSpark block size: boost B=5->7 on full-accept streaks,
+          // shrink to B=4 on low-confidence offloaded stretches to trim DSpark Markov passes cleanly.
           if (dspark_adapt_b_ > dspark_b_) {
             const int max_path = active_tree.is_tree ? (active_tree.max_depth() + 1) : active_tree.M;
-            if (n_acc >= max_path && n_acc >= 4) sl.cur_dspark_b = dspark_adapt_b_;
-            else if (n_acc < 4) sl.cur_dspark_b = dspark_b_;
+            if (n_acc >= max_path && n_acc >= 4) {
+              sl.cur_dspark_b = dspark_adapt_b_;
+            } else if (sl.offload_spec.is_offload_active() && active_tree.M <= 2 && n_acc <= 2) {
+              sl.cur_dspark_b = std::min(dspark_b_, 4);
+            } else if (n_acc < 4) {
+              sl.cur_dspark_b = dspark_b_;
+            }
           }
 
           if (fast_gpu_verify) {
@@ -2218,6 +2312,10 @@ class Ds41Backend final : public Backend {
                 if (cur_draft_conf[j] < 0.0f) ++win_relaxed;
               }
             }
+          }
+          if (sl.offload_spec.is_offload_active() && cur_dspark_drafts > 0) {
+            sl.offload_spec.observe_acceptance(cur_dspark_drafts, std::min(win_accepted, cur_dspark_drafts),
+                                               pred_drafts_this_win, cfg.greedy());
           }
           if (adapt_allowed && win_drafted > 0 && (cfg.relaxed() || it.relax_r > 0.0f)) {
             sl.adaptive_relax.observe(win_drafted, win_accepted, win_relaxed, eff_relax_r);
@@ -2347,6 +2445,7 @@ class Ds41Backend final : public Backend {
     float draft_conf[ds41::Config::kMaxSpecWindow] = {};
     spec::ProseState prose_state;
     spec::AdaptiveRelaxState adaptive_relax;
+    spec::OffloadSpecPolicy offload_spec;
     OnlineSuffixExtender suffix;
     ds41::Ds41KvSnapshot saved_kv;
     bool has_saved_kv = false;
@@ -2554,6 +2653,7 @@ class Ds41Backend final : public Backend {
     sl.need_initial_draft = (ss.pos > 0 && pipeline_.has_dspark());
     sl.cur_dspark_b = dspark_b_;
     sl.adaptive_relax.reset();
+    sl.offload_spec.reset_request();
     sl.prose_state = spec::ProseState(prose_tab_);
     sl.first_decode_tok = true;
     sl.has_saved_kv = false;
@@ -3185,6 +3285,8 @@ class Ds41Backend final : public Backend {
   int dspark_adapt_b_ = 7;  // M = 1 + 7 = 8: exact 1 Volta mma.m8n8k4 tile (avoids M=9 2x tile cliff!)
   int dspark_min_draft_ = 3;
   float dspark_min_conf_ = 0.10f;
+  bool dspark_legacy_prune_explicit_ = false;
+  spec::OffloadSpecConfig offload_spec_cfg_{};
   bool suffix_draft_on_ = true;
   bool grammar_jump_on_ = true;
   bool gpu_sampler_enabled_ = true;

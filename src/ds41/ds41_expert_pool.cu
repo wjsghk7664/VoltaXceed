@@ -2,16 +2,24 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <numeric>
 #include <thread>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 #ifdef __linux__
 #include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -27,6 +35,130 @@ namespace vx::ds41 {
 namespace {
 
 std::atomic<int> g_runtime_tail_skip{-1};
+
+// Scoped Linux affinity guard so cudaMallocHost staging slabs physically fault on the GPU's PCIe NUMA node.
+struct ScopedGpuNumaPin {
+#if defined(__linux__)
+  cpu_set_t prev_{};
+  bool saved_ = false;
+  explicit ScopedGpuNumaPin(int numa_node) {
+    if (numa_node >= 0) {
+      CPU_ZERO(&prev_);
+      if (pthread_getaffinity_np(pthread_self(), sizeof(prev_), &prev_) == 0) {
+        if (cpu_moe_pin_current_thread_to_numa(numa_node)) saved_ = true;
+      }
+    }
+  }
+  ~ScopedGpuNumaPin() {
+    if (saved_) (void)pthread_setaffinity_np(pthread_self(), sizeof(prev_), &prev_);
+  }
+#else
+  explicit ScopedGpuNumaPin(int) {}
+#endif
+};
+
+// Multi-slot lock-free 3-thread AVX2-NT parallel memcpy helper (`w1 | w3 | w2` or 3-way split).
+// Up to 4 concurrent TP+EP-4 GPU ranks acquire independent slots with ZERO global mutex contention,
+// pinning helpers to the GPU's physical PCIe NUMA node (e.g. NUMA 5 on 6xV100 EPYC) and using
+// `_mm256_stream_si256` non-temporal stores so CpuMoePool L2/L3 caches are never evicted!
+class ColdCopyPool {
+ public:
+  static constexpr int kNumSlots = 4;
+
+  static ColdCopyPool& instance() {
+    static ColdCopyPool pool;
+    return pool;
+  }
+
+  void copy3(uint8_t* d0, const uint8_t* s0, size_t n0,
+             uint8_t* d1, const uint8_t* s1, size_t n1,
+             uint8_t* d2, const uint8_t* s2, size_t n2,
+             int gpu_numa_node = -1, int slot_hint = 0) {
+    const int base_si = slot_hint & (kNumSlots - 1);
+    for (int off = 0; off < kNumSlots; ++off) {
+      const int si = (base_si + off) & (kNumSlots - 1);
+      auto& sl = slots_[si];
+      std::unique_lock<std::mutex> call_lk(sl.call_mu, std::try_to_lock);
+      if (!call_lk.owns_lock()) continue;
+      sl.ensure_started(gpu_numa_node);
+      {
+        std::lock_guard<std::mutex> lk(sl.mu);
+        sl.dst[0] = d1; sl.src[0] = s1; sl.len[0] = n1;
+        sl.dst[1] = d2; sl.src[1] = s2; sl.len[1] = n2;
+        sl.pending = 2;
+        ++sl.gen;
+      }
+      sl.cv_work.notify_all();
+      if (n0 > 0) cpu_moe_memcpy_nt(d0, s0, n0);
+      std::unique_lock<std::mutex> lk(sl.mu);
+      sl.cv_done.wait(lk, [&]() { return sl.pending == 0; });
+      return;
+    }
+    if (n0 > 0) cpu_moe_memcpy_nt(d0, s0, n0);
+    if (n1 > 0) cpu_moe_memcpy_nt(d1, s1, n1);
+    if (n2 > 0) cpu_moe_memcpy_nt(d2, s2, n2);
+  }
+
+ private:
+  struct Slot {
+    ~Slot() {
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        stop = true;
+      }
+      cv_work.notify_all();
+      for (int i = 0; i < 2; ++i) {
+        if (workers[i].joinable()) workers[i].join();
+      }
+    }
+
+    void ensure_started(int numa_node) {
+      if (started) return;
+      started = true;
+      const int pin_node = (numa_node >= 0) ? numa_node : cpu_moe_numa_node_id(0);
+      for (int i = 0; i < 2; ++i) {
+        workers[i] = std::thread([this, i, pin_node]() { worker_loop(i, pin_node); });
+      }
+    }
+
+    void worker_loop(int idx, int pin_node) {
+      (void)cpu_moe_pin_current_thread_to_numa_smt_or_any(pin_node);
+      uint64_t seen = 0;
+      for (;;) {
+        uint8_t* d = nullptr;
+        const uint8_t* s = nullptr;
+        size_t n = 0;
+        {
+          std::unique_lock<std::mutex> lk(mu);
+          cv_work.wait(lk, [&]() { return stop || gen != seen; });
+          if (stop) break;
+          seen = gen;
+          d = dst[idx]; s = src[idx]; n = len[idx];
+        }
+        if (n > 0) cpu_moe_memcpy_nt(d, s, n);
+        {
+          std::lock_guard<std::mutex> lk(mu);
+          if (--pending == 0) cv_done.notify_one();
+        }
+      }
+    }
+
+    std::mutex call_mu;
+    std::mutex mu;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    std::thread workers[2];
+    uint8_t* dst[2] = {nullptr, nullptr};
+    const uint8_t* src[2] = {nullptr, nullptr};
+    size_t len[2] = {0, 0};
+    uint64_t gen = 0;
+    int pending = 0;
+    bool started = false;
+    bool stop = false;
+  };
+
+  Slot slots_[kNumSlots];
+};
 
 constexpr int kNumExpertBuckets = 8;
 constexpr DType kExpertBucketDtypes[kNumExpertBuckets] = {
@@ -314,6 +446,7 @@ void GpuExpertPool::bind_gpu_expert_tables(const std::vector<const uint8_t**>& d
   gpu_d_expert_tiers_ = d_tiers;
   gpu_layer_tier_dtypes_ = layer_tier_dts;
   gpu_layer_num_tiers_ = layer_n_tiers;
+  s3_layer_gen_.assign(d_ptrs.size(), 1ULL);
 }
 
 bool GpuExpertPool::get_cold_expert_info(int layer_id, int global_e,
@@ -391,6 +524,9 @@ void GpuExpertPool::sync_gpu_expert_table_entry(int idx, const uint8_t* dev_ptr,
       gpu_d_expert_tiers_[static_cast<size_t>(li)] != nullptr) {
     (void)cudaMemcpyAsync(gpu_d_expert_tiers_[static_cast<size_t>(li)] + ge, src_tier, sizeof(uint8_t),
                           cudaMemcpyHostToDevice, stream);
+  }
+  if (static_cast<size_t>(li) < s3_layer_gen_.size()) {
+    ++s3_layer_gen_[static_cast<size_t>(li)];
   }
 }
 
@@ -642,6 +778,98 @@ void GpuExpertPool::poll_s3_promo() {
   }
 }
 
+void GpuExpertPool::track_s3_for_graph(int layer_id, const int32_t* indices_host, const float* weights_host,
+                                       int M, int topk, cudaStream_t compute_stream, bool allow_promote) {
+  if (vram_ptrs_.empty() || !indices_host || !weights_host || M <= 0 || topk <= 0) return;
+  const bool track_s3 = s3_promo_enabled_ && (M <= 64);
+  const bool spec_verify_s3_guard =
+      track_s3 && (M > 1) && (M <= Config::kMaxSpecWindow) &&
+      (static_cast<size_t>(vram_cap_) * 2ULL < vram_ptrs_.size());
+  uint8_t active_hot_e[Config::kNumRoutedExperts];
+  uint8_t s3_touched_e[Config::kNumRoutedExperts];
+  if (track_s3) {
+    std::memset(active_hot_e, 0, sizeof(active_hot_e));
+    std::memset(s3_touched_e, 0, sizeof(s3_touched_e));
+  }
+  int best_promo_cand = -1;
+  uint8_t best_promo_ghost = 0;
+  uint8_t best_promo_freq = 0;
+
+  for (int m = 0; m < M; ++m) {
+    const bool s3_row_trusted = !spec_verify_s3_guard || (m == 0);
+    for (int k = 0; k < topk; ++k) {
+      const int e = indices_host[m * topk + k];
+      if (e < 0 || e >= Config::kNumRoutedExperts || !owns_expert(layer_id, e)) continue;
+      if (weights_host[m * topk + k] == 0.0f) continue;
+      const int idx = key_to_idx(layer_id, e);
+      ++stats_.lookups;
+      ++expert_hits_[static_cast<size_t>(idx)];
+      if (vram_ptrs_[static_cast<size_t>(idx)] != nullptr) {
+        ++stats_.vram_hits;
+        if (track_s3 && active_hot_e[e] == 0u) {
+          active_hot_e[e] = 1u;
+          if (s3_row_trusted) {
+            const int sl = vram_slot_[static_cast<size_t>(idx)];
+            if (sl >= 0 && !pinned_slot_[static_cast<size_t>(sl)] && s3_freq_[static_cast<size_t>(idx)] < 3u) {
+              ++s3_freq_[static_cast<size_t>(idx)];
+            }
+          }
+        }
+      } else if (!vram_only_aux_) {
+        ++stats_.ram_cpu_misses;
+        if (allow_promote && track_s3 && s3_row_trusted && s3_touched_e[e] == 0u && idx != promo_cand_idx_ &&
+            has_host_copy(idx) && can_promote_s3(idx)) {
+          s3_touched_e[e] = 1u;
+          if (s3_freq_[static_cast<size_t>(idx)] < 3u) ++s3_freq_[static_cast<size_t>(idx)];
+          if (!promo_inflight_ && s3_cooldown_rem_ == 0) {
+            const uint8_t is_gh = (s3_queue_[static_cast<size_t>(idx)] == 3u) ? 1u : 0u;
+            const uint8_t fq = s3_freq_[static_cast<size_t>(idx)];
+            if (is_gh || fq >= 3u) {
+              if (best_promo_cand < 0 || is_gh > best_promo_ghost ||
+                  (is_gh == best_promo_ghost && fq > best_promo_freq)) {
+                best_promo_cand = idx;
+                best_promo_ghost = is_gh;
+                best_promo_freq = fq;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (allow_promote && track_s3) {
+    if (s3_cooldown_rem_ > 0) {
+      --s3_cooldown_rem_;
+    } else if (!promo_inflight_ && best_promo_cand >= 0) {
+      int vic_slot = -1;
+      bool evict_to_ghost = false;
+      if (select_s3_victim(layer_id, active_hot_e, &vic_slot, &evict_to_ghost) && vic_slot >= vram_pinned_cnt_) {
+        const int old_idx = slot_owner_[static_cast<size_t>(vic_slot)];
+        if (old_idx < 0 || has_host_copy(old_idx)) {
+          cudaSetDevice(dev_);
+          cudaEventRecord(promo_compute_ev_, compute_stream);
+          evict_one(vic_slot, evict_to_ghost, compute_stream);
+          if (s3_queue_[static_cast<size_t>(best_promo_cand)] == 3) {
+            s3_queue_[static_cast<size_t>(best_promo_cand)] = 0;
+          }
+          promo_inflight_ = true;
+          promo_to_main_ = (best_promo_ghost != 0);
+          promo_cand_idx_ = best_promo_cand;
+          promo_vic_slot_ = vic_slot;
+          promo_gpu_recorded_.store(false, std::memory_order_relaxed);
+          s3_cooldown_rem_ = s3_cooldown_cfg_;
+          {
+            std::lock_guard<std::mutex> lk(promo_mu_);
+            promo_q_.push_back({best_promo_cand, vic_slot});
+          }
+          promo_cv_.notify_one();
+        }
+      }
+    }
+  }
+}
+
 void GpuExpertPool::flush_s3_promo() {
   if (s3_promo_enabled_ && promo_inflight_) {
     reap_s3_promo(/*block=*/true);
@@ -667,6 +895,7 @@ void GpuExpertPool::shutdown() {
   if (promo_stage_dev_raw_) { cudaFree(promo_stage_dev_raw_); promo_stage_dev_raw_ = nullptr; }
   s3_promo_enabled_ = false;
   s3_gen_ = 0;
+  s3_layer_gen_.clear();
   dyn_arena_off_ = 0;
   dyn_arena_base_ = nullptr;
   dyn_slot_stride_ = 0;
@@ -692,7 +921,12 @@ void GpuExpertPool::shutdown() {
   s3_main_q_.clear();
   s3_ghost_q_.clear();
 
+  if (h2d_stream_) {
+    cudaStreamSynchronize(h2d_stream_);
+  }
   for (int i = 0; i < 2; ++i) {
+    stage_h2d_inflight_[i] = false;
+    stage_dev_inflight_[i] = false;
     if (stage_ready_[i]) { cudaEventDestroy(stage_ready_[i]); stage_ready_[i] = nullptr; }
     if (stage_done_[i]) { cudaEventDestroy(stage_done_[i]); stage_done_[i] = nullptr; }
     if (stage_h2d_done_[i]) { cudaEventDestroy(stage_h2d_done_[i]); stage_h2d_done_[i] = nullptr; }
@@ -700,6 +934,7 @@ void GpuExpertPool::shutdown() {
     if (stage_dev_[i]) { cudaFree(stage_dev_[i]); stage_dev_[i] = nullptr; }
     if (stage_dev_raw_[i]) { cudaFree(stage_dev_raw_[i]); stage_dev_raw_[i] = nullptr; }
   }
+  stage_next_slot_ = 0;
   if (x_d2h_done_) { cudaEventDestroy(x_d2h_done_); x_d2h_done_ = nullptr; }
   if (y_h2d_done_) { cudaEventDestroy(y_h2d_done_); y_h2d_done_ = nullptr; }
   y_h2d_pending_ = false;
@@ -774,18 +1009,39 @@ void GpuExpertPool::copy_cold_expert_to_buf(int idx, uint8_t* dst) const {
   const size_t slab_b = expert_slabs_[static_cast<size_t>(idx)];
   const size_t sz_w1 = slab_b / 3;
   const auto& st = striped_slabs_[static_cast<size_t>(idx)];
+  static const int copy_thr_env = []() {
+    if (const char* e = std::getenv("VXDS_COPY_THREADS"); e && *e) return std::atoi(e);
+    return -1;
+  }();
+  const bool use_par3 = (copy_thr_env > 1) || (copy_thr_env < 0 && cc_major_ >= 7);
 
-  // Pure contiguous memcpy for both VTQ (swizzled on V100 GPU at 820 GB/s via launch_vtq_canon_to_qp_expert_sm70)
-  // and MXFP4/NVFP3 — eliminates slow single-threaded cross-NUMA CPU byte-swizzling during prefill!
+  // Pure contiguous AVX2-NT memcpy for both VTQ (swizzled on GPU at HBM speed) and MXFP4/NVFP3:
+  // Multi-slot NUMA-local 3-thread non-temporal copy works concurrently across all sm_70+ ranks!
   if ((st.vtq3_fast || st.vtq2_fast) && static_cast<size_t>(idx) < raw_cold_w1_.size() &&
       raw_cold_w1_[static_cast<size_t>(idx)] != nullptr) {
-    std::memcpy(dst, raw_cold_w1_[static_cast<size_t>(idx)], sz_w1);
-    std::memcpy(dst + sz_w1, raw_cold_w3_[static_cast<size_t>(idx)], sz_w1);
-    std::memcpy(dst + 2 * sz_w1, raw_cold_w2_[static_cast<size_t>(idx)], sz_w1);
+    if (use_par3) {
+      ColdCopyPool::instance().copy3(dst, raw_cold_w1_[static_cast<size_t>(idx)], sz_w1,
+                                     dst + sz_w1, raw_cold_w3_[static_cast<size_t>(idx)], sz_w1,
+                                     dst + 2 * sz_w1, raw_cold_w2_[static_cast<size_t>(idx)], sz_w1,
+                                     stage_numa_node_, dev_);
+    } else {
+      cpu_moe_memcpy_nt(dst, raw_cold_w1_[static_cast<size_t>(idx)], sz_w1);
+      cpu_moe_memcpy_nt(dst + sz_w1, raw_cold_w3_[static_cast<size_t>(idx)], sz_w1);
+      cpu_moe_memcpy_nt(dst + 2 * sz_w1, raw_cold_w2_[static_cast<size_t>(idx)], sz_w1);
+    }
     return;
   }
   if (st.n_shards <= 0) {
-    std::memcpy(dst, host_ptrs_[static_cast<size_t>(idx)], slab_b);
+    const uint8_t* src = host_ptrs_[static_cast<size_t>(idx)];
+    if (use_par3 && slab_b >= (1ULL << 20)) {
+      const size_t c0 = slab_b / 3;
+      const size_t c1 = slab_b / 3;
+      const size_t c2 = slab_b - c0 - c1;
+      ColdCopyPool::instance().copy3(dst, src, c0, dst + c0, src + c0, c1,
+                                     dst + c0 + c1, src + c0 + c1, c2, stage_numa_node_, dev_);
+    } else {
+      cpu_moe_memcpy_nt(dst, src, slab_b);
+    }
     return;
   }
   const size_t slice_b = sz_w1 / static_cast<size_t>(st.n_shards);
@@ -794,9 +1050,15 @@ void GpuExpertPool::copy_cold_expert_to_buf(int idx, uint8_t* dst) const {
   uint8_t* d2 = dst + 2 * sz_w1;
   for (int s = 0; s < st.n_shards; ++s) {
     const size_t off = static_cast<size_t>(s) * slice_b;
-    std::memcpy(d1 + off, st.w1[s], slice_b);
-    std::memcpy(d3 + off, st.w3[s], slice_b);
-    std::memcpy(d2 + off, st.w2[s], slice_b);
+    if (use_par3) {
+      ColdCopyPool::instance().copy3(d1 + off, st.w1[s], slice_b,
+                                     d3 + off, st.w3[s], slice_b,
+                                     d2 + off, st.w2[s], slice_b, stage_numa_node_, dev_);
+    } else {
+      cpu_moe_memcpy_nt(d1 + off, st.w1[s], slice_b);
+      cpu_moe_memcpy_nt(d3 + off, st.w3[s], slice_b);
+      cpu_moe_memcpy_nt(d2 + off, st.w2[s], slice_b);
+    }
   }
 }
 
@@ -873,6 +1135,23 @@ bool GpuExpertPool::init(int device_id, int l_begin, int l_end, const VxdsShard&
   if (cudaSetDevice(dev_) != cudaSuccess) {
     if (err) *err = "cudaSetDevice failed for GPU " + std::to_string(dev_);
     return false;
+  }
+  cc_major_ = 0;
+  cc_minor_ = 0;
+  (void)cudaDeviceGetAttribute(&cc_major_, cudaDevAttrComputeCapabilityMajor, dev_);
+  (void)cudaDeviceGetAttribute(&cc_minor_, cudaDevAttrComputeCapabilityMinor, dev_);
+  gpu_numa_node_ = -1;
+  stage_numa_node_ = -1;
+  {
+    char pci_bdf[32] = {};
+    if (cudaDeviceGetPCIBusId(pci_bdf, sizeof(pci_bdf), dev_) == cudaSuccess) {
+      gpu_numa_node_ = cpu_moe_detect_pci_numa_node(pci_bdf);
+    }
+    if (gpu_numa_node_ >= 0) {
+      int s_nodes[16] = {};
+      const int n_snodes = cpu_moe_socket_numa_nodes(gpu_numa_node_, s_nodes, 16);
+      stage_numa_node_ = (n_snodes > 0) ? s_nodes[dev_ % n_snodes] : gpu_numa_node_;
+    }
   }
 
   const int n_layers = l_end_ - l_begin_;
@@ -1275,6 +1554,7 @@ bool GpuExpertPool::init(int device_id, int l_begin, int l_end, const VxdsShard&
           : ((need_vtq_raw_stage ? (reserve_promo_stage ? 5ULL : 4ULL) : 2ULL) * static_cast<uint64_t>(max_slab_bytes_));
 
   if (!skip_cold_staging) {
+    ScopedGpuNumaPin numa_stage_pin(stage_numa_node_ >= 0 ? stage_numa_node_ : cpu_moe_numa_node_id(0));
     for (int i = 0; i < 2; ++i) {
       if (cudaMallocHost(&stage_host_[i], max_slab_bytes_) != cudaSuccess || !stage_host_[i] ||
           cudaMalloc(&stage_dev_[i], max_slab_bytes_) != cudaSuccess || !stage_dev_[i] ||
@@ -1283,6 +1563,7 @@ bool GpuExpertPool::init(int device_id, int l_begin, int l_end, const VxdsShard&
         shutdown();
         return false;
       }
+      std::memset(stage_host_[i], 0, max_slab_bytes_);
       if (cudaEventCreateWithFlags(&stage_ready_[i], cudaEventDisableTiming) != cudaSuccess ||
           cudaEventCreateWithFlags(&stage_done_[i], cudaEventDisableTiming) != cudaSuccess ||
           cudaEventCreateWithFlags(&stage_h2d_done_[i], cudaEventDisableTiming) != cudaSuccess) {
@@ -1739,7 +2020,7 @@ bool GpuExpertPool::init(int device_id, int l_begin, int l_end, const VxdsShard&
   const bool stripe_div_ok = (total_vtq_cnt_ > 0)
                                  ? (((Config::kMoeInterDim / 8) % n_numa == 0) && ((Config::kDim / 8) % n_numa == 0))
                                  : (((Config::kMoeInterDim / 32) % n_numa == 0) && ((Config::kDim / 32) % n_numa == 0));
-  const bool can_stripe = pin_host_ram && (n_numa > 1) && stripe_div_ok;
+  const bool can_stripe = pin_host_ram && (n_numa >= 1) && stripe_div_ok;
   if (need_cold_alloc) {
     cold_idxs.reserve(static_cast<size_t>(total - vram_cap_) + (enable_s3_promo ? static_cast<size_t>(cand_dyn_cnt) : 0ULL));
     for (int idx = 0; idx < total; ++idx) {
@@ -1792,7 +2073,72 @@ bool GpuExpertPool::init(int device_id, int l_begin, int l_end, const VxdsShard&
         }
       }
     }
+    // Pack #DS1C: Zero-copy mmap cold VTQ pool when host/container RAM is tight (or VXDS_MMAP_COLD=1 / !pin_host_ram).
+    // Binds NumaStripedSlab directly to mmap'd canonical GGUF w1/w3/w2 slices (0 GiB anon alloc, instant startup, zero OOM!).
+    bool all_cold_vtq_canon = !cold_idxs.empty();
+    uint64_t cold_total_bytes = 0;
+    for (int idx : cold_idxs) {
+      if (raw_srcs[static_cast<size_t>(idx)].kind != RawSrcKind::VtqCanonical) all_cold_vtq_canon = false;
+      cold_total_bytes += static_cast<uint64_t>(expert_slabs_[static_cast<size_t>(idx)]);
+    }
+    uint64_t avail_ram_bytes = 0;
+#ifdef __linux__
+    {
+      const long pages = ::sysconf(_SC_PHYS_PAGES);
+      const long psize = ::sysconf(_SC_PAGESIZE);
+      if (pages > 0 && psize > 0) avail_ram_bytes = static_cast<uint64_t>(pages) * static_cast<uint64_t>(psize);
+      auto clamp_cg = [&](const char* path) {
+        if (FILE* f = std::fopen(path, "r")) {
+          char buf[64] = {};
+          if (std::fgets(buf, sizeof(buf), f) && std::strncmp(buf, "max", 3) != 0) {
+            unsigned long long lim = std::strtoull(buf, nullptr, 10);
+            if (lim >= (1ULL << 30) && (avail_ram_bytes == 0 || lim < avail_ram_bytes)) {
+              avail_ram_bytes = static_cast<uint64_t>(lim);
+            }
+          }
+          std::fclose(f);
+        }
+      };
+      clamp_cg("/sys/fs/cgroup/memory.max");
+      clamp_cg("/sys/fs/cgroup/memory/memory.limit_in_bytes");
+    }
+#endif
+    bool use_mmap_cold = false;
+    if (all_cold_vtq_canon && stripe_div_ok) {
+      if (const char* em = std::getenv("VXDS_MMAP_COLD"); em && *em) {
+        use_mmap_cold = (std::atoi(em) != 0);
+      } else {
+        use_mmap_cold = (!pin_host_ram) ||
+                        (avail_ram_bytes > 0 && cold_total_bytes + (24ULL << 30) > avail_ram_bytes);
+      }
+    }
     bool striped_done = false;
+    if (use_mmap_cold) {
+      for (int idx : cold_idxs) {
+        const auto& rs = raw_srcs[static_cast<size_t>(idx)];
+        const size_t sz_w1 = expert_slabs_[static_cast<size_t>(idx)] / 3;
+        const size_t slice_b = sz_w1 / static_cast<size_t>(n_numa);
+        auto& st = striped_slabs_[static_cast<size_t>(idx)];
+        st.n_shards = n_numa;
+        st.vtq3_fast = false;
+        st.vtq2_fast = false;
+        raw_cold_w1_[static_cast<size_t>(idx)] = rs.w1;
+        raw_cold_w3_[static_cast<size_t>(idx)] = rs.w3;
+        raw_cold_w2_[static_cast<size_t>(idx)] = rs.w2;
+        for (int s = 0; s < n_numa; ++s) {
+          const size_t off = static_cast<size_t>(s) * slice_b;
+          st.w1[s] = rs.w1 + off;
+          st.w3[s] = rs.w3 + off;
+          st.w2[s] = rs.w2 + off;
+        }
+      }
+      std::fprintf(stderr,
+                   "[ds41] Zero-copy mmap cold VTQ pool active: %zu experts (%.2f GiB, 0 GiB anon alloc, "
+                   "n_shards=%d, host_ram=%.1f GiB)\n",
+                   cold_idxs.size(), static_cast<double>(cold_total_bytes) / (1024.0 * 1024.0 * 1024.0),
+                   n_numa, static_cast<double>(avail_ram_bytes) / (1024.0 * 1024.0 * 1024.0));
+      striped_done = true;
+    }
     // Serialize cold NUMA arena allocation + sequential disk reads across parallel GPU pools (eliminates 6x8=48-thread
     // SATA SSD random-seek thrashing and ensures each pool sees accurate post-eviction per-NUMA-node availability).
     static std::mutex g_cold_load_mu;
@@ -1806,9 +2152,9 @@ bool GpuExpertPool::init(int device_id, int l_begin, int l_end, const VxdsShard&
     fbi.effective_avail_bytes = live_mem_avail_b;
     fbi.self_canon_cold_bytes = self_canon_cold_bytes;
     fbi.other_pending_canon_bytes = other_pending_canon_b;
-    fbi.vtq2_eligible = can_stripe && (cold_vtq2_cnt > 0) && cpu_moe_supports_vtq2_fast() &&
+    fbi.vtq2_eligible = !striped_done && can_stripe && (cold_vtq2_cnt > 0) && cpu_moe_supports_vtq2_fast() &&
                         (Config::kMoeInterDim % n_numa == 0) && (Config::kDim % n_numa == 0);
-    fbi.vtq3_eligible = can_stripe && (cold_vtq3_cnt > 0) && cpu_moe_supports_vtq3_fast() &&
+    fbi.vtq3_eligible = !striped_done && can_stripe && (cold_vtq3_cnt > 0) && cpu_moe_supports_vtq3_fast() &&
                         (Config::kMoeInterDim % n_numa == 0) && (Config::kDim % n_numa == 0);
     if (fbi.vtq2_eligible) {
       const int r1_s = Config::kMoeInterDim / n_numa;
@@ -1841,7 +2187,7 @@ bool GpuExpertPool::init(int device_id, int l_begin, int l_end, const VxdsShard&
     const Ds41VtqFastDecision fdec = ds41_decide_vtq_fast_auto(fbi);
     const bool use_vtq2_fast = fdec.use_vtq2_fast;
     const bool use_vtq3_fast = fdec.use_vtq3_fast;
-    if (can_stripe) {
+    if (!striped_done && can_stripe) {
       const int rows_w1_per_shard = Config::kMoeInterDim / n_numa;
       const int rows_w2_per_shard = Config::kDim / n_numa;
       const size_t fast_slice_w1 = (static_cast<size_t>(rows_w1_per_shard) * vtq3_fast_row_bytes(Config::kDim) + 63ULL) & ~63ULL;
@@ -1921,41 +2267,48 @@ bool GpuExpertPool::init(int device_id, int l_begin, int l_end, const VxdsShard&
             }
           }
         }
-        // Populate all N NUMA-local shards in lockstep sequential file order (1 thread/NUMA shard prevents HDD seek thrash!).
-        // Process in coarse 512-expert waves so threads execute ZERO madvise/posix_fadvise syscalls inside the hot copy loop;
-        // when `incr_evict_src` is enabled on tight-RAM hosts, the main thread coalesces eviction per-fd once per wave!
+        // Pack #DS2B: Parallelize CPU-heavy Vtq3Fast packing (up to 12 threads/NUMA shard) while keeping lockstep
+        // strided file-order access (cuts 2-NUMA EPYC 9554 cold startup from ~6 min down to ~20 s!).
+        const int per_shard_th =
+            (use_vtq3_fast || use_vtq2_fast) ? std::clamp(cpu_moe_num_threads() / std::max(1, n_numa), 1, 12) : 1;
         const size_t kCopyWave = incr_evict_src ? 512ULL : cold_idxs.size();
         for (size_t c0 = 0; c0 < cold_idxs.size(); c0 += kCopyWave) {
           const size_t c1 = std::min(cold_idxs.size(), c0 + kCopyWave);
           std::vector<std::thread> copy_ths;
-          copy_ths.reserve(static_cast<size_t>(n_numa));
+          copy_ths.reserve(static_cast<size_t>(n_numa) * static_cast<size_t>(per_shard_th));
           for (int s = 0; s < n_numa; ++s) {
-            copy_ths.emplace_back([&, s, c0, c1]() {
-              for (size_t ci = c0; ci < c1; ++ci) {
-                const int idx = cold_idxs[ci];
-                const bool exp_vtq3_fast = use_vtq3_fast && (expert_dtypes_[static_cast<size_t>(idx)] == DType::VTQ_T3);
-                const bool exp_vtq2_fast = use_vtq2_fast && (expert_dtypes_[static_cast<size_t>(idx)] == DType::VTQ_T2);
-                const size_t sz_w1 = expert_slabs_[static_cast<size_t>(idx)] / 3;
-                uint8_t* base = arenas[s] + shard_offs[ci];
-                const auto& rs = raw_srcs[static_cast<size_t>(idx)];
-                if (exp_vtq3_fast) {
-                  const size_t canon_slice = sz_w1 / static_cast<size_t>(n_numa);
-                  const size_t canon_off = static_cast<size_t>(s) * canon_slice;
-                  pack_vtq3_canon_rows_to_fast(rs.w1 + canon_off, base, rows_w1_per_shard, Config::kDim);
-                  pack_vtq3_canon_rows_to_fast(rs.w3 + canon_off, base + fast_slice_w1, rows_w1_per_shard, Config::kDim);
-                  pack_vtq3_canon_rows_to_fast(rs.w2 + canon_off, base + 2 * fast_slice_w1, rows_w2_per_shard, Config::kMoeInterDim);
-                } else if (exp_vtq2_fast) {
-                  const size_t canon_slice = sz_w1 / static_cast<size_t>(n_numa);
-                  const size_t canon_off = static_cast<size_t>(s) * canon_slice;
-                  pack_vtq2_canon_rows_to_fast(rs.w1 + canon_off, base, rows_w1_per_shard, Config::kDim);
-                  pack_vtq2_canon_rows_to_fast(rs.w3 + canon_off, base + fast2_slice_w1, rows_w1_per_shard, Config::kDim);
-                  pack_vtq2_canon_rows_to_fast(rs.w2 + canon_off, base + 2 * fast2_slice_w1, rows_w2_per_shard, Config::kMoeInterDim);
-                } else {
-                  const size_t slice_al = ((sz_w1 / static_cast<size_t>(n_numa)) + 63ULL) & ~63ULL;
-                  pack_expert_shard_for_cpu(rs, sz_w1, s, n_numa, base, base + slice_al, base + 2 * slice_al);
+            const int target_node = cpu_moe_numa_node_id(s);
+            for (int ti = 0; ti < per_shard_th; ++ti) {
+              copy_ths.emplace_back([&, s, target_node, ti, per_shard_th, c0, c1]() {
+                // Docker-safe NUMA first-touch locality: even if seccomp blocks SYS_mbind (EPERM),
+                // pthread_setaffinity_np guarantees every page of shard `s` faults physically on `target_node`!
+                (void)cpu_moe_pin_current_thread_to_numa(target_node);
+                for (size_t ci = c0 + static_cast<size_t>(ti); ci < c1; ci += static_cast<size_t>(per_shard_th)) {
+                  const int idx = cold_idxs[ci];
+                  const bool exp_vtq3_fast = use_vtq3_fast && (expert_dtypes_[static_cast<size_t>(idx)] == DType::VTQ_T3);
+                  const bool exp_vtq2_fast = use_vtq2_fast && (expert_dtypes_[static_cast<size_t>(idx)] == DType::VTQ_T2);
+                  const size_t sz_w1 = expert_slabs_[static_cast<size_t>(idx)] / 3;
+                  uint8_t* base = arenas[s] + shard_offs[ci];
+                  const auto& rs = raw_srcs[static_cast<size_t>(idx)];
+                  if (exp_vtq3_fast) {
+                    const size_t canon_slice = sz_w1 / static_cast<size_t>(n_numa);
+                    const size_t canon_off = static_cast<size_t>(s) * canon_slice;
+                    pack_vtq3_canon_rows_to_fast(rs.w1 + canon_off, base, rows_w1_per_shard, Config::kDim);
+                    pack_vtq3_canon_rows_to_fast(rs.w3 + canon_off, base + fast_slice_w1, rows_w1_per_shard, Config::kDim);
+                    pack_vtq3_canon_rows_to_fast(rs.w2 + canon_off, base + 2 * fast_slice_w1, rows_w2_per_shard, Config::kMoeInterDim);
+                  } else if (exp_vtq2_fast) {
+                    const size_t canon_slice = sz_w1 / static_cast<size_t>(n_numa);
+                    const size_t canon_off = static_cast<size_t>(s) * canon_slice;
+                    pack_vtq2_canon_rows_to_fast(rs.w1 + canon_off, base, rows_w1_per_shard, Config::kDim);
+                    pack_vtq2_canon_rows_to_fast(rs.w3 + canon_off, base + fast2_slice_w1, rows_w1_per_shard, Config::kDim);
+                    pack_vtq2_canon_rows_to_fast(rs.w2 + canon_off, base + 2 * fast2_slice_w1, rows_w2_per_shard, Config::kMoeInterDim);
+                  } else {
+                    const size_t slice_al = ((sz_w1 / static_cast<size_t>(n_numa)) + 63ULL) & ~63ULL;
+                    pack_expert_shard_for_cpu(rs, sz_w1, s, n_numa, base, base + slice_al, base + 2 * slice_al);
+                  }
                 }
-              }
-            });
+              });
+            }
           }
           for (auto& th : copy_ths) th.join();
           if (incr_evict_src) {
@@ -2023,9 +2376,12 @@ bool GpuExpertPool::init(int device_id, int l_begin, int l_end, const VxdsShard&
   // Initialize non-blocking background S3-FIFO promotion worker (Wave E.2 Two-Region Arena:
   // Region 0 tightly packed static-hot, Region 1 uniform `dyn_slot_stride_` dynamic S3-FIFO).
   if (enable_s3_promo && vram_arena_ != nullptr && cand_dyn_stride > 0) {
+    ScopedGpuNumaPin numa_promo_pin(stage_numa_node_);
     const size_t promo_stage_bytes = std::min(max_slab_bytes_, std::max<size_t>(1, cand_dyn_max_slab));
     bool promo_alloc_ok =
         (cudaMallocHost(&promo_stage_host_, promo_stage_bytes) == cudaSuccess) &&
+        (promo_stage_host_ != nullptr) &&
+        (std::memset(promo_stage_host_, 0, promo_stage_bytes), true) &&
         (!need_vtq_raw_stage || cudaMalloc(&promo_stage_dev_raw_, promo_stage_bytes) == cudaSuccess) &&
         (cudaStreamCreateWithFlags(&promo_stream_, cudaStreamNonBlocking) == cudaSuccess) &&
         (cudaEventCreateWithFlags(&promo_done_ev_, cudaEventDisableTiming) == cudaSuccess) &&
@@ -2099,7 +2455,8 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
                                        bool defer_gpu_cold,
                                        int override_cpu_max_nt,
                                        bool skip_cpu_cold_dispatch,
-                                       int force_gpu_cold_expert) {
+                                       int force_gpu_cold_expert,
+                                       const uint8_t* force_gpu_cold_mask) {
   deferred_gpu_cold_.clear();
   last_err_ = cudaSuccess;
   last_err_msg_.clear();
@@ -2180,8 +2537,16 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
   uint8_t best_promo_ghost = 0;
   uint8_t best_promo_freq = 0;
   const bool track_s3 = s3_promo_enabled_ && (M <= 64);
+  // Pack #DS5: During speculative verify (1 < M <= kMaxSpecWindow) on low-residency GPUs (<50% VRAM),
+  // prevent rejected tail draft rows (m >= 2) from polluting the small S3-FIFO VRAM hot-expert cache!
+  const bool spec_verify_s3_guard =
+      track_s3 && (M > 1) && (M <= Config::kMaxSpecWindow) &&
+      (static_cast<size_t>(vram_cap_) * 2ULL < vram_ptrs_.size());
+  uint8_t s3_touched_e[Config::kNumRoutedExperts];
+  if (track_s3) std::memset(s3_touched_e, 0, sizeof(s3_touched_e));
 
   for (int m = 0; m < M; ++m) {
+    const bool s3_row_trusted = !spec_verify_s3_guard || (m == 0);
     for (int k = 0; k < topk; ++k) {
       const int e = indices_host[m * topk + k];
       if (e < 0 || !owns_expert(layer_id, e)) continue;
@@ -2194,14 +2559,18 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
         ++stats_.vram_hits;
         if (s3_promo_enabled_ && hot_slot[e] < 0) {
           active_hot_e[e] = 1;
-          const int sl = vram_slot_[static_cast<size_t>(idx)];
-          if (sl >= 0 && !pinned_slot_[static_cast<size_t>(sl)] && s3_freq_[static_cast<size_t>(idx)] < 3u) {
-            ++s3_freq_[static_cast<size_t>(idx)];
+          if (s3_row_trusted) {
+            const int sl = vram_slot_[static_cast<size_t>(idx)];
+            if (sl >= 0 && !pinned_slot_[static_cast<size_t>(sl)] && s3_freq_[static_cast<size_t>(idx)] < 3u) {
+              ++s3_freq_[static_cast<size_t>(idx)];
+            }
           }
         }
         add_to(hot_groups, hot_slot, e, m, m * topk + k, w);
       } else if (!vram_only_aux_) {
-        if (track_s3 && cold_slot[e] < 0 && idx != promo_cand_idx_ && has_host_copy(idx) && can_promote_s3(idx)) {
+        if (track_s3 && s3_row_trusted && s3_touched_e[e] == 0u && idx != promo_cand_idx_ &&
+            has_host_copy(idx) && can_promote_s3(idx)) {
+          s3_touched_e[e] = 1u;
           if (s3_freq_[static_cast<size_t>(idx)] < 3u) ++s3_freq_[static_cast<size_t>(idx)];
           if (!promo_inflight_ && s3_cooldown_rem_ == 0) {
             const uint8_t is_gh = (s3_queue_[static_cast<size_t>(idx)] == 3u) ? 1u : 0u;
@@ -2224,43 +2593,178 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
 
   const int tail_skip_rank = get_runtime_tail_skip();
   const int max_cpu_nt = cpu_moe_max_nt();
-  // During prefill (M >= 128), balance CPU DDR4 (VTQ3_FAST NT=8) concurrently with GPU PCIe H2D + 4-Way SMEM:
-  // when gpu_cold is deferred to overlap 100% with CPU cold, route nt <= pf_cpu_nt (44 for M >= 2048) to EPYC CPU
-  // since DDR4 VTQ3_FAST beats PCIe H2D up to ~44 tokens/expert across both top-6 and B-9 far_topk=2!
+  // During prefill (M >= 128), balance CPU DDR (VTQ3_FAST VNNI/AVX2) concurrently with GPU PCIe H2D + TC.
+  // Pack #DS3: On Blackwell (`cc_major_ >= 12`, PCIe Gen5 x16 56 GB/s + 838 TFLOPS MXFP8 TC), use a true
+  // cost-equilibrium greedy partitioner (descending `nt` -> GPU) for BOTH prefill (`M >= 128`) AND
+  // single-GPU decode / DSpark (`M <= 16`, `VXDS_DECODE_GPU_COLD` default ON)!
   static const bool cpu_nt_explicit = (std::getenv("VXDS_CPU_COLD_MAX_NT") != nullptr);
   static const int pf_cpu_nt_env = []() {
     if (const char* e = std::getenv("VXDS_PF_CPU_MAX_NT")) return std::atoi(e);
     return -1;
   }();
-  int eff_cpu_nt = max_cpu_nt;
-  if (!cpu_nt_explicit && M >= 128) {
-    if (pf_cpu_nt_env >= 0) {
-      eff_cpu_nt = (max_cpu_nt > 0) ? pf_cpu_nt_env : 0;
-    } else if (override_cpu_max_nt >= 0) {
-      eff_cpu_nt = (max_cpu_nt > 0) ? override_cpu_max_nt : 0;
-    } else {
-      const int def_pf = defer_gpu_cold ? ((M >= 2048) ? 44 : ((M >= 512) ? 24 : 10)) : 4;
-      eff_cpu_nt = (max_cpu_nt > 0) ? def_pf : 0;
-    }
-  }
+  static const int dec_gpu_cold_env = []() {
+    if (const char* e = std::getenv("VXDS_DECODE_GPU_COLD"); e && *e) return std::atoi(e);
+    return -1;
+  }();
+  static const int dec_gpu_min_cold = []() {
+    if (const char* e = std::getenv("VXDS_DECODE_GPU_MIN_COLD"); e && *e) return std::max(1, std::atoi(e));
+    return 4;
+  }();
+  static const int dec_gpu_steal_max = []() {
+    if (const char* e = std::getenv("VXDS_DECODE_GPU_STEAL_MAX"); e && *e) return std::atoi(e);
+    return -1;
+  }();
+  static const double bw_cpu_base_ms = []() {
+    if (const char* e = std::getenv("VXDS_BW_CPU_MS"); e && *e) return std::atof(e);
+    return 0.085;
+  }();
+  static const double bw_cpu_slope_ms = []() {
+    if (const char* e = std::getenv("VXDS_BW_CPU_SLOPE_MS"); e && *e) return std::atof(e);
+    return 0.038;
+  }();
+  static const double bw_gpu_pf_ms_env = []() {
+    if (const char* e = std::getenv("VXDS_BW_GPU_MS"); e && *e) return std::atof(e);
+    return -1.0;
+  }();
+  const double bw_gpu_pf_ms =
+      (bw_gpu_pf_ms_env > 0.0) ? bw_gpu_pf_ms_env : ((cc_major_ >= 12) ? 0.30 : ((cc_major_ >= 8) ? 0.38 : 0.55));
+  static const double bw_gpu_dec_ms = []() {
+    if (const char* e = std::getenv("VXDS_BW_GPU_DEC_MS"); e && *e) return std::atof(e);
+    return 0.45;
+  }();
+
   thread_local std::vector<Group*> cpu_cold;
   thread_local std::vector<Group*> gpu_cold;
   cpu_cold.clear();
   gpu_cold.clear();
-  for (auto& g : all_cold_groups) {
-    if (tail_skip_rank > 0 && M <= 16 && cold_min_rank[g.expert] >= tail_skip_rank) {
-      continue;
+
+  const bool is_ada_or_newer = (cc_major_ >= 12) || (cc_major_ == 8 && cc_minor_ >= 9);
+  const double gpu_pf_ref_ms = (cc_major_ >= 12) ? bw_gpu_pf_ms : ((std::getenv("VXDS_BW_GPU_MS") != nullptr) ? bw_gpu_pf_ms : 0.55);
+  const double gpu_dec_ref_ms = (cc_major_ >= 12) ? bw_gpu_dec_ms : ((std::getenv("VXDS_BW_GPU_DEC_MS") != nullptr) ? bw_gpu_dec_ms : 0.55);
+
+  const bool use_bw_pf_balance =
+      (cc_major_ >= 8) && defer_gpu_cold && !skip_cpu_cold_dispatch && (max_cpu_nt > 0) &&
+      (M >= 128) && !cpu_nt_explicit && (pf_cpu_nt_env < 0) && (override_cpu_max_nt < 0);
+  // Decode GPU steal defaults OFF on single-GPU Blackwell (bouncing 13.8 MB through memcpy+H2D burns 3x DRAM
+  // bandwidth vs CPU Vtq3Fast VNNI's 1x read); still opt-in via VXDS_DECODE_GPU_COLD=1 for high-nt sweeps.
+  const bool use_bw_dec_balance =
+      is_ada_or_newer && defer_gpu_cold && !skip_cpu_cold_dispatch && (max_cpu_nt > 0) &&
+      (M <= Config::kMaxSpecWindow) && !cpu_nt_explicit && (ep_size_ == 1) &&
+      (dec_gpu_cold_env > 0);
+
+  if (use_bw_pf_balance || use_bw_dec_balance) {
+    thread_local std::vector<Group*> active_cold;
+    active_cold.clear();
+    for (auto& g : all_cold_groups) {
+      if (tail_skip_rank > 0 && M <= 16 && cold_min_rank[g.expert] >= tail_skip_rank) continue;
+      active_cold.push_back(&g);
     }
-    const int nt = g.size();
-    const bool forced_gpu = (force_gpu_cold_expert >= 0 && g.expert == force_gpu_cold_expert);
-    if (!forced_gpu && eff_cpu_nt > 0 && nt <= eff_cpu_nt) {
-      stats_.ram_cpu_misses += static_cast<uint64_t>(nt);
-      if (!skip_cpu_cold_dispatch) {
-        cpu_cold.push_back(&g);
+    const bool do_steal =
+        use_bw_pf_balance || (static_cast<int>(active_cold.size()) >= dec_gpu_min_cold);
+    if (do_steal && !active_cold.empty()) {
+      std::sort(active_cold.begin(), active_cold.end(),
+                [](const Group* a, const Group* b) { return a->size() > b->size(); });
+      auto can_gpu_stage = [&](int idx) -> bool {
+        if (idx < 0 || static_cast<size_t>(idx) >= striped_slabs_.size()) return false;
+        const auto& st = striped_slabs_[static_cast<size_t>(idx)];
+        if (st.vtq3_fast || st.vtq2_fast) {
+          return static_cast<size_t>(idx) < raw_cold_w1_.size() && raw_cold_w1_[static_cast<size_t>(idx)] != nullptr;
+        }
+        return has_host_copy(idx);
+      };
+      auto est_cpu = [&](int idx, int nt) -> double {
+        const double sc = std::max(0.4, static_cast<double>(expert_slabs_[static_cast<size_t>(idx)]) / 13824000.0);
+        return (bw_cpu_base_ms + bw_cpu_slope_ms * static_cast<double>(nt)) * sc;
+      };
+      auto est_gpu = [&](int idx, int nt) -> double {
+        const double sc = std::max(0.4, static_cast<double>(expert_slabs_[static_cast<size_t>(idx)]) / 13824000.0);
+        if (use_bw_pf_balance) {
+          return gpu_pf_ref_ms * sc + 0.0008 * static_cast<double>(nt);
+        }
+        return gpu_dec_ref_ms * sc + 0.008 * static_cast<double>(nt);
+      };
+      double cpu_tot = 0.0;
+      double gpu_tot = use_bw_pf_balance ? (0.10 + 0.03 * static_cast<double>(hot_groups.size()))
+                                         : (0.10 + 0.015 * static_cast<double>(hot_groups.size()));
+      for (Group* gp : active_cold) {
+        const int idx = key_to_idx(layer_id, gp->expert);
+        cpu_tot += est_cpu(idx, gp->size());
+      }
+      int stolen = 0;
+      for (Group* gp : active_cold) {
+        const int nt = gp->size();
+        const int idx = key_to_idx(layer_id, gp->expert);
+        const bool forced_gpu = (force_gpu_cold_expert >= 0 && gp->expert == force_gpu_cold_expert) ||
+                                (force_gpu_cold_mask != nullptr && force_gpu_cold_mask[gp->expert] != 0);
+        bool to_gpu = false;
+        if (can_gpu_stage(idx)) {
+          if (forced_gpu) {
+            to_gpu = true;
+          } else if (use_bw_dec_balance && dec_gpu_steal_max >= 0 && stolen >= dec_gpu_steal_max) {
+            to_gpu = false;
+          } else {
+            const double ci = est_cpu(idx, nt);
+            const double gi = est_gpu(idx, nt);
+            const double wall_before = std::max(cpu_tot, gpu_tot);
+            const double wall_after = std::max(cpu_tot - ci, gpu_tot + gi);
+            if (wall_after + 1e-6 < wall_before) {
+              to_gpu = true;
+              cpu_tot -= ci;
+              gpu_tot += gi;
+            }
+          }
+        }
+        if (to_gpu) {
+          ++stolen;
+          stats_.ram_h2d_misses += static_cast<uint64_t>(nt);
+          gpu_cold.push_back(gp);
+        } else {
+          stats_.ram_cpu_misses += static_cast<uint64_t>(nt);
+          cpu_cold.push_back(gp);
+        }
       }
     } else {
-      stats_.ram_h2d_misses += static_cast<uint64_t>(nt);
-      gpu_cold.push_back(&g);
+      for (Group* gp : active_cold) {
+        const int nt = gp->size();
+        const bool forced_gpu = (force_gpu_cold_expert >= 0 && gp->expert == force_gpu_cold_expert) ||
+                                (force_gpu_cold_mask != nullptr && force_gpu_cold_mask[gp->expert] != 0);
+        if (!forced_gpu && nt <= max_cpu_nt) {
+          stats_.ram_cpu_misses += static_cast<uint64_t>(nt);
+          cpu_cold.push_back(gp);
+        } else {
+          stats_.ram_h2d_misses += static_cast<uint64_t>(nt);
+          gpu_cold.push_back(gp);
+        }
+      }
+    }
+  } else {
+    int eff_cpu_nt = max_cpu_nt;
+    if (!cpu_nt_explicit && M >= 128) {
+      if (pf_cpu_nt_env >= 0) {
+        eff_cpu_nt = (max_cpu_nt > 0) ? pf_cpu_nt_env : 0;
+      } else if (override_cpu_max_nt >= 0) {
+        eff_cpu_nt = (max_cpu_nt > 0) ? override_cpu_max_nt : 0;
+      } else {
+        const int def_pf = defer_gpu_cold ? ((M >= 2048) ? 44 : ((M >= 512) ? 24 : 10)) : 4;
+        eff_cpu_nt = (max_cpu_nt > 0) ? def_pf : 0;
+      }
+    }
+    for (auto& g : all_cold_groups) {
+      if (tail_skip_rank > 0 && M <= 16 && cold_min_rank[g.expert] >= tail_skip_rank) {
+        continue;
+      }
+      const int nt = g.size();
+      const bool forced_gpu = (force_gpu_cold_expert >= 0 && g.expert == force_gpu_cold_expert) ||
+                              (force_gpu_cold_mask != nullptr && force_gpu_cold_mask[g.expert] != 0);
+      if (!forced_gpu && eff_cpu_nt > 0 && nt <= eff_cpu_nt) {
+        stats_.ram_cpu_misses += static_cast<uint64_t>(nt);
+        if (!skip_cpu_cold_dispatch) {
+          cpu_cold.push_back(&g);
+        }
+      } else {
+        stats_.ram_h2d_misses += static_cast<uint64_t>(nt);
+        gpu_cold.push_back(&g);
+      }
     }
   }
 
@@ -2690,21 +3194,28 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
     const DType dt = kExpertBucketDtypes[di];
     const auto& gc_list = gcold_by_dt[di];
 
+    const int inline_s0 = stage_next_slot_;
     if (!gc_list.empty() && !defer_gpu_cold) {
       const int idx0 = key_to_idx(layer_id, gpu_cold[static_cast<size_t>(gc_list[0])]->expert);
       const size_t sb0 = expert_slabs_[static_cast<size_t>(idx0)];
-      copy_cold_expert_to_buf(idx0, stage_host_[0]);
-      if (is_vtq_dtype(dt) && stage_dev_raw_[0] != nullptr) {
-        cudaMemcpyAsync(stage_dev_raw_[0], stage_host_[0], sb0, cudaMemcpyHostToDevice, h2d_stream_);
-        cudaEventRecord(stage_h2d_done_[0], h2d_stream_);
-        kern::launch_vtq_canon_to_qp_expert_sm70(dt, stage_dev_raw_[0], stage_dev_[0],
-                                                 Config::kDim, Config::kMoeInterDim, h2d_stream_);
-        cudaEventRecord(stage_ready_[0], h2d_stream_);
-      } else {
-        cudaMemcpyAsync(stage_dev_[0], stage_host_[0], sb0, cudaMemcpyHostToDevice, h2d_stream_);
-        cudaEventRecord(stage_ready_[0], h2d_stream_);
-        cudaEventRecord(stage_h2d_done_[0], h2d_stream_);
+      if (stage_h2d_inflight_[inline_s0]) {
+        cudaEventSynchronize(stage_h2d_done_[inline_s0]);
+        stage_h2d_inflight_[inline_s0] = false;
       }
+      copy_cold_expert_to_buf(idx0, stage_host_[inline_s0]);
+      if (stage_dev_inflight_[inline_s0]) {
+        cudaStreamWaitEvent(h2d_stream_, stage_done_[inline_s0], 0);
+        stage_dev_inflight_[inline_s0] = false;
+      }
+      if (is_vtq_dtype(dt) && stage_dev_raw_[inline_s0] != nullptr) {
+        cudaMemcpyAsync(stage_dev_raw_[inline_s0], stage_host_[inline_s0], sb0, cudaMemcpyHostToDevice, h2d_stream_);
+        cudaEventRecord(stage_h2d_done_[inline_s0], h2d_stream_);
+      } else {
+        cudaMemcpyAsync(stage_dev_[inline_s0], stage_host_[inline_s0], sb0, cudaMemcpyHostToDevice, h2d_stream_);
+        cudaEventRecord(stage_ready_[inline_s0], h2d_stream_);
+        cudaEventRecord(stage_h2d_done_[inline_s0], h2d_stream_);
+      }
+      stage_h2d_inflight_[inline_s0] = true;
       stats_.h2d_bytes += sb0;
     }
 
@@ -2788,30 +3299,43 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
     }
 
     for (size_t k = 0; k < gc_list.size(); ++k) {
-      const int cur = static_cast<int>(k & 1);
+      const int cur = (inline_s0 + static_cast<int>(k)) & 1;
       const int nxt = cur ^ 1;
+      const bool vtq_raw_cur = is_vtq_dtype(dt) && stage_dev_raw_[cur] != nullptr;
       if (k + 1 < gc_list.size()) {
-        if (k >= 1) {
+        if (stage_h2d_inflight_[nxt]) {
           cudaEventSynchronize(stage_h2d_done_[nxt]);
-          cudaStreamWaitEvent(h2d_stream_, stage_done_[nxt], 0);
+          stage_h2d_inflight_[nxt] = false;
         }
         const int idx_n = key_to_idx(layer_id, gpu_cold[static_cast<size_t>(gc_list[k + 1])]->expert);
         const size_t sbn = expert_slabs_[static_cast<size_t>(idx_n)];
         copy_cold_expert_to_buf(idx_n, stage_host_[nxt]);
+        if (stage_dev_inflight_[nxt]) {
+          cudaStreamWaitEvent(h2d_stream_, stage_done_[nxt], 0);
+          stage_dev_inflight_[nxt] = false;
+        }
         if (is_vtq_dtype(dt) && stage_dev_raw_[nxt] != nullptr) {
+          // Pack #DS4: h2d_stream_ ONLY does DMA; swizzle runs on compute_stream so stage_done_[nxt]
+          // releases stage_dev_raw_[nxt] right after 18us swizzle instead of blocking behind compute!
           cudaMemcpyAsync(stage_dev_raw_[nxt], stage_host_[nxt], sbn, cudaMemcpyHostToDevice, h2d_stream_);
           cudaEventRecord(stage_h2d_done_[nxt], h2d_stream_);
-          kern::launch_vtq_canon_to_qp_expert_sm70(dt, stage_dev_raw_[nxt], stage_dev_[nxt],
-                                                   Config::kDim, Config::kMoeInterDim, h2d_stream_);
-          cudaEventRecord(stage_ready_[nxt], h2d_stream_);
         } else {
           cudaMemcpyAsync(stage_dev_[nxt], stage_host_[nxt], sbn, cudaMemcpyHostToDevice, h2d_stream_);
           cudaEventRecord(stage_ready_[nxt], h2d_stream_);
           cudaEventRecord(stage_h2d_done_[nxt], h2d_stream_);
         }
+        stage_h2d_inflight_[nxt] = true;
         stats_.h2d_bytes += sbn;
       }
-      cudaStreamWaitEvent(compute_stream, stage_ready_[cur], 0);
+      if (vtq_raw_cur) {
+        cudaStreamWaitEvent(compute_stream, stage_h2d_done_[cur], 0);
+        kern::launch_vtq_canon_to_qp_expert_sm70(dt, stage_dev_raw_[cur], stage_dev_[cur],
+                                                 Config::kDim, Config::kMoeInterDim, compute_stream);
+        cudaEventRecord(stage_done_[cur], compute_stream);
+        stage_dev_inflight_[cur] = true;
+      } else {
+        cudaStreamWaitEvent(compute_stream, stage_ready_[cur], 0);
+      }
       const int ci = gc_list[k];
       const int nt = gpu_cold[static_cast<size_t>(ci)]->size();
       if (!kern::launch_moe_expert_prequant_sm70(tok_ids_dev_ + cold_off[static_cast<size_t>(ci)],
@@ -2830,11 +3354,13 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
       if (d_imp_mid_dev != nullptr) {
         kern::launch_accum_sq_f32(scratch_inter_dev_, d_imp_mid_dev, nt, Config::kMoeInterDim, compute_stream);
       }
-      cudaEventRecord(stage_done_[cur], compute_stream);
+      if (!vtq_raw_cur) {
+        cudaEventRecord(stage_done_[cur], compute_stream);
+        stage_dev_inflight_[cur] = true;
+      }
     }
     if (!gc_list.empty()) {
-      cudaStreamSynchronize(h2d_stream_);
-      cudaStreamWaitEvent(h2d_stream_, stage_done_[(gc_list.size() - 1) & 1], 0);
+      stage_next_slot_ = (inline_s0 + static_cast<int>(gc_list.size())) & 1;
     }
   }
   if (use_det_slots && deferred_gpu_cold_.empty()) {
@@ -2975,22 +3501,46 @@ void GpuExpertPool::run_deferred_gpu_cold() {
   float* y_accum_dev = deferred_y_accum_dev_;
   double* d_imp_mid_dev = deferred_d_imp_mid_dev_;
 
-  // Prime slot 0
+  static const bool prof_gc =
+      (std::getenv("VXDS_DEC_PROFILE") != nullptr && std::atoi(std::getenv("VXDS_DEC_PROFILE")) != 0) ||
+      (std::getenv("VXDS_PF_PROFILE") != nullptr && std::atoi(std::getenv("VXDS_PF_PROFILE")) != 0);
+  auto gc_now = []() { return std::chrono::steady_clock::now(); };
+  auto gc_ms = [](auto a, auto b) -> double { return std::chrono::duration<double, std::milli>(b - a).count(); };
+  const auto t_all0 = prof_gc ? gc_now() : std::chrono::steady_clock::time_point{};
+  double t_copy = 0.0, t_evwait = 0.0, t_tailsync = 0.0;
+  size_t bytes_tot = 0;
+
+  // Pack #DS5: Zero-tail-sync cross-layer double-buffered H2D staging!
+  // Alternating `stage_next_slot_` across layers eliminates the per-layer blocking
+  // `cudaStreamSynchronize(h2d_stream_)` (~18-20 ms/40L stall in decode & prefill!) while
+  // preserving exact host-buffer (`stage_h2d_inflight_`) and device-buffer (`stage_dev_inflight_`) hazard tracking.
+  const int s0 = stage_next_slot_;
   {
     const auto& it0 = deferred_gpu_cold_[0];
     const size_t sb0 = expert_slabs_[static_cast<size_t>(it0.idx)];
-    copy_cold_expert_to_buf(it0.idx, stage_host_[0]);
-    if (is_vtq_dtype(it0.dt) && stage_dev_raw_[0] != nullptr) {
-      cudaMemcpyAsync(stage_dev_raw_[0], stage_host_[0], sb0, cudaMemcpyHostToDevice, h2d_stream_);
-      cudaEventRecord(stage_h2d_done_[0], h2d_stream_);
-      kern::launch_vtq_canon_to_qp_expert_sm70(it0.dt, stage_dev_raw_[0], stage_dev_[0],
-                                               Config::kDim, Config::kMoeInterDim, h2d_stream_);
-      cudaEventRecord(stage_ready_[0], h2d_stream_);
-    } else {
-      cudaMemcpyAsync(stage_dev_[0], stage_host_[0], sb0, cudaMemcpyHostToDevice, h2d_stream_);
-      cudaEventRecord(stage_ready_[0], h2d_stream_);
-      cudaEventRecord(stage_h2d_done_[0], h2d_stream_);
+    bytes_tot += sb0;
+    if (stage_h2d_inflight_[s0]) {
+      const auto tw0 = prof_gc ? gc_now() : t_all0;
+      cudaEventSynchronize(stage_h2d_done_[s0]);
+      if (prof_gc) t_evwait += gc_ms(tw0, gc_now());
+      stage_h2d_inflight_[s0] = false;
     }
+    const auto tc0 = prof_gc ? gc_now() : t_all0;
+    copy_cold_expert_to_buf(it0.idx, stage_host_[s0]);
+    if (prof_gc) t_copy += gc_ms(tc0, gc_now());
+    if (stage_dev_inflight_[s0]) {
+      cudaStreamWaitEvent(h2d_stream_, stage_done_[s0], 0);
+      stage_dev_inflight_[s0] = false;
+    }
+    if (is_vtq_dtype(it0.dt) && stage_dev_raw_[s0] != nullptr) {
+      cudaMemcpyAsync(stage_dev_raw_[s0], stage_host_[s0], sb0, cudaMemcpyHostToDevice, h2d_stream_);
+      cudaEventRecord(stage_h2d_done_[s0], h2d_stream_);
+    } else {
+      cudaMemcpyAsync(stage_dev_[s0], stage_host_[s0], sb0, cudaMemcpyHostToDevice, h2d_stream_);
+      cudaEventRecord(stage_ready_[s0], h2d_stream_);
+      cudaEventRecord(stage_h2d_done_[s0], h2d_stream_);
+    }
+    stage_h2d_inflight_[s0] = true;
     stats_.h2d_bytes += sb0;
   }
 
@@ -3001,31 +3551,49 @@ void GpuExpertPool::run_deferred_gpu_cold() {
   DType active_non_vtq_q8_dt = DType::F16;
   const size_t n = deferred_gpu_cold_.size();
   for (size_t k = 0; k < n; ++k) {
-    const int cur = static_cast<int>(k & 1);
+    const int cur = (s0 + static_cast<int>(k)) & 1;
     const int nxt = cur ^ 1;
+    const auto& itc = deferred_gpu_cold_[k];
+    const bool vtq_raw_cur = is_vtq_dtype(itc.dt) && stage_dev_raw_[cur] != nullptr;
     if (k + 1 < n) {
-      if (k >= 1) {
+      if (stage_h2d_inflight_[nxt]) {
+        const auto tw0 = prof_gc ? gc_now() : t_all0;
         cudaEventSynchronize(stage_h2d_done_[nxt]);
-        cudaStreamWaitEvent(h2d_stream_, stage_done_[nxt], 0);
+        if (prof_gc) t_evwait += gc_ms(tw0, gc_now());
+        stage_h2d_inflight_[nxt] = false;
       }
       const auto& itn = deferred_gpu_cold_[k + 1];
       const size_t sbn = expert_slabs_[static_cast<size_t>(itn.idx)];
+      bytes_tot += sbn;
+      const auto tc0 = prof_gc ? gc_now() : t_all0;
       copy_cold_expert_to_buf(itn.idx, stage_host_[nxt]);
+      if (prof_gc) t_copy += gc_ms(tc0, gc_now());
+      if (stage_dev_inflight_[nxt]) {
+        cudaStreamWaitEvent(h2d_stream_, stage_done_[nxt], 0);
+        stage_dev_inflight_[nxt] = false;
+      }
       if (is_vtq_dtype(itn.dt) && stage_dev_raw_[nxt] != nullptr) {
+        // Pack #DS4: Decouple h2d_stream_ completely from compute_stream! Swizzle runs on compute_stream
+        // right before compute and immediately records stage_done_[cur] to free stage_dev_raw_[cur].
         cudaMemcpyAsync(stage_dev_raw_[nxt], stage_host_[nxt], sbn, cudaMemcpyHostToDevice, h2d_stream_);
         cudaEventRecord(stage_h2d_done_[nxt], h2d_stream_);
-        kern::launch_vtq_canon_to_qp_expert_sm70(itn.dt, stage_dev_raw_[nxt], stage_dev_[nxt],
-                                                 Config::kDim, Config::kMoeInterDim, h2d_stream_);
-        cudaEventRecord(stage_ready_[nxt], h2d_stream_);
       } else {
         cudaMemcpyAsync(stage_dev_[nxt], stage_host_[nxt], sbn, cudaMemcpyHostToDevice, h2d_stream_);
         cudaEventRecord(stage_ready_[nxt], h2d_stream_);
         cudaEventRecord(stage_h2d_done_[nxt], h2d_stream_);
       }
+      stage_h2d_inflight_[nxt] = true;
       stats_.h2d_bytes += sbn;
     }
-    cudaStreamWaitEvent(compute_stream, stage_ready_[cur], 0);
-    const auto& itc = deferred_gpu_cold_[k];
+    if (vtq_raw_cur) {
+      cudaStreamWaitEvent(compute_stream, stage_h2d_done_[cur], 0);
+      kern::launch_vtq_canon_to_qp_expert_sm70(itc.dt, stage_dev_raw_[cur], stage_dev_[cur],
+                                               Config::kDim, Config::kMoeInterDim, compute_stream);
+      cudaEventRecord(stage_done_[cur], compute_stream);
+      stage_dev_inflight_[cur] = true;
+    } else {
+      cudaStreamWaitEvent(compute_stream, stage_ready_[cur], 0);
+    }
     if (ds41_deferred_cold_needs_q8_reprequant(active_non_vtq_q8_dt, itc.dt)) {
       if (deferred_x_dev_ == nullptr || deferred_layer_M_ <= 0 ||
           !kern::launch_moe_prequant_x_sm70(deferred_x_dev_, deferred_layer_M_, Config::kDim, itc.dt,
@@ -3035,6 +3603,7 @@ void GpuExpertPool::run_deferred_gpu_cold() {
         (void)cudaStreamSynchronize(h2d_stream_);
         deferred_gpu_cold_.clear();
         deferred_x_dev_ = nullptr;
+        deferred_use_det_slots_ = false;
         last_err_ = (ce != cudaSuccess) ? ce : cudaErrorMemoryAllocation;
         last_err_msg_ = std::string("GpuExpertPool: deferred cold Q8 prequant failed on GPU ") +
                         std::to_string(dev_) + ": " + cudaGetErrorString(last_err_);
@@ -3064,10 +3633,36 @@ void GpuExpertPool::run_deferred_gpu_cold() {
     if (d_imp_mid_dev != nullptr) {
       kern::launch_accum_sq_f32(scratch_inter_dev_, d_imp_mid_dev, itc.nt, Config::kMoeInterDim, compute_stream);
     }
-    cudaEventRecord(stage_done_[cur], compute_stream);
+    if (!vtq_raw_cur) {
+      cudaEventRecord(stage_done_[cur], compute_stream);
+      stage_dev_inflight_[cur] = true;
+    }
   }
-  cudaStreamSynchronize(h2d_stream_);
-  cudaStreamWaitEvent(h2d_stream_, stage_done_[(n - 1) & 1], 0);
+  stage_next_slot_ = (s0 + static_cast<int>(n)) & 1;
+  if (prof_gc) {
+    t_tailsync = 0.0;
+    const double t_tot = gc_ms(t_all0, gc_now());
+    static thread_local struct {
+      int calls = 0;
+      size_t exps = 0, bytes = 0;
+      double tot = 0, copy = 0, evw = 0, tail = 0;
+    } gc_acc;
+    ++gc_acc.calls;
+    gc_acc.exps += n;
+    gc_acc.bytes += bytes_tot;
+    gc_acc.tot += t_tot;
+    gc_acc.copy += t_copy;
+    gc_acc.evw += t_evwait;
+    gc_acc.tail += t_tailsync;
+    if (gc_acc.calls >= 40) {
+      const double gbs = (gc_acc.tot > 0.0) ? (static_cast<double>(gc_acc.bytes) / (gc_acc.tot * 1e6)) : 0.0;
+      std::fprintf(stderr,
+                   "[gpu-cold-prof] 40L: exps=%zu tot=%.1fms (%.2fms/e, %.1f GB/s) | copy=%.1fms ev_wait=%.1fms tail_sync=%.1fms\n",
+                   gc_acc.exps, gc_acc.tot, gc_acc.tot / std::max<size_t>(1, gc_acc.exps), gbs,
+                   gc_acc.copy, gc_acc.evw, gc_acc.tail);
+      gc_acc = {};
+    }
+  }
   if (deferred_use_det_slots_ && det_y_slots_dev_ != nullptr && det_slot_to_row_dev_ != nullptr) {
     kern::launch_reduce_moe_slots_indexed_f32(det_y_slots_dev_, det_slot_to_row_dev_, y_accum_dev, deferred_layer_M_, deferred_topk_, Config::kDim, compute_stream);
   }

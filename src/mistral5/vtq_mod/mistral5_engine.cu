@@ -61,7 +61,7 @@ bool Mistral5Engine::can_draft(int slot) const {
   const auto& sm = impl_->slots[static_cast<size_t>(slot)];
   if (!sm.active || !sm.has_h_final || sm.pos <= 0) return false;
   const bool d2_ok = impl_->d2_active && !sm.d2_invalid;
-  const bool mtp_ok = (impl_->mtp_mf != nullptr) && (impl_->info.mtp_depth > 0);
+  const bool mtp_ok = (impl_->mtp_mf != nullptr || impl_->remote_pp_has_mtp) && (impl_->info.mtp_depth > 0);
   return d2_ok || mtp_ok;
 }
 
@@ -69,7 +69,23 @@ bool Mistral5Engine::has_dflash2() const { return impl_->d2_active; }
 bool Mistral5Engine::has_dmtp() const { return impl_->info.is_dmtp; }
 
 int Mistral5Engine::max_verify_chains() const {
-  return impl_->ranks.empty() ? 0 : impl_->ranks[static_cast<size_t>(impl_->s1_beg())].max_ver_chains;
+  if (impl_->ranks.empty()) return 0;
+  if (impl_->remote_pp_active && (impl_->remote_pp_has_mtp || impl_->remote_pp_is_head) &&
+      impl_->remote_pp_max_ver_chains > 0) {
+    return std::min(impl_->ranks[static_cast<size_t>(impl_->head_beg())].max_ver_chains,
+                    impl_->remote_pp_max_ver_chains);
+  }
+  return impl_->ranks[static_cast<size_t>(impl_->head_beg())].max_ver_chains;
+}
+
+int Mistral5Engine::max_verify_rows() const {
+  if (impl_->ranks.empty()) return 0;
+  if (impl_->remote_pp_active && (impl_->remote_pp_has_mtp || impl_->remote_pp_is_head) &&
+      impl_->remote_pp_max_ver_rows > 0) {
+    return std::min(impl_->ranks[static_cast<size_t>(impl_->head_beg())].max_ver_rows,
+                    impl_->remote_pp_max_ver_rows);
+  }
+  return impl_->ranks[static_cast<size_t>(impl_->head_beg())].max_ver_rows;
 }
 
 float Mistral5Engine::dmtp_min_t1_p(bool is_relaxed) const {
@@ -186,6 +202,56 @@ std::vector<lora::AdapterInfo> Mistral5Engine::lora_adapters() const {
   return impl_->lora_adapters();
 }
 int Mistral5Engine::run_kcheck() { return impl_->run_kcheck(); }
+
+void Mistral5Engine::pp_tail_open_slot(int slot) { impl_->pp_tail_open_slot(slot); }
+void Mistral5Engine::pp_tail_close_slot(int slot) { impl_->pp_tail_close_slot(slot); }
+void Mistral5Engine::pp_tail_begin_wave(int slot) { impl_->pp_tail_begin_wave(slot); }
+void Mistral5Engine::pp_tail_submit_mb(int slot, int pos0, int cb, const void* streams_data, bool is_f16,
+                                       bool is_final, bool want_last_logits, bool want_argmax,
+                                       bool want_all_logits, const int32_t* tokens) {
+  impl_->pp_tail_submit_mb(slot, pos0, cb, streams_data, is_f16, is_final, want_last_logits,
+                           want_argmax, want_all_logits, tokens);
+}
+void Mistral5Engine::pp_tail_finish_wave(int32_t* argmax_out, std::vector<float>* last_logits_out,
+                                         std::vector<std::vector<float>>* all_logits_out,
+                                         std::vector<float>* stage_ms_out) {
+  impl_->pp_tail_finish_wave(argmax_out, last_logits_out, all_logits_out, stage_ms_out);
+}
+void Mistral5Engine::pp_tail_decode_batch(const std::vector<StepRowIn>& rows,
+                                          const std::vector<int32_t>& pos_ids,
+                                          const void* streams_data, bool is_f16, StepOut& out) {
+  impl_->pp_tail_decode_batch(rows, pos_ids, streams_data, is_f16, out);
+}
+void Mistral5Engine::pp_tail_verify_chains(const std::vector<ChainVerifyIn>& chains,
+                                           const std::vector<int32_t>& pos_ids,
+                                           const std::vector<int32_t>& ch_slots,
+                                           const std::vector<int32_t>& ch_offs,
+                                           const std::vector<int32_t>& ch_lens,
+                                           const void* streams_data, bool is_f16,
+                                           std::vector<ChainVerifyOut>& out) {
+  impl_->pp_tail_verify_chains(chains, pos_ids, ch_slots, ch_offs, ch_lens, streams_data, is_f16, out);
+}
+void Mistral5Engine::pp_tail_commit_chains(const std::vector<ChainCommitIn>& commits) {
+  impl_->pp_tail_commit_chains(commits);
+}
+void Mistral5Engine::pp_head_prefill_wave(int slot, int pos0, const int32_t* tokens, int n_tokens, int mb_rows,
+                                          const PpHeadMbCallback& on_mb) {
+  impl_->pp_head_prefill_wave(slot, pos0, tokens, n_tokens, mb_rows, on_mb);
+}
+void Mistral5Engine::pp_head_decode_batch(const std::vector<int32_t>& slots, const std::vector<int32_t>& pos_ids,
+                                          const std::vector<int32_t>& tokens,
+                                          std::vector<uint8_t>& out_streams, bool& out_is_f16) {
+  impl_->pp_head_decode_batch(slots, pos_ids, tokens, out_streams, out_is_f16);
+}
+void Mistral5Engine::pp_head_verify_chains(const std::vector<int32_t>& tokens, const std::vector<int32_t>& pos_ids,
+                                           const std::vector<int32_t>& ch_slots, const std::vector<int32_t>& ch_offs,
+                                           const std::vector<int32_t>& ch_lens,
+                                           std::vector<uint8_t>& out_streams, bool& out_is_f16) {
+  impl_->pp_head_verify_chains(tokens, pos_ids, ch_slots, ch_offs, ch_lens, out_streams, out_is_f16);
+}
+void Mistral5Engine::pp_head_commit_chains(const std::vector<ChainCommitIn>& commits) {
+  impl_->pp_head_commit_chains(commits);
+}
 
 namespace {
 
@@ -1617,7 +1683,7 @@ int run_m5_synthetic_kcheck(int device) {
       }
       // Commit n_acc = 3: reference D2D from dCv_ref[n_acc-1] vs fused launch_m5_gdp_conv_commit_all!
       ok = cudaMemcpy(dC_ref, dCv_ref + static_cast<size_t>(n_acc - 1) * C_elems, C_elems * sizeof(float), cudaMemcpyDeviceToDevice) == cudaSuccess;
-      kern::launch_m5_gdp_conv_commit_all(dC_fus, dqv_fus, 0, 0, n_acc, max_ch, n_gdp, conv_C, nullptr);
+      kern::launch_m5_gdp_conv_commit_all(dC_fus, dqv_fus, 0, 0, n_acc, n_gdp, conv_C, nullptr);
       ok = ok && (cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess);
       if (ok) {
         std::vector<float> gu_ref(h_z.size()), gu_fus(h_z.size()), gC_ref(C_elems), gC_fus(C_elems);
@@ -1788,7 +1854,8 @@ int run_m5_synthetic_kcheck(int device) {
               best_m = m_i;
             }
           }
-          if (mi4[r_i] != 1000 + best_m || std::abs(mv4[r_i] - best_v) > 1e-4f * std::max(1.0f, std::abs(best_v))) {
+          // R=4 Q4S LM head uses Volta FP16 HMMA.884 Tensor Cores -> allow FP16 rounding tolerance (2e-3) while requiring exact argmax!
+          if (mi4[r_i] != 1000 + best_m || std::abs(mv4[r_i] - best_v) > 2e-3f * std::max(1.0f, std::abs(best_v))) {
             q4_am_ok = false;
           }
           if (r_i == 0 && (mi1 != 1000 + best_m || std::abs(mv1 - best_v) > 1e-4f * std::max(1.0f, std::abs(best_v)))) {

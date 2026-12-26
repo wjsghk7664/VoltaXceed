@@ -93,15 +93,43 @@ HardwareEnvelope envelope_from_probe(const vx::probe::Result& pr, int gpu_idx) {
 
   // Deterministic Memory-Controller NUMA Node Selector:
   // On multi-die systems (e.g. Threadripper 2970WX: Nodes {0, 2} own local quad-channel DDR4 while Nodes {1, 3} have 0 local DRAM!),
-  // select ALL NUMA nodes that physically own local DRAM (`max(mem_total, mem_free) > 512 MiB`) and count exact physical cores
-  // on those DRAM dies (12 physical cores = 6 + 6 on {0, 2}), leaving SMT siblings free so main thread never preempts workers!
+  // select ALL NUMA nodes that physically own local DRAM and count exact physical cores on those DRAM dies (12P = 6+6 on {0, 2}).
+  // On Linux, `n.mem_total` reports exact hardware DRAM per node. On Windows multi-NUMA (`highest > 0`), `n.mem_total` is 0
+  // and `n.mem_free` (`GetNumaAvailableMemoryNodeEx`) only reports live free+standby bytes which can transiently dip < 512 MiB
+  // right after large model I/O; therefore when `mem_total == 0`, union `n.mem_free > 64 MiB` with `pr.membw >= 72% max_node_bw`
+  // so DRAM-owning dies are NEVER dropped to single-NUMA by transient Windows page-cache pressure!
+  bool has_exact_mem_total = false;
+  for (const auto& n : pr.mem.nodes) {
+    if (n.mem_total > 0) {
+      has_exact_mem_total = true;
+      break;
+    }
+  }
+  double max_node_bw = 0.0;
+  for (const auto& mb : pr.membw) {
+    if (mb.node >= 0) max_node_bw = std::max(max_node_bw, mb.read_gbs);
+  }
+  std::unordered_set<int> valid_cpu_nodes;
+  for (const auto& n : pr.mem.nodes) {
+    if (!n.cpus.empty()) valid_cpu_nodes.insert(n.id);
+  }
   std::unordered_set<int> dram_node_set;
   for (const auto& n : pr.mem.nodes) {
-    if (std::max(n.mem_total, n.mem_free) > (512ull * 1024 * 1024) && !n.cpus.empty()) {
-      env.active_numa_nodes.push_back(n.id);
+    const uint64_t thresh = has_exact_mem_total ? (512ull * 1024 * 1024) : (64ull * 1024 * 1024);
+    if (std::max(n.mem_total, n.mem_free) > thresh && !n.cpus.empty()) {
       dram_node_set.insert(n.id);
     }
   }
+  if (!has_exact_mem_total && max_node_bw > 1.0 && pr.membw.size() > 1) {
+    for (const auto& mb : pr.membw) {
+      if (mb.node >= 0 && mb.read_gbs >= max_node_bw * 0.72 &&
+          (valid_cpu_nodes.empty() || valid_cpu_nodes.count(mb.node) > 0)) {
+        dram_node_set.insert(mb.node);
+      }
+    }
+  }
+  env.active_numa_nodes.assign(dram_node_set.begin(), dram_node_set.end());
+  std::sort(env.active_numa_nodes.begin(), env.active_numa_nodes.end());
 
   double sum_selected_nodes_bw = 0.0;
   int selected_workers = 0;
@@ -118,18 +146,12 @@ HardwareEnvelope envelope_from_probe(const vx::probe::Result& pr, int gpu_idx) {
         sum_selected_nodes_bw += mb.read_gbs;
       }
     }
-  } else {
-    double max_node_bw = 0.0;
+  } else if (max_node_bw > 1.0 && pr.membw.size() > 1) {
     for (const auto& mb : pr.membw) {
-      if (mb.node >= 0) max_node_bw = std::max(max_node_bw, mb.read_gbs);
-    }
-    if (max_node_bw > 1.0 && pr.membw.size() > 1) {
-      for (const auto& mb : pr.membw) {
-        if (mb.node >= 0 && mb.read_gbs >= max_node_bw * 0.72) {
-          env.active_numa_nodes.push_back(mb.node);
-          sum_selected_nodes_bw += mb.read_gbs;
-          selected_workers += std::max(1, mb.threads);
-        }
+      if (mb.node >= 0 && mb.read_gbs >= max_node_bw * 0.72) {
+        env.active_numa_nodes.push_back(mb.node);
+        sum_selected_nodes_bw += mb.read_gbs;
+        selected_workers += std::max(1, mb.threads);
       }
     }
   }
@@ -921,9 +943,9 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   const bool sustained_large_m = (p.drafter_vram_bytes >= (512ull * 1024 * 1024)) && (opts.spec_window_m >= 8);
   const double core_compute_boost =
       std::clamp(static_cast<double>(std::max(hw.cpu_total_phys_cores, hw.cpu_workers)) / std::max(1, hw.cpu_workers), 1.0, 2.0);
-  // Calibrated on Threadripper 2970WX (22P convoy-free MR=2 u8 AVX2) + RTX 3060 (PCIe 3.0 x16 13.16 GB/s):
-  // hits exact `DMA == Attention + CPU` overlap (~60% DMA on AR, ~83-84% DMA on FITQ 1.0 DFlash-2, ~65% on GGUF DFlash-2)!
-  const double mr2_u8_boost = m.is_fitq1_container ? 0.45 : 1.00;
+  // Calibrated on Dual-NUMA L1-blocked MR=2 u8 AVX2 + async DMA/CPU FFN overlap (Threadripper 2970WX + RTX 3060):
+  // balances `DMA == Attention + CPU` overlap (~75% DMA on FITQ 1.0 DFlash-2, ~62% DMA on GGUF DFlash, ~50% on AR M=1).
+  const double mr2_u8_boost = m.is_fitq1_container ? 0.82 : 1.15;
   const double batch_cpu_factor = sustained_large_m
                                       ? std::min(1.0, (core_compute_boost * mr2_u8_boost) /
                                                           (1.0 + 0.14 * static_cast<double>(std::min(opts.spec_window_m, 24) - 1)))

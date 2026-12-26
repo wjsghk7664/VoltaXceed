@@ -602,7 +602,8 @@ void test_mistral5_fused_collective_planner() {
           M5FusedArMode::FallbackUnfused);
     CHECK(plan_m5_fused_collective(t4, M5CollectiveOp::WideResSingleNorm, 4, D, D_lat, true, false, /*fp32=*/0, false).mode ==
           M5FusedArMode::FallbackUnfused);
-    CHECK(plan_m5_fused_collective(t4, M5CollectiveOp::WideResSingleNorm, 17, D, D_lat, true, false, 4, false).mode ==
+    CHECK(plan_m5_fused_collective(t4, M5CollectiveOp::WideResSingleNorm, 32, D, D_lat, true, false, 4, false).is_fused());
+    CHECK(plan_m5_fused_collective(t4, M5CollectiveOp::WideResSingleNorm, 33, D, D_lat, true, false, 4, false).mode ==
           M5FusedArMode::FallbackUnfused);
     CHECK(plan_m5_fused_collective(t4, M5CollectiveOp::WideResSingleNorm, 4, 2562, D_lat, true, false, 4, false).mode ==
           M5FusedArMode::FallbackUnfused);

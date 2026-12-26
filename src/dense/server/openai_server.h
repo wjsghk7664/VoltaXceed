@@ -399,10 +399,12 @@ class StopSequenceFilter {
   std::string flush();
 
   bool hit_stop() const { return hit_; }
+  const std::string& matched_stop() const { return matched_stop_; }
 
  private:
   std::vector<std::string> stops_;
   std::string pending_;
+  std::string matched_stop_;
   bool hit_ = false;
 };
 
@@ -452,6 +454,7 @@ struct ServerConfig {
   float default_relax_r_prose = 0.0f;  // Default 100% strict lossless serving
   std::string api_key;
   std::string cors_origin = "*";       // Configurable CORS Access-Control-Allow-Origin (empty/none = omit)
+  std::string reasoning_replay = "auto";  // VoltaXceed-Dense#10: auto|all|last-turn|none
   bool allow_local_images = false;     // Security default: disable server-side local file reads unless opted in
   bool allow_remote_images = false;    // Security default: disable remote HTTP(S) image fetching unless opted in
   bool router_mode = false;            // Multi-model --models-dir router mode (/v1/models/load & /unload)
@@ -607,7 +610,9 @@ class OpenAIServer {
                           const std::function<bool(std::string_view content_delta, std::string_view reasoning_delta)>& on_delta,
                           CanonicalChatResult& out_res,
                           std::string& err_out,
-                          const std::function<bool(const ToolCall&)>& on_tool_call = {});
+                          const std::function<bool(const ToolCall&)>& on_tool_call = {},
+                          int* http_status_out = nullptr,
+                          const PreparedCanonicalPrompt* preprepared = nullptr);
 
   ServerConfig cfg_;
   mutable std::shared_mutex runtime_mu_;

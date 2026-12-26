@@ -4,7 +4,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <utility>
+#include <vector>
 #if defined(__AVX2__) && (defined(__F16C__) || defined(_MSC_VER))
 #include <immintrin.h>
 #define VXDS_ENGRAM_AVX2 1
@@ -41,13 +43,32 @@ namespace {
 
 uint64_t detect_host_ram_bytes() {
 #if defined(__linux__)
+  uint64_t ram_b = 512ULL << 30;
   const long pages = ::sysconf(_SC_PHYS_PAGES);
   const long psize = ::sysconf(_SC_PAGESIZE);
   if (pages > 0 && psize > 0) {
-    return static_cast<uint64_t>(pages) * static_cast<uint64_t>(psize);
+    ram_b = static_cast<uint64_t>(pages) * static_cast<uint64_t>(psize);
   }
-#endif
+  // Pack #DS1C: Clamp by container cgroup v2/v1 memory limit (e.g., Vast.ai Docker memory.max)
+  // so tight-RAM containers auto-select NVMe io_uring/pread instead of exceeding cgroup RAM!
+  auto clamp_cgroup = [&](const char* path) {
+    if (FILE* f = std::fopen(path, "r")) {
+      char buf[64] = {};
+      if (std::fgets(buf, sizeof(buf), f)) {
+        if (std::strncmp(buf, "max", 3) != 0) {
+          unsigned long long lim = std::strtoull(buf, nullptr, 10);
+          if (lim >= (1ULL << 30) && lim < ram_b) ram_b = static_cast<uint64_t>(lim);
+        }
+      }
+      std::fclose(f);
+    }
+  };
+  clamp_cgroup("/sys/fs/cgroup/memory.max");
+  clamp_cgroup("/sys/fs/cgroup/memory/memory.limit_in_bytes");
+  return ram_b;
+#else
   return 512ULL << 30;
+#endif
 }
 
 const char* engram_io_env() {
@@ -1015,45 +1036,77 @@ void EngramHostRuntime::gather_dequant_f16_range(int li, const int64_t* hashes_a
   const uint8_t* S = scale_e8m0[li];
   const int64_t max_rows = num_embeddings[li];
 
+  auto run_slice = [&](int tb, int te) {
 #if defined(__linux__)
-  if (use_pread_mode && weight_fd[li] >= 0 && scale_fd[li] >= 0) {
-    thread_local LinuxEngramBatchReader reader;
-    reader.gather_range_ssd(*this, li, hashes_all_layers, t_begin, t_end,
-                            [&](int t, int c, const uint8_t* w, const uint8_t* s) {
-                              uint16_t* dst =
-                                  out_f16 + static_cast<size_t>(t) * kOutDim + static_cast<size_t>(c) * kHeadDim;
-                              dequant_row_f16(w, s, dst);
-                            });
-    return;
-  }
+    if (use_pread_mode && weight_fd[li] >= 0 && scale_fd[li] >= 0) {
+      thread_local LinuxEngramBatchReader reader;
+      reader.gather_range_ssd(*this, li, hashes_all_layers, tb, te,
+                              [&](int t, int c, const uint8_t* w, const uint8_t* s) {
+                                uint16_t* dst =
+                                    out_f16 + static_cast<size_t>(t) * kOutDim + static_cast<size_t>(c) * kHeadDim;
+                                dequant_row_f16(w, s, dst);
+                              });
+      return;
+    }
 #endif
-
-  for (int t = t_begin; t < t_end; ++t) {
-    const int64_t* hrow = hashes_all_layers + (static_cast<size_t>(t) * kNumLayers + static_cast<size_t>(li)) * kHashCols;
-    uint16_t* dst_tok = out_f16 + static_cast<size_t>(t) * kOutDim;
+    for (int t = tb; t < te; ++t) {
+      const int64_t* hrow =
+          hashes_all_layers + (static_cast<size_t>(t) * kNumLayers + static_cast<size_t>(li)) * kHashCols;
+      uint16_t* dst_tok = out_f16 + static_cast<size_t>(t) * kOutDim;
 
 #if VXDS_ENGRAM_AVX2
-    for (int c = 0; c < kHashCols; ++c) {
-      int64_t rid = hrow[c];
-      if (rid < 0 || rid >= max_rows) rid = 0;
-      const char* wp = reinterpret_cast<const char*>(W + static_cast<size_t>(rid) * kHeadDim);
-      const char* sp = reinterpret_cast<const char*>(S + static_cast<size_t>(rid) * kScaleCols);
-      _mm_prefetch(sp, _MM_HINT_T0);
-      _mm_prefetch(wp + 0, _MM_HINT_T0);
-      _mm_prefetch(wp + 64, _MM_HINT_T0);
-      _mm_prefetch(wp + 128, _MM_HINT_T0);
-      _mm_prefetch(wp + 192, _MM_HINT_T0);
-    }
+      for (int c = 0; c < kHashCols; ++c) {
+        int64_t rid = hrow[c];
+        if (rid < 0 || rid >= max_rows) rid = 0;
+        const char* wp = reinterpret_cast<const char*>(W + static_cast<size_t>(rid) * kHeadDim);
+        const char* sp = reinterpret_cast<const char*>(S + static_cast<size_t>(rid) * kScaleCols);
+        _mm_prefetch(sp, _MM_HINT_T0);
+        _mm_prefetch(wp + 0, _MM_HINT_T0);
+        _mm_prefetch(wp + 64, _MM_HINT_T0);
+        _mm_prefetch(wp + 128, _MM_HINT_T0);
+        _mm_prefetch(wp + 192, _MM_HINT_T0);
+      }
 #endif
 
-    for (int c = 0; c < kHashCols; ++c) {
-      int64_t row_id = hrow[c];
-      if (row_id < 0 || row_id >= max_rows) row_id = 0;
-      const uint8_t* w = W + static_cast<size_t>(row_id) * kHeadDim;
-      const uint8_t* s = S + static_cast<size_t>(row_id) * kScaleCols;
-      dequant_row_f16(w, s, dst_tok + static_cast<size_t>(c) * kHeadDim);
+      for (int c = 0; c < kHashCols; ++c) {
+        int64_t row_id = hrow[c];
+        if (row_id < 0 || row_id >= max_rows) row_id = 0;
+        const uint8_t* w = W + static_cast<size_t>(row_id) * kHeadDim;
+        const uint8_t* s = S + static_cast<size_t>(row_id) * kScaleCols;
+        dequant_row_f16(w, s, dst_tok + static_cast<size_t>(c) * kHeadDim);
+      }
+    }
+  };
+
+  // Pack #DS3: Parallelize prefill Engram gather across threads:
+  //   - When seccomp blocks io_uring (`use_pread_mode && !use_io_uring`), QD=1 synchronous pread stalls prefill;
+  //     fanning across up to 16 threads restores QD=16 NVMe/page-cache parallelism!
+  //   - In RAM/mmap mode (`!use_pread_mode`), fanning >= 64 tokens across up to 8 threads accelerates AVX2 dequant.
+  const int n_tok = t_end - t_begin;
+  int n_th = 1;
+#if defined(__linux__)
+  if (use_pread_mode && !use_io_uring && weight_fd[li] >= 0 && scale_fd[li] >= 0 && n_tok >= 16) {
+    n_th = std::min(16, (n_tok + 7) / 8);
+  } else
+#endif
+  if (!use_pread_mode && n_tok >= 64) {
+    n_th = std::min(8, n_tok / 32);
+  }
+  if (n_th <= 1) {
+    run_slice(t_begin, t_end);
+    return;
+  }
+  std::vector<std::thread> workers;
+  workers.reserve(static_cast<size_t>(n_th - 1));
+  for (int ti = 1; ti < n_th; ++ti) {
+    const int s0 = t_begin + (ti * n_tok) / n_th;
+    const int s1 = t_begin + ((ti + 1) * n_tok) / n_th;
+    if (s0 < s1) {
+      workers.emplace_back([&, s0, s1]() { run_slice(s0, s1); });
     }
   }
+  run_slice(t_begin, t_begin + n_tok / n_th);
+  for (auto& th : workers) th.join();
 }
 
 void EngramHostRuntime::gather_dequant_f16(int li, const int64_t* hashes_all_layers,

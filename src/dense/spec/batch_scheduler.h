@@ -228,6 +228,12 @@ class ContinuousBatchScheduler {
     bool has_grammar = false;
     std::chrono::steady_clock::time_point gen_t0;
     bool gen_started = false;
+    // C=1 DDTree + TALON + Suffix UMiss rescue state (seamlessly active whenever 1 slot decodes!)
+    SuffixTreeDrafter suffix_drafter;
+    int32_t prev_root_tok = -1;
+    double ema_pred_p0 = 0.78;
+    double ema_true_hit0 = 0.78;
+    int cal_obs = 0;
   };
 
   void worker_loop();
@@ -267,6 +273,12 @@ class ContinuousBatchScheduler {
   int active_tap_slot_ = 0;
   int prefill_rr_cursor_ = 0;
   bool dflash_ingest_pending_ = false;
+  bool last_decode_was_multi_slot_ = false;
+  bool c1_ewma_init_ = false;
+  double c1_bucket_prior_[6] = {22.0, 22.0, 22.3, 22.8, 23.6, 24.3};
+  double c1_bucket_ms_[6] = {22.0, 22.0, 22.3, 22.8, 23.6, 24.3};
+  uint32_t c1_bucket_cnt_[6] = {0, 0, 0, 0, 0, 0};
+  DFlashDdTreeCandidates c1_ddtree_buf_{};
   bool batch_prof_enabled_ = false;
   uint64_t prof_pf_calls_ = 0;
   uint64_t prof_pf_toks_ = 0;

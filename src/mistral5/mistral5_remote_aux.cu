@@ -1453,12 +1453,19 @@ bool run_m5_aux_worker(const M5AuxWorkerConfig& cfg, std::string* err) {
         }
 
         const int lff = lm.layer_max_ff;
-        // Wave 6B Rank #8: At prefill R >= 512 on epyc2 (3x V100 with larger nc/expert), lowering cuBLAS threshold
-        // to 32 captures more Tensor Core GEMM work unless user explicitly pinned VX_M5_VTQ_CUBLAS_MIN_NC.
+        // Wave 3 (Flash-422B epyc2 prefill): Enable sorted-bucket StridedBatched cuBLAS MoE (min_nc=8)
+        // across both Quadpair and VTQ_NM unless disabled via VX_M5_RES_CUBLAS_BATCHED=0.
+        static const bool worker_batched_on = [] {
+          const char* e = std::getenv("VX_M5_RES_CUBLAS_BATCHED");
+          return !(e && *e == '0' && e[1] == '\0');
+        }();
         static const bool min_nc_env_set = (std::getenv("VX_M5_VTQ_CUBLAS_MIN_NC") != nullptr);
         const int base_min_nc = use_pf_f16 ? kern::m5_vtq_cublas_min_nc() : 0;
+        const bool use_worker_batched = use_pf_f16 && !det_reduce && !exact_mode && worker_batched_on && rm.R >= 128;
         const int cublas_min_nc =
-            (!min_nc_env_set && use_pf_f16 && rm.R >= 512 && base_min_nc > 32) ? 32 : base_min_nc;
+            (!min_nc_env_set && use_worker_batched && base_min_nc > 8)
+                ? 8
+                : ((!min_nc_env_set && use_pf_f16 && rm.R >= 512 && base_min_nc > 32) ? 32 : base_min_nc);
 
         // Pass 1: Round-robin sub-batch scheduling across ALL active GPUs with double-buffered pinned metadata
         // (ZERO cudaStreamSynchronize between GPUs; persistent zero-alloc SubItem scratch!).
@@ -1688,6 +1695,177 @@ bool run_m5_aux_worker(const M5AuxWorkerConfig& cfg, std::string* err) {
             };
 
             if (use_pf_f16) {
+              const int n_hot_up = sub_ng - n_cold_up;
+              if (use_worker_batched && w.cublas.usable && n_hot_up >= 2 && (rm.d_lat & 127) == 0) {
+                // 1. Run all cold experts (k < n_cold_up) first so w.d_exp_h & w.d_exp_h_rot_f16 are 100% free!
+                if (n_cold_up > 0) {
+                  const int cold_cells = w.h_starts[mp][n_cold_up];
+                  kern::launch_m5_moe_vtq_up_f16(lm.vtype_up, n_cold_up, rm.d_lat, lff,
+                                                 w.d_ptrs_up, w.d_starts, w.d_cell_row,
+                                                 w.d_z_rot_f16, w.d_exp_h, w.stream, nullptr, d_g_ff);
+                  if (model.w_dn_neuron_major) {
+                    const int n_dn_cold = n_cold_up - n_mid;
+                    if (n_dn_cold > 0) {
+                      kern::launch_m5_moe_vtq_nm_down(lm.vtype_dn, n_dn_cold, lff, rm.d_lat, model.clamp_c, true,
+                                                      w.d_ptrs_dn + n_mid, w.d_starts + n_mid, w.d_cell_row, w.d_cell_w,
+                                                      w.d_exp_h, w.d_z_out, w.stream, nullptr, false,
+                                                      d_g_ff ? (d_g_ff + n_mid) : nullptr);
+                    }
+                    for (int k = 0; k < n_mid; ++k) run_worker_nm_cublas_one(k);
+                  } else if (cold_cells > 0) {
+                    kern::launch_m5_moe_vtq_rot_f16(w.d_exp_h, w.d_exp_h_rot_f16, cold_cells, lff, true, model.clamp_c,
+                                                    w.stream, nullptr, d_c_nb);
+                    kern::launch_m5_moe_vtq_down_f16(lm.vtype_dn, n_cold_up, lff, rm.d_lat, true,
+                                                     w.d_ptrs_dn, w.d_starts, w.d_cell_row, w.d_cell_w,
+                                                     w.d_exp_h_rot_f16, w.d_z_out, w.stream, nullptr, d_g_ff);
+                  }
+                }
+                // 2. Wave 3B: Banded ragged ff_e + nc grouping -> StridedBatched cuBLAS Up+Down (mixed vtype_up/dn safe!)
+                struct WorkerHotJob {
+                  int k = 0;
+                  int ff_e = 0;
+                  int c_off = 0;
+                  int nc = 0;
+                  uint64_t w_up = 0;
+                  uint64_t w_dn = 0;
+                };
+                std::vector<WorkerHotJob> hot_jobs;
+                hot_jobs.reserve(static_cast<size_t>(n_hot_up));
+                for (int k = n_cold_up; k < sub_ng; ++k) {
+                  const int c_off = w.h_starts[mp][k];
+                  const int nc = w.h_starts[mp][k + 1] - c_off;
+                  const int ff_e = w.h_g_ff[mp][k];
+                  if (nc > 0 && ff_e > 0) {
+                    hot_jobs.push_back({k, ff_e, c_off, nc, w.h_ptrs_up[mp][k], w.h_ptrs_dn[mp][k]});
+                  }
+                }
+                std::sort(hot_jobs.begin(), hot_jobs.end(), [](const WorkerHotJob& a, const WorkerHotJob& b) {
+                  if (a.ff_e != b.ff_e) return a.ff_e < b.ff_e;
+                  if (a.nc != b.nc) return a.nc < b.nc;
+                  return a.k < b.k;
+                });
+                const size_t scratch_f32_elems =
+                    static_cast<size_t>(w.max_cells_cap) * static_cast<size_t>(w.max_exp_ff);
+                std::vector<WorkerHotJob> fb_jobs;
+                size_t hi = 0;
+                while (hi < hot_jobs.size()) {
+                  const WorkerHotJob& j0 = hot_jobs[hi];
+                  if ((j0.ff_e & 127) != 0) {
+                    fb_jobs.push_back(j0);
+                    ++hi;
+                    continue;
+                  }
+                  const int min_ff = j0.ff_e;
+                  const int min_nc = j0.nc;
+                  const size_t w0_per_exp = static_cast<size_t>(min_ff) * static_cast<size_t>(rm.d_lat);
+                  const int max_g0 = static_cast<int>(std::min<size_t>(8ULL, (32ULL << 20) / std::max<size_t>(1ULL, w0_per_exp)));
+                  if (max_g0 < 2 ||
+                      static_cast<size_t>(min_nc) * static_cast<size_t>(std::max(min_ff, rm.d_lat)) > scratch_f32_elems) {
+                    fb_jobs.push_back(j0);
+                    ++hi;
+                    continue;
+                  }
+                  kern::M5VtqCublasBatchItem items[8]{};
+                  int g_cnt = 0;
+                  int n_pad = 0;
+                  int ff_pad = min_ff;
+                  const size_t start_hi = hi;
+                  while (hi < hot_jobs.size() && g_cnt < 8) {
+                    const WorkerHotJob& jc = hot_jobs[hi];
+                    if ((jc.ff_e & 127) != 0) break;
+                    if (!model.w_dn_neuron_major && jc.ff_e != min_ff) break;
+                    if (model.w_dn_neuron_major && jc.ff_e > (min_ff * 5) / 4) break;
+                    const int next_ff = std::max(ff_pad, jc.ff_e);
+                    const int next_npad = std::max(n_pad, jc.nc);
+                    if (g_cnt >= 2 && next_npad > min_nc * 2) break;
+                    if (static_cast<size_t>(g_cnt + 1) * static_cast<size_t>(next_ff) * static_cast<size_t>(rm.d_lat) >
+                        (32ULL << 20)) {
+                      break;
+                    }
+                    const int next_dim = std::max(next_ff, rm.d_lat);
+                    if (static_cast<size_t>(g_cnt + 1) * static_cast<size_t>(next_npad) * static_cast<size_t>(next_dim) >
+                        scratch_f32_elems) {
+                      break;
+                    }
+                    items[g_cnt++] = {jc.w_up, jc.w_dn, jc.c_off, jc.nc, jc.ff_e};
+                    n_pad = next_npad;
+                    ff_pad = next_ff;
+                    ++hi;
+                  }
+                  if (g_cnt >= 2) {
+                    if (!kern::launch_m5_moe_vtq_cublas_batched_up_down_f16(
+                            &w.cublas, lm.vtype_up, lm.vtype_dn, model.w_dn_neuron_major,
+                            items, g_cnt, n_pad, ff_pad, rm.d_lat, model.clamp_c,
+                            w.d_z_rot_f16, w.d_cell_row, w.d_cell_w,
+                            w.d_exp_h, w.d_exp_h_rot_f16, w.d_z_out, w.stream)) {
+                      for (size_t fi = start_hi; fi < hi; ++fi) fb_jobs.push_back(hot_jobs[fi]);
+                    }
+                  } else {
+                    fb_jobs.push_back(j0);
+                  }
+                }
+                for (const WorkerHotJob& jb : fb_jobs) {
+                  const int k = jb.k;
+                  const int c_off = jb.c_off;
+                  const int nc = jb.nc;
+                  const int ff_e = jb.ff_e;
+                  const auto* w_up = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(jb.w_up));
+                  const auto* w_dn = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(jb.w_dn));
+                  if (!kern::launch_m5_moe_vtq_cublas_up_f16(
+                          &w.cublas, lm.vtype_up, w_up, ff_e, rm.d_lat,
+                          w.d_z_rot_f16, w.d_cell_row + c_off, nc,
+                          w.d_exp_h, ff_e, w.stream)) {
+                    kern::launch_m5_moe_vtq_up_f16(lm.vtype_up, 1, rm.d_lat, lff,
+                                                   w.d_ptrs_up + k, w.d_starts + k, w.d_cell_row,
+                                                   w.d_z_rot_f16, w.d_exp_h, w.stream, nullptr,
+                                                   d_g_ff ? (d_g_ff + k) : nullptr);
+                    if (model.w_dn_neuron_major) {
+                      kern::launch_m5_moe_vtq_nm_down(lm.vtype_dn, 1, lff, rm.d_lat, model.clamp_c, true,
+                                                      w.d_ptrs_dn + k, w.d_starts + k, w.d_cell_row, w.d_cell_w,
+                                                      w.d_exp_h, w.d_z_out, w.stream, nullptr, false,
+                                                      d_g_ff ? (d_g_ff + k) : nullptr);
+                    } else {
+                      kern::launch_m5_moe_vtq_rot_f16(w.d_exp_h + static_cast<size_t>(c_off) * static_cast<size_t>(lff),
+                                                      w.d_exp_h_rot_f16 + static_cast<size_t>(c_off) * static_cast<size_t>(lff),
+                                                      nc, lff, true, model.clamp_c, w.stream, nullptr,
+                                                      d_c_nb ? (d_c_nb + c_off) : nullptr);
+                      kern::launch_m5_moe_vtq_down_f16(lm.vtype_dn, 1, lff, rm.d_lat, true,
+                                                       w.d_ptrs_dn + k, w.d_starts + k, w.d_cell_row, w.d_cell_w,
+                                                       w.d_exp_h_rot_f16, w.d_z_out, w.stream, nullptr,
+                                                       d_g_ff ? (d_g_ff + k) : nullptr);
+                    }
+                  } else if (model.w_dn_neuron_major) {
+                    int done_cells = 0;
+                    if (!kern::launch_m5_moe_vtq_nm_cublas_down_f16(
+                            &w.cublas, lm.vtype_dn, w_dn, ff_e, rm.d_lat,
+                            w.d_exp_h, ff_e, model.clamp_c,
+                            w.d_cell_row + c_off, w.d_cell_w + c_off, nc, w.d_z_out, w.stream, &done_cells)) {
+                      if (done_cells < nc && w.cublas.d_fallback_starts) {
+                        kern::launch_m5_set_i32_pair(w.cublas.d_fallback_starts, done_cells, nc, w.stream);
+                        kern::launch_m5_moe_vtq_nm_down(lm.vtype_dn, 1, ff_e, rm.d_lat, model.clamp_c, true,
+                                                        w.d_ptrs_dn + k, w.cublas.d_fallback_starts,
+                                                        w.d_cell_row + c_off, w.d_cell_w + c_off,
+                                                        w.d_exp_h, w.d_z_out, w.stream, nullptr, false, nullptr);
+                      }
+                    }
+                  } else {
+                    kern::launch_m5_moe_vtq_rot_f16(w.d_exp_h, w.d_exp_h_rot_f16, nc, ff_e, true, model.clamp_c, w.stream);
+                    int done_cells = 0;
+                    if (!kern::launch_m5_moe_vtq_cublas_down_f16(
+                            &w.cublas, lm.vtype_dn, w_dn, ff_e, rm.d_lat,
+                            w.d_exp_h_rot_f16, ff_e, w.d_cell_row + c_off, w.d_cell_w + c_off,
+                            nc, w.d_z_out, w.stream, &done_cells)) {
+                      if (done_cells < nc && w.cublas.d_fallback_starts) {
+                        kern::launch_m5_set_i32_pair(w.cublas.d_fallback_starts, done_cells, nc, w.stream);
+                        kern::launch_m5_moe_vtq_down_f16(lm.vtype_dn, 1, ff_e, rm.d_lat, true,
+                                                         w.d_ptrs_dn + k, w.cublas.d_fallback_starts,
+                                                         w.d_cell_row + c_off, w.d_cell_w + c_off,
+                                                         w.d_exp_h_rot_f16, w.d_z_out, w.stream, nullptr, nullptr);
+                      }
+                    }
+                  }
+                }
+              } else {
               if (n_cold_up > 0) {
                 kern::launch_m5_moe_vtq_up_f16(lm.vtype_up, n_cold_up, rm.d_lat, lff,
                                                w.d_ptrs_up, w.d_starts, w.d_cell_row,
@@ -1785,6 +1963,7 @@ bool run_m5_aux_worker(const M5AuxWorkerConfig& cfg, std::string* err) {
                     }
                   }
                 }
+              }
               }
             } else {
               kern::launch_m5_moe_vtq_up(lm.vtype_up, sub_ng, rm.d_lat, lff, exact_mode,

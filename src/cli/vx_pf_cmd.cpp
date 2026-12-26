@@ -34,6 +34,9 @@
 #include "ds41/vxds_format.h"
 #endif
 #include "gemma4/gemma4_engine.h"
+#if defined(CX_ENABLE_HY4)
+#include "hy4/hy4_backend.h"
+#endif
 #include "gguf/gguf.h"
 #include "gpu/engine.h"
 #include "kern/registry.h"
@@ -392,6 +395,9 @@ int cmd_pf_kcheck(const std::vector<std::string>& pos, const Opt& o) {
   const auto mb = model::bind_model(mf);
   if (mb.hp.is_mistral5()) return mistral5::run_cli_kcheck(mf, mb, o);
   if (mb.hp.is_gemma4()) return gemma4::run_cli_kcheck(mf, mb, o);
+#if defined(CX_ENABLE_HY4)
+  if (mb.hp.is_hy4()) return hy4::run_cli_kcheck(parse_strict_int(get(o, "device", "0"), "--device"));
+#endif
   gpu::Config c = engine_config(o, 256, 1);
   gpu::PfConfig pc = pf_config(o, c.sel, c.card);
   pc.chunk = std::min(pc.chunk, 4096);
@@ -424,9 +430,10 @@ int cmd_pf_kcheck(const std::vector<std::string>& pos, const Opt& o) {
 }
 
 int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
-  if (pos.empty() || !has(o, "prompts")) fail("usage: vx-prefill prefill <model.gguf> --prompts FILE[,FILE..] [options] (see src/cli/vx_pf_cmd.cpp)");
+  if (pos.empty()) fail("usage: vx-prefill prefill <model.gguf> --prompts FILE[,FILE..] [options] (see src/cli/vx_pf_cmd.cpp)");
 #if defined(CX_ENABLE_DS41)
   if (ds41::is_deepseek_v41_model_path(platform::utf8_path(pos[0]))) {
+    if (!has(o, "prompts")) fail("usage: vx-prefill prefill <model.gguf> --prompts FILE[,FILE..] [options]");
     // Reject unsupported verification / Qwen4-only options BEFORE loading the model so automation never sees a silent pass!
     static constexpr const char* kUnsupportedDs41PrefillOpts[] = {
         "kl-ref", "kl-dump", "logits-out", "check-chunks", "check-together",
@@ -711,6 +718,10 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
 #endif
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
   const auto mb = model::bind_model(mf);
+#if defined(CX_ENABLE_HY4)
+  if (mb.hp.is_hy4()) return hy4::run_cli_prefill(mf, mb, o);
+#endif
+  if (!has(o, "prompts")) fail("usage: vx-prefill prefill <model.gguf> --prompts FILE[,FILE..] [options] (see src/cli/vx_pf_cmd.cpp)");
   if (mb.hp.is_mistral5()) return mistral5::run_cli_prefill(mf, mb, o);
   if (mb.hp.is_gemma4()) return gemma4::run_cli_prefill(mf, mb, o);
   struct P {
@@ -1351,6 +1362,7 @@ int cmd_pf_oomtest(const std::vector<std::string>& pos, const Opt& o) {
   const auto mb = model::bind_model(mf);
   if (mb.hp.is_mistral5()) fail("pf-oomtest is for qwen4exp; for mistral5 use `vx-prefill prefill`");
   if (mb.hp.is_gemma4()) fail("pf-oomtest is for qwen4exp; for gemma4 use `vx-prefill prefill`");
+  if (mb.hp.is_hy4()) fail("pf-oomtest is for qwen4exp; for hy_v4_flash use `vx-prefill prefill`");
   std::vector<std::string> names;
   std::vector<std::vector<int32_t>> ids;
   size_t longest = 0;

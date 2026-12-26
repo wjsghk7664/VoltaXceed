@@ -222,7 +222,8 @@ void write_synthetic_fitq(const std::filesystem::path& path,
                           bool bad_gap = false,
                           bool add_unknown = false,
                           const std::string& source_files_json = "{}",
-                          const std::string& meta_model_json = "{\"model_type\":\"test\"}") {
+                          const std::string& meta_model_json = "{\"model_type\":\"test\"}",
+                          const std::string& activation_route = "a8") {
   // Sorted tensor order (§3.3):
   //   If add_unknown: "future.x" [0..16), "in.s" [64..68), "w.weight" [128..192)
   //   Else:           "in.s" [0..4),      "w.weight" [64..128)
@@ -266,7 +267,7 @@ void write_synthetic_fitq(const std::filesystem::path& path,
 
   const std::string zeros64(64, '0');
   auto build_hdr = [&](const std::string& sig_val) {
-    return "{\"format\":\"FITQ\",\"meta\":{\"activation_route\":\"a8\",\"model\":" + meta_model_json + ","
+    return "{\"format\":\"FITQ\",\"meta\":{\"activation_route\":\"" + activation_route + "\",\"model\":" + meta_model_json + ","
            "\"names\":{\"embedding\":\"tok_embeddings.weight\",\"experts\":\"experts\","
            "\"head\":\"output.weight\",\"layers\":\"layers.\"},"
            "\"signature\":\"" + sig_val + "\",\"snapshot\":\"1.0\",\"source_files\":" + source_files_json + ","
@@ -323,6 +324,17 @@ void test_container_and_refusals() {
     bool threw_td = false;
     try { (void)mf.tensor_data(*ti); } catch (const std::exception&) { threw_td = true; }
     check(threw_td, "ModelFiles::tensor_data refuses FITQ multi-part container");
+
+    // FORMAT.md §4.2 / §9.2 / §11.1: accept activation_route == "a16" and unknown future meta values
+    const auto p_a16 = tmp / "valid_a16.fitq";
+    write_synthetic_fitq(p_a16, false, false, false, false, false, "{}", "{\"model_type\":\"test\"}", "a16");
+    auto ff_a16 = FitqFile::open(p_a16, opt);
+    check(ff_a16.activation_route() == "a16", "FitqFile::open accepts meta.activation_route == 'a16'");
+
+    const auto p_fut = tmp / "valid_future_route.fitq";
+    write_synthetic_fitq(p_fut, false, false, false, false, false, "{}", "{\"model_type\":\"test\"}", "future_v2");
+    auto ff_fut = FitqFile::open(p_fut, opt);
+    check(ff_fut.activation_route() == "future_v2", "FitqFile::open tolerates unknown meta.activation_route (§4.2)");
   }
 
   // 2. Refusal tests (§11.1)

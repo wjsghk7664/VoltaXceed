@@ -40,6 +40,10 @@ struct CanonicalChatRequest {
   float min_p = 0.05f;
   bool has_repeat_penalty = false;
   float repeat_penalty = 1.0f;
+  bool has_presence_penalty = false;
+  float presence_penalty = 0.0f;
+  bool has_frequency_penalty = false;
+  float frequency_penalty = 0.0f;
   bool has_max_tokens = false;
   int max_tokens = 2048;
   bool has_seed = false;
@@ -59,6 +63,8 @@ struct CanonicalChatResult {
   bool hit_max_tokens = false;         // Preserved even when tool_calls is non-empty!
   int prompt_tokens = 0;
   int completion_tokens = 0;
+  int reused_prefix_tokens = 0;
+  std::string matched_stop;
   int64_t total_duration_ns = 0;
   int64_t prompt_eval_duration_ns = 0;
   int64_t eval_duration_ns = 0;
@@ -91,7 +97,16 @@ class ResponseStateStore {
 // ---- 1. Anthropic Messages API ----
 bool parse_anthropic_messages_request(const JsonValue& body,
                                       CanonicalChatRequest& out,
-                                      std::string& err_out);
+                                      std::string& err_out,
+                                      bool require_max_tokens = true);
+struct AnthropicUsageSplit {
+  int input_tokens = 0;
+  int output_tokens = 0;
+  int cache_creation_input_tokens = 0;
+  int cache_read_input_tokens = 0;
+};
+AnthropicUsageSplit split_anthropic_usage(int prompt_tokens, int reused_prefix_tokens, int completion_tokens);
+
 std::string format_anthropic_messages_response(const std::string& msg_id,
                                                const std::string& model,
                                                const CanonicalChatResult& res);

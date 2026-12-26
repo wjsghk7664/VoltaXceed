@@ -31,26 +31,37 @@ namespace {
 
 constexpr float kInvSqrt128 = 0.08838834764831844f;
 __host__ __device__ __forceinline__ uint32_t sign128_word(int w) {
-  constexpr uint32_t S[4] = {
-      0xD4B26E19u,
-      0x71E8A34Du,
-      0x2B95C6E4u,
-      0x8F4359B2u,
-  };
-  return S[w & 3];
+  switch (w & 3) {
+    case 0: return 0xD4B26E19u;
+    case 1: return 0x71E8A34Du;
+    case 2: return 0x2B95C6E4u;
+    default: return 0x8F4359B2u;
+  }
 }
 
 __host__ __device__ __forceinline__ uint32_t k_syav(int p) {
-  constexpr uint32_t K[4] = {0x229C08B7u, 0x1721C301u, 0x1CBE79B1u, 0xEF93FDEDu};
-  return K[p & 3];
+  switch (p & 3) {
+    case 0: return 0x229C08B7u;
+    case 1: return 0x1721C301u;
+    case 2: return 0x1CBE79B1u;
+    default: return 0xEF93FDEDu;
+  }
 }
 __host__ __device__ __forceinline__ uint32_t k_fitq0(int p) {
-  constexpr uint32_t K0[4] = {0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u};
-  return K0[p & 3];
+  switch (p & 3) {
+    case 0: return 0xA4B0A0D3u;
+    case 1: return 0x56A38BFBu;
+    case 2: return 0x67BC822Du;
+    default: return 0xED744423u;
+  }
 }
 __host__ __device__ __forceinline__ uint32_t k_fitq1(int p) {
-  constexpr uint32_t K1[4] = {0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u};
-  return K1[p & 3];
+  switch (p & 3) {
+    case 0: return 0xCA260199u;
+    case 1: return 0xE0A3BAE7u;
+    case 2: return 0x30541CA5u;
+    default: return 0x6764AA37u;
+  }
 }
 
 __host__ __device__ __forceinline__ uint32_t word_syav_fast(uint32_t x, uint32_t mult) {

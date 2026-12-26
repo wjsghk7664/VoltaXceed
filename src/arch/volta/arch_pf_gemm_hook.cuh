@@ -1617,17 +1617,37 @@ pf_gemm_fitq_t64_kernel(const PfGemmArgs a) {
 }
 
 // =================================================================================================
-// 64x64 Zero-Weight-SMEM Direct-Quadpair + Split-K=2 Volta TC MoE Kernels for VTQ 1.0 (T2..T5)
-//   - Pre-rotated x (pf_fitq_gather_x / silu_mul_prep with vtq_rot=true), ZERO xsum residual loads!
+// 64x64 Zero-Weight-SMEM Direct-Quadpair + Canonical + Split-K=2 Volta TC MoE Kernels for VTQ 1.0 (T2..T5)
+//   - Pre-rotated x (pf_vtq_gather_x_kernel / pf_vtq_silu_mul_prep_kernel), ZERO xsum residual loads!
+//   - Supports BOTH pre-swizzled QP (IS_QP=true) AND canonical GGUF row-major (IS_QP=false) layouts.
 //   - ntok <= 32: Split-K=2 across subw=0 (even b) & subw=1 (odd b) with NB=1..4 (0 inner __syncthreads!)
-//   - ntok 33..64: subw=0 handles tokens 0..NB*8-1, subw=1 handles NB*8..2*NB*8-1 sharing L1-hot QP tiles (0 __syncthreads!)
+//   - ntok 33..64: subw=0 handles tokens 0..NB*8-1, subw=1 handles NB*8..2*NB*8-1 sharing L1-hot tiles (0 __syncthreads!)
 // =================================================================================================
-template <int VTYPE, bool HILO, int NB>
+template <int VTYPE, bool IS_QP, bool STREAM_CS>
+__device__ __forceinline__ void pf_vtq_load_decode_lane(
+    const PfGemmArgs& a, const uint8_t* wbase, int r0_tile, int b, int B128,
+    int lane, int q, int j, const quant::vtq::VtqSmemLut<VTYPE>& sm_lut,
+    float& d_row_j, uint32_t (&mw)[8]) {
+  if constexpr (IS_QP) {
+    constexpr int TB = quant::vtq::Traits<VTYPE>::kTileBytes;
+    const uint8_t* tile_ptr = wbase + static_cast<int64_t>((r0_tile >> 3) * B128 + b) * TB;
+    quant::vtq::vtq_load_decode_lane_qp_lut<VTYPE, STREAM_CS>(tile_ptr, lane, sm_lut, d_row_j, mw);
+  } else {
+    constexpr int BB = quant::vtq::Traits<VTYPE>::kBlockBytes;
+    const int row_j = r0_tile + j;
+    const bool row_ok = (row_j < a.M);
+    const uint8_t* blk = wbase + static_cast<int64_t>(row_ok ? row_j : (a.M - 1)) * a.row_bytes +
+                         static_cast<int64_t>(b) * BB;
+    d_row_j = row_ok ? quant::vtq::f16_to_f32(quant::vtq::rd_u16_le(blk)) : 0.f;
+    quant::vtq::decode_slice_canonical_smem<VTYPE>(blk + 2, q, lane, sm_lut, mw);
+  }
+}
+
+template <int VTYPE, bool HILO, int NB, bool IS_QP>
 __device__ __forceinline__ void pf_vtq_t64_run_sk2(
     const PfGemmArgs& a, const uint8_t* wbase, float* sm_red, const quant::vtq::VtqSmemLut<VTYPE>& sm_lut,
     int rg, int subw, int wr0, int ntok,
     const int (&s_x)[64], const int (&s_o)[64], const float (&s_w)[64], const float (&s_s)[64]) {
-  constexpr int TB = quant::vtq::Traits<VTYPE>::kTileBytes;
   const int lane = threadIdx.x & 31;
   const int q = (lane >> 2) & 3, j = (lane & 3) + 4 * (lane >> 4);
   const int rDa = (lane & 1) + 4 * (lane >> 4), rDb = rDa + 2;
@@ -1664,10 +1684,9 @@ __device__ __forceinline__ void pf_vtq_t64_run_sk2(
       for (int s = 0; s < kSgStep; ++s) {
         const int r0_tile = wr0 + (sg * kSgStep + s) * 8;
         if (r0_tile < a.M) {
-          const uint8_t* tile_ptr = wbase + static_cast<int64_t>((r0_tile >> 3) * B128 + b) * TB;
           float d_row_j;
           uint32_t mw[8];
-          quant::vtq::vtq_load_decode_lane_qp_lut<VTYPE, true>(tile_ptr, lane, sm_lut, d_row_j, mw);
+          pf_vtq_load_decode_lane<VTYPE, IS_QP, true>(a, wbase, r0_tile, b, B128, lane, q, j, sm_lut, d_row_j, mw);
           const float sv = d_row_j * 16.0f;
           const float fa = __shfl_sync(0xffffffffu, sv, srcA), fb = __shfl_sync(0xffffffffu, sv, srcB);
 
@@ -1766,12 +1785,11 @@ __device__ __forceinline__ void pf_vtq_t64_run_sk2(
   }
 }
 
-template <int VTYPE, bool HILO, int NB>
+template <int VTYPE, bool HILO, int NB, bool IS_QP>
 __device__ __forceinline__ void pf_vtq_t64_run_shared(
     const PfGemmArgs& a, const uint8_t* wbase, const quant::vtq::VtqSmemLut<VTYPE>& sm_lut,
     int subw, int wr0, int ntok,
     const int (&s_x)[64], const int (&s_o)[64], const float (&s_w)[64], const float (&s_s)[64]) {
-  constexpr int TB = quant::vtq::Traits<VTYPE>::kTileBytes;
   const int lane = threadIdx.x & 31;
   const int q = (lane >> 2) & 3, j = (lane & 3) + 4 * (lane >> 4);
   const int rDa = (lane & 1) + 4 * (lane >> 4), rDb = rDa + 2;
@@ -1809,10 +1827,9 @@ __device__ __forceinline__ void pf_vtq_t64_run_shared(
       for (int s = 0; s < kSgStep; ++s) {
         const int r0_tile = wr0 + (sg * kSgStep + s) * 8;
         if (r0_tile < a.M) {
-          const uint8_t* tile_ptr = wbase + static_cast<int64_t>((r0_tile >> 3) * B128 + b) * TB;
           float d_row_j;
           uint32_t mw[8];
-          quant::vtq::vtq_load_decode_lane_qp_lut<VTYPE, false>(tile_ptr, lane, sm_lut, d_row_j, mw);
+          pf_vtq_load_decode_lane<VTYPE, IS_QP, false>(a, wbase, r0_tile, b, B128, lane, q, j, sm_lut, d_row_j, mw);
           const float sv = d_row_j * 16.0f;
           const float fa = __shfl_sync(0xffffffffu, sv, srcA), fb = __shfl_sync(0xffffffffu, sv, srcB);
 
@@ -1891,7 +1908,7 @@ __device__ __forceinline__ void pf_vtq_t64_run_shared(
   }
 }
 
-template <int VTYPE, bool HILO>
+template <int VTYPE, bool HILO, bool IS_QP>
 __global__ void __launch_bounds__(kPfThreads, 3)
 pf_gemm_vtq_t64_kernel(const PfGemmArgs a) {
   const int tile_idx = static_cast<int>(blockIdx.y);
@@ -1925,12 +1942,12 @@ pf_gemm_vtq_t64_kernel(const PfGemmArgs a) {
   __syncthreads();
   const int wr0 = static_cast<int>(blockIdx.x) * 64 + rg * 32;
   const int n_nb = (ntok + 7) >> 3;
-  if (n_nb == 1) pf_vtq_t64_run_sk2<VTYPE, HILO, 1>(a, wbase, sm_red, sm_lut, rg, subw, wr0, ntok, s_x, s_o, s_w, s_s);
-  else if (n_nb == 2) pf_vtq_t64_run_sk2<VTYPE, HILO, 2>(a, wbase, sm_red, sm_lut, rg, subw, wr0, ntok, s_x, s_o, s_w, s_s);
-  else if (n_nb == 3) pf_vtq_t64_run_sk2<VTYPE, HILO, 3>(a, wbase, sm_red, sm_lut, rg, subw, wr0, ntok, s_x, s_o, s_w, s_s);
-  else if (n_nb == 4) pf_vtq_t64_run_sk2<VTYPE, HILO, 4>(a, wbase, sm_red, sm_lut, rg, subw, wr0, ntok, s_x, s_o, s_w, s_s);
-  else if (n_nb <= 6) pf_vtq_t64_run_shared<VTYPE, HILO, 3>(a, wbase, sm_lut, subw, wr0, ntok, s_x, s_o, s_w, s_s);
-  else pf_vtq_t64_run_shared<VTYPE, HILO, 4>(a, wbase, sm_lut, subw, wr0, ntok, s_x, s_o, s_w, s_s);
+  if (n_nb == 1) pf_vtq_t64_run_sk2<VTYPE, HILO, 1, IS_QP>(a, wbase, sm_red, sm_lut, rg, subw, wr0, ntok, s_x, s_o, s_w, s_s);
+  else if (n_nb == 2) pf_vtq_t64_run_sk2<VTYPE, HILO, 2, IS_QP>(a, wbase, sm_red, sm_lut, rg, subw, wr0, ntok, s_x, s_o, s_w, s_s);
+  else if (n_nb == 3) pf_vtq_t64_run_sk2<VTYPE, HILO, 3, IS_QP>(a, wbase, sm_red, sm_lut, rg, subw, wr0, ntok, s_x, s_o, s_w, s_s);
+  else if (n_nb == 4) pf_vtq_t64_run_sk2<VTYPE, HILO, 4, IS_QP>(a, wbase, sm_red, sm_lut, rg, subw, wr0, ntok, s_x, s_o, s_w, s_s);
+  else if (n_nb <= 6) pf_vtq_t64_run_shared<VTYPE, HILO, 3, IS_QP>(a, wbase, sm_lut, subw, wr0, ntok, s_x, s_o, s_w, s_s);
+  else pf_vtq_t64_run_shared<VTYPE, HILO, 4, IS_QP>(a, wbase, sm_lut, subw, wr0, ntok, s_x, s_o, s_w, s_s);
 }
 
 // =================================================================================================
@@ -1947,14 +1964,15 @@ struct alignas(16) VtqShA8 {
   float fb[32];
 };
 
-template <int VTYPE>
+template <int VTYPE, bool IS_QP>
 __device__ __forceinline__ void pf_vtq_decode_to_smem(
-    const uint8_t* tile_ptr, int lane, int srcA, int srcB,
+    const PfGemmArgs& a, const uint8_t* wbase, int r0_tile, int b, int B128,
+    int lane, int q, int j, int srcA, int srcB,
     const quant::vtq::VtqSmemLut<VTYPE>& sm_lut, VtqShA8& out) {
 #if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 750)
   float d_row_j;
   uint32_t mw[8];
-  quant::vtq::vtq_load_decode_lane_qp_lut<VTYPE, true>(tile_ptr, lane, sm_lut, d_row_j, mw);
+  pf_vtq_load_decode_lane<VTYPE, IS_QP, true>(a, wbase, r0_tile, b, B128, lane, q, j, sm_lut, d_row_j, mw);
   const float sv = d_row_j * 16.0f;
   out.fa[lane] = __shfl_sync(0xffffffffu, sv, srcA);
   out.fb[lane] = __shfl_sync(0xffffffffu, sv, srcB);
@@ -1979,7 +1997,7 @@ __device__ __forceinline__ void pf_vtq_decode_to_smem(
   out.p[8][lane]  = p0.c0; out.p[9][lane]  = p0.c1; out.p[10][lane] = p0.c2; out.p[11][lane] = p0.c3;
   out.p[12][lane] = p1.c0; out.p[13][lane] = p1.c1; out.p[14][lane] = p1.c2; out.p[15][lane] = p1.c3;
 #else
-  (void)tile_ptr; (void)lane; (void)srcA; (void)srcB; (void)sm_lut; (void)out;
+  (void)a; (void)wbase; (void)r0_tile; (void)b; (void)B128; (void)lane; (void)q; (void)j; (void)srcA; (void)srcB; (void)sm_lut; (void)out;
 #endif
 }
 
@@ -2006,13 +2024,12 @@ __device__ __forceinline__ void pf_vtq_mma_from_smem(
 #endif
 }
 
-template <int VTYPE, int NB>
+template <int VTYPE, int NB, bool IS_QP>
 __device__ __forceinline__ void pf_vtq_t64_4way_body(
     const PfGemmArgs& a, const uint8_t* wbase,
     VtqShA8 (&sm_a)[4], const quant::vtq::VtqSmemLut<VTYPE>& sm_lut,
     int subw, int wr0, int ntok,
     const int (&s_x)[64], const int (&s_o)[64], const float (&s_w)[64], const float (&s_s)[64]) {
-  constexpr int TB = quant::vtq::Traits<VTYPE>::kTileBytes;
   const int lane = threadIdx.x & 31;
   const int q = (lane >> 2) & 3, j = (lane & 3) + 4 * (lane >> 4);
   const int rDa = (lane & 1) + 4 * (lane >> 4), rDb = rDa + 2;
@@ -2042,8 +2059,7 @@ __device__ __forceinline__ void pf_vtq_t64_4way_body(
 #pragma unroll 1
   for (int b = 0; b < B128; ++b) {
     if (my_r0 < a.M) {
-      const uint8_t* tp = wbase + static_cast<int64_t>((my_r0 >> 3) * B128 + b) * TB;
-      pf_vtq_decode_to_smem<VTYPE>(tp, lane, srcA, srcB, sm_lut, sm_a[subw]);
+      pf_vtq_decode_to_smem<VTYPE, IS_QP>(a, wbase, my_r0, b, B128, lane, q, j, srcA, srcB, sm_lut, sm_a[subw]);
     }
     __syncthreads();
     if (active_t) {
@@ -2093,7 +2109,7 @@ __device__ __forceinline__ void pf_vtq_t64_4way_body(
   }
 }
 
-template <int VTYPE>
+template <int VTYPE, bool IS_QP>
 __global__ void __launch_bounds__(256, 2)
 pf_gemm_vtq_t64_4way_kernel(const PfGemmArgs a) {
   const int tile_idx = static_cast<int>(blockIdx.y);
@@ -2126,8 +2142,8 @@ pf_gemm_vtq_t64_4way_kernel(const PfGemmArgs a) {
   }
   __syncthreads();
   const int wr0 = static_cast<int>(blockIdx.x) * 64 + rg * 32;
-  if (ntok <= 32) pf_vtq_t64_4way_body<VTYPE, 1>(a, wbase, sm_a[rg], sm_lut, subw, wr0, ntok, s_x, s_o, s_w, s_s);
-  else pf_vtq_t64_4way_body<VTYPE, 2>(a, wbase, sm_a[rg], sm_lut, subw, wr0, ntok, s_x, s_o, s_w, s_s);
+  if (ntok <= 32) pf_vtq_t64_4way_body<VTYPE, 1, IS_QP>(a, wbase, sm_a[rg], sm_lut, subw, wr0, ntok, s_x, s_o, s_w, s_s);
+  else pf_vtq_t64_4way_body<VTYPE, 2, IS_QP>(a, wbase, sm_a[rg], sm_lut, subw, wr0, ntok, s_x, s_o, s_w, s_s);
 }
 
 // =================================================================================================
@@ -2138,13 +2154,12 @@ pf_gemm_vtq_t64_4way_kernel(const PfGemmArgs a) {
 //     stages reduced gate/up through dead sm_a[rg][subw] to keep 0 stack / 0 spills / 127-128 regs,
 //     and emits SiLU(gate)*up directly into hbuf (halving intermediate HBM write+read traffic).
 // =================================================================================================
-template <int VTYPE, int NB>
+template <int VTYPE, int NB, bool IS_QP>
 __device__ __forceinline__ void pf_vtq_t64_4way_gu_silu_body(
     const PfGemmArgs& a, const uint8_t* wbase_my,
     VtqShA8 (&sm_a)[4], const quant::vtq::VtqSmemLut<VTYPE>& sm_lut,
     int subw, int wr0, int ntok,
     const int (&s_x)[64], const int (&s_o)[64], const float (&s_s)[64]) {
-  constexpr int TB = quant::vtq::Traits<VTYPE>::kTileBytes;
   const int lane = threadIdx.x & 31;
   const int q = (lane >> 2) & 3, j = (lane & 3) + 4 * (lane >> 4);
   const int rDa = (lane & 1) + 4 * (lane >> 4), rDb = rDa + 2;
@@ -2174,8 +2189,7 @@ __device__ __forceinline__ void pf_vtq_t64_4way_gu_silu_body(
 #pragma unroll 1
   for (int b = 0; b < B128; ++b) {
     if (my_r0 < a.M) {
-      const uint8_t* tp = wbase_my + static_cast<int64_t>((my_r0 >> 3) * B128 + b) * TB;
-      pf_vtq_decode_to_smem<VTYPE>(tp, lane, srcA, srcB, sm_lut, sm_a[subw]);
+      pf_vtq_decode_to_smem<VTYPE, IS_QP>(a, wbase_my, my_r0, b, B128, lane, q, j, srcA, srcB, sm_lut, sm_a[subw]);
     }
     __syncthreads();
     if (active_t) {
@@ -2230,7 +2244,7 @@ __device__ __forceinline__ void pf_vtq_t64_4way_gu_silu_body(
   }
 }
 
-template <int VTYPE>
+template <int VTYPE, bool IS_QP>
 __global__ void __launch_bounds__(256, 2)
 pf_gemm_vtq_t64_4way_gu_silu_kernel(const PfGemmArgs a) {
   const int tile_idx = static_cast<int>(blockIdx.y);
@@ -2262,8 +2276,8 @@ pf_gemm_vtq_t64_4way_gu_silu_kernel(const PfGemmArgs a) {
   }
   __syncthreads();
   const int wr0 = static_cast<int>(blockIdx.x) * 32 + rg * 16;
-  if (ntok <= 32) pf_vtq_t64_4way_gu_silu_body<VTYPE, 1>(a, wbase_my, sm_a[rg], sm_lut, subw, wr0, ntok, s_x, s_o, s_s);
-  else pf_vtq_t64_4way_gu_silu_body<VTYPE, 2>(a, wbase_my, sm_a[rg], sm_lut, subw, wr0, ntok, s_x, s_o, s_s);
+  if (ntok <= 32) pf_vtq_t64_4way_gu_silu_body<VTYPE, 1, IS_QP>(a, wbase_my, sm_a[rg], sm_lut, subw, wr0, ntok, s_x, s_o, s_s);
+  else pf_vtq_t64_4way_gu_silu_body<VTYPE, 2, IS_QP>(a, wbase_my, sm_a[rg], sm_lut, subw, wr0, ntok, s_x, s_o, s_s);
 }
 
 }  // namespace volta_pf_detail
@@ -2347,18 +2361,21 @@ inline bool try_launch_pf_fitq(vx::kern::PfGemmArgs& a, dim3& grid, cudaStream_t
 
 template <int VTYPE, bool HILO>
 inline bool try_launch_pf_vtq(vx::kern::PfGemmArgs& a, dim3& grid, cudaStream_t s, int cc) {
-  if (cc >= 70 && a.fitq_prerot != 0 && a.fitq_sp != 0 && ((a.M % 8) == 0) &&
+  const bool is_qp = (a.fitq_sp != 0);
+  if (cc >= 70 && a.fitq_prerot != 0 && (!is_qp || (a.M % 8) == 0) &&
       a.tiles && a.n_tiles && (a.row_bytes & 1) == 0 && (a.w_off & 1) == 0 &&
       vx::gpu::pf_tpep_is_t64_ntiles(a.n_tiles)) {
     const dim3 g64(static_cast<unsigned>((a.M + 63) / 64), grid.y);
     if constexpr (!HILO) {
-      if (cc == 70) {
-        volta_pf_detail::pf_gemm_vtq_t64_4way_kernel<VTYPE><<<g64, 256, 0, s>>>(a);
+      if (cc == 70 || cc == 700) {
+        if (is_qp) volta_pf_detail::pf_gemm_vtq_t64_4way_kernel<VTYPE, true><<<g64, 256, 0, s>>>(a);
+        else       volta_pf_detail::pf_gemm_vtq_t64_4way_kernel<VTYPE, false><<<g64, 256, 0, s>>>(a);
         return true;
       }
     }
     constexpr size_t kVtqT64RedSmem = static_cast<size_t>(2) * 4 * 8 * 32 * sizeof(float);
-    volta_pf_detail::pf_gemm_vtq_t64_kernel<VTYPE, HILO><<<g64, kPfThreads, kVtqT64RedSmem, s>>>(a);
+    if (is_qp) volta_pf_detail::pf_gemm_vtq_t64_kernel<VTYPE, HILO, true><<<g64, kPfThreads, kVtqT64RedSmem, s>>>(a);
+    else       volta_pf_detail::pf_gemm_vtq_t64_kernel<VTYPE, HILO, false><<<g64, kPfThreads, kVtqT64RedSmem, s>>>(a);
     return true;
   }
   return false;
@@ -2367,7 +2384,8 @@ inline bool try_launch_pf_vtq(vx::kern::PfGemmArgs& a, dim3& grid, cudaStream_t 
 template <int VTYPE>
 inline bool try_launch_pf_vtq_gu_silu(const vx::kern::PfGemmArgs& a, int64_t slab_gu, float* hbuf,
                                       dim3 grid, cudaStream_t s, int cc) {
-  if (cc == 70 && !a.hilo && a.fitq_prerot != 0 && a.fitq_sp != 0 && ((a.M % 8) == 0) &&
+  const bool is_qp = (a.fitq_sp != 0);
+  if ((cc == 70 || cc == 700) && !a.hilo && a.fitq_prerot != 0 && (!is_qp || (a.M % 8) == 0) &&
       a.tiles && a.n_tiles && (a.row_bytes & 1) == 0 && (slab_gu & 1) == 0 &&
       a.mode == vx::kern::PF_OUT_STORE && a.epi == vx::kern::EPI_NONE && hbuf != nullptr &&
       vx::gpu::pf_tpep_is_t64_ntiles(a.n_tiles)) {
@@ -2375,10 +2393,38 @@ inline bool try_launch_pf_vtq_gu_silu(const vx::kern::PfGemmArgs& a, int64_t sla
     af.w_off = slab_gu;
     af.y = hbuf;
     const dim3 g32(static_cast<unsigned>((a.M + 31) / 32), grid.y);
-    volta_pf_detail::pf_gemm_vtq_t64_4way_gu_silu_kernel<VTYPE><<<g32, 256, 0, s>>>(af);
+    if (is_qp) volta_pf_detail::pf_gemm_vtq_t64_4way_gu_silu_kernel<VTYPE, true><<<g32, 256, 0, s>>>(af);
+    else       volta_pf_detail::pf_gemm_vtq_t64_4way_gu_silu_kernel<VTYPE, false><<<g32, 256, 0, s>>>(af);
     return true;
   }
   return false;
+}
+
+inline bool try_launch_pf_kcheck_t64(uint32_t type, vx::kern::PfGemmArgs a, dim3 grid, cudaStream_t s, int cc) {
+  if ((cc != 70 && cc != 700) || !quant::vtq::is_vtq(static_cast<int>(type))) return false;
+  const bool is_qp = (a.fitq_sp != 0);
+  if (a.fitq_prerot == 0 || (is_qp && (a.M % 8) != 0) || !a.tiles || !a.n_tiles ||
+      (a.row_bytes & 1) != 0 || (a.w_off & 1) != 0) {
+    return false;
+  }
+  const bool use_hilo = a.hilo && a.xl;
+  const dim3 g64(static_cast<unsigned>((a.M + 63) / 64), grid.y);
+  constexpr size_t kVtqT64RedSmem = static_cast<size_t>(2) * 4 * 8 * 32 * sizeof(float);
+  switch (type) {
+#define XVTK(T)                                                                                                      \
+  case T:                                                                                                            \
+    if (!use_hilo) {                                                                                                 \
+      if (is_qp) volta_pf_detail::pf_gemm_vtq_t64_4way_kernel<T, true><<<g64, 256, 0, s>>>(a);                       \
+      else       volta_pf_detail::pf_gemm_vtq_t64_4way_kernel<T, false><<<g64, 256, 0, s>>>(a);                      \
+    } else {                                                                                                         \
+      if (is_qp) volta_pf_detail::pf_gemm_vtq_t64_kernel<T, true, true><<<g64, kPfThreads, kVtqT64RedSmem, s>>>(a);  \
+      else       volta_pf_detail::pf_gemm_vtq_t64_kernel<T, true, false><<<g64, kPfThreads, kVtqT64RedSmem, s>>>(a); \
+    }                                                                                                                \
+    return true;
+    XVTK(T_VTQ_T2) XVTK(T_VTQ_T2P5) XVTK(T_VTQ_T3) XVTK(T_VTQ_T3P5) XVTK(T_VTQ_T4) XVTK(T_VTQ_T5)
+#undef XVTK
+    default: return false;
+  }
 }
 
 }  // namespace vx::arch::volta_pf

@@ -18,6 +18,12 @@ namespace vx::arch::blackwell {
 bool bw_ds41_try_linear_fp8(const __half* A, const uint8_t* W_fp8, const uint8_t* S_e8m0,
                             __half* C_f16, float* C_f32, int M, int N, int K, cudaStream_t stream);
 
+// Pack #DS1: VTQ GGUF planar Q8P_BLK32 (`int8_t [N, K]` + `__half [N, K/32]`) dense prefill projection:
+//   - Prefill (M >= 32, N >= 64, K%128==0): L2-hot strip Q8P->MXFP8 + full-rate 838-TFLOPS m16n8k32.mxf8f6f4!
+// Replaces 209-TFLOPS cuBLAS FP16 / emulated Volta HMMA.884 on Blackwell sm_120a/121a.
+bool bw_ds41_try_linear_q8p(const __half* A, const int8_t* W_i8, const __half* S_f16,
+                            __half* C_f16, float* C_f32, int M, int N, int K, cudaStream_t stream);
+
 // Fused Shared-Expert FP8 Gate + Up + DS4.1 Clamped SwiGLU (M = 1..16, K%32==0) using 1-cycle e4m3x2.
 bool bw_ds41_try_fused_gate_up_swiglu_fp8(const __half* A,
                                           const uint8_t* W_gate, const uint8_t* S_gate,

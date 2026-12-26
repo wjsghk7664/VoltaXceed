@@ -56,6 +56,9 @@
 #if defined(CX_ENABLE_DS41)
 #include "serve/ds41_backend.h"
 #endif
+#if defined(CX_ENABLE_HY4)
+#include "hy4/hy4_backend.h"
+#endif
 #if defined(CX_ENABLE_DENSE_MODELS)
 #include "serve/dense_backend.h"
 #endif
@@ -327,10 +330,16 @@ class GpuBackend final : public Backend {
     c.vram_margin_gb = parse_strict_double(get(eff_opts, "vram-margin-gb", "0.5"), "--vram-margin-gb");
     if (c.vram_margin_gb < 0.0 || c.vram_margin_gb > 1e6)
       fail("--vram-margin-gb {}: expected in [0, 1000000]", c.vram_margin_gb);
-    c.ple_cache_gb = parse_strict_double(get(eff_opts, "ple-cache-gb", "0.5"), "--ple-cache-gb");
-    if (c.ple_cache_gb < 0.0 || c.ple_cache_gb > 1e6)
-      fail("--ple-cache-gb {}: expected in [0, 1000000]", c.ple_cache_gb);
-    c.ple_cache_explicit = eff_opts.count("ple-cache-gb") > 0;
+    const std::string ple_cache_raw = get(eff_opts, "ple-cache-gb", "auto");
+    if (ple_cache_raw == "auto" || ple_cache_raw == "AUTO") {
+      c.ple_cache_gb = 0.5;
+      c.ple_cache_explicit = false;
+    } else {
+      c.ple_cache_gb = parse_strict_double(ple_cache_raw, "--ple-cache-gb");
+      if (c.ple_cache_gb < 0.0 || c.ple_cache_gb > 1e6)
+        fail("--ple-cache-gb {}: expected in [0, 1000000] or 'auto'", c.ple_cache_gb);
+      c.ple_cache_explicit = eff_opts.count("ple-cache-gb") > 0;
+    }
     if (eff_opts.count("ple-map") && get(eff_opts, "ple-map", "0") != "0") {
       c.ple_direct = false;
       c.ple_direct_mode = 0;
@@ -902,6 +911,10 @@ class GpuBackend final : public Backend {
           std::fprintf(stderr,
                        "[vx serve] note: auto-sized TP+EP KV budget %dx%d -> %dx%d to keep 100%% VRAM expert residency (0 misses); pass --kv i8 --opt-in kv_int8 or explicit --ctx to override\n",
                        prev_slots, prev_ctx, c.max_requests, c.max_context);
+        } else if (pin_slots && tp_ep_cliff && kv_bgt.scaled_back) {
+          std::fprintf(stderr,
+                       "[vx serve] note: pinned --slots %d on TP+EP tightens per-card KV headroom (est. fv=%.2f, kv=%.2f GB); pass --kv i8 --opt-in kv_int8, --kv q4 --opt-in kv_q4, or lower --ctx if VRAM is constrained\n",
+                       c.max_requests, kv_bgt.fv_with_budget, static_cast<double>(kv_bgt.kv_total_bytes) / 1e9);
         }
       }
     };
@@ -2528,19 +2541,27 @@ class GpuBackend final : public Backend {
           st_.prefill_tokens += it.tokens.size();
         }
       } catch (const ResourceExhaustedError& e) {
+        if (ws_lend_on_ && !ws_lent_) (void)release_prefill_workspace();
         refresh_residency_info();
         if (e.slot < 0) fail_resource(it.slot, "{}", e.what());
         throw;
       } catch (const RequestError& e) {
+        if (ws_lend_on_ && !ws_lent_) (void)release_prefill_workspace();
         refresh_residency_info();
         if (e.slot < 0) throw RequestError(it.slot, e.what(), e.http_status);
         throw;
       } catch (const std::bad_alloc& e) {
+        if (ws_lend_on_ && !ws_lent_) (void)release_prefill_workspace();
         refresh_residency_info();
         fail_resource(it.slot, "prefill out of host memory: {}", e.what());
       }
     }
-    if (ran_s4 && ws_lend_on_) ws_lent_ = true;
+    if (ws_lend_on_ && !ws_lent_) {
+      // Idempotent if S4 already re-lent via ws_lend_now(); recovers cleanly if prefill fell back off S4!
+      (void)release_prefill_workspace();
+    } else if (ran_s4 && ws_lend_on_) {
+      ws_lent_ = true;
+    }
     refresh_residency_info();
     {
       std::lock_guard lk(stat_mu_);
@@ -4114,6 +4135,16 @@ std::unique_ptr<Backend> make_gpu(const gguf::ModelFiles& mf, const model::Model
     spec::dflash2::set_runtime_model_dir("");
     return gemma4::make_gpu_backend(mf, mb, o, notes);
   }
+#if defined(CX_ENABLE_HY4)
+  if (mb.hp.is_hy4()) {
+    spec::dflash2::set_runtime_model_dir("");
+    std::vector<int32_t> eos;
+    if (const auto* v = mf.kv("tokenizer.ggml.eos_token_id")) {
+      eos.push_back(static_cast<int32_t>(v->as_int()));
+    }
+    return hy4::make_gpu_backend(mf, mb, eos, o, notes);
+  }
+#endif
   return std::make_unique<GpuBackend>(mf, mb, o, notes);
 }
 

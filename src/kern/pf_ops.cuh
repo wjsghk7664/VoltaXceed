@@ -2549,4 +2549,34 @@ inline cudaError_t set_pf_qsa_attn_tc_max_smem(KvMode m, int bytes) {
   for (int s = 0; s < d.HC; ++s) hyper[static_cast<int64_t>(r) * d.HCH + s * d.H + i] += y * inj[r * d.HC + s];
 }
 
+// Pack #7A: Vectorized float4 MoE combine for Mode::Default 32-bit float atomicAdd (2x smaller L2 footprint, 4x fewer mem insts).
+[[maybe_unused]] static __global__ void pf_combine_f32_kernel(
+    const WindowHeader* hdr, float* yf32, const float* sg, const float* shared,
+    const float* inj, Dims d, float* hyper) {
+  const int r = static_cast<int>(blockIdx.y);
+  const int i4 = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+  const int h4 = d.H >> 2;
+  if (r >= hdr->n_rows || i4 >= h4) return;
+  const int64_t k4 = static_cast<int64_t>(r) * h4 + i4;
+  float4* y4p = reinterpret_cast<float4*>(yf32);
+  const float4 yv = y4p[k4];
+  y4p[k4] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  const float sgr = sg[r];
+  const float4 shv = reinterpret_cast<const float4*>(shared)[k4];
+  const float y0 = yv.x + sgr * shv.x;
+  const float y1 = yv.y + sgr * shv.y;
+  const float y2 = yv.z + sgr * shv.z;
+  const float y3 = yv.w + sgr * shv.w;
+  float4* hyp4 = reinterpret_cast<float4*>(hyper + static_cast<int64_t>(r) * d.HCH);
+  for (int s = 0; s < d.HC; ++s) {
+    const float w = inj[r * d.HC + s];
+    float4 hv = hyp4[static_cast<int64_t>(s) * h4 + i4];
+    hv.x += y0 * w;
+    hv.y += y1 * w;
+    hv.z += y2 * w;
+    hv.w += y3 * w;
+    hyp4[static_cast<int64_t>(s) * h4 + i4] = hv;
+  }
+}
+
 }  // namespace vx::kern

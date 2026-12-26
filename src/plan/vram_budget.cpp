@@ -438,7 +438,14 @@ bool resolve_mistral5_mtp_active(const gguf::ModelFiles& mf,
     try {
       const gguf::ModelFiles opened = gguf::ModelFiles::open(p);
       const auto* ma = opened.kv("general.architecture");
-      return ma && ma->as_string() == "mistral5_mtp";
+      if (!ma) return false;
+      const std::string& arch = ma->as_string();
+      if (arch == "mistral5_mtp") return true;
+      if (arch == "nemochonk") {
+        const auto* npl = opened.kv("nemochonk.nextn_predict_layers");
+        return npl && npl->is_int() && npl->as_int() >= 1;
+      }
+      return false;
     } catch (const std::exception&) {
       return false;
     }
@@ -526,13 +533,14 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
   const DenseRqAuto exp_head_rq = parse_dense_rq_env(env_head_rq);
   const bool is_m5 = mb.hp.is_mistral5();
   const bool is_g4 = mb.hp.is_gemma4();
+  const bool is_hy4 = mb.hp.is_hy4();
   res.mistral5_mtp_active = (is_m5 && opts.mistral5_mtp_active);
   validate_arch_kv_mode(mb.hp.arch_kind, opts.explicit_kv_mode, "vram_budget");
   const bool exact_mode = (sel.mode == kern::Mode::Exact);
   // Explicit RQ shares the exact predicate with engine_impl.cuh: allowed in Default non-invariant mode when not disabled.
   // Automatic dynamic rungs (1-5) are separately disabled in Exact, Reproducible, require_batch_invariance, and --verify.
-  const bool allow_dense_rq = !is_m5 && !is_g4 && kern::explicit_dense_rq_allowed(sel);
-  const bool allow_head_rq = !is_m5 && !is_g4 && kern::explicit_head_rq_allowed(sel);
+  const bool allow_dense_rq = !is_m5 && !is_g4 && !is_hy4 && kern::explicit_dense_rq_allowed(sel);
+  const bool allow_head_rq = !is_m5 && !is_g4 && !is_hy4 && kern::explicit_head_rq_allowed(sel);
   const bool reproducible = (sel.mode == kern::Mode::Reproducible || sel.require_batch_invariance);
   auto finalize_rq_savings_and_hint = [&](DenseRqAuto dq, DenseRqAuto hq) {
     if (dq != DenseRqAuto::None) {
