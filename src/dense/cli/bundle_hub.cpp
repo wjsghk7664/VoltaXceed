@@ -494,7 +494,9 @@ struct ScannedEntry {
   std::string norm_family;
   int n_embd = 0;
   int n_layer = 0;
-  int max_target_layer = -1;
+  int64_t min_target_layer = 0;
+  int64_t max_target_layer = -1;
+  bool has_canonical_target_layers = false;
   int text_hidden_size = 0;
   uint64_t total_bytes = 0;
   int num_shards = 1;
@@ -558,10 +560,14 @@ void populate_compat_metadata(ScannedEntry& e) {
         e.n_layer = kv_int(e.arch + ".block_count");
       } else if (e.role == GgufRole::DFlashDrafter) {
         e.n_embd = kv_int("dflash.embedding_length");
-        if (const auto* tids = find_kv("dflash.target_layer_ids"); tids && !tids->ints.empty()) {
-          int mx = -1;
-          for (int64_t tid : tids->ints) mx = std::max(mx, static_cast<int>(tid));
-          e.max_target_layer = mx;
+        // Community drafters may use target_layers. Prefer nonempty canonical IDs.
+        const auto* tids = find_kv("dflash.target_layer_ids");
+        e.has_canonical_target_layers = tids && !tids->ints.empty();
+        if (!e.has_canonical_target_layers) tids = find_kv("dflash.target_layers");
+        if (tids && !tids->ints.empty()) {
+          const auto bounds = std::minmax_element(tids->ints.begin(), tids->ints.end());
+          e.min_target_layer = *bounds.first;
+          e.max_target_layer = *bounds.second;
         }
       } else if (e.role == GgufRole::VisionMmproj) {
         const std::string al = to_lower_ascii(e.arch);
@@ -742,13 +748,16 @@ bool is_companion_compatible(const ScannedEntry& comp,
       score += 100;
     }
   } else if (comp.role == GgufRole::DFlashDrafter) {
+    if (comp.min_target_layer < 0) return false;
     if (comp.n_embd > 0 && main_e.n_embd > 0) {
       if (comp.n_embd != main_e.n_embd) return false;
       score += 100;
     }
     if (comp.max_target_layer >= 0 && main_e.n_layer > 0) {
       if (comp.max_target_layer >= main_e.n_layer) return false;
-      score += 20;
+      // Validate either spelling, but preserve the existing ranking for loaders
+      // that require the canonical target_layer_ids field.
+      if (comp.has_canonical_target_layers) score += 20;
     }
   }
   if (mixed_dir && score == 0) return false;

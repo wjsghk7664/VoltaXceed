@@ -78,7 +78,7 @@ class StreamDecoder {
  public:
   explicit StreamDecoder(const Tokenizer& tok) : tok_(tok) {}
   std::string push(int32_t id, bool skip_special = true);
-  std::string flush(bool drop_incomplete_utf8 = false);
+  std::string flush(bool truncated = false);
 
  private:
   const Tokenizer& tok_;

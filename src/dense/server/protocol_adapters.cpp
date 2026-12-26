@@ -1254,9 +1254,8 @@ void finalize_canonical_stop_reason(CanonicalChatResult& out_res,
                                     bool hit_stop_sequence,
                                     bool stopped_on_single_tool,
                                     bool stopped_by_callback) {
-  const bool clean_stop = hit_stop_token || hit_stop_sequence || stopped_on_single_tool;
-  const bool reached_token_or_ctx_limit =
-      !clean_stop && (!stopped_by_callback || (max_new_tokens > 0 && generated_tokens >= max_new_tokens));
+  const bool reached_token_or_ctx_limit = reached_generation_limit(
+      generated_tokens, max_new_tokens, hit_stop_token, hit_stop_sequence, stopped_on_single_tool, stopped_by_callback);
   out_res.hit_max_tokens = reached_token_or_ctx_limit;
   if (!out_res.tool_calls.empty()) {
     out_res.finish_reason = "tool_calls";

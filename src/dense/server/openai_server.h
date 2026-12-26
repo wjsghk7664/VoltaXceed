@@ -200,12 +200,12 @@ class MuseOutputStreamParser {
                          bool parallel_tool_calls = true);
 
   void push_token(int32_t tok_id, MuseParsedChunk& out);
-  void finish(MuseParsedChunk& out, bool drop_incomplete_utf8 = false);
+  void finish(MuseParsedChunk& out, bool truncated = false);
 
  private:
   enum class Mode : uint8_t { Header, BodySelf, BodyUser, BodyTool, Discard };
 
-  void flush_segment_body(MuseParsedChunk& out, bool drop_incomplete_utf8 = false);
+  void flush_segment_body(MuseParsedChunk& out, bool truncated = false);
   void emit_user_text(std::string_view text, MuseParsedChunk& out, bool final_flush);
   void emit_parsed_tool_calls(std::vector<ToolCall>& parsed, MuseParsedChunk& out);
   void apply_header(std::string_view hdr);
@@ -271,7 +271,7 @@ class Gemma4OutputStreamParser {
 
   void push_token(int32_t tok_id, MuseParsedChunk& out);
   void push_text(std::string_view text, MuseParsedChunk& out);
-  void finish(MuseParsedChunk& out, bool drop_incomplete_utf8 = false);
+  void finish(MuseParsedChunk& out, bool truncated = false);
 
  private:
   enum class State : uint8_t { Content, ChannelName, Thought, ChannelOther, ToolCall, DiscardToolResp };

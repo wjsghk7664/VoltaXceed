@@ -247,6 +247,13 @@ bool dispatch_muse_chunk_inline(
     bool is_final_flush = false,
     bool* stopped_on_single_tool_out = nullptr);
 
+inline bool reached_generation_limit(int generated_tokens, int max_new_tokens,
+                                     bool hit_stop_token, bool hit_stop_sequence,
+                                     bool stopped_on_single_tool, bool stopped_by_callback) {
+  const bool clean_stop = hit_stop_token || hit_stop_sequence || stopped_on_single_tool;
+  return !clean_stop && (!stopped_by_callback || (max_new_tokens > 0 && generated_tokens >= max_new_tokens));
+}
+
 // Derives canonical `hit_max_tokens` and `finish_reason`, distinguishing genuine token/context
 // limit exhaustion from clean EOS, stop-sequence, and single-tool (`parallel_tool_calls=false`) stops!
 void finalize_canonical_stop_reason(CanonicalChatResult& out_res,

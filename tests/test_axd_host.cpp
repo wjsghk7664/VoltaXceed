@@ -31,6 +31,7 @@
 #endif
 
 #include "cli/bundle_hub.h"
+#include "gguf/gguf_writer.h"
 #include "core/ggml_types.h"
 #include "core/json.h"
 #include "core/kv_mode.h"
@@ -1277,6 +1278,63 @@ void test_v051_muse_tool_calling_and_multiseq_parser() {
   vc.add_bos = false;
   axd::tok::Tokenizer tok(vc);
   const int32_t id_start = 1, id_eom = 2, id_msg = 3;
+
+  // Simulate byte fallback at every possible token limit inside a character.
+  {
+    axd::tok::VocabConfig bytes;
+    bytes.model = "llama";
+    bytes.tokens = {"<eos>", "A", "<0xC3>", "<0xA9>", "<0xED>", "<0x95>", "<0x9C>",
+                    "<0xF0>", "<0x9F>", "<0x98>", "<0x80>", "<0xEF>", "<0xBF>", "<0xBD>"};
+    bytes.types.assign(bytes.tokens.size(), 6);
+    bytes.types[0] = 3;
+    bytes.types[1] = 1;
+    bytes.scores.assign(bytes.tokens.size(), 0.f);
+    bytes.bos_id = -1;
+    bytes.eos_id = 0;
+    bytes.add_bos = false;
+    axd::tok::Tokenizer byte_tok(bytes);
+    auto check_cuts = [&](int first, const std::string& utf8) {
+      for (size_t cut = 1; cut <= utf8.size(); ++cut) {
+        axd::server::MuseOutputStreamParser parser(
+            byte_tok, -1, -1, -1, axd::server::MuseInitialChannel::User, "", {}, false);
+        axd::server::Gemma4OutputStreamParser gemma(&byte_tok);
+        axd::tok::StreamDecoder dec(byte_tok);
+        std::string content, gemma_content, text;
+        axd::server::MuseParsedChunk chunk;
+        auto push = [&](int id) {
+          parser.push_token(id, chunk);
+          content += chunk.content_delta;
+          gemma.push_token(id, chunk);
+          gemma_content += chunk.content_delta;
+          text += dec.push(id);
+        };
+        push(1);
+        for (size_t i = 0; i < cut; ++i) push(first + static_cast<int>(i));
+        parser.finish(chunk, /*truncated=*/true);
+        content += chunk.content_delta;
+        gemma.finish(chunk, /*truncated=*/true);
+        gemma_content += chunk.content_delta;
+        text += dec.flush(/*truncated=*/true);
+        const std::string expected = cut == utf8.size() ? "A" + utf8 : "A";
+        AXD_EXPECT(content == expected, "Muse length limit emits only complete UTF-8");
+        AXD_EXPECT(gemma_content == expected, "Gemma length limit emits only complete UTF-8");
+        AXD_EXPECT(text == expected, "Dense text length limit emits only complete UTF-8");
+      }
+    };
+    check_cuts(2, "\xC3\xA9");
+    check_cuts(4, "\xED\x95\x9C");
+    check_cuts(7, "\xF0\x9F\x98\x80");
+    check_cuts(11, "\xEF\xBF\xBD");  // A literal replacement character is valid text.
+    axd::tok::StreamDecoder normal(byte_tok);
+    AXD_EXPECT(normal.push(4).empty() && normal.flush() == "\xEF\xBF\xBD",
+               "Normal flush still reports incomplete UTF-8");
+    axd::server::StopSequenceFilter filter({"AB"});
+    std::string emitted;
+    filter.push(normal.push(1), emitted);
+    normal.push(7);
+    AXD_EXPECT(emitted.empty() && normal.flush(true).empty() && filter.flush() == "A" &&
+                   normal.push(1) == "A", "Drop only the UTF-8 fragment, preserving held stop prefixes");
+  }
 
   // Case A: Multi-segment to=self -> to=self -> to=user -> unexpected to=self -> to=user
   {
@@ -2618,6 +2676,71 @@ void test_v040_usability_suite() {
     AXD_EXPECT(axd::cli::suggest_closest_flag("--prot", known_flags) == "--port", "Levenshtein suggests --port for --prot");
     AXD_EXPECT(axd::cli::suggest_closest_flag("--models-dri", known_flags) == "--models-dir", "Levenshtein suggests --models-dir");
 
+    {
+      using vx::gguf::Value;
+      using vx::gguf::ValueType;
+      using Metadata = std::vector<std::pair<std::string, Value>>;
+      auto arch = [](const char* name) {
+        Value v;
+        v.type = ValueType::STRING;
+        v.s = name;
+        return v;
+      };
+      auto scalar = [](int n) {
+        Value v;
+        v.type = ValueType::U32;
+        v.i = n;
+        return v;
+      };
+      auto layers = [](std::vector<int64_t> ids) {
+        Value v;
+        v.type = ValueType::ARRAY;
+        v.elem = ValueType::I32;
+        v.ints = std::move(ids);
+        v.count = v.ints.size();
+        return v;
+      };
+      const auto dir = tmp_root / "dflash-layers";
+      fs::create_directories(dir);
+      vx::gguf::write_gguf_file_or_shards(dir / "muse.gguf",
+          {{"general.architecture", arch("muse_glimmer")}, {"muse_glimmer.block_count", scalar(4)},
+           {"muse_glimmer.embedding_length", scalar(64)}}, {});
+      auto draft = [&](const char* name, Metadata fields) {
+        fields.emplace_back("general.architecture", arch("dflash"));
+        fields.emplace_back("dflash.embedding_length", scalar(64));
+        vx::gguf::write_gguf_file_or_shards(dir / name, fields, {});
+      };
+      auto selected = [&]() {
+        return axd::cli::discover_local_bundle(dir, false, false, tmp_root).drafter_path.filename();
+      };
+      const char* standard = "dflash.target_layer_ids";
+      const char* alias = "dflash.target_layers";
+      const char* a = "muse-dflash-a.gguf";
+      draft(a, {{standard, layers({0, 3})}});
+      AXD_EXPECT(selected() == a, "Canonical DFlash last valid layer");
+      draft(a, {{standard, layers({0, 4})}, {alias, layers({0, 3})}});
+      AXD_EXPECT(selected().empty(), "Canonical DFlash IDs take precedence");
+      draft(a, {{alias, layers({0, 3})}});
+      AXD_EXPECT(selected() == a, "DFlash alias accepts the last valid layer");
+      draft(a, {{alias, layers({0, 4})}});
+      AXD_EXPECT(selected().empty(), "DFlash alias rejects layer equal to block count");
+      draft(a, {{standard, layers({})}, {alias, layers({0, 4})}});
+      AXD_EXPECT(selected().empty(), "Empty canonical array falls back to alias");
+      draft(a, {{alias, layers({-1, 2})}});
+      AXD_EXPECT(selected().empty(), "A valid maximum cannot hide a negative DFlash ID");
+      draft(a, {{standard, layers({-1, 2})}});
+      AXD_EXPECT(selected().empty(), "Range validation applies to canonical IDs too");
+      auto wide = layers({0, int64_t{1} << 32});
+      wide.elem = ValueType::I64;
+      draft(a, {{standard, wide}});
+      AXD_EXPECT(selected().empty(), "Layer IDs are checked before narrowing to int");
+      draft(a, {{alias, layers({4})}});
+      draft("muse-dflash-b.gguf", {{alias, layers({0, 1, 2, 3})}});
+      AXD_EXPECT(selected() == "muse-dflash-b.gguf", "Skip incompatible sibling before size tie-break");
+      draft(a, {{alias, layers({0, 3})}});
+      draft("muse-dflash-b.gguf", {{standard, layers({0, 1, 2, 3})}});
+      AXD_EXPECT(selected() == "muse-dflash-b.gguf", "Prefer a compatible canonical drafter over a smaller alias");
+    }
     fs::remove_all(tmp_root, ec);
   }
 

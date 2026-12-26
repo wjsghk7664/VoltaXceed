@@ -1023,8 +1023,14 @@ std::string StreamDecoder::push(int32_t id, bool skip_special) {
   return extract_sanitized_utf8(pending_, /*flush_all=*/false);
 }
 
-std::string StreamDecoder::flush(bool drop_incomplete_utf8) {
-  return extract_sanitized_utf8(pending_, /*flush_all=*/true, drop_incomplete_utf8);
+std::string StreamDecoder::flush(bool truncated) {
+  // push() already emitted complete characters and replaced invalid bytes.
+  // A token limit can leave a valid but incomplete prefix of the next character.
+  if (truncated) {
+    pending_.clear();
+    return {};
+  }
+  return extract_sanitized_utf8(pending_, /*flush_all=*/true);
 }
 
 }  // namespace axd::tok
