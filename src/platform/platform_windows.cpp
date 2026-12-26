@@ -56,11 +56,11 @@ MappedFile::MappedFile(const fs::path& p) : path_(p) {
                              ? FILE_FLAG_SEQUENTIAL_SCAN
                              : FILE_ATTRIBUTE_NORMAL,
                          nullptr);
-  if (f == INVALID_HANDLE_VALUE) fail("cannot open {}", p.string());
+  if (f == INVALID_HANDLE_VALUE) fail("cannot open {}", path_to_utf8(p));
   LARGE_INTEGER sz{};
   if (!GetFileSizeEx(f, &sz)) {
     CloseHandle(f);
-    fail("cannot stat {}", p.string());
+    fail("cannot stat {}", path_to_utf8(p));
   }
   size_ = static_cast<uint64_t>(sz.QuadPart);
   file_handle_ = f;
@@ -68,13 +68,13 @@ MappedFile::MappedFile(const fs::path& p) : path_(p) {
     HANDLE m = CreateFileMappingW(f, nullptr, PAGE_READONLY, 0, 0, nullptr);
     if (!m) {
       close();
-      fail("cannot map {}", p.string());
+      fail("cannot map {}", path_to_utf8(p));
     }
     handle_ = m;
     data_ = static_cast<const uint8_t*>(MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0));
     if (!data_) {
       close();
-      fail("cannot map a view of {}", p.string());
+      fail("cannot map a view of {}", path_to_utf8(p));
     }
   }
 }
@@ -97,6 +97,7 @@ MappedFile& MappedFile::operator=(MappedFile&& o) noexcept {
     data_ = o.data_;
     size_ = o.size_;
     prefetch_claimed_ = o.prefetch_claimed_;
+    prefetch_cancel_ = std::move(o.prefetch_cancel_);
     handle_ = o.handle_;
     file_handle_ = o.file_handle_;
     path_ = std::move(o.path_);
@@ -146,12 +147,38 @@ void MappedFile::advise_willneed(uint64_t offset, uint64_t length) const {
   const uint64_t clamped_len = std::min(length, size_ - offset);
   const uint64_t end_raw = offset + clamped_len;
   const uint64_t b = offset & ~(kPage - 1);
-  const uint64_t e = (end_raw > size_ - (kPage - 1)) ? size_ : std::min(size_, (end_raw + kPage - 1) & ~(kPage - 1));
+  const uint64_t e = (size_ <= kPage - 1 || end_raw > size_ - (kPage - 1))
+                         ? size_
+                         : std::min(size_, (end_raw + kPage - 1) & ~(kPage - 1));
   if (e > b) {
-    std::lock_guard<std::mutex> lk(keep_mu_);
-    keep_ranges_.emplace_back(b, e);
+    {
+      std::lock_guard<std::mutex> lk(keep_mu_);
+      keep_ranges_.emplace_back(b, e);
+    }
+    // Issue asynchronous clustered OS prefetch via PrefetchVirtualMemory (Win8+ kernel32.dll)
+    // so mapped offloaded weights warm in large sequential NVMe bursts rather than 4 KB hard faults.
+    using PrefetchVmFn = BOOL(WINAPI*)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
+    static const PrefetchVmFn prefetch_vm = []() -> PrefetchVmFn {
+      HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+      if (!k32) return nullptr;
+      return reinterpret_cast<PrefetchVmFn>(GetProcAddress(k32, "PrefetchVirtualMemory"));
+    }();
+    if (prefetch_vm) {
+      constexpr uint64_t kChunk = 64ull << 20;
+      const HANDLE proc = GetCurrentProcess();
+      uint64_t cur = b;
+      while (cur < e) {
+        const uint64_t ln = std::min<uint64_t>(kChunk, e - cur);
+        WIN32_MEMORY_RANGE_ENTRY entry{};
+        entry.VirtualAddress = const_cast<uint8_t*>(data_ + cur);
+        entry.NumberOfBytes = static_cast<SIZE_T>(ln);
+        (void)prefetch_vm(proc, 1, &entry, 0);
+        cur += ln;
+      }
+    }
   }
 }
+void MappedFile::advise_random() const {}
 
 ProcessMemory process_memory() {
   ProcessMemory m;
@@ -163,11 +190,11 @@ ProcessMemory process_memory() {
 // ---- direct reads --------------------------------------------------------------------------------
 DirectFile::DirectFile(const fs::path& p) {
   HANDLE f = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, nullptr);
-  if (f == INVALID_HANDLE_VALUE) fail("cannot open {} for direct I/O", p.string());
+  if (f == INVALID_HANDLE_VALUE) fail("cannot open {} for direct I/O", path_to_utf8(p));
   LARGE_INTEGER sz{};
   if (!GetFileSizeEx(f, &sz)) {
     CloseHandle(f);
-    fail("cannot stat {}", p.string());
+    fail("cannot stat {}", path_to_utf8(p));
   }
   fd_ = reinterpret_cast<intptr_t>(f);
   size_ = static_cast<uint64_t>(sz.QuadPart);
@@ -181,6 +208,7 @@ DirectFile::~DirectFile() { close(); }
 DirectFile::DirectFile(DirectFile&& o) noexcept { *this = std::move(o); }
 DirectFile& DirectFile::operator=(DirectFile&& o) noexcept {
   if (this != &o) {
+    std::scoped_lock lk(read_mu_, o.read_mu_);
     close();
     fd_ = o.fd_;
     size_ = o.size_;
@@ -190,6 +218,7 @@ DirectFile& DirectFile::operator=(DirectFile&& o) noexcept {
   return *this;
 }
 uint64_t DirectFile::read(uint64_t off, uint64_t len, void* buf) const {
+  std::lock_guard<std::mutex> lk(read_mu_);
   uint64_t done = 0;
   while (done < len) {
     OVERLAPPED ov{};
@@ -199,8 +228,9 @@ uint64_t DirectFile::read(uint64_t off, uint64_t len, void* buf) const {
     DWORD got = 0;
     const DWORD want = static_cast<DWORD>(std::min<uint64_t>(len - done, 1u << 30));
     if (!ReadFile(reinterpret_cast<HANDLE>(fd_), static_cast<uint8_t*>(buf) + done, want, &got, &ov)) {
-      if (GetLastError() == ERROR_HANDLE_EOF) break;
-      fail("direct read of {} bytes at {} failed (error {})", len, off, GetLastError());
+      const DWORD err = GetLastError();
+      if (err == ERROR_HANDLE_EOF) break;
+      fail("direct read of {} bytes at {} failed (error {})", len, off, err);
     }
     done += got;
     if (got < want) break;  // short read = end of file (the next offset would be unaligned)
@@ -434,16 +464,22 @@ std::string os_name() {
 }
 
 std::string hostname() {
-  char b[MAX_COMPUTERNAME_LENGTH + 1] = {};
-  DWORD n = sizeof b;
-  GetComputerNameA(b, &n);
-  return b;
+  wchar_t wb[MAX_COMPUTERNAME_LENGTH + 1] = {};
+  DWORD n = MAX_COMPUTERNAME_LENGTH + 1;
+  if (!GetComputerNameW(wb, &n) || n == 0) return {};
+  const int u8n = WideCharToMultiByte(CP_UTF8, 0, wb, static_cast<int>(n), nullptr, 0, nullptr, nullptr);
+  if (u8n <= 0) return {};
+  std::string out(static_cast<size_t>(u8n), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, wb, static_cast<int>(n), out.data(), u8n, nullptr, nullptr);
+  return out;
 }
 
 fs::path cache_dir() {
   if (const auto a = env_utf8("LOCALAPPDATA"); a && !a->empty()) return utf8_path(*a) / "voltaxceed";
   if (const auto u = env_utf8("USERPROFILE"); u && !u->empty()) return utf8_path(*u) / ".cache" / "voltaxceed";
-  return fs::temp_directory_path() / "voltaxceed";
+  std::error_code ec;
+  fs::path tmp = fs::temp_directory_path(ec);
+  return (ec ? fs::path(".") : tmp) / "voltaxceed";
 }
 
 fs::path executable_dir() {

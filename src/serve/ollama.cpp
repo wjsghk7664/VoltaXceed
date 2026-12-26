@@ -1,5 +1,6 @@
 #include "serve/ollama.h"
 
+#include <algorithm>
 #include <chrono>
 #include <ctime>
 #include <format>
@@ -125,50 +126,20 @@ void map_format(const json& j, json& b) {
   }
 }
 
-bool build_ollama_tool_call(const std::string& id, const std::string& name, const std::string& args_str,
-                            bool allow_empty_args, json& out_tc) {
-  if (name.empty()) return false;
-  json args = json::object();
-  if (args_str.empty()) {
-    if (!allow_empty_args) return false;
-  } else {
-    try {
-      json parsed = parse_json_bounded(args_str);
-      if (!parsed.is_object()) return false;
-      args = std::move(parsed);
-    } catch (const std::exception&) {
-      return false;
-    }
-  }
-  json tc = json::object();
-  if (!id.empty()) tc["id"] = id;
-  tc["function"] = {{"name", name}, {"arguments", std::move(args)}};
-  out_tc = std::move(tc);
-  return true;
-}
-
-json tool_calls_to_ollama(const json& tcs, const std::string& finish_reason) {
+json tool_calls_to_ollama(const json& tcs) {
   json out = json::array();
-  const bool allow_empty_args = (finish_reason != "length");
   for (const auto& tc : tcs) {
     if (!tc.is_object() || !tc.contains("function") || !tc["function"].is_object()) continue;
-    const std::string id = tc.contains("id") && tc["id"].is_string() ? tc["id"].get<std::string>() : std::string();
-    const json& fn = tc["function"];
-    const std::string name = fn.contains("name") && fn["name"].is_string() ? fn["name"].get<std::string>() : std::string();
-    if (name.empty()) continue;
-    if (fn.contains("arguments") && fn["arguments"].is_object()) {
-      json item = json::object();
-      if (!id.empty()) item["id"] = id;
-      item["function"] = {{"name", name}, {"arguments", fn["arguments"]}};
-      out.push_back(std::move(item));
-      continue;
+    json args = json::object();
+    try {
+      if (tc["function"].contains("arguments") && tc["function"]["arguments"].is_string())
+        args = parse_json_bounded(tc["function"]["arguments"].get<std::string>());
+    } catch (const std::exception&) {
     }
-    const std::string args_str =
-        (fn.contains("arguments") && fn["arguments"].is_string()) ? fn["arguments"].get<std::string>() : std::string();
-    json item;
-    if (build_ollama_tool_call(id, name, args_str, allow_empty_args, item)) {
-      out.push_back(std::move(item));
-    }
+    const std::string name = tc["function"].contains("name") && tc["function"]["name"].is_string()
+                                 ? tc["function"]["name"].get<std::string>()
+                                 : std::string();
+    out.push_back({{"function", {{"name", name}, {"arguments", args}}}});
   }
   return out;
 }
@@ -180,94 +151,36 @@ void final_fields(json& line, const json& usage, const std::string& reason) {
   if (!usage.is_object()) return;
   const json vx = usage.contains("vx") ? usage["vx"] : json::object();
   const double q = vx.value("queue_ms", 0.0), t = vx.value("ttft_ms", 0.0), tot = vx.value("total_ms", 0.0);
-  line["total_duration"] = static_cast<int64_t>(tot * 1e6);
+  line["total_duration"] = static_cast<int64_t>(std::max(0.0, tot) * 1e6);
   line["load_duration"] = 0;
   line["prompt_eval_count"] = usage.value("prompt_tokens", 0);
-  line["prompt_eval_duration"] = static_cast<int64_t>((t - q) * 1e6);
+  line["prompt_eval_duration"] = static_cast<int64_t>(std::max(0.0, t - q) * 1e6);
   line["eval_count"] = usage.value("completion_tokens", 0);
-  line["eval_duration"] = static_cast<int64_t>((tot - t) * 1e6);
-}
-
-json extract_ollama_logprobs(const json& ch, bool chat) {
-  if (!ch.contains("logprobs") || ch["logprobs"].is_null() || !ch["logprobs"].is_object()) return json(nullptr);
-  const json& lp = ch["logprobs"];
-  if (chat) {
-    if (lp.contains("content") && lp["content"].is_array() && !lp["content"].empty()) {
-      return lp["content"];
-    }
-    return json(nullptr);
-  }
-  if (!lp.contains("tokens") || !lp["tokens"].is_array() || lp["tokens"].empty()) return json(nullptr);
-  json out = json::array();
-  const auto& toks = lp["tokens"];
-  const auto& lps = (lp.contains("token_logprobs") && lp["token_logprobs"].is_array()) ? lp["token_logprobs"] : json::array();
-  const auto& tops = (lp.contains("top_logprobs") && lp["top_logprobs"].is_array()) ? lp["top_logprobs"] : json::array();
-  for (size_t i = 0; i < toks.size(); ++i) {
-    if (i < lps.size() && lps[i].is_null()) continue;
-    json item = {{"token", toks[i]}, {"logprob", i < lps.size() ? lps[i] : json(0.0)}};
-    json top_arr = json::array();
-    if (i < tops.size() && tops[i].is_object()) {
-      for (const auto& [tk, tval] : tops[i].items()) {
-        top_arr.push_back({{"token", tk}, {"logprob", tval}});
-      }
-    }
-    item["top_logprobs"] = std::move(top_arr);
-    out.push_back(std::move(item));
-  }
-  return out.empty() ? json(nullptr) : out;
-}
-
-void map_logprobs(const json& j, json& b, bool raw_completions) {
-  bool want_lp = false;
-  if (j.contains("logprobs") && !j["logprobs"].is_null()) {
-    if (!j["logprobs"].is_boolean()) throw std::runtime_error("logprobs must be a boolean");
-    want_lp = j["logprobs"].get<bool>();
-  }
-  int top_lp = -1;
-  if (j.contains("top_logprobs") && !j["top_logprobs"].is_null()) {
-    if (!j["top_logprobs"].is_number_integer()) throw std::runtime_error("top_logprobs must be an integer");
-    const int64_t v = j["top_logprobs"].get<int64_t>();
-    if (v < 0 || v > 20) throw std::runtime_error("top_logprobs must be in [0, 20]");
-    if (!want_lp && v > 0) throw std::runtime_error("top_logprobs requires logprobs: true");
-    top_lp = static_cast<int>(v);
-  }
-  if (!want_lp) return;
-  if (raw_completions) {
-    b["logprobs"] = std::clamp(top_lp >= 0 ? top_lp : 0, 0, 5);
-  } else {
-    b["logprobs"] = true;
-    if (top_lp >= 0) b["top_logprobs"] = top_lp;
-  }
-}
-
-std::string normalize_ollama_image_url(const std::string& img) {
-  if (img.rfind("data:", 0) == 0 || img.rfind("http://", 0) == 0 || img.rfind("https://", 0) == 0 ||
-      img.rfind("file://", 0) == 0) {
-    return img;
-  }
-  return "data:image/png;base64," + img;
+  line["eval_duration"] = static_cast<int64_t>(std::max(0.0, tot - t) * 1e6);
 }
 
 // One request's stream state: OpenAI chunks in, NDJSON lines out
 struct Conv {
-  struct PendingTc {
-    std::string id;
-    std::string name;
-    std::string args;
-  };
   std::string model;
   bool chat = true;
   std::string reason = "stop";
-  std::map<int, PendingTc> pending_tcs;  // index -> (id, name, accumulated JSON args)
+  std::map<int, std::pair<std::string, std::string>> pending_tcs;  // index -> (name, accumulated JSON args)
+  json pending_lp = nullptr;
+
+  static json extract_lp(const json& ch) {
+    if (!ch.contains("logprobs") || ch["logprobs"].is_null()) return nullptr;
+    return ch["logprobs"].contains("content") ? ch["logprobs"]["content"] : ch["logprobs"];
+  }
 
   json drain_pending_tcs() {
     json out = json::array();
-    const bool allow_empty_args = (reason != "length");
     for (const auto& [_, entry] : pending_tcs) {
-      json item;
-      if (build_ollama_tool_call(entry.id, entry.name, entry.args, allow_empty_args, item)) {
-        out.push_back(std::move(item));
+      json args = json::object();
+      try {
+        if (!entry.second.empty()) args = parse_json_bounded(entry.second);
+      } catch (const std::exception&) {
       }
+      out.push_back({{"function", {{"name", entry.first}, {"arguments", args}}}});
     }
     pending_tcs.clear();
     return out;
@@ -286,13 +199,14 @@ struct Conv {
     if (c.contains("usage") && !c["usage"].is_null() && (!c.contains("choices") || c["choices"].empty())) {
       if (chat) {
         json m = {{"role", "assistant"}, {"content", ""}};
-        if (!pending_tcs.empty()) {
-          json otcs = drain_pending_tcs();
-          if (!otcs.empty()) m["tool_calls"] = std::move(otcs);
-        }
+        if (!pending_tcs.empty()) m["tool_calls"] = drain_pending_tcs();
         out["message"] = std::move(m);
       } else {
         out["response"] = "";
+      }
+      if (!pending_lp.is_null()) {
+        out["logprobs"] = std::move(pending_lp);
+        pending_lp = nullptr;
       }
       final_fields(out, c["usage"], reason);
       return dumps(out);
@@ -301,14 +215,14 @@ struct Conv {
     const json& ch = c["choices"][0];
     if (!ch["finish_reason"].is_null()) {
       reason = ch["finish_reason"].get<std::string>();
+      const json lp = extract_lp(ch);
       if (chat && !pending_tcs.empty()) {
-        json otcs = drain_pending_tcs();
-        if (!otcs.empty()) {
-          out["message"] = {{"role", "assistant"}, {"content", ""}, {"tool_calls", std::move(otcs)}};
-          out["done"] = false;
-          return dumps(out);
-        }
+        out["message"] = {{"role", "assistant"}, {"content", ""}, {"tool_calls", drain_pending_tcs()}};
+        if (!lp.is_null()) out["logprobs"] = lp;
+        out["done"] = false;
+        return dumps(out);
       }
+      if (!lp.is_null()) pending_lp = lp;
       return "";  // the usage chunk that follows carries the final line
     }
     if (chat) {
@@ -318,13 +232,11 @@ struct Conv {
           if (!tc.is_object() || !tc.contains("function") || !tc["function"].is_object()) continue;
           const int idx = tc.contains("index") && tc["index"].is_number_integer() ? tc["index"].get<int>() : 0;
           auto& slot = pending_tcs[idx];
-          if (tc.contains("id") && tc["id"].is_string() && !tc["id"].get<std::string>().empty())
-            slot.id = tc["id"].get<std::string>();
           const json& fn = tc["function"];
           if (fn.contains("name") && fn["name"].is_string() && !fn["name"].get<std::string>().empty())
-            slot.name = fn["name"].get<std::string>();
+            slot.first = fn["name"].get<std::string>();
           if (fn.contains("arguments") && fn["arguments"].is_string())
-            slot.args += fn["arguments"].get<std::string>();
+            slot.second += fn["arguments"].get<std::string>();
         }
       }
       json m = {{"role", "assistant"}, {"content", d.contains("content") && d["content"].is_string() ? d["content"] : json("")}};
@@ -334,8 +246,9 @@ struct Conv {
     } else {
       out["response"] = ch.value("text", std::string());
     }
-    const json olp = extract_ollama_logprobs(ch, chat);
-    if (!olp.is_null()) out["logprobs"] = olp;
+    if (ch.contains("logprobs") && !ch["logprobs"].is_null()) {
+      out["logprobs"] = ch["logprobs"].contains("content") ? ch["logprobs"]["content"] : ch["logprobs"];
+    }
     out["done"] = false;
     return dumps(out);
   }
@@ -363,22 +276,19 @@ OllamaResult finish(Api::Result r, const std::string& model, bool chat) {
   const json j = json::parse(r.reply.body);
   json out = {{"model", model}, {"created_at", now_iso()}};
   const json& ch = j["choices"][0];
-  const std::string finish_reason = ch.value("finish_reason", std::string("stop"));
   if (chat) {
     const json& msg = ch["message"];
     json m = {{"role", "assistant"}, {"content", msg["content"].is_string() ? msg["content"] : json("")}};
     if (msg.contains("reasoning_content")) m["thinking"] = msg["reasoning_content"];
-    if (msg.contains("tool_calls")) {
-      json otcs = tool_calls_to_ollama(msg["tool_calls"], finish_reason);
-      if (!otcs.empty()) m["tool_calls"] = std::move(otcs);
-    }
+    if (msg.contains("tool_calls")) m["tool_calls"] = tool_calls_to_ollama(msg["tool_calls"]);
     out["message"] = m;
   } else {
     out["response"] = ch.value("text", std::string());
   }
-  const json olp = extract_ollama_logprobs(ch, chat);
-  if (!olp.is_null()) out["logprobs"] = olp;
-  final_fields(out, j["usage"], finish_reason);
+  if (ch.contains("logprobs") && !ch["logprobs"].is_null()) {
+    out["logprobs"] = ch["logprobs"].contains("content") ? ch["logprobs"]["content"] : ch["logprobs"];
+  }
+  final_fields(out, j["usage"], ch.value("finish_reason", std::string("stop")));
   o.reply = HttpReply{200, "application/json", dumps(out)};
   return o;
 }
@@ -386,9 +296,6 @@ OllamaResult finish(Api::Result r, const std::string& model, bool chat) {
 }  // namespace
 
 OllamaResult ollama_chat(Api& api, const std::string& body, const std::string& model_id, std::function<bool()> is_closed) {
-  if (is_closed && is_closed()) {
-    return OllamaResult{err(499, "client closed request"), nullptr, nullptr};
-  }
   json j;
   try {
     j = parse_json_bounded(body);
@@ -399,26 +306,16 @@ OllamaResult ollama_chat(Api& api, const std::string& body, const std::string& m
     if (!j.is_object()) return OllamaResult{err(400, "request body must be a JSON object"), nullptr, nullptr};
     if (!j.contains("messages") || !j["messages"].is_array() || j["messages"].empty())
       return OllamaResult{err(400, "messages must be a non-empty array"), nullptr, nullptr};
+    if (j.contains("logprobs") && !j["logprobs"].is_null() && !j["logprobs"].is_boolean())
+      return OllamaResult{err(400, "logprobs must be a boolean"), nullptr, nullptr};
+    if (j.contains("top_logprobs") && !j["top_logprobs"].is_null() && !j["top_logprobs"].is_number_integer())
+      return OllamaResult{err(400, "top_logprobs must be an integer"), nullptr, nullptr};
     const bool stream = bool_opt(j, "stream", true);
     validate_ollama_tools(j);
     json msgs = json::array();
     int n_call = 0;
     for (const auto& m : j["messages"]) {
       if (!m.is_object()) return OllamaResult{err(400, "each message must be an object"), nullptr, nullptr};
-      std::vector<std::string> msg_images;
-      if (m.contains("images") && !m["images"].is_null()) {
-        if (!m["images"].is_array())
-          return OllamaResult{err(400, "message images must be an array of base64 strings"), nullptr, nullptr};
-        if (!m["images"].empty()) {
-          if (!api.supports_vision())
-            return OllamaResult{err(400, "multimodal/non-text content parts are not supported"), nullptr, nullptr};
-          for (const auto& img : m["images"]) {
-            if (!img.is_string() || img.get<std::string>().empty())
-              return OllamaResult{err(400, "each entry in images must be a non-empty string"), nullptr, nullptr};
-            msg_images.push_back(img.get<std::string>());
-          }
-        }
-      }
       if (!m.contains("role") || !m["role"].is_string() || m["role"].get<std::string>().empty())
         return OllamaResult{err(400, "each message must have a non-empty string role"), nullptr, nullptr};
       json content = "";
@@ -427,17 +324,24 @@ OllamaResult ollama_chat(Api& api, const std::string& body, const std::string& m
           return OllamaResult{err(400, "message content must be a string or content-part array"), nullptr, nullptr};
         content = m["content"];
       }
-      if (!msg_images.empty()) {
-        json parts = json::array();
-        if (content.is_string()) {
-          if (!content.get<std::string>().empty()) parts.push_back({{"type", "text"}, {"text", content}});
-        } else if (content.is_array()) {
-          parts = std::move(content);
+      if (m.contains("images") && !m["images"].is_null()) {
+        if (!m["images"].is_array())
+          return OllamaResult{err(400, "message images must be an array of base64 strings"), nullptr, nullptr};
+        if (!m["images"].empty()) {
+          json parts = json::array();
+          for (const auto& im : m["images"]) {
+            if (!im.is_string() || im.get<std::string>().empty())
+              return OllamaResult{err(400, "each entry in message images must be a non-empty base64 string"), nullptr, nullptr};
+            parts.push_back({{"type", "image_url"}, {"image_url", {{"url", im.get<std::string>()}}}});
+          }
+          if (content.is_string()) {
+            const std::string txt = content.get<std::string>();
+            if (!txt.empty()) parts.push_back({{"type", "text"}, {"text", txt}});
+          } else if (content.is_array()) {
+            for (const auto& p : content) parts.push_back(p);
+          }
+          content = std::move(parts);
         }
-        for (const auto& img : msg_images) {
-          parts.push_back({{"type", "image_url"}, {"image_url", {{"url", normalize_ollama_image_url(img)}}}});
-        }
-        content = std::move(parts);
       }
       json x = {{"role", m["role"]}, {"content", content}};
       if (m.contains("name") && !m["name"].is_null()) {
@@ -466,13 +370,10 @@ OllamaResult ollama_chat(Api& api, const std::string& body, const std::string& m
             return OllamaResult{err(400, "tool_call function.name must be a non-empty string"), nullptr, nullptr};
           const json raw_args = fn.contains("arguments") && !fn["arguments"].is_null() ? fn["arguments"] : json::object();
           const std::string arg_str = raw_args.is_string() ? raw_args.get<std::string>() : dumps(raw_args);
-          std::string tc_id;
-          if (tc.contains("id") && tc["id"].is_string() && !tc["id"].get<std::string>().empty()) {
-            tc_id = tc["id"].get<std::string>();
-          } else {
-            tc_id = std::format("call_{}", n_call++);
-          }
-          tcs.push_back({{"id", std::move(tc_id)}, {"type", "function"},
+          const std::string tc_id = (tc.contains("id") && tc["id"].is_string() && !tc["id"].get_ref<const std::string&>().empty())
+                                        ? tc["id"].get<std::string>()
+                                        : std::format("call_{}", n_call++);
+          tcs.push_back({{"id", tc_id}, {"type", "function"},
                          {"function", {{"name", fn["name"]}, {"arguments", arg_str}}}});
         }
         x["tool_calls"] = tcs;
@@ -481,11 +382,12 @@ OllamaResult ollama_chat(Api& api, const std::string& body, const std::string& m
     }
     json b = {{"model", model_id}, {"messages", msgs}, {"stream", stream}};
     if (stream) b["stream_options"] = {{"include_usage", true}};
+    if (j.contains("logprobs") && !j["logprobs"].is_null()) b["logprobs"] = j["logprobs"];
+    if (j.contains("top_logprobs") && !j["top_logprobs"].is_null()) b["top_logprobs"] = j["top_logprobs"];
     if (j.contains("tools") && !j["tools"].is_null()) b["tools"] = j["tools"];
     apply_think(j, b);
     map_options(j, b);
     map_format(j, b);
-    map_logprobs(j, b, /*raw_completions=*/false);
     return finish(api.chat(dumps(b), std::move(is_closed)), model_id, true);
   } catch (const std::exception& e) {
     return OllamaResult{err(400, e.what()), nullptr, nullptr};
@@ -493,9 +395,6 @@ OllamaResult ollama_chat(Api& api, const std::string& body, const std::string& m
 }
 
 OllamaResult ollama_generate(Api& api, const std::string& body, const std::string& model_id, std::function<bool()> is_closed) {
-  if (is_closed && is_closed()) {
-    return OllamaResult{err(499, "client closed request"), nullptr, nullptr};
-  }
   json j;
   try {
     j = parse_json_bounded(body);
@@ -504,22 +403,20 @@ OllamaResult ollama_generate(Api& api, const std::string& body, const std::strin
   }
   try {
     if (!j.is_object()) return OllamaResult{err(400, "request body must be a JSON object"), nullptr, nullptr};
-    const bool stream = bool_opt(j, "stream", true);
-    const bool raw = bool_opt(j, "raw", false);
-    std::vector<std::string> gen_images;
+    json gen_images = json::array();
     if (j.contains("images") && !j["images"].is_null()) {
       if (!j["images"].is_array())
         return OllamaResult{err(400, "images must be an array of base64 strings"), nullptr, nullptr};
-      if (!j["images"].empty()) {
-        if (raw) return OllamaResult{err(400, "images cannot be combined with raw=true"), nullptr, nullptr};
-        if (!api.supports_vision())
-          return OllamaResult{err(400, "multimodal/non-text content parts are not supported"), nullptr, nullptr};
-        for (const auto& img : j["images"]) {
-          if (!img.is_string() || img.get<std::string>().empty())
-            return OllamaResult{err(400, "each entry in images must be a non-empty string"), nullptr, nullptr};
-          gen_images.push_back(img.get<std::string>());
-        }
+      for (const auto& im : j["images"]) {
+        if (!im.is_string() || im.get<std::string>().empty())
+          return OllamaResult{err(400, "each entry in images must be a non-empty base64 string"), nullptr, nullptr};
+        gen_images.push_back(im);
       }
+    }
+    const bool stream = bool_opt(j, "stream", true);
+    const bool raw = bool_opt(j, "raw", false);
+    if (raw && !gen_images.empty()) {
+      return OllamaResult{err(400, "images are not supported with raw=true on /api/generate"), nullptr, nullptr};
     }
     std::string prompt;
     if (j.contains("prompt") && !j["prompt"].is_null()) {
@@ -528,13 +425,11 @@ OllamaResult ollama_generate(Api& api, const std::string& body, const std::strin
     }
     json b = {{"model", model_id}, {"stream", stream}};
     if (stream) b["stream_options"] = {{"include_usage", true}};
+    if (j.contains("logprobs") && !j["logprobs"].is_null()) b["logprobs"] = j["logprobs"];
+    if (j.contains("top_logprobs") && !j["top_logprobs"].is_null()) b["top_logprobs"] = j["top_logprobs"];
     map_options(j, b);
     map_format(j, b);
-    map_logprobs(j, b, /*raw_completions=*/raw);
     if (raw) {
-      if (!gen_images.empty()) {
-        return OllamaResult{err(400, "images are not supported with raw: true"), nullptr, nullptr};
-      }
       b["prompt"] = prompt;
       if (!b.contains("max_tokens") || b["max_tokens"].is_null()) b["max_tokens"] = 4096;
       return finish(api.completions(dumps(b), std::move(is_closed)), model_id, false);
@@ -546,10 +441,10 @@ OllamaResult ollama_generate(Api& api, const std::string& body, const std::strin
     }
     if (!gen_images.empty()) {
       json parts = json::array();
-      if (!prompt.empty()) parts.push_back({{"type", "text"}, {"text", prompt}});
-      for (const auto& img : gen_images) {
-        parts.push_back({{"type", "image_url"}, {"image_url", {{"url", normalize_ollama_image_url(img)}}}});
+      for (const auto& im : gen_images) {
+        parts.push_back({{"type", "image_url"}, {"image_url", {{"url", im.get<std::string>()}}}});
       }
+      if (!prompt.empty()) parts.push_back({{"type", "text"}, {"text", prompt}});
       msgs.push_back({{"role", "user"}, {"content", std::move(parts)}});
     } else {
       msgs.push_back({{"role", "user"}, {"content", prompt}});
@@ -644,29 +539,37 @@ HttpReply ollama_embeddings(Api& api, const std::string& body, const std::string
 }
 
 HttpReply ollama_tags(const std::string& model_id, const ModelMeta& meta) {
-  const std::string family = meta.family.empty() ? "qwen4exp" : meta.family;
-  json m = {{"name", model_id},
-            {"model", model_id},
-            {"modified_at", now_iso()},
-            {"size", meta.size_bytes},
-            {"digest", ""},
-            {"details",
-             {{"format", "gguf"},
-              {"family", family},
-              {"parameter_size", meta.parameter_size},
-              {"quantization_level", meta.quantization_level}}}};
-  return HttpReply{200, "application/json", dumps(json{{"models", json::array({m})}})};
+  return ollama_tags_multi({{model_id, meta}});
+}
+
+HttpReply ollama_tags_multi(const std::vector<std::pair<std::string, ModelMeta>>& models) {
+  json arr = json::array();
+  const std::string ts = now_iso();
+  for (const auto& [model_id, meta] : models) {
+    const std::string family = meta.family.empty() ? "qwen4exp" : meta.family;
+    arr.push_back({{"name", model_id},
+                   {"model", model_id},
+                   {"modified_at", ts},
+                   {"size", meta.size_bytes},
+                   {"digest", ""},
+                   {"details",
+                    {{"format", "gguf"},
+                     {"family", family},
+                     {"parameter_size", meta.parameter_size},
+                     {"quantization_level", meta.quantization_level}}}});
+  }
+  return HttpReply{200, "application/json", dumps(json{{"models", std::move(arr)}})};
 }
 
 #ifndef VX_VERSION_STR
-#define VX_VERSION_STR "0.3.7"
+#define VX_VERSION_STR "0.6.1"
 #endif
 #ifndef CX_BRAND_SLUG
 #define CX_BRAND_SLUG "cudaxceed"
 #endif
 HttpReply ollama_version() { return HttpReply{200, "application/json", "{\"version\":\"" VX_VERSION_STR "-" CX_BRAND_SLUG "\"}"}; }
 
-HttpReply ollama_show(const std::string& model_id, const ModelMeta& meta, bool vision) {
+HttpReply ollama_show(const std::string& model_id, const ModelMeta& meta) {
   const std::string family = meta.family.empty() ? "qwen4exp" : meta.family;
   json details = {{"format", "gguf"},
                   {"family", family},
@@ -678,7 +581,7 @@ HttpReply ollama_show(const std::string& model_id, const ModelMeta& meta, bool v
   if (meta.n_embd > 0) minfo[family + ".embedding_length"] = meta.n_embd;
   if (meta.n_vocab > 0) minfo["tokenizer.ggml.vocab_size"] = meta.n_vocab;
   json caps = json::array({"completion", "tools", "thinking"});
-  if (vision) caps.push_back("vision");
+  if (meta.has_vision) caps.push_back("vision");
   return HttpReply{200, "application/json",
                    dumps(json{{"details", details},
                               {"model_info", minfo},

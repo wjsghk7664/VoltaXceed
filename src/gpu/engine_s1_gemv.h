@@ -15,9 +15,8 @@ void launch_gemv(int type, const GemvArgs& a, cudaStream_t s);
 bool expert_gate_up_accepts(int type);
 void launch_expert_gate_up(int type, const exec::WindowHeader* hdr, const uint64_t* cell_ptr, int64_t slab,
                            const float* x, const Dims& d, float* h, int cells, cudaStream_t s,
-                           const vx::kern::lane::CanonBuf* canon = nullptr, bool fitq_sp = false);
+                           const vx::kern::lane::CanonBuf* canon = nullptr);
 void launch_expert_down(int type, const exec::WindowHeader* hdr, const uint64_t* cell_ptr, int64_t gu_slab,
-                        int64_t down_row, const float* h, const Dims& d, float* out, int cells, cudaStream_t s,
-                        bool fitq_sp = false);
+                        int64_t down_row, const float* h, const Dims& d, float* out, int cells, cudaStream_t s);
 
 }  // namespace vx::kern

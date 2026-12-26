@@ -51,7 +51,9 @@
 #include "kern/h8_upm6_t4.cuh"
 
 #include "offload/moe_stage.h"
+#include "spec/batch_cohort_policy.h"
 #include "spec/dsampler_gpu.cuh"
+#include "spec/paged_attn_policy.h"
 #include "spec/ple_host_worker.h"
 #include "spec/topk_lse_policy.h"
 #include "spec/topk_sliced.cuh"
@@ -127,13 +129,8 @@ using namespace vx::kern;
     // Every row's token and position in range before anything is written (a position at max_context would
     // land in the next layer's page table - another request's position 0 - and a token outside the vocabulary outside
     // the embedding table)
-    const int max_in_tok = (valid_vocab > 0) ? valid_vocab
-                           : ((E && E->valid_vocab > 0) ? E->valid_vocab
-                              : ((E && E->embd_rows > 0) ? std::min(D.vocab, E->embd_rows) : D.vocab));
-    if (E->embd_row_bytes <= 0 || static_cast<size_t>(E->embd_row_bytes) > lay.embd_stride)
-      fail("spec: embedding row bytes {} exceeds input stride {}", E->embd_row_bytes, lay.embd_stride);
     for (const WRow& w : rows) {
-      if (w.token < 0 || w.token >= max_in_tok) fail_request(w.req, "spec: token {} outside the vocabulary ({})", w.token, max_in_tok);
+      if (w.token < 0 || w.token >= D.vocab) fail_request(w.req, "spec: token {} outside the vocabulary ({})", w.token, D.vocab);
       if (w.pos < 0 || w.pos >= E->cfg.max_context) fail_request(w.req, "spec: position {} outside the context ({})", w.pos, E->cfg.max_context);
     }
     if (static_cast<int>(rq.size()) > nreq_grid())
@@ -194,11 +191,6 @@ using namespace vx::kern;
             if (row_pids[h] < 0 || row_pids[h] >= E->ple_table_rows)
               fail("spec: PLE row id {} out of range [0, {})", row_pids[h], E->ple_table_rows);
             id_dst[h] = row_pids[h];
-          }
-        } else if (controller_ple_rows == static_cast<size_t>(n) && controller_ple_stride == lay.ple_stride &&
-                   controller_ple_buf.size() >= static_cast<size_t>(n) * lay.ple_stride) {
-          if (i == 0) {
-            std::memcpy(ple_base, controller_ple_buf.data(), static_cast<size_t>(n) * lay.ple_stride);
           }
         } else {
           ple_ids(w.ngram, ple_base + lay.ple_stride * i, pids, pdst);
@@ -445,61 +437,6 @@ using namespace vx::kern;
     for (const auto& r : requests)
       controller_tree.requests.push_back({r.first, r.count, r.n_certain, rq(r.req).base_req});
     controller_window.track_data = &controller_tree;
-    // Pre-gather Host-RAM PLE rows ONCE in parallel across the TP-EP worker pool instead of 4x redundantly on every rank!
-    // Disabled when L1 pipeline window overlap (pw_overlap / in-flight pw_x / pw_q) is active so successor windows
-    // launched directly via pw_begin never observe a previous window's cached controller_ple_buf.
-    bool did_shared_ple = false;
-    if (pipeline && controller_stages.size() > 1 && !pw_overlap() && pw_x < 0 && pw_q.empty()) {
-      const size_t tb = pipeline->tp_begin();
-      Impl* s0 = (tb < controller_stages.size()) ? controller_stages[tb] : nullptr;
-      if (s0 && s0->E && s0->E->ple_layer >= 0 && s0->E->d_ple_tab == nullptr && !s0->E->ple_reader && s0->E->ple_tab != nullptr) {
-        const size_t nr = rows.size();
-        const size_t pstride = s0->lay.ple_stride;
-        controller_ple_buf.resize(nr * pstride);
-        const size_t nw = controller_stages.size() - tb;
-        if (nr >= 16 && nw > 1) {
-          pipeline->tp_run([&](size_t k) {
-            const size_t rank = k - tb;
-            const size_t r0 = (nr * rank) / nw;
-            const size_t r1 = (nr * (rank + 1)) / nw;
-            if (r0 >= r1) return;
-            std::vector<int64_t> loc_ids;
-            std::vector<uint8_t*> loc_dst;
-            loc_ids.reserve((r1 - r0) * static_cast<size_t>(s0->E->ple_rows));
-            loc_dst.reserve((r1 - r0) * static_cast<size_t>(s0->E->ple_rows));
-            for (size_t ri = r0; ri < r1; ++ri) {
-              s0->ple_ids(rows[ri].ngram, controller_ple_buf.data() + ri * pstride, loc_ids, loc_dst);
-            }
-            s0->E->ple_gather(loc_ids, loc_dst);
-          });
-        } else {
-          std::vector<int64_t> loc_ids;
-          std::vector<uint8_t*> loc_dst;
-          loc_ids.reserve(nr * static_cast<size_t>(s0->E->ple_rows));
-          loc_dst.reserve(nr * static_cast<size_t>(s0->E->ple_rows));
-          for (size_t ri = 0; ri < nr; ++ri) {
-            s0->ple_ids(rows[ri].ngram, controller_ple_buf.data() + ri * pstride, loc_ids, loc_dst);
-          }
-          s0->E->ple_gather(loc_ids, loc_dst);
-        }
-        for (size_t k = tb; k < controller_stages.size(); ++k) {
-          Impl* sk = controller_stages[k];
-          if (!sk || !sk->E || sk->E->ple_layer < 0 || sk->lay.ple_stride != pstride) continue;
-          if (sk != this) {
-            sk->controller_ple_buf.resize(nr * pstride);
-            std::memcpy(sk->controller_ple_buf.data(), controller_ple_buf.data(), nr * pstride);
-          }
-          sk->controller_ple_rows = nr;
-          sk->controller_ple_stride = pstride;
-        }
-        did_shared_ple = true;
-      }
-    }
-    if (!did_shared_ple && pipeline) {
-      for (auto* sk : controller_stages) {
-        if (sk) sk->controller_ple_rows = 0;
-      }
-    }
     if (ple_ahead_on()) {
       if (ple_engine()) {
         std::vector<int64_t> ids;
@@ -547,7 +484,8 @@ using namespace vx::kern;
       // the expanded d_pend ring (pend_stride()=256), and only flush with PrefixCacheOnly when full or on a miss
       // whose backlog + new rows exceeds Rmtp!
       std::vector<int> pend_base_offs(paths.size(), 0);
-      if (m_tp_active && is_mtp_controller()) {
+      const bool d2_solo = standalone_dflash2_active();
+      if (m_tp_active && is_mtp_controller() && !d2_solo) {
         if (side_pool && paths.size() == 1) {
           const auto& p = paths[0];
           auto& q = reqs.at(static_cast<size_t>(p.base_req));
@@ -577,7 +515,7 @@ using namespace vx::kern;
         }
       }
       if (vx_s7_opt_on() && controller_stages.size() > 1) {
-        const bool eff_pass0 = pass0 && !side_hit;
+        const bool eff_pass0 = pass0 && !side_hit && !d2_solo;
         const bool async_p0 = tp_commit_async_on() && eff_pass0 && m_tp_active && is_mtp_controller() && sc.commit_pass0;
         const size_t ng = pipeline ? pipeline->n_groups() : 0;
         if (pipeline && ng > 0) {
@@ -648,7 +586,7 @@ using namespace vx::kern;
             controller_stages[k]->end_commit_attached(paths, (k + 1 == controller_stages.size()) ? eff_pass0 : false, /*sync_stream=*/true);
         }
       } else {
-        for (auto* stage : controller_stages) stage->commit_attached(paths, pass0 && !side_hit);
+        for (auto* stage : controller_stages) stage->commit_attached(paths, pass0 && !side_hit && !d2_solo);
       }
     } catch (...) {
       const auto error = std::current_exception();
@@ -659,7 +597,7 @@ using namespace vx::kern;
   }
 
   // ---- L1: multi-card pipeline window overlap --------------------------------------------------------------------------
-  // VX_L1_PW: 1 = default on for pipeline (all single-request chains, lossless), 0 = off,
+  // VX_L1_PW: 1 = default on for pipeline (suppressed on strict-greedy PP-2 offloading windows when auto), 0 = off,
   // 2 = always overlap + rollback check, 3 = diagnosis (at every pipeline commit the next window B is drafted on the terminal card:
   // its root g = the drafter's top-1 after the window's last node, then the policy's chain from g; full acceptance, g hits
   // and, for the hits, B's drafts against the tokens that commit later are counted; nothing overlaps).
@@ -1085,13 +1023,10 @@ using namespace vx::kern;
     (void)cudaSetDevice(prepared_device);
   }
 
-  int pw_row_cap() const {
-    return std::min({Rm, Rw, E ? E->rows_cap : Rw});
-  }
   void pw_note_draft(const TreePolicy& pol, Decider* dec, const std::vector<int32_t>& tok, const std::vector<float>& p, bool ok) {
     pw_pol = pol;
     pw_dec = dec ? dec : &pw_fallback_dec;
-    pw_pol_ok = dec && pol.chain() && pol.max_nodes >= 1 && std::max(pol.max_nodes, pol.burst_max_nodes) + 1 <= pw_row_cap();
+    pw_pol_ok = dec && pol.chain() && pol.max_nodes >= 1 && std::max(pol.max_nodes, pol.burst_max_nodes) + 1 <= Rm;
     int32_t best = -1;
     size_t bi = 0;
     for (size_t i = 0; ok && i < tok.size() && i < p.size(); ++i)
@@ -1141,11 +1076,7 @@ using namespace vx::kern;
     ++pw_req.passes;
     const int K = std::max(1, sc.draft_topk);
     std::vector<std::pair<int32_t, float>> v;
-    const int eff_v = valid_vocab > 0 ? valid_vocab : D.vocab;
-    for (int k = 0; k < K; ++k) {
-      if (h_topk_tok[k] < 0 || h_topk_tok[k] >= eff_v || !(h_topk_p[k] > 0.f)) continue;
-      v.push_back({h_topk_tok[k], h_topk_p[k]});
-    }
+    for (int k = 0; k < K; ++k) v.push_back({h_topk_tok[k], h_topk_p[k]});
     std::sort(v.begin(), v.end());
     Dist d;
     for (const auto& [tk, p] : v) d.tok.push_back(tk), d.p.push_back(p);
@@ -1170,22 +1101,15 @@ using namespace vx::kern;
       return (!s_pba || !*s_pba) ? 1 : std::atoi(s_pba);
     }();
     if (!pw_burst_all) ext_pol.burst_max_nodes = 0;
-    if (is_terminal_z && ext_pol.chain() && !ext_pol.prose_now && ext_pol.max_nodes == 3 && pw_row_cap() >= 6) {
+    if (is_terminal_z && ext_pol.chain() && !ext_pol.prose_now && ext_pol.max_nodes == 3 && std::min(Rm, Rw) >= 6) {
       const char* etb = std::getenv("VX_PW_TAIL_BURST");
       const int tb = (etb && *etb) ? std::atoi(etb) : 0;
       if (tb > 0) {
         const char* epq = std::getenv("VX_MTP_BURST_PATH_Q");
         const char* eqc = std::getenv("VX_MTP_BURST_QCONF");
-        ext_pol.burst_max_nodes = std::min<int32_t>(pw_row_cap() - 1, tb >= 2 ? tb : 5);
+        ext_pol.burst_max_nodes = std::min<int32_t>(std::min(Rm, Rw) - 1, tb >= 2 ? tb : 5);
         ext_pol.burst_path_q = (epq && *epq && std::atof(epq) > 0.0) ? std::atof(epq) : 0.65;
         ext_pol.burst_q_conf = (eqc && *eqc && std::atof(eqc) > 0.0) ? static_cast<float>(std::atof(eqc)) : 0.68f;
-      }
-    }
-    if (ext_pol.hard_max_draft >= 0) {
-      ext_pol.max_depth = std::min<int32_t>(ext_pol.max_depth, ext_pol.hard_max_draft);
-      ext_pol.max_nodes = std::min<int32_t>(ext_pol.max_nodes, ext_pol.hard_max_draft);
-      if (ext_pol.burst_max_nodes > ext_pol.hard_max_draft) {
-        ext_pol.burst_max_nodes = (ext_pol.hard_max_draft <= ext_pol.max_nodes) ? 0 : ext_pol.hard_max_draft;
       }
     }
     TreeBuilder b(g, q.n_mtp + dl + 1, ext_pol, *pw_dec);
@@ -1815,7 +1739,7 @@ using namespace vx::kern;
     const auto& rows = controller_window.rows;
     const int n = static_cast<int>(rows.size());
     const int req = rows[0].req;
-    if (pw_dt.nodes.empty() || pw_dt.root_pos != rows[0].pos || n > pw_row_cap()) return -1;
+    if (pw_dt.nodes.empty() || pw_dt.root_pos != rows[0].pos || n > Rm) return -1;
     const auto order = pw_dt.dfs_order();
     if (static_cast<int>(order.size()) != n) return -1;
     SReq& q = rq(req);
@@ -1851,12 +1775,12 @@ using namespace vx::kern;
     const int xi = chain.back();
     PwWin& x = pw_win[xi];
     SReq& q = rq(x.req);
-    if (!pw_pol_ok || x.n > pw_row_cap()) return -1;
+    if (!pw_pol_ok || x.n > Rm) return -1;
     if (q.n_mtp != pw_win[chain[0]].root_pos) return -1;
     if (E && x.root_pos + x.n + std::max<int>(1, std::max(pw_pol.max_nodes, pw_pol.burst_max_nodes)) >= E->cfg.max_context) return -1;
     for (size_t r = 0; r < chain.size(); ++r) {
       const PwWin& cw = pw_win[chain[r]];
-      if (cw.n > pw_row_cap()) return -1;
+      if (cw.n > Rm) return -1;
       if (r > 0) {
         const PwWin& prv = pw_win[chain[r - 1]];
         if (cw.root_pos != prv.root_pos + prv.n) return -1;
@@ -2028,11 +1952,6 @@ using namespace vx::kern;
     const auto start = std::chrono::steady_clock::now();
     gpu::StepOut out;
     if (pw_x >= 0) {  // the successor accepted at the last commit: its earlier stages ran, its last stage is running
-      if (pipeline) {
-        for (auto* sk : controller_stages) {
-          if (sk) sk->controller_ple_rows = 0;
-        }
-      }
       PwWin& x = pw_win[pw_x];
       if (x.fresh || !pw_same(x) || !x.begun[N - 1]) fail("l1: the window to verify is not the accepted successor");
       pw_end(pw_x, N - 1, &out);
@@ -2125,7 +2044,7 @@ using namespace vx::kern;
     main_last_R = R;
     main_logits_deferred = (E && E->tp_dense_active && vx_s7_opt_on() &&
         E->cfg.sel.mode != kern::Mode::Exact && !E->cfg.sel.require_batch_invariance &&
-        R <= gpu::s7track::kTop1RowsCap && gpu::s7track::tp_main_argmax_supported(*E));
+        R <= 128 && gpu::s7track::tp_main_argmax_supported(*E));
     if (out.next.size() != static_cast<size_t>(n_rows)) fail("spec: incomplete pipeline output");
     std::copy(out.next.begin(), out.next.end(), h_out);
     std::fill(h_pruned, h_pruned + R, 0);
@@ -2142,7 +2061,7 @@ using namespace vx::kern;
       fail("l1: draft() while windows are in flight, not for the accepted successor (req {} root {} at {})", req, root, q.pos);
     pw_pol = pol;
     pw_dec = dec ? dec : &pw_fallback_dec;
-    pw_pol_ok = dec && pol.chain() && pol.max_nodes >= 1 && std::max(pol.max_nodes, pol.burst_max_nodes) + 1 <= pw_row_cap();
+    pw_pol_ok = dec && pol.chain() && pol.max_nodes >= 1 && std::max(pol.max_nodes, pol.burst_max_nodes) + 1 <= Rm;
     out.assign(1, x.dt);
     return true;
   }
@@ -2916,7 +2835,7 @@ using namespace vx::kern;
       main_last_R = R;
       main_logits_deferred = (E && E->tp_dense_active && vx_s7_opt_on() &&
           E->cfg.sel.mode != kern::Mode::Exact && !E->cfg.sel.require_batch_invariance &&
-          R <= gpu::s7track::kTop1RowsCap && gpu::s7track::tp_main_argmax_supported(*E));
+          R <= 128 && gpu::s7track::tp_main_argmax_supported(*E));
       if (result.next.size() != static_cast<size_t>(n_rows)) fail("spec: incomplete pipeline output");
       std::copy(result.next.begin(), result.next.end(), h_out);
       std::fill(h_pruned, h_pruned + R, 0);
@@ -3002,7 +2921,6 @@ using namespace vx::kern;
   }
   int mtp_last_scatter_R = 0;
   bool mtp_scattered = true;
-  bool mtp_scatter_host_synced = true;
   bool mtp_tp_top1_deferred = false;
   bool main_logits_deferred = false;
   int main_last_R = 0;
@@ -3021,21 +2939,15 @@ using namespace vx::kern;
       VX_CK(cudaSetDevice(prepared_device));
       mtp_tp_top1_deferred = false;
       mtp_scattered = false;
-      mtp_scatter_host_synced = false;
     }
-    if (!mtp_scattered && m_vocab_logits && m_vocab_ids && mtp_last_scatter_R > 0) {
-      const int R = mtp_last_scatter_R;
-      sd::draft_vocab_clear_kernel<<<dim3(64, R), 256, 0, st>>>(d_hdr, logits, D.vocab);
-      ck();
-      sd::draft_vocab_scatter_kernel<<<dim3(64, R), 256, 0, st>>>(d_hdr, m_vocab_logits, m_vocab_ids, m_vocab_rows(), D.vocab, logits);
-      ck();
-      mtp_scattered = true;
-      mtp_scatter_host_synced = false;
-    }
-    if (sync_host && !mtp_scatter_host_synced) {
-      VX_CK(cudaStreamSynchronize(st));
-      mtp_scatter_host_synced = true;
-    }
+    if (mtp_scattered || !m_vocab_logits || !m_vocab_ids || mtp_last_scatter_R <= 0) return;
+    const int R = mtp_last_scatter_R;
+    sd::draft_vocab_clear_kernel<<<dim3(64, R), 256, 0, st>>>(d_hdr, logits, D.vocab);
+    ck();
+    sd::draft_vocab_scatter_kernel<<<dim3(64, R), 256, 0, st>>>(d_hdr, m_vocab_logits, m_vocab_ids, m_vocab_rows(), D.vocab, logits);
+    ck();
+    if (sync_host) VX_CK(cudaStreamSynchronize(st));
+    mtp_scattered = true;
   }
   void ensure_main_logits() {
     if (!main_logits_deferred || !pipeline || controller_stages.size() <= 1 || main_last_R <= 0) return;
@@ -3086,9 +2998,7 @@ using namespace vx::kern;
       Impl* stg = controller_stages[k];
       if (!stg || !stg->E || !stg->logits_local || !stg->ds_jobs || !stg->ds_params ||
           !stg->ds_sliced_keys || !stg->ds_sliced_fb || !stg->ds_topk_local_shards ||
-          n_jobs > stg->ds_sliced_cap || n_jobs > ds::kTopK64MaxRows ||
-          static_cast<int>(params.size()) > stg->ds_nreq ||
-          n_jobs > static_cast<int>(stg->Rm + stg->ds_qall) || stg->E->head.nrows <= 0)
+          n_jobs > stg->ds_sliced_cap || stg->E->head.nrows <= 0)
         return false;
     }
     *h_ds_topk_any_fb = 0u;
@@ -3127,7 +3037,7 @@ using namespace vx::kern;
     return (*h_ds_topk_any_fb == 0u);
   }
   void run_tp_relax_tests(const l3::Tests& a) {
-    if (!pipeline || controller_stages.size() <= 1 || !l3_tp_hcnt || !l3_tp_hzt || !h_maxv) {
+    if (!pipeline || controller_stages.size() <= 1 || !l3_tp_hcnt || !h_maxv) {
       ensure_main_logits();
       l3::relax_tests_kernel<<<a.n, l3::kBlock, 0, st>>>(logits, a, l3_dout);
       VX_CK(cudaGetLastError());
@@ -3137,7 +3047,6 @@ using namespace vx::kern;
     const size_t tb = pipeline->tp_begin();
     const size_t n_stg = controller_stages.size();
     const size_t tw = n_stg > tb ? (n_stg - tb) : 0;
-    const bool want_se = (a.want_pmax != 0);
     l3::TpCountBatch batch{};
     batch.n = 0;
     int pass_j[l3::kMaxTests];
@@ -3146,39 +3055,25 @@ using namespace vx::kern;
       int dev;
       ~DevRestore() { if (dev >= 0) (void)cudaSetDevice(dev); }
     } dev_restore{prepared_device};
-    std::vector<uint8_t> stage_touched(tw, 0u);
     for (int j = 0; j < a.n; ++j) {
-      l3_tp_hzt[j] = -INFINITY;
       const l3::Test& t = a.t[j];
-      if (!std::isfinite(h_maxv[t.row])) continue;
+      const float zm = h_maxv[t.row];
+      float zt = -INFINITY;
       for (size_t k = tb; k < n_stg; ++k) {
         Impl* stg = controller_stages[k];
         const int off = stg->E->tp_head_off, nr = stg->E->head.nrows;
         if (t.tok >= off && t.tok < off + nr) {
           VX_CK(cudaSetDevice(stg->prepared_device));
-          VX_CK(cudaMemcpyAsync(&l3_tp_hzt[j], stg->logits_local + static_cast<int64_t>(t.row) * nr + (t.tok - off),
-                                sizeof(float), cudaMemcpyDeviceToHost, stg->st));
-          stage_touched[k - tb] = 1u;
+          VX_CK(cudaMemcpy(&zt, stg->logits_local + static_cast<int64_t>(t.row) * nr + (t.tok - off),
+                           sizeof(float), cudaMemcpyDeviceToHost));
           break;
         }
       }
-    }
-    for (size_t k = tb; k < n_stg; ++k) {
-      if (stage_touched[k - tb] != 0u) {
-        Impl* stg = controller_stages[k];
-        VX_CK(cudaSetDevice(stg->prepared_device));
-        VX_CK(cudaStreamSynchronize(stg->st));
-      }
-    }
-    for (int j = 0; j < a.n; ++j) {
-      const l3::Test& t = a.t[j];
-      const float zm = h_maxv[t.row];
-      const float zt = l3_tp_hzt[j];
       if (!std::isfinite(zm) || !std::isfinite(zt) || static_cast<double>(zt) - static_cast<double>(zm) < t.lnr_lo) {
         l3_hout[j] = l3::Out{zt, zm, -1, 0.f};
       } else {
         const int pi = batch.n++;
-        batch.t[pi] = l3::TpCountItem{t.row, t.tok, zt, zm};
+        batch.t[pi] = l3::TpCountItem{t.row, t.tok, zt};
         pass_j[pi] = j;
         pass_zt[pi] = zt;
         pass_zm[pi] = zm;
@@ -3191,28 +3086,21 @@ using namespace vx::kern;
         VX_CK(cudaSetDevice(stg->prepared_device));
         l3::relax_tp_count_kernel<<<batch.n, l3::kBlock, 0, stg->st>>>(
             stg->logits_local, stg->E->tp_head_off, stg->E->head.nrows, batch,
-            l3_tp_dcnt + (k - tb) * l3::kMaxTests,
-            (want_se && l3_tp_dse) ? (l3_tp_dse + (k - tb) * l3::kMaxTests) : nullptr);
+            l3_tp_dcnt + (k - tb) * l3::kMaxTests);
         VX_CK(cudaGetLastError());
         VX_CK(cudaStreamSynchronize(stg->st));
       });
       VX_CK(cudaSetDevice(prepared_device));
       for (int pi = 0; pi < batch.n; ++pi) {
         uint32_t total = 0;
-        float se_tot = 0.0f;
-        for (size_t r = 0; r < tw; ++r) {
-          total += l3_tp_hcnt[r * l3::kMaxTests + pi];
-          if (want_se && l3_tp_hse) se_tot += l3_tp_hse[r * l3::kMaxTests + pi];
-        }
-        const float pmax = (want_se && std::isfinite(se_tot) && se_tot > 0.0f) ? std::min(1.0f, 1.0f / se_tot) : 0.0f;
-        l3_hout[pass_j[pi]] = l3::Out{pass_zt[pi], pass_zm[pi], static_cast<int32_t>(total), pmax};
+        for (size_t r = 0; r < tw; ++r) total += l3_tp_hcnt[r * l3::kMaxTests + pi];
+        l3_hout[pass_j[pi]] = l3::Out{pass_zt[pi], pass_zm[pi], static_cast<int32_t>(total), 0.f};
       }
     }
   }
   void note_mtp_head(int R) {
     mtp_last_scatter_R = R;
     mtp_scattered = !(m_vocab_logits && m_tf.idx && mtp_lazy_scatter_on());
-    mtp_scatter_host_synced = mtp_scattered;
     ++wstats.mtp_head_passes;
     wstats.mtp_head_rows += static_cast<uint64_t>(reinterpret_cast<const exec::WindowHeader*>(h_in + lay.hdr)->n_rows);
     wstats.mtp_head_bucket_rows += static_cast<uint64_t>(R);

@@ -3,12 +3,16 @@
 #include <algorithm>
 #include <cmath>
 #include <format>
+#include <fstream>
 #include <limits>
 #include <regex>
 #include <set>
 
+#include <nlohmann/json.hpp>
+
 #include "core/error.h"
 #include "core/ggml_types.h"
+#include "fitq/fitq_file.h"
 
 namespace vx::model {
 namespace {
@@ -117,7 +121,30 @@ const std::set<std::string> kMoeOptional = {"ffn_exp_ff"};
 const std::set<std::string> kGlobal = {
     "token_embd", "output", "output_norm", "wide_res_readout"};
 
-std::string mistral5_dense_group(const std::string& role, int layer, const std::vector<LayerKind>& kinds) {
+std::string canonical_m5_role(const std::string& role, int layer, const std::vector<LayerKind>& kinds) {
+  if (layer < 0) {
+    if (role == "hc_head_read") return "wide_res_readout";
+    return role;
+  }
+  if (role == "hc_attn_read") return "attn_wide_res_read";
+  if (role == "hc_attn_write") return "attn_wide_res_write";
+  if (role == "hc_attn_mix") return "attn_wide_res_retention";
+  if (role == "hc_ffn_read") return "ffn_wide_res_read";
+  if (role == "hc_ffn_write") return "ffn_wide_res_write";
+  if (role == "hc_ffn_mix") return "ffn_wide_res_retention";
+  if (role == "hc_moe_read") return "ffn_shortcut_wide_res_read";
+  if (role == "ffn_pre_exp_norm") return "ffn_shortcut_norm";
+  if (role == "ffn_latent_down") return "ffn_routed_down";
+  if (role == "ffn_latent_up") return "ffn_routed_up";
+  if (role == "attn_output" && layer < static_cast<int>(kinds.size()) &&
+      kinds[static_cast<size_t>(layer)] == LayerKind::GDN) {
+    return "ssm_out";
+  }
+  return role;
+}
+
+std::string mistral5_dense_group(const std::string& raw_role, int layer, const std::vector<LayerKind>& kinds) {
+  const std::string role = canonical_m5_role(raw_role, layer, kinds);
   if (layer < 0) {
     if (role == "output" || role == "output_norm" || role == "wide_res_readout") return "output";
     return "other";
@@ -142,13 +169,360 @@ std::string mistral5_dense_group(const std::string& role, int layer, const std::
 
 }  // namespace
 
+ModelBinding bind_mistral5_fitq(const gguf::ModelFiles& mf) {
+  using json = nlohmann::json;
+  const fitq::FitqFile* ff = mf.fitq();
+  if (!ff) fail("mistral5: internal error: bind_mistral5_fitq called without FitqFile");
+
+  ModelBinding mb;
+  HParams& hp = mb.hp;
+  hp.arch = "mistral5";
+  hp.arch_kind = ArchKind::Mistral5;
+  hp.ungated_experts = true;
+  hp.nope = true;
+  hp.hc_low_rank = 0;
+
+  json root_cfg = json::object();
+  {
+    const auto cfg_p = ff->folder() / "config.json";
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(cfg_p, ec)) {
+      ff->verify_used_source_file("config.json");
+      std::ifstream in(cfg_p, std::ios::binary);
+      if (!in) fail("mistral5 fitq: cannot open config.json");
+      root_cfg = json::parse(in);
+    } else if (!ff->meta_model_json().empty()) {
+      const json mm = json::parse(ff->meta_model_json());
+      if (mm.contains("config") && mm["config"].is_object()) root_cfg = mm["config"];
+      else root_cfg = mm;
+    } else {
+      fail("mistral5 fitq: missing config.json beside '{}' and no meta.model config",
+           platform::path_to_utf8(ff->path()));
+    }
+  }
+  const json& tc = (root_cfg.contains("text_config") && root_cfg["text_config"].is_object())
+                       ? root_cfg["text_config"]
+                       : root_cfg;
+
+  auto j_int = [&](const json& obj, std::initializer_list<const char*> keys, int dflt, bool req = false) -> int {
+    for (const char* k : keys) {
+      if (obj.contains(k) && !obj[k].is_null()) {
+        if (!obj[k].is_number_integer()) fail("mistral5 fitq: config key '{}' must be an integer", k);
+        return obj[k].get<int>();
+      }
+      if (&obj != &root_cfg && root_cfg.contains(k) && !root_cfg[k].is_null()) {
+        if (!root_cfg[k].is_number_integer()) fail("mistral5 fitq: config key '{}' must be an integer", k);
+        return root_cfg[k].get<int>();
+      }
+    }
+    if (req) fail("mistral5 fitq: missing required config key '{}'", *keys.begin());
+    return dflt;
+  };
+  auto j_dbl = [&](const json& obj, std::initializer_list<const char*> keys, double dflt) -> double {
+    for (const char* k : keys) {
+      if (obj.contains(k) && !obj[k].is_null()) {
+        if (!obj[k].is_number()) fail("mistral5 fitq: config key '{}' must be a number", k);
+        return obj[k].get<double>();
+      }
+      if (&obj != &root_cfg && root_cfg.contains(k) && !root_cfg[k].is_null()) {
+        if (!root_cfg[k].is_number()) fail("mistral5 fitq: config key '{}' must be a number", k);
+        return root_cfg[k].get<double>();
+      }
+    }
+    return dflt;
+  };
+  auto j_str = [&](const json& obj, const char* k, const char* dflt) -> std::string {
+    if (obj.contains(k) && obj[k].is_string()) return obj[k].get<std::string>();
+    if (&obj != &root_cfg && root_cfg.contains(k) && root_cfg[k].is_string()) return root_cfg[k].get<std::string>();
+    return dflt;
+  };
+
+  hp.n_layer_all = j_int(tc, {"num_hidden_layers"}, 0, true);
+  if (hp.n_layer_all < 1 || hp.n_layer_all > 256) {
+    fail("mistral5 fitq: num_hidden_layers={} out of range [1..256]", hp.n_layer_all);
+  }
+  hp.n_layer_nextn = 0;
+  hp.n_layer = hp.n_layer_all;
+  hp.n_embd = j_int(tc, {"hidden_size"}, 0, true);
+  if (hp.n_embd < 16 || (hp.n_embd % 16) != 0) {
+    fail("mistral5 fitq: hidden_size={} must be >= 16 and divisible by 16", hp.n_embd);
+  }
+  hp.ctx_train = j_int(tc, {"max_position_embeddings"}, 131072);
+  hp.n_head = j_int(tc, {"num_attention_heads"}, 16);
+  hp.n_head_kv = j_int(tc, {"num_key_value_heads"}, 1);
+  hp.key_length = j_int(tc, {"head_dim"}, 256);
+  hp.value_length = hp.key_length;
+  hp.rms_eps = j_dbl(tc, {"rms_norm_eps"}, 1e-5);
+  hp.norm_eps = j_dbl(tc, {"dsa_norm_eps"}, 1e-6);
+
+  hp.ssm_conv_kernel = j_int(tc, {"gdp_conv_kernel_size"}, 4);
+  hp.ssm_dt_rank = j_int(tc, {"gdp_n_qk_heads"}, 24);
+  hp.ssm_group = hp.ssm_dt_rank;
+  hp.ssm_state = j_int(tc, {"gdp_qk_head_dim"}, 128);
+  const int gdp_v_dim = j_int(tc, {"gdp_v_head_dim"}, 64);
+  hp.ssm_inner = hp.ssm_dt_rank * gdp_v_dim;
+  hp.gdp_householder = j_int(tc, {"gdp_num_householder"}, 3);
+  hp.ssm_decay_min = j_dbl(tc, {"gdp_decay_lower_bound"}, 0.0);
+
+  hp.hc_count = j_int(tc, {"wide_residual_num_streams"}, 3);
+  hp.wide_res_max_forget = j_dbl(tc, {"wide_residual_max_forget"}, 0.1);
+  hp.relu_sqr_clamp = j_dbl(tc, {"squared_relu_tanh_clamp_scale"}, 16.0);
+
+  hp.indexer_heads = j_int(tc, {"dsa_n_heads"}, 4);
+  hp.indexer_key_length = j_int(tc, {"dsa_head_dim"}, 128);
+  hp.indexer_top_k = j_int(tc, {"dsa_topk"}, 2048);
+
+  hp.dense_ff = j_int(tc, {"intermediate_size"}, 12288);
+  hp.n_expert = j_int(tc, {"moe_num_experts", "n_routed_experts"}, 512);
+  if (hp.n_expert < 1 || hp.n_expert > 512) {
+    fail("mistral5 fitq: moe_num_experts={} out of range [1..512]", hp.n_expert);
+  }
+  hp.n_expert_used = j_int(tc, {"moe_num_experts_per_tok", "num_experts_per_tok"}, 10);
+  hp.expert_ff = j_int(tc, {"moe_intermediate_size", "moe_expert_hidden_dim"}, 4096);
+  hp.shared_ff = j_int(tc, {"moe_shared_intermediate_size", "shared_expert_intermediate_size"}, hp.expert_ff);
+  hp.moe_latent_dim = j_int(tc, {"moe_expert_latent_dim"}, hp.n_embd);
+  hp.routed_scale = j_dbl(tc, {"moe_routed_scale"}, 3.16);
+  hp.expert_weights_norm = true;
+  hp.expert_bias_in_logits = (j_str(tc, "moe_router_bias_space", "score") == "logit");
+  hp.mtp_depth = 0;
+
+  // Vocab size from config + embedding/head tensor shape.
+  hp.n_vocab = j_int(tc, {"vocab_size"}, 0);
+  const auto* emb_rec = ff->find(ff->names().embedding);
+  if (hp.n_vocab <= 0 && emb_rec && emb_rec->shape.size() == 2) {
+    hp.n_vocab = static_cast<int>(emb_rec->shape[0]);
+  }
+  if (hp.n_vocab <= 0) fail("mistral5 fitq: unable to determine vocab_size");
+  const int64_t eff_v = ff->effective_vocab();
+  hp.active_vocab = (eff_v > 0) ? static_cast<int>(eff_v) : hp.n_vocab;
+
+  // Parse hybrid_layer_pattern (e.g. "M-M-M*EMEMEM*...") into per-layer mixer & FFN kinds.
+  mb.kinds.assign(static_cast<size_t>(hp.n_layer), LayerKind::GDN);
+  mb.ffn_kinds.assign(static_cast<size_t>(hp.n_layer), FfnKind::None);
+  const std::string pat = j_str(tc, "hybrid_layer_pattern", "");
+  if (!pat.empty()) {
+    int blk_idx = 0;
+    for (size_t i = 0; i < pat.size(); ++i) {
+      const char ch = pat[i];
+      if (ch == 'M' || ch == '*') {
+        if (blk_idx >= hp.n_layer) {
+          fail("mistral5 fitq: hybrid_layer_pattern yields more than num_hidden_layers={}", hp.n_layer);
+        }
+        mb.kinds[static_cast<size_t>(blk_idx)] = (ch == '*') ? LayerKind::QSA : LayerKind::GDN;
+        if (i + 1 < pat.size() && (pat[i + 1] == '-' || pat[i + 1] == 'E')) {
+          mb.ffn_kinds[static_cast<size_t>(blk_idx)] = (pat[i + 1] == 'E') ? FfnKind::MoE : FfnKind::DenseReLU2;
+          ++i;
+        } else {
+          mb.ffn_kinds[static_cast<size_t>(blk_idx)] = FfnKind::None;
+        }
+        ++blk_idx;
+      } else {
+        fail("mistral5 fitq: unexpected token '{}' at index {} in hybrid_layer_pattern", ch, i);
+      }
+    }
+    if (blk_idx != hp.n_layer) {
+      fail("mistral5 fitq: hybrid_layer_pattern defines {} blocks, expected {}", blk_idx, hp.n_layer);
+    }
+  } else if (tc.contains("layer_types") && tc["layer_types"].is_array() &&
+             static_cast<int>(tc["layer_types"].size()) == hp.n_layer) {
+    for (int l = 0; l < hp.n_layer; ++l) {
+      const std::string lt = tc["layer_types"][static_cast<size_t>(l)].get<std::string>();
+      mb.kinds[static_cast<size_t>(l)] = (lt == "full_attention") ? LayerKind::QSA : LayerKind::GDN;
+      const std::string lp = ff->names().layers + std::to_string(l) + ".";
+      if (ff->find(lp + "gate.weight")) mb.ffn_kinds[static_cast<size_t>(l)] = FfnKind::MoE;
+      else if (ff->find(lp + "ffn.ffn.w1.weight")) mb.ffn_kinds[static_cast<size_t>(l)] = FfnKind::DenseReLU2;
+      else mb.ffn_kinds[static_cast<size_t>(l)] = FfnKind::None;
+    }
+  }
+
+  // Populate per-layer metadata arrays & cross-check required FITQ tensors per layer.
+  hp.head_count_kv_arr.assign(static_cast<size_t>(hp.n_layer), 0);
+  hp.compress_ratios.assign(static_cast<size_t>(hp.n_layer), 0);
+  hp.ff_lengths.assign(static_cast<size_t>(hp.n_layer), 0);
+  hp.exp_ff_lengths.assign(static_cast<size_t>(hp.n_layer), 0);
+  hp.n_moe_layer = 0;
+  hp.n_dense_ffn_layer = 0;
+  hp.n_mixer_only_layer = 0;
+
+  const std::string lpfx = ff->names().layers;
+  const std::string epfx = ff->names().experts;
+  auto req_rec = [&](const std::string& name) {
+    if (!ff->find(name)) mb.missing.push_back(name);
+  };
+  req_rec(ff->names().embedding);
+  req_rec(ff->names().head);
+  req_rec("norm.weight");
+  req_rec("wide_residual_readout.read_logit");
+  int max_exp_ff = 0;
+
+  for (int l = 0; l < hp.n_layer; ++l) {
+    const std::string p = lpfx + std::to_string(l) + ".";
+    req_rec(p + "attention_norm.weight");
+    req_rec(p + "attention_connection.reader.read_logit");
+    req_rec(p + "attention_connection.writer.write_logit");
+    req_rec(p + "attention_connection.writer.discount.retention_logit");
+
+    if (mb.kinds[static_cast<size_t>(l)] == LayerKind::QSA) {
+      hp.head_count_kv_arr[static_cast<size_t>(l)] = hp.n_head_kv;
+      hp.compress_ratios[static_cast<size_t>(l)] = 1;
+      for (const char* s : {"attention.wq.weight", "attention.wk.weight", "attention.wv.weight",
+                            "attention.wo.weight", "attention.indexer.wq_b.weight",
+                            "attention.indexer.wk.weight", "attention.indexer.weights_proj.weight",
+                            "attention.indexer.q_input_norm.weight", "attention.indexer.k_norm.weight"}) {
+        req_rec(p + s);
+      }
+    } else {
+      for (const char* s : {"attention.wq.weight", "attention.wk.weight", "attention.wv.weight",
+                            "attention.wo_gate.weight", "attention.wo.weight",
+                            "attention.w_decay.weight", "attention.w_beta.weight",
+                            "attention.q_conv1d.weight", "attention.k_conv1d.weight", "attention.v_conv1d.weight",
+                            "attention.decay.A_log", "attention.decay.dt_bias", "attention.o_norm.weight"}) {
+        req_rec(p + s);
+      }
+    }
+
+    FfnKind fk = mb.ffn_kinds[static_cast<size_t>(l)];
+    if (fk == FfnKind::DenseReLU2) {
+      hp.ff_lengths[static_cast<size_t>(l)] = hp.dense_ff;
+      ++hp.n_dense_ffn_layer;
+      for (const char* s : {"ffn_norm.weight", "ffn_connection.reader.read_logit",
+                            "ffn_connection.writer.write_logit", "ffn_connection.writer.discount.retention_logit",
+                            "ffn.ffn.w1.weight", "ffn.ffn.w2.weight"}) {
+        req_rec(p + s);
+      }
+    } else if (fk == FfnKind::MoE) {
+      int layer_exp_ff = hp.expert_ff;
+      const auto* sh1 = ff->find(p + "shared_experts.w1.weight");
+      if (sh1 && sh1->shape.size() == 2 && sh1->shape[0] >= 32 && (sh1->shape[0] % 32) == 0) {
+        hp.shared_ff = static_cast<int>(sh1->shape[0]);
+      }
+      const std::string ep0 = p + epfx + ".0.";
+      const auto* r0 = ff->find(ep0 + "gate_up");
+      if (!r0) r0 = ff->find(ep0 + "gate_up.weight");
+      if (r0 && r0->shape.size() == 2 && r0->shape[0] > 0) {
+        const int eff = static_cast<int>(r0->shape[0]);
+        if (eff < 128 || (eff % 128) != 0) {
+          fail("mistral5 fitq: layer {} routed expert width={} must be >= 128 and divisible by 128", l, eff);
+        }
+        layer_exp_ff = eff;
+      }
+      hp.exp_ff_lengths[static_cast<size_t>(l)] = layer_exp_ff;
+      max_exp_ff = std::max(max_exp_ff, layer_exp_ff);
+      ++hp.n_moe_layer;
+      for (const char* s : {"ffn_norm.weight", "ffn_connection.reader.read_logit",
+                            "ffn_connection.writer.write_logit", "ffn_connection.writer.discount.retention_logit",
+                            "shortcut_moe_pre_norm.weight", "shortcut_moe_reader.read_logit",
+                            "gate.weight", "router_biases",
+                            "routed_expert_down_proj.weight", "routed_expert_norm.weight",
+                            "routed_expert_up_proj.weight",
+                            "shared_experts.w1.weight", "shared_experts.w2.weight"}) {
+        req_rec(p + s);
+      }
+      for (int e = 0; e < hp.n_expert; ++e) {
+        const std::string ep = p + epfx + "." + std::to_string(e);
+        req_rec(ep + ".gate_up");
+        req_rec(ep + ".down");
+      }
+    } else {
+      ++hp.n_mixer_only_layer;
+    }
+  }
+  if (max_exp_ff > 0) hp.expert_ff = max_exp_ff;
+
+  // Bind tensors & compute exact ByteSummary from FITQ payload part sizes.
+  ByteSummary& b = mb.bytes;
+  b.routed_expert_per_layer.assign(static_cast<size_t>(hp.n_layer), 0);
+  const auto& records = ff->records();
+  mb.tensors.reserve(records.size());
+  for (size_t i = 0; i < records.size(); ++i) {
+    const auto& rec = records[i];
+    BoundTensor bt;
+    bt.info = mf.tensor(rec.name);
+    bt.layer = rec.layer;
+    bt.role = rec.role;
+    const uint64_t nb = rec.total_part_bytes;
+    b.total += nb;
+
+    const bool is_exp_sign =
+        (rec.kind == fitq::StorageKind::Signs && rec.name.find("." + epfx + ".") != std::string::npos);
+
+    if (rec.role == "vision") {
+      bt.category = Category::Ignored;
+    } else if (rec.role == "mtp") {
+      bt.category = Category::Mtp;
+      mb.has_mtp = true;
+      b.mtp += nb;
+    } else if (rec.role == "embedding") {
+      bt.category = Category::TokenEmbd;
+      b.token_embd += nb;
+    } else if (rec.role == "experts" || is_exp_sign) {
+      bt.category = Category::RoutedExpert;
+      b.routed_expert += nb;
+      if (rec.layer >= 0 && rec.layer < hp.n_layer) {
+        b.routed_expert_per_layer[static_cast<size_t>(rec.layer)] += nb;
+      }
+      if (rec.role == "experts") {
+        const std::string sub = (rec.name.size() >= 5 && rec.name.compare(rec.name.size() - 5, 5, ".down") == 0)
+                                    ? "down"
+                                    : "up";
+        const auto* cs = fitq::code_spec(rec.code);
+        const std::string tname = cs ? std::format("FITQ1_{}", cs->name)
+                                     : std::string(fitq::storage_kind_name(rec.kind));
+        b.routed_by_role_type[sub][tname] += nb;
+      }
+    } else {
+      bt.category = Category::Dense;
+      b.dense += nb;
+      std::string grp = "other";
+      if (rec.role == "head") grp = "output";
+      else if (rec.role == "attn") grp = "attention";
+      else if (rec.role == "linear_attn" || rec.role == "linear_gate") grp = "gdn";
+      else if (rec.role == "indexer") grp = "indexer";
+      else if (rec.role == "shared") grp = "shared_expert";
+      else if (rec.role == "router") grp = "router";
+      else if (rec.role == "mlp" || rec.role == "mixer") grp = "dense_ffn";
+      else if (rec.role == "norms") grp = "dense_ffn";
+      else if (rec.role == "exact_misc") {
+        grp = (rec.name.find("connection") != std::string::npos || rec.name.find("readout") != std::string::npos ||
+               rec.name.find("shortcut_moe_reader") != std::string::npos)
+                  ? "hc"
+                  : "gdn";
+      } else if (rec.role == "signs") {
+        grp = "other";
+      }
+      b.dense_by_group[grp] += nb;
+    }
+    mb.tensors.push_back(std::move(bt));
+  }
+
+  if (hp.n_expert > 0 && hp.n_moe_layer > 0) {
+    b.expert_bytes_avg =
+        static_cast<double>(b.routed_expert) / (static_cast<double>(hp.n_expert) * static_cast<double>(hp.n_moe_layer));
+    uint64_t mn = std::numeric_limits<uint64_t>::max();
+    uint64_t mx = 0;
+    for (uint64_t lb : b.routed_expert_per_layer) {
+      if (lb == 0) continue;
+      mn = std::min(mn, lb);
+      mx = std::max(mx, lb);
+    }
+    if (mn <= mx) {
+      b.expert_bytes_min = mn / static_cast<uint64_t>(hp.n_expert);
+      b.expert_bytes_max = mx / static_cast<uint64_t>(hp.n_expert);
+    }
+  }
+  return mb;
+}
+
 ModelBinding bind_mistral5(const gguf::ModelFiles& mf) {
+  if (mf.is_fitq()) return bind_mistral5_fitq(mf);
   ModelBinding mb;
   HParams& hp = mb.hp;
   const auto* arch = mf.kv("general.architecture");
   if (!arch) fail("no general.architecture in the model files");
   hp.arch = arch->as_string();
-  if (hp.arch != "mistral5") fail("architecture {} is not Mistral 5 (mistral5)", hp.arch);
+  if (hp.arch != "mistral5" && hp.arch != "nemochonk") {
+    fail("architecture {} is not Mistral 5 / NemoChonk (mistral5, nemochonk)", hp.arch);
+  }
   hp.arch_kind = ArchKind::Mistral5;
   hp.ungated_experts = true;
   hp.nope = true;
@@ -156,8 +530,12 @@ ModelBinding bind_mistral5(const gguf::ModelFiles& mf) {
 
   const std::string a = hp.arch + ".";
   hp.n_layer_all = require_int_range(mf, a + "block_count", 1, 256);
-  hp.n_layer_nextn = 0;  // sidecar MTP is a separate GGUF
-  hp.n_layer = hp.n_layer_all;
+  hp.n_layer_nextn = optional_int_range(mf, a + "nextn_predict_layers", 0, 0, 16);
+  if (hp.n_layer_nextn >= hp.n_layer_all) {
+    fail("model metadata key '{}nextn_predict_layers'={} must be < '{}block_count'={}",
+         a, hp.n_layer_nextn, a, hp.n_layer_all);
+  }
+  hp.n_layer = hp.n_layer_all - hp.n_layer_nextn;
   hp.n_embd = require_int_range(mf, a + "embedding_length", 4, 65536);
   if ((hp.n_embd % 4) != 0) {
     fail("model metadata key '{}embedding_length'={} must be divisible by 4", a, hp.n_embd);
@@ -166,10 +544,12 @@ ModelBinding bind_mistral5(const gguf::ModelFiles& mf) {
 
   hp.n_head = require_int_range(mf, a + "attention.head_count", 1, 32);
   hp.head_count_kv_arr = kv_ints_range(mf, a + "attention.head_count_kv", 0, 1);
-  if (static_cast<int>(hp.head_count_kv_arr.size()) != hp.n_layer) {
-    fail("model metadata key '{}attention.head_count_kv' has {} entries, expected {}",
-         a, hp.head_count_kv_arr.size(), hp.n_layer);
+  if (static_cast<int>(hp.head_count_kv_arr.size()) != hp.n_layer &&
+      static_cast<int>(hp.head_count_kv_arr.size()) != hp.n_layer_all) {
+    fail("model metadata key '{}attention.head_count_kv' has {} entries, expected {} or {}",
+         a, hp.head_count_kv_arr.size(), hp.n_layer, hp.n_layer_all);
   }
+  hp.head_count_kv_arr.resize(static_cast<size_t>(hp.n_layer));
   hp.n_head_kv = 0;
   hp.compress_ratios.assign(static_cast<size_t>(hp.n_layer), 0);
   for (int l = 0; l < hp.n_layer; ++l) {
@@ -186,16 +566,22 @@ ModelBinding bind_mistral5(const gguf::ModelFiles& mf) {
   hp.ff_lengths = kv_ints_range(mf, a + "feed_forward_length", 0, 262144);
   if (hp.ff_lengths.empty()) {
     hp.ff_lengths.assign(static_cast<size_t>(hp.n_layer), 0);
-  } else if (static_cast<int>(hp.ff_lengths.size()) != hp.n_layer) {
-    fail("model metadata key '{}feed_forward_length' has {} entries, expected {}",
-         a, hp.ff_lengths.size(), hp.n_layer);
+  } else if (static_cast<int>(hp.ff_lengths.size()) != hp.n_layer &&
+             static_cast<int>(hp.ff_lengths.size()) != hp.n_layer_all) {
+    fail("model metadata key '{}feed_forward_length' has {} entries, expected {} or {}",
+         a, hp.ff_lengths.size(), hp.n_layer, hp.n_layer_all);
+  } else {
+    hp.ff_lengths.resize(static_cast<size_t>(hp.n_layer));
   }
   hp.exp_ff_lengths = kv_ints_range(mf, a + "expert_feed_forward_length", 0, 262144);
   if (hp.exp_ff_lengths.empty()) {
     hp.exp_ff_lengths.assign(static_cast<size_t>(hp.n_layer), 0);
-  } else if (static_cast<int>(hp.exp_ff_lengths.size()) != hp.n_layer) {
-    fail("model metadata key '{}expert_feed_forward_length' has {} entries, expected {}",
-         a, hp.exp_ff_lengths.size(), hp.n_layer);
+  } else if (static_cast<int>(hp.exp_ff_lengths.size()) != hp.n_layer &&
+             static_cast<int>(hp.exp_ff_lengths.size()) != hp.n_layer_all) {
+    fail("model metadata key '{}expert_feed_forward_length' has {} entries, expected {} or {}",
+         a, hp.exp_ff_lengths.size(), hp.n_layer, hp.n_layer_all);
+  } else {
+    hp.exp_ff_lengths.resize(static_cast<size_t>(hp.n_layer));
   }
 
   hp.dense_ff = 0;
@@ -211,8 +597,8 @@ ModelBinding bind_mistral5(const gguf::ModelFiles& mf) {
       fail("layer {} cannot specify both feed_forward_length={} and expert_feed_forward_length={}", l, dff, eff);
     }
     if (eff > 0) {
-      if (eff < 128 || (eff % 128) != 0) {
-        fail("layer {}: '{}expert_feed_forward_length'={} must be >= 128 and divisible by 128", l, a, eff);
+      if (eff < 64 || (eff % 64) != 0) {
+        fail("layer {}: '{}expert_feed_forward_length'={} must be >= 64 and divisible by 64", l, a, eff);
       }
       mb.ffn_kinds[static_cast<size_t>(l)] = FfnKind::MoE;
       hp.expert_ff = std::max(hp.expert_ff, eff);
@@ -252,7 +638,9 @@ ModelBinding bind_mistral5(const gguf::ModelFiles& mf) {
   hp.gdp_householder = optional_int_range(mf, a + "gdp.householder_count", 3, 3, 3);
   hp.ssm_decay_min = optional_finite_float(mf, a + "ssm.decay_min", 0.0);
 
-  hp.hc_count = require_int_range(mf, a + "wide_residual.stream_count", 3, 3);
+  hp.hc_count = mf.kv(a + "wide_residual.stream_count")
+                    ? require_int_range(mf, a + "wide_residual.stream_count", 3, 3)
+                    : require_int_range(mf, a + "hyper_connection.count", 3, 3);
   hp.wide_res_max_forget = optional_nonneg_float(mf, a + "wide_residual.max_forget", 0.1);
   hp.relu_sqr_clamp = optional_nonneg_float(mf, a + "activation.relu_sqr_clamp", 16.0);
 
@@ -267,7 +655,24 @@ ModelBinding bind_mistral5(const gguf::ModelFiles& mf) {
       fail("model metadata key '{}expert_used_count'={} exceeds '{}expert_count'={}",
            a, hp.n_expert_used, a, hp.n_expert);
     }
-    hp.shared_ff = require_int_range(mf, a + "expert_shared_feed_forward_length", 32, 262144);
+    if (mf.kv(a + "expert_shared_feed_forward_length")) {
+      hp.shared_ff = require_int_range(mf, a + "expert_shared_feed_forward_length", 32, 262144);
+    } else {
+      // Upstream llama.cpp "nemochonk" GGUF omits expert_shared_feed_forward_length (uses expert_shared_count=1);
+      // infer shared_ff directly from blk.*.ffn_up_shexp.weight shape[1], falling back to hp.expert_ff.
+      int inferred_sff = 0;
+      for (const auto* t : mf.tensors()) {
+        if (t->name.find(".ffn_up_shexp") != std::string::npos && t->shape.size() >= 2 &&
+            t->shape[1] >= 32 && t->shape[1] <= 262144) {
+          inferred_sff = static_cast<int>(t->shape[1]);
+          break;
+        }
+      }
+      hp.shared_ff = inferred_sff > 0 ? inferred_sff : hp.expert_ff;
+      if (hp.shared_ff < 32 || hp.shared_ff > 262144) {
+        fail("model metadata missing '{}expert_shared_feed_forward_length' and could not infer valid shared_ff", a);
+      }
+    }
     if ((hp.shared_ff % 32) != 0) {
       fail("model metadata key '{}expert_shared_feed_forward_length'={} must be divisible by 32", a, hp.shared_ff);
     }
@@ -281,7 +686,9 @@ ModelBinding bind_mistral5(const gguf::ModelFiles& mf) {
   }
   hp.routed_scale = optional_pos_float(mf, a + "expert_weights_scale", 1.0);
   hp.expert_weights_norm = optional_bool(mf, a + "expert_weights_norm", true);
-  hp.moe_latent_dim = optional_int_range(mf, a + "expert_latent_length", 0, 0, 65536);
+  hp.moe_latent_dim = mf.kv(a + "expert_latent_length")
+                          ? optional_int_range(mf, a + "expert_latent_length", 0, 0, 65536)
+                          : optional_int_range(mf, a + "moe_latent_size", 0, 0, 65536);
   if (hp.n_moe_layer > 0) {
     const int eff_lat = hp.moe_latent_dim > 0 ? hp.moe_latent_dim : hp.n_embd;
     if (eff_lat < 128 || (eff_lat % 128) != 0) {
@@ -289,7 +696,13 @@ ModelBinding bind_mistral5(const gguf::ModelFiles& mf) {
            a, eff_lat);
     }
   }
-  hp.expert_bias_in_logits = optional_bool(mf, a + "expert_bias_in_logits", false);
+  if (mf.kv(a + "expert_bias_in_logits")) {
+    hp.expert_bias_in_logits = optional_bool(mf, a + "expert_bias_in_logits", false);
+  } else if (const auto* rbs = mf.kv(a + "router_bias_space")) {
+    hp.expert_bias_in_logits = (rbs->as_string() == "logit");
+  } else {
+    hp.expert_bias_in_logits = false;
+  }
 
   hp.mtp_depth = optional_int_range(mf, a + "mtp.depth", 3, 0, 32);
   if (const auto* mv = mf.kv(a + "mtp.file")) {
@@ -339,14 +752,17 @@ ModelBinding bind_mistral5(const gguf::ModelFiles& mf) {
         bt.role = "mtp." + bt.role;
         bt.category = Category::Mtp;
       } else {
-        roles[static_cast<size_t>(bt.layer)].insert(bt.role);
-        if (!kBlockCommon.count(bt.role) && !kGdp.count(bt.role) && !kDsa.count(bt.role) &&
-            !kDsaNorms.count(bt.role) && !kDenseFfn.count(bt.role) && !kMoeFfn.count(bt.role) &&
-            !kMoeOptional.count(bt.role)) {
+        const std::string canon = canonical_m5_role(bt.role, bt.layer, mb.kinds);
+        roles[static_cast<size_t>(bt.layer)].insert(canon);
+        if (!kBlockCommon.count(canon) && !kGdp.count(canon) && !kDsa.count(canon) &&
+            !kDsaNorms.count(canon) && !kDenseFfn.count(canon) && !kMoeFfn.count(canon) &&
+            !kMoeOptional.count(canon)) {
           mb.unknown.push_back(t->name);
         }
-        if (bt.role == "ffn_exp_ff") {
-          if (t->type != static_cast<uint32_t>(GgmlType::I32) || t->shape.size() != 1 ||
+        if (canon == "ffn_exp_ff") {
+          size_t erank = t->shape.size();
+          while (erank > 1 && t->shape[erank - 1] == 1) --erank;
+          if (t->type != static_cast<uint32_t>(GgmlType::I32) || erank != 1 ||
               (hp.n_expert > 0 && t->shape[0] != static_cast<uint64_t>(hp.n_expert))) {
             fail("model: {} must be 1D I32[{}] (got {} rank {} dim0={})",
                  t->name, hp.n_expert, ggml_type_name(t->type), t->shape.size(),
@@ -356,7 +772,8 @@ ModelBinding bind_mistral5(const gguf::ModelFiles& mf) {
       }
     } else {
       bt.role = name;
-      if (!kGlobal.count(name)) {
+      const std::string canon = canonical_m5_role(name, -1, mb.kinds);
+      if (!kGlobal.count(canon)) {
         if (name.find("mtp") != std::string::npos || name.find("nextn") != std::string::npos) {
           mb.has_mtp = true;
           bt.category = Category::Mtp;
@@ -382,8 +799,8 @@ ModelBinding bind_mistral5(const gguf::ModelFiles& mf) {
   for (int l = 0; l < hp.n_layer; ++l) {
     const auto& rl = roles[static_cast<size_t>(l)];
     const bool meta_dsa = (mb.kinds[static_cast<size_t>(l)] == LayerKind::QSA);
-    const bool ten_dsa = rl.count("attn_output") > 0 || rl.count("indexer.proj") > 0;
     const bool ten_gdp = rl.count("ssm_out") > 0 || rl.count("ssm_a") > 0;
+    const bool ten_dsa = rl.count("indexer.proj") > 0 || (rl.count("attn_output") > 0 && !ten_gdp);
     if (ten_dsa != ten_gdp && ten_dsa != meta_dsa) {
       mb.notes.push_back(std::format("layer {}: metadata says {}, tensors say {}",
                                      l, meta_dsa ? "DSA" : "GDP", ten_dsa ? "DSA" : "GDP"));
@@ -414,17 +831,29 @@ ModelBinding bind_mistral5(const gguf::ModelFiles& mf) {
       expect(kDenseFfn);
     } else if (fk == FfnKind::MoE) {
       expect(kMoeFfn);
+    } else if (rl.count("ffn_up_exps") || rl.count("ffn_down_exps") || rl.count("ffn_up") || rl.count("ffn_down")) {
+      fail("layer {}: FFN weight tensors present but both '{}feed_forward_length' and '{}expert_feed_forward_length' are 0/missing",
+           l, a, a);
     }
   }
   for (const auto& g : kGlobal) {
-    if (!mf.tensor(g + ".weight") && !mf.tensor(g)) mb.missing.push_back(g);
+    bool found = mf.tensor(g + ".weight") || mf.tensor(g);
+    if (!found && g == "wide_res_readout") {
+      found = mf.tensor("hc_head_read.weight") || mf.tensor("hc_head_read");
+    }
+    if (!found) mb.missing.push_back(g);
   }
 
+  auto effective_rank = [](const std::vector<uint64_t>& sh) -> size_t {
+    size_t r = sh.size();
+    while (r > 1 && sh[r - 1] == 1) --r;
+    return r;
+  };
   auto check_global_2d_width = [&](const char* base) {
     const auto* t = mf.tensor(std::string(base) + ".weight");
     if (!t) t = mf.tensor(base);
     if (!t) return;
-    if (t->shape.size() != 2 || t->shape[0] != static_cast<uint64_t>(hp.n_embd) || t->shape[1] == 0) {
+    if (effective_rank(t->shape) != 2 || t->shape[0] != static_cast<uint64_t>(hp.n_embd) || t->shape[1] == 0) {
       fail("model: {} shape [{}, {}] (rank {}) invalid (expected 2D [n_embd={}, >0])",
            t->name, t->shape.empty() ? 0ull : t->shape[0],
            t->shape.size() > 1 ? t->shape[1] : 0ull, t->shape.size(), hp.n_embd);
@@ -442,7 +871,7 @@ ModelBinding bind_mistral5(const gguf::ModelFiles& mf) {
     auto clamp_rows = [&](const char* base) {
       const auto* t = mf.tensor(std::string(base) + ".weight");
       if (!t) t = mf.tensor(base);
-      if (t && t->shape.size() == 2 && t->shape[1] > 0 &&
+      if (t && effective_rank(t->shape) == 2 && t->shape[1] > 0 &&
           t->shape[1] <= static_cast<uint64_t>(std::numeric_limits<int>::max())) {
         const int rows = static_cast<int>(t->shape[1]);
         eff_v = (eff_v > 0) ? std::min(eff_v, rows) : rows;

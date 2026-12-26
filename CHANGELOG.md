@@ -1,272 +1,38 @@
-# Changelog
+# Changelog — VoltaXceed
 
-All notable changes to **VoltaXceed** (dedicated NVIDIA Volta `sm_70` inference engine) are documented in this file.
-
-Supported MoE architectures and models:
-
-- **`qwen4exp`**: **Qwen3.8-Flash-Next**, **Qwen4-35B-A3B**
-- **`mistral5`**: **NemoChonk-Nano-95B-A7B-Preview**, **NemoChonk-Flash-422B-A24B-Preview**
-- **`deepseek_v41`**: **DeepSeek-V4.1-Flash**
+All notable changes to **VoltaXceed** are documented in this file.
 
 ---
 
-## [0.4.5] - 2026-12-24
+## [1.0.0] - 2026-12-26 — Major v1.0.0 GA Release (Synced from CUDAXceed v1.0.0 SSOT)
 
-### Mistral 5 General Topology-Adaptive Multi-Stage Hybrid `TP × PP` & 2-Node `40GbE RoCEv2 PP` + Native `mistral5_mtp` (`100%` All-VRAM, Per-Stage CUDA Graphs)
+### English
 
-#### English
+- **Deterministic Sync from `CUDAXceed v1.0.0` SSOT**: Major `v1.0.0` release for **VoltaXceed** (Volta `sm_70`, Full MoE/Hybrid + Universal Dense/VLM, `CX_ARCH_PACKS=volta;portable`, binary `vx`).
+- **Architecture Convergence & Quantization**: Ships verified VTQ 1.0 (`HMMA.884` DirectRegBook), FITQ 1.0 / FITQ-128, 30+ GGUF, full 4-language READMEs (`README.md`, `README.ko.md`, `README.zh-CN.md`, `README.ja.md`), MIT `LICENSE`, and `THIRD_PARTY_NOTICES.md`.
+- **Verified Quality Gate**: Upstream 6-arch Linux (`247/247` targets, `-DVX_WERROR=ON`) + Windows MSVC `/W4 /WX` (`236/236` targets), `30/30` CTest, `178/178` 3-Lane E2E QA (`0 failed`), and Codex PR Review Gate v2.1 (`gpt-6.3-astra`, `P0=0 / P1=0`).
+- **Upcoming `v1.1` Roadmap**: Dedicated **`FITQ 2.0`** quantization format support is scheduled for the upcoming **`v1.1`** patch/minor release.
 
-- **Native `mistral5_mtp` Speculative Decoding, Per-Stage CUDA Graphs & Topology-Adaptive `Remote-Head → Local-NV4-Tail` (`--pp-peer`, `vx m5-pp-worker`)**
-  - **Files**: `src/mistral5/{mistral5_remote_aux.h,mistral5_pp_plan.h,mistral5_pp_remote.h,mistral5_pp_client.cpp,mistral5_pp_worker.cu,mistral5_engine.{h,cu},mistral5_engine_impl.cuh,mistral5_engine_{load,decode,spec,collectives}.cu,mistral5_backend.cpp}`, `tests/plan_fixture.cpp`.
-  - **Per-Stage Decode/Verify CUDA Graphs & Native `mistral5_mtp` Integration**: Enabled per-stage CUDA Graphs (`graph=pp-stage+mtp`) across both local and remote PP stages, full `mistral5_mtp` speculative warmup/draft/verify/commit over RoCEv2 RDMA (`PpMtpWarmup`, `PpMtpDraftChain`, `PpMtpDraftSampled`, `PpMtpDraftStep`, `PpVerify`, `PpCommit`, `PpFetchLogits`), and Q4S private drafter `lm_head` (`q4h=1`).
-  - **Topology-Adaptive Pipeline Direction (`Remote-Head → Local-NV4-Tail`, `VX_M5_PP_REMOTE_HEAD=auto|1|0`)**: Automatically places the terminal stage (`lm_head` `V/4` + 1-Graph fused `mistral5_mtp` `d=3..6` + `Q4S`) on the higher-bandwidth node (`epyc-server` `4× NVLink4` vs `epyc2` `1× V100-32G`) and evaluates natural vs reversed remote stage orders by decode latency (`[S0(N1:TP2host,L0-15) → S1(N1:TP1-32G,L16-25) || S2(N0:TP2p2p,L26-34) → S3(N0:TP4nv,L35-51)]`), piggybacking previous-round head commits onto `PpHeadVerifyReq` (`0`-RTT commit).
-  - **Exact MTP Replicated-Byte & Final-Stage Scratch Budgeting**: Split MTP sharded vs replicated bytes in `M5PpPlanParams` (`mtp_replicated_bytes`) and calibrated final-stage Q4S/WY scratch padding (`PASS 76F`), eliminating both `S3` spill cascades (`q4h=0`/`g=0`) and `--draft 0` `d_wy_ws` OOMs.
-- **Verification Gates & Live Pure-Stock Benchmarks (`ECC DBE = 0`, Zero Env Overrides, Best-of-3)**:
-  - **Gates**: `vx gpu-kcheck --synthetic --device 0` **`0` failure(s)**; `17/17` Linux `CTest` PASS (including `PASS 76A–76F`); Windows MSVC 19.44 `/W4 /WX` clean (`0` warnings, `0` errors) + 4 host fixtures PASS.
-  - **1-Node `Nano-95B 4.2bpw` PP+MTP Parity (`epyc-server`, `100%` All-VRAM)**: Pure `PP-4` (`--mode exact`) **`128/128` bit-exact** vs RAW; Hybrid `6× [TP2→NV4]` `code` **`207.79 tok/s`** (`E[τ]=2.48`, `128/128` exact), `struct` **`230.07 tok/s`** (`E[τ]=2.78`, `128/128` exact), `T=0.7` `code` **`257.08 tok/s`** (`E[τ]=3.49`).
-  - **2-Server `9× V100` `Flash-422B VTQ-NM` (`--pp-peer`, Zero Env Overrides, `100.0%` All-VRAM, `graph=pp-stage+mtp`, `q4h=1`, Lossless `--no-relax --no-think --no-reuse`)**:
-    - **Lossless Parity**: Default `T=0.0` `EN Struct` **`256/256` bit-exact** (`RAW 54.21 → MTP 137.90 tok/s`, **`2.54×`**); `--mode exact` `EN Code` **`64/64` bit-exact**.
-    - **`T = 0.0` (`10`-dom avg `88.79 tok/s`, `E[τ]=3.52`)**: `EN Struct` **`137.90`** (`6.51`), `KO Guided` **`114.92`** (`4.24`), `KO Struct` **`105.70`** (`4.44`), `EN Guided` **`98.59`** (`4.04`), `KO Code` **`90.06`** (`3.21`), `EN Code` **`73.88`** (`2.87`), `KO JSON` **`72.49`** (`2.66`), `EN JSON` **`70.13`** (`2.66`), `KO Prose` **`62.76`** (`2.36`), `EN Prose` **`61.47`** (`2.19`).
-    - **`T = 0.7` (`10`-dom avg `88.45 tok/s`, `E[τ]=3.53`)**: `EN Struct` **`136.03`** (`6.51`), `KO Struct` **`104.51`** (`4.22`), `KO Guided` **`103.81`** (`4.17`), `KO Code` **`98.29`** (`3.48`), `EN Guided` **`95.15`** (`3.98`), `KO JSON` **`76.93`** (`2.84`), `EN Code` **`75.73`** (`2.90`), `EN JSON` **`70.31`** (`2.62`), `EN Prose` **`65.84`** (`2.42`), `KO Prose` **`57.86`** (`2.21`).
-    - **Multi-Slot `C=1/4/8` (`--slots 8 --ctx 4096`, `T=0.0`)**: `structured_c16` **`132.50` / `161.09` (`164.20`) / `196.26` (`214.09` overlap-dec)**; `code_c16` **`60.57` / `105.92` (`116.59`) / `141.58` (`160.92`)**; `prose_c16` **`45.47` / `120.91` (`110.17`) / `156.40` (`163.96` tok/s)**.
-    - **Pure Prefill (`4K / 16K / 32K`, `--ctx 32768 --slots 2`, `100.0%` All-VRAM)**: Auto `Remote-Head` **`2,627.1 / 3,252.0 / 3,315.8 tok/s`** (`--decode-check 8` `KL=2.868e-04`, `0` failures); Opt-In `Local-Head` (`VX_M5_PP_REMOTE_HEAD=0`) **`2,872.1 / 3,768.9 / 3,892.7 tok/s`** (`KL=5.491e-05`, `0` failures).
+### 한국어
 
-#### 한국어
+- **`CUDAXceed v1.0.0` SSOT 결정론적 동기화**: **VoltaXceed**(Volta `sm_70`, 풀 MoE/하이브리드 + 범용 Dense/VLM, `CX_ARCH_PACKS=volta;portable`, 바이너리 `vx`) 정식 `v1.0.0` 메이저 릴리즈입니다.
+- **아키텍처 수렴 및 양자화**: 검증된 VTQ 1.0 (`HMMA.884` DirectRegBook), FITQ 1.0 / FITQ-128, 30+ GGUF, 4개국어 README(`README.md`, `README.ko.md`, `README.zh-CN.md`, `README.ja.md`), MIT `LICENSE` 및 `THIRD_PARTY_NOTICES.md`를 완비했습니다.
+- **검증 게이트 통과**: 업스트림 Linux 6-아키텍처(`247/247` 타깃, `-DVX_WERROR=ON`) + Windows MSVC `/W4 /WX`(`236/236` 타깃), `30/30` CTest, `178/178` 3-Lane E2E QA(`0 failed`), Codex PR 리뷰 게이트 v2.1(`gpt-6.3-astra`, `P0=0 / P1=0`)을 통과했습니다.
+- **차기 `v1.1` 로드맵**: 전용 **`FITQ 2.0`** 양자화 포맷 지원은 차기 **`v1.1`** 패치/마이너 릴리즈에 반영될 예정입니다.
 
-- **네이티브 `mistral5_mtp` 투기 디코딩 · 스테이지별 CUDA Graph · 토폴로지 적응형 `Remote-Head → Local-NV4-Tail` (`--pp-peer`, `vx m5-pp-worker`)**
-  - 로컬·원격 모든 PP 스테이지에 스테이지별 디코드/검증 CUDA Graph(`graph=pp-stage+mtp`), RoCEv2 RDMA 기반 `mistral5_mtp` 투기 웜업·드래프트·검증·커밋 전체 프로토콜, 전용 Q4S 드래프터 `lm_head`(`q4h=1`)를 연동했습니다.
-  - 종단 스테이지 대역폭이 더 높은 노드(`epyc-server` `4× NVLink4` vs `epyc2` `1× V100-32G`)에 `lm_head`(`V/4`)와 1-Graph 융합 MTP(`d=3..6`)를 자동 배치하고 디코드 지연 기준으로 원격 스테이지 순서(`[TP2host(L0-15) → TP1-32G(L16-25) || TP2p2p(L26-34) → TP4nv(L35-51)]`)를 자동 선택하며, 이전 라운드 커밋을 `PpHeadVerifyReq`에 피기백(`0`-RTT)합니다(`VX_M5_PP_REMOTE_HEAD=auto|1|0`).
-  - `M5PpPlanParams`에 MTP 복제 바이트(`mtp_replicated_bytes`)와 종단 스테이지 Q4S/WY 스크래치 여유를 정확히 반영(`PASS 76F`)해 `S3` 스필 연쇄(`q4h=0`/`g=0`) 및 `--draft 0` `d_wy_ws` OOM을 원천 차단했습니다.
-- **검증 게이트 & 순정 실측 (`ECC DBE = 0`, 환경변수 0개, Best-of-3)**:
-  - **게이트**: `vx gpu-kcheck --synthetic --device 0` 실패 `0`건, Linux `CTest` `17/17` PASS(`PASS 76A–76F`), Windows MSVC 19.44 `/W4 /WX` 경고/오류 `0`건 + 호스트 픽스처 4종 PASS.
-  - **단일 서버 `Nano-95B 4.2bpw` PP+MTP 무손실 대조**: 순수 `PP-4`(`--mode exact`) RAW 대비 `128/128` 비트-정확, 하이브리드 `6× [TP2→NV4]` `code` **`207.79`**(`E[τ]=2.48`), `struct` **`230.07`**(`2.78`, `128/128` 일치), `T=0.7` `code` **`257.08 tok/s`**(`3.49`).
-  - **2-서버 `9× V100` `Flash-422B VTQ-NM` (`--pp-peer`, 환경변수 0개, `100.0%` All-VRAM, `graph=pp-stage+mtp`, `q4h=1`, 무손실 `--no-relax --no-think --no-reuse`)**:
-    - **무손실 대조**: 기본 `T=0.0` `EN Struct` **`256/256` 비트-정확**(`RAW 54.21 → MTP 137.90 tok/s`, **`2.54×`**), `--mode exact` `EN Code` **`64/64` 비트-정확**.
-    - **`T = 0.0` (`10`도메인 평균 `88.79 tok/s`, `E[τ]=3.52`)**: `EN Struct` **`137.90`** (`6.51`), `KO Guided` **`114.92`** (`4.24`), `KO Struct` **`105.70`** (`4.44`), `EN Guided` **`98.59`** (`4.04`), `KO Code` **`90.06`** (`3.21`), `EN Code` **`73.88`** (`2.87`), `KO JSON` **`72.49`** (`2.66`), `EN JSON` **`70.13`** (`2.66`), `KO Prose` **`62.76`** (`2.36`), `EN Prose` **`61.47`** (`2.19`).
-    - **`T = 0.7` (`10`도메인 평균 `88.45 tok/s`, `E[τ]=3.53`)**: `EN Struct` **`136.03`** (`6.51`), `KO Struct` **`104.51`** (`4.22`), `KO Guided` **`103.81`** (`4.17`), `KO Code` **`98.29`** (`3.48`), `EN Guided` **`95.15`** (`3.98`), `KO JSON` **`76.93`** (`2.84`), `EN Code` **`75.73`** (`2.90`), `EN JSON` **`70.31`** (`2.62`), `EN Prose` **`65.84`** (`2.42`), `KO Prose` **`57.86`** (`2.21`).
-    - **멀티슬롯 `C=1/4/8` (`--slots 8 --ctx 4096`, `T=0.0`)**: `structured_c16` **`132.50` / `161.09` (`164.20`) / `196.26` (`214.09` overlap-dec)**, `code_c16` **`60.57` / `105.92` (`116.59`) / `141.58` (`160.92`)**, `prose_c16` **`45.47` / `120.91` (`110.17`) / `156.40` (`163.96` tok/s)**.
-    - **순수 프리필(`4K / 16K / 32K`, `--ctx 32768 --slots 2`, `100.0%` All-VRAM)**: 기본 `Remote-Head` **`2,627.1 / 3,252.0 / 3,315.8 tok/s`**(`--decode-check 8` `KL=2.868e-04`, 실패 `0`건); 선택형 `Local-Head`(`VX_M5_PP_REMOTE_HEAD=0`) **`2,872.1 / 3,768.9 / 3,892.7 tok/s`**(`KL=5.491e-05`, 실패 `0`건).
+### 简体中文
 
-#### 简体中文
+- **与 `CUDAXceed v1.0.0` SSOT 确定性同步**：**VoltaXceed**（Volta `sm_70`，完整 MoE/混合架构 + 通用 Dense/VLM，`CX_ARCH_PACKS=volta;portable`，二进制 `vx`）正式 `v1.0.0` 大版本发布。
+- **架构收敛与量化支持**：交付经实测验证的 VTQ 1.0 (`HMMA.884` DirectRegBook), FITQ 1.0 / FITQ-128, 30+ GGUF、4 语种完整 README（`README.md`、`README.ko.md`、`README.zh-CN.md`、`README.ja.md`）、MIT `LICENSE` 与 `THIRD_PARTY_NOTICES.md`。
+- **完整质量门禁验证**：通过上游 Linux 6 架构（`247/247` 目标，`-DVX_WERROR=ON`）与 Windows MSVC `/W4 /WX`（`236/236` 目标）、`30/30` CTest、`178/178` 3-Lane 端到端 QA（`0 failed`）及 Codex PR 审查门禁 v2.1（`gpt-6.3-astra`，`P0=0 / P1=0`）。
+- **后续 `v1.1` 路线图**：专用 **`FITQ 2.0`** 量化格式支持已排期在即将发布的 **`v1.1`** 补丁/次版本中落地。
 
-- **原生 `mistral5_mtp` 投机解码 · 分阶段 CUDA Graph · 拓扑自适应 `Remote-Head → Local-NV4-Tail`（`--pp-peer`、`vx m5-pp-worker`）**
-  - 在本地与远程所有 PP 阶段启用分阶段解码/验证 CUDA Graph（`graph=pp-stage+mtp`）、基于 RoCEv2 RDMA 的完整 `mistral5_mtp` 预热/草稿/验证/提交协议以及独立 Q4S 草稿 `lm_head`（`q4h=1`）。
-  - 自动将终端阶段（`lm_head` `V/4` + 单图融合 MTP `d=3..6`）部署在更高带宽节点（`epyc-server` `4× NVLink4` 对比 `epyc2` `1× V100-32G`），按解码延迟自动择优远程阶段顺序（`[TP2host(L0-15) → TP1-32G(L16-25) || TP2p2p(L26-34) → TP4nv(L35-51)]`），并将上一轮提交捎带至 `PpHeadVerifyReq` 实现 `0`-RTT 提交（`VX_M5_PP_REMOTE_HEAD=auto|1|0`）。
-  - 在 `M5PpPlanParams` 中精确区分 MTP 复制字节（`mtp_replicated_bytes`）与终端阶段 Q4S/WY 临时缓冲余量（`PASS 76F`），彻底消除 `S3` 溢出连锁（`q4h=0`/`g=0`）与 `--draft 0` `d_wy_ws` OOM。
-- **验证门禁与出厂频率实测（`ECC DBE = 0`、零环境变量、Best-of-3）**：
-  - **门禁**：`vx gpu-kcheck --synthetic --device 0` `0` 失败；Linux `CTest` `17/17` 通过（含 `PASS 76A–76F`）；Windows MSVC 19.44 `/W4 /WX` 零警告零错误 + 4 项主机测试全通过。
-  - **单机 `Nano-95B 4.2bpw` PP+MTP 一致性**：纯 `PP-4`（`--mode exact`）与 RAW **`128/128` 位精确一致**；混合 `6× [TP2→NV4]` `code` **`207.79`**（`E[τ]=2.48`）、`struct` **`230.07`**（`2.78`，`128/128` 一致）、`T=0.7` `code` **`257.08 tok/s`**（`3.49`）。
-  - **双机 `9× V100` `Flash-422B VTQ-NM`（`--pp-peer`、零环境变量、`100.0%` All-VRAM、`graph=pp-stage+mtp`、`q4h=1`、严格无损 `--no-relax --no-think --no-reuse`）**：
-    - **无损一致性**：默认 `T=0.0` `EN Struct` **`256/256` 位精确一致**（`RAW 54.21 → MTP 137.90 tok/s`，**`2.54×`**）；`--mode exact` `EN Code` **`64/64` 位精确一致**。
-    - **`T = 0.0`（`10` 领域均值 `88.79 tok/s`，`E[τ]=3.52`）**：`EN Struct` **`137.90`**（`6.51`）、`KO Guided` **`114.92`**（`4.24`）、`KO Struct` **`105.70`**（`4.44`）、`EN Guided` **`98.59`**（`4.04`）、`KO Code` **`90.06`**（`3.21`）、`EN Code` **`73.88`**（`2.87`）、`KO JSON` **`72.49`**（`2.66`）、`EN JSON` **`70.13`**（`2.66`）、`KO Prose` **`62.76`**（`2.36`）、`EN Prose` **`61.47`**（`2.19`）。
-    - **`T = 0.7`（`10` 领域均值 `88.45 tok/s`，`E[τ]=3.53`）**：`EN Struct` **`136.03`**（`6.51`）、`KO Struct` **`104.51`**（`4.22`）、`KO Guided` **`103.81`**（`4.17`）、`KO Code` **`98.29`**（`3.48`）、`EN Guided` **`95.15`**（`3.98`）、`KO JSON` **`76.93`**（`2.84`）、`EN Code` **`75.73`**（`2.90`）、`EN JSON` **`70.31`**（`2.62`）、`EN Prose` **`65.84`**（`2.42`）、`KO Prose` **`57.86`**（`2.21`）。
-    - **多并发 `C=1/4/8`（`--slots 8 --ctx 4096`，`T=0.0`）**：`structured_c16` **`132.50` / `161.09`（`164.20`）/ `196.26`（`214.09` overlap-dec）**、`code_c16` **`60.57` / `105.92`（`116.59`）/ `141.58`（`160.92`）**、`prose_c16` **`45.47` / `120.91`（`110.17`）/ `156.40`（`163.96` tok/s）**。
-    - **纯预填充（`4K / 16K / 32K`，`--ctx 32768 --slots 2`，`100.0%` All-VRAM）**：默认 `Remote-Head` **`2,627.1 / 3,252.0 / 3,315.8 tok/s`**（`--decode-check 8` `KL=2.868e-04`，`0` 失败）；可选 `Local-Head`（`VX_M5_PP_REMOTE_HEAD=0`）**`2,872.1 / 3,768.9 / 3,892.7 tok/s`**（`KL=5.491e-05`，`0` 失败）。
+### 日本語
 
-#### 日本語
-
-- **ネイティブ `mistral5_mtp` 投機デコード・ステージ別 CUDA Graph・トポロジ適応型 `Remote-Head → Local-NV4-Tail`（`--pp-peer`、`vx m5-pp-worker`）**
-  - ローカル・リモート双方の全 PP ステージにステージ別デコード／検証 CUDA Graph（`graph=pp-stage+mtp`）、RoCEv2 RDMA 経由の `mistral5_mtp` ウォームアップ／ドラフト／検証／コミット全プロトコル、専用 Q4S ドラフター `lm_head`（`q4h=1`）を統合しました。
-  - 終端ステージ帯域が高いノード（`epyc-server` `4× NVLink4` 対 `epyc2` `1× V100-32G`）へ `lm_head`（`V/4`）と 1-Graph 融合 MTP（`d=3..6`）を自動配置し、デコード遅延最小化によりリモートステージ順（`[TP2host(L0-15) → TP1-32G(L16-25) || TP2p2p(L26-34) → TP4nv(L35-51)]`）を自動選定、前ラウンドのコミットを `PpHeadVerifyReq` にピギーバック（`0`-RTT）します（`VX_M5_PP_REMOTE_HEAD=auto|1|0`）。
-  - `M5PpPlanParams` に MTP 複製バイト数（`mtp_replicated_bytes`）と終端ステージ Q4S/WY スクラッチ余裕を正確に計上（`PASS 76F`）し、`S3` スピル連鎖（`q4h=0`/`g=0`）および `--draft 0` 時の `d_wy_ws` OOM を解消しました。
-- **検証ゲート & 定格実測（`ECC DBE = 0`、環境変数 0、Best-of-3）**:
-  - **ゲート**: `vx gpu-kcheck --synthetic --device 0` 失敗 `0` 件、Linux `CTest` `17/17` PASS（`PASS 76A–76F` 含む）、Windows MSVC 19.44 `/W4 /WX` 警告・エラー `0` 件 + ホストフィクスチャ 4 種 PASS。
-  - **単一ノード `Nano-95B 4.2bpw` PP+MTP 一致検証**: 純粋 `PP-4`（`--mode exact`）RAW 比 **`128/128` ビット一致**、ハイブリッド `6× [TP2→NV4]` `code` **`207.79`**（`E[τ]=2.48`）、`struct` **`230.07`**（`2.78`、`128/128` 一致）、`T=0.7` `code` **`257.08 tok/s`**（`3.49`）。
-  - **2 ノード `9× V100` `Flash-422B VTQ-NM`（`--pp-peer`、環境変数 0、`100.0%` All-VRAM、`graph=pp-stage+mtp`、`q4h=1`、厳格ロスレス `--no-relax --no-think --no-reuse`）**:
-    - **ロスレス一致**: デフォルト `T=0.0` `EN Struct` **`256/256` ビット一致**（`RAW 54.21 → MTP 137.90 tok/s`、**`2.54×`**）、`--mode exact` `EN Code` **`64/64` ビット一致**。
-    - **`T = 0.0`（`10` ドメイン平均 `88.79 tok/s`、`E[τ]=3.52`）**: `EN Struct` **`137.90`**（`6.51`）、`KO Guided` **`114.92`**（`4.24`）、`KO Struct` **`105.70`**（`4.44`）、`EN Guided` **`98.59`**（`4.04`）、`KO Code` **`90.06`**（`3.21`）、`EN Code` **`73.88`**（`2.87`）、`KO JSON` **`72.49`**（`2.66`）、`EN JSON` **`70.13`**（`2.66`）、`KO Prose` **`62.76`**（`2.36`）、`EN Prose` **`61.47`**（`2.19`）。
-    - **`T = 0.7`（`10` ドメイン平均 `88.45 tok/s`、`E[τ]=3.53`）**: `EN Struct` **`136.03`**（`6.51`）、`KO Struct` **`104.51`**（`4.22`）、`KO Guided` **`103.81`**（`4.17`）、`KO Code` **`98.29`**（`3.48`）、`EN Guided` **`95.15`**（`3.98`）、`KO JSON` **`76.93`**（`2.84`）、`EN Code` **`75.73`**（`2.90`）、`EN JSON` **`70.31`**（`2.62`）、`EN Prose` **`65.84`**（`2.42`）、`KO Prose` **`57.86`**（`2.21`）。
-    - **マルチスロット `C=1/4/8`（`--slots 8 --ctx 4096`、`T=0.0`）**: `structured_c16` **`132.50` / `161.09`（`164.20`）/ `196.26`（`214.09` overlap-dec）**、`code_c16` **`60.57` / `105.92`（`116.59`）/ `141.58`（`160.92`）**、`prose_c16` **`45.47` / `120.91`（`110.17`）/ `156.40`（`163.96` tok/s）**。
-    - **純粋プリフィル（`4K / 16K / 32K`、`--ctx 32768 --slots 2`、`100.0%` All-VRAM）**: デフォルト `Remote-Head` **`2,627.1 / 3,252.0 / 3,315.8 tok/s`**（`--decode-check 8` `KL=2.868e-04`、失敗 `0` 件）；任意 `Local-Head`（`VX_M5_PP_REMOTE_HEAD=0`）**`2,872.1 / 3,768.9 / 3,892.7 tok/s`**（`KL=5.491e-05`、失敗 `0` 件）。
-
-### Mistral 5 General Topology-Adaptive Multi-Stage Hybrid `TP × PP` & 2-Node `40GbE RoCEv2 PP` (`3,892.7 tok/s` `32K` Prefill on `9× V100`)
-
-- **General Topology-Adaptive Multi-Stage Hybrid `TP × PP` & 2-Node `RoCEv2 PP` Engine (`vx m5-pp-worker`, `--pp-peer`)**
-  - **Files**: `src/mistral5/{mistral5_pp_plan.h,mistral5_pp_client.{h,cpp},mistral5_pp_worker.{h,cu},mistral5_vtq.cuh,mistral5_kernels.{cuh,cu},mistral5_wave6_helpers.h,mistral5_engine_impl.cuh,mistral5_engine_{load,decode,moe,collectives}.cu}`, `src/cli/vx_main.cpp`, `src/serve/cli.cpp`, `src/core/env_registry.h`, `tests/plan_fixture.cpp`.
-  - **Topology-Adaptive Stage Grouping & Bottleneck-Optimal DP Layer-Cut Planner**: Automatically detects NVLink cliques, PCIe P2P / strict-IOMMU boundaries, and heterogeneous VRAM tiers across 1-node pure `PP-N`, 1-node hybrid `TP × PP`, and 2-node `40GbE/RoCEv2` heterogeneous clusters (e.g., `[TP2-PCIe(0,5) | NVLink4(1,2,3,4) || TP2-host(0,1) | TP1-32G(2)]`). Exact DP solver evaluates safe margin tiers (`>= 64 MiB`) and adopts tighter margins when max-stage bottleneck drops `>= 1.5%`, auto-propagating Linux expert-loader margin so zero env vars are required.
-  - **`FusedRelu2F16` VTQ-NM Prefill, Auto-Gated `RES_CUBLAS`, Split RX/TX PP Staging & Large-`ff` `KS=8`**: Added zero-spill FP16-output `FusedRelu2F16` (`EpilogueMode == 2`) to `m5_vtq_prefill_bm64_kernel` and FP16-input `HInF16` to `m5_vtq_nm_hmma_kernel` (`-514 MB/layer` HBM traffic, `-70 MiB/GPU` VRAM at `mb=512`), clamped FP32 S3 fallback via `max_cells_cap_f32`, split PP RX (`s_rank==0`) and TX (`s_rank==sw-1`) double-buffers (`+66..99 MiB/GPU`), auto-gated dense `w_dn_neuron_major` cuBLAS prefill when `R * K_top < E * 48`, and raised GPU-bucketed `K >= 6144` VTQ-NM prefill `ks` to `8` (eliminating 6-SM hot-expert stragglers).
-  - **Public CLI & Registry**: Added `vx m5-pp-worker`, `--pp-peer <host:port>`, and 7 public `VX_M5_PP_*` variables (`148` total in `src/core/env_registry.h`), preserving `4+2+3R RemoteAux` (`--remote-aux`) and legacy `1+4 pp_hybrid` 100% intact.
-- **Verification Gates & Live Pure-Stock Benchmarks (`ECC DBE = 0`, Zero Env Overrides, Best-of-3)**:
-  - **Gates**: `ptxas` audit **`0` new violations** (`0 B` spill, `<= 128` regs); `vx gpu-kcheck --synthetic --device 0` **`0` failure(s)**; `17/17` Linux `CTest` PASS (including `PASS 76A–76D`); Windows MSVC 19.44 `/W4 /WX` clean (`0` warnings, `0` errors).
-  - **Single-Node `Nano-95B 4.2bpw` Parity (`epyc-server`, `100%` All-VRAM)**: Pure `PP-4` (`VX_M5_PP=pure`, `4K` **`2,916.7 tok/s`**, `--decode-check 8` `KL = 1.76e-6`); Hybrid `6× [TP2|NV4]` (`VX_M5_PP=1`, `4K` **`3,685.8 tok/s`**, `--decode-check 8` `KL = 5.06e-5`).
-  - **2-Server `9× V100` `Flash-422B VTQ-NM` (`--pp-peer`, Zero Env Overrides, Auto `L0-13 / L14-33 || L34-43 / L44-51`, `100.0%` All-VRAM at `--ctx 32768 --slots 2`)**:
-    - **Pure Prefill (`4K / 16K / 32K`)**: **`2,872.1`** (`+9.8%` vs `RemoteAux 2,615.5`) / **`3,768.9`** (**`+45.5%`** vs `2,590.1`) / **`3,892.7 tok/s`** (**`+54.1%`** vs `2,525.3`; `cuts=14,34,43` `3,895.4 tok/s`), `next=2599 / 10188 / 3339` exact, `--decode-check 8` **PASS** (`KL = 5.491e-05`, `0` failures).
-    - **Multi-Slot `RAW` Decode (`mtp=off`, `--ctx 4096 --slots 8 --reps 4 --max-tokens 128`)**: `structured_c16` `C=1` **`44.93`** / `C=4` **`91.82 / 99.90`** / `C=8` **`136.41 / 157.75 tok/s`**; `code_c16` `C=1` **`44.49`** / `C=4` **`88.35 / 98.45`** / `C=8` **`126.70 / 153.04 tok/s`**.
-
-### Mistral 5 Silicon-Floor Campaign (Waves 1A–3B) — `7,313 tok/s` `Nano-95B` Prefill, `1,353 tok/s` `C=16` 1-Graph & `2,615 tok/s` `Flash-422B` Prefill
-
-- **Prefill Floor (Waves 1A–1C & 3B) — Batched Ragged `StridedBatched` cuBLAS MoE, Sequence-Parallel MoE & Single-RPC RemoteAux**
-  - **Files**: `src/mistral5/{mistral5_vtq.cuh,mistral5_kernels.{cuh,cu},mistral5_engine_{moe,decode,load,collectives}.cu,mistral5_remote_aux.cu,mistral5_remote_aux_proto.cpp}`.
-  - **Sorted-Bucket & Ragged Banded `StridedBatched` cuBLAS MoE**: Added `launch_m5_moe_vtq_cublas_batched_up_down_f16` with per-expert ragged `M5VtqBatchDesc8::ff[8]` zero-pad support across both Quadpair and `VTQ_NM` (`min_nc=8`, mixed `vtype_up != vtype_dn` enabled), wired into single-server resident prefill, `epyc-server` `exec_vtq_batch` (`4 NVLink + 2 PCIeAux`), and `epyc2` `m5-aux-worker`.
-  - **Sequence-Parallel MoE & Single-RPC RemoteAux Default**: Enabled Sequence-Parallel MoE Reduce-Scatter + `R/4` `routed_norm`/`routed_up` (`sp_pf`) across `ep_aux` and `RemoteAux` paths; switched `VX_M5_PREFILL_2SLICE` default to `OFF` (opt-in `=1`) so 2-server `RemoteAux` sends one full-chunk RoCEv2 RPC during Mixer lookahead, halving remote VTQ weight streaming. Replaced proportional-VRAM worker sharding in `plan_m5_worker_gpu_partition` with HBM-bandwidth-balanced water-filling.
-- **Decode, MTP & `C=16` 1-Graph Batching Floor (Waves 2 & 2b)**
-  - **Files**: `src/mistral5/{mistral5_kernels.{cuh,cu},mistral5_wave6_helpers.h,mistral5_collective_plan.h,mistral5_spec_plan.h,mistral5_engine_impl.cuh,mistral5_engine.{h,cu},mistral5_engine_{load,spec}.cu}`, `src/serve/mistral5_backend.cpp`, `tests/{plan_fixture,wave1b_policy_fixture,serve_protocol_fixture}.cpp`.
-  - **Volta `HMMA.884` LM-Head & Multi-Tile `Q8S HMMA` (`R <= 32`)**: Added zero-spill `m5_lm_head_hmma_argmax_stage1_kernel<IS_Q4S, N_TILES, HAS_MASK, COMPUTE_ZSUM>` (`N_TILES ∈ {1,2,4}`, single weight pass, FP16 magic-nibble Q4S unpack, CTA grammar fast-skip; `lm` `-43%` at `C=4`) and extended `m5_gemm_q8s_hmma_kernel` + `launch_m5_linear_split4` + fused LL16/LL8-BF16 RowBar to `R <= 32` (`gdp_p` `-45%` at `C=4`, 100% CUDA-Graph safe).
-  - **Flat-Row 32-Slot Verify Pool (`C=16` 1-Graph All-VRAM)**: Converted verify snapshot buffers (`conv_ver_pool`, `qkv_ver_pool`, `S_ver_pool`) and `m5_gdp_conv_commit_all_kernel` from fixed `ci * max_chain_len + t` to compact flat rows (`-176 MB/GPU` = `-704 MB` on `4× V100`), fitting `--slots 16` into `100.0%` All-VRAM with a single 32-row fused CUDA Graph (`kLl8MaxRows = 32`, `B <= 16`).
-- **Verification Gates & Live Pure-Stock Benchmarks (`ECC DBE = 0`, Zero Env Overrides, Best-of-3)**:
-  - **Gates**: `ptxas` audit **`575` symbols, `0` new violations** (`0 B` spill, `<= 128` regs); `vx gpu-kcheck --synthetic` **`0` failure(s)**; `17/17` Linux `CTest` PASS; Windows MSVC 19.44 `/W4 /WX` clean (`0` warnings, `0` errors).
-  - **`Nano-95B 4.2bpw` (`4× V100-16GB NVLink 2.0`, `100%` All-VRAM, Lossless)**: Pure prefill `4K/16K/32K` **`6,464.4 / 6,425.0 / 6,303.1`** (`chunk=2048`, `+27.5%..+42.9%`) and **`7,313.7 / 6,615.8 / 6,837.0 tok/s`** (`chunk=4096`, `+44.3%..+55.0%`, `--decode-check 8` `KL=1.56e-6`); `C=1` `T=0.0` `EN Struct` **`417.94`** (`+62.6%`), `KO Struct` **`403.94`** (`+59.5%`), `KO Code` **`259.91`**; `C=16` 1-Graph **`1,162.05 / 1,353.09`** (`structured_c16`), **`882.06 / 996.91`** (`code_c16`), **`1,026.96 / 1,125.91 tok/s`** (`prose_c16`).
-  - **`Nano-95B 4.2bpw` (`6× V100-16GB Hybrid 4+2`, `100%` All-VRAM, Lossless)**: Pure prefill `4K/16K/32K` **`5,850.7 / 5,505.6 / 5,315.9`** (`chunk=2048`) / **`5,950.9 / 5,653.9 / 5,331.0 tok/s`** (`chunk=4096`); `C=1` `T=0.0` `EN Struct` **`428.74`**, `KO Struct` **`413.86`**, `KO Code` **`264.31`**; `C=16` 1-Graph **`1,148.60 / 1,350.41`** (`structured`), **`922.90 / 1,033.20`** (`code`), **`1,024.14 / 1,139.01 tok/s`** (`prose`).
-  - **`Flash-422B VTQ-NM` (`9× V100` `4+2+3R`, `100%` 2-Server All-VRAM, Lossless)**: Pure prefill (`chunk=2048`) **`2,615.5` / `2,590.1` / `2,525.3 tok/s`** (`+18.9% / +22.8% / +26.1%`, `--decode-check 8` `KL=4.98e-5`); `C=1` 10-domain avg **`147.69 tok/s`** (`T=0.0`, `EN Struct 220.39`, `KO Guided 196.71`) and **`138.29 tok/s`** (`T=0.7`, all 10 domains); `C=8` **`298.28 / 318.97`** (`structured`), **`245.90 / 262.57`** (`code`), **`285.03 / 294.83 tok/s`** (`prose`).
-
-### Volta `sm_70` Hyper-Absorption (Waves 1–2), OOM Fault Recovery & Topology Advisor
-
-- **Volta `sm_70` Decode/Prefill Hyper-Absorption & Core Hardening**
-  - **Files**: `src/gpu/*`, `src/prefill/*`, `src/spec/*`, `src/serve/gpu_backend.cpp`, `src/core/env_registry.h`, `docs/CLI_AND_ENV.md`.
-  - **Collectives & Context Parallelism**: Added symmetric `6×FP16+seq` `LL16` (`VX_TP_LL16_F16=1`), adaptive MoE `W2` direct-accumulate (`VX_TP_W2_ACCUM=auto`), opt-in `EpDirectPushLL16` (`VX_TP_DIRECT_PUSH=0`), PTX-formal scalar `u64` `LL8`, and topology-adaptive Decode Context Parallelism (`VX_DECODE_DCP=auto`) across fast P2P/NVLink `world ∈ {2,3,4}`.
-  - **Adaptive Speculation, 2D KV Block Table & Vocab Discovery**: Enabled adaptive per-slot `DFlash2` draft window (`VX_ADAPTIVE_DRAFT_K=1`), micro-cohort batch partitioning (`VX_BATCH_COHORT_K=1`), 2D `[max_req][max_pages]` KV block table collapse (`VX_KV_BT_2D=1`), and 3-tier draft-vocab discovery (`draft_dir → model_dir → assets/`).
-  - **Opt-In Wave 2 Prefill Accelerators**: Added `VX_PF_FA2_SPARSE`, `VX_PF_MOE_ZEROSYNC`, and `VX_PF_GDN_WY2_CH64` (default `0` on `sm_70` to preserve peak pure prefill; disabled in `exact`/`reproducible`).
-  - **OOM Fault Isolation & Eager Fallback**: Prevented recoverable CUDA OOM during serving from permanently latching `backend_faulted_` and added eager-execution fallback when `DFlash2` CUDA Graph capture hits OOM (`e5db12a`).
-  - **Public Env Registry & `vx plan` Topology Advisor**: Expanded `vx::kPublicEnvVars` to **141** public `VX_*` variables (100% cross-checked against `docs/CLI_AND_ENV.md`) and integrated the topology-aware parallelism advisor (`#51`: PCIe width/gen, NUMA `NODE` vs `SYS`, NVLink, TP-EP VRAM fit).
-
-### Mistral 5 Flash (`NemoChonk-Flash-422B-A24B-Preview`) Waves 1A–6C-2.3 — Neuron-Major `VTQ_NM` + `NM_QP`, RoCEv2 RDMA & `146.59 tok/s` Lossless Decode
-
-- **Neuron-Major `VTQ_NM` + Zero-Spill `NM_QP` Kernels & Hot/Cold Batched `NM_HMMA` Prefill**
-  - **Files**: `src/mistral5/{mistral5_vtq.cuh,mistral5_kernels.{cuh,cu},mistral5_engine_{impl.cuh,load.cu,moe.cu,decode.cu,prefill.cu,spec.cu},mistral5_remote_aux.{h,cu},mistral5_wave6_helpers.h}`, `tools/repack_m5_vtq_nm.py`.
-  - **Neuron-Major `VTQ_NM` & `0 B` Extra-VRAM `NM_QP` Swizzle**: Added ReLU² `~50%` zero-skip Neuron-Major `W_dn` with WHT-domain accumulation and offline MXFP4/VTQ repacker (`tools/repack_m5_vtq_nm.py`). Load-time in-place `NM_QP` SoA-per-row swizzle requires `0 B` additional VRAM.
-  - **Zero-Spill Volta `sm_70` Kernels**: `ptxas` verified `49/49` kernels with `0 B` local spill (`MAX_REGS=80`, `MEMBAR_SYS=0`). Wave 6C-2.2/6C-2.3 added `device_counted` `ks` scaling (`gy <= 16`, `ks = 56` for `ff = 7168`) for CUDA-Graphed sparse decode and LPT-sorted hot/cold split batched `NM_HMMA` prefill (`s3_vtq_hot` launched first at `ks = 10..16`), plus Volta `HMMA.884` `Q8S` GEMM, 1-Graph `T=0` MTP Fast Path A2, adaptive MTP depth `3..6`, and suffix speculation.
-  - **2-Server RoCEv2 RDMA & 3-Tier Rebalancing**: Added zero-copy Linux RoCEv2 `ibverbs` RDMA upgrade with 3-state reconnect (`VX_M5_RDMA=1`), NVLink-first RemoteAux rebalancing (`VX_M5_RA_BALANCE=1`), 52-layer segmented CUDA Graphs (`VX_M5_SEG_GRAPHS=1`), deferred microsecond profiler (`VX_M5_PROFILE=0`), strict-IOMMU worker P2P guard + Zero-P2P GPU FP16 D2H, and `VX_M5_VTQ_CUBLAS_MIN_NC=48`.
-  - **Live Pure-Stock `9× Tesla V100` Verification (`4+2+3R`, `100.0%` 2-Server All-VRAM `132.90 GB`, `VTQ-NM-mixed-160g`, `RoCEv2 RDMA`, `ECC DBE = 0`, OOB env=0)**:
-    - **Pure Prefill (`vx-prefill --bench 4`, Best-of-3 excl. warmup)**: **`2,200.1 tok/s`** (`4K`, `2.25×` vs initial `978.8`, `next=2599` `4/4` exact) / **`2,109.5 tok/s`** (`16K`, `next=10188` `4/4` exact) / **`2,002.4 tok/s`** (`32K`, `next=3339` `4/4` exact); `4K --decode-check 8` **PASS** (`argmax=2599`, `KL = 1.219e-04`, `0` failures).
-    - **17-Domain Lossless Decode (`vx serve --no-relax --no-think --no-reuse`, `256t`, Best-of-3, `17/17 OK`, `0` errors)**:
-      - `T = 0.0` (10-domain avg **`146.59 tok/s`**, `1.72×` vs initial `85.07`): `EN Struct` **`216.14`** (`E[τ]=6.35`), `KO Guided JSON` **`192.94`** (`4.47`), `KO Struct` **`174.34`** (`4.49`), `EN Guided JSON` **`170.99`** (`3.96`), `KO Code` **`150.38`** (`3.61`), `EN Code` **`125.61`** (`2.86`), `KO Free JSON` **`118.95`** (`2.69`), `EN Free JSON` **`116.29`** (`2.53`), `KO Prose` **`103.42`** (`2.30`), `EN Prose` **`96.81`** (`2.13`).
-      - `T = 0.7` (`seed=42`, 7-domain avg **`139.60 tok/s`**; grand 17-domain avg **`143.71 tok/s`**, `+3.6%` over Row-Major Wave 6C-1 `138.66 tok/s`, beating Wave 6C-1 across all 3 MoE tiers and total step latency at both `R=4.0` and `R=6.0–6.1`): `EN Struct` **`214.91`** (`6.51`), `EN Guided JSON` **`164.93`** (`4.34`), `KO Code` **`139.78`** (`3.51`), `EN Code` **`126.77`** (`2.97`), `EN Free JSON` **`112.60`** (`2.60`), `KO Prose` **`111.26`** (`2.49`), `EN Prose` **`106.95`** (`2.48`).
-
-### DeepSeek-V4.1 (`deepseek_v41`) Waves 6A–6C.2 — 2-Node RoCEv2 PP All-VRAM, Stage CUDA Graphs & `3,894.7 tok/s` `32K` Prefill
-
-- **2-Node RoCEv2 Pipeline-Parallel Worker (`vx ds41-pp-worker`, `--pp-peer`) & Extreme Squeeze**
-  - **Files**: `src/ds41/{ds41_engine.{h,cu},ds41_expert_pool.{h,cu},ds41_pp.{h,cu},ds41_remote_aux.{h,cu},ds41_kernels.cu,ds41_plan.h}`, `src/cli/vx_main.cpp`.
-  - **All-VRAM 2-Node PP & Kernels**: Added `vx ds41-pp-worker` + `--pp-peer` (`VXDS_FORCE_PP=1`) placing `L00–L23` on the primary `6× V100` node and `L24–L39` + `DSpark` on the remote `3× V100` node (`15,360 / 15,360 = 100%` All-VRAM, `0%` CPU offload), persistent unified VTQ MoE, 3-GPU sharded FP16 `lm_head`, native `Q8P` + strided-batched `wo_a`, `MB=512` micro-batch pipelined prefill, strict-IOMMU P2P guards, `worker_graph=100%` stage CUDA Graphs, and L11 cuBLAS lazy-cubin OOM / stage-graph VRAM floor fixes (`5c07e38`).
-  - **Live Pure-Stock `9× Tesla V100` Verification (`VXDS_FORCE_PP=1`, `100%` All-VRAM, `--mode lossless`, `ECC DBE = 0`)**:
-    - **Pure Prefill (`vx-prefill --mode lossless --bench 3`, 100% exact `next` `11490 / 40790 / 31783`)**: **`2,204.8 tok/s`** (`4K`, `2.16×` vs Wave G.2 `1,021.9`) / **`3,465.7 tok/s`** (`16K`, `2.55×` vs `1,360.0`) / **`3,894.7 tok/s`** (`32K`, **`2.75×`** vs `1,415.7` — all-time `9× V100` record).
-    - **17-Domain Lossless Decode (`vx serve --mode lossless --no-think --no-reuse`, `256t`, Best-of-3, `17/17 PASS`, `0` errors)**:
-      - `T = 0.0` (10-domain avg **`123.83 tok/s`**): `KO Free JSON` **`143.61`**, `KO Guided JSON` **`139.41`**, `KO Struct` **`139.25`**, `EN Code` **`138.73`**, `EN Struct` **`135.75`**, `KO Code` **`135.53`**, `EN Free JSON` **`122.80`**, `EN Guided JSON` **`122.31`**, `KO Prose` **`82.33`**, `EN Prose` **`78.57`**.
-      - `T = 0.7` (`seed=42`, 7-domain avg **`105.41 tok/s`**): `EN Code` **`122.99`**, `KO Code` **`122.28`**, `EN Guided JSON` **`116.71`**, `EN Struct` **`115.54`**, `EN Free JSON` **`108.90`**, `EN Prose` **`76.66`**, `KO Prose` **`74.82`**.
-      - *Note*: For pure decode throughput on `9× V100`, `4+2+3R` RemoteAux (`72.4%` VRAM) remains faster (`143.83 tok/s` `T=0.0` avg), whereas 2-Node RoCEv2 PP (`VXDS_FORCE_PP=1`) achieves `100%` All-VRAM (`0%` CPU offload) and **`2.75×`** higher `32K` pure prefill (`3,894.7 tok/s`).
-
-### 한국어 요약 (Mistral 5 실리콘 하한 캠페인 Wave 1A–3B · Volta `sm_70` 하이퍼 흡수 Wave 1–2 · Mistral 5 Flash 422B `VTQ_NM` Wave 6C-2.3 · DeepSeek-V4.1 2-노드 RoCEv2 PP Wave 6C.2)
-
-- **Mistral 5 실리콘 하한 캠페인 (Wave 1A–3B) — `Nano-95B` 프리필 `7,313 tok/s` · `C=16` 1-Graph `1,353 tok/s` · `Flash-422B` 프리필 `2,615 tok/s`**
-  - **프리필 하한 (Wave 1A–1C · 3B)**: 혼합 양자화(`vtype_up != vtype_dn`) 및 ragged `ff_e` 밴드 패딩(`M5VtqBatchDesc8::ff[8]`)을 지원하는 `StridedBatched` cuBLAS MoE(`min_nc=8`)를 단일 서버 상주 경로, `epyc-server` `exec_vtq_batch`(6 GPU), `epyc2` `m5-aux-worker` 전역에 이식했습니다. `ep_aux`/`RemoteAux` 경로에 Sequence-Parallel MoE Reduce-Scatter + `R/4` `routed_norm`/`routed_up`을 활성화하고, `VX_M5_PREFILL_2SLICE` 기본값을 `OFF`(선택형 `=1`)로 전환해 단일 풀-청크 RoCEv2 RPC로 원격 가중치 중복 읽기를 절반으로 줄였으며, `plan_m5_worker_gpu_partition`을 HBM 대역폭 균형 워터필링으로 개선했습니다.
-  - **디코드 · MTP · `C=16` 1-Graph 배칭 (Wave 2 · 2b)**: 제로스필 Volta `HMMA.884` LM-Head(`N_TILES ∈ {1,2,4}`, 단일 가중치 패스, FP16 매직 니블 Q4S 언팩, CTA 문법 고속 스킵; `C=4` `lm` `-43%`) 및 다중 타일 `Q8S HMMA` / `split4` / 융합 LL16·LL8-BF16 RowBar `R <= 32` 확장(`C=4` `gdp_p` `-45%`)을 구현했습니다. 검증 스냅샷 풀(`conv/qkv/S_ver_pool`)을 평탄 행 32-슬롯 풀(`-176 MB/GPU`, `4×` 기준 `-704 MB`)로 압축해 `--slots 16`에서도 `100%` All-VRAM 단일 32-행 융합 CUDA Graph(`kLl8MaxRows=32`, `B<=16`)로 동작합니다.
-  - **검증 게이트 & 순정 실측 (`ECC DBE = 0`, 환경변수 0개, Best-of-3)**: `ptxas` 감사 `575` 심볼 신규 위반 `0`건(`0 B` 스필), `vx gpu-kcheck --synthetic` 실패 `0`건, Linux `CTest` `17/17` PASS, Windows MSVC 19.44 `/W4 /WX` 경고/오류 `0`건.
-    - **`Nano-95B 4.2bpw` (`4× V100` NVLink, 무손실)**: 순수 프리필 `4K/16K/32K` **`6,464.4 / 6,425.0 / 6,303.1`** (`chunk=2048`) · **`7,313.7 / 6,615.8 / 6,837.0 tok/s`** (`chunk=4096`, `+55.0%`), `C=1` `T=0.0` `EN Struct` **`417.94`** (`+62.6%`) / `KO Struct` **`403.94`** / `KO Code` **`259.91`**, `C=16` 1-Graph `structured` **`1,162.05 / 1,353.09`**, `code` **`882.06 / 996.91`**, `prose` **`1,026.96 / 1,125.91 tok/s`**.
-    - **`Nano-95B 4.2bpw` (`6× V100` `4+2`, 무손실)**: 순수 프리필 `4K/16K/32K` **`5,850.7 / 5,505.6 / 5,315.9`** (`chunk=2048`) · **`5,950.9 / 5,653.9 / 5,331.0 tok/s`** (`chunk=4096`), `C=1` `T=0.0` `EN Struct` **`428.74`** / `KO Struct` **`413.86`** / `KO Code` **`264.31`**, `C=16` `structured` **`1,148.60 / 1,350.41`**, `code` **`922.90 / 1,033.20`**, `prose` **`1,024.14 / 1,139.01 tok/s`**.
-    - **`Flash-422B VTQ-NM` (`9× V100` `4+2+3R`, 100% 2-서버 All-VRAM, 무손실)**: 순수 프리필(`chunk=2048`) **`2,615.5` / `2,590.1` / `2,525.3 tok/s`** (`+18.9% / +22.8% / +26.1%`, `--decode-check 8` `KL=4.98e-5`), `C=1` 10도메인 평균 `T=0.0` **`147.69`** (`EN Struct 220.39`, `KO Guided 196.71`) · `T=0.7` 전 10도메인 평균 **`138.29 tok/s`**, `C=8` `structured` **`298.28 / 318.97`**, `code` **`245.90 / 262.57`**, `prose` **`285.03 / 294.83 tok/s`**.
-
-- **Volta `sm_70` 하이퍼 흡수(Wave 1–2), CUDA OOM 장애 격리 및 토폴로지 어드바이저 통합**
-  - **집합 통신 · 컨텍스트 병렬화**: 대칭 `6×FP16+seq` `LL16`(`VX_TP_LL16_F16=1`), 적응형 MoE `W2` 직접 누적(`VX_TP_W2_ACCUM=auto`), 선택형 `EpDirectPushLL16`(`VX_TP_DIRECT_PUSH=0`), PTX 정식 스칼라 `u64` `LL8`, 고속 P2P/NVLink `world ∈ {2,3,4}`용 토폴로지 적응형 디코드 컨텍스트 병렬화(`VX_DECODE_DCP=auto`)를 추가했습니다.
-  - **적응형 투기 · 2D KV 블록 테이블 · 3계층 어휘 탐색**: 슬롯별 가변 `DFlash2` 드래프트 창(`VX_ADAPTIVE_DRAFT_K=1`), 이질 배치 마이크로-코호트 분할(`VX_BATCH_COHORT_K=1`), 2D `[max_req][max_pages]` KV 블록 테이블 축약(`VX_KV_BT_2D=1`), 3계층 드래프트 어휘 탐색(`draft_dir → model_dir → assets/`)을 적용했습니다.
-  - **선택형 Wave 2 프리필 가속기**: `VX_PF_FA2_SPARSE`, `VX_PF_MOE_ZEROSYNC`, `VX_PF_GDN_WY2_CH64`(기본 `0`, `exact`/`reproducible` 자동 OFF)를 추가했습니다.
-  - **OOM 장애 격리 & 공개 환경변수 141종**: 서빙 중 일시적 CUDA OOM이 `backend_faulted_`를 영구 래치하지 않도록 수정하고 `DFlash2` 그래프 캡처 OOM 시 eager 실행 폴백을 추가했습니다(`e5db12a`). `vx::kPublicEnvVars`를 **141종**으로 확장하고 `vx plan` 토폴로지 어드바이저(`#51`)를 병합했습니다.
-- **Mistral 5 Flash (`NemoChonk-Flash-422B`) Wave 1A–6C-2.3 — Neuron-Major `VTQ_NM` + 제로스필 `NM_QP` · RoCEv2 RDMA · 순정 `146.59 tok/s`**
-  - **커널 · 리패커**: ReLU² `~50%` 제로-스킵 Neuron-Major `W_dn`, WHT 도메인 누적, `0 B` 추가 VRAM 로드 시점 `NM_QP` SoA 스위즐, 오프라인 리패커(`tools/repack_m5_vtq_nm.py`)를 구현했습니다. `ptxas` 전수 감사 **`49/49` 커널 `0 B` 스필**(`MAX_REGS=80`, `MEMBAR_SYS=0`)을 달성했습니다.
-  - **디코드 · 프리필 · 2-서버 RDMA**: CUDA Graph `device_counted` `ks` 스케일링(`gy<=16`, `ks=56`), 핫/콜드 분리 배치 `NM_HMMA` 프리필(`s3_vtq_hot` `ks=10..16` 선행 런치), Volta `HMMA.884` `Q8S` GEMM, 1-Graph `T=0` MTP Fast Path A2, 가변 깊이 `3..6` + 서픽스 투기, 3-상태 RoCEv2 RDMA(`VX_M5_RDMA=1`), NVLink 우선 리밸런싱(`VX_M5_RA_BALANCE=1`), 52층 세그먼트 CUDA Graph(`VX_M5_SEG_GRAPHS=1`), 지연 프로파일러(`VX_M5_PROFILE`), 엄격-IOMMU 워커 P2P 가드를 통합했습니다.
-  - **순정 `9× Tesla V100` 최종 실측 (`4+2+3R`, `100.0%` 2-서버 All-VRAM `132.90 GB`, `VTQ-NM-mixed-160g`, `RoCEv2 RDMA`, `ECC DBE = 0`, 환경변수 0개)**:
-    - **순수 프리필(`vx-prefill --bench 4`, Best-of-3)**: **`2,200.1 tok/s`** (`4K`, 초기 `978.8` 대비 `2.25×`, `next=2599` `4/4` 일치) / **`2,109.5 tok/s`** (`16K`, `next=10188` `4/4` 일치) / **`2,002.4 tok/s`** (`32K`, `next=3339` `4/4` 일치), `4K --decode-check 8` **PASS** (`argmax=2599`, `KL = 1.219e-04`, 실패 `0`건).
-    - **17개 도메인 무손실 디코드(`vx serve --no-relax --no-think --no-reuse`, `256t`, Best-of-3, `17/17 OK`, 오류 `0`건)**:
-      - `T = 0.0` (10도메인 평균 **`146.59 tok/s`**, 초기 `85.07` 대비 `1.72×`): `EN Struct` **`216.14`** (`E[τ]=6.35`), `KO Guided JSON` **`192.94`** (`4.47`), `KO Struct` **`174.34`** (`4.49`), `EN Guided JSON` **`170.99`** (`3.96`), `KO Code` **`150.38`** (`3.61`), `EN Code` **`125.61`** (`2.86`), `KO Free JSON` **`118.95`** (`2.69`), `EN Free JSON` **`116.29`** (`2.53`), `KO Prose` **`103.42`** (`2.30`), `EN Prose` **`96.81`** (`2.13`).
-      - `T = 0.7` (`seed=42`, 7도메인 평균 **`139.60 tok/s`**, 17도메인 총평균 **`143.71 tok/s`** — Row-Major Wave 6C-1 `138.66` 대비 `+3.6%`, `R=4.0`·`R=6.0–6.1` 전 3개 MoE 티어 및 총 스텝 시간 우세): `EN Struct` **`214.91`** (`6.51`), `EN Guided JSON` **`164.93`** (`4.34`), `KO Code` **`139.78`** (`3.51`), `EN Code` **`126.77`** (`2.97`), `EN Free JSON` **`112.60`** (`2.60`), `KO Prose` **`111.26`** (`2.49`), `EN Prose` **`106.95`** (`2.48`).
-- **DeepSeek-V4.1 (`deepseek_v41`) Wave 6A–6C.2 — 2-노드 RoCEv2 PP All-VRAM · 스테이지 CUDA Graph · `32K` 프리필 `3,894.7 tok/s`**
-  - **2-노드 PP 워커 & 커널**: `vx ds41-pp-worker` + `--pp-peer`(`VXDS_FORCE_PP=1`)로 주 노드(`6× V100`, `L00–L23`)와 원격 노드(`3× V100`, `L24–L39`+`DSpark`)에 **`15,360/15,360 = 100%` All-VRAM**(CPU 오프로드 `0%`)을 달성했습니다. 통합 영속 VTQ MoE, 3-GPU 분할 FP16 `lm_head`, 네이티브 `Q8P` + strided-batched `wo_a`, `MB=512` 마이크로배치 프리필, 엄격-IOMMU P2P 가드, `worker_graph=100%` 스테이지 CUDA Graph, L11 cuBLAS 지연 cubin OOM 및 스테이지 그래프 VRAM 하한 수정(`5c07e38`)을 적용했습니다.
-  - **순정 `9× Tesla V100` 최종 실측 (`VXDS_FORCE_PP=1`, `100%` All-VRAM, `--mode lossless`, `ECC DBE = 0`)**:
-    - **순수 프리필(`vx-prefill --mode lossless --bench 3`, `next` `11490 / 40790 / 31783` 100% 일치)**: **`2,204.8 tok/s`** (`4K`, Wave G.2 `1,021.9` 대비 `2.16×`) / **`3,465.7 tok/s`** (`16K`, `2.55×`) / **`3,894.7 tok/s`** (`32K`, **`2.75×`** — `9× V100` 역대 최고 기록).
-    - **17개 도메인 무손실 디코드(`vx serve --mode lossless --no-think --no-reuse`, `256t`, Best-of-3, `17/17 PASS`, 오류 `0`건)**:
-      - `T = 0.0` (10도메인 평균 **`123.83 tok/s`**): `KO Free JSON` **`143.61`**, `KO Guided JSON` **`139.41`**, `KO Struct` **`139.25`**, `EN Code` **`138.73`**, `EN Struct` **`135.75`**, `KO Code` **`135.53`**, `EN Free JSON` **`122.80`**, `EN Guided JSON` **`122.31`**, `KO Prose` **`82.33`**, `EN Prose` **`78.57`**.
-      - `T = 0.7` (`seed=42`, 7도메인 평균 **`105.41 tok/s`**): `EN Code` **`122.99`**, `KO Code` **`122.28`**, `EN Guided JSON` **`116.71`**, `EN Struct` **`115.54`**, `EN Free JSON` **`108.90`**, `EN Prose` **`76.66`**, `KO Prose` **`74.82`**.
-      - *비고*: `9× V100`에서 순수 디코드 처리량은 `4+2+3R` RemoteAux(`72.4%` VRAM, `T=0.0` 평균 `143.83 tok/s`)가 더 높고, 2-노드 RoCEv2 PP(`VXDS_FORCE_PP=1`)는 `100%` All-VRAM(CPU 오프로드 `0%`)과 **`2.75×`** 빠른 `32K` 순수 프리필(`3,894.7 tok/s`)을 제공합니다.
-
-### DeepSeek-V4.1 (`deepseek_v41`) Volta `sm_70` Engine — Multi-Tier VTQ (`Opt265`), RoCEv2 RDMA RemoteAux, TreeSpark & Wave F/G/G.2
-
-- **Dedicated `deepseek_v41` Volta `sm_70` Engine & Unified Serving Backend**
-  - **Files**: `src/ds41/*`, `src/serve/{ds41_backend.{h,cpp},cli.{h,cpp},gpu_backend.cpp}`, `src/cli/{vx_main.cpp,vx_pf_cmd.cpp}`, `assets/deepseek_v41_*.bin`.
-  - **Checkpoints & Formats**: Multi-Tier VTQ GGUF v3 (`VTQ_T2..T5`, mixed-tier `Opt265` active `3.156 bpw`), 0-conversion Raw HF Safetensors (`FP4_E2M1_X2` + `FP8_E4M3` + `BF16`), and `.vxds`.
-  - **Multi-GPU & RDMA Topologies (`1×–9×` Tesla V100)**: `NVLink 2.0 TP+EP-4` + `Local PCIe EP-Aux` + `40GbE/RoCEv2 RDMA RemoteAux` protocol v2.
-  - **RemoteAux Enforcement**: Authoritative primary precision and W2-Q8 enforcement via `vx ds41-aux-worker`.
-  - **Speculative Decoding & Caching**: `DSpark-3L` + `TreeSpark` lossless speculative decoding, `Engram` pinned RAM sidecar, and `S3-FIFO` dynamic expert cache.
-  - **CLI & Serving Integration**: `vx inspect`, `vx plan` (`--cards`/`--ram`/`--ctx`/`--slots` VRAM & RAM residency planner), `vx serve`, `vx chat`, `vx bench`, and `vx-prefill`.
-
-- **Wave F/G/G.2 Extreme Prefill & `6×`/`9×` Decode Optimizations**
-  - **Files**: `src/ds41/{ds41_engine.{h,cu},ds41_expert_pool.{h,cu},ds41_cpu_moe.{h,cpp},ds41_remote_aux.{h,cu}}`.
-  - **Decode Cold-Expert & Mixed-Tier CPU Execution**:
-    - Disabled PCIe H2D decode cold-expert stealing (`VXDS_DECODE_GPU_COLD=0` default; opt-in via `VXDS_DECODE_GPU_COLD=1`).
-    - Lowered balanced waterfill auto-threshold (`0.85 → 0.65`) and added RAM-aware auto `Vtq2Fast40` + `Vtq3Fast` NUMA striping.
-    - Added **single-dispatch mixed-tier VTQ CPU execution** (`run_cold_experts_mixed_vtq_cpu_avx2`): unifies `VTQ_T2` + `VTQ_T3` cold experts into one 64-thread pass/layer (0-ULP bit-exact).
-  - **`6× V100-16GB` Decode (`4+2`, `Opt265`, `32.1%` VRAM, `--mode lossless --no-think --no-reuse`, Best-of-3)**:
-    - 10-domain bilingual avg **`101.51 tok/s`** (`T=0.0`, **`+46.7%`** vs Wave F `69.20 tok/s`, **`2.71×`** vs Wave E `37.47 tok/s`) and **`96.62 tok/s`** (`T=0.7`, peak `129.76 tok/s`).
-    - Per-domain (`T=0.0`): `KO Struct` **`137.04`**, `EN Struct` **`132.42`**, `KO JSON Guided` **`110.29`**, `EN Code` **`108.93`**, `EN Prose` **`71.05 tok/s`**.
-  - **`9× V100` Decode (`4+2+3R`, `Opt265`, `72.4%` VRAM / `97.2%` hits, `--mode lossless --no-think --no-reuse`, Best-of-3)**:
-    - 10-domain bilingual avg **`143.83 tok/s`** (`T=0.0`) and **`140.41 tok/s`** (`T=0.7`, peak `168.95 tok/s`), cutting `cpu_cold` per decode step by `-30.8%` (`9.52 → 6.59 ms`).
-    - Per-domain (`T=0.0`): `EN Code` **`173.41`**, `EN Struct` **`170.35`**, `KO Struct` **`170.12`**, `KO Code` **`162.08`**, `KO JSON Free` **`158.42`**, `EN Prose` **`97.33 tok/s`**.
-  - **Super-Chunk `M=2048` Prefill (`VXDS_PF_SUPER_CHUNK=2048` Default)**:
-    - Added unified `NVLink4` + `LocalAux2` + `RemoteAux3` VRAM headroom reserves and `super_warmed_m_` warm-VRAM gating (zero Call 2+ fallback or OOM across 32K).
-    - Added persistent pinned host staging buffers, background `EngramPrefetchPool` prefetch (overlapping `L01`/`L14` Engram with `L00..L13`), and overlapped Phase-1 `x` D2H.
-    - Added parallel per-rank `LocalAux` P2P (`aux[0]↔rank 0`, `aux[1]↔rank 1`) overlapped with CPU/RemoteAux, calibrated `dyn_cpu_nt` (`nt <= 256`), and in-place `vec_add_f32_avx2_mt` on `epyc2`.
-  - **Pure Prefill Benchmarks (`vx-prefill --mode lossless --bench 3`, 100% exact `next` token parity `11490` / `40790` / `31783`)**:
-    - **`9× V100`**: **`1,021.9 tok/s`** (`4K`, `+39.0%`) / **`1,360.0 tok/s`** (`16K`, `+46.4%`) / **`1,415.7 tok/s`** (`32K`, `+47.6%`).
-    - **`6× V100-16GB`**: **`933.4 tok/s`** (`4K`, **`2.28×`** vs `408.7`) / **`1,240.3 tok/s`** (`16K`) / **`1,284.9 tok/s`** (`32K`).
-
-- **Host Regression Coverage (`tests/ds41_{cpu_moe,rdma}_fixture.cpp`, `tests/plan_fixture.cpp`, `CMakeLists.txt`)**
-  - Added `vx-ds41-cpu-moe-fixture` (0-ULP bit-exact single-dispatch mixed `VTQ_T2+VTQ_T3` and `vec_add_f32_avx2_mt` parity) and `vx-ds41-rdma-fixture`.
-  - Verified **`14/14` CTest PASS** across Linux Host Release, ASan+UBSan+LSan, Volta `sm_70` CUDA 12.9, and Windows MSVC `/W4 /WX` under `-DVX_WERROR=ON`.
-
-### 한국어 요약 (`DeepSeek-V4.1` Volta `sm_70` 엔진 · 멀티-티어 VTQ `Opt265` · RoCEv2 RDMA RemoteAux · Wave F/G/G.2 최적화)
-
-- **전용 `deepseek_v41` Volta `sm_70` 추론·서빙 엔진 통합**
-  - `NVLink TP+EP-4 + Local PCIe EP-Aux + 40GbE/RoCEv2 RDMA RemoteAux`(`vx ds41-aux-worker`)와 멀티-티어 `VTQ` GGUF v3(`Opt265` 활성 `3.156 bpw`)를 통합했습니다.
-  - 무변환 Raw Safetensors·`DSpark-3L`/`TreeSpark`·`S3-FIFO` 동적 캐시·`vx inspect`/`plan`/`serve`/`bench`/`vx-prefill` 통합을 별도 독립 브랜치로 정리했습니다.
-- **Wave F/G/G.2 극한 슈퍼청크 프리필(`M=2048`) 및 `6×`/`9×` 무손실 디코드 최적화**
-  - `VXDS_DECODE_GPU_COLD=0` 기본화, 균형 워터필 임계(`0.85 → 0.65`) 하향, RAM 여유 인지형 자동 `Vtq2Fast40`/`Vtq3Fast` NUMA 스트라이핑을 적용했습니다.
-  - **단일 디스패치 혼합 티어 VTQ(`VTQ_T2+VTQ_T3`) CPU 실행**으로 10개 도메인 한/영 무손실(`--mode lossless --no-think --no-reuse`, Best-of-3) 디코드 평균을 대폭 끌어올렸습니다.
-  - **`6× V100` 디코드**: **`101.51 tok/s`** (`T=0.0`, Wave F 대비 `+46.7%`, `KO Struct` `137.04` / `EN Prose` `71.05`) · **`96.62 tok/s`** (`T=0.7`).
-  - **`9× V100` 디코드**: **`143.83 tok/s`** (`T=0.0`, `EN Code` `173.41` / `EN Struct` `170.35` / `EN Prose` `97.33`, VRAM 적중률 `97.2%`) · **`140.41 tok/s`** (`T=0.7`).
-  - `SC=2048` 기본 활성화·웜 VRAM 게이트·영구 고정 호스트 버퍼·백그라운드 `Engram` 프리페치·병렬 `LocalAux` P2P 오버랩·비용균형 `dyn_cpu_nt`·`epyc2` 멀티스레드 인플레이스 AVX2 합산을 적용했습니다.
-  - **무손실 순수 프리필 (`next` 토큰 `11490 / 40790 / 31783` 전 구간 100% 일치)**:
-    - **`9× V100`**: **`1,021.9`** (`4K`, `+39.0%`) / **`1,360.0`** (`16K`, `+46.4%`) / **`1,415.7`** (`32K`, `+47.6%`) tok/s.
-    - **`6× V100`**: **`933.4`** (`4K`, `2.28×`) / **`1,240.3`** (`16K`) / **`1,284.9`** (`32K`) tok/s.
-
-### Mistral 5 Flash (`NemoChonk-Flash-422B-A24B-Preview`) Per-Expert Ragged `pad128` VTQ, 2-Server 40GbE RemoteAux & Mistral v15 `--no-think` Sync
-
-- **Per-Expert Ragged `pad128` MoE & Non-Uniform `expert_ff` Support**
-  - **Files**: `src/model/mistral5.cpp`, `src/serve/cli.cpp`, `src/mistral5/mistral5_engine_{impl.cuh,load.cu,moe.cu,decode.cu,spec.cu}`.
-  - **Kernels/CPU**: `src/mistral5/{mistral5_kernels.{cuh,cu},mistral5_vtq.cuh,mistral5_cpu_moe.{h,cpp}}`.
-  - Extended `bind_mistral5()` and the Mistral 5 Volta `sm_70` + AVX2/FMA CPU MoE pipeline for non-uniform per-layer `mistral5.expert_feed_forward_length` arrays.
-  - Added optional `blk.L.ffn_exp_ff` (`I32[E]`) ragged per-expert FFN widths, skipping completely pruned `ff_e == 0` experts with zero compute/VRAM.
-  - Supports `NemoChonk-Flash-422B` (`52` layers: `40` GDP + `12` MQA/DSA, `36` MoE + `4` Dense + `12` None, `H = 5632`, `D_lat = 1536`, `512` routed + `1` shared expert).
-  - Enables lossless dead-neuron pruning (`66.316B` zero-contribution params / `16.31%` removed, max error `3.55e-15`).
-  - Compresses `NemoChonk-Flash-422B` into a `135.96 GiB` (`3.281 bpw`) VTQ GGUF v3 core plus a `4.70 GiB` MTP sidecar.
-
-- **2-Server 40GbE RemoteAux Expert Co-Processor (`vx m5-aux-worker`)**
-  - **Files**: `src/mistral5/mistral5_remote_aux.{h,cu}`, `src/mistral5/mistral5_remote_aux_proto.cpp`, `src/cli/vx_main.cpp`, `src/core/env_registry.h`, `docs/CLI_AND_ENV.md`.
-  - Added `vx m5-aux-worker <model.gguf> --listen <ip:port> [--gpus ...] [--vram-reserve-mb 384] [--once]` and `--remote-aux <host:port>`.
-  - Registered 4 public env vars (`VX_M5_REMOTE_AUX`, `VX_M5_REMOTE_AUX_FP32`, `VX_M5_REMOTE_AUX_TIMEOUT_MS`, `VX_M5_REMOTE_AUX_SPIN_MS`; 124 total).
-  - Distributes overflow routed experts across heterogeneous remote V100 GPUs (e.g., `16+16+32 GB`) over low-latency TCP with Shortcut-MoE Lookahead overlap.
-  - Uses FP16 wire transport with automatic FP32 overflow/exact fallback and `>= 1800 s` `ASSIGN` cold-cache timeout protection.
-  - Uses global popularity-per-byte 3-tier placement (`all_vram_2server` optimistic pass).
-  - **Live `9× Tesla V100` Verification (`6× 16 GB` primary + `2× 16 GB + 1× 32 GB` remote over 40GbE)**:
-    - **`100.0% 2-server all-VRAM`** (`132.90 / 132.90 GB`, `0%` S3 CPU offload); `vx-prefill` pure prefill **`978.8` (`4K`) / `957.3` (`16K`) / `920.7` (`32K`) tok/s** (`0` failures).
-    - `sparkDash` + `sparkDash-KO` 12-prompt Best-of-3 avg **`85.07 tok/s`** (`en_structured` **`119.52`**, `E[τ] = 4.00`).
-    - Other domains: `ko_structured` **`101.97`**, `ko_json_guid` **`100.94`**, `en_json_guid` **`99.81`**, `ko_code` **`90.06 tok/s`**.
-
-- **Mistral v15 `--no-think` `reasoning_effort="none"` Sync & Regression Tests**
-  - **Files**: `src/serve/openai.cpp`, `tests/{plan_fixture,serve_protocol_fixture}.cpp`.
-  - Synced `--no-think`, `enable_thinking: false`, and Anthropic `thinking: {type: "disabled"}` to `reasoning_effort = "none"` when referenced by the Jinja template.
-  - Preserves explicit client-provided `reasoning_effort` values without clobbering.
-  - Added host tests: `PASS 67` (Flash-422B ragged binding & bit-exact CPU MoE) and `PASS 68` (RemoteAux loopback RPC, 3-tier placement, `VX_M5_REMOTE_AUX*` parity).
-  - Added 17 `VX_M5_*` parser + Mistral v15 `reasoning_effort` tests in `vx-serve-protocol-fixture`.
-
-### 한국어 요약 (`Mistral 5 Flash 422B` Per-Expert Ragged `pad128` VTQ · 2-서버 40GbE RemoteAux · Mistral v15 `--no-think` 동기화)
-
-- **Per-Expert Ragged `pad128` MoE 및 비균일 `expert_ff` 지원**
-  - `bind_mistral5()`와 Volta `sm_70` CUDA + AVX2/FMA CPU MoE 전 경로에 레이어별 비균일 `expert_feed_forward_length` 및 선택적 `blk.L.ffn_exp_ff`(`I32[E]`, `ff_e == 0` 완전 스킵) 지원을 추가했습니다.
-  - 무손실 죽은 뉴런 가지치기(`66.316B` 파라미터 / `16.31%` 제거, 최대 오차 `3.55e-15`)가 적용된 **NemoChonk-Flash-422B (`135.96 GiB`, `3.281 bpw`)** 실행을 구현했습니다.
-- **2-서버 40GbE RemoteAux (`vx m5-aux-worker` + `--remote-aux`)**
-  - 이기종 원격 V100(`16+16+32 GB`) 분산 워커와 3계층 배치(`all_vram_2server` 최적화 패스, 기본 여유 `384 MiB`, 콜드 적재 `ASSIGN` 타임아웃 `>= 1800s`, 공개 환경변수 `VX_M5_REMOTE_AUX*` 4종 등록)를 추가했습니다.
-  - **`9× V100`** (`6×16GB` + 원격 `2×16GB+1×32GB`, **`100.0% 2-서버 All-VRAM`**, S3 CPU 오프로드 **0%**):
-    - `sparkDash`+`sparkDash-KO` 12프롬프트 평균 **`85.07 tok/s`** (최고 **`119.52 tok/s`**, `E[τ] = 4.00`), `vx-prefill` **`978.8` (`4K`) / `957.3` (`16K`) / `920.7` (`32K`) tok/s**.
-- **Mistral v15 `--no-think` `reasoning_effort="none"` 동기화 및 회귀 테스트**
-  - `reasoning_effort`를 참조하는 Mistral v15 템플릿에서 `--no-think` / `enable_thinking: false`가 `reasoning_effort="none"`으로 정확히 반영되도록 수정했습니다(명시적 클라이언트 `reasoning_effort`는 보존).
-  - `PASS 67`/`PASS 68` 및 `vx-serve-protocol-fixture` 17종 `VX_M5_*` 파서 회귀 테스트를 추가했습니다.
+- **`CUDAXceed v1.0.0` SSOT との決定論的同期**：**VoltaXceed**（Volta `sm_70`、フル MoE/ハイブリッド + 汎用 Dense/VLM、`CX_ARCH_PACKS=volta;portable`、バイナリ `vx`）の正式 `v1.0.0` メジャーリリースです。
+- **アーキテクチャ収束と量子化対応**：検証済みの VTQ 1.0 (`HMMA.884` DirectRegBook), FITQ 1.0 / FITQ-128, 30+ GGUF、4 言語完全 README（`README.md`、`README.ko.md`、`README.zh-CN.md`、`README.ja.md`）、MIT `LICENSE`、および `THIRD_PARTY_NOTICES.md` を同梱します。
+- **品質ゲート検証完了**：アップストリーム Linux 6 アーキテクチャ（`247/247` ターゲット、`-DVX_WERROR=ON`）および Windows MSVC `/W4 /WX`（`236/236` ターゲット）、`30/30` CTest、`178/178` 3-Lane E2E QA（`0 failed`）、Codex PR レビューゲート v2.1（`gpt-6.3-astra`、`P0=0 / P1=0`）を通過しました。
+- **次期 `v1.1` ロードマップ**：専用 **`FITQ 2.0`** 量子化フォーマットサポートは次期 **`v1.1`** パッチ/マイナーリリースで導入予定です。
 
 ---
 

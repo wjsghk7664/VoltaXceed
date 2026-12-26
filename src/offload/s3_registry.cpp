@@ -165,7 +165,7 @@ void register_kernels(Registry& reg, cpu::Isa isa) {
                                  "Measured S5 Tier Gold spec 28-segment evaluation KL 0.2693 (3.55x 0.0758 tier budget; +td5 0.3060, tasks 223/244 p<0.001, +49.3% speed) -> OptIn only"});
     reg.add(std::move(e));
   }
-  // HOBBIT routing-weight-adaptive mixed-precision expert shadow offload (--opt-in hobbit).
+  // v0.5.0 M6-A: HOBBIT routing-weight-adaptive mixed-precision expert shadow offload (--opt-in hobbit).
   {
     Entry e;
     e.op = "s3_hobbit";
@@ -177,7 +177,7 @@ void register_kernels(Registry& reg, cpu::Isa isa) {
     e.default_mode_only = true;
     e.bit_class = 0;
     e.model = small;
-    e.origin = Origin{"HOBBIT mixed-precision expert offloading (Tang et al.) + Q4_0 shadow pool", "", "", "MIT (VoltaXceed)", "algorithm"};
+    e.origin = Origin{"HOBBIT mixed-precision expert offloading (Tang et al.) + AmpereXceed Q4_0 shadow pool", "", "", "MIT (AmpereXceed)", "algorithm"};
     e.lossy = Lossy::OptIn;
     e.feature = "hobbit";
     e.verdicts.push_back(Verdict{Precision::Lossy, 1, 8, 0.0, 0.0, false,
@@ -374,10 +374,14 @@ void apply_verdicts(Registry& reg, cpu::Isa isa) {
 
 std::string check_selection(const Registry& reg, const CardKey& card, const Selection& sel, int max_rows, const std::vector<uint32_t>& gu,
                             const std::vector<uint32_t>& down, bool cpu_lane, bool r4) {
+  if (max_rows > 64) return std::format("max_rows={} exceeds S3 kMaxRows=64", max_rows);
+  // Mirror Engine::Impl::sel_rows() / reg.validate(..., min(rows_cap, kGemvRows)):
+  // R > 8 windows up to S3 kMaxRows=64 dispatch via the R=8 registry bucket, and CPU items are capped at kItemRows=8.
+  const int check_rows = std::min(max_rows, 8);
   std::string bad;
   std::set<uint32_t> gus(gu.begin(), gu.end()), dns(down.begin(), down.end());
   auto need = [&](const char* op, uint32_t fmt) {
-    for (int r = 1; r <= max_rows; r *= 2)
+    for (int r = 1; r <= check_rows; r *= 2)
       if (!reg.find(op, fmt, r, card, sel)) {
         bad += std::format("{}{} {} R={}", bad.empty() ? "" : ", ", op, fmt == kAnyFormat ? std::string("-") : std::string(ggml_type_name(fmt)), r);
         return;

@@ -2,7 +2,6 @@
 // Lightweight Tensor Core GEMV dispatcher API header (zero __global__ kernels).
 // Heavy TC2 / tc2v3 / tc2_16816 / tc2x MMA kernel instantiations live in src/gpu/engine_dense_tc2.cu.
 #include <cstdint>
-#include <type_traits>
 #include <cuda_runtime.h>
 
 #include "kern/dense_gemv.cuh"
@@ -23,8 +22,12 @@ inline constexpr const char* kTc2FmtLabels[kNumTc2Fmts] = {
 };
 
 inline constexpr uint64_t kTc2StaticDeviceBytes =
+#if defined(CX_ARCH_PACK_AMPERE) && !defined(CX_ARCH_PACK_VOLTA)
+    static_cast<uint64_t>(kTc2Slots) * (sizeof(float) * (16 * 32768) + sizeof(unsigned) * 4096);
+#else
     static_cast<uint64_t>(kTc2Slots) * (sizeof(float) * (8 * 12288) + sizeof(unsigned) * 192) +
     static_cast<uint64_t>(kTc2Slots) * (sizeof(float) * (16 * 32768) + sizeof(unsigned) * 4096);
+#endif
 
 // Winner codes per (shape_class, bucket): 0 = gemv2, 1 = tc2 (m8n8k4), 2 = tc2v3 (m8n8k4 smem), 3 = tc2_16816 (sm_75+ m16n8k16).
 struct Tc2AutotuneState {
@@ -79,20 +82,12 @@ inline void prepare_tc2_dispatch(int type, const GemvArgs& a, int R, cudaStream_
   else prepare_tc2_dispatch_combine(type, a, R, st);
 }
 
-template <class EP>
-inline void prepare_tc2_dispatch(const GemvArgs& a, int R, cudaStream_t st) {
-  prepare_tc2_dispatch<EP>(T_Q6_K, a, R, st);
-}
-
-namespace tc2v3 {
-void ws_ptrs_init_device();
-void ws_ptrs(int slot, float*& ws, unsigned*& cnt);
-}  // namespace tc2v3
-
 #ifndef VX_IN_DENSE_TC2_TU
 namespace tc2_16816 {
 bool enabled();
 bool compiled_sm75();
+bool hi_only_enabled();
+bool r16_enabled();
 bool supported(int type, const GemvArgs& a, int R = 4);
 
 void prepare_ep_store(int type, const GemvArgs& a, int R, cudaStream_t st);
@@ -115,10 +110,19 @@ void launch_ep(int type, const GemvArgs& a, int T, const EpStore& ep, cudaStream
 void launch_ep(int type, const GemvArgs& a, int T, const EpInject& ep, cudaStream_t st);
 void launch_ep(int type, const GemvArgs& a, int T, const EpInjectSs4& ep, cudaStream_t st);
 void launch_ep(int type, const GemvArgs& a, int T, const EpCombine& ep, cudaStream_t st);
+
+bool try_launch_r16(int type, const GemvArgs& a, int R, const EpStore& ep, cudaStream_t st);
+bool try_launch_r16(int type, const GemvArgs& a, int R, const EpInject& ep, cudaStream_t st);
+bool try_launch_r16(int type, const GemvArgs& a, int R, const EpInjectSs4& ep, cudaStream_t st);
+bool try_launch_r16(int type, const GemvArgs& a, int R, const EpCombine& ep, cudaStream_t st);
+bool try_launch_head_argmax(int type, const GemvArgs& a, int R, float* am_v, int32_t* am_i, int max_parts, int* out_parts, cudaStream_t st);
 }  // namespace tc2_16816
 
+namespace tc2v3 {
+void ws_ptrs(int slot, float*& ws, unsigned*& cnt);
+}  // namespace tc2v3
+
 namespace tc2x {
-int tx_cc();
 bool tx_is_sm70();
 bool tx_has_tc();
 bool tx_on();

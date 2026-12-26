@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <deque>
@@ -34,10 +35,8 @@
 #include "quant/dequant.h"
 #include "quant/nl3.h"
 #include "quant/nl4.h"  // NL3 (formats 51-53) gate / up dequantization in the GPU fallback
-#include "quant/vtq.h"
 #include "kern/expert_lane_layout.h"  // L4 lane-interleaved gate / up layout support in the GPU fallback
-#include "kern/fitq_common.cuh"       // FitqAct128 + quant_act128_in_reg for fused k_route_plan FITQ x quantization
-#include "kern/vtq_common.cuh"        // VtqAct128 + quant_vtq_act128_in_reg for fused k_route_plan VTQ x quantization
+#include "kern/fitq_common.cuh"       // FitqAct128 + quant_act128_in_reg for fused k_route_plan x quantization
 #include "tier/expert_tier.h"  // S5 prefetch ring layout (s3:ssd_pf)
 #include "tier/ssd_gate.cuh"   // S5 intra-layer async gate (VX_S5_ASYNC_GATE=1)
 
@@ -222,6 +221,9 @@ struct Dev {
   int tail_rank, tail_where, tail_mode, tail_vram;
   int tail_depth, tail_depth_rank, tail_depth_vram_rank, union_cap;
   int no_demand_land;
+  int mmap_offload;           // VX_MMAP_OFFLOAD=1: zero-copy mmap experts; overflow link_misses stage into mmap_bounce_dev
+  uint64_t mmap_bounce_dev;   // device-mapped pinned host bounce buffer [n_mmap_bounce * slot_bytes]
+  int n_mmap_bounce;
   float mass_k;
   float route_tau;
   int global_layer_begin;
@@ -245,8 +247,6 @@ struct Dev {
   const int64_t* down_row;
   const uint32_t* t_gu;
   const uint32_t* t_down;
-  const uint8_t* fitq_sp_gu;
-  const uint8_t* fitq_sp_dn;
   uint64_t* vic_ptr;     // [kMaxCls][kMaxVic]
   int32_t* vic_slot;
   int32_t* vic_top;      // [kMaxCls]
@@ -1608,6 +1608,14 @@ __global__ void __launch_bounds__(512) k_plan(Dev D, const exec::WindowHeader* h
           const int st_idx = atomicAdd(&s_stage_used, 1);
           if (st_idx < D.n_stage) dst = D.staging + static_cast<uint64_t>(st_idx) * D.slot_bytes;
         }
+        if (D.mmap_offload && !hsrc && !ssd_pend && !dst) {
+          const int st_idx = atomicAdd(&s_stage_used, 1);
+          if (st_idx < D.n_mmap_bounce) {
+            dst = D.mmap_bounce_dev + static_cast<uint64_t>(st_idx) * D.slot_bytes;
+          } else {
+            atomicAdd(&D.st[l].policy_invalid, 1u);
+          }
+        }
         if (dst) {
           const int pj = atomicAdd(D.n_pulls, 1);
           PullJob pjb;
@@ -1631,7 +1639,10 @@ __global__ void __launch_bounds__(512) k_plan(Dev D, const exec::WindowHeader* h
   if (dfetch) {  // a defer slot (copied on the defer stream after this plan), else read in place by the defer stream
     const int q = atomicAdd(&s_ndf, 1);
     const uint64_t src = D.host_ptr[static_cast<int64_t>(l) * E + e];
-    if (q < D.n_dslot) {
+    if (D.mmap_offload || !src) {
+      atomicAdd(&D.st[l].policy_invalid, 1u);
+      s_ptr[e] = 0;
+    } else if (q < D.n_dslot) {
       PullJob pj;
       pj.src = src;
       pj.dst = D.dslot + static_cast<uint64_t>(q) * D.slot_bytes;
@@ -1765,7 +1776,7 @@ __global__ void __launch_bounds__(512) k_plan(Dev D, const exec::WindowHeader* h
     for (int r = 0; r < R; ++r)
       for (int i = e; i < D.H; i += blockDim.x)
         D.xdef[(static_cast<int64_t>(sl) * D.MR + r) * D.H + i] = mixed[static_cast<int64_t>(r) * D.H + i];
-  if (k > 0) __threadfence_system();  // the area's words and activations, before the publication below (k uniform)
+  if (k > 0 || D.mmap_offload) __threadfence_system();  // the area's words and activations (and mmap pulls), before publication/host-cb
   __syncthreads();
   if (pts) plan_phase_ns[6] = gtime();
   if (e == 0) {
@@ -1842,7 +1853,6 @@ struct RouteK {
   const uint8_t* shg_w;
   int shg_type;
   void* fitq_xq;
-  int xq_kind;  // 0 = none, 1 = FITQ FitqAct128 (1xR_128), 2 = VTQ VtqAct128 (2xR_64 quadpair)
 };
 // a6 bit 16: out-of-line miss-aware Tree pruning helper invoked by the lean route+plan kernel when a prune view is attached,
 // out of line (it runs only when prune_n > 0, an `@lambda` policy): the same rule on the cells in shared memory, the
@@ -1995,23 +2005,15 @@ __global__ void __launch_bounds__(512) k_route_plan(Dev D, const exec::WindowHea
   else
     vx::kern::moe_route_row(hdr, rk.logits, rk.sh_logit, rk.d, rk.chosen, rk.wts, rk.sg, r_blk);
   if (r_blk >= R) return;
-  // M5.1b: Optional inline 16-warp Act128 quantization of mixed[r_blk] (shared read-only by both c.st and pull_st
-  // hc3 launches). Strictly separates FITQ (FitqAct128, 1xR_128) and Volta VTQ (VtqAct128, 2xR_64 quadpair)!
-  if (rk.fitq_xq && rk.xq_kind == 1) {
+  // M5.1b: Optional inline 16-warp FWHT128+INT8 quantization of mixed[r_blk] -> FitqAct128* (shared read-only by both
+  // c.st and pull_st hc3 launches; eliminates both separate fitq_hc3_quant_x_kernel launches per S3 layer!).
+  if (rk.fitq_xq) {
     const int nb = rk.d.H >> 7;
     const float* xr = mixed + static_cast<int64_t>(r_blk) * rk.d.H;
     auto* dst = reinterpret_cast<vx::kern::fitq_k::FitqAct128*>(rk.fitq_xq) + static_cast<int64_t>(r_blk) * nb;
     for (int b = w; b < nb; b += 16) {
       const float4 xv = __ldg(reinterpret_cast<const float4*>(xr + b * 128 + lane * 4));
       vx::kern::fitq_k::quant_act128_in_reg(xv.x, xv.y, xv.z, xv.w, lane, dst + b);
-    }
-  } else if (rk.fitq_xq && rk.xq_kind == 2) {
-    const int nb = rk.d.H >> 7;
-    const float* xr = mixed + static_cast<int64_t>(r_blk) * rk.d.H;
-    auto* dst = reinterpret_cast<vx::kern::vtq_k::VtqAct128*>(rk.fitq_xq) + static_cast<int64_t>(r_blk) * nb;
-    for (int b = w; b < nb; b += 16) {
-      const float4 xv = __ldg(reinterpret_cast<const float4*>(xr + b * 128 + lane * 4));
-      vx::kern::vtq_k::quant_vtq_act128_in_reg(xv.x, xv.y, xv.z, xv.w, lane, dst + b);
     }
   }
   if ((D.all_vram_static || avs_rt_on(D)) && (!tp.n || *tp.n == 0)) {
@@ -2598,8 +2600,6 @@ __global__ void __launch_bounds__(512) k_route_plan(Dev D, const exec::WindowHea
     }
   }
   if (s_m > 0) {
-    // Demand pull (grade 0): 2-phase allocation prioritizes multi-row experts (n_e >= 2) into VRAM victims/staging
-    // before single-row misses, and tracks staging slots independently via s_stage_used.
     // Uniform fast-path: skip the entire demand-pull loop and extra barrier when s_m == 0 (all-VRAM hits).
     (void)mi;
     const bool link_miss = miss && !(cpu_ok && ce < k);
@@ -2635,6 +2635,14 @@ __global__ void __launch_bounds__(512) k_route_plan(Dev D, const exec::WindowHea
         if (hsrc && !dst && !ip) {
           const int st_idx = atomicAdd(&s_stage_used, 1);
           if (st_idx < D.n_stage) dst = D.staging + static_cast<uint64_t>(st_idx) * D.slot_bytes;
+        }
+        if (D.mmap_offload && !hsrc && !dst) {
+          const int st_idx = atomicAdd(&s_stage_used, 1);
+          if (st_idx < D.n_mmap_bounce) {
+            dst = D.mmap_bounce_dev + static_cast<uint64_t>(st_idx) * D.slot_bytes;
+          } else {
+            atomicAdd(&D.st[l].policy_invalid, 1u);
+          }
         }
         if (dst) {
           const int pj = atomicAdd(D.n_pulls, 1);
@@ -2688,7 +2696,7 @@ __global__ void __launch_bounds__(512) k_route_plan(Dev D, const exec::WindowHea
         else
           for (int i = e; i < D.H; i += blockDim.x) xd[i] = mixed[static_cast<int64_t>(r) * D.H + i];
       }
-  if (k > 0) __threadfence_system();  // the area's words and activations, before the publication below (k uniform)
+  if (k > 0 || D.mmap_offload) __threadfence_system();  // the area's words and activations (and mmap pulls), before publication/host-cb
   __syncthreads();
   if (pts) plan_phase_ns[6] = gtime();
   if (e == 0) {
@@ -3194,43 +3202,6 @@ __global__ void __launch_bounds__(256) k_join(Dev D, const exec::WindowHeader* h
 // its own rounding. kPost: fallback block bi of nb in k_post - it waits for the join's tag, and counts itself done in
 // the fallback word when its chunks are written; its chunk loop is out of line (F7: the loop, with every format's
 // dequantizer, is ~140 KB that a layer without late chunks never runs - inline it sat in k_post's path).
-__device__ __forceinline__ void vtq_cp_dev(uint8_t* d, const uint8_t* s, int n) {
-  if (((reinterpret_cast<uintptr_t>(d) | reinterpret_cast<uintptr_t>(s)) & 1u) == 0u) {
-    const uint16_t* s16 = reinterpret_cast<const uint16_t*>(s);
-    uint16_t* d16 = reinterpret_cast<uint16_t*>(d);
-    for (int i = 0; i < (n >> 1); ++i) d16[i] = s16[i];
-  } else {
-    for (int i = 0; i < n; ++i) d[i] = s[i];
-  }
-}
-
-__device__ __forceinline__ void vtq_qp_unpack_blk_dev(int type, const uint8_t* ts, int rj, uint8_t* db) {
-  vtq_cp_dev(db, ts + 2 * rj, 2);
-  const uint8_t* pay_s = ts + 16;
-  uint8_t* pay_d = db + 2;
-  for (int q = 0; q < 4; ++q) {
-    const int ln = vx::quant::vtq::make_lane(rj, q);
-    if (type == vx::quant::vtq::kVTQ_T2) {
-      vtq_cp_dev(pay_d + q * 8, pay_s + ln * 8, 8);
-    } else if (type == vx::quant::vtq::kVTQ_T2P5) {
-      vtq_cp_dev(pay_d + q * 8, pay_s + ln * 8, 8);
-      vtq_cp_dev(pay_d + 32 + q * 2, pay_s + 256 + ln * 2, 2);
-    } else if (type == vx::quant::vtq::kVTQ_T3) {
-      vtq_cp_dev(pay_d + q * 8, pay_s + ln * 8, 8);
-      vtq_cp_dev(pay_d + 32 + q * 4, pay_s + 256 + ln * 4, 4);
-    } else if (type == vx::quant::vtq::kVTQ_T3P5) {
-      vtq_cp_dev(pay_d + q * 8, pay_s + ln * 8, 8);
-      vtq_cp_dev(pay_d + 32 + q * 4, pay_s + 256 + ln * 4, 4);
-      vtq_cp_dev(pay_d + 48 + q * 2, pay_s + 384 + ln * 2, 2);
-    } else if (type == vx::quant::vtq::kVTQ_T4) {
-      vtq_cp_dev(pay_d + q * 16, pay_s + ln * 16, 16);
-    } else {
-      vtq_cp_dev(pay_d + q * 16, pay_s + ln * 16, 16);
-      vtq_cp_dev(pay_d + 64 + q * 4, pay_s + 512 + ln * 4, 4);
-    }
-  }
-}
-
 template <bool kPost>
 __device__ __forceinline__ void fallback_loop(const Dev& D, int l, const float* mixed, float* fsm, int bi, int nb, int n) {
   // fsm: [IR][2 x max_nn] gate/up results, then h
@@ -3244,8 +3215,6 @@ __device__ __forceinline__ void fallback_loop(const Dev& D, int l, const float* 
   // NL3 (formats 51-53) gate / up weights have no canonical row layout; stage whole L4 groups for quant::nl3::deq32
   const bool nl3_gu = vx::kern::lane::is_nl3(static_cast<int>(tg));
   const bool nl4_gu = vx::kern::lane::is_nl4(static_cast<int>(tg));
-  const bool vtq_qp_gu = (D.fitq_sp_gu && D.fitq_sp_gu[l] != 0) && vx::quant::vtq::is_vtq(static_cast<int>(tg));
-  const bool vtq_qp_dn = (D.fitq_sp_dn && D.fitq_sp_dn[l] != 0) && vx::quant::vtq::is_vtq(static_cast<int>(td));
   const int H = D.H, NC = D.NC, FS = 2 * D.geom->max_nn;
   uint8_t* stg = D.fb_stage + static_cast<int64_t>(bi) * D.fb_stage_bytes;
   for (int u = bi; u < n; u += nb) {
@@ -3260,6 +3229,7 @@ __device__ __forceinline__ void fallback_loop(const Dev& D, int l, const float* 
     const ItemDev it = D.items[a * kMaxItems + j];
     const uint8_t* src = reinterpret_cast<const uint8_t*>(D.host_ptr[static_cast<int64_t>(l) * D.E + it.expert]);
     if (!src) {
+      if (threadIdx.x == 0) atomicAdd(&D.st[l].policy_invalid, 1u);
       for (int r = 0; r < it.n_rows; ++r)
         for (int i = threadIdx.x; i < H; i += blockDim.x)
           D.gpu_partial[(((static_cast<int64_t>(j) * D.IR + r) * NC) + c) * H + i] = 0.0;
@@ -3268,20 +3238,7 @@ __device__ __forceinline__ void fallback_loop(const Dev& D, int l, const float* 
     // stage: gate rows [n0, n0 + nn), up rows, down pieces (2-byte words when all strides are even, else byte copy for odd MXFP4 rows)
     {
       const int64_t poff = (dr * n0) / D.ff;
-      const bool even_strides = ((gur | dr | pb | poff | sgu | static_cast<int64_t>(reinterpret_cast<uintptr_t>(src))) & 1) == 0;
-      if (vtq_qp_gu) {
-        const int bb_gu = vx::quant::vtq::block_bytes(static_cast<int>(tg));
-        const int nb_gu_b = H / 128;
-        const int tot_gu_b = nn * nb_gu_b;
-        for (int idx = threadIdx.x; idx < tot_gu_b; idx += blockDim.x) {
-          const int r = idx / nb_gu_b, b = idx % nb_gu_b;
-          const int gr = n0 + r, mt = gr >> 3, rj = gr & 7;
-          const int64_t ts_off = static_cast<int64_t>(mt) * (8 * gur) + static_cast<int64_t>(b) * (8 * bb_gu);
-          const int64_t db_off = static_cast<int64_t>(r) * gur + static_cast<int64_t>(b) * bb_gu;
-          vtq_qp_unpack_blk_dev(static_cast<int>(tg), src + ts_off, rj, sg + db_off);
-          vtq_qp_unpack_blk_dev(static_cast<int>(tg), src + sgu + ts_off, rj, su + db_off);
-        }
-      } else if (even_strides) {
+      if (((gur | dr | pb | poff | sgu | static_cast<int64_t>(reinterpret_cast<uintptr_t>(src))) & 1) == 0) {
         const uint16_t* g16 = reinterpret_cast<const uint16_t*>(src + static_cast<int64_t>(n0) * gur);
         const uint16_t* u16 = reinterpret_cast<const uint16_t*>(src + sgu + static_cast<int64_t>(n0) * gur);
         uint16_t* dg = reinterpret_cast<uint16_t*>(sg);
@@ -3300,29 +3257,16 @@ __device__ __forceinline__ void fallback_loop(const Dev& D, int l, const float* 
             __syncthreads();
           }
         }
-      } else {
-        const uint8_t* g8 = src + static_cast<int64_t>(n0) * gur;
-        const uint8_t* u8 = src + sgu + static_cast<int64_t>(n0) * gur;
-        const int64_t nb_gu = static_cast<int64_t>(nn) * gur;
-        for (int64_t k = threadIdx.x; k < nb_gu; k += blockDim.x) sg[k] = g8[k], su[k] = u8[k];
-      }
-      if (vtq_qp_dn) {
-        const int bb_dn = vx::quant::vtq::block_bytes(static_cast<int>(td));
-        const int nb_dn_b = nn / 128;
-        const int tot_dn_b = H * nb_dn_b;
-        for (int idx = threadIdx.x; idx < tot_dn_b; idx += blockDim.x) {
-          const int i = idx / nb_dn_b, b = idx % nb_dn_b;
-          const int mt = i >> 3, rj = i & 7;
-          const uint8_t* ts = src + 2 * sgu + static_cast<int64_t>(mt) * (8 * dr) + poff * 8 + static_cast<int64_t>(b) * (8 * bb_dn);
-          vtq_qp_unpack_blk_dev(static_cast<int>(td), ts, rj, sd + static_cast<int64_t>(i) * pb + static_cast<int64_t>(b) * bb_dn);
-        }
-      } else if (even_strides) {
         const int64_t pw = pb / 2;
         for (int64_t k = threadIdx.x; k < static_cast<int64_t>(H) * pw; k += blockDim.x) {
           const int64_t i = k / pw, q = k % pw;
           reinterpret_cast<uint16_t*>(sd)[k] = reinterpret_cast<const uint16_t*>(src + 2 * sgu + i * dr + poff)[q];
         }
       } else {
+        const uint8_t* g8 = src + static_cast<int64_t>(n0) * gur;
+        const uint8_t* u8 = src + sgu + static_cast<int64_t>(n0) * gur;
+        const int64_t nb_gu = static_cast<int64_t>(nn) * gur;
+        for (int64_t k = threadIdx.x; k < nb_gu; k += blockDim.x) sg[k] = g8[k], su[k] = u8[k];
         for (int64_t k = threadIdx.x; k < static_cast<int64_t>(H) * pb; k += blockDim.x) {
           const int64_t i = k / pb, q = k % pb;
           sd[k] = (src + 2 * sgu + i * dr + poff)[q];
@@ -3620,6 +3564,10 @@ __global__ void __launch_bounds__(256) k_defer_pull(Dev D, int l, uint32_t yield
       base += nu;
     }
     const PullJob& j = jobs[i];
+    if (!j.src || !j.dst || !j.bytes) {
+      if (threadIdx.x == 0) atomicAdd(&D.st[l].policy_invalid, 1u);
+      continue;
+    }
     const uint32_t off = static_cast<uint32_t>(u - base) * kChunk;
     const uint32_t len = min(kChunk, j.bytes - off);
     const uint8_t* src_b = reinterpret_cast<const uint8_t*>(j.src + off);

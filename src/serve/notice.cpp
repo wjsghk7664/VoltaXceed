@@ -298,6 +298,7 @@ Notice startup_notice(const NoticeInput& ni) {
   }
   t += ni.mtp_found ? "  MTP       drafter " + ni.mtp_path + "\n"
                     : "  MTP       not found: running without speculation (vx fetch-mtp downloads the MTP tensors after your consent)\n";
+  t += "  serve     interactive HTTP mode (batching / KV-prefix reuse / SSE framing); use `vx bench` for raw peak tok/s\n";
   if (!ni.backend_notes.empty()) {
     std::istringstream is(ni.backend_notes);
     std::string line;

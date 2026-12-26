@@ -36,7 +36,6 @@
 #include <vector>
 
 #include "core/error.h"
-#include "core/parse_util.h"
 #include "gguf/gguf.h"
 #include "gpu/engine.h"
 #include "kern/kcommon.cuh"
@@ -317,6 +316,7 @@ gpu::Config engine_config(const Opt& o, int max_ctx) {
   c.expert_vram_gb = parse_double_strict(get(o, "expert-vram-gb", "-1"), "--expert-vram-gb");
   c.expert_ram_gb = parse_double_strict(get(o, "expert-ram-gb", "-1"), "--expert-ram-gb");
   c.popularity = get(o, "popularity");
+  c.load_threads_explicit = o.count("load-threads") > 0;
   c.load_threads = parse_int_strict(get(o, "load-threads", "8"), "--load-threads");
   if (c.device < 0) fail("--device must be >= 0, got {}", c.device);
   if (c.max_requests < 1 || c.max_requests > 4096) fail("--max-requests must be in 1..4096, got {}", c.max_requests);
@@ -332,6 +332,7 @@ gpu::Config engine_config(const Opt& o, int max_ctx) {
   const kern::ModePreset mp = kern::parse_mode_preset(m, "--mode");
   c.sel.mode = mp.mode;
   c.sel.fast_preset = mp.fast_preset;
+  c.sel.lossless_preset = mp.lossless_alias;
   c.sel.verify = o.count("verify") && get(o, "verify", "1") != "0";
   kern::validate_selection_csv(get(o, "opt-in"), o.count("opt-in") != 0, get(o, "disable"), o.count("disable") != 0);
   if (o.count("opt-in")) c.sel.opt_in = kern::split_selection_csv(get(o, "opt-in"), "--opt-in");
@@ -344,10 +345,12 @@ gpu::Config engine_config(const Opt& o, int max_ctx) {
   kern::apply_mode_preset(c.sel, mp);
   kern::validate_selection_options(c.sel);
   c.allow_hdd = o.count("allow-hdd") && get(o, "allow-hdd", "1") != "0";
-  if (o.count("track-off")) c.tracks_off = cli::parse_track_off_csv(get(o, "track-off"));
-  if (o.count("track-opt") && !cli::trim_ascii(get(o, "track-opt")).empty()) {
-    cli::parse_track_opts(get(o, "track-opt"), c.track_opts);
-  }
+  if (o.count("track-off")) c.tracks_off = split(get(o, "track-off"), ',');
+  if (o.count("track-opt"))
+    for (const auto& t : split(get(o, "track-opt"), '|')) {
+      const size_t colon = t.find(':');
+      if (colon != std::string::npos) c.track_opts[t.substr(0, colon)] = t.substr(colon + 1);
+    }
   probe::Result pr;
   probe::Options po;
   po.measure_memory = false;
@@ -571,7 +574,7 @@ int cmd_qsa(const std::vector<std::string>& pos, const Opt& o) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  vx::platform::Utf8CliGuard utf8_cli(argc, argv);
+  const auto utf8_cli = vx::platform::init_cli_utf8(argc, argv);
   try {
     auto print_usage = [] {
       std::printf(

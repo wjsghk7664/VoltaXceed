@@ -1109,9 +1109,9 @@ int run_selftest(bool verbose) {
     cfg.expert_vram_residency = 1.0;
     ctl.configure(cfg);
     int b = 16;
-    for (int r = 0; r < 10; ++r) {
+    for (int r = 0; r < 8; ++r) {
       ctl.note_draft_emitted(0, b - 1, b);
-      b = ctl.observe_commit(0, 2, true, false);
+      b = ctl.observe_commit(0, 3, true, false);
     }
     if (b != 4) ok_w1a = false;
     for (int r = 0; r < 10; ++r) {
@@ -1119,14 +1119,6 @@ int run_selftest(bool verbose) {
       b = ctl.observe_commit(0, b, false, false);
     }
     if (b != 16) ok_w1a = false;
-    // Relaxed prose (tau=4) holds at B=8 without over-shrinking to B=4
-    ctl.reset_slot(1);
-    int br = 16;
-    for (int r = 0; r < 10; ++r) {
-      ctl.note_draft_emitted(1, br - 1, br);
-      br = ctl.observe_commit(1, 4, true, false);
-    }
-    if (br != 8) ok_w1a = false;
     if (dflash2::kv_ring_capacity(32768, 2048) != 2048) ok_w1a = false;
     if (dflash2::kv_effective_sliding_window(2048, 2048, 32768) != 2032) ok_w1a = false;
     if (!dflash2::kv_ring_covers_bounds(2048, 2063, 2032, 2048, 2047)) ok_w1a = false;

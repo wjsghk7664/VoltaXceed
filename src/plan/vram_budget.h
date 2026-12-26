@@ -2,8 +2,8 @@
 // Dynamic Model-Footprint x Available-VRAM Pareto Budget Planner.
 // Selects memory-saving rungs purely from actual model footprint, requested context/slots,
 // drafter/prefill requirements, and usable VRAM headroom — never hardcoded GPU names or
-// static GB walls. High-VRAM / surplus configurations (e.g. 4x V100 NVLink, V100 32 GB,
-// or small models on 16 GB GPUs) remain at Tier 0 (zero compression, zero precision change).
+// static GB walls. High-VRAM / surplus configurations (e.g. A100 40/80 GB, 2x CMP 170HX,
+// or small models on 8 GB GPUs) remain at Tier 0 (zero compression, zero precision change).
 
 #include <cstdint>
 #include <optional>
@@ -60,12 +60,14 @@ struct VramBudgetInput {
   uint64_t pf_2buf_bytes = 0;
   uint64_t pf_1buf_bytes = 0;
   // Hardware & policy flags
-  int cc_major = 7;
+  int cc_major = 8;
   int cc_minor = 0;
   int slots = 1;
   int ctx = 4096;
   bool exact_mode = false;
   bool reproducible = false;
+  bool verify_mode = false;        // --verify: disables automatic dynamic rungs 1..5 while still honoring explicit RQ matching engine_impl.cuh
+  bool auto_lossless_only = false; // VX_AUTO_VRAM_PLAN=lossless: restricts auto rungs to lossless levers while still accounting for explicit RQ
   bool has_tier_ssd = false;  // S5 SSD tier needs full MR*NU staging for async_gate
   bool allow_kv_int8 = true;  // false when --disable kv_int8 / --disable all
   bool allow_kv_q4 = true;    // false when --disable kv_q4 / --disable all
@@ -127,7 +129,6 @@ DenseRqAuto parse_dense_rq_env(const char* env_val);
 VramBudgetPlan compute_vram_budget_plan(const VramBudgetInput& in);
 
 // Shared Q8_0 requantization-eligible tensor counter (shared by gpu_backend, vx plan, and vx plan --notice).
-// Excludes unloaded embedded MTP tensors (blk.<n_layer>.* / mtp.*) and preserves VTQ (64..69) / FITQ (58..63) tensors.
 struct RqEligibleBytes {
   uint64_t dense = 0;
   uint64_t head = 0;
@@ -165,11 +166,23 @@ struct ModelVramPlanOptions {
   bool prefill_allowed = true;
   int64_t prefill_workspace_bytes = -1;
   bool has_tier_ssd = false;
-  int cc_major = 7;
+  int cc_major = 8;
   int cc_minor = 0;
   KvMode explicit_kv_mode = KvMode::F16;
   bool kv_explicit = false;
   bool allow_dflash2 = false;
+  bool mistral5_mtp_active = false;  // true when Mistral 5 sidecar MTP GGUF is active (+1 MQA/DSA KV+indexer layer)
+  std::optional<bool> prefer_en_vocab{};
+  spec::dflash2::MtpDrafterKind mtp_drafter_kind = spec::dflash2::MtpDrafterKind::None;
+  uint64_t external_mtp_bytes = 0;  // estimated body bytes when DMTP attaches via external .vxd/.gguf MTP drafter
+  bool allow_auto_vocab = true;     // false under --arm where auto draft-vocab discovery is disabled
+  bool has_explicit_main_head = false;
+  bool explicit_main_head = false;
+  bool has_explicit_draft_vocab = false;
+  std::string explicit_draft_vocab{};
+  bool has_explicit_mtp_resident = false;
+  int explicit_mtp_resident = -1;
+  int explicit_mtp_rows = -1;
   std::string dflash2_model_dir{};
   std::vector<int> planned_stage_devs{};
   uint64_t stage_dense_for_hint = 0;
@@ -188,7 +201,17 @@ struct ModelVramPlanResult {
   bool pf_bufs_explicit = false;
   bool dense_rq_explicit = false;
   bool head_rq_explicit = false;
+  bool mistral5_mtp_active = false;
 };
+
+// Shared Mistral 5 sidecar MTP activation check matching Mistral5Engine::init()
+// (false on --no-drafter / --draft 0 / --drafter none|off / missing or non-mistral5_mtp sidecar).
+bool resolve_mistral5_mtp_active(const gguf::ModelFiles& mf,
+                                 const model::ModelBinding& mb,
+                                 bool draft_allowed,
+                                 bool has_drafter_opt = false,
+                                 std::string_view drafter_opt = {},
+                                 bool allow_auto_drafter = true);
 
 // Core unified model-level planner used directly by gpu_backend and via the cards overload by vx plan / vx plan --notice.
 ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
@@ -206,9 +229,10 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
                                              bool cli_kv_was_set = false,
                                              bool prefill_allowed = true,
                                              bool allow_dflash2 = true,
-                                             int cc_major = 7,
+                                             int cc_major = 8,
                                              int cc_minor = 0,
-                                             const std::vector<int>& card_devs = {});
+                                             const std::vector<int>& card_devs = {},
+                                             std::optional<bool> prefer_en_vocab = std::nullopt);
 
 // Query real physical GPU free VRAM (bytes) via dynamic NVML by CUDA PCI bus ID (e.g. "0000:01:00.0").
 // Used on Windows WDDM to bound `cudaMemGetInfo` against desktop/browser physical VRAM occupancy.

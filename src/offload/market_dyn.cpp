@@ -17,6 +17,10 @@ using mem::State;
 
 MovingMarket::MovingMarket(std::string name, int n_layers, int n_expert, std::vector<int> cls_of_layer, std::vector<uint64_t> blob_of_layer)
     : name_(std::move(name)), NL_(n_layers), E_(n_expert), cls_of_layer_(std::move(cls_of_layer)), blob_(std::move(blob_of_layer)) {
+  inv_blob_.resize(blob_.size(), 0.0);
+  for (size_t l = 0; l < blob_.size(); ++l) {
+    inv_blob_[l] = blob_[l] > 0 ? (1.0 / static_cast<double>(blob_[l])) : 0.0;
+  }
   const size_t n = static_cast<size_t>(NL_) * E_;
   slot_of_.assign(n, -1);
   st_.assign(n, State::Absent);
@@ -37,19 +41,23 @@ void MovingMarket::set_evict_policy(EvictPolicy p, double lrfu_lambda) {
 }
 
 void MovingMarket::note_access(int layer, int expert, uint32_t epoch) noexcept {
+  if (evict_policy_ == EvictPolicy::Value) return;
   if (layer < 0 || layer >= NL_ || expert < 0 || expert >= E_) return;
   const size_t i = idx(layer, expert);
-  // S3-FIFO O(1) hit counter + probation -> Main promotion on repeated access
-  const uint8_t tag = s3_tag_[i];
-  if (tag == 1) {
-    if (s3_freq_[i] < 3) ++s3_freq_[i];
-    if (s3_freq_[i] >= 2) {
-      s3_tag_[i] = 2;  // promote from Small probation to protected Main core
-      s3_freq_[i] = 1;
-      ++st_count_.s3_promotions;
+  if (evict_policy_ == EvictPolicy::S3Fifo) {
+    // S3-FIFO O(1) hit counter + probation -> Main promotion on repeated access
+    const uint8_t tag = s3_tag_[i];
+    if (tag == 1) {
+      if (s3_freq_[i] < 3) ++s3_freq_[i];
+      if (s3_freq_[i] >= 2) {
+        s3_tag_[i] = 2;  // promote from Small probation to protected Main core
+        s3_freq_[i] = 1;
+        ++st_count_.s3_promotions;
+      }
+    } else if (tag == 2) {
+      if (s3_freq_[i] < 3) ++s3_freq_[i];
     }
-  } else if (tag == 2) {
-    if (s3_freq_[i] < 3) ++s3_freq_[i];
+    return;
   }
   // LRFU Combined Recency and Frequency update: CRF(t) = CRF(t_prev) * 2^(-lambda * dt) + 1
   const uint32_t prev = lrfu_last_ep_[i];
@@ -260,17 +268,28 @@ bool MovingMarket::bid(const mem::Bid& b) {
 double MovingMarket::rent() const {
   bool have = false;
   double r = 0.0;
+  const double* vals = val_.data();
+  const uint8_t* pins = pin_.data();
   for (size_t c = 0; c < slots_.size(); ++c) {
     const double inv_b = cls_[c].bytes > 0 ? (1.0 / static_cast<double>(cls_[c].bytes)) : 0.0;
     const auto& sl = slots_[c];
-    for (size_t k = 0; k < sl.size(); ++k) {
+    const size_t n_active = lent_open_ ? sl.size() : std::min<size_t>(sl.size(), static_cast<size_t>(cls_[c].n_slots));
+    double min_v = 1e300;
+    bool have_c = false;
+    for (size_t k = 0; k < n_active; ++k) {
       const SlotRec& s = sl[k];
-      if (s.pf || s.refill || s.victim || closed(c, k)) continue;  // Skip prefetch/refill/victim/lent slots
+      if (s.pf || s.refill || s.victim) continue;
       if (s.owner < 0) return 0.0;
       const size_t o = static_cast<size_t>(s.owner);
-      if (pin_[o]) continue;
-      const double raw_pb = val_[o] * inv_b;
-      const double pb = std::isfinite(raw_pb) ? raw_pb : 0.0;
+      if (pins[o]) continue;
+      const double v = vals[o];
+      if (!have_c || v < min_v) {
+        min_v = v;
+        have_c = true;
+      }
+    }
+    if (have_c) {
+      const double pb = min_v * inv_b;
       if (!have || pb < r) {
         r = pb;
         have = true;
@@ -278,6 +297,37 @@ double MovingMarket::rent() const {
     }
   }
   return have ? r : 0.0;
+}
+
+void MovingMarket::class_free_and_rent(uint32_t completed_epoch, std::vector<int>& free_c, std::vector<double>& rent_c) const {
+  const size_t nc = slots_.size();
+  free_c.assign(nc, 0);
+  rent_c.assign(nc, 1e300);
+  const double* vals = val_.data();
+  const uint8_t* pins = pin_.data();
+  const State* sts = st_.data();
+  const double* inv_b_layer = inv_blob_.data();
+  const size_t e_stride = static_cast<size_t>(std::max(1, E_));
+  for (size_t c = 0; c < nc; ++c) {
+    const auto& sl = slots_[c];
+    const size_t n_active = lent_open_ ? sl.size() : std::min<size_t>(sl.size(), static_cast<size_t>(cls_[c].n_slots));
+    int nf = 0;
+    double min_pb = 1e300;
+    for (size_t s = 0; s < n_active; ++s) {
+      const SlotRec& r = sl[s];
+      if (r.owner < 0) {
+        if (!r.victim && !r.pf && !r.refill && exec::vx_reached(completed_epoch, r.free_after)) ++nf;
+      } else if (nf == 0) {
+        const size_t o = static_cast<size_t>(r.owner);
+        if (sts[o] == State::Ready && !pins[o]) {
+          const double pb = vals[o] * inv_b_layer[o / e_stride];
+          if (pb < min_pb) min_pb = pb;
+        }
+      }
+    }
+    free_c[c] = nf;
+    rent_c[c] = (nf > 0) ? 0.0 : min_pb;
+  }
 }
 
 int MovingMarket::free_slots(int c, uint32_t completed_epoch) const {
@@ -433,28 +483,61 @@ std::vector<Victim> MovingMarket::begin_window(uint32_t epoch, uint32_t complete
     const size_t cap_k = static_cast<size_t>(n);
     std::vector<Cand> cand;
     cand.reserve(cap_k);
-    const double inv_b = 1.0 / static_cast<double>(cls_[c].bytes);
+    const size_t n_active = lent_open_ ? sl.size() : std::min<size_t>(sl.size(), static_cast<size_t>(cls_[c].n_slots));
     auto less_cand = [](const Cand& a, const Cand& b) { return a.pb != b.pb ? a.pb < b.pb : a.slot < b.slot; };
-    for (size_t s = sl.size(); s-- > 0;) {
-      const SlotRec& r = sl[s];
-      if (r.victim || r.pf || closed(c, s) || !exec::vx_reached(completed_epoch, r.free_after)) continue;
-      double pb = -1.0;
-      if (r.owner >= 0) {
-        const size_t o = static_cast<size_t>(r.owner);
-        if (pin_[o] || leases_[o] || st_[o] != State::Ready) continue;
-        if (eligible && !(*eligible)[o]) continue;
-        const double pb_eff = effective_evict_pb(o, inv_b, epoch);
-        pb = std::isfinite(pb_eff) ? pb_eff : 0.0;
-        if (cand.size() == cap_k && pb > cand.front().pb) continue;
+    const uint8_t* pins = pin_.data();
+    const uint32_t* lss = leases_.data();
+    const State* sts = st_.data();
+    const uint8_t* elig = eligible ? eligible->data() : nullptr;
+
+    if (evict_policy_ == EvictPolicy::Value) {
+      // Fast path: all slots in class `c` share the exact same `cls_[c].bytes`, so ordering by raw `val_[o]`
+      // is strictly identical to ordering by `val_[o] * inv_b` without 8,000 FP muls or `isfinite` checks!
+      const double* vals = val_.data();
+      for (size_t s = n_active; s-- > 0;) {
+        const SlotRec& r = sl[s];
+        if (r.victim || r.pf || !exec::vx_reached(completed_epoch, r.free_after)) continue;
+        double key = -1.0;
+        if (r.owner >= 0) {
+          const size_t o = static_cast<size_t>(r.owner);
+          if (pins[o] || lss[o] || sts[o] != State::Ready) continue;
+          if (elig && !elig[o]) continue;
+          key = vals[o];
+          if (cand.size() == cap_k && key > cand.front().pb) continue;
+        }
+        const Cand item{key, static_cast<int>(s)};
+        if (cand.size() < cap_k) {
+          cand.push_back(item);
+          if (cand.size() == cap_k) std::make_heap(cand.begin(), cand.end(), less_cand);
+        } else if (less_cand(item, cand.front())) {
+          std::pop_heap(cand.begin(), cand.end(), less_cand);
+          cand.back() = item;
+          std::push_heap(cand.begin(), cand.end(), less_cand);
+        }
       }
-      const Cand item{pb, static_cast<int>(s)};
-      if (cand.size() < cap_k) {
-        cand.push_back(item);
-        if (cand.size() == cap_k) std::make_heap(cand.begin(), cand.end(), less_cand);
-      } else if (less_cand(item, cand.front())) {
-        std::pop_heap(cand.begin(), cand.end(), less_cand);
-        cand.back() = item;
-        std::push_heap(cand.begin(), cand.end(), less_cand);
+    } else {
+      const double inv_b = 1.0 / static_cast<double>(cls_[c].bytes);
+      for (size_t s = n_active; s-- > 0;) {
+        const SlotRec& r = sl[s];
+        if (r.victim || r.pf || !exec::vx_reached(completed_epoch, r.free_after)) continue;
+        double pb = -1.0;
+        if (r.owner >= 0) {
+          const size_t o = static_cast<size_t>(r.owner);
+          if (pins[o] || lss[o] || sts[o] != State::Ready) continue;
+          if (elig && !elig[o]) continue;
+          const double pb_eff = effective_evict_pb(o, inv_b, epoch);
+          pb = std::isfinite(pb_eff) ? pb_eff : 0.0;
+          if (cand.size() == cap_k && pb > cand.front().pb) continue;
+        }
+        const Cand item{pb, static_cast<int>(s)};
+        if (cand.size() < cap_k) {
+          cand.push_back(item);
+          if (cand.size() == cap_k) std::make_heap(cand.begin(), cand.end(), less_cand);
+        } else if (less_cand(item, cand.front())) {
+          std::pop_heap(cand.begin(), cand.end(), less_cand);
+          cand.back() = item;
+          std::push_heap(cand.begin(), cand.end(), less_cand);
+        }
       }
     }
     if (cand.empty()) continue;
@@ -571,7 +654,7 @@ void MovingMarket::abort_window(bool victims_untouched) {
   end_window(last_epoch_, {}, all_popped, nullptr);
 }
 
-bool MovingMarket::finish_refill(const RefillTicket& t, bool ok) {
+bool MovingMarket::finish_refill(const RefillTicket& t, bool ok, bool count_promotion) {
   if (t.owner != this || window_open_ || t.layer < 0 || t.layer >= NL_ || t.expert < 0 || t.expert >= E_ ||
       t.cls < 0 || static_cast<size_t>(t.cls) >= slots_.size() || t.cls != cls_of_layer_[static_cast<size_t>(t.layer)] ||
       t.slot < 0 || static_cast<size_t>(t.slot) >= slots_[static_cast<size_t>(t.cls)].size()) return false;
@@ -581,7 +664,7 @@ bool MovingMarket::finish_refill(const RefillTicket& t, bool ok) {
       slot_of_[i] != t.slot || gen_[i] != t.generation || st_[i] != State::Moving || leases_[i]) return false;
   r.refill = false;
   ready({mem::ItemKind::Expert, t.layer, t.expert}, ok);
-  if (ok) ++st_count_.promotions;
+  if (ok && count_promotion) ++st_count_.promotions;
   return true;
 }
 
@@ -701,20 +784,14 @@ std::vector<Landing> MovingMarket::place_lent(const std::vector<std::pair<int, i
   std::vector<Landing> out;
   if (!lent_open_ || window_open_) return out;
   std::vector<size_t> next(cls_.size());
-  uint64_t min_lent_blob = ~0ull;
-  bool any_lent_slots = false;
+  uint64_t min_lent_blob = UINT64_MAX;
   for (size_t c = 0; c < cls_.size(); ++c) {
     next[c] = static_cast<size_t>(cls_[c].n_slots);
-    if (next[c] < slots_[c].size()) {
-      any_lent_slots = true;
-      if (cls_[c].bytes > 0 && cls_[c].bytes < min_lent_blob) min_lent_blob = cls_[c].bytes;
-    }
+    if (slots_[c].size() > next[c] && cls_[c].bytes < min_lent_blob) min_lent_blob = cls_[c].bytes;
   }
-  if (!any_lent_slots) return out;
-  if (min_lent_blob == ~0ull) min_lent_blob = 1ull;
   uint64_t bytes = 0;
   for (const auto& [l, e] : items) {
-    if (bytes >= max_bytes || max_bytes - bytes < min_lent_blob) break;
+    if (max_bytes - bytes < min_lent_blob) break;
     if (l < 0 || l >= NL_ || e < 0 || e >= E_) continue;
     const size_t it = idx(l, e);
     if (slot_of_[it] >= 0 || pin_[it]) continue;
@@ -727,8 +804,7 @@ std::vector<Landing> MovingMarket::place_lent(const std::vector<std::pair<int, i
     }
     if (next[c] >= sl.size()) continue;  // this class's lent slots are full; others may still take theirs
     const uint64_t b = blob_[static_cast<size_t>(l)];
-    // Continue rather than break so smaller mixed-quant expert classes can pack remaining wave budget.
-    if (b > max_bytes - bytes) continue;
+    if (b > max_bytes - bytes) continue;  // keep scanning so smaller mixed-quant classes still pack
     const size_t s = next[c]++;
     SlotRec& r = sl[s];
     r.owner = static_cast<int>(it);
@@ -742,6 +818,60 @@ std::vector<Landing> MovingMarket::place_lent(const std::vector<std::pair<int, i
     pending_.push_back({static_cast<uint32_t>(it), 0, slot_addr(c, s)});
     out.push_back({l, e, static_cast<int>(c), static_cast<int>(s), true});
   }
+  st_count_.rent_per_byte = rent();
+  return out;
+}
+
+std::vector<RefillTicket> MovingMarket::place_lent_async(const std::vector<std::pair<int, int>>& items,
+                                                         uint64_t max_bytes, uint32_t completed_epoch,
+                                                         size_t* cursor, uint32_t epoch) {
+  std::vector<RefillTicket> out;
+  if (!lent_open_ || window_open_ || !max_bytes) return out;
+  std::vector<size_t> next(cls_.size());
+  for (size_t c = 0; c < cls_.size(); ++c) next[c] = static_cast<size_t>(cls_[c].n_slots);
+  uint64_t bytes = 0;
+  const size_t start = cursor ? std::min(*cursor, items.size()) : 0;
+  size_t first_deferred = items.size();
+  for (size_t k = start; k < items.size(); ++k) {
+    const auto [l, e] = items[k];
+    if (l < 0 || l >= NL_ || e < 0 || e >= E_) continue;
+    const size_t it = idx(l, e);
+    if (slot_of_[it] >= 0 || pin_[it]) continue;
+    const size_t c = static_cast<size_t>(cls_of_layer_[static_cast<size_t>(l)]);
+    auto& sl = slots_[c];
+    bool pending_free_after = false;
+    while (next[c] < sl.size()) {
+      const SlotRec& cand = sl[next[c]];
+      if (cand.owner < 0 && !cand.victim && !cand.refill && !cand.pf) {
+        if (exec::vx_reached(completed_epoch, cand.free_after)) break;
+        pending_free_after = true;
+      }
+      ++next[c];
+    }
+    if (next[c] >= sl.size()) {
+      if (pending_free_after && first_deferred == items.size()) first_deferred = k;
+      continue;
+    }
+    const uint64_t b = blob_[static_cast<size_t>(l)];
+    if (bytes + b > max_bytes) {
+      if (first_deferred == items.size()) first_deferred = k;
+      continue;  // keep scanning so smaller mixed-quant classes still pack into this wave
+    }
+    const size_t s = next[c]++;
+    SlotRec& r = sl[s];
+    r.owner = static_cast<int>(it);
+    r.gen++;
+    r.refill = true;
+    r.refill_epoch = epoch;
+    slot_of_[it] = static_cast<int>(s);
+    st_[it] = State::Moving;
+    gen_[it] = r.gen;
+    pin_[it] = 0;
+    used_ += b;
+    bytes += b;
+    out.push_back({this, l, e, static_cast<int>(c), static_cast<int>(s), r.gen, epoch});
+  }
+  if (cursor) *cursor = first_deferred;
   st_count_.rent_per_byte = rent();
   return out;
 }

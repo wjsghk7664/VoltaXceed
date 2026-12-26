@@ -6,7 +6,6 @@
 // Probabilities are doubles summed in token-id order, so the same logits and state give the same bits on every run.
 // Temperature 0 is greedy: the distribution is a point mass on the argmax of the masked, penalised logits (ties: the
 // lower token id, as the GPU argmax).
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -27,29 +26,24 @@ class Grammar {
   // allowed[t] = 1 if token t may follow in `state` (size = vocabulary)
   virtual void allowed(uint64_t state, std::vector<uint8_t>& allowed) const = 0;
   virtual uint64_t advance(uint64_t state, int32_t token) const = 0;
-
-  // Optional fast-path queries backed directly by cached 64-bit bitsets (default implementations fall back to allowed()).
-  virtual int32_t vocab_size() const { return -1; }
-  virtual bool is_token_allowed(uint64_t state, int32_t token, int32_t n_vocab) const {
-    if (token < 0 || token >= n_vocab) return false;
+  // Vocabulary size bound to this grammar (0 if unknown / dynamic).
+  virtual int32_t vocab_size() const { return 0; }
+  // Single-token membership query; implementations may avoid full-vocabulary trie walks.
+  virtual bool is_allowed(uint64_t state, int32_t token) const {
+    if (token < 0) return false;
     std::vector<uint8_t> ok;
     allowed(state, ok);
     return static_cast<size_t>(token) < ok.size() && ok[static_cast<size_t>(token)] != 0;
   }
-  virtual int32_t single_allowed_token(uint64_t state, int32_t n_vocab) const {
-    if (n_vocab <= 0) return -1;
-    std::vector<uint8_t> ok;
-    allowed(state, ok);
-    const int32_t lim = std::min<int32_t>(n_vocab, static_cast<int32_t>(ok.size()));
-    int32_t single = -1;
-    for (int32_t t = 0; t < lim; ++t) {
-      if (ok[static_cast<size_t>(t)] != 0) {
-        if (single >= 0) return -1;
-        single = t;
-      }
-    }
-    return single;
+  // Copies the packed uint32_t bitmask for [0, n_vocab) directly into `out` (length >= (n_vocab + 31) / 32).
+  // Returns false to fall back to `allowed()`.
+  virtual bool copy_allowed_u32(uint64_t state, uint32_t* out, int32_t n_vocab) const {
+    (void)state;
+    (void)out;
+    (void)n_vocab;
+    return false;
   }
+  // Packs up to `eff_vocab` allowed-token bits into `dst[0..n_words)` and returns full grammar vocab size.
   virtual int32_t allowed_bits32(uint64_t state, int32_t eff_vocab, uint32_t* dst, size_t n_words) const {
     std::vector<uint8_t> ok;
     allowed(state, ok);
@@ -64,17 +58,29 @@ class Grammar {
     }
     return m_sz;
   }
+  // If exactly one token in [0, vocab) is allowed from `state`, returns its id; otherwise returns -1.
+  virtual int32_t unique_allowed_token(uint64_t state) const {
+    std::vector<uint8_t> ok;
+    allowed(state, ok);
+    int32_t single = -1;
+    int cnt = 0;
+    for (size_t tid = 0; tid < ok.size(); ++tid) {
+      if (ok[tid] != 0) {
+        single = static_cast<int32_t>(tid);
+        if (++cnt > 1) return -1;
+      }
+    }
+    return cnt == 1 ? single : -1;
+  }
   // Returns up to `max_tokens` deterministic jump-forward tokens for a mandatory literal byte span
   // starting at `state` (empty when the grammar branches immediately). Used purely as lossless
   // speculative draft proposals verified by the exact target model.
   virtual std::vector<int32_t> forced_tokens(uint64_t state, int max_tokens) const {
     if (max_tokens <= 0) return {};
-    const int32_t vs = vocab_size();
-    const int32_t lim = vs > 0 ? vs : 0x7fffffff;
     std::vector<int32_t> out;
     uint64_t cur = state;
     for (int i = 0; i < max_tokens; ++i) {
-      const int32_t t = single_allowed_token(cur, lim);
+      const int32_t t = unique_allowed_token(cur);
       if (t < 0) break;
       out.push_back(t);
       cur = advance(cur, t);
@@ -113,7 +119,8 @@ struct SamplerConfig {
   // (T = 1 after the mask and penalties); the token after the accepted run is still the argmax. R = relax_r, or
   // relax_r_prose on the windows the prose rule calls prose (`prose` set; spec/prose.h, the request's ProseState).
   float relax_r = 0.f;        // 0 = exact; threshold 0.30
-  float relax_r_prose = 0.f;  // threshold 0.10 (with `prose`)
+  float relax_r_prose = -1.f; // < 0 = inherit relax_r; 0 = lossless prose; > 0 = prose threshold (default 0.10 with `prose`)
+  bool relax_domain = false;  // 5-domain adaptive profile (--mode fast / --relax auto: Prose 0.10, Struct 0.25, Code 0.45, JSON/Think 0.0)
   std::shared_ptr<const ProseTable> prose;
 
   bool greedy() const { return temperature <= 0.f; }

@@ -107,9 +107,9 @@ Vendored copies live in `third_party/` with their `LICENSE` file and a `SOURCE.t
 - **nlohmann/json 3.12.0** (`third_party/nlohmann/`):
   - Copyright (c) 2013-2025 Niels Lohmann, MIT (`third_party/nlohmann/LICENSE`).
   - From llama.cpp's `vendor/nlohmann` (`anyei/llamacpp-v100` `d6c02899`). Unchanged.
-- **stb_image.h 2.30** (`third_party/stb/`):
-  - Copyright (c) 2017 Sean Barrett, dual-licensed Public Domain / MIT (`third_party/stb/LICENSE`).
-  - Used unchanged in `src/serve/ds41_backend.cpp` for in-memory image header validation (`stbi_info_from_memory`) and RGB decoding (`stbi_load_from_memory`).
+- **stb_image.h v2.34** (`third_party/stb/stb_image.h`):
+  - Sean Barrett et al. (https://github.com/nothings/stb), dual-licensed Public Domain (Unlicense) / MIT. Unchanged.
+  - Used by `src/vision/image.cpp` for PNG/JPEG/BMP/GIF/TGA/PNM decoding.
 - **minja** (`third_party/minja/`):
   - Copyright 2024 Google LLC, MIT (`third_party/minja/LICENSE`).
   - From llama.cpp's `vendor/minja` (via `lshAlgorithm/MoE-SpAc` `77bb9cf1`).
@@ -138,7 +138,7 @@ Vendored copies live in `third_party/` with their `LICENSE` file and a `SOURCE.t
   - `vx_gbnf.cpp/.h`: Adapted from `src/llama-grammar.cpp` (GBNF parser and stack matcher, without vocabulary/sampler coupling; changes listed in `vx_gbnf.h`).
   - `vx_json_schema_to_grammar.cpp/.h`: Adapted from `common/json-schema-to-grammar.cpp` (changes listed in `vx_json_schema_to_grammar.cpp`).
   - Pristine copies of the two originals are kept next to them for comparison.
-  - `src/serve/tokenizer.cpp`: Follows `src/unicode.cpp`'s `qwen35` and `tekken` / `tekken-num3` (Tekken v15) pre-tokenizers.
+  - `src/serve/tokenizer.cpp`: Follows `src/unicode.cpp`'s `qwen35` pre-tokenizer.
 - **Strata** (see the Strata section above for the license text):
   - `src/serve/tokenizer.cpp`: Follows `tools/strata_tokenizer.py` (BPE order, special-token rules, byte mapping) and was checked against it (0 mismatches).
   - `src/platform/platform_common.cpp` (`ensure_cuda_runtime_env`): Adapts `src/apps/generate.cpp`:
@@ -162,62 +162,6 @@ Vendored copies live in `third_party/` with their `LICENSE` file and a `SOURCE.t
 The MIT License (MIT)
 
 Copyright (c) 2017 yhirose
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-```
-
-## nlohmann/json
-
-`third_party/nlohmann/json.hpp` (`nlohmann/json` 3.12.0, https://github.com/nlohmann/json) is included under the MIT License:
-
-```text
-MIT License
-
-Copyright (c) 2013-2025 Niels Lohmann
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-```
-
-## minja
-
-`third_party/minja/` (`minja`, https://github.com/google/minja) is included under the MIT License:
-
-```text
-MIT License
-
-Copyright 2024 Google LLC
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -330,22 +274,16 @@ The hybrid CPU/PCIe water-filling split formula is adapted from FreeToken under 
   - Reference-evaluator expert deferral rule (`defer_n` lowest-ranked non-resident experts added to the next layer).
   - Follows the `max_deferred_experts_per_token` concept in KTransformers `kt-kernel` (`python/experts_base.py`).
   - Upstream: https://github.com/kvcache-ai/ktransformers (commit `a694e718`, Copyright (c) 2024 KVCache.AI, Apache License 2.0).
-- **VTQ 1.0 (Volta Tensor Quant)** (`src/quant/vtq.h`, `src/kern/vtq_*.cuh`, `src/mistral5/mistral5_vtq.cuh`):
-  - Block layout, quadpair codebooks, and reference decoder conform to VTQ 1.0.
-  - Upstream: https://github.com/wjsghk7664/VTQ (Copyright 2026 VTQ Contributors, Apache License 2.0).
-- **FITQ 1.0** (`src/quant/fitq.h`, `src/kern/fitq_*.cuh`):
-  - Block descriptors, FWHT-128 Hadamard transform, and trellis codebooks conform to the FITQ 1.0 format specification.
-  - Reference: `FORMAT.md` sections 6.1–6.3 (Apache License 2.0 reference decoder).
-- **Mistral 5 & Tekken v15** (`src/model/mistral5.cpp`, `src/mistral5/`, `src/serve/tokenizer.cpp`, `src/serve/openai.cpp`):
-  - Clean-room Volta `sm_70` C++/CUDA engine and serving support conforming to public Mistral 5 (`NemoChonk-Nano-95B-A7B-Preview`) specifications.
-  - Covers Gated Delta Product + Sparse MQA/DSA + Wide Residual + Latent MoE + `mistral5_mtp`, Tekken v15 (`tekken-num3`), and Mistral v15 `[THINK]` / `[TOOL_CALLS]` formats.
-  - No upstream source code is copied.
 - **S3-FIFO** (`src/offload/s3_fifo.h`):
   - Clean-room C++20 implementation of the S3-FIFO eviction algorithm.
   - Reference: Juncheng Yang, Yazhuo Zhang, Ziyue Qiu, Yao Yue, and Rashmi Vinayak, *"FIFO queues are all you need for cache eviction"*, SOSP 2023.
 - **Token Recycling** (`src/spec/token_recycling.h`):
   - Clean-room C++20 implementation of adjacency/trigram draft cache techniques.
   - Inspired by Luo et al., *"Turning Trash into Treasure: Accelerating Inference of Large Language Models with Token Recycling"*, 2024, and REST, He et al., NAACL 2024.
+- **VTQ 1.0 Codec Bridge** (`tools/hy4/convert_hf_hy4_flash_vtq.py`, `tools/ds41/convert_hf_ds41_vtq.py`):
+  - Native CUDAXceed converters emit canonical VTQ 1.0 GGUF v3 weights (`VTQ_T2..VTQ_T5`, type band 64..69) using either the built-in CUDA encoder library (`libvtq_encoder.so` / `vtq_encoder.dll`) or an optional external CPU reference `vtq_codec.py` (Apache License 2.0).
+- **Hy4.1-flash & TuringQ (TQ4) Clean-Room Engines** (`src/hy4/*`, `src/model/hy4.cpp`, `src/arch/turing/*`, `tools/turing/verify_turingq_imma4.py`):
+  - Clean-room C++20/CUDA/Python implementations authored for CUDAXceed under the MIT License (zero third-party copyleft or restricted-license source code).
 
 ### Apache License, Version 2.0
 

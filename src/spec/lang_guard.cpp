@@ -166,24 +166,8 @@ bool is_chat_role_header_bytes(const uint8_t* bytes, size_t len) {
 }
 
 bool looks_like_special_token(const std::string& s) {
-  if (s.size() >= 4 && s.front() == '<' && s.back() == '>') {
-    if (s[1] == '|' || s.rfind("<|", 0) == 0) return true;
-    static constexpr std::string_view kFwOpen = "<\xEF\xBD\x9C";
-    static constexpr std::string_view kFwClose = "\xEF\xBD\x9C>";
-    if (s.size() >= kFwOpen.size() + kFwClose.size() &&
-        s.compare(0, kFwOpen.size(), kFwOpen) == 0 &&
-        s.compare(s.size() - kFwClose.size(), kFwClose.size(), kFwClose) == 0) {
-      return true;
-    }
-  }
-  if (s.size() >= 6 && s.front() == '[' && s.back() == ']') {
-    if (s == "[THINK]" || s == "[/THINK]" || s == "[TOOL_CALLS]" ||
-        s == "[INST]" || s == "[/INST]" || s == "[SYSTEM_PROMPT]" || s == "[/SYSTEM_PROMPT]" ||
-        s == "[CALL_ID]" || s == "[ARGS]" || s == "[TOOL_RESULTS]" || s == "[/TOOL_RESULTS]") {
-      return true;
-    }
-  }
-  return false;
+  return s.size() >= 4 && s.front() == '<' && s.back() == '>' &&
+         (s[1] == '|' || s.rfind("<|", 0) == 0);
 }
 
 bool is_exempt_unit_lower(std::string_view lower) {
@@ -418,8 +402,6 @@ std::vector<std::string_view> extract_user_turns(std::string_view text) {
   scan_marker("<|im_start|>user\n", "<|im_end|>");
   if (turns.empty()) scan_marker("<|im_start|>user\r\n", "<|im_end|>");
   if (turns.empty()) scan_marker("<|start_header_id|>user<|end_header_id|>", "<|eot_id|>");
-  if (turns.empty()) scan_marker("<\xEF\xBD\x9C" "User\xEF\xBD\x9C>", "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>");
-  if (turns.empty()) scan_marker("[INST]", "[/INST]");
   return turns;
 }
 
@@ -440,20 +422,13 @@ std::string_view extract_system_turn(std::string_view text) {
 }
 
 std::string_view strip_trailing_assistant_prompt(std::string_view text) {
-  static constexpr std::string_view kFwAsst = "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>";
-  static constexpr std::string_view kFwEos = "<\xEF\xBD\x9C" "end\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C>";
   if (const size_t p = text.rfind("<|im_start|>assistant"); p != std::string_view::npos) {
     text = text.substr(0, p);
   } else if (const size_t p2 = text.rfind("<|start_header_id|>assistant"); p2 != std::string_view::npos) {
     text = text.substr(0, p2);
-  } else if (const size_t p3 = text.rfind(kFwAsst); p3 != std::string_view::npos) {
-    text = text.substr(0, p3);
   }
   while (text.size() >= 10 && text.substr(text.size() - 10) == "<|im_end|>") {
     text.remove_suffix(10);
-  }
-  while (text.size() >= kFwEos.size() && text.substr(text.size() - kFwEos.size()) == kFwEos) {
-    text.remove_suffix(kFwEos.size());
   }
   return text;
 }
@@ -589,11 +564,8 @@ LangGuardMask build_lang_guard_mask_from_tokens(const std::vector<std::string>& 
   for (int32_t tid = 0; tid < out.vocab; ++tid) {
     out.tok_utf8_off[static_cast<size_t>(tid)] = static_cast<uint32_t>(out.tok_utf8_pool.size());
     const std::string& tok_s = tokens[static_cast<size_t>(tid)];
-    const bool think_tag = tok_s == "<think>" || tok_s == "</think>";
     const bool is_ctrl = (special_floor >= 0 && tid >= special_floor) ||
-                         (static_cast<size_t>(tid) < token_types.size() &&
-                          (token_types[static_cast<size_t>(tid)] == 3 ||
-                           (token_types[static_cast<size_t>(tid)] == 4 && think_tag))) ||
+                         (static_cast<size_t>(tid) < token_types.size() && token_types[static_cast<size_t>(tid)] == 3) ||
                          looks_like_special_token(tok_s);
     if (tok_s.empty()) {
       if (is_ctrl) out.control_bits[static_cast<size_t>(tid >> 5)] |= (1u << (tid & 31));
@@ -627,27 +599,26 @@ LangGuardMask build_lang_guard_mask_from_tokens(const std::vector<std::string>& 
       if (cp == 0xFFFDu) has_invalid_utf8 = true;
       if (is_banned_script_cp(cp)) {
         ban_script = true;
-        break;
-      }
-      if (is_hangul_cp(cp)) {
+      } else if (is_hangul_cp(cp)) {
         has_hangul = true;
-        if (ban_hangul) {
-          ban_script = true;
-          break;
-        }
-      }
-      if (ban_ascii_latin && is_ascii_letter_cp(cp)) {
+        if (ban_hangul) ban_script = true;
+      } else if (ban_ascii_latin && is_ascii_letter_cp(cp)) {
         ban_script = true;
-        break;
-      }
-      if (ban_ext_latin && is_extended_latin_letter_cp(cp)) {
+      } else if (ban_ext_latin && is_extended_latin_letter_cp(cp)) {
         ban_script = true;
-        break;
+      } else if (is_banned_foreign_punct_cp(cp)) {
+        ban_punct = true;
       }
-      if (is_banned_foreign_punct_cp(cp)) ban_punct = true;
     }
     if (has_hangul) {
       out.hangul_bits[static_cast<size_t>(tid >> 5)] |= (1u << (tid & 31));
+      ++out.n_hangul;
+    }
+    // Populate English soft-penalty mask independently of profile hard-bans (e.g., so auto-ko-only
+    // disarmed by a technical acronym still honors --ko-en-penalty; hard ban always takes precedence when active).
+    if (!has_hangul && !has_invalid_utf8 && is_en_soft_prose_token(bytes, blen)) {
+      out.en_soft_bits[static_cast<size_t>(tid >> 5)] |= (1u << (tid & 31));
+      ++out.n_en_soft;
     }
     if (ban_script) {
       out.ban_bits[static_cast<size_t>(tid >> 5)] |= (1u << (tid & 31));
@@ -677,14 +648,6 @@ LangGuardMask build_lang_guard_mask_from_tokens(const std::vector<std::string>& 
         ++out.n_banned_cjk_byte;
         continue;
       }
-    }
-    if (has_hangul) {
-      ++out.n_hangul;
-      continue;
-    }
-    if (!has_invalid_utf8 && is_en_soft_prose_token(bytes, blen)) {
-      out.en_soft_bits[static_cast<size_t>(tid >> 5)] |= (1u << (tid & 31));
-      ++out.n_en_soft;
     }
   }
   out.tok_utf8_off[static_cast<size_t>(out.vocab)] = static_cast<uint32_t>(out.tok_utf8_pool.size());
@@ -756,7 +719,53 @@ void populate_en_soft_from_gguf(LangGuardMask& mask, const gguf::ModelFiles& mf,
   if (mask.vocab <= 0) mask.vocab = tmp.vocab;
 }
 
-LangGuardMask load_lang_guard_mask_file(const std::filesystem::path& path, int32_t vocab_size) {
+namespace {
+void apply_aux_mask_preserving_ban_bits(LangGuardMask& mask, LangGuardMask&& tmp, LangGuardProfile profile) {
+  mask.profile = profile;
+  mask.control_bits = std::move(tmp.control_bits);
+  mask.role_bits = std::move(tmp.role_bits);
+  mask.hangul_bits = std::move(tmp.hangul_bits);
+  mask.n_hangul = tmp.n_hangul;
+  mask.en_soft_bits = std::move(tmp.en_soft_bits);
+  mask.n_en_soft = tmp.n_en_soft;
+  mask.tok_utf8_pool = std::move(tmp.tok_utf8_pool);
+  mask.tok_utf8_off = std::move(tmp.tok_utf8_off);
+  if (mask.vocab <= 0) mask.vocab = tmp.vocab;
+  if (!mask.ban_bits.empty() && tmp.ban_bits.size() == mask.ban_bits.size() &&
+      tmp.trigger_ban_bits.size() == mask.ban_bits.size()) {
+    mask.trigger_ban_bits.resize(mask.ban_bits.size(), 0u);
+    for (size_t w = 0; w < mask.ban_bits.size(); ++w) {
+      // Preserve every custom ban bit as an auto-mode trigger EXCEPT fullwidth punctuation tokens
+      // (which stay banned in output without disarming auto mode when pasted in user prompts).
+      const uint32_t non_trigger_punct = tmp.ban_bits[w] & ~tmp.trigger_ban_bits[w];
+      mask.trigger_ban_bits[w] = mask.ban_bits[w] & ~non_trigger_punct;
+    }
+  }
+}
+}  // namespace
+
+void populate_lang_guard_aux_from_tokens(LangGuardMask& mask, const std::vector<std::string>& tokens,
+                                         const std::vector<int32_t>& token_types, int32_t special_floor,
+                                         LangGuardProfile profile) {
+  LangGuardMask tmp = build_lang_guard_mask_from_tokens(tokens, token_types, special_floor, profile);
+  apply_aux_mask_preserving_ban_bits(mask, std::move(tmp), profile);
+}
+
+bool populate_lang_guard_aux_from_gguf(LangGuardMask& mask, const gguf::ModelFiles& mf, int32_t vocab_size,
+                                       LangGuardProfile profile) {
+  mask.profile = profile;
+  const auto* tv = mf.kv("tokenizer.ggml.tokens");
+  if (!tv || tv->type != gguf::ValueType::ARRAY || tv->elem != gguf::ValueType::STRING || tv->strings.empty()) {
+    return false;
+  }
+  const int32_t eff_vocab = vocab_size > 0 ? vocab_size : mask.vocab;
+  LangGuardMask tmp = build_lang_guard_mask_from_gguf(mf, eff_vocab, profile);
+  apply_aux_mask_preserving_ban_bits(mask, std::move(tmp), profile);
+  return true;
+}
+
+LangGuardMask load_lang_guard_mask_file(const std::filesystem::path& path, int32_t vocab_size,
+                                        LangGuardProfile profile) {
   if (vocab_size <= 0) fail("lang-guard: invalid vocab size {}", vocab_size);
   const std::string path_u8 = platform::path_to_utf8(path);
   std::ifstream f(path, std::ios::binary | std::ios::ate);
@@ -771,6 +780,7 @@ LangGuardMask load_lang_guard_mask_file(const std::filesystem::path& path, int32
   f.seekg(0, std::ios::beg);
   LangGuardMask out;
   out.vocab = vocab_size;
+  out.profile = profile;
   out.ban_bits.resize(need_words, 0u);
   f.read(reinterpret_cast<char*>(out.ban_bits.data()), static_cast<std::streamsize>(need_words * sizeof(uint32_t)));
   if (!f) fail("lang-guard: short read from --ban-mask {}", path_u8);
@@ -790,29 +800,6 @@ LangGuardMask load_lang_guard_mask_file(const std::filesystem::path& path, int32
   return out;
 }
 
-static bool is_qwen_reasoning_preamble(std::string_view body) {
-  constexpr std::string_view prefix = "Reasoning effort is set to ";
-  const auto first = body.find_first_not_of(" \t\r\n");
-  if (first == body.npos) return false;
-  body.remove_prefix(first);
-  body = body.substr(0, body.find_last_not_of(" \t\r\n") + 1);
-  if (!body.starts_with(prefix)) return false;
-  body.remove_prefix(prefix.size());
-  const auto dot = body.find('.');
-  if (dot == body.npos) return false;
-  const auto effort = body.substr(0, dot);
-  if (effort != "off" && effort != "minimal" && effort != "low" && effort != "medium" &&
-      effort != "high" && effort != "xhigh") return false;
-  body.remove_prefix(dot + 1);
-  const auto next = body.find_first_not_of(" \t\r\n");
-  if (next == body.npos) return true;
-  if (next == 0) return false;
-  body.remove_prefix(next);
-  return body == "Please think carefully through the task, validate key assumptions, consider plausible alternatives, "
-                 "and prioritize correctness, consistency, and clarity in the final answer." ||
-         body == "Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.";
-}
-
 bool should_enable_lang_guard(LangGuardMode mode, const LangGuardMask& mask,
                               const std::vector<int32_t>& prompt_tokens) {
   if (mode == LangGuardMode::Off || mask.empty()) return false;
@@ -826,21 +813,11 @@ bool should_enable_lang_guard(LangGuardMode mode, const LangGuardMask& mask,
     const int32_t tok = prompt_tokens[i];
     if (mask.profile == LangGuardProfile::KoOnly) {
       if (mask.is_hangul(tok)) seen_hangul = true;
-      if (i > 0 && mask.is_control(prompt_tokens[i - 1]) && mask.is_role(tok)) {
-        if (mask.token_utf8(prompt_tokens[i - 1]) == "<|im_start|>" && mask.token_utf8(tok) == "system") {
-          size_t end = i + 1;
-          while (end < prompt_tokens.size() && !mask.is_control(prompt_tokens[end]) && end - i <= 512) ++end;
-          if (end < prompt_tokens.size() && mask.token_utf8(prompt_tokens[end]) == "<|im_end|>" &&
-              is_qwen_reasoning_preamble(decode_tokens_slice(mask, prompt_tokens, i + 1, end))) {
-            i = end;
-          }
-        }
-        continue;
-      }
+      if (i > 0 && mask.is_control(prompt_tokens[i - 1]) && mask.is_role(tok)) continue;
     }
     if (mask.is_trigger_banned(tok)) return false;
   }
-  if (mask.profile == LangGuardProfile::KoOnly && !seen_hangul) return false;
+  if (mask.profile == LangGuardProfile::KoOnly && !mask.hangul_bits.empty() && !seen_hangul) return false;
   return true;
 }
 

@@ -1,12 +1,12 @@
 #pragma once
-// Pure C++20 CUDA architecture compatibility matcher shared by host VRAM planning
+// Pure C++20 CUDA architecture compatibility matcher shared by host VRAM planning (prefill/host_plan.h)
 // and runtime GPU probe (probe/probe_cuda.cu).
 // Follows NVIDIA CUDA binary (cubin) and PTX compatibility rules:
 //   - Regular SASS (sm_N / N-real): compatible with same major version and minor >= arch_minor.
 //   - Architecture-accelerated ('a' suffix, e.g. 90a / 100a / 120a): exact CC match only.
 //   - Family-specific ('f' suffix, e.g. 100f / 120f): same major version and minor >= arch_minor (both SASS and PTX).
 //   - Regular virtual PTX (compute_N / N-virtual): forward-compatible with any CC >= arch_num (including higher major).
-//   - Bare arch token (e.g. "70"): CMake compiles both SASS and PTX.
+//   - Bare arch token (e.g. "86"): CMake compiles both SASS and PTX.
 
 #include <cstddef>
 #include <string_view>

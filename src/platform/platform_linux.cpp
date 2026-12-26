@@ -109,7 +109,10 @@ MappedFile::MappedFile(const fs::path& p) : path_(p) {
       if (pf_mode >= 2) {
         pf_len = size_;
       } else if (avail > kHeadroom) {
-        const uint64_t budget = avail - kHeadroom;
+        // When the mapped model exceeds half of available RAM (e.g., 194 GB FITQ on a 256 GB host),
+        // cap automatic background page-cache prefetch to avail/4 so it never fights pinned cudaHostAlloc slabs!
+        const uint64_t raw_budget = avail - kHeadroom;
+        const uint64_t budget = (size_ > avail / 2) ? std::min<uint64_t>(raw_budget, avail / 4) : raw_budget;
         uint64_t prev = g_prefetch_claimed.load(std::memory_order_relaxed);
         while (prev < budget) {
           const uint64_t take = std::min(size_, budget - prev);
@@ -131,9 +134,12 @@ MappedFile::MappedFile(const fs::path& p) : path_(p) {
             const uint64_t total_pf = pf_len;
             try {
               const int dfd = dfd_guard.fd;
-              std::thread t([dfd, first, total_pf]() {
+              auto cancel = std::make_shared<std::atomic<bool>>(false);
+              prefetch_cancel_ = cancel;
+              std::thread t([dfd, first, total_pf, cancel]() {
                 constexpr uint64_t kChunk = 256ull << 20;
                 for (uint64_t off = first; off < total_pf; off += kChunk) {
+                  if (cancel->load(std::memory_order_relaxed)) break;
                   const uint64_t n = std::min(kChunk, total_pf - off);
                   (void)::posix_fadvise(dfd, static_cast<off_t>(off), static_cast<off_t>(n), POSIX_FADV_WILLNEED);
                 }
@@ -142,6 +148,7 @@ MappedFile::MappedFile(const fs::path& p) : path_(p) {
               dfd_guard.release();
               t.detach();
             } catch (...) {
+              prefetch_cancel_.reset();
               // Best-effort prefetch: dfd_guard closes dfd cleanly; fall back to inline advise.
               (void)::posix_fadvise(fd, static_cast<off_t>(first), static_cast<off_t>(pf_len - first), POSIX_FADV_WILLNEED);
             }
@@ -156,6 +163,10 @@ MappedFile::MappedFile(const fs::path& p) : path_(p) {
 }
 
 void MappedFile::close() {
+  if (prefetch_cancel_) {
+    prefetch_cancel_->store(true, std::memory_order_relaxed);
+    prefetch_cancel_.reset();
+  }
   if (prefetch_claimed_ > 0) {
     const uint64_t drop = prefetch_claimed_;
     prefetch_claimed_ = 0;
@@ -174,6 +185,7 @@ void MappedFile::close() {
 
 MappedFile::~MappedFile() { close(); }
 void MappedFile::drop_cache(bool whole_file) const {
+  if (prefetch_cancel_) prefetch_cancel_->store(true, std::memory_order_relaxed);
   if (!data_ || size_ == 0) return;
   std::vector<std::pair<uint64_t, uint64_t>> ranges;
   if (!whole_file) {
@@ -203,7 +215,9 @@ void MappedFile::advise_willneed(uint64_t offset, uint64_t length) const {
   const uint64_t clamped_len = std::min(length, size_ - offset);
   const uint64_t end_raw = offset + clamped_len;
   const uint64_t b = offset & ~(kPage - 1);
-  const uint64_t e = (end_raw > size_ - (kPage - 1)) ? size_ : std::min(size_, (end_raw + kPage - 1) & ~(kPage - 1));
+  const uint64_t e = (size_ <= kPage - 1 || end_raw > size_ - (kPage - 1))
+                         ? size_
+                         : std::min(size_, (end_raw + kPage - 1) & ~(kPage - 1));
   if (e > b) {
     {
       std::lock_guard<std::mutex> lk(keep_mu_);
@@ -211,6 +225,10 @@ void MappedFile::advise_willneed(uint64_t offset, uint64_t length) const {
     }
     ::madvise(const_cast<uint8_t*>(data_ + b), e - b, MADV_WILLNEED);
   }
+}
+void MappedFile::advise_random() const {
+  if (!data_ || size_ == 0) return;
+  ::madvise(const_cast<uint8_t*>(data_), size_, MADV_RANDOM);
 }
 MappedFile::MappedFile(MappedFile&& o) noexcept { *this = std::move(o); }
 MappedFile& MappedFile::operator=(MappedFile&& o) noexcept {
@@ -220,6 +238,7 @@ MappedFile& MappedFile::operator=(MappedFile&& o) noexcept {
     data_ = o.data_;
     size_ = o.size_;
     prefetch_claimed_ = o.prefetch_claimed_;
+    prefetch_cancel_ = std::move(o.prefetch_cancel_);
     path_ = std::move(o.path_);
     keep_ranges_ = std::move(o.keep_ranges_);
     o.data_ = nullptr;

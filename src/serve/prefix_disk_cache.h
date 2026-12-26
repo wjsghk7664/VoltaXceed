@@ -335,8 +335,9 @@ class PrefixDiskCache {
     };
     std::vector<Rec> files;
     uint64_t total = 0;
+    const std::filesystem::path dir_p = platform::utf8_path(dir_);
     std::error_code ec;
-    for (const auto& de : std::filesystem::directory_iterator(platform::utf8_path(dir_), ec)) {
+    for (const auto& de : std::filesystem::directory_iterator(dir_p, ec)) {
       uint64_t sz = 0;
       uint64_t ts = 0;
       if (!verify_owned_cache_file(de.path(), &sz, &ts)) continue;

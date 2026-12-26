@@ -11,6 +11,8 @@ bool enabled() { return false; }
 bool live_enabled() { return false; }
 bool tap_dump_enabled() { return false; }
 bool mtp_hid_dump_enabled() { return false; }
+void set_runtime_model_dir(const std::string&) {}
+std::string active_model_dir() { return {}; }
 TapConfig resolve_tap_config(int, int) { return TapConfig{}; }
 TapConfig session_tap_config(const Session*) { return TapConfig{}; }
 bool is_dmtp(const Session*) { return false; }
@@ -27,19 +29,14 @@ void enqueue_tap_final_mixed(const exec::WindowHeader*, int, const float*, int, 
 void enqueue_tap_final_mixed_plain(int, const float*, int, void*, int, cudaStream_t) {}
 
 void on_window_begin(Session*, int, const void*, int, int, const int32_t*, const int*, int32_t, float, bool, bool) {}
-void on_window_begin_multi(Session*, const void*, int) {}
-bool on_multi_commit_and_kick(Session*, const void*, const MultiCommitReq*, int, bool, cudaStream_t) { return false; }
 void on_window_disarm(Session*, bool, bool) {}
 void enqueue_l45_signal(Session*, cudaStream_t) {}
 
-Session* create_session(const gguf::ModelFiles&, int, int, int, int, int, int,
-                        bool, const std::vector<int>&,
-                        const ModelFootprintHint&, int, const DraftPlanOverride&) { return nullptr; }
-bool init_session_peer_tp(Session*, const std::vector<int>&) { return false; }
+Session* create_session(const gguf::ModelFiles&, int, int, int, int, int, int, const ModelFootprintHint&, int, const DraftPlanOverride&, const std::vector<int>&) { return nullptr; }
 bool destroy_session(Session*) { return true; }
 void reset_req(Session*, int) {}
 void invalidate_req(Session*, int) {}
-bool snapshot_req(Session*, int, SlotSnapshot& out) { out = {}; return false; }
+bool snapshot_req(Session*, int, SlotSnapshot&) { return false; }
 bool restore_req(Session*, int, const SlotSnapshot&) { return false; }
 
 void on_commit(Session*, int, const void*, const int*, const int*, const int32_t*, int, bool, cudaStream_t) {}
@@ -88,11 +85,7 @@ void set_slot_lang_guard_code(Session*, int, int32_t) {}
 
 int acquire_replica_draft_device() { return -1; }
 void release_replica_draft_device(int) {}
-ScopedPinnedDraftDevice::ScopedPinnedDraftDevice(int dev) : prev(tls_pinned_draft_device()) {
-  tls_pinned_draft_device() = dev;
-}
-ScopedPinnedDraftDevice::~ScopedPinnedDraftDevice() {
-  tls_pinned_draft_device() = prev;
-}
+ScopedPinnedDraftDevice::ScopedPinnedDraftDevice(int) {}
+ScopedPinnedDraftDevice::~ScopedPinnedDraftDevice() = default;
 
 }  // namespace vx::spec::dflash2

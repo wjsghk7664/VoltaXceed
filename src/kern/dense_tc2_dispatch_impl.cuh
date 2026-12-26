@@ -22,18 +22,15 @@
 #include "kern/registry.h"
 #include "platform/platform.h"
 
-namespace vx::gpu {
-void engine_set_fast_fp32_math(bool enable);
-}  // namespace vx::gpu
-
+namespace vx::gpu { void engine_set_fast_fp32_math(bool enable); }
 namespace vx::kern::dense {
-// VX_TC2_OUT_R2=1: Q6_K out projection (K 6144 x M 2560) R2 on TC2 v3 (faster than gemv2
-// Q6_MINB in the inject form; distinct bit class from gemv2)
+// kNumShapeClasses, kTc2FmtSuperBytes, kTc2FmtLabels, kTc2StaticDeviceBytes, Tc2AutotuneState live in kern/dense_tc2_dispatch.cuh
+
 inline bool tc2_out_r2_on() {
   static const bool on = [] { const char* e = std::getenv("VX_TC2_OUT_R2"); return !(e && e[0] == '0'); }();
   return on;
 }
-// Winner codes per (shape_class, bucket): 0 = gemv2, 1 = tc2 (m8n8k4), 2 = tc2v3 (m8n8k4 smem), 3 = tc2_16816 (sm_75+ m16n8k16).
+
 inline std::mutex& tc2_autotune_mutex() {
   static std::mutex mu;
   return mu;
@@ -60,7 +57,7 @@ Tc2AutotuneState tc2_autotune_state(int dev) {
 }
 
 int tc2_shape_class(int K, int M) {
-  if (K <= 0 || M < 16 || (K % 256) != 0 || (M % 16) != 0) return -1;
+  if (K <= 0 || M < 16 || (K % 128) != 0 || (M % 16) != 0) return -1;
   if ((K == 6144 && M == 2560) || (K == 4096 && M == 2048)) return 0;
   if (K == 2560) {
     if (M == 248320) return 1;
@@ -138,7 +135,7 @@ inline bool tc2_dispatch_use_v3(int type, const GemvArgs& a, int R) {
     const int b = R <= 2 ? 0 : R <= 4 ? 1 : 2;
     return st.win[sc][b] == 2 && tc2v3::tc2_supported(type, a, R);
   }
-  return vx::arch::tc2_static_use_v3(R, a.ncols, a.total_rows, tc2_out_r2_on()) &&
+  return vx::arch::tc2_static_use_v3(R, a.ncols, a.total_rows, tc2_out_r2_on(), st.cc_major, st.cc_minor) &&
          tc2_dispatch_winner(type, a.ncols, a.total_rows, R) &&
          tc2v3::tc2_supported(type, a, R);
 }
@@ -154,10 +151,18 @@ inline int tc2_dispatch_variant(int type, const GemvArgs& one, int R) {
   if (st.tuned_mask & (1u << static_cast<unsigned>(fi))) {
     const uint8_t w = st.win_fmt[fi][sc][b];
     if (w == 3) return tc2_16816::supported(type, one, R) ? 3 : 0;
+#if !defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_VOLTA)
     if (w == 2) return (type == T_Q6_K && tc2v3::tc2_supported(type, one, R)) ? 2 : 0;
     if (w == 1) return (type == T_Q6_K && tc2_dispatch_safe(type, one, R)) ? 1 : 0;
+#endif
     return 0;
   }
+#if (defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_TURING)) && !defined(CX_ARCH_PACK_VOLTA)
+  return 0;
+#else
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_TURING)
+  if (st.cc_major != 7 || st.cc_minor != 0) return 0;
+#endif
   if (type != T_Q6_K) return 0;
   if (st.active) {
     const uint8_t w = st.win[sc][b];
@@ -168,6 +173,7 @@ inline int tc2_dispatch_variant(int type, const GemvArgs& one, int R) {
   if (!tc2_dispatch_winner(type, one.ncols, one.total_rows, R)) return 0;
   if (tc2_dispatch_use_v3(type, one, R)) return 2;
   return tc2_dispatch_safe(type, one, R) ? 1 : 0;
+#endif
 }
 
 inline void record_tc2_autotune_into_registry(Registry& reg, const CardKey& card, int dev = -1) {
@@ -351,7 +357,7 @@ inline bool load_tc2_autotune_cache(int dev, int cc, Tc2AutotuneState& state) {
   };
 
   long long schema = 0, file_cc = 0, mask_ll = 0;
-  if (!find_int_field(text, "schema", schema) || schema != 1) return false;
+  if (!find_int_field(text, "schema", schema) || schema != 4) return false;
   if (!find_int_field(text, "cc", file_cc) || file_cc != cc) return false;
   if (!find_int_field(text, "tuned_mask", mask_ll) || mask_ll <= 0) return false;
   const std::string expected_bid = "\"build_id\": \"" + std::string(::vx::platform::build_id()) + "\"";
@@ -413,7 +419,7 @@ inline void save_tc2_autotune_cache(int dev, int cc, const Tc2AutotuneState& sta
     std::ofstream out(tmp_p, std::ios::binary | std::ios::trunc);
     if (!out) return;
     out << "{\n"
-        << "  \"schema\": 1,\n"
+        << "  \"schema\": 4,\n"
         << "  \"cc\": " << cc << ",\n"
         << "  \"build_id\": \"" << ::vx::platform::build_id() << "\",\n"
         << "  \"tuned_mask\": " << state.tuned_mask << ",\n"
@@ -453,8 +459,7 @@ inline void save_tc2_autotune_cache(int dev, int cc, const Tc2AutotuneState& sta
   }
 }
 
-void tc2_maybe_autotune(cudaStream_t st, Registry* reg, const CardKey* card,
-                        uint32_t fmt_mask) {
+void tc2_maybe_autotune(cudaStream_t st, Registry* reg, const CardKey* card, uint32_t fmt_mask) {
   int dev = 0;
   VX_CK(cudaGetDevice(&dev));
   const auto arch_traits = vx::gpu::device_arch_traits(dev);
@@ -762,12 +767,22 @@ void tc2_maybe_autotune(cudaStream_t st, Registry* reg, const CardKey* card,
           }
         };
 
-        if (fmt == T_Q6_K && tc2_supported(T_Q6_K, vK, vM) && tc2_np_fits(vK, vM, Tc2<T_Q6_K>::QK, T > 4 ? 2 : 1)) {
+#if (!defined(CX_ARCH_PACK_AMPERE) && !defined(CX_ARCH_PACK_TURING)) || defined(CX_ARCH_PACK_VOLTA)
+        if (
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_TURING)
+            cc == 70 &&
+#endif
+            fmt == T_Q6_K && tc2_supported(T_Q6_K, vK, vM) && tc2_np_fits(vK, vM, Tc2<T_Q6_K>::QK, T > 4 ? 2 : 1)) {
           check_cand(1, [&] { launch_tc2_ep(T_Q6_K, va, T, EpStore{}, st); });
         }
-        if (fmt == T_Q6_K && T <= 4 && tc2v3::tc2_supported(T_Q6_K, va, T)) {
+        if (
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_TURING)
+            cc == 70 &&
+#endif
+            fmt == T_Q6_K && T <= 4 && tc2v3::tc2_supported(T_Q6_K, va, T)) {
           check_cand(2, [&] { tc2v3::launch_tc2_ep(T_Q6_K, va, T, EpStore{}, st); });
         }
+#endif
         if (cc >= 75 && tc2_16816::supported(fmt, va, T)) {
           check_cand(3, [&] { tc2_16816::launch_ep_tpl(fmt, va, T, EpStore{}, st); });
         }
@@ -799,14 +814,24 @@ void tc2_maybe_autotune(cudaStream_t st, Registry* reg, const CardKey* card,
         launch_gemv2_ep(fmt, a, T, EpStore{}, st);
         cands[b][n_cands[b]++].code = 0;
 
-        if (valid_code[b][1] && fmt == T_Q6_K && tc2_supported(T_Q6_K, K, M) && tc2_np_fits(K, M, Tc2<T_Q6_K>::QK, T > 4 ? 2 : 1)) {
+#if (!defined(CX_ARCH_PACK_AMPERE) && !defined(CX_ARCH_PACK_TURING)) || defined(CX_ARCH_PACK_VOLTA)
+        if (
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_TURING)
+            cc == 70 &&
+#endif
+            valid_code[b][1] && fmt == T_Q6_K && tc2_supported(T_Q6_K, K, M) && tc2_np_fits(K, M, Tc2<T_Q6_K>::QK, T > 4 ? 2 : 1)) {
           launch_tc2_ep(T_Q6_K, a, T, EpStore{}, st);
           cands[b][n_cands[b]++].code = 1;
         }
-        if (valid_code[b][2] && fmt == T_Q6_K && T <= 4 && tc2v3::tc2_supported(T_Q6_K, a, T)) {
+        if (
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_TURING)
+            cc == 70 &&
+#endif
+            valid_code[b][2] && fmt == T_Q6_K && T <= 4 && tc2v3::tc2_supported(T_Q6_K, a, T)) {
           tc2v3::launch_tc2_ep(T_Q6_K, a, T, EpStore{}, st);
           cands[b][n_cands[b]++].code = 2;
         }
+#endif
         if (valid_code[b][3] && cc >= 75 && tc2_16816::supported(fmt, a, T)) {
           tc2_16816::launch_ep_tpl(fmt, a, T, EpStore{}, st);
           cands[b][n_cands[b]++].code = 3;
@@ -858,7 +883,7 @@ void tc2_maybe_autotune(cudaStream_t st, Registry* reg, const CardKey* card,
           cand_ms[ci] = samples[timed_iters / 2];
         }
         const float t_gemv = cand_ms[0];
-        float thresh_ms = t_gemv * 0.90f;  // require >= 10% speedup over native __dp4a/SIMT gemv2 to switch
+        float thresh_ms = t_gemv * (cc >= 80 ? 0.93f : 0.90f);  // >= 7% cold-L2 win on sm_80+ filters out warm-L2 staging losses on marginal shapes
         float chosen_ms = t_gemv;
         uint8_t best_v = 0;
         float t_16816_us = 0.f;
@@ -931,8 +956,38 @@ void tc2_maybe_autotune(cudaStream_t st, Registry* reg, const CardKey* card,
   std::fprintf(stderr, "\n");
 }
 
+inline bool tc2_fuse_segs_enabled() {
+  static const bool on = [] {
+    const char* e = std::getenv("VX_TC2_FUSE_SEGS");
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_TURING)
+    return !(e && e[0] == '0');
+#else
+    return e && *e && std::atoi(e) != 0;
+#endif
+  }();
+  return on;
+}
+
 template <class EP>
 inline void launch_tc2_dispatch_ep_impl(int type, const GemvArgs& a, int R, const EP& ep, cudaStream_t st) {
+  // Ampere v5: check multi-segment fused launch using total_rows BEFORE per-segment rejection
+  // (e.g. shared_gate[512]+shared_up[512] = 1024x2048 wins TC2 1.33-1.40x over gemv2_wide at R=8!).
+  if (a.nseg > 1 && tc2_fuse_segs_enabled() && gemv2_sm61_dp4a_flag() != 0 &&
+      tc2_16816::supported(type, a, R)) {
+    bool use_v3 = (tc2_dispatch_variant(type, a, R) == 3);
+    if (!use_v3) {
+      for (int s = 0; s < a.nseg; ++s) {
+        if (tc2_dispatch_variant(type, tc2_dispatch_segment(a, s), R) == 3) {
+          use_v3 = true;
+          break;
+        }
+      }
+    }
+    if (use_v3) {
+      tc2_16816::launch_ep_tpl(type, a, R, ep, st);
+      return;
+    }
+  }
   bool any = false;
   for (int s = 0; s < a.nseg; ++s)
     any = any || tc2_dispatch_winner(type, a.ncols, a.seg[s].rows, R);
@@ -954,6 +1009,9 @@ void launch_tc2_dispatch(int type, const GemvArgs& a, int R, cudaStream_t st) {
 
 template <class EP>
 inline void prepare_tc2_dispatch_impl(int type, const GemvArgs& a, int R, cudaStream_t st) {
+  if (a.nseg > 1 && tc2_fuse_segs_enabled() && tc2_16816::supported(type, a, R)) {
+    tc2_16816::prepare_ep_tpl<EP>(type, a, R, st);
+  }
   for (int s = 0; s < a.nseg; ++s) {
     const GemvArgs one = tc2_dispatch_segment(a, s);
     const int v = tc2_dispatch_variant(type, one, R);

@@ -11,6 +11,86 @@ namespace vx::kern::vtq_k {
 //        * nc >= 2: Volta HMMA mma.sync.aligned.m8n8k4 (125 TFLOPS, 8 rows x up to 8 tokens in 1 weight pass!)
 // ============================================================================================================
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+// Native Turing sm_75+ 261 TOPS IMMA.8816 helper for vtq_hc3:
+// Converts decoded u8[0..255] mw[8] (in qp-lane order) -> signed s8 (mw ^ 0x80808080) and executes
+// 8 native mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 instructions against X[g, 0..127] (int8)!
+// Outputs accumulated dot into (acc0 = [g, 2*t], acc1 = [g, 2*t+1]), ZERO quadpair reduce!
+__device__ __forceinline__ void vtq_hc3_imma8816_block(
+    const uint32_t (&mw)[8], float d_row_j,
+    const int32_t* x_q_row, float xsc_g,
+    int lane, float& acc0, float& acc1) {
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int src_d = (g & 3) + 16 * (g >> 2);
+  const float d_g = 0.5f * __shfl_sync(0xFFFFFFFFu, d_row_j, src_d);
+  const float sx0 = __shfl_sync(0xFFFFFFFFu, xsc_g, (2 * t) * 4);
+  const float sx1 = __shfl_sync(0xFFFFFFFFu, xsc_g, (2 * t + 1) * 4);
+
+  int32_t c0 = 0, c1 = 0;
+#pragma unroll
+  for (int q_src = 0; q_src < 4; ++q_src) {
+    const int src_w = src_d + 4 * q_src;
+    const uint32_t m0 = __shfl_sync(0xFFFFFFFFu, mw[0], src_w);
+    const uint32_t m1 = __shfl_sync(0xFFFFFFFFu, mw[1], src_w);
+    const uint32_t m2 = __shfl_sync(0xFFFFFFFFu, mw[2], src_w);
+    const uint32_t m3 = __shfl_sync(0xFFFFFFFFu, mw[3], src_w);
+    const uint32_t a0 = ((t == 0) ? m0 : (t == 1) ? m1 : (t == 2) ? m2 : m3) ^ 0x80808080u;
+    const uint32_t b0 = x_q_row ? static_cast<uint32_t>(__ldg(x_q_row + q_src * 8 + t)) : 0u;
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};\n"
+                 : "+r"(c0), "+r"(c1) : "r"(a0), "r"(b0));
+
+    const uint32_t m4 = __shfl_sync(0xFFFFFFFFu, mw[4], src_w);
+    const uint32_t m5 = __shfl_sync(0xFFFFFFFFu, mw[5], src_w);
+    const uint32_t m6 = __shfl_sync(0xFFFFFFFFu, mw[6], src_w);
+    const uint32_t m7 = __shfl_sync(0xFFFFFFFFu, mw[7], src_w);
+    const uint32_t a1 = ((t == 0) ? m4 : (t == 1) ? m5 : (t == 2) ? m6 : m7) ^ 0x80808080u;
+    const uint32_t b1 = x_q_row ? static_cast<uint32_t>(__ldg(x_q_row + q_src * 8 + 4 + t)) : 0u;
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};\n"
+                 : "+r"(c0), "+r"(c1) : "r"(a1), "r"(b1));
+  }
+  acc0 = fmaf(d_g * sx0, static_cast<float>(c0), acc0);
+  acc1 = fmaf(d_g * sx1, static_cast<float>(c1), acc1);
+}
+
+__device__ __forceinline__ void vtq_hc3_imma8816_block_smem(
+    const uint32_t (&mw)[8], float d_row_j,
+    const int32_t* x_q_sm, float xsc_g,
+    int lane, float& acc0, float& acc1) {
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int src_d = (g & 3) + 16 * (g >> 2);
+  const float d_g = 0.5f * __shfl_sync(0xFFFFFFFFu, d_row_j, src_d);
+  const float sx0 = __shfl_sync(0xFFFFFFFFu, xsc_g, (2 * t) * 4);
+  const float sx1 = __shfl_sync(0xFFFFFFFFu, xsc_g, (2 * t + 1) * 4);
+
+  int32_t c0 = 0, c1 = 0;
+#pragma unroll
+  for (int q_src = 0; q_src < 4; ++q_src) {
+    const int src_w = src_d + 4 * q_src;
+    const uint32_t m0 = __shfl_sync(0xFFFFFFFFu, mw[0], src_w);
+    const uint32_t m1 = __shfl_sync(0xFFFFFFFFu, mw[1], src_w);
+    const uint32_t m2 = __shfl_sync(0xFFFFFFFFu, mw[2], src_w);
+    const uint32_t m3 = __shfl_sync(0xFFFFFFFFu, mw[3], src_w);
+    const uint32_t a0 = ((t == 0) ? m0 : (t == 1) ? m1 : (t == 2) ? m2 : m3) ^ 0x80808080u;
+    const uint32_t b0 = x_q_sm ? static_cast<uint32_t>(x_q_sm[q_src * 8 + t]) : 0u;
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};\n"
+                 : "+r"(c0), "+r"(c1) : "r"(a0), "r"(b0));
+
+    const uint32_t m4 = __shfl_sync(0xFFFFFFFFu, mw[4], src_w);
+    const uint32_t m5 = __shfl_sync(0xFFFFFFFFu, mw[5], src_w);
+    const uint32_t m6 = __shfl_sync(0xFFFFFFFFu, mw[6], src_w);
+    const uint32_t m7 = __shfl_sync(0xFFFFFFFFu, mw[7], src_w);
+    const uint32_t a1 = ((t == 0) ? m4 : (t == 1) ? m5 : (t == 2) ? m6 : m7) ^ 0x80808080u;
+    const uint32_t b1 = x_q_sm ? static_cast<uint32_t>(x_q_sm[q_src * 8 + 4 + t]) : 0u;
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};\n"
+                 : "+r"(c0), "+r"(c1) : "r"(a1), "r"(b1));
+  }
+  acc0 = fmaf(d_g * sx0, static_cast<float>(c0), acc0);
+  acc1 = fmaf(d_g * sx1, static_cast<float>(c1), acc1);
+}
+#endif
+
 [[maybe_unused]] static __global__ void __launch_bounds__(256)
 vtq_hc3_quant_x_kernel(const exec::WindowHeader* hdr, const float* x, int H, int max_rows, VtqAct128* dst) {
   const int n_rows = min(hdr->n_rows, max_rows);
@@ -337,6 +417,36 @@ vtq_hc3_gulop_qp_kernel(const unsigned long long* __restrict__ grp_ptr, const in
         first_ct -= gu_tiles;
         while (first_ct < 0) first_ct += stride;
       } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+        const int g = lane >> 2;
+        const int t = lane & 3;
+        const int tok_g = (g < nc) ? ent_tok[ec + g] : -1;
+        for (int ct = first_ct; ct < cta_tiles; ct += stride) {
+          const int mt = ct * 8 + warp;
+          const bool valid = mt < total_m_tiles;
+          const int mt_c = valid ? mt : (total_m_tiles - 1);
+          const bool is_up = mt_c >= m_tiles_one;
+          const int mt_loc = is_up ? (mt_c - m_tiles_one) : mt_c;
+          const uint8_t* tbase = base + (is_up ? up_off : 0) + static_cast<int64_t>(mt_loc) * tile_row_b;
+
+          float acc0 = 0.0f, acc1 = 0.0f;
+          for (int b = 0; b < nb; ++b) {
+            float d_row_j;
+            uint32_t mw[8];
+            quant::vtq::vtq_load_decode_lane_qp_lut<VTYPE, true>(tbase + static_cast<int64_t>(b) * TB, lane, sm_lut, d_row_j, mw);
+            const VtqAct128* ax = (tok_g >= 0) ? (xq + static_cast<int64_t>(tok_g) * nb + b) : nullptr;
+            const int32_t* x_q_row = ax ? &ax->qs[0][0] : nullptr;
+            const float xsc_g = ax ? __ldg(&ax->scale) : 0.0f;
+            vtq_hc3_imma8816_block(mw, d_row_j, x_q_row, xsc_g, lane, acc0, acc1);
+          }
+          if (valid) {
+            float* dst = (is_up ? up_out : gate_out) + mt_loc * 8 + g;
+            const int c0 = 2 * t;
+            if (c0 + 0 < nc) dst[static_cast<int64_t>(ec + c0 + 0) * n_ff] = acc0;
+            if (c0 + 1 < nc) dst[static_cast<int64_t>(ec + c0 + 1) * n_ff] = acc1;
+          }
+        }
+#else
         // nc in 3..8: Volta HMMA mma.sync.aligned.m8n8k4 Tensor Core path (8 rows x up to 8 tokens in 1 pass!)
         const int tok_j = (j < nc) ? ent_tok[ec + j] : -1;
         for (int ct = first_ct; ct < cta_tiles; ct += stride) {
@@ -414,6 +524,7 @@ vtq_hc3_gulop_qp_kernel(const unsigned long long* __restrict__ grp_ptr, const in
             }
           }
         }
+#endif
         first_ct -= cta_tiles;
         while (first_ct < 0) first_ct += stride;
       }
@@ -567,7 +678,54 @@ vtq_hc3_gulop_fused_hq_kernel(const unsigned long long* __restrict__ grp_ptr, co
             }
           }
         } else {
-          // nc in 3..8: Volta HMMA.884 Gate + Up in 1 activation load pass
+          #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+          const int g = lane >> 2;
+          const int t = lane & 3;
+          const int tok_g = (g < nc) ? ent_tok[ec + g] : -1;
+#pragma unroll 1
+          for (int s = 0; s < 2; ++s) {
+            const int mt_loc = mt_base + s * 8 + warp;
+            const int ch_local = (s * 8 + warp) * 8 + g;
+            const uint8_t* tg = base + static_cast<int64_t>(mt_loc) * tile_row_b;
+            const uint8_t* tu = tg + up_off;
+
+            float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
+            for (int b = sp; b < nb; b += SK) {
+              const VtqAct128* ax = (tok_g >= 0) ? (xq + static_cast<int64_t>(tok_g) * nb + b) : nullptr;
+              const int32_t* x_q_row = ax ? &ax->qs[0][0] : nullptr;
+              const float xsc_g = ax ? __ldg(&ax->scale) : 0.0f;
+              {
+                float dg; uint32_t mw[8];
+                quant::vtq::vtq_load_decode_lane_qp_lut<VTYPE, true>(tg + static_cast<int64_t>(b) * TB, lane, sm_lut, dg, mw);
+                vtq_hc3_imma8816_block(mw, dg, x_q_row, xsc_g, lane, g0, g1);
+              }
+              {
+                float du; uint32_t mw[8];
+                quant::vtq::vtq_load_decode_lane_qp_lut<VTYPE, true>(tu + static_cast<int64_t>(b) * TB, lane, sm_lut, du, mw);
+                vtq_hc3_imma8816_block(mw, du, x_q_row, xsc_g, lane, u0, u1);
+              }
+            }
+            const int64_t sp_base = static_cast<int64_t>(sp) * 2 * sk_max_cells * n_ff;
+            const int c0 = 2 * t;
+            if (c0 + 0 < nc) {
+              if constexpr (SK == 1) {
+                sm_h[c0 + 0][ch_local] = silu_f(g0) * u0;
+              } else {
+                sk_buf[sp_base + static_cast<int64_t>(ec + c0 + 0) * n_ff + b_ff * 128 + ch_local] = g0;
+                sk_buf[sp_base + static_cast<int64_t>(sk_max_cells + ec + c0 + 0) * n_ff + b_ff * 128 + ch_local] = u0;
+              }
+            }
+            if (c0 + 1 < nc) {
+              if constexpr (SK == 1) {
+                sm_h[c0 + 1][ch_local] = silu_f(g1) * u1;
+              } else {
+                sk_buf[sp_base + static_cast<int64_t>(ec + c0 + 1) * n_ff + b_ff * 128 + ch_local] = g1;
+                sk_buf[sp_base + static_cast<int64_t>(sk_max_cells + ec + c0 + 1) * n_ff + b_ff * 128 + ch_local] = u1;
+              }
+            }
+          }
+#else
+// nc in 3..8: Volta HMMA.884 Gate + Up in 1 activation load pass
           const int tok_j = (j < nc) ? ent_tok[ec + j] : -1;
           const int rDa = (lane & 1) + 4 * (lane >> 4);
           const int rDb = rDa + 2;
@@ -811,6 +969,40 @@ vtq_hc3_exp_down_nb4_qp_kernel(const unsigned long long* __restrict__ grp_ptr, c
             }
           }
         } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+          (void)srcA; (void)srcB; (void)rDa; (void)rDb;
+          const int g = lane >> 2;
+          const int t = lane & 3;
+          float acc0 = 0.0f, acc1 = 0.0f;
+#pragma unroll 1
+          for (int b = 0; b < 4; ++b) {
+            float d_row_j;
+            uint32_t mw[8];
+            quant::vtq::vtq_load_decode_lane_qp_lut<VTYPE, true>(tbase + b * TB, lane, sm_lut, d_row_j, mw);
+            const int32_t* x_q_sm = (g < nc) ? &sm_hq[g][b].qs[0][0] : nullptr;
+            const float hsc_g = (g < nc) ? sm_hq[g][b].scale : 0.0f;
+            vtq_hc3_imma8816_block_smem(mw, d_row_j, x_q_sm, hsc_g, lane, acc0, acc1);
+          }
+          const int c0 = 2 * t;
+          if (c0 + 0 < nc) {
+            if (ybuf_accum_opt) {
+              const int cell = ent_dst[ec + c0 + 0];
+              atomicAdd(ybuf_accum_opt + static_cast<int64_t>(ent_tok_opt[ec + c0 + 0]) * n_embd + mt * 8 + g,
+                        __ldg(wts_opt + cell) * acc0);
+            } else {
+              dbuf[static_cast<int64_t>(ent_dst[ec + c0 + 0]) * n_embd + mt * 8 + g] = acc0;
+            }
+          }
+          if (c0 + 1 < nc) {
+            if (ybuf_accum_opt) {
+              const int cell = ent_dst[ec + c0 + 1];
+              atomicAdd(ybuf_accum_opt + static_cast<int64_t>(ent_tok_opt[ec + c0 + 1]) * n_embd + mt * 8 + g,
+                        __ldg(wts_opt + cell) * acc1);
+            } else {
+              dbuf[static_cast<int64_t>(ent_dst[ec + c0 + 1]) * n_embd + mt * 8 + g] = acc1;
+            }
+          }
+#else
           float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll 1
           for (int b = 0; b < 4; ++b) {
@@ -865,6 +1057,8 @@ vtq_hc3_exp_down_nb4_qp_kernel(const unsigned long long* __restrict__ grp_ptr, c
               }
             }
           }
+#endif
+#endif
         }
       }
       __syncthreads();
@@ -942,6 +1136,40 @@ vtq_hc3_exp_down_qp_kernel(const unsigned long long* __restrict__ grp_ptr, const
           }
         }
       } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+        (void)srcA; (void)srcB; (void)rDa; (void)rDb;
+        const int g = lane >> 2;
+        const int t = lane & 3;
+        float acc0 = 0.0f, acc1 = 0.0f;
+        for (int b = 0; b < nb; ++b) {
+          float d_row_j;
+          uint32_t mw[8];
+          quant::vtq::vtq_load_decode_lane_qp<VTYPE, true>(tbase + static_cast<int64_t>(b) * TB, lane, d_row_j, mw);
+          const VtqAct128* ah = (g < nc) ? (hq + static_cast<int64_t>(ec + g) * nb + b) : nullptr;
+          const int32_t* x_q_row = ah ? &ah->qs[0][0] : nullptr;
+          const float hsc_g = ah ? __ldg(&ah->scale) : 0.0f;
+          vtq_hc3_imma8816_block(mw, d_row_j, x_q_row, hsc_g, lane, acc0, acc1);
+        }
+        const int c0 = 2 * t;
+        if (c0 + 0 < nc) {
+          if (ybuf_accum_opt) {
+            const int cell = ent_dst[ec + c0 + 0];
+            atomicAdd(ybuf_accum_opt + static_cast<int64_t>(ent_tok_opt[ec + c0 + 0]) * n_embd + mt * 8 + g,
+                      __ldg(wts_opt + cell) * acc0);
+          } else {
+            dbuf[static_cast<int64_t>(ent_dst[ec + c0 + 0]) * n_embd + mt * 8 + g] = acc0;
+          }
+        }
+        if (c0 + 1 < nc) {
+          if (ybuf_accum_opt) {
+            const int cell = ent_dst[ec + c0 + 1];
+            atomicAdd(ybuf_accum_opt + static_cast<int64_t>(ent_tok_opt[ec + c0 + 1]) * n_embd + mt * 8 + g,
+                      __ldg(wts_opt + cell) * acc1);
+          } else {
+            dbuf[static_cast<int64_t>(ent_dst[ec + c0 + 1]) * n_embd + mt * 8 + g] = acc1;
+          }
+        }
+#else
         float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         for (int b = 0; b < nb; ++b) {
           float d_row_j;
@@ -995,6 +1223,7 @@ vtq_hc3_exp_down_qp_kernel(const unsigned long long* __restrict__ grp_ptr, const
             }
           }
         }
+#endif
       }
     }
   }

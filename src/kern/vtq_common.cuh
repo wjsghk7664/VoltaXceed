@@ -72,6 +72,86 @@ __device__ __forceinline__ void s8x4_to_half2x2(int32_t s8x4, uint32_t& b01, uin
   *reinterpret_cast<__half2*>(&b23) = __hsub2(*reinterpret_cast<const __half2*>(&r23), bias);
 }
 
+// Bit-exact zero-XU int32 -> float conversion for |x| <= 4,194,303 (2^22 - 1):
+__device__ __forceinline__ float vtq_fast_i2f_s32_exact22(int32_t x) {
+  return __uint_as_float(static_cast<uint32_t>(x + 0x4B400000)) - 12582912.0f;
+}
+
+// Native Turing sm_75+ mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 (130.5 TFLOPS FP16/FP32 TC):
+__device__ __forceinline__ void vtq_mma_m16n8k8_f32_f16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t b0) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+  asm volatile(
+      "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+      "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+      : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+      : "r"(a0), "r"(a1), "r"(b0));
+#else
+  (void)d0; (void)d1; (void)d2; (void)d3; (void)a0; (void)a1; (void)b0;
+#endif
+}
+
+// Native Turing sm_75+ mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 (261 TOPS INT8 TC!):
+__device__ __forceinline__ void vtq_imma_m8n8k16_u8s8(
+    int32_t& d0, int32_t& d1, uint32_t a_u8, uint32_t b_s8) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+  asm volatile(
+      "mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 "
+      "{%0,%1}, {%2}, {%3}, {%0,%1};\n"
+      : "+r"(d0), "+r"(d1)
+      : "r"(a_u8), "r"(b_s8));
+#else
+  (void)d0; (void)d1; (void)a_u8; (void)b_s8;
+#endif
+}
+
+// Turing sm_75+ 8x8x128 VTQ-block IMMA.8816 (u8 x s8 -> s32) accumulation directly on VtqAct128 + decoded mw[8]:
+// Replaces 8x scalar-emulated vtq_mma_m8n8k4 + 16x f16 conversions + quadpair reduction with 8 hardware IMMA.8816!
+// Output ownership: lane owns row r = lane >> 2, cols c0 = 2*(lane & 3) -> acc0, c1 = c0 + 1 -> acc1.
+__device__ __forceinline__ void vtq_accum_block_imma8816_sm75(
+    float& acc0, float& acc1,
+    const uint32_t (&mw)[8], float d_row,
+    const VtqAct128* ax, int lane, int q) {
+  const int r = lane >> 2;
+  const int k4 = lane & 3;
+  const int src_lane = (k4 << 2) + (r & 3) + ((r >> 2) << 4);
+  int32_t id0 = 0, id1 = 0;
+  int32_t pk[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  float sx = 0.0f;
+  int32_t bias_j = 0;
+  if (ax) {
+    const int4 p = __ldg(reinterpret_cast<const int4*>(ax->qs[q]));
+    const int4 t = __ldg(reinterpret_cast<const int4*>(ax->qs[q]) + 1);
+    pk[0] = p.x; pk[1] = p.y; pk[2] = p.z; pk[3] = p.w;
+    pk[4] = t.x; pk[5] = t.y; pk[6] = t.z; pk[7] = t.w;
+    sx = __ldg(&ax->scale);
+    const uint32_t* sq = reinterpret_cast<const uint32_t*>(ax->sum_q);
+    const uint32_t sq0 = __ldg(sq + 0);
+    const uint32_t sq1 = __ldg(sq + 1);
+    const int32_t s01 = static_cast<int16_t>(sq0 & 0xFFFFu) + static_cast<int16_t>(sq0 >> 16);
+    const int32_t s23 = static_cast<int16_t>(sq1 & 0xFFFFu) + static_cast<int16_t>(sq1 >> 16);
+    bias_j = (s01 + s23) << 7;
+  }
+#pragma unroll
+  for (int z = 0; z < 8; ++z) {
+    const uint32_t a_u8 = __shfl_sync(0xFFFFFFFFu, mw[z], src_lane);
+    const uint32_t b_s8 = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(pk[z]), src_lane);
+    vtq_imma_m8n8k16_u8s8(id0, id1, a_u8, b_s8);
+  }
+  const int c0 = k4 * 2;
+  const int c1 = c0 + 1;
+  const float d_r = 0.5f * __shfl_sync(0xFFFFFFFFu, d_row, (r & 3) + ((r >> 2) << 4));
+  const int l_c0 = (c0 & 3) + ((c0 >> 2) << 4);
+  const int l_c1 = (c1 & 3) + ((c1 >> 2) << 4);
+  const float sx0 = __shfl_sync(0xFFFFFFFFu, sx, l_c0);
+  const float sx1 = __shfl_sync(0xFFFFFFFFu, sx, l_c1);
+  const int32_t bs0 = __shfl_sync(0xFFFFFFFFu, bias_j, l_c0);
+  const int32_t bs1 = __shfl_sync(0xFFFFFFFFu, bias_j, l_c1);
+  acc0 = __fmaf_rn(vtq_fast_i2f_s32_exact22(id0 - bs0), d_r * sx0, acc0);
+  acc1 = __fmaf_rn(vtq_fast_i2f_s32_exact22(id1 - bs1), d_r * sx1, acc1);
+}
+
 // Native Volta sm_70 mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 (with portable fallback on sm_75+):
 __device__ __forceinline__ void vtq_mma_m8n8k4(
     float (&d)[8], uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {

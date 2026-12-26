@@ -1,6 +1,7 @@
 #include "ds41/ds41_gpu_sampler.cuh"
 
 #include <cuda_runtime.h>
+#include <math_constants.h>
 
 #include <algorithm>
 #include <cmath>
@@ -315,7 +316,7 @@ __device__ __forceinline__ float apply_masks_and_pen_dev(float z, int loc, int g
   if (mask_args.d_lang_mask != nullptr) {
     if ((mask_args.d_lang_mask[m_word] & m_bit) == 0u) {
       if (mask_args.lang_hard != 0) {
-        z = -INFINITY;
+        z = -CUDART_INF_F;
       } else if (isfinite(z)) {
         z = __fadd_rn(z, mask_args.lang_bias);
       }
@@ -328,7 +329,7 @@ __device__ __forceinline__ float apply_masks_and_pen_dev(float z, int loc, int g
   }
   if (gram_row != nullptr) {
     if ((gram_row[m_word] & m_bit) == 0u) {
-      z = -INFINITY;
+      z = -CUDART_INF_F;
     }
   }
   if (do_pen && isfinite(z)) {
@@ -366,7 +367,7 @@ __global__ void __launch_bounds__(kBlockThreads) k_shard_argmax_sm70(
   if (((mask_args.valid_row_mask >> row) & 1u) == 0u) {
     if (tid == 0) {
       out_shard[row].sum_exp = 0.0;
-      out_shard[row].max_s = -INFINITY;
+      out_shard[row].max_s = -CUDART_INF_F;
       out_shard[row].n_fin = 0u;
       out_shard[row].count = 0u;
       out_shard[row].overflow = 0u;
@@ -427,7 +428,7 @@ __global__ void __launch_bounds__(kBlockThreads) k_shard_argmax_sm70(
       if (s_wbest[w] > bkey) bkey = s_wbest[w];
     }
     out_shard[row].keys[0] = bkey;
-    out_shard[row].max_s = (tot_nfin > 0u) ? unpack_val_dev(bkey) : -INFINITY;
+    out_shard[row].max_s = (tot_nfin > 0u) ? unpack_val_dev(bkey) : -CUDART_INF_F;
     out_shard[row].sum_exp = 0.0;
     out_shard[row].n_fin = tot_nfin;
     out_shard[row].count = (tot_nfin > 0u) ? 1u : 0u;
@@ -449,7 +450,7 @@ __global__ void __launch_bounds__(kBlockThreads) k_shard_topk_sm70(
   if (((mask_args.valid_row_mask >> row) & 1u) == 0u) {
     if (tid == 0) {
       out_shard[row].sum_exp = 0.0;
-      out_shard[row].max_s = -INFINITY;
+      out_shard[row].max_s = -CUDART_INF_F;
       out_shard[row].n_fin = 0u;
       out_shard[row].count = 0u;
       out_shard[row].overflow = 0u;
@@ -483,7 +484,7 @@ __global__ void __launch_bounds__(kBlockThreads) k_shard_topk_sm70(
           ? (mask_args.d_gram_masks + static_cast<size_t>(row) * static_cast<size_t>(mask_args.mask_words))
           : nullptr;
 
-  float th_max = -INFINITY;
+  float th_max = -CUDART_INF_F;
   double th_sum = 0.0;
   uint32_t th_nfin = 0u;
   uint32_t th_sinf = 0u;
@@ -595,7 +596,7 @@ __global__ void __launch_bounds__(kBlockThreads) k_shard_topk_sm70(
     if (lane == 0) s_wmax[warp] = wmax;
     __syncthreads();
     if (tid == 0) {
-      float bmax = -INFINITY;
+      float bmax = -CUDART_INF_F;
       for (int w = 0; w < 8; ++w) {
         if (s_wmax[w] > bmax) bmax = s_wmax[w];
       }
@@ -630,10 +631,10 @@ __global__ void __launch_bounds__(kBlockThreads) k_shard_topk_sm70(
     out_shard[row].overflow = (tot_nfin > static_cast<uint32_t>(kTopK)) ? 1u : 0u;
     out_shard[row].scaled_inf = any_sinf;
     if (is_temp != 0) {
-      out_shard[row].max_s = (tot_nfin > 0u) ? s_block_max : -INFINITY;
+      out_shard[row].max_s = (tot_nfin > 0u) ? s_block_max : -CUDART_INF_F;
       out_shard[row].sum_exp = tot_sum;
     } else {
-      out_shard[row].max_s = (tot_nfin > 0u) ? unpack_val_dev(s_buf[0]) : -INFINITY;
+      out_shard[row].max_s = (tot_nfin > 0u) ? unpack_val_dev(s_buf[0]) : -CUDART_INF_F;
       out_shard[row].sum_exp = 0.0;
     }
   }
@@ -703,7 +704,7 @@ __global__ void __launch_bounds__(kBlockThreads) k_merge_rows_sm70(
       s_meta_sinf[tid] = sp->scaled_inf;
       s_meta_tail[tid] = (cnt > 0u) ? sp->keys[cnt - 1u] : 0ULL;
     } else {
-      s_meta_max[tid] = -INFINITY;
+      s_meta_max[tid] = -CUDART_INF_F;
       s_meta_sum[tid] = 0.0;
       s_meta_nfin[tid] = 0u;
       s_meta_cnt[tid] = 0u;
@@ -853,7 +854,7 @@ __global__ void __launch_bounds__(kBlockThreads) k_merge_rows_sm70(
   block_bitonic_sort_desc_512(s_keys, tid);
 
   if (tid == 0) {
-    float gmx = -INFINITY;
+    float gmx = -CUDART_INF_F;
     int mtot = 0;
     uint64_t dbound = 0ULL;
     for (int s = 0; s < n_shards; ++s) {
@@ -869,7 +870,7 @@ __global__ void __launch_bounds__(kBlockThreads) k_merge_rows_sm70(
       }
     }
     int ve = mtot;
-    float ddrop = -INFINITY;
+    float ddrop = -CUDART_INF_F;
     if (dbound != 0ULL) {
       ddrop = __fsub_rn(unpack_val_dev(dbound), gmx);
       if (ddrop == 0.0f) ddrop = 0.0f;
@@ -1282,10 +1283,10 @@ __global__ void __launch_bounds__(kBlockThreads) k_shard_pure_temp_sm70(
   const int warp = tid >> 5;
 
   if (((mask_args.valid_row_mask >> row) & 1u) == 0u) {
-    if (tid < kMaxRows) out_pure[row].child_s[tid] = -INFINITY;
+    if (tid < kMaxRows) out_pure[row].child_s[tid] = -CUDART_INF_F;
     if (tid == 0) {
       out_pure[row].sum_exp = 0.0;
-      out_pure[row].max_s = -INFINITY;
+      out_pure[row].max_s = -CUDART_INF_F;
       out_pure[row].n_fin = 0u;
       out_pure[row].scaled_inf = 0u;
       out_pure[row].pad = 0u;
@@ -1312,7 +1313,7 @@ __global__ void __launch_bounds__(kBlockThreads) k_shard_pure_temp_sm70(
 
   // O(1) direct gather of transformed child draft logits owned by this shard (zero checks in main loop!).
   if (tid < kMaxRows) {
-    float cs = -INFINITY;
+    float cs = -CUDART_INF_F;
     if (gather_children != 0 && tid < static_cast<int>(ch_meta.n_child[row])) {
       const int32_t tk = ch_meta.tok[row][tid];
       if (tk >= g_base && tk < g_base + v_loc && tk < vocab) {
@@ -1328,7 +1329,7 @@ __global__ void __launch_bounds__(kBlockThreads) k_shard_pure_temp_sm70(
     out_pure[row].child_s[tid] = cs;
   }
 
-  float th_max = -INFINITY;
+  float th_max = -CUDART_INF_F;
   double th_sum = 0.0;
   uint32_t th_nfin = 0u;
   uint32_t th_sinf = 0u;
@@ -1380,7 +1381,7 @@ __global__ void __launch_bounds__(kBlockThreads) k_shard_pure_temp_sm70(
   __syncthreads();
 
   if (tid == 0) {
-    float bmax = -INFINITY;
+    float bmax = -CUDART_INF_F;
     for (int w = 0; w < 8; ++w) {
       if (s_wmax[w] > bmax) bmax = s_wmax[w];
     }
@@ -1411,7 +1412,7 @@ __global__ void __launch_bounds__(kBlockThreads) k_shard_pure_temp_sm70(
     }
     out_pure[row].n_fin = tot_nfin;
     out_pure[row].scaled_inf = any_sinf;
-    out_pure[row].max_s = (tot_nfin > 0u) ? bmax : -INFINITY;
+    out_pure[row].max_s = (tot_nfin > 0u) ? bmax : -CUDART_INF_F;
     out_pure[row].sum_exp = tot_sum;
     out_pure[row].pad = 0u;
   }
@@ -1420,7 +1421,7 @@ __global__ void __launch_bounds__(kBlockThreads) k_shard_pure_temp_sm70(
 __device__ __forceinline__ bool compute_pure_shard_sums_dev(
     const ShardPureTempRow* const ptrs[4], int n_shards, int row,
     float& out_global_mx, double out_shard_sum[4], double& out_Z) {
-  float gmx = -INFINITY;
+  float gmx = -CUDART_INF_F;
   uint32_t tot_nfin = 0u;
   uint32_t any_sinf = 0u;
   for (int r = 0; r < n_shards; ++r) {
@@ -1430,7 +1431,7 @@ __device__ __forceinline__ bool compute_pure_shard_sums_dev(
     if (sp.n_fin > 0u && sp.max_s > gmx) gmx = sp.max_s;
   }
   if (tot_nfin == 0u || any_sinf != 0u || !isfinite(gmx)) {
-    out_global_mx = -INFINITY;
+    out_global_mx = -CUDART_INF_F;
     out_Z = 0.0;
     return false;
   }
@@ -1496,7 +1497,7 @@ __global__ void k_pure_temp_walk_sm70(
   int n_acc = 0;
 
   while (v >= 0 && v < n_eval && n_acc < kMaxRows) {
-    float gmx = -INFINITY;
+    float gmx = -CUDART_INF_F;
     double shard_sum_rem[4] = {0.0, 0.0, 0.0, 0.0};
     double Z_rem = 0.0;
     if (!compute_pure_shard_sums_dev(ptrs, n_shards, v, gmx, shard_sum_rem, Z_rem)) {
@@ -1627,7 +1628,7 @@ __global__ void k_pure_temp_sample_plan_sm70(
 
   const ShardPureTempRow* ptrs[4] = {p0, p1, p2, p3};
   PureTempCdfPlan& pl = out_plans[row];
-  float gmx = -INFINITY;
+  float gmx = -CUDART_INF_F;
   double shard_sum[4] = {0.0, 0.0, 0.0, 0.0};
   double Z = 0.0;
   if (!compute_pure_shard_sums_dev(ptrs, n_shards, row, gmx, shard_sum, Z)) {

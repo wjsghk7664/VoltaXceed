@@ -17,10 +17,13 @@ namespace vx::exec { struct WindowHeader; }
 
 namespace vx::spec::dflash2 {
 
-bool enabled();          // true if VX_DFLASH2_MODEL or VX_DFLASH2_TAP_DIR is set
-bool live_enabled();     // true if VX_DFLASH2_MODEL is set
+bool enabled();          // true if VX_DFLASH2_MODEL (or runtime model dir) or VX_DFLASH2_TAP_DIR is set
+bool live_enabled();     // true if VX_DFLASH2_MODEL or runtime auto-discovered DFlash2 model dir is active
 bool tap_dump_enabled(); // true if VX_DFLASH2_TAP_DIR is set
 bool mtp_hid_dump_enabled(); // true if VX_DFLASH2_TAP_DIR and VX_DFLASH2_DUMP_MTP_HID=1
+// Runtime override for auto-discovered Qwen HF DFlash2 directory (used when VX_DFLASH2_MODEL env is unset).
+void set_runtime_model_dir(const std::string& dir);
+std::string active_model_dir();
 TapConfig resolve_tap_config(int hidden_size, int target_body_layers);
 
 // Fixed-address tap buffer on the target terminal GPU (`E->last_stage`), layout [max_rows, 5, H] fp16.
@@ -62,23 +65,10 @@ TapConfig session_tap_config(const Session* s);
 
 // Layer-45 Early-Tap Streaming & 4+2 Dual-DFlash2 hooks:
 // Called on CPU right before launching a target decode verify CUDA Graph on `E->last_stage`.
-struct MultiCommitReq {
-  int req = -1;
-  const int* rows = nullptr;
-  int count = 0;
-  int base_pos = 0;
-  int32_t bonus_token = -1;
-  bool has_bonus = false;
-};
-
 void on_window_begin(Session* s, int req, const void* d_tap_buf, int base_pos,
                      int n_rows, const int32_t* row_tokens, const int* row_positions,
                      int32_t mtp_next_tok = -1, float mtp_next_p = 0.0f, bool is_relaxed = false,
                      bool is_chain = true);
-void on_window_begin_multi(Session* s, const void* d_tap_buf, int total_rows);
-bool on_multi_commit_and_kick(Session* s, const void* d_tap_buf,
-                              const MultiCommitReq* items, int n_items,
-                              bool kick_predraft, cudaStream_t target_stream);
 void on_window_disarm(Session* s, bool is_multi = true, bool skip_dmtp_multi = false);
 // CUDA-Graph safe 1-thread system-fence signal launched right after Layer 45 tap inside target CUDA Graph.
 void enqueue_l45_signal(Session* s, cudaStream_t st);
@@ -86,13 +76,10 @@ void enqueue_l45_signal(Session* s, cudaStream_t st);
 Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidden_size,
                         int vocab_size, int max_req_slots, int max_context,
                         int target_body_layers = 0,
-                        bool target_offload = false,
-                        const std::vector<int>& peer_devices = {},
                         const ModelFootprintHint& model_hint_override = {},
                         int target_ep_world = 1,
-                        const DraftPlanOverride& draft_plan = {});
-// Enable multi-GPU Peer-TP vocab-parallel LM-head after target stages finish loading VRAM and verifying P2P topology.
-bool init_session_peer_tp(Session* s, const std::vector<int>& peer_devices);
+                        const DraftPlanOverride& draft_plan = {},
+                        const std::vector<int>& tp_group_devices = {});
 // Returns true iff target_device copy streams drained cleanly (safe to free target tap buffer).
 bool destroy_session(Session* s);
 void reset_req(Session* s, int req);
@@ -115,8 +102,7 @@ struct SlotSnapshot {
 
 // Captures slot `req`'s live DFlash2 KV cache into host RAM (`out`). Returns false if unavailable/invalid.
 bool snapshot_req(Session* s, int req, SlotSnapshot& out);
-// Restores a previously captured DFlash2 KV snapshot into slot `req`. Returns false on mismatch/unavailable
-// (caller should then fall back to invalidate_req + Native MTP).
+// Restores a previously captured DFlash2 KV snapshot into slot `req`. Returns false on mismatch/unavailable.
 bool restore_req(Session* s, int req, const SlotSnapshot& snap);
 
 // Ingest newly committed target rows' 5-layer taps from target_device `d_tap_buf` (`[max_rows, 5, H]` fp16).
@@ -152,9 +138,9 @@ struct DraftReq {
   int32_t eos_token = -1;
   bool allow_suffix = true;
   bool prose_now = false;
-  bool relax_on = false;
   bool greedy_unshaped = true;
   bool has_grammar = false;
+  bool relaxed_now = false;
   bool draft_pinned = false;
 };
 

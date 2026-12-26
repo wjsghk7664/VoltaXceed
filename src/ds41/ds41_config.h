@@ -597,22 +597,38 @@ struct Ds41SuperBalExpertCost {
 //       `1.10 * slab_scale + 0.0020 * nt`
 //   With dual-socket PCIe concurrency weight (`0.60 * sum_r gpu_cold[r]` for TP4), the efficiency crossover lands
 //   squarely at `nt* ~ 20..28` (~24 for mixed VTQ_T2/T3 Opt265) while scaling cleanly across slabs & topologies.
-inline Ds41SuperBalExpertCost ds41_super_bal_expert_cost(size_t exp_slab_bytes, int nt, bool has_vtq_fast) {
+inline Ds41SuperBalExpertCost ds41_super_bal_expert_cost(size_t exp_slab_bytes, int nt, bool has_vtq_fast,
+                                                         int cc_major = 7, int cpu_threads = 64,
+                                                         int cc_minor = 0, double gpu_h2d_ref = 1.10) {
   const double slab_scale = std::max(0.40, static_cast<double>(exp_slab_bytes) / 13824000.0);
   const double ntd = static_cast<double>(std::max(0, nt));
-  const double cpu_base = (has_vtq_fast ? 0.055 : 0.160) * slab_scale;
-  const double cpu_slope = has_vtq_fast ? 0.016 : 0.024;
-  const double gpu_h2d = 1.10 * slab_scale;
-  const double gpu_slope = 0.0020;
+  double cpu_base = (has_vtq_fast ? 0.055 : 0.160) * slab_scale;
+  double cpu_slope = has_vtq_fast ? 0.016 : 0.024;
+  double gpu_h2d = gpu_h2d_ref * slab_scale;
+  double gpu_slope = 0.0020;
+  if (cc_major >= 8) {
+    // Ampere/Ada PCIe Gen4 (~26 GB/s H2D + 312+ TFLOPS TC) or Blackwell Gen5 (~56 GB/s H2D):
+    // Live-calibrated on 2x A100 SXM4 80GB (28-thread cgroup Vtq3Fast) and 2x RTX 4090 (Ada 3T-NT):
+    // scale CPU cost inversely when running under reduced cgroup/core quotas (<64 threads).
+    const bool is_ada = (cc_major == 8 && cc_minor >= 9);
+    const double cpu_scale =
+        (cpu_threads > 0 && cpu_threads < 64) ? std::min(3.2, 64.0 / static_cast<double>(cpu_threads)) : 1.0;
+    cpu_base = (has_vtq_fast ? 0.080 : 0.190) * slab_scale * cpu_scale;
+    cpu_slope = (has_vtq_fast ? 0.020 : 0.028) * cpu_scale;
+    gpu_h2d = ((cc_major >= 12) ? 0.30 : (is_ada ? 0.24 : 0.46)) * slab_scale;
+    gpu_slope = (cc_major >= 12) ? 0.0008 : 0.0010;
+  }
   return {cpu_base + cpu_slope * ntd, gpu_h2d + gpu_slope * ntd};
 }
 
 // Live-calibrated NVLink4 hot-floor estimator (`Shared FFN + Hot VRAM MoE + LocalAux P2P pull`).
-inline double ds41_super_bal_hot_rank_ms(int cur_len, int hot_cnt, int hot_toks, int n_local_aux_p2p_dst) {
+inline double ds41_super_bal_hot_rank_ms(int cur_len, int hot_cnt, int hot_toks, int n_local_aux_p2p_dst,
+                                         int cc_major = 7) {
   const double m = static_cast<double>(std::max(0, cur_len));
-  const double sh_ffn_ms = 0.0009 * m;
-  const double hot_vram_ms = 0.07 * static_cast<double>(std::max(0, hot_cnt)) +
-                             0.0042 * static_cast<double>(std::max(0, hot_toks));
+  const double arch_scale = (cc_major >= 8) ? 0.55 : 1.0;
+  const double sh_ffn_ms = 0.0009 * arch_scale * m;
+  const double hot_vram_ms = arch_scale * (0.07 * static_cast<double>(std::max(0, hot_cnt)) +
+                                           0.0042 * static_cast<double>(std::max(0, hot_toks)));
   const double laux_p2p_ms = static_cast<double>(std::max(0, n_local_aux_p2p_dst)) * (0.0018 * m);
   return sh_ffn_ms + hot_vram_ms + laux_p2p_ms;
 }
@@ -1022,7 +1038,7 @@ inline bool ds41_is_moe_vram_graph_eligible(bool graph_enabled,
                                             bool has_vtq_tier = false,
                                             bool vtq_prefill_f16_enabled = true,
                                             int vtq_cublas_min_nt = kDs41DefaultVtqCublasMinNt) {
-  if (!graph_enabled || tp_n != 4 || !use_ll_collective) return false;
+  if (!graph_enabled || (tp_n != 2 && tp_n != 4) || !use_ll_collective) return false;
   if (seqlen < 1 || seqlen > Config::kMaxSpecWindow) return false;
   if (collect_imatrix || is_profiling || !all_gpu_tables_ready) return false;
   if (cold_count != 0 || any_local_aux || any_remote) return false;
@@ -1701,7 +1717,7 @@ inline constexpr bool ds41_is_split_moe_graph_eligible(bool graph_enabled,
                                                        bool vtq_prefill_f16_enabled,
                                                        int vtq_cublas_min_nt,
                                                        bool strict_lossless) {
-  if (!graph_enabled || !split_graphs_enabled || tp_n != 4 || !ep_aux_mode) return false;
+  if (!graph_enabled || !split_graphs_enabled || (tp_n != 2 && tp_n != 4) || (tp_n == 4 && !ep_aux_mode)) return false;
   if (seqlen < 1 || seqlen > Config::kMaxSpecWindow) return false;
   if (collect_imatrix || is_profiling || !all_gpu_tables_ready) return false;
   if (defer_gpu_cold_layer || !router_weights_unmodified || !cold_already_handled) return false;
@@ -1721,7 +1737,7 @@ inline constexpr bool ds41_is_ar2_graph_eligible(bool graph_enabled,
                                                  bool has_coll_gate,
                                                  int n_folded_aux_ptrs,
                                                  int max_folded_aux = 4) {
-  if (!graph_enabled || !split_graphs_enabled || tp_n != 4 || !use_ll_collective) return false;
+  if (!graph_enabled || !split_graphs_enabled || (tp_n != 2 && tp_n != 4) || !use_ll_collective) return false;
   if (seqlen < 1 || seqlen > Config::kMaxSpecWindow) return false;
   if (is_profiling || !has_coll_gate) return false;
   if (n_folded_aux_ptrs < 0 || n_folded_aux_ptrs > max_folded_aux) return false;

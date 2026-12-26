@@ -1,18 +1,24 @@
 #pragma once
-// Volta sm_70 native execution engine and serving backend for Mistral 5 / NemoChonk
+// Ampere sm_80/sm_86 native execution engine and serving backend for Mistral 5 / NemoChonk
 // (GGUF general.architecture = "mistral5" + optional sidecar "mistral5_mtp").
 //
 // Host-only header (no CUDA runtime includes) so both CUDA and host-only translation units
 // can include it cleanly on Linux (GCC/Clang) and Windows (MSVC).
+#include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include "core/error.h"
 #include "core/kv_mode.h"
-#include "lora/lora.h"
+#include "vision/vision_types.h"
 
 namespace vx::gguf {
 class ModelFiles;
@@ -32,32 +38,22 @@ struct Mistral5Config {
   int max_context = 8192;           // max tokens per slot
   int max_rows = 64;                // max rows per batched decode/verify window
   int prefill_chunk = 512;          // chunk size for chunked prefill
-  KvMode kv_mode = KvMode::F16;     // F16 (default), F32 (exact), Int8, or K16V8
+  bool prefill_chunk_explicit = false;  // true if --chunk was explicitly provided
+  KvMode kv_mode = KvMode::F16;     // F16 (default), Int8, Q4, K16V8, K8V4, K32V16, or F32 (exact mode)
+  bool kv_ram = false;              // place MQA/Indexer KV cache in zero-copy mapped pinned host RAM (--kv-ram / VX_KV_RAM)
+  KvRamPolicy kv_ram_policy = KvRamPolicy::Unset;  // --kv-ram / VX_KV_RAM policy (ForceOff/Auto/ForceOn override VX_KV_RAM)
   double expert_vram_gb = -1.0;     // < 0: auto-size per GPU from free VRAM minus margin
-  double vram_margin_gb = 0.35;     // VRAM safety margin left free per GPU (lazy prefill scratch needs ~0.1 GB)
+  double vram_margin_gb = 0.35;     // VRAM safety margin left free per GPU
+  bool vram_margin_explicit = false; // true when --vram-margin-gb was passed explicitly
   std::string drafter_path;         // "" = auto-discover via mistral5.mtp.file; "none"/"off" = disable
-  std::string remote_aux;           // "" = disabled; "HOST:PORT" = 40GbE RemoteAux worker (e.g. 10.254.42.2:19800)
-  std::string pp_peer;              // "" = disabled; "HOST:PORT" = 40GbE RoCEv2 PP tail worker (e.g. 10.254.42.2:19810)
-  bool pp_enable = false;           // true => multi-stage topology-adaptive Hybrid TP x PP (also via --parallel pp / VX_M5_PP)
-  bool pp_pure_1gpu = false;        // true => pure 1-GPU/stage PP-N (when VX_M5_PP=pure or explicit 1-GPU stages)
-  struct M5PpTailInit {
-    bool active = false;            // true when instantiated inside `vx m5-pp-worker` as remote worker
-    bool is_head = false;           // true when worker owns HEAD stages (L0..L_cut-1) instead of TAIL stages
-    int layer_beg = 0;
-    int layer_end = 0;
-    std::vector<std::vector<int>> stage_gpus;
-    std::vector<int> stage_layer_begs;
-    std::vector<int> stage_layer_ends;
-    int mb_rows = 512;
-  } pp_tail{};
   int draft_depth = 3;              // native mistral5_mtp draft depth (0 = disable)
-  bool draft_depth_explicit = false; // true when user passed explicit numeric --draft / --draft-depth
-  int load_threads = 0;             // 0 = auto CPU thread count for parallel loading + VTQ swizzle
-  bool exact_mode = false;          // FP32 KV, FP32 VTQ dequant, FP32 AllReduce, sequential GDP
+  bool draft_depth_explicit = false;// true when --draft / --draft-depth was explicitly provided
+  std::vector<int32_t> draft_vocab_ids;  // optional priority-ordered vocab shortlist for Q4 draft lm_head
+  int load_threads = 0;             // 0 = auto CPU thread count for parallel loading
+  bool exact_mode = false;          // FP32 KV, FP32 FITQ/Q8_0 dequant, FP32 AllReduce, sequential GDP
   bool reproducible = false;        // deterministic reductions and exact greedy/sampling replay
   bool timing = false;              // collect per-phase timing counters
   bool trace_layers = false;        // print per-layer L2 norms and s0_head4 (also via VX_M5_TRACE=1)
-  std::vector<std::string> lora_specs;  // --lora <path.gguf>[:scale] runtime LoRA adapters
 };
 
 // Exact per-row Top-K (val, token_id) pairs extracted directly on GPU (descending val, lowest-id tie-break),
@@ -71,8 +67,40 @@ struct TopKRow {
   bool has_z_sum = false;
 };
 
-// Optional per-row GPU logit shaping (grammar bitmask + <=64 token repeat/presence/frequency penalties
-// + optional temperature for exact GPU FP64 Z_sum reduction) so full-vocab [R, V] logits never cross PCIe.
+// Per-slot isolated FIFO ring for out-of-shortlist Q4 draft LM tail candidates (snapshot/restore preserves cursor).
+struct DraftDynRing {
+  std::vector<int32_t> ids;
+  int cursor = 0;
+
+  void clear() {
+    ids.clear();
+    cursor = 0;
+  }
+
+  bool record(const int32_t* toks, size_t n, int v0, int V_l,
+              const std::vector<uint8_t>& in_base, int cap) {
+    if (!toks || n == 0 || cap <= 0) return false;
+    bool wrapped = false;
+    for (size_t i = 0; i < n; ++i) {
+      const int32_t gid = toks[i];
+      if (gid < v0 || gid >= v0 + V_l) continue;
+      if (static_cast<size_t>(gid - v0) < in_base.size() && in_base[static_cast<size_t>(gid - v0)]) continue;
+      if (std::find(ids.begin(), ids.end(), gid) != ids.end()) continue;
+      if (static_cast<int>(ids.size()) < cap) {
+        ids.push_back(gid);
+      } else {
+        const int idx = (cursor >= 0 && cursor < cap) ? cursor : 0;
+        ids[static_cast<size_t>(idx)] = gid;
+        cursor = (idx + 1) % cap;
+        wrapped = true;
+      }
+    }
+    return wrapped;
+  }
+};
+
+// Optional per-row GPU logit shaping (grammar bitmask + <=64 token repeat/presence/frequency penalties)
+// used by zero-copy GPU argmax & Top-K paths so full-vocab [R, V] logits never cross PCIe.
 struct LogitShapeRow {
   std::vector<uint32_t> mask_words;  // empty = unmasked; otherwise (V + 31) / 32 bitset words (1 = allowed)
   std::vector<int32_t> pen_ids;      // <= 64 unique token ids in penalty window
@@ -80,14 +108,145 @@ struct LogitShapeRow {
   float repeat_penalty = 1.0f;
   float presence_penalty = 0.0f;
   float frequency_penalty = 0.0f;
-  float temperature = 0.0f;          // > 0 => GPU Top-K also emits exact per-shard (max_scaled, z_sum)
   bool has_mask() const { return !mask_words.empty(); }
   bool has_penalties() const {
     return !pen_ids.empty() &&
            (repeat_penalty != 1.0f || presence_penalty != 0.0f || frequency_penalty != 0.0f);
   }
-  bool has_temperature() const { return temperature > 0.0f; }
 };
+
+// Tri-state parser for Mistral 5 env policies (auto | 0 | 1).
+enum class M5P2pPolicy : uint8_t { Auto = 0, ForceOff = 1, ForceOn = 2 };
+
+inline M5P2pPolicy parse_m5_tri_env(const char* raw, const char* var_name) {
+  if (!raw) return M5P2pPolicy::Auto;
+  std::string_view sv(raw);
+  while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
+    sv.remove_prefix(1);
+  }
+  while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n')) {
+    sv.remove_suffix(1);
+  }
+  if (sv.empty()) return M5P2pPolicy::Auto;
+  std::string low;
+  low.reserve(sv.size());
+  for (char c : sv) low.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+  if (low == "auto") return M5P2pPolicy::Auto;
+  if (low == "0" || low == "off" || low == "false" || low == "no") return M5P2pPolicy::ForceOff;
+  if (low == "1" || low == "on" || low == "true" || low == "yes") return M5P2pPolicy::ForceOn;
+  fail("mistral5: invalid {}='{}' (expected auto, 0, or 1)", var_name, raw);
+}
+
+inline M5P2pPolicy parse_m5_p2p_env(const char* raw) { return parse_m5_tri_env(raw, "VX_M5_P2P"); }
+
+inline M5P2pPolicy parse_m5_ll8_f16_env(const char* raw) { return parse_m5_tri_env(raw, "VX_M5_LL8_F16"); }
+
+// Resolves whether multi-GPU LL8 AllReduce uses FP16 wire packing (LL128-F16 on PCIe host rings, FP16 LL8 on P2P).
+inline bool m5_resolve_ll8_f16(M5P2pPolicy policy, bool ll8_is_host, bool det_mode) {
+  if (det_mode) return false;
+  return (policy == M5P2pPolicy::ForceOn) || (policy == M5P2pPolicy::Auto && ll8_is_host);
+}
+
+// Resolves whether PCIe / non-P2P multi-GPU AllReduce enables zero-sync mapped-host FP16 buffers.
+// Honors VX_M5_LL8=0 (ll8_want=false) so VX_M5_P2P=0 + VX_M5_LL8=0 strictly falls back to host-pinned FP32 AllReduce.
+inline bool m5_resolve_mapped_host_ar_f16(int world, bool ll8_want, bool p2p_all, bool det_mode) {
+  return (world > 1) && ll8_want && !p2p_all && !det_mode;
+}
+
+// Host-side bit-exact equivalent of GPU m5_apply_logit_penalties + m5_argmax + m5_logits_topk.
+// Shared by decode_batch and verify_chains when a mixed batch requests full logits for some rows
+// and shaped argmax / Top-K for other rows.
+inline void apply_host_shape_and_topk_row(const float* raw_logits, int n_vocab,
+                                          const LogitShapeRow& shape, int req_topk,
+                                          int32_t& out_argmax, TopKRow* out_topk) {
+  if (out_topk) {
+    out_topk->vals.clear();
+    out_topk->ids.clear();
+  }
+  out_argmax = -1;
+  if (!raw_logits || n_vocab <= 0) return;
+
+  std::vector<float> pen_buf;
+  const float* src = raw_logits;
+  if (shape.has_penalties()) {
+    pen_buf.assign(raw_logits, raw_logits + static_cast<size_t>(n_vocab));
+    const int n_pen = std::min<int>({64, static_cast<int>(shape.pen_ids.size()),
+                                     static_cast<int>(shape.pen_cnts.size())});
+    const float rep_p =
+        (std::isfinite(shape.repeat_penalty) && shape.repeat_penalty > 0.0f) ? shape.repeat_penalty : 1.0f;
+    for (int i = 0; i < n_pen; ++i) {
+      const int32_t gid = shape.pen_ids[static_cast<size_t>(i)];
+      if (gid < 0 || gid >= n_vocab) continue;
+      float v = pen_buf[static_cast<size_t>(gid)];
+      if (!std::isfinite(v)) continue;
+      v = (v > 0.0f) ? (v / rep_p) : (v * rep_p);
+      v -= static_cast<float>(shape.pen_cnts[static_cast<size_t>(i)]) * shape.frequency_penalty +
+           shape.presence_penalty;
+      pen_buf[static_cast<size_t>(gid)] = v;
+    }
+    src = pen_buf.data();
+  }
+
+  const bool masked = shape.has_mask();
+  const size_t n_words = shape.mask_words.size();
+  auto allowed = [&](int32_t tid) -> bool {
+    if (!masked) return true;
+    const size_t w = static_cast<size_t>(tid >> 5);
+    return w < n_words && ((shape.mask_words[w] >> (tid & 31)) & 1u) != 0u;
+  };
+
+  const int eff_k = (out_topk && req_topk > 0) ? std::min(req_topk, 128) : 0;
+  if (eff_k == 0) {
+    float bv = -std::numeric_limits<float>::max();
+    int32_t bi = -1;
+    for (int32_t t = 0; t < n_vocab; ++t) {
+      if (!allowed(t)) continue;
+      const float v = src[static_cast<size_t>(t)];
+      if (std::isfinite(v) && (bi < 0 || v > bv || (v == bv && t < bi))) {
+        bv = v;
+        bi = t;
+      }
+    }
+    out_argmax = bi;
+    return;
+  }
+
+  struct Cand {
+    float val;
+    int32_t id;
+  };
+  auto better = [](const Cand& a, const Cand& b) {
+    return a.val > b.val || (a.val == b.val && a.id < b.id);
+  };
+  std::vector<Cand> heap;
+  heap.reserve(static_cast<size_t>(eff_k));
+  for (int32_t t = 0; t < n_vocab; ++t) {
+    if (!allowed(t)) continue;
+    const float v = src[static_cast<size_t>(t)];
+    if (!std::isfinite(v)) continue;
+    const Cand c{v, t};
+    if (static_cast<int>(heap.size()) < eff_k) {
+      heap.push_back(c);
+      if (static_cast<int>(heap.size()) == eff_k) {
+        std::make_heap(heap.begin(), heap.end(), better);
+      }
+    } else if (better(c, heap.front())) {
+      std::pop_heap(heap.begin(), heap.end(), better);
+      heap.back() = c;
+      std::push_heap(heap.begin(), heap.end(), better);
+    }
+  }
+  std::sort(heap.begin(), heap.end(), better);
+  if (!heap.empty()) {
+    out_argmax = heap[0].id;
+    out_topk->vals.reserve(heap.size());
+    out_topk->ids.reserve(heap.size());
+    for (const Cand& c : heap) {
+      out_topk->vals.push_back(c.val);
+      out_topk->ids.push_back(c.id);
+    }
+  }
+}
 
 struct StepRowIn {
   int slot = -1;
@@ -105,38 +264,27 @@ struct StepOut {
 
 struct ChainVerifyIn {
   int slot = -1;
-  std::vector<int32_t> tokens;      // [root, draft_1, ..., draft_d] (length >= 1)
-  bool want_logits = true;          // compute and return full vocab logits for every token in chain
-  int top_k = 0;                    // when !want_logits: 0 = argmax only; 1..128 = exact global top-K per token
+  std::vector<int32_t> tokens;        // [root, draft_1, ..., draft_d] (length >= 1)
+  bool want_logits = true;            // compute and return full vocab logits for every token in chain
+  int top_k = 0;                      // when !want_logits: 0 = argmax only; 1..128 = exact global top-K per token
   std::vector<LogitShapeRow> shapes;  // optional per-token GPU shaping (empty or size == tokens.size())
-  bool is_relaxed = false;          // hint for DFlash2 early-tap speculative lookahead
+  float temp_inv = 0.0f;              // when !want_logits && top_k == 0 && temp_inv > 0: GPU exact T>0 verify stats
+  std::vector<int32_t> temp_probe_toks{};  // [tokens.size()]: target draft token to probe per node (-1 for leaf)
 };
 
 struct ChainVerifyOut {
   std::vector<int32_t> argmax;             // [chain_len]
   std::vector<std::vector<float>> logits;  // [chain_len][V] if want_logits
   std::vector<TopKRow> topk;               // [chain_len] if !want_logits && top_k > 0
+  std::vector<double> temp_probe_prob;     // [chain_len] exact full-vocab p_v(probe_tok) when temp_inv > 0
+  std::vector<double> temp_row_max;        // [chain_len] exact global max(z * temp_inv)
+  std::vector<double> temp_row_zsum;       // [chain_len] exact global sum_v exp(z_v * temp_inv - max)
 };
 
 struct ChainCommitIn {
   int slot = -1;
   std::vector<int32_t> tokens;  // exact same chain passed to verify_chains
   int n_accept_total = 1;       // committed count in [1, tokens.size()] (root + accepted drafts)
-  int32_t bonus_token = -1;     // optional next root token (kicks async DFlash2 pre-draft on aux GPU)
-};
-
-struct DFlash2DraftReq {
-  int slot = -1;
-  int32_t root_token = -1;
-  int max_draft = 15;
-  const int32_t* hist = nullptr;
-  int hist_len = 0;
-  int32_t eos_token = -1;
-  bool allow_suffix = true;
-  bool prose_now = false;
-  bool relax_on = false;
-  bool greedy_unshaped = true;
-  bool has_grammar = false;
 };
 
 struct EngineInfo {
@@ -144,17 +292,15 @@ struct EngineInfo {
   int n_layer = 0;
   int n_embd = 0;
   int max_requests = 0;
+  int super_chunk_cap = 0;
   int max_context = 0;
   int max_rows = 0;
   int world_size = 1;
   int mtp_depth = 0;
-  int mtp_max_adaptive_depth = 0;
+  int num_experts = 0;
+  int experts_per_tok = 0;
   bool has_mtp = false;
-  bool mtp_graphs = false;
-  bool has_dflash2 = false;
-  bool has_dflash2_tap_dump = false;
-  bool is_dmtp = false;
-  int dflash2_block = 0;
+  bool draft_lm_enabled = false;
   bool offloading = false;
   bool tp_ep = false;
   bool p2p_nvlink = false;
@@ -176,13 +322,6 @@ struct EngineStats {
   uint64_t mtp_drafted = 0;
   uint64_t mtp_accepted = 0;
   uint64_t mtp_windows = 0;
-  uint64_t mtp_chains = 0;
-  uint64_t fused_draft_calls = 0;
-  uint64_t fused_verify_calls = 0;
-  uint64_t fused_verify_chains = 0;
-  uint64_t fused_fallbacks = 0;
-  uint64_t d2_restore_snapshots = 0;
-  uint64_t d2_restore_fallbacks = 0;
   double prefill_ms = 0.0;
   double decode_ms = 0.0;
   double load_s = 0.0;
@@ -204,135 +343,48 @@ class Mistral5Engine {
   int position(int slot) const;
 
   // Chunked prefill for one slot (appending after slot's committed position).
+  // Optional `cancel_fn` is polled between prefill chunks to abort cleanly on client disconnect.
+  // Optional `vision_spans` overrides input token embeddings for multimodal vision spans.
   void prefill(int slot, const std::vector<int32_t>& tokens, bool want_last_logits,
                std::vector<float>* logits_out, int32_t* argmax_out = nullptr,
-               bool want_all_logits = false, std::vector<std::vector<float>>* all_logits_out = nullptr);
+               bool want_all_logits = false, std::vector<std::vector<float>>* all_logits_out = nullptr,
+               const std::function<bool()>& cancel_fn = {},
+               const std::vector<vision::VisionSpan>* vision_spans = nullptr);
+
+  // Last-token L2-normalized post-final-RMSNorm embedding [n_embd].
+  void embed(const std::vector<int32_t>& tokens, std::vector<float>& out);
 
   // Standard 1-token-per-slot batched decode (commits immediately).
   void decode_batch(const std::vector<StepRowIn>& rows, StepOut& out);
 
-  // Native mistral5_mtp / DFlash2 / DMTP speculative drafting + batched target verification + exact rollback.
+  // Native mistral5_mtp speculative drafting + batched target verification + exact rollback.
   bool can_draft(int slot) const;
-  bool has_dflash2() const;
-  bool has_dmtp() const;
   int max_verify_chains() const;
-  int max_verify_rows() const;
-  float dmtp_min_t1_p(bool is_relaxed) const;
-  void dmtp_note_skip_low_t1();
-  bool dmtp_kick_async(int slot, int32_t root_token, int32_t t1_token);
-  bool dmtp_propose_chain(int slot, int32_t root_token, int32_t t1_token, float t1_prob,
-                          int cap, int32_t eos_token, bool is_relaxed,
-                          std::vector<int32_t>& out_ext_tokens,
-                          std::vector<float>& out_ext_q,
-                          std::vector<int32_t>* out_topi = nullptr,
-                          bool return_all_raw = false);
-  // Runs standalone DFlash2 block-diffusion drafting for one or more slots in a single GPU pass.
-  // When `out_topi != nullptr`, also returns top-16 candidate IDs per drafted position for grammar-guided drafting.
-  bool dflash2_draft_batch(const std::vector<DFlash2DraftReq>& reqs,
-                           std::vector<std::vector<int32_t>>& out_tokens,
-                           std::vector<std::vector<float>>& out_q,
-                           std::vector<uint8_t>& out_handled,
-                           std::vector<std::vector<int32_t>>* out_topi = nullptr);
-  std::string dflash2_stats_report() const;
-  // Runs one single-stream MTP draft step for one or more slots in parallel.
-  // `use_trunk_h`: true for draft step 0 (reads slot's committed trunk h_final);
-  //                false for draft steps 1..depth-1 (reads slot's previous h_mtp).
+  int max_verify_chain_len() const;
   void mtp_draft_batch(const std::vector<int>& slots, const std::vector<int32_t>& tokens,
                        bool use_trunk_h, bool want_logits,
                        std::vector<std::vector<float>>& logits_out,
                        std::vector<int32_t>& argmax_out,
-                       std::vector<float>* argmax_prob_out = nullptr);
+                       std::vector<float>* conf_out = nullptr);
   // Zero-copy GPU-shaped MTP draft step (masked argmax when top_k == 0, or exact global top-K when 1..128).
   void mtp_draft_batch_shaped(const std::vector<int>& slots, const std::vector<int32_t>& tokens,
                               bool use_trunk_h, int top_k,
                               const std::vector<LogitShapeRow>& shapes,
                               std::vector<TopKRow>& topk_out,
                               std::vector<int32_t>& argmax_out,
-                              std::vector<float>* argmax_prob_out = nullptr);
-  // 1-Graph GPU-Fused K-step greedy MTP drafting (ZERO inter-step CPU sync/H2D; returns false if unsupported).
-  bool mtp_draft_chain_greedy(int slot, int32_t root_token, int depth,
-                              std::vector<int32_t>& draft_toks_out,
-                              std::vector<float>* draft_probs_out = nullptr);
-  // Wave 6A Rank #2: 1-Graph GPU-Fused K-step T>0 Philox Top-128 sampled MTP drafting (100% lossless via stored Dist!).
-  bool mtp_draft_chain_sampled(int slot, int32_t root_token, int depth,
-                               int32_t root_pos, uint64_t seed,
-                               float temperature, int top_k, float top_p, float min_p,
-                               std::vector<int32_t>& draft_toks_out,
-                               std::vector<std::vector<int32_t>>& dist_toks_out,
-                               std::vector<std::vector<double>>& dist_probs_out);
-  // 1-Graph GPU-Fused K-step greedy MTP drafting + Target Verify (LITERALLY 1 CPU sync per round!
-  // Supports both T=0.0 Lossless [verify_top_k == 0] and T=0.0 Relaxed [verify_top_k > 0]; returns false if unsupported).
-  bool mtp_chain_and_verify_greedy(int slot, int32_t root_token, int depth, int verify_top_k,
-                                   std::vector<int32_t>& draft_toks_out, ChainVerifyOut& vout);
-  // Multi-slot (B = 1..4, B*(depth+1) <= 16) 1-Graph GPU-Fused K-step greedy MTP drafting + Target Verify.
-  // Eliminates all inter-step CPU syncs across concurrent serving waves (C=1..4, lossless or relaxed).
-  bool mtp_chain_and_verify_greedy_batch(const std::vector<int>& slots,
-                                         const std::vector<int32_t>& root_tokens,
-                                         int depth, int verify_top_k,
-                                         std::vector<std::vector<int32_t>>& draft_toks_out,
-                                         std::vector<ChainVerifyOut>& vout);
-  // Verifies speculative chains for one or more slots in a single batched trunk forward pass
-  // without mutating committed GDP/conv states until commit_chains() is called.
+                              std::vector<float>* conf_out = nullptr);
   void verify_chains(const std::vector<ChainVerifyIn>& chains, std::vector<ChainVerifyOut>& out);
-  // Zero-recompute single-row pinned D2H fetch from the last LM-head pass's device logits buffer
-  // (used on rare ultra-flat tail or lazy-tail rejection fallbacks; returns false if row not cached).
-  bool fetch_last_lm_logits_row(int row_idx, std::vector<float>& out_logits);
-  // Commits the accepted prefix [0, n_accept_total) of each verified chain, restoring the exact
-  // post-accept GDP S + conv1d states, KV length, last_h_final, and exact MTP KV positions.
+  void fetch_last_verify_row_logits(int chain_idx, int row_in_chain, std::vector<float>& logits_out);
   void commit_chains(const std::vector<ChainCommitIn>& commits);
 
-  // Host-RAM slot snapshots (GDP S, conv state, KV cache + scales, Indexer K cache, MTP KV cache, h_final).
+  // Host-RAM slot snapshots (GDP S, conv state, KV cache, Indexer K cache, MTP KV cache, h_final).
   int64_t snapshot_slot(int slot);
   bool restore_slot(int64_t snap_id, int slot);
   void drop_snapshot(int64_t snap_id);
   int snapshot_position(int64_t snap_id) const;
-  uint64_t snapshot_host_bytes(int64_t snap_id = -1) const;
-
-  // L2-normalized mean-pooled post-final-RMSNorm embedding vector (dim = info().n_embd).
-  bool compute_embedding(const std::vector<int32_t>& tokens, std::vector<float>& out_vec, std::string& err);
-
-  // Runtime LoRA adapters (live GPU scale adjustment across all TP ranks & captured CUDA Graphs).
-  bool set_lora_scale(const std::string& name_or_idx, float scale);
-  std::vector<lora::AdapterInfo> lora_adapters() const;
 
   // Quick kernel self-check on loaded model weights (returns 0 on pass).
   int run_kcheck();
-
-  // Remote PP tail execution interface (used by `vx m5-pp-worker` when `cfg.pp_tail.active == true`).
-  void pp_tail_open_slot(int slot);
-  void pp_tail_close_slot(int slot);
-  void pp_tail_begin_wave(int slot);
-  void pp_tail_submit_mb(int slot, int pos0, int cb, const void* streams_data, bool is_f16,
-                         bool is_final, bool want_last_logits, bool want_argmax,
-                         bool want_all_logits = false, const int32_t* tokens = nullptr);
-  void pp_tail_finish_wave(int32_t* argmax_out, std::vector<float>* last_logits_out,
-                           std::vector<std::vector<float>>* all_logits_out = nullptr,
-                           std::vector<float>* stage_ms_out = nullptr);
-  void pp_tail_decode_batch(const std::vector<StepRowIn>& rows, const std::vector<int32_t>& pos_ids,
-                            const void* streams_data, bool is_f16, StepOut& out);
-  void pp_tail_verify_chains(const std::vector<ChainVerifyIn>& chains,
-                             const std::vector<int32_t>& pos_ids,
-                             const std::vector<int32_t>& ch_slots,
-                             const std::vector<int32_t>& ch_offs,
-                             const std::vector<int32_t>& ch_lens,
-                             const void* streams_data, bool is_f16,
-                             std::vector<ChainVerifyOut>& out);
-  void pp_tail_commit_chains(const std::vector<ChainCommitIn>& commits);
-
-  // Remote PP head execution interface (used by `vx m5-pp-worker` when `cfg.pp_tail.active && cfg.pp_tail.is_head`).
-  using PpHeadMbCallback =
-      std::function<bool(int mb_idx, int cb, const void* streams_data, uint64_t streams_bytes, bool is_f16,
-                         const std::vector<float>& stage_ms, std::string* err)>;
-  void pp_head_prefill_wave(int slot, int pos0, const int32_t* tokens, int n_tokens, int mb_rows,
-                            const PpHeadMbCallback& on_mb);
-  void pp_head_decode_batch(const std::vector<int32_t>& slots, const std::vector<int32_t>& pos_ids,
-                            const std::vector<int32_t>& tokens,
-                            std::vector<uint8_t>& out_streams, bool& out_is_f16);
-  void pp_head_verify_chains(const std::vector<int32_t>& tokens, const std::vector<int32_t>& pos_ids,
-                             const std::vector<int32_t>& ch_slots, const std::vector<int32_t>& ch_offs,
-                             const std::vector<int32_t>& ch_lens,
-                             std::vector<uint8_t>& out_streams, bool& out_is_f16);
-  void pp_head_commit_chains(const std::vector<ChainCommitIn>& commits);
 
  private:
   struct Impl;
@@ -352,12 +404,14 @@ int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
 int run_cli_kcheck(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
                    const std::map<std::string, std::string>& opt);
 
+// Synthetic Ampere Mistral 5 kernel verification (called by `vx gpu-kcheck --synthetic`).
+int run_synthetic_kcheck(int dev);
+
 // Fast persistent-pool AVX2/F16C host-pinned AllReduce helpers (in-place into bufs[0]).
 void m5_host_allreduce_f16(uint16_t* const* bufs, int world, int64_t n_elems, int max_threads);
 void m5_host_allreduce_f32(float* const* bufs, int world, int64_t n_elems, int max_threads);
 
 // Single-GPU simulated-4-rank loopback synthetic kernel check for Mistral 5 fused LL8/LL16 RowBar collectives.
-// Returns the number of failed subtests (0 = all pass).
 int run_m5_synthetic_kcheck(int device);
 
 }  // namespace vx::mistral5

@@ -190,7 +190,7 @@ struct StageConfig {
   int union_cap = -1;
   // K1: original-rank prefix reaching normalized routed mass; 0 off, 1 retains all; no renormalisation.
   float mass_k = 0.f;
-  // Dynamic routing gate weight threshold (VoltaXceed-DS rt_dyn_drop): drop w_k < route_tau * sum(w), top-1 preserved.
+  // Dynamic routing gate weight threshold (rt_dyn_drop): drop w_k < route_tau * sum(w), top-1 preserved.
   float route_tau = 0.f;
   // Additional opt-in lossy pruning / sparsity levers (no weight renormalization, matching Q2 / tail skip):
   //  P3 per-layer top-k: layer l retains routed cells with rank < layer_topk[l] (empty = off; configured from
@@ -224,6 +224,8 @@ struct StageConfig {
   // Post-placement VRAM left free for a co-resident DFlash2 / DMTP draft engine on this device
   // (independent of S4 prefill reserve; honored even when vram_reserve_gb == 0 or S4 is disabled).
   uint64_t dflash2_reserve_bytes = 0;
+  // Post-placement transient VRAM left free for on-demand CUDA Vision encoder (--mmproj).
+  uint64_t vision_reserve_bytes = 0;
   // Extra HBM margin (MB) kept free alongside a deferred reserve for post-placement allocations (CUDA Graph
   // variants, ...): the reserve itself is spent by S4's prefill workspace only (s3:reserve_extra_mb; 0 = the old rule)
   double vram_reserve_extra_mb = 256;
@@ -318,15 +320,12 @@ struct StageConfig {
   bool shadow_tail = true;
   double shadow_margin_us = 45.0;
   double shadow_util_cap = 0.65;
-  bool fitq_sp_allowed = false;        // allow Matrix-Level Split-Plane FITQ-SP on all-VRAM static placement
 };
 
 // Per-layer things the stage needs from the engine's binding (device pointers are the engine's dense arena).
 struct LayerBind {
   uint32_t t_gu = 0, t_down = 0;
   bool lane_from_canon = false;
-  bool fitq_sp_gu = false;
-  bool fitq_sp_dn = false;
   int64_t slab_gu = 0, slab_down = 0, gu_row = 0, down_row = 0, blob = 0;
   const uint8_t* gate_host = nullptr;  // GGUF tensor data (mmap): expert e at + e * slab
   const uint8_t* up_host = nullptr;
@@ -448,7 +447,7 @@ class MoeStage {
   struct PreparedPlacement {
     int device = 0, global_layer_begin = 0, layers = 0, experts = 0;
     uint64_t placement_budget_bytes = 0, workspace_bytes = 0, deferred_reserve_bytes = 0, dflash2_reserve_bytes = 0,
-             ram_budget_bytes = 0;
+             vision_reserve_bytes = 0, ram_budget_bytes = 0;
     std::vector<size_t> planned_global_ids;  // entire planned set, original order; before cold seed clearing
     bool operator==(const PreparedPlacement&) const = default;
   };
@@ -507,8 +506,7 @@ class MoeStage {
     float* sh_logit_mut = nullptr;     // optional writable sh_logit when shg_w is inlined into k_route_plan
     const uint8_t* shg_w = nullptr;    // optional 1xH shared-gate weight (F32/F16/BF16) inlined into k_route_plan
     int shg_type = 0;                  // ggml type of shg_w
-    void* fitq_xq = nullptr;           // optional FitqAct128* or VtqAct128* [R, H/128] quantized in-kernel from mixed
-    int xq_kind = 0;                   // 0 = none, 1 = FITQ FitqAct128 (1xR_128), 2 = VTQ VtqAct128 (2xR_64 quadpair)
+    void* fitq_xq = nullptr;           // optional FitqAct128* [R, H/128] quantized in-kernel from mixed
   };
   bool can_route_plan() const;
   bool route_plan(int l, int R, cudaStream_t st, const DeviceView& v, const RouteArgs& ra);
@@ -519,8 +517,6 @@ class MoeStage {
   bool pull_async() const;
   bool all_vram_static() const;
   const uint64_t* static_vram_ptr_fast() const;
-  bool layer_fitq_sp_gu(int l) const;
-  bool layer_fitq_sp_dn(int l) const;
   // Record this stage's dynamic S3 kernel nodes within a captured CUDA Graph for runtime static fast-path toggling (true =
   // some, the caller keeps the graph alive for cudaGraphNodeSetEnabled)
   bool register_graph_nodes(cudaGraph_t g, cudaGraphExec_t ge);
@@ -588,6 +584,7 @@ class MoeStage {
     uint8_t* pool_dev = nullptr;
     size_t pool_bytes = 0;
     std::vector<const uint8_t*> host_blobs;
+    bool mmap_offload = false;
   };
   Placement placement() const;
   void hold(bool on);
@@ -596,11 +593,11 @@ class MoeStage {
   // copies in slot order and rewrites the device table). Both between windows, outside any hold; no-ops when off.
   bool ws_lend_enabled() const;
   void ws_lend(const std::vector<std::pair<void*, size_t>>& regions, const std::vector<std::pair<int, int>>& hints);
-  void ws_set_slot_regions(const std::vector<std::pair<void*, size_t>>& regions, bool allow_open_now);
-  uint64_t ws_slot_lent_bytes() const;
-  // Feed S4 prefill's per-layer expert routing histogram into S3 UseModel & MovingMarket
+  // v0.5.0 M5: Feed S4 prefill's per-layer expert routing histogram into S3 UseModel & MovingMarket
   // (VX_S3_PF_REUSE=1 default in non-repro mode) so decode starts domain-warm on token 0.
   void warm_from_prefill(const std::vector<uint64_t>& route_counts);
+  void ws_set_slot_regions(const std::vector<std::pair<void*, size_t>>& regions, bool allow_open_now);
+  uint64_t ws_slot_lent_bytes() const;
   void ws_reclaim();
   void ws_uncarve();
   // Per-path reference checks and the exactly-once test switch paths between runs (graphs keep their shape).

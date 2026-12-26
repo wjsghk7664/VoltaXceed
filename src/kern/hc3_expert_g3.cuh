@@ -323,49 +323,51 @@ gulop_g3_imma16832_kernel(const int32_t* __restrict__ A_w, const int32_t* __rest
 }
 
 // ---- Production 8-entry INT8 Tensor Core CTA kernels (sm_80+ mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32)
-// Stages up to 8 q8_1 entries (LIMBS=1: cols 0..7; LIMBS=2: cols 0..3 = xq, cols 4..7 = xq2) with stride 161 uint4s
-// (644 words == 4 mod 32 -> 0 shared-memory bank conflicts on B loads) and transposes 16 subwarps x 16 sublanes of
-// decoded int8 weights through s_w (slice stride 196 words, row stride 12 words -> 0 bank conflicts on A loads).
-struct GulAct8 {
+// Stages up to 8 q8_1 entries (LIMBS=1: cols 0..7; LIMBS=2: cols 0..3 = xq, cols 4..7 = xq2) with stride (2*XB+1) uint4s
+// (644 words for XB=80, 516 words for XB=64; both == 4 mod 32 -> 0 shared-memory bank conflicts on B loads) and transposes
+// 16 subwarps x 16 sublanes of decoded int8 weights through s_w (slice stride 196 words, row stride 12 words -> 0 bank conflicts).
+template <int XB = GUL_XB>
+struct GulAct8T {
   static constexpr int NC8 = 8;
-  static constexpr int Q_STRIDE_U4 = 2 * GUL_XB + 1;  // 161 uint4 = 644 words (644 mod 32 == 4: conflict-free)
+  static constexpr int Q_STRIDE_U4 = 2 * XB + 1;  // 161 (XB=80) or 129 (XB=64) uint4 -> == 4 mod 32 words (conflict-free)
+  static constexpr int W_PER_TOK = XB * 9;
   struct __align__(16) Smem {
-    uint4 q[NC8 * Q_STRIDE_U4];  // 20,608 B
-    uint32_t ds[GUL_XB * NC8];   // 2,560 B
+    uint4 q[NC8 * Q_STRIDE_U4];  // 20,608 B (XB=80) / 16,512 B (XB=64)
+    uint32_t ds[XB * NC8];       // 2,560 B (XB=80) / 2,048 B (XB=64)
   };
   template <int LIMBS>
   __device__ static void stage(Smem& sm, const block_q8_1* __restrict__ xq, const block_q8_1* __restrict__ xq2,
                                const int32_t* __restrict__ tok, int n) {
     if constexpr (LIMBS == 1) {
-      for (int i = int(threadIdx.x); i < n * 720; i += 256) {
-        const int c = i / 720, w = i - c * 720, k = w / 9, j = w - k * 9;
-        const uint32_t* gptr = reinterpret_cast<const uint32_t*>(xq + (size_t) tok[c] * GUL_XB) + w;
+      for (int i = int(threadIdx.x); i < n * W_PER_TOK; i += 256) {
+        const int c = i / W_PER_TOK, w = i - c * W_PER_TOK, k = w / 9, j = w - k * 9;
+        const uint32_t* gptr = reinterpret_cast<const uint32_t*>(xq + (size_t) tok[c] * XB) + w;
         uint32_t* sptr = (j == 0)
                              ? &sm.ds[k * NC8 + c]
-                             : (reinterpret_cast<uint32_t*>(&sm.q[c * Q_STRIDE_U4 + ((j - 1) >> 2) * GUL_XB + k]) +
+                             : (reinterpret_cast<uint32_t*>(&sm.q[c * Q_STRIDE_U4 + ((j - 1) >> 2) * XB + k]) +
                                 ((j - 1) & 3));
         vx::gpu::cp_async_ca_4B(sptr, gptr);
       }
-      for (int idx = int(threadIdx.x); idx < (NC8 - n) * GUL_XB; idx += 256) {
-        const int c = n + idx / GUL_XB, k = idx % GUL_XB;
+      for (int idx = int(threadIdx.x); idx < (NC8 - n) * XB; idx += 256) {
+        const int c = n + idx / XB, k = idx % XB;
         sm.ds[k * NC8 + c] = 0u;
       }
     } else {
-      for (int i = int(threadIdx.x); i < n * 720; i += 256) {
-        const int c = i / 720, w = i - c * 720, k = w / 9, j = w - k * 9;
-        const uint32_t* gptr0 = reinterpret_cast<const uint32_t*>(xq + (size_t) tok[c] * GUL_XB) + w;
-        const uint32_t* gptr1 = reinterpret_cast<const uint32_t*>(xq2 + (size_t) tok[c] * GUL_XB) + w;
+      for (int i = int(threadIdx.x); i < n * W_PER_TOK; i += 256) {
+        const int c = i / W_PER_TOK, w = i - c * W_PER_TOK, k = w / 9, j = w - k * 9;
+        const uint32_t* gptr0 = reinterpret_cast<const uint32_t*>(xq + (size_t) tok[c] * XB) + w;
+        const uint32_t* gptr1 = reinterpret_cast<const uint32_t*>(xq2 + (size_t) tok[c] * XB) + w;
         if (j == 0) {
           vx::gpu::cp_async_ca_4B(&sm.ds[k * NC8 + c], gptr0);
           vx::gpu::cp_async_ca_4B(&sm.ds[k * NC8 + (c + 4)], gptr1);
         } else {
           const int hk = (j - 1) >> 2, l4 = (j - 1) & 3;
-          vx::gpu::cp_async_ca_4B(reinterpret_cast<uint32_t*>(&sm.q[c * Q_STRIDE_U4 + hk * GUL_XB + k]) + l4, gptr0);
-          vx::gpu::cp_async_ca_4B(reinterpret_cast<uint32_t*>(&sm.q[(c + 4) * Q_STRIDE_U4 + hk * GUL_XB + k]) + l4, gptr1);
+          vx::gpu::cp_async_ca_4B(reinterpret_cast<uint32_t*>(&sm.q[c * Q_STRIDE_U4 + hk * XB + k]) + l4, gptr0);
+          vx::gpu::cp_async_ca_4B(reinterpret_cast<uint32_t*>(&sm.q[(c + 4) * Q_STRIDE_U4 + hk * XB + k]) + l4, gptr1);
         }
       }
-      for (int idx = int(threadIdx.x); idx < (4 - n) * GUL_XB; idx += 256) {
-        const int c = n + idx / GUL_XB, k = idx % GUL_XB;
+      for (int idx = int(threadIdx.x); idx < (4 - n) * XB; idx += 256) {
+        const int c = n + idx / XB, k = idx % XB;
         sm.ds[k * NC8 + c] = 0u;
         sm.ds[k * NC8 + (c + 4)] = 0u;
       }
@@ -373,6 +375,7 @@ struct GulAct8 {
     vx::gpu::cp_async_wait_all();
   }
 };
+using GulAct8 = GulAct8T<GUL_XB>;
 
 inline constexpr int kImmaSwRowWords = 12;
 inline constexpr int kImmaSwSliceWords = 16 * kImmaSwRowWords + 4;  // 196 words (784 B, 16-B aligned)
@@ -549,7 +552,7 @@ gulop_g3_imma16832_cta_kernel(const unsigned long long* __restrict__ grp_ptr, co
   }
 }
 
-template <int TG, int LIMBS = 1, bool LANE = false>
+template <int TG, int LIMBS = 1, bool LANE = false, int N_IT = 5>
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
 __global__ void __launch_bounds__(256, 1)
 #else
@@ -560,10 +563,13 @@ gulop_imma16832_cta_kernel(const unsigned long long* __restrict__ grp_ptr, const
                            const block_q8_1* __restrict__ xq, const block_q8_1* __restrict__ xq2, Layout L,
                            float* __restrict__ gate, float* __restrict__ up, int weighted = 1) {
   static_assert(Fmt<TG>::ipb == 8 && Fmt<TG>::step == 2, "imma16832 assumes 8 items per block");
+  static_assert(N_IT == 4 || N_IT == 5, "imma16832 supports N_IT == 4 (H=2048) or 5 (H=2560)");
+  constexpr int XB = N_IT * 16;
+  using Act = GulAct8T<XB>;
   const int n_ff = L.n_ff, nt = 2 * n_ff / 16;
   constexpr int ENT_STEP = (LIMBS == 1) ? 8 : 4;
   __shared__ __align__(16) uint32_t s_grid[GulGrid<TG>::words];
-  __shared__ __align__(16) GulAct8::Smem s_act;
+  __shared__ __align__(16) typename Act::Smem s_act;
   __shared__ __align__(16) uint32_t s_w[16 * kImmaSwSliceWords];
   __shared__ int s_u[2];
   for (int i = int(threadIdx.x); i < GulGrid<TG>::words; i += 256) {
@@ -597,28 +603,31 @@ gulop_imma16832_cta_kernel(const unsigned long long* __restrict__ grp_ptr, const
     const int row = tile * 16 + subwarp;
     const bool is_up = row >= n_ff;
     const int r_row = is_up ? row - n_ff : row;
-    GopRaw<TG> raw[5];
+    GopRaw<TG> raw[N_IT];
     if constexpr (LANE) {
+      static_assert(N_IT == 5, "LANE layout only defined for N_IT == 5");
       LaneRaw<TG> X_lane;
       lane_load<TG>((const uint8_t*) grp_ptr[g] + (is_up ? L.up_off : 0), r_row, t16, X_lane);
       lane_unpack<TG>(X_lane, t16, raw);
     } else {
-      gop_raw5<TG>((const uint8_t*) grp_ptr[g] + (is_up ? L.up_off : 0) + (size_t) r_row * L.gu_row, t16, raw);
+      gop_raw_n<TG, N_IT>((const uint8_t*) grp_ptr[g] + (is_up ? L.up_off : 0) + (size_t) r_row * L.gu_row, t16, raw);
     }
     const int step = (g == sg && se > e0) ? -ENT_STEP : ENT_STEP;
     for (int e = (step < 0 ? se : e0); step < 0 ? (e >= e0) : (e < e1); e += step) {
       const int n = min(ENT_STEP, e1 - e);
       if (g != sg || e != se) {
         __syncthreads();
-        GulAct8::stage<LIMBS>(s_act, xq, xq2, ent_tok + e, n);
+        Act::template stage<LIMBS>(s_act, xq, xq2, ent_tok + e, n);
         __syncthreads();
         sg = g;
         se = e;
       }
       float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
-      for (int j = 0; j < 5; ++j) {
-        const int k_base = (j == 0) ? 0 : (j == 1) ? 32 : (j == 2) ? 64 : (j == 3) ? 16 : 48;
+      for (int j = 0; j < N_IT; ++j) {
+        const int k_base = (N_IT == 5)
+                               ? ((j == 0) ? 0 : (j == 1) ? 32 : (j == 2) ? 64 : (j == 3) ? 16 : 48)
+                               : ((j == 0) ? 0 : (j == 1) ? 32 : (j == 2) ? 16 : 48);
         typename Split<TG>::W w = gop_dec<TG>(raw[j], s_grid);
         if constexpr (TG == 21) w.ls = 1 + 2 * ((raw[j].sc >> ((iqs << 1) & 0x04)) & 0x0F);
         __syncthreads();
@@ -648,10 +657,10 @@ gulop_imma16832_cta_kernel(const unsigned long long* __restrict__ grp_ptr, const
           const uint32_t* sw_r0 = imma_sw_row(s_w, q, g_mma);
           const uint32_t* sw_r1 = imma_sw_row(s_w, q, g_mma + 8);
           const int a[4] = {(int) sw_r0[t4], (int) sw_r1[t4], (int) sw_r0[t4 + 4], (int) sw_r1[t4 + 4]};
-          const uint32_t* b_col = reinterpret_cast<const uint32_t*>(&s_act.q[g_mma * GulAct8::Q_STRIDE_U4]);
-          const int b[2] = {(int) b_col[k * 4 + t4], (int) b_col[(GUL_XB + k) * 4 + t4]};
-          const uint32_t ds0 = s_act.ds[k * GulAct8::NC8 + 2 * t4];
-          const uint32_t ds1 = s_act.ds[k * GulAct8::NC8 + 2 * t4 + 1];
+          const uint32_t* b_col = reinterpret_cast<const uint32_t*>(&s_act.q[g_mma * Act::Q_STRIDE_U4]);
+          const int b[2] = {(int) b_col[k * 4 + t4], (int) b_col[(XB + k) * 4 + t4]};
+          const uint32_t ds0 = s_act.ds[k * Act::NC8 + 2 * t4];
+          const uint32_t ds1 = s_act.ds[k * Act::NC8 + 2 * t4 + 1];
           const float dlo0 = __half2float(__ushort_as_half((unsigned short) (ds0 & 0xFFFFu)));
           const float dlo1 = __half2float(__ushort_as_half((unsigned short) (ds1 & 0xFFFFu)));
           const float dw0 = __uint_as_float(sw_r0[8]);

@@ -4,6 +4,7 @@
 // and batch-invariance check), vx fetch-mtp (download MTP drafter weights after explicit user confirmation), vx ctl
 // (status / sleep / wake / cancel daemon control), and vx export-tokenizer. CUDA builds pass a GPU backend factory;
 // host-only builds use the mock backend.
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <string>
@@ -36,33 +37,35 @@ struct GpuHooks {
   // Pairwise NVLink/PCIe topology probe for multi-GPU DP replica island grouping
   probe::MultiGpuProbe (*probe_multi_topology)(const std::vector<int>& devs, const std::vector<probe::GpuInfo>& inventory,
                                                const std::vector<double>& solo_h2d_gbs) = nullptr;
-  // DeepSeek-V4.1 Volta (`sm_70`) backend factory (VTQ GGUF v3, Raw HF Safetensors, `.vxds`)
-  std::unique_ptr<Backend> (*make_ds41_backend)(const std::string& model_path, const std::vector<int32_t>& eos_tokens,
-                                                const std::map<std::string, std::string>& opt, std::string& notes) = nullptr;
+  // DeepSeek-V4.1 (`deepseek_v41`) multi-format (VTQ GGUF / Raw HF Safetensors / `.vxds`) GPU backend factory
+  std::unique_ptr<Backend> (*make_ds41_backend)(
+      const std::string& model_path,
+      const std::vector<int32_t>& eos_tokens,
+      const std::map<std::string, std::string>& opt,
+      std::string& notes) = nullptr;
+  // Universal Dense / VLM (`Xceed-Dense`: GGUF + FITQ 1.0) GPU backend factory
+  std::unique_ptr<Backend> (*make_dense_backend)(
+      const std::string& model_path,
+      const std::vector<int32_t>& eos_tokens,
+      const std::map<std::string, std::string>& opt,
+      std::string& notes) = nullptr;
 };
 
 // Partition `devs` into `n_rep` equal-sized DP replica groups while preserving NVLink islands intact.
 std::vector<std::vector<int>> group_dp_replicas_by_topology(
     const std::vector<int>& devs, int n_rep, const std::vector<probe::PairTopologyInfo>& pairs);
 
-// Validate backend-specific --kv and --lora options using the canonical KvMode parser.
-void validate_backend_kv_and_lora(const std::string& kind, bool is_mistral5,
-                                  const std::string& kv_raw, bool has_lora,
-                                  bool is_ds41 = false);
-
-// Default slot count assumed by `vx bench` when sizing auto-concurrency for multi-item prompt sets.
-int auto_bench_default_slots(bool want_gpu, bool is_mistral5, bool is_ds41 = false);
-
-// Resolved auto-raised slot count for `vx bench` when --slots/--n/--concurrency/--each-item are omitted (0 = keep default).
-int resolve_auto_bench_slots(bool want_gpu, bool is_mistral5, bool is_ds41, int max_auto_set_n);
-
-// True when Mistral 5 single-session RemoteAux replica guard applies to the active model.
-bool is_m5_remote_aux_active_for_model(bool is_ds41, bool has_mb, bool is_mistral5,
-                                       const std::string& cli_remote_aux,
-                                       const std::string& cli_aux_peer,
-                                       const std::optional<std::string>& env_m5_remote_aux);
+// Validate a hot-swap file/model path against optional `--swap-dir` containment.
+// When `allow_fitq_dir` is true, also accepts a FITQ model directory containing a single `.fitq` regular file.
+// When `allow_dflash_dir` is true, also accepts an official HuggingFace DFlash SafeTensors directory
+// containing `config.json` and `model.safetensors` regular files (verifying containment under `swap_root`).
+bool validate_swap_path(const std::string& raw, const char* kind, const std::filesystem::path& swap_root,
+                        bool loopback_host, bool allow_fitq_dir, std::string& err_out,
+                        bool allow_dflash_dir = false);
 
 void usage();
+// Parses serving CLI argv options (exposed for host unit tests validating real argv handling).
+std::map<std::string, std::string> parse_serve_argv(int argc, char** argv, int from = 0);
 // -1 = not an S6 command
 int command(const std::string& cmd, int argc, char** argv, const GpuHooks* gpu);
 

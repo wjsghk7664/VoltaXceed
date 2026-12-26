@@ -21,12 +21,17 @@
 #include <string_view>
 
 #include "serve/sched.h"
+#include "vision/image.h"
 
 namespace vx::serve {
 
 class Tokenizer;
 class ChatTemplate;
 class VocabTrie;
+class ResponseStore;
+
+// Creates a server-lifetime Responses API LRU store (shared across model hot-swaps, partitioned by model_id).
+std::shared_ptr<ResponseStore> make_response_store();
 
 // Rejects JSON payloads that exceed nesting depth, per-object key count, total object keys, or total JSON node limits
 // before ordered_json DOM construction (prevents O(n^2) ordered_map CPU amplification on wide shallow objects).
@@ -42,6 +47,7 @@ struct ModelMeta {
   std::string family = "qwen4exp";
   std::string parameter_size;
   std::string quantization_level;
+  bool has_vision = false;
 };
 
 struct ApiConfig {
@@ -53,14 +59,24 @@ struct ApiConfig {
   // sampling defaults when the request has none (OpenAI: temperature 1, top_p 1)
   float temperature = 1.f, top_p = 1.f, min_p = 0.f, repeat_penalty = 1.f, dry_multiplier = 0.f;
   float top_nsigma = 0.f, xtc_probability = 0.f, xtc_threshold = 0.1f;
-  float relax_r = 0.f, relax_r_prose = -1.f;  // lossless 0.0 by default in v0.4.2; opt-in via --mode fast or --relax
+  float relax_r = 0.f, relax_r_prose = -1.f;  // lossless (0) in default mode; 5-domain adaptive in --mode fast / --relax auto
   float relax_min_r = 0.30f;                  // gated floor unless server started with --opt-in relax
   bool relax_disabled = false;
+  bool relax_domain = false;                  // true: 5-domain adaptive relaxed profile (prose/struct/code/json/think)
   int top_k = 0;
   bool reuse = true;                // conversation state reuse by default
   bool share_system_prompt = true;  // snapshot the system prompt once for every request that starts with it
-  bool allow_remote_images = true;  // allow fetching http(s):// image_url inputs (SSRF-guarded)
-  size_t stream_queue_max_bytes = 4u * 1024u * 1024u;  // per-stream EventQueue backlog cap (EventQueue::kDefaultMaxQueuedBytes)
+  vision::RemoteImagePolicy remote_images{};  // SSRF-safe public http(s):// remote image URL fetching
+  std::string model_path;           // displayed by /props
+  float presence_penalty = 0.f;     // server-default presence penalty
+  float frequency_penalty = 0.f;    // server-default frequency penalty
+  int penalty_last_n = 64;          // server-default penalty lookback window (-1 = full history)
+  // Optional path validator for runtime `POST /v1/lora` {"action":"load","path":...} (enforces --swap-dir / host policy).
+  std::function<bool(const std::string& path, std::string& err_out)> validate_lora_path;
+  // Optional server-lifetime Responses API state store (shared across hot-swaps; null creates a private per-Api store).
+  std::shared_ptr<ResponseStore> response_store;
+  // Historical assistant reasoning_content replay policy: "auto" | "all" | "last-turn" | "none" (VoltaXceed-Dense#10).
+  std::string reasoning_replay = "auto";
 };
 
 struct HttpReply {
@@ -78,9 +94,10 @@ class EventQueue {
   void close();
   // Waits up to timeout_ms; true with an event, false at the end (closed and drained) - `timed_out` tells a wait.
   bool pop(std::string& ev, int timeout_ms, bool& timed_out);
-  void set_cancel_callback(std::function<void()> cb);
-  void client_gone();
+  void client_gone() { gone_.store(true, std::memory_order_release); }
   bool gone() const { return gone_.load(std::memory_order_acquire); }
+  void mark_cancelled() { cancelled_.store(true, std::memory_order_release); }
+  bool cancelled() const { return cancelled_.load(std::memory_order_acquire); }
   bool overflowed() const { return overflowed_.load(std::memory_order_acquire); }
 
  private:
@@ -90,9 +107,8 @@ class EventQueue {
   size_t queued_bytes_ = 0;
   size_t max_queued_bytes_ = kDefaultMaxQueuedBytes;
   bool closed_ = false;
-  std::function<void()> cancel_cb_;
-  bool cancel_fired_ = false;
   std::atomic<bool> gone_{false};
+  std::atomic<bool> cancelled_{false};
   std::atomic<bool> overflowed_{false};
 };
 
@@ -104,25 +120,30 @@ class Api {
   struct Result {
     HttpReply reply;                       // the whole reply (non-streaming, or an error)
     std::shared_ptr<EventQueue> stream;    // set for streaming: pull SSE payloads ("[DONE]" last)
-    uint64_t request = 0;                  // scheduler request id
+    uint64_t request = 0;                  // scheduler request id (first choice when n > 1)
     int64_t prompt_tokens = 0;             // tokenized prompt length
     std::shared_ptr<const std::atomic<int64_t>> reused_tokens;  // populated by Sink::on_admit() before first token
+    std::shared_ptr<std::string> matched_stop;                  // populated before completion/[DONE] when stop sequence hits
+    std::vector<uint64_t> requests = {};   // all scheduler request ids when n > 1 or multi-prompt
   };
   struct ResponsesResult {
     HttpReply reply;                                          // non-streaming reply, or an error
-    std::shared_ptr<EventQueue> stream;                       // underlying OpenAI SSE queue
-    std::function<std::string(const std::string&)> sse_chunk; // OpenAI SSE payload -> 0..N Responses SSE blocks
-    uint64_t request = 0;
+    std::shared_ptr<EventQueue> stream;                       // set for streaming: pull OpenAI SSE payloads
+    std::function<std::string(const std::string&)> sse_chunk; // OpenAI SSE payload -> Responses SSE event frame(s)
+    uint64_t request = 0;                                     // scheduler request id
   };
   Result chat(const std::string& body, std::function<bool()> is_closed = {});
   Result completions(const std::string& body, std::function<bool()> is_closed = {});
   ResponsesResult responses(const std::string& body, std::function<bool()> is_closed = {});
+  HttpReply response_get(const std::string& id) const;
+  HttpReply response_delete(const std::string& id);
   HttpReply embeddings(const std::string& body, std::function<bool()> is_closed = {});
-  HttpReply slots() const;
   HttpReply health() const;
   HttpReply models() const;
   HttpReply model_by_id(const std::string& id) const;
   HttpReply status() const;
+  HttpReply slots() const;
+  HttpReply props() const;
   HttpReply metrics() const;
   HttpReply tokenize(const std::string& body) const;
   HttpReply detokenize(const std::string& body) const;
@@ -135,17 +156,17 @@ class Api {
   std::string render_chat(const std::string& body) const;
   int64_t count_chat_tokens(const std::string& body) const;
   std::string render_tool_gbnf(const std::string& tools_json, const std::string& only = "", bool parallel = true) const;
-  std::string render_auto_tool_response_format_gbnf(const std::string& tools_json,
-                                                    const std::string& response_format_json,
-                                                    bool parallel = true) const;
   const std::string& model_id() const;
   ModelMeta model_meta() const;
   bool sleeping() const;
-  bool supports_vision() const;
+  void set_response_store(std::shared_ptr<ResponseStore> store);
 
  private:
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
+
+HttpReply response_get_from_store(ResponseStore& store, const std::string& id);
+HttpReply response_delete_from_store(ResponseStore& store, const std::string& id);
 
 }  // namespace vx::serve

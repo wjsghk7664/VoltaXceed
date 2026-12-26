@@ -24,7 +24,7 @@ int pf_command(const std::string& cmd, const std::vector<std::string>& pos, cons
 }
 
 int main(int argc, char** argv) {
-  vx::platform::Utf8CliGuard utf8_cli(argc, argv);
+  const auto utf8_cli = vx::platform::init_cli_utf8(argc, argv);
   try {
     const std::string cmd = argc > 1 ? argv[1] : "";
     if (cmd.empty() || cmd == "-h" || cmd == "--help" || cmd == "help") {
@@ -43,7 +43,7 @@ int main(int argc, char** argv) {
     static const std::set<std::string> kBoolFlags = {
         "timing", "check-together", "check-mixed", "check-window", "release-after-fail",
         "single", "auto-size", "ple-map", "drop-file-cache", "help"};
-    static const std::set<std::string> kBool01Flags = {"verify", "allow-hdd", "no-relax", "pf-lastdead", "ced-min", "tail-skip-renorm", "w2-q8"};
+    static const std::set<std::string> kBool01Flags = {"verify", "allow-hdd", "no-relax", "pf-lastdead"};
     auto norm_bool01 = [](std::string_view sv) -> std::optional<std::string> {
       std::string lv(sv);
       for (char& ch : lv) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
@@ -107,7 +107,7 @@ int main(int argc, char** argv) {
     }
     if (const auto it = opt.find("kv"); it != opt.end()) {
       if (!vx::parse_kv_mode(it->second) && it->second != "auto")
-        vx::fail("unknown --kv mode '{}': expected f16, k32, f32, k16v8, i8, k8v4, or q4", it->second);
+        vx::fail("unknown --kv mode '{}': expected f16, k32, f32, or i8", it->second);
     }
     const int r = vx::pf_command(cmd, pos, opt);
     if (r >= 0) return r;

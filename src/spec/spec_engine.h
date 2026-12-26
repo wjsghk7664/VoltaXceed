@@ -26,6 +26,7 @@
 #include "spec/drafter_file.h"
 #include "spec/sampler.h"
 #include "spec/tree.h"
+#include "vision/vision_types.h"
 
 namespace vx::multi { class MultiEngine; }
 namespace vx::spec::internal { struct PipelineCaller; }
@@ -193,7 +194,11 @@ class SpecEngine {
   int mtp_shard_kv_heads() const;
   bool mtp_has_k_qjl() const;
   int mtp_committed_tokens(int req) const;
-  bool req_ready_for_draft(int req) const;
+  bool has_dflash2() const;
+  bool has_dflash2_session() const;
+  int effective_max_rows() const;
+  std::string effective_drafter_path() const;
+  std::string effective_draft_vocab_path() const;
   bool has_inflight_overlap() const;
   void abort_inflight_overlap();
   void suppress_next_overlap();
@@ -210,6 +215,7 @@ class SpecEngine {
   // Route choice does not change lifetime workspace reservations or the caller
   // obligation to continue_slot() before forcing tokens into a parked decode slot.
   std::vector<float> prefill(int req, const std::vector<int32_t>& tokens, PrefillRoute route = PrefillRoute::Existing,
+                             const std::vector<vision::VisionSpan>& vision_spans = {},
                              size_t total_prompt_tokens = 0, size_t prompt_token_offset = 0);
   // the same certain chains, keeping every position's logits (teacher-forced comparisons)
   std::vector<std::vector<float>> prefill_logits(int req, const std::vector<int32_t>& tokens, PrefillRoute route = PrefillRoute::Existing);
@@ -257,9 +263,8 @@ class SpecEngine {
   void pp_abort_lanes();
 
   // T = 1 decode of `token` through the tree path (one certain row) - for tests against the S1 path.
-  std::vector<float> step_certain(int req, int32_t token);
-  // T = 1 decode of `token` returning the final post-HC-mix, post-RMSNorm hidden state [n_embd] (for embeddings).
-  std::vector<float> step_certain_hidden(int req, int32_t token);
+  // When `out_hidden` is non-null, copies the post-final-norm [n_embd] hidden state from `mixed` before any MTP pass.
+  std::vector<float> step_certain(int req, int32_t token, std::vector<float>* out_hidden = nullptr);
 
   // Request-slot snapshots (S6 conversation reuse): what a later turn needs to go on from the request's committed
   // position - S1's pools of the slot (GDN state, conv, PLE ring, raw-key ring, the KV / pooled pages of the positions,
@@ -268,6 +273,7 @@ class SpecEngine {
   // format for the same engine configuration.
   struct SlotSnapshot {
     int position = 0;
+    int32_t mrope_delta = 0;
     std::vector<int32_t> history;
     int n_mtp = 0;
     std::vector<std::array<int32_t, 3>> pend;  // pending true steps: position, next token (-1 = not known), hidden row
@@ -296,6 +302,7 @@ class SpecEngine {
   };
   struct PrefixCheckpoint {
     int position = 0;
+    int32_t mrope_delta = 0;
     bool on_host = false;               // false = L1 VRAM CoW pages retained; true = L2 Host RAM
     std::vector<int32_t> history;
     int n_mtp = 0;

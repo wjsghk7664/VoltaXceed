@@ -372,6 +372,31 @@ void test_pillar5c_skinny_moe_policy_and_parity() {
     max_rec_err = std::max(max_rec_err, std::fabs(rot_rec[i] - expected_h[i]));
   }
   check(max_rec_err < 0.02f * max_h, "5C: fused SwiGLU -> VtqAct128 inverse reconstruction matches silu(g)*u");
+
+  // Also verify FITQ skinny MoE parity (HostFitqAct128 + plan_skinny_moe_fitq)
+  const auto p_fitq = plan_skinny_moe_fitq(80, 1, 10, 2560, 640, 1, true, true, true, false, true);
+  check(p_fitq.use_fused_gu_swiglu && p_fitq.gu_sk >= 2 && p_fitq.dn_gy >= 2,
+        "5C: FITQ skinny MoE plan mirrors VTQ SM-scaled Split-K & dn_gy");
+  const HostFitqAct128 fact = skinny_moe_swiglu_fitq_act128_ref(gate, up);
+  check(fact.scale > 0.0f && fact.pad[0] == 0u && fact.pad[1] == 0u,
+        "5C: HostFitqAct128 valid scale and zero pad");
+  float frot_rec[128] = {};
+  int32_t fsum_check = 0;
+  for (int lane = 0; lane < 32; ++lane) {
+    const uint32_t u = static_cast<uint32_t>(fact.qs[lane]);
+    for (int k = 0; k < 4; ++k) {
+      const int8_t qi = static_cast<int8_t>((u >> (8 * k)) & 0xFFu);
+      fsum_check += static_cast<int32_t>(qi);
+      frot_rec[lane * 4 + k] = static_cast<float>(qi) * fact.scale;
+    }
+  }
+  check(std::fabs(fact.sum_a - static_cast<float>(fsum_check)) < 1e-4f, "5C: FitqAct128 sum_a exact match");
+  vx::quant::fitq::rot128_inv(frot_rec);
+  float fmax_rec_err = 0.0f;
+  for (int i = 0; i < 128; ++i) {
+    fmax_rec_err = std::max(fmax_rec_err, std::fabs(frot_rec[i] - expected_h[i]));
+  }
+  check(fmax_rec_err < 0.02f * max_h, "5C: fused SwiGLU -> FitqAct128 inverse reconstruction matches silu(g)*u");
 }
 
 // =================================================================================================

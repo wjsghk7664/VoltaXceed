@@ -96,21 +96,11 @@ __global__ void __launch_bounds__(256) qsa_attn2_part_kernel(const WindowHeader*
     const int64_t o2 = has_ram ? kv_decode_off(p, koff[t2], r2) : koff[t2];
     float kf[8], kg[8];
     if constexpr (KvTypes<KM>::k_is_int8) {
-      if (!has_ram) {
-        kvq8_load8(p.k_as<const int8_t>(), p.k_scale, o1 + 8 * lane, kf);
-        kvq8_load8(p.k_as<const int8_t>(), p.k_scale, o2 + 8 * lane, kg);
-      } else {
-        kvq8_load8(p.k_tier_as<const int8_t>(r1), p.k_scale_tier(r1), o1 + 8 * lane, kf);
-        kvq8_load8(p.k_tier_as<const int8_t>(r2), p.k_scale_tier(r2), o2 + 8 * lane, kg);
-      }
+      kvq8_load8(p.k_tier_as<const int8_t>(r1), p.k_scale_tier(r1), o1 + 8 * lane, kf);
+      kvq8_load8(p.k_tier_as<const int8_t>(r2), p.k_scale_tier(r2), o2 + 8 * lane, kg);
     } else if constexpr (KvTypes<KM>::k_is_q4) {
-      if (!has_ram) {
-        kvq4_load8(p.k_as<const uint8_t>(), p.k_scale_u8(), o1 + 8 * lane, kf);
-        kvq4_load8(p.k_as<const uint8_t>(), p.k_scale_u8(), o2 + 8 * lane, kg);
-      } else {
-        kvq4_load8(p.k_tier_as<const uint8_t>(r1), p.k_scale_u8_tier(r1), o1 + 8 * lane, kf);
-        kvq4_load8(p.k_tier_as<const uint8_t>(r2), p.k_scale_u8_tier(r2), o2 + 8 * lane, kg);
-      }
+      kvq4_load8(p.k_tier_as<const uint8_t>(r1), p.k_scale_u8_tier(r1), o1 + 8 * lane, kf);
+      kvq4_load8(p.k_tier_as<const uint8_t>(r2), p.k_scale_u8_tier(r2), o2 + 8 * lane, kg);
     } else {
       using KT = typename KvTypes<KM>::k_t;
       if (!has_ram) {
@@ -174,35 +164,25 @@ __global__ void __launch_bounds__(256) qsa_attn2_part_kernel(const WindowHeader*
   for (int t0 = 0; t0 < nt; t0 += 8) {  // tokens in order; their 8 loads are issued before the FMAs
     float v[8];
     if constexpr (KvTypes<KM>::v_is_int8) {
-      if (!has_ram) {
 #pragma unroll
-        for (int u = 0; u < 8; ++u) v[u] = t0 + u < nt ? kvq8_get(p.v_as<const int8_t>(), p.v_scale, koff[t0 + u] + tid) : 0.f;
-      } else {
-#pragma unroll
-        for (int u = 0; u < 8; ++u) {
-          if (t0 + u < nt) {
-            bool rm = false;
-            const int64_t vo = kv_decode_off(p, koff[t0 + u], rm) + tid;
-            v[u] = kvq8_get(p.v_tier_as<const int8_t>(rm), p.v_scale_tier(rm), vo);
-          } else {
-            v[u] = 0.f;
-          }
+      for (int u = 0; u < 8; ++u) {
+        if (t0 + u < nt) {
+          bool rm = false;
+          const int64_t vo = (has_ram ? kv_decode_off(p, koff[t0 + u], rm) : koff[t0 + u]) + tid;
+          v[u] = kvq8_get(p.v_tier_as<const int8_t>(rm), p.v_scale_tier(rm), vo);
+        } else {
+          v[u] = 0.f;
         }
       }
     } else if constexpr (KvTypes<KM>::v_is_q4) {
-      if (!has_ram) {
 #pragma unroll
-        for (int u = 0; u < 8; ++u) v[u] = t0 + u < nt ? kvq4_get(p.v_as<const uint8_t>(), p.v_scale_u8(), koff[t0 + u] + tid) : 0.f;
-      } else {
-#pragma unroll
-        for (int u = 0; u < 8; ++u) {
-          if (t0 + u < nt) {
-            bool rm = false;
-            const int64_t vo = kv_decode_off(p, koff[t0 + u], rm) + tid;
-            v[u] = kvq4_get(p.v_tier_as<const uint8_t>(rm), p.v_scale_u8_tier(rm), vo);
-          } else {
-            v[u] = 0.f;
-          }
+      for (int u = 0; u < 8; ++u) {
+        if (t0 + u < nt) {
+          bool rm = false;
+          const int64_t vo = (has_ram ? kv_decode_off(p, koff[t0 + u], rm) : koff[t0 + u]) + tid;
+          v[u] = kvq4_get(p.v_tier_as<const uint8_t>(rm), p.v_scale_u8_tier(rm), vo);
+        } else {
+          v[u] = 0.f;
         }
       }
     } else {
@@ -327,7 +307,7 @@ inline void launch_qsa_attn2_part(dim3 grid, cudaStream_t st, const WindowHeader
 //     shared memory sm_kv[8][256] serves up to 4 query rows simultaneously (4x less KV HBM reads!).
 //   - Last-finishing CTA (atomicAdd on self-resetting split_done) merges sp = 0..n_splits-1 in
 //     fixed ascending order, applies sigmoid_f(gate), and writes att directly (zero combine launch!).
-//   - Zero ptxas local spills, <= 112 regs under __launch_bounds__(256, 2).
+//   - Zero ptxas local spills, <= 128 regs under __launch_bounds__(256, 2).
 // =================================================================================================
 template <int S_MAX, int MT>
 __device__ __forceinline__ int splitk_tile_kv_shared(
@@ -586,17 +566,17 @@ __global__ void __launch_bounds__(256, 2) qsa_attn2_splitk_fused_kernel(
     for (int hh = 0; hh < QG; ++hh) {
       float M = -INFINITY;
       for (int c = 0; c < n_splits; ++c) {
-        const float lc = __ldcg(&part_ml[((pb0 + c) * QG + hh) * 2 + 1]);
-        if (lc > 0.f) M = fmaxf(M, __ldcg(&part_ml[((pb0 + c) * QG + hh) * 2 + 0]));
+        const float lc = part_ml[((pb0 + c) * QG + hh) * 2 + 1];
+        if (lc > 0.f) M = fmaxf(M, part_ml[((pb0 + c) * QG + hh) * 2 + 0]);
       }
       float L = 0.f, O = 0.f;
       if (isfinite(M)) {
         for (int c = 0; c < n_splits; ++c) {
-          const float lc = __ldcg(&part_ml[((pb0 + c) * QG + hh) * 2 + 1]);
+          const float lc = part_ml[((pb0 + c) * QG + hh) * 2 + 1];
           if (lc > 0.f) {
-            const float f = expf(__ldcg(&part_ml[((pb0 + c) * QG + hh) * 2 + 0]) - M);
+            const float f = expf(part_ml[((pb0 + c) * QG + hh) * 2 + 0] - M);
             L = fmaf(f, lc, L);
-            O = fmaf(f, __ldcg(&part_o[((pb0 + c) * QG + hh) * d.hd + tid]), O);
+            O = fmaf(f, part_o[((pb0 + c) * QG + hh) * d.hd + tid], O);
           }
         }
       }

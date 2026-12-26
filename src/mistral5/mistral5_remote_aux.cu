@@ -39,13 +39,14 @@
 #include "core/ggml_types.h"
 #include "gguf/gguf.h"
 #include "mistral5/mistral5_env.h"
-#include "mistral5/mistral5_kernels.cuh"
+#include "mistral5/vtq_mod/mistral5_kernels.cuh"
 #include "mistral5/mistral5_wave6_helpers.h"
 #include "model/qwen4exp.h"
 #include "platform/platform.h"
 #include "quant/vtq.h"
 
 namespace vx::mistral5 {
+namespace kern = vx::mistral5::vtq_mod::kern;
 
 namespace {
 

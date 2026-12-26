@@ -27,6 +27,8 @@ enum class GgmlType : uint32_t {
   FITQ_T2 = 58, FITQ_T2P5 = 59, FITQ_T3 = 60, FITQ_T3P5 = 61, FITQ_T4 = 62, FITQ_T5 = 63,
   // 64-69 = VTQ 1.0 Volta Tensor-Core Lattice Quantization 128-element (2 x R_64) superblocks (quant/vtq.h):
   VTQ_T2 = 64, VTQ_T2P5 = 65, VTQ_T3 = 66, VTQ_T3P5 = 67, VTQ_T4 = 68, VTQ_T5 = 69,
+  // 70 = MXFP8 (Blackwell sm_120 native E4M3FN + per-32 UE8M0 scale: 33 B / 32 elems = 8.25 bpw)
+  MXFP8 = 70,
 };
 
 struct GgmlTypeInfo {

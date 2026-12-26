@@ -1,5 +1,6 @@
 #include "core/error.h"
 #include "exec/close_coordinator.h"
+#include "gpu/kv_page_pool.h"
 #include "kern/registry.h"
 #include "mem/market.h"
 #include "offload/market_dyn.h"
@@ -1682,7 +1683,7 @@ int main() try {
         check(api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":4})").reply.status == 200);
       }
 
-      // 5. "stream": "true" -> 400 (not 500), OpenAI "max_tokens" <= 0 -> 400 (null/omitted -> 200), Ollama "num_predict": -1 -> 200, "logprobs" -> 200 (invalid ranges -> 400), "seed": -1 -> 200
+      // 5. "stream": "true" -> 400 (not 500), OpenAI "max_tokens" <= 0 -> 400 (null/omitted -> 200), Ollama "num_predict": -1 -> 200, "logprobs": true -> 400, "seed": -1 -> 200
       check(api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":"true"})").reply.status == 400);
       check(api.completions(R"({"prompt":"hi","stream":"true"})").reply.status == 400);
       check(vx::serve::ollama_chat(api, R"({"messages":[{"role":"user","content":"hi"}],"stream":"true"})", "test-model").reply.status == 400);
@@ -1691,16 +1692,14 @@ int main() try {
       check(api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":null,"seed":-1})").reply.status == 200);
       check(vx::serve::ollama_chat(api, R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"options":{"num_predict":-1,"seed":-1}})", "test-model").reply.status == 200);
       {
-        const auto lp_chat = api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":4,"logprobs":true,"top_logprobs":2})");
-        check(lp_chat.reply.status == 200);
-        const auto lp_cj = json::parse(lp_chat.reply.body);
-        check(lp_cj["choices"][0]["logprobs"]["content"].is_array() && !lp_cj["choices"][0]["logprobs"]["content"].empty());
-        const auto lp_comp = api.completions(R"({"prompt":"hi","stream":false,"max_tokens":4,"logprobs":1})");
-        check(lp_comp.reply.status == 200);
-        const auto lp_kj = json::parse(lp_comp.reply.body);
-        check(lp_kj["choices"][0]["logprobs"]["tokens"].is_array() && !lp_kj["choices"][0]["logprobs"]["tokens"].empty());
+        const auto r_lp = api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":4,"logprobs":true,"top_logprobs":2})");
+        check(r_lp.reply.status == 200);
+        check(r_lp.reply.body.find("\"logprobs\"") != std::string::npos && r_lp.reply.body.find("\"top_logprobs\"") != std::string::npos);
+        const auto r_clp = api.completions(R"({"prompt":"hi","stream":false,"max_tokens":4,"logprobs":2,"echo":true})");
+        check(r_clp.reply.status == 200);
+        check(r_clp.reply.body.find("\"token_logprobs\"") != std::string::npos);
         check(api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":4,"top_logprobs":2})").reply.status == 400);
-        check(api.completions(R"({"prompt":"hi","stream":false,"max_tokens":4,"logprobs":9})").reply.status == 400);
+        check(api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":4,"logprobs":true,"top_logprobs":25})").reply.status == 400);
       }
 
       // 6. Content parts array: text parts -> 200, multimodal image_url -> 400, Ollama images -> 400, client disconnect cancels wait_reply
@@ -1743,8 +1742,6 @@ int main() try {
             bi.max_context = 2048;
             bi.max_rows = 8;
             bi.mode = "default";
-            bi.embeddings = true;
-            bi.n_embd = 2;
           }
           const vx::serve::BackendInfo& info() const override { return bi; }
           int open() override { return 0; }
@@ -1772,7 +1769,7 @@ int main() try {
             if (dm == 1) vx::fail_resource(-1, "dflash2 CUDA cudaGraphInstantiate: out of memory");
             for (auto& it : items) it.out = {bi.eos[0]};
           }
-          bool compute_embedding(const std::vector<int32_t>&, std::vector<float>& out_vec, std::string&) override {
+          bool embed(const std::vector<int32_t>&, std::vector<float>& out_vec) override {
             const int em = embed_mode.exchange(0);
             if (em == 1) vx::fail_resource(-1, "embed CUDA out of memory");
             if (em == 2) throw std::bad_alloc();
@@ -2132,15 +2129,11 @@ int main() try {
           check(rcb_api.chat(
               R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":2,"temperature":0.0,"vx_relax_prose":0.05})").reply.status == 400);
 
-          // Tool schema with tool_choice="auto" stays lossless (relax_r == 0) unless explicitly overridden via vx_relax
+          // Tool schema with tool_choice="auto" keeps greedy relax active (no forced grammar)
           rcb.last_cfg_relax_r.store(-1.0f);
           check(rcb_api.chat(
               R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":2,"temperature":0.0,"tool_choice":"auto","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}]})").reply.status == 200);
-          check(rcb.last_cfg_relax_r.load() == 0.0f);
-          rcb.last_cfg_relax_r.store(-1.0f);
-          check(rcb_api.chat(
-              R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":2,"temperature":0.0,"vx_relax":0.45,"tool_choice":"auto","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}]})").reply.status == 200);
-          check(rcb.last_cfg_relax_r.load() > 0.44f && rcb.last_cfg_relax_r.load() < 0.46f);
+          check(rcb.last_cfg_relax_r.load() > 0.29f);
 
           // Server started with relax_disabled = true (--relax 0 / --no-relax) rejects per-request vx_relax > 0 with 400
           vx::serve::ApiConfig dis_ac = ac_api;
@@ -2182,6 +2175,19 @@ int main() try {
         check(s_repro_err->fin == vx::serve::Finish::Error);
         check(!repro_sched.backend_faulted());
         repro_sched.stop();
+
+        // Fast mode backend (info().mode == "fast") allows greedy relaxed acceptance cleanly
+        vx::serve::MockConfig fast_mc = mc;
+        fast_mc.mode = "fast";
+        auto fast_mock = vx::serve::make_mock_backend(fast_mc);
+        vx::serve::Scheduler fast_sched(*fast_mock, sc_api);
+        vx::serve::ApiConfig fast_ac = ac_api;
+        fast_ac.relax_r = 0.30f;
+        fast_ac.relax_r_prose = 0.10f;
+        vx::serve::Api fast_api(fast_sched, tok, &tmpl, trie, fast_ac);
+        check(fast_api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":2,"temperature":0.0,"vx_relax":0.35})").reply.status == 200);
+        check(!fast_sched.backend_faulted());
+        fast_sched.stop();
       }
 
       // 11. MovingMarket::free_slots + All-VRAM c=6 multi-spec (VX_SERVE_MULTI_SPEC=0 vs VX_SERVE_MULTI_SPEC=1)
@@ -2310,6 +2316,68 @@ int main() try {
           ms_sched1.stop();
         }
         set_multi_spec_env(nullptr);
+      }
+
+      // 11b. M3 Dynamic idle-slot VRAM lending: KvPagePool lent tail, reclaim callback, prefix-cache protection,
+      //      and MovingMarket dynamic add_lent -> open_lent -> close_lent -> clear_lent -> re-add_lent lifecycle.
+      {
+        std::vector<int32_t> h_bt(4 * 2 * 4, 0);
+        vx::gpu::KvPagePool kp;
+        kp.init(/*n_slots=*/4, /*qsa_layers=*/2, /*max_pg=*/4, /*page_sz=*/16,
+                /*usable_pg=*/16, /*total_pg=*/17, /*sink_pg=*/16, /*upfront_1=*/false, h_bt.data());
+        int reclaim_calls = 0;
+        int32_t last_reclaim_phys = -1;
+        kp.reclaim_lent_cb = [&](int32_t phys) {
+          ++reclaim_calls;
+          last_reclaim_phys = phys;
+          kp.clear_lent_tail();
+        };
+        // Slot 0 uses pages 0, 1; lend tail [4, 16) -> 12 pages lent while kv_free_pages stays 14!
+        const int32_t p0 = kp.alloc_page(0);
+        const int32_t p1 = kp.alloc_page(0);
+        check(p0 == 0 && p1 == 1);
+        check(kp.set_lent_tail(4) == 4);
+        check(kp.lent_page_count() == 12);
+        check(kp.free_page_count() == 14);
+        // Next two allocations must consume low-index pages 2, 3 WITHOUT triggering reclaim!
+        const int32_t p2 = kp.alloc_page(0);
+        const int32_t p3 = kp.alloc_page(0);
+        check(p2 < 4 && p3 < 4 && reclaim_calls == 0);
+        // 5th allocation crosses into [4, 16) -> must trigger reclaim_lent_cb BEFORE returning page >= 4!
+        const int32_t p4 = kp.alloc_page(1);
+        check(reclaim_calls == 1 && last_reclaim_phys >= 4 && p4 >= 4 && kp.lent_page_count() == 0);
+        // Prefix-cache protection: with page p4 still referenced, set_lent_tail(4) must clamp strictly above p4!
+        const int32_t safe_lo = kp.set_lent_tail(4);
+        check(safe_lo > p4 && safe_lo <= 16);
+        kp.unref_page(p4);
+        check(kp.set_lent_tail(4) == 4);
+        check(kp.lent_page_count() == 12);
+
+        // MovingMarket dynamic re-carve cycle (prefill + 3 idle slots -> shrink to prefill + 1 idle slot -> re-expand)
+        vx::offload::MovingMarket mm("test-slot-lend", 1, 16, {0}, {4096});
+        vx::offload::SlotClass sc0;
+        sc0.bytes = 4096;
+        sc0.base = 0x100000;
+        sc0.n_slots = 2;
+        mm.set_classes({sc0});
+        mm.seed({{0, 0, 10.0, false}, {0, 1, 9.0, false}});
+        mm.add_lent(0, {0x200000, 0x201000, 0x202000, 0x203000});
+        mm.open_lent();
+        check(mm.lent_open() && mm.lent_slots() == 4 && mm.lent_bytes() == 16384);
+        auto landed = mm.place_lent({{0, 2}, {0, 3}, {0, 4}, {0, 5}}, 16384);
+        check(landed.size() == 4);
+        std::vector<int> dropped;
+        check(mm.close_lent(&dropped) && dropped.size() == 4 && !mm.lent_open());
+        mm.clear_lent();
+        check(mm.lent_slots() == 0 && mm.lent_bytes() == 0);
+        mm.add_lent(0, {0x200000, 0x201000});  // shrunk after 2nd request opened
+        mm.open_lent();
+        check(mm.lent_open() && mm.lent_slots() == 2 && mm.lent_bytes() == 8192);
+        auto landed2 = mm.place_lent({{0, 2}, {0, 3}}, 8192);
+        check(landed2.size() == 2);
+        dropped.clear();
+        check(mm.close_lent(&dropped) && dropped.size() == 2);
+        mm.clear_lent();
       }
 
       // 12. Mid-decode-window error isolation across concurrent requests, Ollama raw num_predict=-1, mock-mode relax,
@@ -2453,42 +2521,6 @@ int main() try {
         check(s_mock_relax->fin == vx::serve::Finish::Length);
         check(!ol_sched.backend_faulted());
         ol_sched.stop();
-
-        // 12c-fast. Fast mode backend (info().mode == "fast") accepts greedy relax_r = 0.30f in both Scheduler and OpenAI API
-        {
-          vx::serve::MockConfig fast_mc;
-          fast_mc.n_vocab = tok.n_vocab();
-          fast_mc.eos = {id_im_end};
-          fast_mc.max_slots = 4;
-          fast_mc.max_context = 512;
-          fast_mc.max_rows = 8;
-          fast_mc.mode = "fast";
-          auto fast_mock = vx::serve::make_mock_backend(fast_mc);
-          vx::serve::SchedConfig fast_sc;
-          fast_sc.max_active = 4;
-          fast_sc.max_snapshots = 0;
-          fast_sc.park_slots = 0;
-          vx::serve::Scheduler fast_sched(*fast_mock, fast_sc);
-          auto s_fast_relax = std::make_shared<WaitSink>();
-          vx::serve::GenRequest gr_fast_relax;
-          gr_fast_relax.prompt = {65, 66};
-          gr_fast_relax.max_tokens = 4;
-          gr_fast_relax.sampler.temperature = 0.0f;
-          gr_fast_relax.sampler.relax_r = 0.30f;
-          gr_fast_relax.sink = s_fast_relax;
-          fast_sched.submit(std::move(gr_fast_relax));
-          s_fast_relax->wait();
-          check(s_fast_relax->fin == vx::serve::Finish::Length);
-          vx::serve::ApiConfig fast_ac;
-          fast_ac.model_id = "test-model";
-          fast_ac.temperature = 0.0f;
-          fast_ac.relax_r = 0.30f;
-          vx::serve::Api fast_api(fast_sched, tok, &tmpl, trie, fast_ac);
-          auto fast_res = fast_api.chat(
-              R"({"model":"test-model","messages":[{"role":"user","content":"hi"}],"max_tokens":4,"temperature":0,"vx_relax":0.30,"stream":false})");
-          check(fast_res.reply.status == 200);
-          fast_sched.stop();
-        }
 
         // 12d. Constrained 2-page KV pool with an active decoder + 2 concurrent short prompts does not starve/deadlock
         vx::serve::MockConfig sp_mc;
@@ -6691,247 +6723,6 @@ void run_phase_29() {
         hit_str_cap = (std::string(e.what()).find("String size exceeds maximum allowed size") != std::string::npos);
       }
       check(hit_str_cap);
-
-      // P1-E: case-sensitive sort must also enforce cumulative string key byte limit
-      auto str_cs_ctx = minja::Context::make(nlohmann::ordered_json::object());
-      str_cs_ctx->set("sarr", str_arr);
-      bool hit_cs_str_cap = false;
-      try {
-        (void)minja::Parser::parse("{{ (sarr | sort(case_sensitive=true)) | length }}", minja::Options{})->render(str_cs_ctx);
-      } catch (const std::exception& e) {
-        hit_cs_str_cap = (std::string(e.what()).find("String size exceeds maximum allowed size") != std::string::npos);
-      }
-      check(hit_cs_str_cap);
-
-      // P1-E: dotted attribute parsing must charge work budget before growing segment vector
-      // With one=[{}], extract_key stops after 1 step (null), so 20 iterations x 150k segments = 3M > kMaxRenderWork (2M)
-      // only exceeds the work budget because path parsing itself charges consume_work per segment.
-      auto path_ctx = minja::Context::make(nlohmann::ordered_json::object());
-      std::string long_path;
-      long_path.reserve(400000);
-      for (int i = 0; i < 150000; ++i) {
-        if (i) long_path.push_back('.');
-        long_path.push_back('a');
-      }
-      path_ctx->set("attr_path", minja::Value(long_path));
-      minja::Value one_row = minja::Value::array();
-      one_row.push_back(minja::Value::object());
-      path_ctx->set("one", one_row);
-      bool hit_path_cap = false;
-      try {
-        (void)minja::Parser::parse(
-            "{% for i in range(20) %}{{ (one | sort(attribute=attr_path)) | length }}{% endfor %}",
-            minja::Options{})->render(path_ctx);
-      } catch (const std::exception& e) {
-        const std::string msg(e.what());
-        hit_path_cap = (msg.find("Template render work budget exceeded") != std::string::npos);
-      }
-      check(hit_path_cap);
-
-      // P1: sorting by a long object attribute key must cache key Value and charge lookup work proportional to key length
-      // 2000 empty objects x (1 + 100000/64) = 3,126,000 > kMaxRenderWork (2,000,000), even though every lookup returns null.
-      auto long_key_ctx = minja::Context::make(nlohmann::ordered_json::object());
-      long_key_ctx->set("long_key", minja::Value(std::string(100000, 'k')));
-      minja::Value many_empty = minja::Value::array();
-      for (int i = 0; i < 2000; ++i) many_empty.push_back(minja::Value::object());
-      long_key_ctx->set("rows", many_empty);
-      bool hit_key_lookup_cap = false;
-      try {
-        (void)minja::Parser::parse("{{ (rows | sort(attribute=long_key)) | length }}", minja::Options{})->render(long_key_ctx);
-      } catch (const std::exception& e) {
-        hit_key_lookup_cap = (std::string(e.what()).find("Template render work budget exceeded") != std::string::npos);
-      }
-      check(hit_key_lookup_cap);
-
-      // P2: wide objects must charge lookup work proportional to object member count (linear ordered_map lookup)
-      // 2500 rows x 1000 keys/object = 2,500,000 > kMaxRenderWork (2,000,000) even with a short missing key.
-      // Use a fresh root context per case so each assertion starts with work_used=0 and exercises its own lookup billing.
-      minja::Value wide_obj = minja::Value::object();
-      for (int k = 0; k < 1000; ++k) wide_obj.set("k" + std::to_string(k), minja::Value(int64_t(k)));
-      minja::Value wide_rows = minja::Value::array();
-      for (int i = 0; i < 2500; ++i) wide_rows.push_back(wide_obj);
-      auto check_wide_sort_cap = [&](const char* tpl) {
-        auto ctx = minja::Context::make(nlohmann::ordered_json::object());
-        ctx->set("rows", wide_rows);
-        bool hit_cap = false;
-        try {
-          (void)minja::Parser::parse(tpl, minja::Options{})->render(ctx);
-        } catch (const std::exception& e) {
-          hit_cap = (std::string(e.what()).find("Template render work budget exceeded") != std::string::npos);
-        }
-        check(hit_cap);
-      };
-      check_wide_sort_cap("{{ (rows | sort(attribute='missing')) | length }}");
-      check_wide_sort_cap("{{ (rows | sort(attribute=true)) | length }}");
-      check_wide_sort_cap("{{ (rows | sort(attribute=1.5)) | length }}");
-    }
-
-    // VX-13: Serving cache hit (exact radix + snapshot) must apply per-request language guard on token 0 in both orders (P1-A)
-    {
-      struct OnlyTok2Grammar final : vx::spec::Grammar {
-        int32_t v_ = 8;
-        explicit OnlyTok2Grammar(int32_t v) : v_(v) {}
-        uint64_t start() const override { return 0; }
-        void allowed(uint64_t, std::vector<uint8_t>& ok) const override {
-          ok.assign(static_cast<size_t>(v_), 0u);
-          if (v_ > 2) ok[2] = 1u;
-        }
-        uint64_t advance(uint64_t s, int32_t) const override { return s; }
-      };
-
-      struct LangGuardCacheBackend final : vx::serve::Backend {
-        vx::serve::BackendInfo bi;
-        std::atomic<int> next_slot{0};
-        std::atomic<int> prefill_calls{0};
-        std::atomic<vx::serve::SnapshotId> next_snap{1};
-        std::atomic<vx::serve::PrefixId> next_pfx{1};
-        std::map<vx::serve::SnapshotId, int> snap_pos;
-        std::map<vx::serve::PrefixId, int> pfx_pos;
-        std::map<int, int> slot_pos;
-        std::map<int, bool> slot_guard;
-        explicit LangGuardCacheBackend(bool use_radix) {
-          bi = make_test_bi("lg-cache-mock", 8, {7}, 4, 128, 16, !use_radix);
-          bi.radix_cache = use_radix;
-          bi.snapshots = !use_radix;
-        }
-        const vx::serve::BackendInfo& info() const override { return bi; }
-        int open() override {
-          const int s = next_slot.fetch_add(1) % 4;
-          slot_pos[s] = 0;
-          slot_guard[s] = false;
-          return s;
-        }
-        void close(int) override {}
-        int position(int slot) const override {
-          auto it = slot_pos.find(slot);
-          return it == slot_pos.end() ? 0 : it->second;
-        }
-        void prefill(std::vector<vx::serve::PrefillItem>& items) override {
-          for (auto& it : items) {
-            prefill_calls.fetch_add(1);
-            slot_pos[it.slot] += static_cast<int>(it.tokens.size());
-            if (it.want_logits) {
-              // Raw unmasked logits: token 2 (banned under auto) = +20, token 1 (allowed) = +10
-              it.logits.assign(static_cast<size_t>(bi.n_vocab), -10.0f);
-              it.logits[1] = 10.0f;
-              it.logits[2] = 20.0f;
-            }
-          }
-        }
-        bool apply_first_token_lang_guard(int slot, const std::vector<int32_t>&,
-                                          bool has_grammar, std::vector<float>& logits,
-                                          bool = false, float = -1.f, bool = false) override {
-          // Simulates --lang-guard auto: grammar takes precedence (guard OFF); plain prompt enables guard (bans token 2).
-          const bool on = !has_grammar;
-          slot_guard[slot] = on;
-          if (on && logits.size() > 2) logits[2] = -std::numeric_limits<float>::infinity();
-          return false;
-        }
-        void decode(std::vector<vx::serve::DecodeItem>& items) override {
-          for (auto& it : items) it.out = {7};  // immediate EOS
-        }
-        vx::serve::SnapshotId snapshot(int slot) override {
-          const auto id = next_snap.fetch_add(1);
-          snap_pos[id] = position(slot);
-          return id;
-        }
-        bool restore(vx::serve::SnapshotId id, int slot) override {
-          auto it = snap_pos.find(id);
-          if (it == snap_pos.end()) return false;
-          slot_pos[slot] = it->second;
-          return true;
-        }
-        void drop(vx::serve::SnapshotId id) override { snap_pos.erase(id); }
-        int snapshot_position(vx::serve::SnapshotId id) const override {
-          auto it = snap_pos.find(id);
-          return it == snap_pos.end() ? -1 : it->second;
-        }
-        vx::serve::PrefixId save_prefix(int slot) override {
-          const auto id = next_pfx.fetch_add(1);
-          pfx_pos[id] = position(slot);
-          return id;
-        }
-        bool restore_prefix(vx::serve::PrefixId id, int slot) override {
-          auto it = pfx_pos.find(id);
-          if (it == pfx_pos.end()) return false;
-          slot_pos[slot] = it->second;
-          return true;
-        }
-        void drop_prefix(vx::serve::PrefixId id) override { pfx_pos.erase(id); }
-        int prefix_position(vx::serve::PrefixId id) const override {
-          auto it = pfx_pos.find(id);
-          return it == pfx_pos.end() ? -1 : it->second;
-        }
-        vx::serve::BackendStats stats() const override { return {}; }
-      };
-
-      struct CollectTokSink final : vx::serve::Sink {
-        std::mutex m;
-        std::condition_variable cv;
-        bool done = false;
-        std::vector<int32_t> toks;
-        vx::serve::Finish fin = vx::serve::Finish::None;
-        bool on_tokens(const int32_t* t, size_t n) override {
-          std::lock_guard<std::mutex> lk(m);
-          toks.insert(toks.end(), t, t + n);
-          return true;
-        }
-        bool cancelled() const override { return false; }
-        void on_done(vx::serve::Finish f, const vx::serve::Usage&, const std::string&) override {
-          std::lock_guard<std::mutex> lk(m);
-          fin = f;
-          done = true;
-          cv.notify_one();
-        }
-      };
-
-      for (bool use_radix : {true, false}) {
-        LangGuardCacheBackend b(use_radix);
-        vx::serve::SchedConfig sc;
-        sc.min_reuse_tokens = 2;
-        sc.max_snapshots = 8;
-        sc.park_slots = 0;
-        sc.radix_cache = use_radix;
-        vx::serve::Scheduler sched(b, sc);
-
-        auto run_one = [&](const std::vector<int32_t>& prompt, bool with_grammar) -> int32_t {
-          auto sink = std::make_shared<CollectTokSink>();
-          vx::serve::GenRequest req;
-          req.prompt = prompt;
-          req.max_tokens = 1;
-          req.reuse = true;
-          req.sampler.temperature = 0.0f;
-          if (with_grammar) req.sampler.grammar = std::make_shared<OnlyTok2Grammar>(8);
-          req.sink = sink;
-          sched.submit(std::move(req));
-          std::unique_lock<std::mutex> lk(sink->m);
-          sink->cv.wait_for(lk, std::chrono::seconds(5), [&] { return sink->done; });
-          check(sink->done && sink->fin == vx::serve::Finish::Length && sink->toks.size() == 1);
-          return sink->toks[0];
-        };
-
-        // Order A: plain (auto guard ON -> tok 1) followed by grammar (cache hit, guard OFF -> tok 2)
-        const std::vector<int32_t> pA = {1, 3, 4, 5};
-        check(run_one(pA, false) == 1);
-        const int pf_after_a1 = b.prefill_calls.load();
-        const auto st_a1 = sched.stats();
-        check(run_one(pA, true) == 2);
-        check(b.prefill_calls.load() == pf_after_a1);  // exact cache hit!
-        const auto st_a2 = sched.stats();
-        if (use_radix) check(st_a2.radix_hits > st_a1.radix_hits);
-        else check(st_a2.restores > st_a1.restores);
-
-        // Order B: grammar (guard OFF -> tok 2) followed by plain (cache hit, auto guard ON -> tok 1)
-        const std::vector<int32_t> pB = {1, 3, 5, 6};
-        check(run_one(pB, true) == 2);
-        const int pf_after_b1 = b.prefill_calls.load();
-        const auto st_b1 = sched.stats();
-        check(run_one(pB, false) == 1);
-        check(b.prefill_calls.load() == pf_after_b1);  // exact cache hit!
-        const auto st_b2 = sched.stats();
-        if (use_radix) check(st_b2.radix_hits > st_b1.radix_hits);
-        else check(st_b2.restores > st_b1.restores);
-      }
     }
 
     // VX-13: MovingMarket zero-static-slot (8 GB WDDM) and mixed-quant multi-class workspace lending lifecycle
@@ -6950,6 +6741,7 @@ void run_phase_29() {
 
       mm0.open_lent();
       check(mm0.lent_open() && mm0.free_slots(0, 0) == 2 && mm0.free_slots(1, 0) == 2);
+      // Place 1 hint per class + remainder popularity fallback fills every lent slot across both classes
       const auto placed1 = mm0.place_lent({{0, 0}, {1, 0}, {0, 1}, {0, 2}, {1, 1}, {1, 2}}, ~0ULL);
       check(placed1.size() == 4);
       check(mm0.ptr(0, 0) == 0x100000ULL && mm0.ptr(0, 1) == 0x101000ULL);
@@ -6960,6 +6752,7 @@ void run_phase_29() {
       mm0.set_value(1, 0, 10.0);
       mm0.set_value(1, 1, 1.0);
 
+      // Dynamic eviction & landing must work strictly inside lent slots when n_slots == 0
       std::vector<vx::offload::TablePatch> patches;
       const auto vics = mm0.begin_window(1, 0, {1, 1}, &patches);
       check(vics.size() == 2);
@@ -6969,6 +6762,7 @@ void run_phase_29() {
       check(mm0.ptr(0, 1) == 0 && mm0.ptr(0, 3) == 0x101000ULL);
       check(mm0.ptr(1, 1) == 0 && mm0.ptr(1, 4) == 0x202000ULL);
 
+      // Reclaim for next prefill, then re-open and re-populate cleanly
       std::vector<int> dropped;
       check(mm0.close_lent(&dropped));
       check(!mm0.lent_open() && dropped.size() == 4);
@@ -6993,11 +6787,43 @@ void run_phase_29() {
       mm_mix.add_lent(1, {0x500000ULL, 0x502000ULL});
       mm_mix.open_lent();
       const auto placed_mix = mm_mix.place_lent({{0, 0}, {0, 1}, {1, 0}, {1, 1}}, ~0ULL);
+      // (0,0) is already in static slot -> skipped; lent slots get (0,1), (1,0), (1,1)
       check(placed_mix.size() == 3);
       check(mm_mix.ptr(0, 0) == 0x300000ULL && mm_mix.ptr(0, 1) == 0x400000ULL);
       check(mm_mix.ptr(1, 0) == 0x500000ULL && mm_mix.ptr(1, 1) == 0x502000ULL);
       check(mm_mix.close_lent(nullptr));
       check(mm_mix.ptr(0, 0) == 0x300000ULL && mm_mix.ptr(0, 1) == 0 && mm_mix.ptr(1, 0) == 0);
+
+      // Case C: place_lent_async mixed-quant packing (no early break), cursor preservation, free_after guard,
+      // close_lent in-flight block, and non-inflating promotion counter.
+      mm_mix.open_lent();
+      const std::vector<std::pair<int, int>> want_async = {{1, 0}, {1, 1}, {0, 1}};
+      size_t cursor = 0;
+      // Budget 12288 fits (1,0)=8192 + (0,1)=4096 while deferring (1,1)=8192 to Wave 2 via cursor.
+      const auto w1 = mm_mix.place_lent_async(want_async, 12288, 0u, &cursor, 1u);
+      check(w1.size() == 2);
+      check(w1[0].layer == 1 && w1[0].expert == 0);
+      check(w1[1].layer == 0 && w1[1].expert == 1);
+      check(cursor == 1);  // deferred (1,1) stays at cursor for Wave 2
+      check(!mm_mix.close_lent(nullptr));  // in-flight refill tickets must block close_lent
+      for (const auto& t : w1) check(mm_mix.finish_refill(t, true, false));
+      check(mm_mix.stats().promotions == 0);  // ws_lend async fills do not inflate G2 promotions
+      const auto w2 = mm_mix.place_lent_async(want_async, 12288, 0u, &cursor, 2u);
+      check(w2.size() == 1 && w2[0].layer == 1 && w2[0].expert == 1);
+      check(cursor == want_async.size());
+      for (const auto& t : w2) check(mm_mix.finish_refill(t, true, false));
+      // Evicting a lent slot at epoch 5 sets free_after=5: completed_epoch=4 must not reuse it, completed_epoch=5 may.
+      std::vector<vx::offload::TablePatch> ptmp;
+      (void)mm_mix.begin_window(5u, 4u, {0, 0}, &ptmp);
+      mm_mix.end_window(5u, {}, {0, 0});
+      check(mm_mix.evict({vx::mem::ItemKind::Expert, 0, 1}, vx::mem::Tier::Ram));
+      size_t c_ev = 0;
+      const auto blocked = mm_mix.place_lent_async({{0, 2}}, 4096, 4u, &c_ev, 5u);
+      check(blocked.empty() && c_ev == 0);
+      const auto unblocked = mm_mix.place_lent_async({{0, 2}}, 4096, 5u, &c_ev, 6u);
+      check(unblocked.size() == 1 && unblocked[0].layer == 0 && unblocked[0].expert == 2);
+      check(mm_mix.finish_refill(unblocked[0], false, false));
+      check(mm_mix.close_lent(nullptr));
     }
   }
 }

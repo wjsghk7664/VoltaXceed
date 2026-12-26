@@ -759,11 +759,6 @@ public:
     throw std::runtime_error("get<T> not defined for this value type: " + dump());
   }
 
-  const std::string & get_str_ref() const {
-    if (is_primitive() && primitive_.is_string()) return primitive_.get_ref<const std::string &>();
-    throw std::runtime_error("get_str_ref() requires a string value: " + dump());
-  }
-
   std::string dump(int indent=-1, bool to_json=false) const {
     std::ostringstream out;
     dump(out, indent, 0, to_json);
@@ -2073,56 +2068,23 @@ static std::string strip(const std::string & s, const std::string & chars = "", 
   return s.substr(start, end - start + 1);
 }
 
-static std::vector<std::string> split(const std::string & s, const std::string & sep, int64_t maxsplit = -1) {
+static std::vector<std::string> split(const std::string & s, const std::string & sep) {
   if (sep.empty()) throw std::runtime_error("empty separator");
   std::vector<std::string> result;
-  if (maxsplit == 0) {
-    result.push_back(s);
-    return result;
-  }
   size_t start = 0;
   size_t end = s.find(sep);
-  int64_t splits = 0;
-  while (end != std::string::npos && (maxsplit < 0 || splits < maxsplit)) {
+  while (end != std::string::npos) {
     if (result.size() >= Value::kMaxArrayItems) {
       throw std::runtime_error("Array size exceeds maximum allowed size");
     }
     result.push_back(s.substr(start, end - start));
     start = end + sep.length();
-    ++splits;
-    if (maxsplit >= 0 && splits >= maxsplit) break;
     end = s.find(sep, start);
   }
   if (result.size() >= Value::kMaxArrayItems) {
     throw std::runtime_error("Array size exceeds maximum allowed size");
   }
   result.push_back(s.substr(start));
-  return result;
-}
-
-static std::vector<std::string> split_whitespace(const std::string & s, int64_t maxsplit = -1) {
-  std::vector<std::string> result;
-  size_t i = 0;
-  const size_t n = s.size();
-  int64_t splits = 0;
-  while (i < n) {
-    while (i < n && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
-    if (i >= n) break;
-    if (maxsplit >= 0 && splits >= maxsplit) {
-      if (result.size() >= Value::kMaxArrayItems) {
-        throw std::runtime_error("Array size exceeds maximum allowed size");
-      }
-      result.push_back(s.substr(i));
-      return result;
-    }
-    const size_t start = i;
-    while (i < n && !std::isspace(static_cast<unsigned char>(s[i]))) ++i;
-    if (result.size() >= Value::kMaxArrayItems) {
-      throw std::runtime_error("Array size exceeds maximum allowed size");
-    }
-    result.push_back(s.substr(start, i - start));
-    ++splits;
-  }
   return result;
 }
 
@@ -2255,35 +2217,9 @@ public:
             auto chars = vargs.args.empty() ? "" : vargs.args[0].get<std::string>();
             return Value(strip(str, chars, /* left= */ false, /* right= */ true));
           } else if (method->get_name() == "split") {
-            vargs.expectArgs("split method", {0, 2}, {0, 2});
-            Value sep_val;
-            bool has_sep = false;
-            int64_t maxsplit = -1;
-            bool has_maxsplit = false;
-            if (!vargs.args.empty()) {
-              sep_val = vargs.args[0];
-              has_sep = true;
-            }
-            if (vargs.args.size() >= 2) {
-              maxsplit = vargs.args[1].require_i64("split() maxsplit");
-              has_maxsplit = true;
-            }
-            for (const auto & [k, v] : vargs.kwargs) {
-              if (k == "sep") {
-                if (has_sep) throw std::runtime_error("split() got multiple values for argument 'sep'");
-                sep_val = v;
-                has_sep = true;
-              } else if (k == "maxsplit") {
-                if (has_maxsplit) throw std::runtime_error("split() got multiple values for argument 'maxsplit'");
-                maxsplit = v.require_i64("split() maxsplit");
-                has_maxsplit = true;
-              } else {
-                throw std::runtime_error("split() got an unexpected keyword argument '" + k + "'");
-              }
-            }
-            const auto parts = (!has_sep || sep_val.is_null())
-                                   ? split_whitespace(str, maxsplit)
-                                   : split(str, sep_val.get<std::string>(), maxsplit);
+            vargs.expectArgs("split method", {1, 1}, {0, 0});
+            auto sep = vargs.args[0].get<std::string>();
+            auto parts = split(str, sep);
             Value result = Value::array();
             for (const auto& part : parts) {
               result.push_back(Value(part));
@@ -3710,46 +3646,6 @@ inline std::shared_ptr<Context> Context::builtins() {
     }
     return ns;
   }));
-  globals.set("dict", Value::callable([=](const std::shared_ptr<Context> & ctx, ArgumentsValue & args) {
-    args.expectArgs("dict", {0, 1}, {0, Value::kMaxArrayItems});
-    auto d = Value::object();
-    if (!args.args.empty()) {
-      const auto & src = args.args[0];
-      if (src.is_object()) {
-        const auto keys = const_cast<Value &>(src).keys();
-        if (keys.size() > Value::kMaxArrayItems) {
-          throw std::runtime_error("Object size exceeds maximum allowed size");
-        }
-        if (ctx) ctx->consume_work(keys.size() + 1u);
-        for (const auto & k : keys) {
-          d.set(k, src.at(k));
-        }
-      } else if (src.is_array()) {
-        const size_t n = src.size();
-        if (n > Value::kMaxArrayItems) {
-          throw std::runtime_error("Array size exceeds maximum allowed size");
-        }
-        if (ctx) ctx->consume_work(n + 1u);
-        for (size_t i = 0; i < n; ++i) {
-          const auto & pair = src.at(i);
-          if (!pair.is_array() || pair.size() != 2) {
-            throw std::runtime_error("dict() sequence element #" + std::to_string(i) + " must have length 2");
-          }
-          d.set(pair.at(0), pair.at(1));
-        }
-      } else {
-        throw std::runtime_error("dict() positional argument must be a mapping or sequence of pairs");
-      }
-    }
-    if (ctx && !args.kwargs.empty()) ctx->consume_work(args.kwargs.size());
-    for (const auto & [name, value] : args.kwargs) {
-      if (d.size() >= Value::kMaxArrayItems && !d.contains(name)) {
-        throw std::runtime_error("Object size exceeds maximum allowed size");
-      }
-      d.set(name, value);
-    }
-    return d;
-  }));
   auto equalto = simple_function("equalto", { "expected", "actual" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {
       return args.at("actual") == args.at("expected");
   });
@@ -3805,8 +3701,6 @@ inline std::shared_ptr<Context> Context::builtins() {
 
       struct AttrSeg {
         std::string key;
-        Value key_val;
-        size_t key_bytes = 0;
         bool has_int = false;
         int64_t idx = 0;
       };
@@ -3830,45 +3724,21 @@ inline std::shared_ptr<Context> Context::builtins() {
       std::vector<AttrSeg> attr_path;
       if (has_attr) {
         if (attr_val.is_string()) {
-          const std::string & path = attr_val.get_str_ref();
-          if (path.size() > Value::kMaxStringBytes) {
-            throw std::runtime_error("String size exceeds maximum allowed size");
-          }
+          const std::string & path = attr_val.get<std::string>();
           size_t start = 0;
-          size_t path_bytes = 0;
           while (start <= path.size()) {
-            if (ctx) ctx->consume_work(1u);
-            if (attr_path.size() >= Value::kMaxArrayItems) {
-              throw std::runtime_error("Array size exceeds maximum allowed items");
-            }
             const size_t dot = path.find('.', start);
-            const size_t seg_len = (dot == std::string::npos) ? (path.size() - start) : (dot - start);
-            if (seg_len > Value::kMaxStringBytes || path_bytes > Value::kMaxStringBytes - seg_len) {
-              throw std::runtime_error("String size exceeds maximum allowed size");
-            }
-            path_bytes += seg_len;
-            if (ctx && seg_len >= 64u) ctx->consume_work(seg_len / 64u);
             AttrSeg seg;
-            seg.key = path.substr(start, seg_len);
+            seg.key = (dot == std::string::npos) ? path.substr(start) : path.substr(start, dot - start);
             seg.has_int = parse_int_seg(seg.key, seg.idx);
-            seg.key_val = Value(seg.key);
-            seg.key_bytes = seg.key.size();
             attr_path.push_back(std::move(seg));
             if (dot == std::string::npos) break;
             start = dot + 1;
           }
         } else if (attr_val.is_number_integer()) {
-          if (ctx) ctx->consume_work(1u);
           AttrSeg seg;
-          seg.has_int = attr_val.try_get_i64(seg.idx);
-          seg.key_val = attr_val;
-          seg.key_bytes = 0;
-          attr_path.push_back(std::move(seg));
-        } else {
-          if (ctx) ctx->consume_work(1u);
-          AttrSeg seg;
-          seg.key_val = attr_val;
-          seg.key_bytes = 0;
+          seg.has_int = true;
+          seg.idx = attr_val.get<int64_t>();
           attr_path.push_back(std::move(seg));
         }
       }
@@ -3887,16 +3757,7 @@ inline std::shared_ptr<Context> Context::builtins() {
               if (idx < 0 || static_cast<size_t>(idx) >= sz) return Value();
               cur = cur.at(static_cast<size_t>(idx));
             } else if (cur.is_object()) {
-              if (ctx) {
-                const size_t obj_sz = cur.size();
-                const size_t scan_units = (obj_sz > 0u) ? obj_sz : 1u;
-                const size_t key_cost = 1u + (seg.key_bytes / 64u);
-                const size_t work = (scan_units > Context::kMaxRenderWork / key_cost)
-                                        ? Context::kMaxRenderWork
-                                        : (scan_units * key_cost);
-                ctx->consume_work(work);
-              }
-              cur = cur.get(seg.key_val);
+              cur = seg.key.empty() && seg.has_int ? cur.get(Value(seg.idx)) : cur.get(Value(seg.key));
             } else {
               return Value();
             }
@@ -3904,33 +3765,31 @@ inline std::shared_ptr<Context> Context::builtins() {
           }
           return cur;
         }
-        return Value();
+        return item.get(attr_val);
       };
 
       std::vector<Value> keys;
       keys.reserve(n);
       std::vector<size_t> order(n);
-      size_t key_str_bytes = 0;
+      size_t temp_str_bytes = 0;
       for (size_t i = 0; i < n; i++) {
         order[i] = i;
         Value k = extract_key(items.at(i));
         if (k.is_number_float() && std::isnan(k.get<double>())) {
           throw std::runtime_error("Cannot sort NaN values");
         }
-        if (k.is_string()) {
-          const std::string & s = k.get_str_ref();
-          if (s.size() > Value::kMaxStringBytes || key_str_bytes > Value::kMaxStringBytes - s.size()) {
+        if (!case_sensitive && k.is_string()) {
+          const std::string & s = k.get<std::string>();
+          if (s.size() > Value::kMaxStringBytes || temp_str_bytes > Value::kMaxStringBytes - s.size()) {
             throw std::runtime_error("String size exceeds maximum allowed size");
           }
-          key_str_bytes += s.size();
+          temp_str_bytes += s.size();
           if (ctx) ctx->consume_work(1u + (s.size() / 64u));
-          if (!case_sensitive) {
-            std::string lowered = s;
-            for (char & c : lowered) {
-              if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-            }
-            k = Value(std::move(lowered));
+          std::string lowered = s;
+          for (char & c : lowered) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
           }
+          k = Value(std::move(lowered));
         }
         keys.push_back(std::move(k));
       }
@@ -3938,13 +3797,13 @@ inline std::shared_ptr<Context> Context::builtins() {
       std::stable_sort(order.begin(), order.end(), [&](size_t ia, size_t ib) {
         const Value & ka = reverse ? keys[ib] : keys[ia];
         const Value & kb = reverse ? keys[ia] : keys[ib];
-        if (ka.is_string() && kb.is_string()) {
-          const std::string & sa = ka.get_str_ref();
-          const std::string & sb = kb.get_str_ref();
-          if (ctx) ctx->consume_work(1u + ((std::min)(sa.size(), sb.size()) / 64u));
-          return sa < sb;
+        if (ctx) {
+          size_t cost = 1u;
+          if (ka.is_string() && kb.is_string()) {
+            cost += (std::min)(ka.get<std::string>().size(), kb.get<std::string>().size()) / 64u;
+          }
+          ctx->consume_work(cost);
         }
-        if (ctx) ctx->consume_work(1u);
         if (ka.is_null() != kb.is_null()) return kb.is_null();
         if (ka.is_null() && kb.is_null()) return false;
         return ka < kb;

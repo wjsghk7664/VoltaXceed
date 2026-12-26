@@ -1,7 +1,7 @@
 #pragma once
 // VoltaXceed sm_70 static Q6_K TC2 shape-class winner table (unsharded + TP-4 sharded).
 
-namespace vx::arch {
+namespace vx::arch::volta_tc2 {
 
 inline bool tc2_static_winner(int type, int K, int M, int T,
                               int cc_major, int cc_minor,
@@ -29,4 +29,4 @@ inline bool tc2_static_use_v3(int R, int K, int M, bool out_r2_on) {
   return (R >= 3 && R <= 4) || out_r2 || tp4_r2 || tp4_r8;
 }
 
-}  // namespace vx::arch
+}  // namespace vx::arch::volta_tc2

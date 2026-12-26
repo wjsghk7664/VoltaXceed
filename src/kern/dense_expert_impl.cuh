@@ -502,6 +502,34 @@ template <> struct DN4<T_F16> {  // 128 F16 values = 256 B; q in 0..3 = 32 value
     return s;
   }
 };
+template <> struct DN4<T_MXFP4> {  // 4 blocks x 17 B = 68 B (1B UE8M0 + 16B E2M1 nibbles per 32 vals)
+  static constexpr int GB = 68, PB = 68, AL = 4, RAW = 5, NC = (PB + 16 - AL + 15) / 16;
+  static __device__ __forceinline__ void load(const uint8_t* grp, int q, uint32_t (&r)[RAW]) {
+    // grp is 4-byte aligned; block q starts at byte 17*q -> aligned base is 16*q with byte shift q
+    const uint8_t* a = grp + 16 * q;
+#pragma unroll
+    for (int i = 0; i < RAW; ++i) r[i] = lds32(a + 4 * i);
+  }
+  static __device__ __forceinline__ float d(const uint32_t (&r)[RAW], int q) {
+    return quant::nvfp::ue8m0_to_f32_half(static_cast<uint8_t>((r[0] >> (8 * q)) & 0xffu));
+  }
+  static __device__ __forceinline__ float dot(const uint32_t (&r)[RAW], int q, const float4 (&h)[8]) {
+    const Iq4Table t = nvfp4_table();
+    const uint32_t sh = static_cast<uint32_t>(q + 1) * 8u;
+    float s = 0.f;
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+      const uint32_t w = (q == 3) ? r[1 + m] : __funnelshift_r(r[m], r[m + 1], sh);
+      const uint32_t a = iq4_look4(t, w), c = iq4_look4(t, w >> 16);
+      const uint32_t lo = __byte_perm(a, c, 0x6420u), hi = __byte_perm(a, c, 0x7531u);
+#pragma unroll
+      for (int k = 0; k < 4; ++k) s = fmaf(u8f_minus<128>(lo, k), h4c(h[m], k), s);
+#pragma unroll
+      for (int k = 0; k < 4; ++k) s = fmaf(u8f_minus<128>(hi, k), h4c(h[4 + m], k), s);
+    }
+    return s;
+  }
+};
 __device__ __forceinline__ float swiglu_hc3(float g, float u) {
   return __fmul_rn(g / (1.0f + __expf(-g)), u);
 }
@@ -603,22 +631,175 @@ __global__ void __launch_bounds__(160) expert_down4_kernel(const WindowHeader* h
     out[static_cast<int64_t>(cell) * d.H + r0 + threadIdx.x] = v;
   }
 }
+// Coalesced SMEM-staged FP32 down v4 for 256-value superblock formats (IQ4_XS 136B, Q4_K 144B, Q5_K 176B):
+// Eliminates v2's uncoalesced scalar loads and per-row h re-reads (2 warps share each staged 256-k superblock,
+// 4 rows reused per lane's 32 h registers, 0 spill, batch-invariant exact-grade FP32).
+template <int F, bool FUSE_GU = false>
+__global__ void __launch_bounds__(160) expert_down4_k256_kernel(
+    const WindowHeader* hdr, const uint64_t* cell_ptr, int64_t gu_slab_bytes, int64_t down_row_bytes,
+    const float* hbuf, Dims d, float* out,
+    const float* __restrict__ gate = nullptr, const float* __restrict__ up = nullptr,
+    const int32_t* __restrict__ cell_ent = nullptr) {
+  static_assert(F == T_IQ4_XS || F == T_Q4_K || F == T_Q5_K, "expert_down4_k256_kernel supports IQ4_XS, Q4_K, Q5_K");
+  constexpr int SB = (F == T_IQ4_XS) ? 136 : (F == T_Q4_K ? 144 : 176);
+  constexpr int NP = 32, NC = (F == T_Q5_K) ? 12 : 10, SLOT = NC * 16;  // 160B (IQ4_XS/Q4_K) or 192B (Q5_K: 12+176=188B)
+  constexpr int HALF_NCH = 16 * NC, NLD = HALF_NCH / 32;  // 5 or 6 coalesced uint4 loads/lane
+  extern __shared__ __align__(16) uint8_t dn4k_smem[];
+  const int cell = blockIdx.y, r = cell / d.n_used;
+  if (r >= hdr->n_rows || cell_ptr[cell] == 0) return;
+  const int lane = threadIdx.x & 31, g = threadIdx.x >> 5, nw = blockDim.x >> 5;
+  const int sb = g >> 1, half_sb = g & 1, nsb = nw >> 1;
+  const int r0 = blockIdx.x * NP;
+  const uint8_t* mat = reinterpret_cast<const uint8_t*>(cell_ptr[cell]) + 2 * gu_slab_bytes;
+  uint8_t* stg = dn4k_smem + sb * NP * SLOT;
+  float* part = reinterpret_cast<float*>(dn4k_smem + nsb * NP * SLOT);
+  auto piece = [&](int p) { return mat + static_cast<int64_t>(r0 + p) * down_row_bytes + sb * SB; };
+  {
+    uint4 v[NLD];
+#pragma unroll
+    for (int m = 0; m < NLD; ++m) {
+      const int i = lane + 32 * m;
+      const int loc_p = i / NC, c = i - loc_p * NC;
+      const int pc = 16 * half_sb + loc_p;
+      const uintptr_t a = reinterpret_cast<uintptr_t>(piece(pc));
+      const uintptr_t al = a & ~uintptr_t(15);
+      if (al + static_cast<uintptr_t>(16 * c) < a + static_cast<uintptr_t>(SB))
+        v[m] = ldg128cs(reinterpret_cast<const uint8_t*>(al + static_cast<uintptr_t>(16 * c)));
+      else
+        v[m] = make_uint4(0u, 0u, 0u, 0u);
+    }
+#pragma unroll
+    for (int m = 0; m < NLD; ++m) {
+      const int i = lane + 32 * m;
+      const int loc_p = i / NC, c = i - loc_p * NC;
+      const int pc = 16 * half_sb + loc_p;
+      sts128(stg + pc * SLOT + 16 * c, v[m]);
+    }
+  }
+  const int q = (lane >> 2) & 3, ra = (lane & 3) + 4 * (lane >> 4);
+  const int ib = 4 * half_sb + q;  // 0..7 sub-block inside 256-elem superblock sb
+  float4 hv[8];
+  if constexpr (FUSE_GU) {
+    const int e = cell_ent[cell];
+    const int64_t base4 = (static_cast<int64_t>(e) * d.ff + 128 * g) >> 2;
+    const int idx4 = 8 * q + ra;
+    const float4 g4 = __ldg(reinterpret_cast<const float4*>(gate) + base4 + idx4);
+    const float4 u4 = __ldg(reinterpret_cast<const float4*>(up) + base4 + idx4);
+    const float4 mh = make_float4(swiglu_hc3(g4.x, u4.x), swiglu_hc3(g4.y, u4.y), swiglu_hc3(g4.z, u4.z), swiglu_hc3(g4.w, u4.w));
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int sl = (i & 3) | (q << 2) | ((i & 4) << 2);
+      hv[i] = make_float4(__shfl_sync(0xffffffffu, mh.x, sl), __shfl_sync(0xffffffffu, mh.y, sl),
+                          __shfl_sync(0xffffffffu, mh.z, sl), __shfl_sync(0xffffffffu, mh.w, sl));
+    }
+  } else {
+    const float4* hp = reinterpret_cast<const float4*>(hbuf + static_cast<int64_t>(cell) * d.ff + 128 * g + 32 * q);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) hv[i] = __ldg(hp + i);
+  }
+  float hsum = 0.f;
+  if constexpr (F == T_Q4_K || F == T_Q5_K) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) hsum += hv[i].x + hv[i].y + hv[i].z + hv[i].w;
+  }
+  __syncthreads();  // publishes both halves of each 256-elem superblock staged by warps (2*sb, 2*sb+1)
+  float acc[4];
+#pragma unroll
+  for (int rg = 0; rg < 4; ++rg) {
+    const int p = 8 * rg + ra;
+    const uint8_t* sp = stg + p * SLOT + static_cast<int>(reinterpret_cast<uintptr_t>(piece(p)) & 15);
+    if constexpr (F == T_IQ4_XS) {
+      const uint32_t h0 = lds32(sp + 0);
+      const uint32_t h1 = lds32(sp + 4);
+      const int ls = static_cast<int>(((h1 >> (4 * ib)) & 0xfu) | (((h0 >> (16 + 2 * ib)) & 3u) << 4)) - 32;
+      const float dl = __fmul_rn(f16f(h0 & 0xffffu), static_cast<float>(ls));
+      const Iq4Table tb = iq4_table();
+      const uint8_t* qs = sp + 8 + 16 * ib;
+      float s = 0.f;
+#pragma unroll
+      for (int m = 0; m < 4; ++m) {
+        const uint32_t w = lds32(qs + 4 * m);
+        const uint32_t a = iq4_look4(tb, w), c = iq4_look4(tb, w >> 16);
+        const uint32_t lo = __byte_perm(a, c, 0x6420u), hi = __byte_perm(a, c, 0x7531u);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) s = fmaf(u8f_minus<128>(lo, k), h4c(hv[m], k), s);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) s = fmaf(u8f_minus<128>(hi, k), h4c(hv[4 + m], k), s);
+      }
+      acc[rg] = __fmul_rn(dl, s);
+    } else {  // T_Q4_K (144B: d, dmin, scales[12], qs[128]) or T_Q5_K (176B: d, dmin, scales[12], qh[32], qs[128])
+      const uint32_t dd = lds32(sp + 0);
+      const uint32_t s0 = lds32(sp + 4), s1 = lds32(sp + 8), s2 = lds32(sp + 12);
+      uint32_t sc, mv;
+      if (ib < 4) {
+        sc = (s0 >> (8 * ib)) & 63u;
+        mv = (s1 >> (8 * ib)) & 63u;
+      } else {
+        const int j = ib - 4;
+        sc = ((s2 >> (8 * j)) & 15u) | (((s0 >> (8 * j + 6)) & 3u) << 4);
+        mv = ((s2 >> (8 * j + 4)) & 15u) | (((s1 >> (8 * j + 6)) & 3u) << 4);
+      }
+      const float dl = __fmul_rn(f16f(dd & 0xffffu), static_cast<float>(sc));
+      const float dm = __fmul_rn(f16f(dd >> 16), static_cast<float>(mv));
+      const uint8_t* qs = sp + ((F == T_Q5_K) ? 48 : 16) + 32 * (ib >> 1);
+      const uint32_t nsh = static_cast<uint32_t>(ib & 1) * 4u;
+      float s = 0.f;
+#pragma unroll
+      for (int m = 0; m < 8; ++m) {
+        uint32_t w = (lds32(qs + 4 * m) >> nsh) & 0x0f0f0f0fu;
+        if constexpr (F == T_Q5_K) w |= (((lds32(sp + 16 + 4 * m) >> ib) & 0x01010101u) << 4);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) s = fmaf(u8f(w, k), h4c(hv[m], k), s);
+      }
+      acc[rg] = fmaf(-dm, hsum, __fmul_rn(dl, s));
+    }
+  }
+#pragma unroll
+  for (int rg = 0; rg < 4; ++rg) {
+    acc[rg] += __shfl_xor_sync(0xffffffffu, acc[rg], 4);
+    acc[rg] += __shfl_xor_sync(0xffffffffu, acc[rg], 8);
+  }
+  if (q == 0) {
+#pragma unroll
+    for (int rg = 0; rg < 4; ++rg) part[g * NP + 8 * rg + ra] = acc[rg];
+  }
+  __syncthreads();
+  if (threadIdx.x < NP) {
+    float v = part[threadIdx.x];
+    for (int w2 = 1; w2 < nw; ++w2) v += part[w2 * NP + threadIdx.x];
+    out[static_cast<int64_t>(cell) * d.H + r0 + threadIdx.x] = v;
+  }
+}
 bool expert4_down_supported(int type, int H, int ff, int64_t down_row_bytes) {
   if (H <= 0 || ff <= 0 || H % 32 || ff % 128 || ff / 128 > 5 || down_row_bytes % 4) return false;  // one warp per 128-k group, <= 160 threads
-  return type == T_IQ4_NL || type == T_Q8_0 || type == T_Q2_0 ||
+  if (type == T_IQ4_XS || type == T_Q4_K || type == T_Q5_K) return (ff % 256) == 0;
+  return type == T_IQ4_NL || type == T_Q8_0 || type == T_Q2_0 || type == T_MXFP4 ||
          type == T_Q4_0 || type == T_Q4_1 || type == T_Q5_0 || type == T_Q5_1 || type == T_Q8_1 ||
          type == T_BF16 || type == T_F16;
 }
 template <int F>
 inline int down4_smem(int nw) { return nw * 32 * DN4<F>::NC * 16 + nw * 32 * 4; }
+inline int down4_k256_smem(int nw, int type) { return (nw / 2) * 32 * ((type == T_Q5_K) ? 12 : 10) * 16 + nw * 32 * 4; }
 int g_expert_down4 = 1;  // 1 (default, reference-checked exact) = launch_expert_down2 runs v4; 0 = v2
 void launch_expert_down4(int type, const exec::WindowHeader* hdr, const uint64_t* cell_ptr, int64_t gu_slab, int64_t down_row,
                                 const float* h, const Dims& d, float* out, int cells, cudaStream_t s) {
   const int nw = d.ff / 128;
   const dim3 grid(static_cast<unsigned>(d.H / 32), static_cast<unsigned>(cells));
+  if (type == T_IQ4_XS) {
+    expert_down4_k256_kernel<T_IQ4_XS><<<grid, 32 * nw, down4_k256_smem(nw, type), s>>>(hdr, cell_ptr, gu_slab, down_row, h, d, out);
+    return;
+  }
+  if (type == T_Q4_K) {
+    expert_down4_k256_kernel<T_Q4_K><<<grid, 32 * nw, down4_k256_smem(nw, type), s>>>(hdr, cell_ptr, gu_slab, down_row, h, d, out);
+    return;
+  }
+  if (type == T_Q5_K) {
+    expert_down4_k256_kernel<T_Q5_K><<<grid, 32 * nw, down4_k256_smem(nw, type), s>>>(hdr, cell_ptr, gu_slab, down_row, h, d, out);
+    return;
+  }
   switch (type) {
 #define X(T) case T: expert_down4_kernel<T><<<grid, 32 * nw, down4_smem<T>(nw), s>>>(hdr, cell_ptr, gu_slab, down_row, h, d, out); break;
-    X(T_IQ4_NL) X(T_Q8_0) X(T_Q2_0) X(T_Q4_0) X(T_Q4_1) X(T_Q5_0) X(T_Q5_1) X(T_Q8_1) X(T_BF16) X(T_F16)
+    X(T_IQ4_NL) X(T_Q8_0) X(T_Q2_0) X(T_MXFP4) X(T_Q4_0) X(T_Q4_1) X(T_Q5_0) X(T_Q5_1) X(T_Q8_1) X(T_BF16) X(T_F16)
 #undef X
     default: vx::fail("launch_expert_down4: no v4 down kernel for ggml type {}", type);
   }
@@ -628,9 +809,21 @@ void launch_expert_down4_fused(int type, const exec::WindowHeader* hdr, const ui
                                       const Dims& d, float* out, int cells, cudaStream_t s) {
   const int nw = d.ff / 128;
   const dim3 grid(static_cast<unsigned>(d.H / 32), static_cast<unsigned>(cells));
+  if (type == T_IQ4_XS) {
+    expert_down4_k256_kernel<T_IQ4_XS, true><<<grid, 32 * nw, down4_k256_smem(nw, type), s>>>(hdr, cell_ptr, gu_slab, down_row, nullptr, d, out, gate, up, cell_ent);
+    return;
+  }
+  if (type == T_Q4_K) {
+    expert_down4_k256_kernel<T_Q4_K, true><<<grid, 32 * nw, down4_k256_smem(nw, type), s>>>(hdr, cell_ptr, gu_slab, down_row, nullptr, d, out, gate, up, cell_ent);
+    return;
+  }
+  if (type == T_Q5_K) {
+    expert_down4_k256_kernel<T_Q5_K, true><<<grid, 32 * nw, down4_k256_smem(nw, type), s>>>(hdr, cell_ptr, gu_slab, down_row, nullptr, d, out, gate, up, cell_ent);
+    return;
+  }
   switch (type) {
 #define X(T) case T: expert_down4_kernel<T, true><<<grid, 32 * nw, down4_smem<T>(nw), s>>>(hdr, cell_ptr, gu_slab, down_row, nullptr, d, out, gate, up, cell_ent); break;
-    X(T_IQ4_NL) X(T_Q8_0) X(T_Q2_0) X(T_Q4_0) X(T_Q4_1) X(T_Q5_0) X(T_Q5_1) X(T_Q8_1) X(T_BF16) X(T_F16)
+    X(T_IQ4_NL) X(T_Q8_0) X(T_Q2_0) X(T_MXFP4) X(T_Q4_0) X(T_Q4_1) X(T_Q5_0) X(T_Q5_1) X(T_Q8_1) X(T_BF16) X(T_F16)
 #undef X
     default: vx::fail("launch_expert_down4_fused: no v4 down kernel for ggml type {}", type);
   }
@@ -961,7 +1154,7 @@ inline int fmt_min_elems(int type) {
     case T_IQ4_NL: case T_MXFP4: case T_NVFP4: case T_NVFP3: return 32;
     case T_Q2_0: case T_GGML_NVFP4: return 64;
     case T_Q1_0: return 128;
-    case T_FITQ_T2: case T_FITQ_T2P5: case T_FITQ_T3: case T_FITQ_T3P5: case T_FITQ_T4: case T_FITQ_T5:
+    case T_FITQ_T2: case T_FITQ_T2P5: case T_FITQ_T3: case T_FITQ_T3P5: case T_FITQ_T4: case T_FITQ_T5: return 128;
     case T_VTQ_T2: case T_VTQ_T2P5: case T_VTQ_T3: case T_VTQ_T3P5: case T_VTQ_T4: case T_VTQ_T5: return 128;
     case T_Q2_K: case T_Q3_K: case T_Q4_K: case T_Q5_K: case T_Q6_K: case T_Q8_K:
     case T_IQ2_XXS: case T_IQ2_XS: case T_IQ3_XXS: case T_IQ1_S: case T_IQ3_S: case T_IQ2_S:
@@ -1012,14 +1205,14 @@ __global__ __launch_bounds__(256) void expert_gate_up2_nl3_kernel(const exec::Wi
   const float g = group_sum<32>(acc[0]), u = group_sum<32>(acc[1]);
   if (valid && lane == 0) hbuf[static_cast<int64_t>(cell) * d.ff + j] = silu_f(g) * u;
 }
+// is_nl3_type declared in kern/dense_expert.cuh
 bool expert_gate_up2_accepts(int type) {
   if (is_nl3_type(type)) return true;
   type = lane::base(type);
   return deq32_rt_supported(type);
 }
 void launch_expert_gate_up2(int type, const exec::WindowHeader* hdr, const uint64_t* cell_ptr, int64_t slab, const float* x,
-                            const Dims& d, float* h, int cells, cudaStream_t s, const lane::CanonBuf* canon,
-                            bool fitq_sp) {
+                                   const Dims& d, float* h, int cells, cudaStream_t s, const lane::CanonBuf* canon) {
   if (is_nl3_type(type)) {
     if (d.H != 2560 || d.ff <= 0 || (d.ff & 3) != 0)
       vx::fail("launch_expert_gate_up2: NL3/NL4 type {} requires H == 2560 and ff % 4 == 0 (got H {}, ff {})", type, d.H, d.ff);
@@ -1043,26 +1236,16 @@ void launch_expert_gate_up2(int type, const exec::WindowHeader* hdr, const uint6
   if (quant::fitq::is_fitq(type) && d.H > 0 && (d.H % 128) == 0 && d.ff > 0 && (slab % d.ff) == 0) {
     const dim3 grid(static_cast<unsigned>((d.ff + 7) / 8), static_cast<unsigned>(cells));
     switch (type) {
-#define XFQ(T)                                                                                            \
-  case T:                                                                                                 \
-    if (fitq_sp) fitq_k::fitq_expert_gate_up2_sp_kernel<T><<<grid, 256, 0, s>>>(hdr, cell_ptr, slab, x, d, h); \
-    else fitq_k::fitq_expert_gate_up2_kernel<T><<<grid, 256, 0, s>>>(hdr, cell_ptr, slab, x, d, h);       \
-    return;
+#define XFQ(T) case T: fitq_k::fitq_expert_gate_up2_kernel<T><<<grid, 256, 0, s>>>(hdr, cell_ptr, slab, x, d, h); return;
       XFQ(T_FITQ_T2) XFQ(T_FITQ_T2P5) XFQ(T_FITQ_T3) XFQ(T_FITQ_T3P5) XFQ(T_FITQ_T4) XFQ(T_FITQ_T5)
 #undef XFQ
       default: break;
     }
   }
   if (quant::vtq::is_vtq(type) && d.H > 0 && (d.H % 128) == 0 && d.ff > 0 && (slab % d.ff) == 0) {
-    const dim3 grid_qp(static_cast<unsigned>((d.ff + 31) / 32), static_cast<unsigned>(cells));
-    const dim3 grid_cn(static_cast<unsigned>((d.ff + 7) / 8), static_cast<unsigned>(cells));
-    const bool qp_ok = fitq_sp && ((d.ff % 8) == 0);
+    const dim3 grid(static_cast<unsigned>((d.ff + 7) / 8), static_cast<unsigned>(cells));
     switch (type) {
-#define XVQ(T)                                                                                              \
-  case T:                                                                                                   \
-    if (qp_ok) vtq_k::vtq_expert_gate_up2_qp_kernel<T><<<grid_qp, 128, 0, s>>>(hdr, cell_ptr, slab, x, d, h); \
-    else vtq_k::vtq_expert_gate_up2_kernel<T><<<grid_cn, 256, 0, s>>>(hdr, cell_ptr, slab, x, d, h);         \
-    return;
+#define XVQ(T) case T: vtq_k::vtq_expert_gate_up2_kernel<T><<<grid, 256, 0, s>>>(hdr, cell_ptr, slab, x, d, h); return;
       XVQ(T_VTQ_T2) XVQ(T_VTQ_T2P5) XVQ(T_VTQ_T3) XVQ(T_VTQ_T3P5) XVQ(T_VTQ_T4) XVQ(T_VTQ_T5)
 #undef XVQ
       default: break;
@@ -1140,30 +1323,20 @@ bool expert_down2_supported(int type, const Dims& d, int64_t down_row) {
 }
 
 void launch_expert_down2(int type, const exec::WindowHeader* hdr, const uint64_t* cell_ptr, int64_t gu_slab, int64_t down_row,
-                         const float* h, const Dims& d, float* out, int cells, cudaStream_t s, bool fitq_sp) {
+                                const float* h, const Dims& d, float* out, int cells, cudaStream_t s) {
   if (quant::fitq::is_fitq(type) && d.ff > 0 && (d.ff % 128) == 0 && d.H > 0) {
     const dim3 grid(static_cast<unsigned>((d.H + 7) / 8), static_cast<unsigned>(cells));
     switch (type) {
-#define XFD(T)                                                                                                  \
-  case T:                                                                                                       \
-    if (fitq_sp) fitq_k::fitq_expert_down2_sp_kernel<T><<<grid, 256, 0, s>>>(hdr, cell_ptr, gu_slab, h, d, out); \
-    else fitq_k::fitq_expert_down2_kernel<T><<<grid, 256, 0, s>>>(hdr, cell_ptr, gu_slab, down_row, h, d, out); \
-    return;
+#define XFD(T) case T: fitq_k::fitq_expert_down2_kernel<T><<<grid, 256, 0, s>>>(hdr, cell_ptr, gu_slab, down_row, h, d, out); return;
       XFD(T_FITQ_T2) XFD(T_FITQ_T2P5) XFD(T_FITQ_T3) XFD(T_FITQ_T3P5) XFD(T_FITQ_T4) XFD(T_FITQ_T5)
 #undef XFD
       default: break;
     }
   }
   if (quant::vtq::is_vtq(type) && d.ff > 0 && (d.ff % 128) == 0 && d.H > 0) {
-    const dim3 grid_qp(static_cast<unsigned>((d.H + 31) / 32), static_cast<unsigned>(cells));
-    const dim3 grid_cn(static_cast<unsigned>((d.H + 7) / 8), static_cast<unsigned>(cells));
-    const bool qp_ok = fitq_sp && ((d.H % 8) == 0);
+    const dim3 grid(static_cast<unsigned>((d.H + 7) / 8), static_cast<unsigned>(cells));
     switch (type) {
-#define XVD(T)                                                                                                  \
-  case T:                                                                                                       \
-    if (qp_ok) vtq_k::vtq_expert_down2_qp_kernel<T><<<grid_qp, 128, 0, s>>>(hdr, cell_ptr, gu_slab, h, d, out); \
-    else vtq_k::vtq_expert_down2_kernel<T><<<grid_cn, 256, 0, s>>>(hdr, cell_ptr, gu_slab, down_row, h, d, out); \
-    return;
+#define XVD(T) case T: vtq_k::vtq_expert_down2_kernel<T><<<grid, 256, 0, s>>>(hdr, cell_ptr, gu_slab, down_row, h, d, out); return;
       XVD(T_VTQ_T2) XVD(T_VTQ_T2P5) XVD(T_VTQ_T3) XVD(T_VTQ_T3P5) XVD(T_VTQ_T4) XVD(T_VTQ_T5)
 #undef XVD
       default: break;

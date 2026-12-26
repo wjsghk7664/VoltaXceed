@@ -35,6 +35,12 @@ struct GrammarSpec {
   // it (that token itself is allowed and is not matched by the grammar). Used for reasoning models: the grammar starts
   // after </think>. -1 = active from the start.
   int32_t trigger = -1;
+  // Optional reasoning block guard for lazy non-think triggers (e.g. Mistral [TOOL_CALLS] under tool_choice=auto):
+  // suppresses `trigger` while inside [THINK]...[/THINK] so mentioning [TOOL_CALLS] inside reasoning never activates
+  // the strict tool grammar early and blocks [/THINK].
+  int32_t think_open = -1;
+  int32_t think_close = -1;
+  bool start_in_think = false;
   std::vector<int32_t> end_tokens;  // tokens that end the generation (EOS): allowed only where the grammar may end
 };
 

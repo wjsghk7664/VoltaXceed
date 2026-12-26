@@ -49,6 +49,7 @@ namespace {
 
 constexpr int kConnectTimeoutMs = 5000;
 constexpr int kIoTimeoutMs = 10000;
+constexpr int kTotalDeadlineMs = 30000;
 constexpr int kMaxRedirects = 3;
 constexpr size_t kMaxHeaderBytes = 64u * 1024u;
 
@@ -403,6 +404,7 @@ SocketHandle connect_with_timeout(const sockaddr* addr, socklen_t addrlen, int t
 class Transport {
  public:
   virtual ~Transport() = default;
+  virtual void set_io_timeout(int timeout_ms) = 0;
   virtual bool send_all(const uint8_t* data, size_t n, std::string& err) = 0;
   // Returns > 0 bytes read, 0 on clean EOF, < 0 on error (sets err).
   virtual int recv_some(uint8_t* buf, size_t cap, std::string& err, bool& timed_out) = 0;
@@ -411,6 +413,9 @@ class Transport {
 class PlainTransport final : public Transport {
  public:
   explicit PlainTransport(SocketGuard s) : sock_(std::move(s)) {}
+  void set_io_timeout(int timeout_ms) override {
+    if (sock_.fd != kInvalidSocket) (void)set_socket_timeouts(sock_.fd, std::max(1, timeout_ms));
+  }
   bool send_all(const uint8_t* data, size_t n, std::string& err) override {
     size_t sent = 0;
     while (sent < n) {
@@ -470,6 +475,9 @@ class PlainTransport final : public Transport {
 class SchannelTransport final : public Transport {
  public:
   explicit SchannelTransport(SocketGuard s) : sock_(std::move(s)) {}
+  void set_io_timeout(int timeout_ms) override {
+    if (sock_.fd != kInvalidSocket) (void)set_socket_timeouts(sock_.fd, std::max(1, timeout_ms));
+  }
   ~SchannelTransport() override {
     if (has_ctx_) DeleteSecurityContext(&ctx_);
     if (has_cred_) FreeCredentialsHandle(&cred_);
@@ -886,6 +894,10 @@ class OpenSslTransport final : public Transport {
     return true;
   }
 
+  void set_io_timeout(int timeout_ms) override {
+    if (sock_.fd != kInvalidSocket) (void)set_socket_timeouts(sock_.fd, std::max(1, timeout_ms));
+  }
+
   bool send_all(const uint8_t* data, size_t n, std::string& err) override {
     size_t sent = 0;
     while (sent < n) {
@@ -923,13 +935,25 @@ class OpenSslTransport final : public Transport {
 
 struct BufferedReader {
   Transport& tr;
+  std::chrono::steady_clock::time_point deadline;
   std::vector<uint8_t> buf;
   size_t pos = 0;
   bool eof = false;
 
-  explicit BufferedReader(Transport& t) : tr(t) { buf.reserve(16384); }
+  explicit BufferedReader(Transport& t, std::chrono::steady_clock::time_point dl)
+      : tr(t), deadline(dl) {
+    buf.reserve(16384);
+  }
 
   bool fill(std::string& err, bool& timed_out) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+      timed_out = true;
+      err = "remote image fetch exceeded total timeout";
+      return false;
+    }
+    const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+    tr.set_io_timeout(static_cast<int>(std::min<int64_t>(std::max<int64_t>(1, rem_ms), kIoTimeoutMs)));
     if (pos > 0) {
       if (pos < buf.size()) {
         std::memmove(buf.data(), buf.data() + pos, buf.size() - pos);
@@ -1137,8 +1161,19 @@ bool fetch_remote_image_ssrf_safe(std::string_view url,
   if (max_bytes == 0) max_bytes = kDefaultMaxRemoteImageBytes;
   ensure_winsock_init();
 
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kTotalDeadlineMs);
+  auto remaining_ms = [&]() -> int {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) return 0;
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+    return static_cast<int>(std::min<int64_t>(ms, static_cast<int64_t>(kTotalDeadlineMs)));
+  };
+
   std::string current_url(url);
   for (int hop = 0; hop <= kMaxRedirects; ++hop) {
+    if (remaining_ms() <= 0) {
+      return fail_with(504, "remote image fetch exceeded total timeout");
+    }
     ParsedUrl parsed;
     if (!parse_http_url(current_url, parsed, err)) {
       return fail_with(400, err);
@@ -1181,9 +1216,13 @@ bool fetch_remote_image_ssrf_safe(std::string_view url,
     bool any_timeout = false;
     std::string last_conn_err;
     for (size_t i = 0; i < valid_addrs.size(); ++i) {
+      const int rem = remaining_ms();
+      if (rem <= 0) {
+        return fail_with(504, "remote image fetch exceeded total timeout");
+      }
       bool to = false;
       SocketHandle fd = connect_with_timeout(reinterpret_cast<const sockaddr*>(&valid_addrs[i]),
-                                             valid_lens[i], kConnectTimeoutMs, last_conn_err, to);
+                                             valid_lens[i], std::min(kConnectTimeoutMs, rem), last_conn_err, to);
       any_timeout |= to;
       if (fd != kInvalidSocket) {
         sock = SocketGuard(fd);
@@ -1194,6 +1233,11 @@ bool fetch_remote_image_ssrf_safe(std::string_view url,
       return fail_with(any_timeout ? 504 : 502,
                        last_conn_err.empty() ? "failed to connect to remote image host" : last_conn_err);
     }
+    const int io_rem = remaining_ms();
+    if (io_rem <= 0) {
+      return fail_with(504, "remote image fetch exceeded total timeout");
+    }
+    (void)set_socket_timeouts(sock.fd, std::min(kIoTimeoutMs, io_rem));
 
     // Wrap socket in Plain or TLS transport (over the already-connected pinned socket!).
     std::unique_ptr<Transport> tr;
@@ -1217,14 +1261,18 @@ bool fetch_remote_image_ssrf_safe(std::string_view url,
     const std::string req =
         "GET " + parsed.path + " HTTP/1.1\r\n"
         "Host: " + host_hdr + "\r\n"
-        "User-Agent: VoltaXceed/0.4.5\r\n"
+        "User-Agent: CUDAXceed/1.0.0\r\n"
         "Accept: image/*,*/*;q=0.8\r\n"
         "Connection: close\r\n\r\n";
+    if (remaining_ms() <= 0) {
+      return fail_with(504, "remote image fetch exceeded total timeout");
+    }
+    tr->set_io_timeout(std::min(kIoTimeoutMs, std::max(1, remaining_ms())));
     if (!tr->send_all(reinterpret_cast<const uint8_t*>(req.data()), req.size(), err)) {
       return fail_with(502, err);
     }
 
-    BufferedReader reader(*tr);
+    BufferedReader reader(*tr, deadline);
     std::string status_line;
     bool io_to = false;
     if (!reader.read_line(status_line, 8192u, err, io_to)) {

@@ -1,14 +1,13 @@
 // Separate No-RDC CUDA translation unit for Tensor Core GEMV dispatch (tc2 / tc2v3 / tc2_16816 / tc2x).
 #define VX_IN_DENSE_TC2_TU 1
+#include <atomic>
+#include <cstdint>
 #include "gpu/engine_tu_tables.cuh"
 #include "kern/dense_tc2_dispatch.cuh"
 #include "kern/dense_tc2_dispatch_impl.cuh"
 
 namespace vx::gpu {
-void dense_tc2_init_device_tables() {
-  copy_deq_device_tables_tu();
-  vx::kern::dense::tc2v3::ws_ptrs_init_device();
-}
+void dense_tc2_init_device_tables() { copy_deq_device_tables_tu(); }
 }  // namespace vx::gpu
 
 namespace vx::kern::dense {
@@ -65,7 +64,46 @@ void launch_ep(int type, const GemvArgs& a, int T, const EpInject& ep, cudaStrea
 void launch_ep(int type, const GemvArgs& a, int T, const EpInjectSs4& ep, cudaStream_t st) { launch_ep_tpl<EpInjectSs4>(type, a, T, ep, st); }
 void launch_ep(int type, const GemvArgs& a, int T, const EpCombine& ep, cudaStream_t st) { launch_ep_tpl<EpCombine>(type, a, T, ep, st); }
 
+bool try_launch_r16(int type, const GemvArgs& a, int R, const EpStore& ep, cudaStream_t st) { return try_launch_r16_tpl<EpStore>(type, a, R, ep, st); }
+bool try_launch_r16(int type, const GemvArgs& a, int R, const EpInject& ep, cudaStream_t st) { return try_launch_r16_tpl<EpInject>(type, a, R, ep, st); }
+bool try_launch_r16(int type, const GemvArgs& a, int R, const EpInjectSs4& ep, cudaStream_t st) { return try_launch_r16_tpl<EpInjectSs4>(type, a, R, ep, st); }
+bool try_launch_r16(int type, const GemvArgs& a, int R, const EpCombine& ep, cudaStream_t st) { return try_launch_r16_tpl<EpCombine>(type, a, R, ep, st); }
+bool try_launch_head_argmax(int type, const GemvArgs& a, int R, float* am_v, int32_t* am_i, int max_parts, int* out_parts, cudaStream_t st) {
+  return try_launch_head_argmax_tpl(type, a, R, am_v, am_i, max_parts, out_parts, st);
+}
+
 }  // namespace tc2_16816
+
+namespace tc2v3 {
+
+void ws_ptrs(int slot, float*& ws, unsigned*& cnt) {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 || slot < 0 || slot >= kTc2Slots) {
+    ws = nullptr;
+    cnt = nullptr;
+    return;
+  }
+  static std::atomic<uintptr_t> s_ws[64] = {};
+  static std::atomic<uintptr_t> s_cnt[64] = {};
+  uintptr_t b_ws = s_ws[dev].load(std::memory_order_relaxed);
+  if (!b_ws) {
+    void* p = nullptr;
+    VX_CK(cudaGetSymbolAddress(&p, g_tc2_ws));
+    b_ws = reinterpret_cast<uintptr_t>(p);
+    s_ws[dev].store(b_ws, std::memory_order_relaxed);
+  }
+  uintptr_t b_cnt = s_cnt[dev].load(std::memory_order_relaxed);
+  if (!b_cnt) {
+    void* p = nullptr;
+    VX_CK(cudaGetSymbolAddress(&p, g_tc2_cnt));
+    b_cnt = reinterpret_cast<uintptr_t>(p);
+    s_cnt[dev].store(b_cnt, std::memory_order_relaxed);
+  }
+  ws = reinterpret_cast<float*>(b_ws) + static_cast<size_t>(slot) * kTc2WsFloats;
+  cnt = reinterpret_cast<unsigned*>(b_cnt) + static_cast<size_t>(slot) * kTc2MaxTiles;
+}
+
+}  // namespace tc2v3
 
 namespace tc2x {
 

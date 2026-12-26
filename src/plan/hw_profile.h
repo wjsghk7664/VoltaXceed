@@ -30,8 +30,12 @@ namespace vx::plan {
 // Defaults to 1 concurrent serving slot and 4096 context length to prevent state pool exhaustion.
 inline constexpr uint64_t kUltraLowVramBytes = 7'000'000'000ULL;
 
-// Small VRAM tier (< 13 GB / <= 12 GiB physical, e.g., 8 GiB ~ 12 GiB consumer GPUs such as RTX 3060 12GB, RTX 4070 12GB, RTX 5050 8GB, GTX 1080 Ti 11GB):
-// Defaults to 2 concurrent serving slots and 4096 context length.
+// Mid-small VRAM tier (< 10 GB physical, e.g., 8 GB consumer GPUs such as RTX 3060 Ti / RTX 3070 8GB):
+// Defaults to 1 concurrent serving slot and 8192 context length (auto-promoted to INT8/Q4 KV or KvTier::Ram as needed).
+inline constexpr uint64_t kMidSmallVramBytes = 10'000'000'000ULL;
+
+// Small VRAM tier (< 13 GB / <= 12 GiB physical, e.g., 10 GiB ~ 12 GiB consumer GPUs such as RTX 3080 10GB, RTX 3060 12GB, RTX 4070 12GB):
+// Defaults to 1 concurrent desktop slot with 16384 context (8192 on 8 GB) so long documents and agent prompts work OOB while maximizing expert VRAM residency.
 inline constexpr uint64_t kSmallVramBytes = 13'000'000'000ULL;
 
 // Tight stage VRAM threshold (<= 18 GiB, e.g., 16 GB class cards like V100 16GB, T4 16GB, RTX 4080 16GB):
@@ -79,13 +83,19 @@ inline constexpr bool is_narrow_pcie_link(double link_gbs) {
 }
 
 // Recommended default number of concurrent serving request slots based on physical card VRAM capacity.
+// Consumer desktop cards (< 13 GB: 6/8/10/12 GB) default to 1 slot so all KV headroom serves one user at long context
+// instead of splitting VRAM across idle slots and shrinking MoE expert residency. >= 16 GB cards keep 8 slots.
 inline constexpr int recommended_serve_slots(uint64_t phys_vram_b) {
-  return phys_vram_b < kUltraLowVramBytes ? 1 : (phys_vram_b < kSmallVramBytes ? 2 : 8);
+  return phys_vram_b < kSmallVramBytes ? 1 : 8;
 }
 
 // Recommended default per-request context length based on physical card VRAM capacity.
+// 6 GB -> 4096, 8 GB -> 8192, 10-12 GB -> 16384 (1 desktop slot), >= 16 GB -> 8192 (x8 concurrent slots).
 inline constexpr int recommended_serve_context(uint64_t phys_vram_b) {
-  return phys_vram_b < kSmallVramBytes ? 4096 : 8192;
+  if (phys_vram_b < kUltraLowVramBytes) return 4096;
+  if (phys_vram_b < kMidSmallVramBytes) return 8192;
+  if (phys_vram_b < kSmallVramBytes) return 16384;
+  return 8192;
 }
 
 // Recommended default engine verify-window row bucket (`max_rows`) based on multi-stage topology, physical card VRAM,
@@ -188,10 +198,12 @@ inline double estimate_stage_cpu_lane_gbs(double measured_host_bw_gbs, int physi
 // bandwidth probing was skipped (e.g., --no-gpu or --no-link).
 inline double estimate_unprobed_hbm_gbs(int cc_major, int cc_minor, uint64_t vram_total,
                                         int mem_clock_max_mhz = 0, bool integrated = false) {
-  if (integrated) {
+  const int cc = cc_major * 10 + cc_minor;
+  if (integrated || cc == 121) {
+    // DGX Spark GB10 (sm_121a, 128 GB LPDDR5X UMA): 227 GB/s measured unified memory bandwidth.
+    if (cc == 121) return 227.0;
     return vram_total >= (32ULL << 30) ? 200.0 : 110.0;
   }
-  const int cc = cc_major * 10 + cc_minor;
   if (cc == 70) {  // Volta HBM2 (4096-bit)
     if (mem_clock_max_mhz > 0) {
       return std::clamp((2.0 * static_cast<double>(mem_clock_max_mhz) * 512.0 / 1000.0) * 0.92, 650.0, 950.0);
@@ -220,15 +232,26 @@ inline double estimate_unprobed_hbm_gbs(int cc_major, int cc_minor, uint64_t vra
   } else if (vram_total < 36'000'000'000ULL) {
     bus_bytes = (cc >= 120 && vram_total >= 28'000'000'000ULL) ? 64.0 : 48.0;
   } else {
-    bus_bytes = 48.0;
+    // RTX PRO 6000 Blackwell (96 GB, sm_120a) uses a full 512-bit (64 B) GDDR7 bus (1,792 GB/s peak).
+    bus_bytes = (cc >= 120 && vram_total >= 80'000'000'000ULL) ? 64.0 : 48.0;
   }
   double pin_gbps = 14.0;
   if (cc > 0 && cc <= 62) pin_gbps = 8.5;
   else if (cc <= 75) pin_gbps = 12.5;
   else if (cc <= 86) pin_gbps = (vram_total >= 20'000'000'000ULL && vram_total < 36'000'000'000ULL) ? 17.5 : 14.0;
   else if (cc <= 89) pin_gbps = (vram_total >= 20'000'000'000ULL) ? 19.0 : 16.5;
-  else if (cc >= 120) pin_gbps = (vram_total < 10'000'000'000ULL) ? 18.0 : 26.0;
+  else if (cc >= 120) pin_gbps = (vram_total < 10'000'000'000ULL) ? 24.0 : 28.0;
   return std::max(120.0, bus_bytes * pin_gbps * 0.88);
+}
+
+// True when device is Grace Blackwell DGX Spark GB10 (sm_121a integrated 128 GB LPDDR5X UMA).
+inline constexpr bool is_blackwell_uma(int cc_major, int cc_minor, bool integrated = false) {
+  return (cc_major == 12 && cc_minor == 1) || (cc_major == 12 && integrated);
+}
+
+// True when host-to-device PCIe link is PCIe Gen5 x16 class (>= 42 GB/s measured).
+inline constexpr bool is_pcie_gen5_link(double link_gbs) {
+  return link_gbs >= 42.0;
 }
 
 // Unified analytical fallback hit-rate curve h(fv) = fv^0.58 when measured routing popularity points are not provided.
@@ -439,6 +462,7 @@ inline ServeKvBudget optimal_serve_kv_budget(uint64_t free_vram_b, uint64_t dens
       {std::min(base_slots, 2), base_ctx, false},
       {std::min(base_slots, 2), std::min(base_ctx, 4096), false},
       {1, base_ctx, false},
+      {1, std::min(base_ctx, 8192), false},
       {1, std::min(base_ctx, 4096), false},
       {1, std::min(base_ctx, 2048), false},
       {1, std::min(base_ctx, 1024), false},
@@ -628,7 +652,8 @@ inline DpReplicaChoice select_optimal_dp_replicas(int n_cards, int eff_conc, uin
 struct ServeSafetyFit {
   int slots = 1;
   int ctx = 4096;
-  int vram_fit_ctx = 4096;  // max context that fits in VRAM at `slots` (even when pin_ctx keeps `ctx` larger)
+  int vram_ctx = 4096;               // physical context per slot that fits in VRAM (may be < ctx when pin_ctx=true)
+  bool vram_ctx_shortfall = false;   // true when vram_ctx < ctx (caller may enable KvTier::Ram overflow)
   bool disable_auto_mtp = false;
   bool disable_s4_prefill = false;
   bool clamped = false;
@@ -659,7 +684,7 @@ inline ServeSafetyFit resolve_kv_budget(uint64_t eff_vram_b, uint64_t stage_dens
     return include_extra ? (base + extra_kv.bytes_for(s, c)) : base;
   };
   if (eff_vram_b == 0) {
-    out.vram_fit_ctx = out.ctx;
+    out.vram_ctx = out.ctx;
     out.fixed_no_kv_bytes = stage_dense_b + s4_min_ws_b + runtime_fixed_b + auto_mtp_b;
     out.kv_total_bytes = calc_kv(out.slots, out.ctx, true);
     return out;
@@ -693,56 +718,17 @@ inline ServeSafetyFit resolve_kv_budget(uint64_t eff_vram_b, uint64_t stage_dens
       out.clamped = true;
     }
   }
-  if (!pin_ctx) {
-    while (calc_kv(out.slots, out.ctx, extra_active) > avail_for_kv && out.ctx > 512) {
-      out.ctx = (out.ctx > 4096) ? 4096 : (out.ctx > 2048 ? 2048 : (out.ctx > 1024 ? 1024 : 512));
-      out.clamped = true;
-    }
+  out.vram_ctx = out.ctx;
+  while (calc_kv(out.slots, out.vram_ctx, extra_active) > avail_for_kv && out.vram_ctx > 512) {
+    out.vram_ctx = (out.vram_ctx > 8192) ? 8192 : (out.vram_ctx > 4096 ? 4096 : (out.vram_ctx > 2048 ? 2048 : (out.vram_ctx > 1024 ? 1024 : 512)));
   }
-  out.vram_fit_ctx = out.ctx;
-  if (pin_ctx && calc_kv(out.slots, out.ctx, extra_active) > avail_for_kv) {
-    int fit_c = out.ctx;
-    while (fit_c > 512 && calc_kv(out.slots, fit_c, extra_active) > avail_for_kv) {
-      if (fit_c > 4096) {
-        fit_c = std::max(4096, (fit_c / 2) & ~63);
-      } else {
-        fit_c = (fit_c > 2048) ? 2048 : (fit_c > 1024 ? 1024 : 512);
-      }
-    }
-    const uint64_t slot_fixed = static_cast<uint64_t>(out.slots) * eff_state_slot;
-    if (avail_for_kv > slot_fixed) {
-      const uint64_t per_tok_all = static_cast<uint64_t>(out.slots) * eff_kv_tok;
-      if (per_tok_all > 0) {
-        int exact_c = static_cast<int>(((avail_for_kv - slot_fixed) / per_tok_all) & ~63ULL);
-        exact_c = std::clamp(exact_c, 512, out.ctx);
-        while (exact_c > 512 && calc_kv(out.slots, exact_c, extra_active) > avail_for_kv) {
-          exact_c = std::max(512, exact_c - 64);
-        }
-        if (exact_c > fit_c && calc_kv(out.slots, exact_c, extra_active) <= avail_for_kv) {
-          fit_c = exact_c;
-        }
-      }
-    }
-    out.vram_fit_ctx = fit_c;
+  out.vram_ctx_shortfall = (out.vram_ctx < out.ctx);
+  if (!pin_ctx && out.vram_ctx_shortfall) {
+    out.ctx = out.vram_ctx;
+    out.clamped = true;
   }
   out.kv_total_bytes = calc_kv(out.slots, out.ctx, extra_active);
   return out;
-}
-
-// Computes the VRAM KV page pool cap when pinned --ctx exceeds VRAM and active KvTier::Ram overflow
-// is enabled. Returns 0 when KvTier::Ram overflow should not be activated; otherwise returns the exact
-// usable VRAM page budget within `fit.slots * fit.vram_fit_ctx`, floored only to the engine's minimum
-// required usable pages (`max(1, fit.slots)` matching `engine_impl.cuh`), never a hardcoded 64-page floor.
-inline int resolve_kv_ram_vram_pool_pages(const ServeSafetyFit& fit, int max_context,
-                                          bool pin_ctx, bool kv_ram_ok,
-                                          int page_tokens = 64) {
-  if (!pin_ctx || !kv_ram_ok) return 0;
-  if (fit.vram_fit_ctx <= 0 || fit.vram_fit_ctx >= max_context || fit.vram_fit_ctx < 2048) return 0;
-  const int pt = std::max(1, page_tokens);
-  const int min_req_pages = std::max(1, fit.slots);
-  const int64_t total_vram_tokens = static_cast<int64_t>(min_req_pages) * static_cast<int64_t>(fit.vram_fit_ctx);
-  const int fit_pages = static_cast<int>(total_vram_tokens / pt);
-  return std::max(min_req_pages, fit_pages);
 }
 
 }  // namespace vx::plan

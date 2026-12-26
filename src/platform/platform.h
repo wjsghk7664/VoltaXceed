@@ -3,9 +3,10 @@
 // (file mapping, topology, memory limits, thread placement, storage kind). The rest of the engine
 // never calls an OS API directly. Every value here is read from the running machine; nothing is
 // assumed about the box it was developed on.
+#include <atomic>
 #include <cstdint>
-#include <cstdio>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -22,32 +23,18 @@ inline std::string path_to_utf8(const std::filesystem::path& p) {
   const auto u8 = p.u8string();
   return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
 }
-// Reads an environment variable as UTF-8 (via GetEnvironmentVariableW on Windows so non-ASCII paths are never
-// mangled through the system ANSI code page). Returns std::nullopt when unset.
+// Reads an environment variable as UTF-8 (via GetEnvironmentVariableW on Windows). Returns std::nullopt when unset.
 std::optional<std::string> env_utf8(const char* name);
 // Sets an environment variable from UTF-8 key/value (via _wputenv_s on Windows, setenv on POSIX).
 bool set_env_utf8(std::string_view name, std::string_view value);
-// Opens a UTF-8 file path with C stdio (_wfopen_s on Windows, std::fopen on POSIX).
-std::FILE* fopen_utf8(std::string_view path, const char* mode);
 
-// Normalizes Windows process argv to UTF-8 via GetCommandLineW/CommandLineToArgvW and sets UTF-8 console
-// code pages for the lifetime of the guard, restoring the caller's original console code pages on exit.
-// No-op on non-Windows platforms.
-class Utf8CliGuard {
- public:
-  Utf8CliGuard(int& argc, char**& argv);
-  ~Utf8CliGuard();
-  Utf8CliGuard(const Utf8CliGuard&) = delete;
-  Utf8CliGuard& operator=(const Utf8CliGuard&) = delete;
-
- private:
-#if defined(_WIN32)
-  std::vector<std::string> args_;
-  std::vector<char*> argv_;
-  uint32_t prev_in_cp_ = 0;
-  uint32_t prev_out_cp_ = 0;
-#endif
+// Owns UTF-8 CLI argument storage converted from GetCommandLineW() on Windows (no-op on POSIX).
+// Keep the returned value alive for the lifetime of main().
+struct Utf8CliArgs {
+  std::vector<std::string> storage;
+  std::vector<char*> argv;
 };
+Utf8CliArgs init_cli_utf8(int& argc, char**& argv);
 
 // ---- file mapping ------------------------------------------------------------------------------
 class MappedFile {
@@ -68,6 +55,7 @@ class MappedFile {
   // Windows: no-op.
   void drop_cache(bool whole_file) const;
   void advise_willneed(uint64_t offset, uint64_t length) const;
+  void advise_random() const;
 
  private:
   void close();
@@ -75,6 +63,7 @@ class MappedFile {
   const uint8_t* data_ = nullptr;
   uint64_t size_ = 0;
   uint64_t prefetch_claimed_ = 0;
+  mutable std::shared_ptr<std::atomic<bool>> prefetch_cancel_;
   mutable std::mutex keep_mu_;
   mutable std::vector<std::pair<uint64_t, uint64_t>> keep_ranges_;
   void* handle_ = nullptr;      // Windows: file mapping handle
@@ -107,6 +96,7 @@ class DirectFile {
   void close();
   intptr_t fd_ = -1;  // Linux file descriptor / Windows HANDLE
   uint64_t size_ = 0;
+  mutable std::mutex read_mu_;  // serializes synchronous OVERLAPPED ReadFile on Windows
 };
 void* aligned_bytes(uint64_t bytes, uint64_t alignment);  // zeroed; freed with free_aligned_bytes; throws on failure
 void free_aligned_bytes(void* p);

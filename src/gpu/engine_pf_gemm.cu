@@ -21,6 +21,7 @@
 #include "quant/ggml_tables.h"
 #include "quant/nl3.h"
 #include "quant/nl4.h"
+#include "quant/vtq.h"
 
 namespace vx::gpu {
 using namespace vx::kern;
@@ -31,6 +32,8 @@ bool pf_tpep_is_t64_ntiles(const int32_t* n_tiles);
 void pf_tpep_split_t64_to_t32(PfGemmArgs& a, dim3& grid, cudaStream_t s);
 void* pf_tpep_prof_begin(int cat, const char* name, cudaStream_t s);
 void pf_tpep_prof_end(void* tok);
+bool pf_ampere_q8_imma_try_dense(const PfGemmArgs& a, cudaStream_t s, int cc);
+bool pf_ampere_dense_imma_try(uint32_t type, const PfGemmArgs& a, cudaStream_t s, int cc);
 
 namespace {
 
@@ -65,8 +68,13 @@ struct GemmProfGuard {
     } else if (type == T_F32) {
       cat = 21; name = "dense_f32";
     } else if (a.M == 4 && (a.K == 10240 || a.K == 8192)) { cat = 15; name = "dense_hc_inj"; }
-    else if ((a.M == 512 && (a.K == 2560 || a.K == 2048)) || (a.M == 256 && a.K == 2048)) { cat = 16; name = "dense_router_iq"; }
-    else if (a.M == 160 || a.K == 160 || a.M == 128 || a.K == 128) { cat = 17; name = "dense_shared"; }
+    else if (a.M == 8192 && a.K == 2048) { cat = 22; name = "dense_qkv_or_q"; }
+    else if (a.M == 4096 && a.K == 2048) { cat = 23; name = "dense_gdn_z"; }
+    else if (a.M == 2048 && a.K == 4096) { cat = 24; name = "dense_out_proj"; }
+    else if (a.M == 512 && a.K == 2048) { cat = 25; name = "dense_512x2048"; }
+    else if (a.M == 2048 && a.K == 512) { cat = 26; name = "dense_sh_down"; }
+    else if ((a.M == 512 && a.K == 2560) || (a.M == 256 && a.K == 2048)) { cat = 16; name = "dense_router"; }
+    else if (a.M == 160 || a.K == 160 || a.M == 128 || a.K == 128) { cat = 17; name = "dense_shared_ix"; }
     else if (a.M == 2560 || a.M == 2048 || a.M == 1536 || a.M == 3072 || a.M == 1024 || a.M == 256 || a.M == 12) {
       cat = 19; name = "dense_attn_proj";
     } else if (a.M > 8000) { cat = 20; name = "dense_head"; }
@@ -83,9 +91,7 @@ template <int LPR, bool ALIGNED16>
 __global__ void __launch_bounds__(256, 2) pf_gemm_f32_dense_exact_kernel(const PfGemmArgs a) {
   constexpr int M_TILE = 4;
   constexpr int TPW = 32 / LPR;
-  constexpr int T_SUB = 8 * TPW;
-  constexpr int N_TB = 4;
-  constexpr int T_TILE = N_TB * T_SUB;
+  constexpr int T_TILE = 8 * TPW;
   constexpr int W_F4_PER_ROW = LPR * 8;
   __shared__ __align__(16) float sm_w[M_TILE][LPR * 32];
   const int tid = static_cast<int>(threadIdx.x);
@@ -96,7 +102,10 @@ __global__ void __launch_bounds__(256, 2) pf_gemm_f32_dense_exact_kernel(const P
   for (int m0 = static_cast<int>(blockIdx.y) * M_TILE; m0 < a.M; m0 += static_cast<int>(gridDim.y) * M_TILE) {
     const int m_cnt = min(M_TILE, a.M - m0);
     for (int t0 = static_cast<int>(blockIdx.x) * T_TILE; t0 < a.n_tok; t0 += static_cast<int>(gridDim.x) * T_TILE) {
-      float acc[N_TB][M_TILE] = {};
+      const int t = t0 + warp * TPW + tw;
+      const bool tv = (t < a.n_tok);
+      const float* x_row = tv ? (a.raw_x + static_cast<int64_t>(t) * a.raw_ldx) : nullptr;
+      float acc[M_TILE] = {0.f, 0.f, 0.f, 0.f};
       const int total_f4 = m_cnt * W_F4_PER_ROW;
 #pragma unroll 1
       for (int g0 = 0; g0 < G; g0 += LPR) {
@@ -115,47 +124,38 @@ __global__ void __launch_bounds__(256, 2) pf_gemm_f32_dense_exact_kernel(const P
           reinterpret_cast<float4*>(sm_w[r])[f4] = v;
         }
         __syncthreads();
-        const int w_off_f4 = li * 8;
+        if (tv) {
+          const float* xp = x_row + static_cast<int64_t>(g0 + li) * 32;
+          float4 xv[8];
 #pragma unroll
-        for (int tb = 0; tb < N_TB; ++tb) {
-          const int t = t0 + tb * T_SUB + warp * TPW + tw;
-          if (t < a.n_tok) {
-            const float* xp = a.raw_x + static_cast<int64_t>(t) * a.raw_ldx + static_cast<int64_t>(g0 + li) * 32;
-            float4 xv[8];
+          for (int k = 0; k < 8; ++k) {
+            if constexpr (ALIGNED16) {
+              xv[k] = __ldg(reinterpret_cast<const float4*>(xp) + k);
+            } else {
+              const float* p = xp + 4 * k;
+              xv[k] = make_float4(__ldg(p), __ldg(p + 1), __ldg(p + 2), __ldg(p + 3));
+            }
+          }
+          const int w_off_f4 = li * 8;
+          for (int r = 0; r < m_cnt; ++r) {
+            const float4* wp = reinterpret_cast<const float4*>(sm_w[r]) + w_off_f4;
+            float sum = acc[r];
 #pragma unroll
             for (int k = 0; k < 8; ++k) {
-              if constexpr (ALIGNED16) {
-                xv[k] = __ldg(reinterpret_cast<const float4*>(xp) + k);
-              } else {
-                const float* p = xp + 4 * k;
-                xv[k] = make_float4(__ldg(p), __ldg(p + 1), __ldg(p + 2), __ldg(p + 3));
-              }
+              const float4 wv = wp[k];
+              sum = fmaf(wv.x, xv[k].x, sum);
+              sum = fmaf(wv.y, xv[k].y, sum);
+              sum = fmaf(wv.z, xv[k].z, sum);
+              sum = fmaf(wv.w, xv[k].w, sum);
             }
-            for (int r = 0; r < m_cnt; ++r) {
-              const float4* wp = reinterpret_cast<const float4*>(sm_w[r]) + w_off_f4;
-              float sum = acc[tb][r];
-#pragma unroll
-              for (int k = 0; k < 8; ++k) {
-                const float4 wv = wp[k];
-                sum = fmaf(wv.x, xv[k].x, sum);
-                sum = fmaf(wv.y, xv[k].y, sum);
-                sum = fmaf(wv.z, xv[k].z, sum);
-                sum = fmaf(wv.w, xv[k].w, sum);
-              }
-              acc[tb][r] = sum;
-            }
+            acc[r] = sum;
           }
         }
         __syncthreads();
       }
-#pragma unroll
-      for (int tb = 0; tb < N_TB; ++tb) {
-        const int t = t0 + tb * T_SUB + warp * TPW + tw;
-        const bool tv = (t < a.n_tok);
-        for (int r = 0; r < m_cnt; ++r) {
-          const float v = group_sum<LPR>(acc[tb][r]);
-          if (tv && li == 0) a.y[static_cast<int64_t>(t) * a.ldy + m0 + r] = epilogue(a.epi, v);
-        }
+      for (int r = 0; r < m_cnt; ++r) {
+        const float v = group_sum<LPR>(acc[r]);
+        if (tv && li == 0) a.y[static_cast<int64_t>(t) * a.ldy + m0 + r] = epilogue(a.epi, v);
       }
     }
   }
@@ -170,7 +170,7 @@ int pf_f32_gemv_lpr(int ncols) {
 
 template <int LPR>
 void launch_pf_gemm_f32_dense_exact_lpr(const PfGemmArgs& a, bool aligned16, cudaStream_t s) {
-  constexpr int T_TILE = 4 * 8 * (32 / LPR);
+  constexpr int T_TILE = 8 * (32 / LPR);
   const unsigned gx = static_cast<unsigned>(std::min((a.n_tok + T_TILE - 1) / T_TILE, 65535));
   const unsigned gy = static_cast<unsigned>(std::min((a.M + 3) / 4, 65535));
   if (aligned16) pf_gemm_f32_dense_exact_kernel<LPR, true><<<dim3(gx, gy), 256, 0, s>>>(a);
@@ -387,6 +387,36 @@ __global__ void __launch_bounds__(256) pf_deq_bf16_to_f16_kernel(
   }
 }
 
+// Warp-coalesced Q8_0 -> FP16 dequant (1 warp = 2 Q8_0 blocks = 68 B coalesced read -> 128 B coalesced __half2 store).
+__global__ void __launch_bounds__(256) pf_deq_q8_0_f16_kernel(
+    const uint8_t* __restrict__ w, int64_t row_bytes, int M, int K, __half* __restrict__ dst) {
+  __shared__ uint32_t sm_u32[8][18];
+  constexpr float kWScale = 64.0f;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const size_t pairs_per_row = static_cast<size_t>(K >> 6);
+  const size_t total_pairs = static_cast<size_t>(M) * pairs_per_row;
+  const size_t warps_per_grid = static_cast<size_t>(gridDim.x) * 8;
+  for (size_t pair = static_cast<size_t>(blockIdx.x) * 8 + static_cast<size_t>(warp);
+       pair < total_pairs; pair += warps_per_grid) {
+    const int r = static_cast<int>(pair / pairs_per_row);
+    const size_t p = pair - static_cast<size_t>(r) * pairs_per_row;
+    const uint32_t* src = reinterpret_cast<const uint32_t*>(
+        w + static_cast<int64_t>(r) * row_bytes + static_cast<int64_t>(p) * 68);
+    if (lane < 17) sm_u32[warp][lane] = __ldg(src + lane);
+    __syncwarp();
+    const uint8_t* sb = reinterpret_cast<const uint8_t*>(sm_u32[warp]) + ((lane >> 4) * 34);
+    const uint16_t d_bits = static_cast<uint16_t>(sb[0]) | (static_cast<uint16_t>(sb[1]) << 8);
+    const float ds = f16f(d_bits) * kWScale;
+    const int i2 = (lane & 15) * 2;
+    const float v0 = static_cast<float>(static_cast<int8_t>(sb[2 + i2])) * ds;
+    const float v1 = static_cast<float>(static_cast<int8_t>(sb[2 + i2 + 1])) * ds;
+    reinterpret_cast<__half2*>(dst)[pair * 32 + lane] = __floats2half2_rn(v0, v1);
+    __syncwarp();
+  }
+}
+
 template <int T>
 __global__ void __launch_bounds__(256) pf_deq_ggml_to_f16_kernel(
     const uint8_t* __restrict__ w, int64_t row_bytes, int M, int K, __half* __restrict__ dst) {
@@ -426,14 +456,12 @@ __global__ void __launch_bounds__(256) pf_deq_ggml_to_f16_kernel(
 }
 
 template <int T>
-bool pf_try_tpep_cublas_dense(const PfGemmArgs& a, bool hilo, cudaStream_t s, bool out_f16 = false) {
+bool pf_try_tpep_cublas_dense(const PfGemmArgs& a, bool hilo, cudaStream_t s) {
   if constexpr (T == T_F16 || T == T_BF16 || T == T_Q8_0 || T == T_Q6_K || T == T_Q4_K ||
-                T == T_Q5_K || T == T_IQ4_XS || T == T_IQ4_NL || T == T_Q4_0 || T == T_Q4_1 ||
-                T == T_Q5_0 || T == T_Q5_1) {
+                T == T_Q5_K || T == T_IQ4_XS || T == T_IQ4_NL || T == T_Q4_0 || T == T_Q5_0) {
     if (a.tiles || a.mode != PF_OUT_STORE || !a.raw_x || !a.w || !a.y || a.n_tok < 16 ||
         (a.K & 31) != 0 || (a.raw_ldx & 3) != 0)
       return false;
-    if (out_f16 && (hilo || a.epi != EPI_NONE)) return false;
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(s, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) return false;
     int dev = 0;
@@ -444,17 +472,7 @@ bool pf_try_tpep_cublas_dense(const PfGemmArgs& a, bool hilo, cudaStream_t s, bo
     const bool direct_f16 = (T == T_F16) && (a.row_bytes == static_cast<int64_t>(a.K) * 2);
     auto& D = pf_tpep_cublas_dev(dev);
     std::lock_guard<std::mutex> op_lk(D.op_mu);
-    if (!pf_tpep_cublas_ensure_ready_locked(dev, 0, x_e, hilo, s)) return false;
-    bool w_hit = false;
-    size_t w_aligned = 0;
-    __half* w_dst = direct_f16
-                        ? nullptr
-                        : pf_tpep_cublas_lookup_wcache_locked(dev, D, a.w, a.row_bytes, a.M, a.K, T, s, w_hit, w_aligned);
-    const bool commit_w = (!direct_f16 && !w_hit && w_dst != nullptr && w_aligned > 0);
-    if (!direct_f16 && !w_dst) {
-      if (!pf_tpep_cublas_ensure_ready_locked(dev, w_e, x_e, hilo, s)) return false;
-      w_dst = D.w_f16;
-    }
+    if (!pf_tpep_cublas_ensure_ready_locked(dev, direct_f16 ? 0 : w_e, x_e, hilo, s)) return false;
     const __half* wf16 = nullptr;
     float alpha = 1.0f / 64.0f;
     if constexpr (T == T_F16) {
@@ -462,58 +480,54 @@ bool pf_try_tpep_cublas_dense(const PfGemmArgs& a, bool hilo, cudaStream_t s, bo
         wf16 = reinterpret_cast<const __half*>(a.w);
         alpha = 1.0f;
       } else {
-        if (!w_hit) {
-          const size_t tot = w_e >> 5;
-          const unsigned gd = static_cast<unsigned>(std::clamp<size_t>((tot + 255) / 256, 1, 65535));
-          pf_deq_ggml_to_f16_kernel<T_F16><<<gd, 256, 0, s>>>(a.w, a.row_bytes, a.M, a.K, w_dst);
-        }
-        wf16 = w_dst;
-      }
-    } else if constexpr (T == T_BF16) {
-      if (!w_hit) {
-        const size_t tot8 = w_e >> 3;
-        const unsigned gd = static_cast<unsigned>(std::clamp<size_t>((tot8 + 255) / 256, 1, 65535));
-        pf_deq_bf16_to_f16_kernel<<<gd, 256, 0, s>>>(a.w, a.row_bytes, a.M, a.K, w_dst);
-      }
-      wf16 = w_dst;
-    } else if constexpr (T == T_Q6_K) {
-      if (!w_hit) {
-        const size_t tot_sb = w_e >> 8;
-        const unsigned gd = static_cast<unsigned>(std::clamp<size_t>((tot_sb + 7) / 8, 1, 65535));
-        pf_deq_q6k_f16_kernel<<<gd, 256, 0, s>>>(a.w, a.row_bytes, a.M, a.K, w_dst);
-      }
-      wf16 = w_dst;
-    } else if constexpr (T == T_Q4_K) {
-      if (!w_hit) {
-        const size_t tot_sb = w_e >> 8;
-        const unsigned gd = static_cast<unsigned>(std::clamp<size_t>((tot_sb + 7) / 8, 1, 65535));
-        pf_deq_q4k_f16_kernel<<<gd, 256, 0, s>>>(a.w, a.row_bytes, a.M, a.K, w_dst);
-      }
-      wf16 = w_dst;
-    } else if constexpr (T == T_Q5_K) {
-      if (!w_hit) {
-        const size_t tot_sb = w_e >> 8;
-        const unsigned gd = static_cast<unsigned>(std::clamp<size_t>((tot_sb + 7) / 8, 1, 65535));
-        pf_deq_q5k_f16_kernel<<<gd, 256, 0, s>>>(a.w, a.row_bytes, a.M, a.K, w_dst);
-      }
-      wf16 = w_dst;
-    } else if constexpr (T == T_IQ4_XS) {
-      if (!w_hit) {
-        const size_t tot_sb = w_e >> 8;
-        const unsigned gd = static_cast<unsigned>(std::clamp<size_t>((tot_sb + 7) / 8, 1, 65535));
-        pf_deq_iq4xs_f16_kernel<<<gd, 256, 0, s>>>(a.w, a.row_bytes, a.M, a.K, w_dst);
-      }
-      wf16 = w_dst;
-    } else {
-      if (!w_hit) {
         const size_t tot = w_e >> 5;
         const unsigned gd = static_cast<unsigned>(std::clamp<size_t>((tot + 255) / 256, 1, 65535));
-        pf_deq_ggml_to_f16_kernel<T><<<gd, 256, 0, s>>>(a.w, a.row_bytes, a.M, a.K, w_dst);
+        pf_deq_ggml_to_f16_kernel<T_F16><<<gd, 256, 0, s>>>(a.w, a.row_bytes, a.M, a.K, D.w_f16);
+        wf16 = D.w_f16;
       }
-      wf16 = w_dst;
+    } else if constexpr (T == T_Q8_0) {
+      if ((a.K & 63) == 0 && (a.row_bytes & 3) == 0 && (reinterpret_cast<uintptr_t>(a.w) & 3) == 0) {
+        const size_t tot_pairs = w_e >> 6;
+        const unsigned gd = static_cast<unsigned>(std::clamp<size_t>((tot_pairs + 7) / 8, 1, 65535));
+        pf_deq_q8_0_f16_kernel<<<gd, 256, 0, s>>>(a.w, a.row_bytes, a.M, a.K, D.w_f16);
+      } else {
+        const size_t tot = w_e >> 5;
+        const unsigned gd = static_cast<unsigned>(std::clamp<size_t>((tot + 255) / 256, 1, 65535));
+        pf_deq_ggml_to_f16_kernel<T_Q8_0><<<gd, 256, 0, s>>>(a.w, a.row_bytes, a.M, a.K, D.w_f16);
+      }
+      wf16 = D.w_f16;
+    } else if constexpr (T == T_BF16) {
+      const size_t tot8 = w_e >> 3;
+      const unsigned gd = static_cast<unsigned>(std::clamp<size_t>((tot8 + 255) / 256, 1, 65535));
+      pf_deq_bf16_to_f16_kernel<<<gd, 256, 0, s>>>(a.w, a.row_bytes, a.M, a.K, D.w_f16);
+      wf16 = D.w_f16;
+    } else if constexpr (T == T_Q6_K) {
+      const size_t tot_sb = w_e >> 8;
+      const unsigned gd = static_cast<unsigned>(std::clamp<size_t>((tot_sb + 7) / 8, 1, 65535));
+      pf_deq_q6k_f16_kernel<<<gd, 256, 0, s>>>(a.w, a.row_bytes, a.M, a.K, D.w_f16);
+      wf16 = D.w_f16;
+    } else if constexpr (T == T_Q4_K) {
+      const size_t tot_sb = w_e >> 8;
+      const unsigned gd = static_cast<unsigned>(std::clamp<size_t>((tot_sb + 7) / 8, 1, 65535));
+      pf_deq_q4k_f16_kernel<<<gd, 256, 0, s>>>(a.w, a.row_bytes, a.M, a.K, D.w_f16);
+      wf16 = D.w_f16;
+    } else if constexpr (T == T_Q5_K) {
+      const size_t tot_sb = w_e >> 8;
+      const unsigned gd = static_cast<unsigned>(std::clamp<size_t>((tot_sb + 7) / 8, 1, 65535));
+      pf_deq_q5k_f16_kernel<<<gd, 256, 0, s>>>(a.w, a.row_bytes, a.M, a.K, D.w_f16);
+      wf16 = D.w_f16;
+    } else if constexpr (T == T_IQ4_XS) {
+      const size_t tot_sb = w_e >> 8;
+      const unsigned gd = static_cast<unsigned>(std::clamp<size_t>((tot_sb + 7) / 8, 1, 65535));
+      pf_deq_iq4xs_f16_kernel<<<gd, 256, 0, s>>>(a.w, a.row_bytes, a.M, a.K, D.w_f16);
+      wf16 = D.w_f16;
+    } else {
+      const size_t tot = w_e >> 5;
+      const unsigned gd = static_cast<unsigned>(std::clamp<size_t>((tot + 255) / 256, 1, 65535));
+      pf_deq_ggml_to_f16_kernel<T><<<gd, 256, 0, s>>>(a.w, a.row_bytes, a.M, a.K, D.w_f16);
+      wf16 = D.w_f16;
     }
-    pf_tpep_cublas_prepare_x_and_gemm_locked(D, a, wf16, hilo, s, alpha, out_f16);
-    if (commit_w) pf_tpep_cublas_commit_wcache_locked(D, a.w, a.row_bytes, a.M, a.K, T, w_dst, w_aligned, s);
+    pf_tpep_cublas_prepare_x_and_gemm_locked(D, a, wf16, hilo, s, alpha);
     return true;
   }
   return false;
@@ -522,12 +536,38 @@ bool pf_try_tpep_cublas_dense(const PfGemmArgs& a, bool hilo, cudaStream_t s, bo
 
 template <int T, bool HILO, bool L4 = false>
 void pf_launch_h(PfGemmArgs a, dim3 grid, cudaStream_t s, int cc) {
+#if defined(CX_ARCH_PACK_BLACKWELL)
+  // Pack #6A: Blackwell 838 TFLOPS MXFP8 dense prefill MUST precede 419-TFLOPS Ampere HMMA/IMMA & 209-TFLOPS cuBLAS!
+  if constexpr (!L4 && !HILO && (T == T_Q8_0 || T == T_BF16 || T == T_F16)) {
+    if (cc >= 120 && !a.tiles && a.mode == PF_OUT_STORE && a.w && a.raw_x && a.y && a.M >= 64 && a.n_tok >= 64) {
+      cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+      const bool capturing = (cudaStreamIsCapturing(s, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone);
+      int dev = 0;
+      if (!capturing && cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 &&
+          !pf_tpep_device_shared(dev) && pf_tpep_cublas_is_tpep_active(dev)) {
+        const __half* ext_f16 = pf_tpep_cublas_get_ext_f16(dev, a.raw_x, a.raw_ldx, a.n_tok, a.K, s);
+        if (vx::arch::blackwell::bw_try_launch_pf_dense_mxfp8(T, a, ext_f16, s, cc)) {
+          pf_tpep_cublas_sync_after_bw(dev, a.raw_x, a.y);
+          return;
+        }
+      }
+    }
+  }
+#endif
+  if constexpr (!L4 && !HILO && (T == T_Q8_0 || T == T_BF16 || T == T_F16)) {
+    if (cc >= 75 && pf_ampere_dense_imma_try(T, a, s, cc)) return;
+  }
   if constexpr (!L4) {
     if (!a.tiles && cc >= 70 && pf_try_tpep_cublas_dense<T>(a, HILO && (a.xl != nullptr), s)) return;
   }
   if (a.tiles) {
     int dev = 0;
-    if (cudaGetDevice(&dev) == cudaSuccess) pf_tpep_cublas_invalidate_x(dev);
+    if (cudaGetDevice(&dev) == cudaSuccess) {
+      pf_tpep_cublas_invalidate_x(dev);
+#if defined(CX_ARCH_PACK_BLACKWELL)
+      vx::arch::blackwell::bw_fp4_invalidate_cache_dev(dev);
+#endif
+    }
   }
   if (vx::arch::try_launch_pf_ggml<T, HILO, L4>(a, grid, s, cc)) return;
   if (a.tiles && a.n_tiles && pf_tpep_is_t64_ntiles(a.n_tiles)) {
@@ -576,7 +616,12 @@ template <int NT, bool HILO>
 void pf_launch_nl3_h(PfGemmArgs a, dim3 grid, cudaStream_t s, int cc) {
   if (a.tiles) {
     int dev = 0;
-    if (cudaGetDevice(&dev) == cudaSuccess) pf_tpep_cublas_invalidate_x(dev);
+    if (cudaGetDevice(&dev) == cudaSuccess) {
+      pf_tpep_cublas_invalidate_x(dev);
+#if defined(CX_ARCH_PACK_BLACKWELL)
+      vx::arch::blackwell::bw_fp4_invalidate_cache_dev(dev);
+#endif
+    }
   }
   if (vx::arch::try_launch_pf_nl3<NT, HILO>(a, grid, s, cc)) return;
   if (a.tiles && a.n_tiles && pf_tpep_is_t64_ntiles(a.n_tiles)) {
@@ -597,556 +642,7 @@ void pf_launch_nl3(const PfGemmArgs& a, dim3 grid, cudaStream_t s) {
   else pf_launch_nl3_h<NT, false>(a, grid, s, cc);
 }
 
-// =================================================================================================
-// Multi-Expert Canonical Row-Major GGML -> FP16 Dequantizers for cuBLAS Batched MoE Prefill
-// Runs in engine_pf_gemm.cu so all i-quant __device__ lookup tables (d_kvalues_iq4nl, d_iq*_grid)
-// share the exact TU initialized by pf_init_gemm_tables(). Quantized formats scale by kWScale=64.0f
-// (matched by alpha=1/64 in cublasGemmBatchedEx) to avoid Volta FP16 subnormal precision loss;
-// T_F16 copies directly unscaled (alpha=1.0f).
-// =================================================================================================
-
-__device__ __forceinline__ void pf_st_cs_u4(uint4* dst, uint4 v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-  asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};"
-               :: "l"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
-#else
-  *dst = v;
-#endif
-}
-
-__device__ __forceinline__ void pf_st_cs_u2(uint2* dst, uint2 v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-  asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};" :: "l"(dst), "r"(v.x), "r"(v.y));
-#else
-  *dst = v;
-#endif
-}
-
-__global__ void __launch_bounds__(256) pf_deq_q6k_experts_f16_kernel(
-    const uint64_t* __restrict__ eptr_act, int64_t w_off, int64_t row_bytes,
-    int M, int K, __half* __restrict__ dst_f16) {
-  __shared__ uint32_t sm_b[8][54];
-  constexpr float kWScale = 64.0f;
-  const int g = static_cast<int>(blockIdx.y);
-  const uint8_t* base = reinterpret_cast<const uint8_t*>(eptr_act[g]) + w_off;
-  __half* dst_g = dst_f16 + static_cast<size_t>(g) * static_cast<size_t>(M) * static_cast<size_t>(K);
-  const int n_sb = K >> 8;
-  const size_t total_sb = static_cast<size_t>(M) * static_cast<size_t>(n_sb);
-  const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, warp = tid >> 5;
-  for (size_t sb_idx = static_cast<size_t>(blockIdx.x) * 8u + static_cast<size_t>(warp); sb_idx < total_sb;
-       sb_idx += static_cast<size_t>(gridDim.x) * 8u) {
-    const int r = static_cast<int>(sb_idx / static_cast<size_t>(n_sb));
-    const int sb = static_cast<int>(sb_idx - static_cast<size_t>(r) * static_cast<size_t>(n_sb));
-    const uint8_t* src = base + static_cast<int64_t>(r) * row_bytes + static_cast<int64_t>(sb) * 210;
-    const uintptr_t addr = reinterpret_cast<uintptr_t>(src);
-    const uint32_t* s4 = reinterpret_cast<const uint32_t*>(addr & ~uintptr_t(3));
-    const int off = static_cast<int>(addr & 3u);
-    const int nw = (off + 210 + 3) >> 2;
-    const bool is_last = (sb_idx + 1u == total_sb);
-    const bool half_tail = ((off + 210) & 3) == 2;
-    sm_b[warp][lane] = __ldg(s4 + lane);
-    if (lane + 32 < nw) {
-      if (is_last && half_tail && (lane + 32 == nw - 1)) {
-        sm_b[warp][lane + 32] = static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(s4 + lane + 32)));
-      } else {
-        sm_b[warp][lane + 32] = __ldg(s4 + lane + 32);
-      }
-    }
-    __syncwarp();
-    const uint8_t* b = reinterpret_cast<const uint8_t*>(sm_b[warp]) + off;
-    const uint16_t dh = static_cast<uint16_t>(b[208]) | (static_cast<uint16_t>(b[209]) << 8);
-    const float d = f16f(dh) * kWScale;
-    const int k0 = lane << 3;
-    const int gg = k0 >> 5;
-    const int l0 = k0 & 31;
-    const int n = gg >> 2, qq = gg & 3;
-    const float s = d * static_cast<float>(static_cast<int8_t>(b[192 + 8 * n + 2 * qq + (l0 >> 4)]));
-    const uint8_t* ql = b + 64 * n + 32 * (qq & 1) + l0;
-    const uint8_t* qh = b + 128 + 32 * n + l0;
-    const int lsh = (qq >> 1) * 4, hsh = 2 * qq;
-    float y[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      const int q = static_cast<int>(((ql[i] >> lsh) & 0xfu) | (((qh[i] >> hsh) & 3u) << 4)) - 32;
-      y[i] = s * static_cast<float>(q);
-    }
-    const __half2 h0 = __floats2half2_rn(y[0], y[1]);
-    const __half2 h1 = __floats2half2_rn(y[2], y[3]);
-    const __half2 h2 = __floats2half2_rn(y[4], y[5]);
-    const __half2 h3 = __floats2half2_rn(y[6], y[7]);
-    pf_st_cs_u4(
-        reinterpret_cast<uint4*>(dst_g + static_cast<size_t>(r) * static_cast<size_t>(K) + static_cast<size_t>(sb) * 256u) + lane,
-        make_uint4(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1),
-                   *reinterpret_cast<const uint32_t*>(&h2), *reinterpret_cast<const uint32_t*>(&h3)));
-    __syncwarp();
-  }
-}
-
-__global__ void __launch_bounds__(256) pf_deq_q4k_experts_f16_kernel(
-    const uint64_t* __restrict__ eptr_act, int64_t w_off, int64_t row_bytes,
-    int M, int K, __half* __restrict__ dst_f16) {
-  __shared__ uint32_t sm_b[8][36];
-  constexpr float kWScale = 64.0f;
-  const int g = static_cast<int>(blockIdx.y);
-  const uint8_t* base = reinterpret_cast<const uint8_t*>(eptr_act[g]) + w_off;
-  __half* dst_g = dst_f16 + static_cast<size_t>(g) * static_cast<size_t>(M) * static_cast<size_t>(K);
-  const int n_sb = K >> 8;
-  const size_t total_sb = static_cast<size_t>(M) * static_cast<size_t>(n_sb);
-  const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, warp = tid >> 5;
-  for (size_t sb_idx = static_cast<size_t>(blockIdx.x) * 8u + static_cast<size_t>(warp); sb_idx < total_sb;
-       sb_idx += static_cast<size_t>(gridDim.x) * 8u) {
-    const int r = static_cast<int>(sb_idx / static_cast<size_t>(n_sb));
-    const int sb = static_cast<int>(sb_idx - static_cast<size_t>(r) * static_cast<size_t>(n_sb));
-    const uint32_t* p = reinterpret_cast<const uint32_t*>(
-        base + static_cast<int64_t>(r) * row_bytes + static_cast<int64_t>(sb) * 144);
-    sm_b[warp][lane] = __ldg(p + lane);
-    if (lane < 4) sm_b[warp][32 + lane] = __ldg(p + 32 + lane);
-    __syncwarp();
-    const uint32_t w0 = sm_b[warp][0];
-    const uint32_t sc[3] = {sm_b[warp][1], sm_b[warp][2], sm_b[warp][3]};
-    const float d = f16f(w0 & 0xffffu), mn = f16f(w0 >> 16);
-    const int gg = lane >> 2, q_sub = lane & 3;
-    uint32_t s, m;
-    scale_min_k4(gg, sc, s, m);
-    const float d1 = fm(d, static_cast<float>(s)), m1 = fm(mn, static_cast<float>(m));
-    const int q_idx = 4 + 8 * (gg >> 1) + 2 * q_sub;
-    const uint32_t v0 = sm_b[warp][q_idx], v1 = sm_b[warp][q_idx + 1];
-    const int shift = (gg & 1) * 4;
-    float y[8];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      y[i] = __fsub_rn(fm(d1, static_cast<float>((v0 >> (8 * i + shift)) & 0xfu)), m1) * kWScale;
-      y[4 + i] = __fsub_rn(fm(d1, static_cast<float>((v1 >> (8 * i + shift)) & 0xfu)), m1) * kWScale;
-    }
-    const __half2 h0 = __floats2half2_rn(y[0], y[1]);
-    const __half2 h1 = __floats2half2_rn(y[2], y[3]);
-    const __half2 h2 = __floats2half2_rn(y[4], y[5]);
-    const __half2 h3 = __floats2half2_rn(y[6], y[7]);
-    pf_st_cs_u4(
-        reinterpret_cast<uint4*>(dst_g + static_cast<size_t>(r) * static_cast<size_t>(K) + static_cast<size_t>(sb) * 256u) + lane,
-        make_uint4(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1),
-                   *reinterpret_cast<const uint32_t*>(&h2), *reinterpret_cast<const uint32_t*>(&h3)));
-    __syncwarp();
-  }
-}
-
-__global__ void __launch_bounds__(256) pf_deq_q5k_experts_f16_kernel(
-    const uint64_t* __restrict__ eptr_act, int64_t w_off, int64_t row_bytes,
-    int M, int K, __half* __restrict__ dst_f16) {
-  __shared__ uint32_t sm_b[8][44];
-  constexpr float kWScale = 64.0f;
-  const int g = static_cast<int>(blockIdx.y);
-  const uint8_t* base = reinterpret_cast<const uint8_t*>(eptr_act[g]) + w_off;
-  __half* dst_g = dst_f16 + static_cast<size_t>(g) * static_cast<size_t>(M) * static_cast<size_t>(K);
-  const int n_sb = K >> 8;
-  const size_t total_sb = static_cast<size_t>(M) * static_cast<size_t>(n_sb);
-  const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, warp = tid >> 5;
-  for (size_t sb_idx = static_cast<size_t>(blockIdx.x) * 8u + static_cast<size_t>(warp); sb_idx < total_sb;
-       sb_idx += static_cast<size_t>(gridDim.x) * 8u) {
-    const int r = static_cast<int>(sb_idx / static_cast<size_t>(n_sb));
-    const int sb = static_cast<int>(sb_idx - static_cast<size_t>(r) * static_cast<size_t>(n_sb));
-    const uint32_t* p = reinterpret_cast<const uint32_t*>(
-        base + static_cast<int64_t>(r) * row_bytes + static_cast<int64_t>(sb) * 176);
-    sm_b[warp][lane] = __ldg(p + lane);
-    if (lane < 12) sm_b[warp][32 + lane] = __ldg(p + 32 + lane);
-    __syncwarp();
-    const uint32_t w0 = sm_b[warp][0];
-    const uint32_t sc[3] = {sm_b[warp][1], sm_b[warp][2], sm_b[warp][3]};
-    const float d = f16f(w0 & 0xffffu), mn = f16f(w0 >> 16);
-    const int gg = lane >> 2, q_sub = lane & 3, c = gg >> 1;
-    uint32_t s, m;
-    scale_min_k4(gg, sc, s, m);
-    const float d1 = fm(d, static_cast<float>(s)), m1 = fm(mn, static_cast<float>(m));
-    const uint32_t ubit = (gg & 1) ? (2u << (2 * c)) : (1u << (2 * c));
-    const int shift = (gg & 1) * 4;
-    const uint32_t ql0 = sm_b[warp][12 + 8 * c + 2 * q_sub], ql1 = sm_b[warp][12 + 8 * c + 2 * q_sub + 1];
-    const uint32_t qh0 = sm_b[warp][4 + 2 * q_sub], qh1 = sm_b[warp][4 + 2 * q_sub + 1];
-    float y[8];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const uint32_t q0 = ((ql0 >> (8 * i + shift)) & 0xfu) + ((((qh0 >> (8 * i)) & 0xffu) & ubit) ? 16u : 0u);
-      const uint32_t q1 = ((ql1 >> (8 * i + shift)) & 0xfu) + ((((qh1 >> (8 * i)) & 0xffu) & ubit) ? 16u : 0u);
-      y[i] = __fsub_rn(fm(d1, static_cast<float>(q0)), m1) * kWScale;
-      y[4 + i] = __fsub_rn(fm(d1, static_cast<float>(q1)), m1) * kWScale;
-    }
-    const __half2 h0 = __floats2half2_rn(y[0], y[1]);
-    const __half2 h1 = __floats2half2_rn(y[2], y[3]);
-    const __half2 h2 = __floats2half2_rn(y[4], y[5]);
-    const __half2 h3 = __floats2half2_rn(y[6], y[7]);
-    pf_st_cs_u4(
-        reinterpret_cast<uint4*>(dst_g + static_cast<size_t>(r) * static_cast<size_t>(K) + static_cast<size_t>(sb) * 256u) + lane,
-        make_uint4(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1),
-                   *reinterpret_cast<const uint32_t*>(&h2), *reinterpret_cast<const uint32_t*>(&h3)));
-    __syncwarp();
-  }
-}
-
-__global__ void __launch_bounds__(256) pf_deq_iq4xs_experts_f16_kernel(
-    const uint64_t* __restrict__ eptr_act, int64_t w_off, int64_t row_bytes,
-    int M, int K, __half* __restrict__ dst_f16) {
-  __shared__ uint32_t sm_b[8][34];
-  constexpr float kWScale = 64.0f;
-  const int g = static_cast<int>(blockIdx.y);
-  const uint8_t* base = reinterpret_cast<const uint8_t*>(eptr_act[g]) + w_off;
-  __half* dst_g = dst_f16 + static_cast<size_t>(g) * static_cast<size_t>(M) * static_cast<size_t>(K);
-  const int n_sb = K >> 8;
-  const size_t total_sb = static_cast<size_t>(M) * static_cast<size_t>(n_sb);
-  const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, warp = tid >> 5;
-  for (size_t sb_idx = static_cast<size_t>(blockIdx.x) * 8u + static_cast<size_t>(warp); sb_idx < total_sb;
-       sb_idx += static_cast<size_t>(gridDim.x) * 8u) {
-    const int r = static_cast<int>(sb_idx / static_cast<size_t>(n_sb));
-    const int sb = static_cast<int>(sb_idx - static_cast<size_t>(r) * static_cast<size_t>(n_sb));
-    const uint32_t* p = reinterpret_cast<const uint32_t*>(
-        base + static_cast<int64_t>(r) * row_bytes + static_cast<int64_t>(sb) * 136);
-    sm_b[warp][lane] = __ldg(p + lane);
-    if (lane < 2) sm_b[warp][32 + lane] = __ldg(p + 32 + lane);
-    __syncwarp();
-    const uint32_t w0 = sm_b[warp][0], w1 = sm_b[warp][1];
-    const float d = f16f(w0 & 0xffffu);
-    const uint32_t sh = w0 >> 16;
-    const int ib = lane >> 2, sub = lane & 3;
-    const uint32_t sl = (w1 >> (8 * (ib >> 1))) & 0xffu;
-    const int ls = static_cast<int>(((sl >> (4 * (ib & 1))) & 0xfu) | (((sh >> (2 * ib)) & 3u) << 4));
-    const float dl = fm(d, static_cast<float>(ls - 32));
-    const int q_idx = 2 + 4 * ib + 2 * (sub & 1);
-    const uint32_t v0 = sm_b[warp][q_idx], v1 = sm_b[warp][q_idx + 1];
-    const int shift = (sub >> 1) * 4;
-    float y[8];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      y[i] = fm(dl, static_cast<float>(d_kvalues_iq4nl[(v0 >> (8 * i + shift)) & 0xfu])) * kWScale;
-      y[4 + i] = fm(dl, static_cast<float>(d_kvalues_iq4nl[(v1 >> (8 * i + shift)) & 0xfu])) * kWScale;
-    }
-    const __half2 h0 = __floats2half2_rn(y[0], y[1]);
-    const __half2 h1 = __floats2half2_rn(y[2], y[3]);
-    const __half2 h2 = __floats2half2_rn(y[4], y[5]);
-    const __half2 h3 = __floats2half2_rn(y[6], y[7]);
-    pf_st_cs_u4(
-        reinterpret_cast<uint4*>(dst_g + static_cast<size_t>(r) * static_cast<size_t>(K) + static_cast<size_t>(sb) * 256u) + lane,
-        make_uint4(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1),
-                   *reinterpret_cast<const uint32_t*>(&h2), *reinterpret_cast<const uint32_t*>(&h3)));
-    __syncwarp();
-  }
-}
-
-// Fast warp-coalesced Q8_0 multi-expert dequant: 1 warp = up to 4 blocks (128 elems = 136 B -> 256 B coalesced store).
-__global__ void __launch_bounds__(256) pf_deq_q8_0_experts_f16_kernel(
-    const uint64_t* __restrict__ eptr_act, int64_t w_off, int64_t row_bytes,
-    int M, int K, __half* __restrict__ dst_f16) {
-  __shared__ uint32_t sm_b[8][36];
-  constexpr float kWScale = 64.0f;
-  const int g = static_cast<int>(blockIdx.y);
-  const uint8_t* base = reinterpret_cast<const uint8_t*>(eptr_act[g]) + w_off;
-  __half* dst_g = dst_f16 + static_cast<size_t>(g) * static_cast<size_t>(M) * static_cast<size_t>(K);
-  const int G = K >> 5;
-  const int n_ch = (G + 3) >> 2;
-  const size_t total_ch = static_cast<size_t>(M) * static_cast<size_t>(n_ch);
-  const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, warp = tid >> 5;
-  for (size_t ci = static_cast<size_t>(blockIdx.x) * 8u + static_cast<size_t>(warp); ci < total_ch;
-       ci += static_cast<size_t>(gridDim.x) * 8u) {
-    const int r = static_cast<int>(ci / static_cast<size_t>(n_ch));
-    const int ch = static_cast<int>(ci - static_cast<size_t>(r) * static_cast<size_t>(n_ch));
-    const int blk0 = ch << 2;
-    const int n_b = min(4, G - blk0);
-    const int bytes = n_b * 34;
-    const uint8_t* src = base + static_cast<int64_t>(r) * row_bytes + static_cast<int64_t>(blk0) * 34;
-    const uintptr_t addr = reinterpret_cast<uintptr_t>(src);
-    const uint32_t* s4 = reinterpret_cast<const uint32_t*>(addr & ~uintptr_t(3));
-    const int off = static_cast<int>(addr & 3u);
-    const int nw = (off + bytes + 3) >> 2;
-    const bool is_last = (ci + 1u == total_ch);
-    const bool half_tail = ((off + bytes) & 3) == 2;
-    for (int i = lane; i < nw; i += 32) {
-      if (is_last && half_tail && (i == nw - 1)) {
-        sm_b[warp][i] = static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(s4 + i)));
-      } else {
-        sm_b[warp][i] = __ldg(s4 + i);
-      }
-    }
-    __syncwarp();
-    const int b_idx = lane >> 3;
-    const int s_idx = lane & 7;
-    if (b_idx < n_b) {
-      const uint8_t* bp = reinterpret_cast<const uint8_t*>(sm_b[warp]) + off + b_idx * 34;
-      const uint16_t dh = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8);
-      const float d = f16f(dh) * kWScale;
-      const int q0 = static_cast<int8_t>(bp[2 + s_idx * 4 + 0]);
-      const int q1 = static_cast<int8_t>(bp[2 + s_idx * 4 + 1]);
-      const int q2 = static_cast<int8_t>(bp[2 + s_idx * 4 + 2]);
-      const int q3 = static_cast<int8_t>(bp[2 + s_idx * 4 + 3]);
-      const __half2 h01 = __floats2half2_rn(fm(static_cast<float>(q0), d), fm(static_cast<float>(q1), d));
-      const __half2 h23 = __floats2half2_rn(fm(static_cast<float>(q2), d), fm(static_cast<float>(q3), d));
-      pf_st_cs_u2(
-          reinterpret_cast<uint2*>(dst_g + static_cast<size_t>(r) * static_cast<size_t>(K) + static_cast<size_t>(blk0) * 32u) + lane,
-          make_uint2(*reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23)));
-    }
-    __syncwarp();
-  }
-}
-
-// Fast warp-coalesced Q5_1 multi-expert dequant: 1 warp = up to 4 blocks (128 elems = 96 B -> 256 B coalesced store).
-__global__ void __launch_bounds__(256) pf_deq_q5_1_experts_f16_kernel(
-    const uint64_t* __restrict__ eptr_act, int64_t w_off, int64_t row_bytes,
-    int M, int K, __half* __restrict__ dst_f16) {
-  __shared__ uint32_t sm_b[8][26];
-  constexpr float kWScale = 64.0f;
-  const int g = static_cast<int>(blockIdx.y);
-  const uint8_t* base = reinterpret_cast<const uint8_t*>(eptr_act[g]) + w_off;
-  __half* dst_g = dst_f16 + static_cast<size_t>(g) * static_cast<size_t>(M) * static_cast<size_t>(K);
-  const int G = K >> 5;
-  const int n_ch = (G + 3) >> 2;
-  const size_t total_ch = static_cast<size_t>(M) * static_cast<size_t>(n_ch);
-  const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, warp = tid >> 5;
-  for (size_t ci = static_cast<size_t>(blockIdx.x) * 8u + static_cast<size_t>(warp); ci < total_ch;
-       ci += static_cast<size_t>(gridDim.x) * 8u) {
-    const int r = static_cast<int>(ci / static_cast<size_t>(n_ch));
-    const int ch = static_cast<int>(ci - static_cast<size_t>(r) * static_cast<size_t>(n_ch));
-    const int blk0 = ch << 2;
-    const int n_b = min(4, G - blk0);
-    const int bytes = n_b * 24;
-    const uint8_t* src = base + static_cast<int64_t>(r) * row_bytes + static_cast<int64_t>(blk0) * 24;
-    const uintptr_t addr = reinterpret_cast<uintptr_t>(src);
-    const uint32_t* s4 = reinterpret_cast<const uint32_t*>(addr & ~uintptr_t(3));
-    const int off = static_cast<int>(addr & 3u);
-    const int nw = (off + bytes + 3) >> 2;
-    const bool is_last = (ci + 1u == total_ch);
-    const bool half_tail = ((off + bytes) & 3) == 2;
-    if (lane < nw) {
-      if (is_last && half_tail && (lane == nw - 1)) {
-        sm_b[warp][lane] = static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(s4 + lane)));
-      } else {
-        sm_b[warp][lane] = __ldg(s4 + lane);
-      }
-    }
-    __syncwarp();
-    const int b_idx = lane >> 3;
-    const int s_idx = lane & 7;
-    if (b_idx < n_b) {
-      const uint8_t* bp = reinterpret_cast<const uint8_t*>(sm_b[warp]) + off + b_idx * 24;
-      const uint16_t dh = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8);
-      const uint16_t mh = static_cast<uint16_t>(bp[2]) | (static_cast<uint16_t>(bp[3]) << 8);
-      const float d = f16f(dh);
-      const float m = f16f(mh);
-      const uint32_t qh = static_cast<uint32_t>(bp[4]) | (static_cast<uint32_t>(bp[5]) << 8) |
-                          (static_cast<uint32_t>(bp[6]) << 16) | (static_cast<uint32_t>(bp[7]) << 24);
-      const int hi = s_idx >> 2;
-      const int j0 = (s_idx & 3) << 2;
-      float yv[4];
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const int j = j0 + i;
-        const uint32_t q = bp[8 + j];
-        const uint32_t nib = hi ? (q >> 4) : (q & 0xfu);
-        const uint32_t xh = hi ? ((qh >> (j + 12)) & 0x10u) : (((qh >> j) << 4) & 0x10u);
-        yv[i] = __fadd_rn(fm(static_cast<float>(nib | xh), d), m) * kWScale;
-      }
-      const __half2 h01 = __floats2half2_rn(yv[0], yv[1]);
-      const __half2 h23 = __floats2half2_rn(yv[2], yv[3]);
-      pf_st_cs_u2(
-          reinterpret_cast<uint2*>(dst_g + static_cast<size_t>(r) * static_cast<size_t>(K) + static_cast<size_t>(blk0) * 32u) + lane,
-          make_uint2(*reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23)));
-    }
-    __syncwarp();
-  }
-}
-
-__global__ void __launch_bounds__(256) pf_deq_f16_experts_copy_kernel(
-    const uint64_t* __restrict__ eptr_act, int64_t w_off, int64_t row_bytes,
-    int M, int K, __half* __restrict__ dst_f16) {
-  const int g = static_cast<int>(blockIdx.y);
-  const uint8_t* base = reinterpret_cast<const uint8_t*>(eptr_act[g]) + w_off;
-  __half* dst_g = dst_f16 + static_cast<size_t>(g) * static_cast<size_t>(M) * static_cast<size_t>(K);
-  const int K8 = K >> 3;
-  const size_t total8 = static_cast<size_t>(M) * static_cast<size_t>(K8);
-  const bool aligned16 = ((reinterpret_cast<uintptr_t>(base) & 15u) == 0u) && ((row_bytes & 15) == 0);
-  for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total8;
-       idx += static_cast<size_t>(gridDim.x) * blockDim.x) {
-    const int r = static_cast<int>(idx / static_cast<size_t>(K8));
-    const int k8 = static_cast<int>(idx - static_cast<size_t>(r) * static_cast<size_t>(K8));
-    uint4 v;
-    if (aligned16) {
-      v = __ldg(reinterpret_cast<const uint4*>(base + static_cast<int64_t>(r) * row_bytes) + k8);
-    } else {
-      const uint16_t* sp = reinterpret_cast<const uint16_t*>(base + static_cast<int64_t>(r) * row_bytes) + k8 * 8;
-      v.x = static_cast<uint32_t>(__ldg(sp + 0)) | (static_cast<uint32_t>(__ldg(sp + 1)) << 16);
-      v.y = static_cast<uint32_t>(__ldg(sp + 2)) | (static_cast<uint32_t>(__ldg(sp + 3)) << 16);
-      v.z = static_cast<uint32_t>(__ldg(sp + 4)) | (static_cast<uint32_t>(__ldg(sp + 5)) << 16);
-      v.w = static_cast<uint32_t>(__ldg(sp + 6)) | (static_cast<uint32_t>(__ldg(sp + 7)) << 16);
-    }
-    pf_st_cs_u4(reinterpret_cast<uint4*>(dst_g) + idx, v);
-  }
-}
-
-__global__ void __launch_bounds__(256) pf_deq_bf16_experts_f16_kernel(
-    const uint64_t* __restrict__ eptr_act, int64_t w_off, int64_t row_bytes,
-    int M, int K, __half* __restrict__ dst_f16) {
-  constexpr float kWScale = 64.0f;
-  const int g = static_cast<int>(blockIdx.y);
-  const uint8_t* base = reinterpret_cast<const uint8_t*>(eptr_act[g]) + w_off;
-  __half* dst_g = dst_f16 + static_cast<size_t>(g) * static_cast<size_t>(M) * static_cast<size_t>(K);
-  const int K8 = K >> 3;
-  const size_t total8 = static_cast<size_t>(M) * static_cast<size_t>(K8);
-  const bool aligned16 = ((reinterpret_cast<uintptr_t>(base) & 15u) == 0u) && ((row_bytes & 15) == 0);
-  for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total8;
-       idx += static_cast<size_t>(gridDim.x) * blockDim.x) {
-    const int r = static_cast<int>(idx / static_cast<size_t>(K8));
-    const int k8 = static_cast<int>(idx - static_cast<size_t>(r) * static_cast<size_t>(K8));
-    uint32_t u[4];
-    if (aligned16) {
-      const uint4 v = __ldg(reinterpret_cast<const uint4*>(base + static_cast<int64_t>(r) * row_bytes) + k8);
-      u[0] = v.x; u[1] = v.y; u[2] = v.z; u[3] = v.w;
-    } else {
-      const uint16_t* sp = reinterpret_cast<const uint16_t*>(base + static_cast<int64_t>(r) * row_bytes) + k8 * 8;
-      u[0] = static_cast<uint32_t>(__ldg(sp + 0)) | (static_cast<uint32_t>(__ldg(sp + 1)) << 16);
-      u[1] = static_cast<uint32_t>(__ldg(sp + 2)) | (static_cast<uint32_t>(__ldg(sp + 3)) << 16);
-      u[2] = static_cast<uint32_t>(__ldg(sp + 4)) | (static_cast<uint32_t>(__ldg(sp + 5)) << 16);
-      u[3] = static_cast<uint32_t>(__ldg(sp + 6)) | (static_cast<uint32_t>(__ldg(sp + 7)) << 16);
-    }
-    uint32_t out[4];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const float f0 = __uint_as_float((u[i] & 0xffffu) << 16) * kWScale;
-      const float f1 = __uint_as_float(u[i] & 0xffff0000u) * kWScale;
-      const __half2 h = __floats2half2_rn(f0, f1);
-      out[i] = *reinterpret_cast<const uint32_t*>(&h);
-    }
-    pf_st_cs_u4(reinterpret_cast<uint4*>(dst_g) + idx, make_uint4(out[0], out[1], out[2], out[3]));
-  }
-}
-
-template <int T>
-__global__ void __launch_bounds__(256) pf_deq_ggml_experts_generic_f16_kernel(
-    const uint64_t* __restrict__ eptr_act, int64_t w_off, int64_t row_bytes,
-    int M, int K, __half* __restrict__ dst_f16) {
-  __shared__ __align__(16) uint4 sm[256 * 4];
-  constexpr float kWScale = 64.0f;
-  constexpr int BE = Fmt<T>::BE, BB = Fmt<T>::BB;
-  const int g = static_cast<int>(blockIdx.y);
-  const uint8_t* w_base = reinterpret_cast<const uint8_t*>(eptr_act[g]) + w_off;
-  __half* dst_g = dst_f16 + static_cast<size_t>(g) * static_cast<size_t>(M) * static_cast<size_t>(K);
-  const int G = K >> 5;
-  const size_t total = static_cast<size_t>(M) * static_cast<size_t>(G);
-  const int tid = static_cast<int>(threadIdx.x);
-  for (size_t base_idx = static_cast<size_t>(blockIdx.x) * 256u; base_idx < total;
-       base_idx += static_cast<size_t>(gridDim.x) * 256u) {
-    const size_t idx = base_idx + static_cast<size_t>(tid);
-    if (idx < total) {
-      const int r = static_cast<int>(idx / static_cast<size_t>(G));
-      const int grp = static_cast<int>(idx - static_cast<size_t>(r) * static_cast<size_t>(G));
-      const uint8_t* blk = w_base + static_cast<int64_t>(r) * row_bytes + static_cast<int64_t>((grp * 32) / BE) * BB;
-      float y[32];
-      deq32<T>(blk, ((grp * 32) % BE) / 32, y);
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const __half2 h0 = __floats2half2_rn(y[8 * i + 0] * kWScale, y[8 * i + 1] * kWScale);
-        const __half2 h1 = __floats2half2_rn(y[8 * i + 2] * kWScale, y[8 * i + 3] * kWScale);
-        const __half2 h2 = __floats2half2_rn(y[8 * i + 4] * kWScale, y[8 * i + 5] * kWScale);
-        const __half2 h3 = __floats2half2_rn(y[8 * i + 6] * kWScale, y[8 * i + 7] * kWScale);
-        sm[tid * 4 + i] = make_uint4(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1),
-                                     *reinterpret_cast<const uint32_t*>(&h2), *reinterpret_cast<const uint32_t*>(&h3));
-      }
-    }
-    __syncthreads();
-    const size_t n_valid = (total - base_idx < 256u) ? (total - base_idx) : 256u;
-    const size_t n_u4 = n_valid * 4u;
-    uint4* dst4 = reinterpret_cast<uint4*>(dst_g) + base_idx * 4u;
-#pragma unroll
-    for (size_t u = static_cast<size_t>(tid); u < n_u4; u += 256u) {
-      pf_st_cs_u4(dst4 + u, sm[u]);
-    }
-    __syncthreads();
-  }
-}
-
-template <int T>
-bool pf_launch_deq_ggml_experts_generic(const uint64_t* eptr_act, int64_t w_off, int64_t row_bytes,
-                                        int n_act, int M, int K, __half* dst_f16, cudaStream_t s) {
-  const size_t tot = (static_cast<size_t>(M) * static_cast<size_t>(K)) >> 5;
-  const unsigned gx = static_cast<unsigned>(std::clamp<size_t>((tot + 255u) / 256u, 1u, 65535u));
-  pf_deq_ggml_experts_generic_f16_kernel<T><<<dim3(gx, static_cast<unsigned>(n_act)), 256, 0, s>>>(
-      eptr_act, w_off, row_bytes, M, K, dst_f16);
-  return true;
-}
-
 }  // namespace
-
-bool pf_launch_deq_ggml_experts_f16(uint32_t type, const uint64_t* eptr_act, int64_t w_off,
-                                    int64_t row_bytes, int n_act, int M, int K,
-                                    __half* dst_f16, cudaStream_t s) {
-  if (!eptr_act || !dst_f16 || n_act <= 0 || M <= 0 || K <= 0 || (K & 31) != 0) return false;
-  if (!pf_cublas_moe_mat_supported(type, K, false) || pf_cublas_moe_rot_mode(type) != 0) return false;
-  const int64_t min_rb = pf_cublas_moe_min_row_bytes(type, K);
-  if (min_rb <= 0 || row_bytes < min_rb) return false;
-  if (!pf_cublas_moe_align_ok(type, w_off, row_bytes)) return false;
-  const size_t w_e = static_cast<size_t>(M) * static_cast<size_t>(K);
-  switch (type) {
-    case T_F16: {
-      const size_t tot8 = w_e >> 3;
-      const unsigned gx = static_cast<unsigned>(std::clamp<size_t>((tot8 + 255u) / 256u, 1u, 65535u));
-      pf_deq_f16_experts_copy_kernel<<<dim3(gx, static_cast<unsigned>(n_act)), 256, 0, s>>>(
-          eptr_act, w_off, row_bytes, M, K, dst_f16);
-      return true;
-    }
-    case T_BF16: {
-      const size_t tot8 = w_e >> 3;
-      const unsigned gx = static_cast<unsigned>(std::clamp<size_t>((tot8 + 255u) / 256u, 1u, 65535u));
-      pf_deq_bf16_experts_f16_kernel<<<dim3(gx, static_cast<unsigned>(n_act)), 256, 0, s>>>(
-          eptr_act, w_off, row_bytes, M, K, dst_f16);
-      return true;
-    }
-    case T_Q6_K: {
-      const size_t tot_sb = w_e >> 8;
-      const unsigned gx = static_cast<unsigned>(std::clamp<size_t>((tot_sb + 7u) / 8u, 1u, 65535u));
-      pf_deq_q6k_experts_f16_kernel<<<dim3(gx, static_cast<unsigned>(n_act)), 256, 0, s>>>(
-          eptr_act, w_off, row_bytes, M, K, dst_f16);
-      return true;
-    }
-    case T_Q4_K: {
-      const size_t tot_sb = w_e >> 8;
-      const unsigned gx = static_cast<unsigned>(std::clamp<size_t>((tot_sb + 7u) / 8u, 1u, 65535u));
-      pf_deq_q4k_experts_f16_kernel<<<dim3(gx, static_cast<unsigned>(n_act)), 256, 0, s>>>(
-          eptr_act, w_off, row_bytes, M, K, dst_f16);
-      return true;
-    }
-    case T_Q5_K: {
-      const size_t tot_sb = w_e >> 8;
-      const unsigned gx = static_cast<unsigned>(std::clamp<size_t>((tot_sb + 7u) / 8u, 1u, 65535u));
-      pf_deq_q5k_experts_f16_kernel<<<dim3(gx, static_cast<unsigned>(n_act)), 256, 0, s>>>(
-          eptr_act, w_off, row_bytes, M, K, dst_f16);
-      return true;
-    }
-    case T_IQ4_XS: {
-      const size_t tot_sb = w_e >> 8;
-      const unsigned gx = static_cast<unsigned>(std::clamp<size_t>((tot_sb + 7u) / 8u, 1u, 65535u));
-      pf_deq_iq4xs_experts_f16_kernel<<<dim3(gx, static_cast<unsigned>(n_act)), 256, 0, s>>>(
-          eptr_act, w_off, row_bytes, M, K, dst_f16);
-      return true;
-    }
-    case T_Q8_0: {
-      const size_t tot_ch = static_cast<size_t>(M) * static_cast<size_t>(((K >> 5) + 3) >> 2);
-      const unsigned gx = static_cast<unsigned>(std::clamp<size_t>((tot_ch + 7u) / 8u, 1u, 65535u));
-      pf_deq_q8_0_experts_f16_kernel<<<dim3(gx, static_cast<unsigned>(n_act)), 256, 0, s>>>(
-          eptr_act, w_off, row_bytes, M, K, dst_f16);
-      return true;
-    }
-    case T_Q5_1: {
-      const size_t tot_ch = static_cast<size_t>(M) * static_cast<size_t>(((K >> 5) + 3) >> 2);
-      const unsigned gx = static_cast<unsigned>(std::clamp<size_t>((tot_ch + 7u) / 8u, 1u, 65535u));
-      pf_deq_q5_1_experts_f16_kernel<<<dim3(gx, static_cast<unsigned>(n_act)), 256, 0, s>>>(
-          eptr_act, w_off, row_bytes, M, K, dst_f16);
-      return true;
-    }
-#define XGGML_EXP(T) \
-  case T: return pf_launch_deq_ggml_experts_generic<T>(eptr_act, w_off, row_bytes, n_act, M, K, dst_f16, s);
-    XGGML_EXP(T_Q4_0) XGGML_EXP(T_Q4_1) XGGML_EXP(T_Q5_0) XGGML_EXP(T_IQ4_NL)
-    XGGML_EXP(T_MXFP4) XGGML_EXP(T_NVFP4) XGGML_EXP(T_GGML_NVFP4) XGGML_EXP(T_Q2_0)
-    XGGML_EXP(T_Q2_K) XGGML_EXP(T_Q3_K) XGGML_EXP(T_Q8_K)
-    XGGML_EXP(T_IQ2_XXS) XGGML_EXP(T_IQ2_XS) XGGML_EXP(T_IQ2_S) XGGML_EXP(T_IQ3_XXS) XGGML_EXP(T_IQ3_S)
-#undef XGGML_EXP
-    default:
-      return false;
-  }
-}
 
 void pf_init_gemm_tables() {
   VX_CK(cudaMemcpyToSymbol(d_iq1s_grid_gpu, quant::iq1s_grid_gpu, sizeof quant::iq1s_grid_gpu));
@@ -1236,51 +732,16 @@ bool pf_tpep_launch_moe_gu_silu(uint32_t, const PfGemmArgs&, int64_t, float*, di
 }
 
 bool pf_fitq_t64_available(int cc_major) {
+  int dev = 0;
+  if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0) {
+    int maj = 0, minr = 0;
+    if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&minr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+        maj == cc_major) {
+      return vx::arch::pf_fitq_t64_supported(maj * 10 + minr);
+    }
+  }
   return vx::arch::pf_fitq_t64_supported(cc_major * 10);
-}
-
-bool pf_try_tpep_cublas_ggml_f16_out(uint32_t type, const PfGemmArgs& a, __half* y_f16, cudaStream_t s) {
-  if (!y_f16 || a.hilo != 0 || a.epi != EPI_NONE) return false;
-  PfGemmArgs af = a;
-  af.y = reinterpret_cast<float*>(y_f16);
-  switch (type) {
-    case T_F16:    return pf_try_tpep_cublas_dense<T_F16>(af, false, s, true);
-    case T_BF16:   return pf_try_tpep_cublas_dense<T_BF16>(af, false, s, true);
-    case T_Q8_0:   return pf_try_tpep_cublas_dense<T_Q8_0>(af, false, s, true);
-    case T_Q6_K:   return pf_try_tpep_cublas_dense<T_Q6_K>(af, false, s, true);
-    case T_Q4_K:   return pf_try_tpep_cublas_dense<T_Q4_K>(af, false, s, true);
-    case T_Q5_K:   return pf_try_tpep_cublas_dense<T_Q5_K>(af, false, s, true);
-    case T_IQ4_XS: return pf_try_tpep_cublas_dense<T_IQ4_XS>(af, false, s, true);
-    case T_IQ4_NL: return pf_try_tpep_cublas_dense<T_IQ4_NL>(af, false, s, true);
-    case T_Q4_0:   return pf_try_tpep_cublas_dense<T_Q4_0>(af, false, s, true);
-    case T_Q4_1:   return pf_try_tpep_cublas_dense<T_Q4_1>(af, false, s, true);
-    case T_Q5_0:   return pf_try_tpep_cublas_dense<T_Q5_0>(af, false, s, true);
-    case T_Q5_1:   return pf_try_tpep_cublas_dense<T_Q5_1>(af, false, s, true);
-    default:       return false;
-  }
-}
-
-bool pf_launch_vtq_gu_silu(uint32_t type, const PfGemmArgs& a, int64_t slab_gu, float* hbuf,
-                           dim3 grid, cudaStream_t s) {
-  if (!quant::vtq::is_vtq(static_cast<int>(type)) || a.K <= 0 || (a.K % 128) != 0 || a.M <= 0) return false;
-  const int cc = pf_device_cc();
-  if (a.tiles) {
-    int dev = 0;
-    if (cudaGetDevice(&dev) == cudaSuccess) pf_tpep_cublas_invalidate_x(dev);
-  }
-  switch (type) {
-#define XPFV_GU(T)                                                                                                   \
-  case T:                                                                                                            \
-    if (vx::arch::try_launch_pf_vtq_gu_silu<T>(a, slab_gu, hbuf, grid, s, cc)) {                                     \
-      VX_CK(cudaGetLastError());                                                                                     \
-      return true;                                                                                                   \
-    }                                                                                                                \
-    return false;
-    XPFV_GU(T_VTQ_T2) XPFV_GU(T_VTQ_T2P5) XPFV_GU(T_VTQ_T3) XPFV_GU(T_VTQ_T3P5) XPFV_GU(T_VTQ_T4)
-    XPFV_GU(T_VTQ_T5)
-#undef XPFV_GU
-    default: return false;
-  }
 }
 
 void pf_launch(uint32_t type, const PfGemmArgs& a, dim3 grid, cudaStream_t s) {
@@ -1338,42 +799,34 @@ void pf_launch(uint32_t type, const PfGemmArgs& a, dim3 grid, cudaStream_t s) {
   if (quant::vtq::is_vtq(static_cast<int>(type))) {
     if (a.K <= 0 || (a.K % 128) != 0 || a.M <= 0)
       fail("prefill: {} requires K % 128 == 0 and M > 0, got {} x {}", ggml_type_name(type), a.M, a.K);
-    PfGemmArgs af = a;
-    dim3 gf = grid;
-    const bool use_hilo = af.hilo && af.xl;
+    PfGemmArgs av = a;
+    dim3 gv = grid;
+    const bool use_hilo = av.hilo && av.xl;
     const int cc = pf_device_cc();
-    if (af.tiles) {
+    if (av.tiles) {
       int dev = 0;
-      if (cudaGetDevice(&dev) == cudaSuccess) pf_tpep_cublas_invalidate_x(dev);
+      if (cudaGetDevice(&dev) == cudaSuccess) {
+        pf_tpep_cublas_invalidate_x(dev);
+#if defined(CX_ARCH_PACK_BLACKWELL)
+        vx::arch::blackwell::bw_fp4_invalidate_cache_dev(dev);
+#endif
+      }
     }
     switch (type) {
-#define XPFV_T64(T)                                                                                                  \
+#define XPVQ(T)                                                                                                      \
   case T:                                                                                                            \
-    if (use_hilo ? vx::arch::try_launch_pf_vtq<T, true>(af, gf, s, cc)                                               \
-                 : vx::arch::try_launch_pf_vtq<T, false>(af, gf, s, cc)) {                                           \
+    if (use_hilo ? vx::arch::try_launch_pf_vtq<T, true>(av, gv, s, cc)                                               \
+                 : vx::arch::try_launch_pf_vtq<T, false>(av, gv, s, cc)) {                                           \
       VX_CK(cudaGetLastError());                                                                                     \
       return;                                                                                                        \
     }                                                                                                                \
     break;
-      XPFV_T64(T_VTQ_T2) XPFV_T64(T_VTQ_T2P5) XPFV_T64(T_VTQ_T3) XPFV_T64(T_VTQ_T3P5) XPFV_T64(T_VTQ_T4)
-      XPFV_T64(T_VTQ_T5)
-#undef XPFV_T64
+      XPVQ(T_VTQ_T2) XPVQ(T_VTQ_T2P5) XPVQ(T_VTQ_T3) XPVQ(T_VTQ_T3P5) XPVQ(T_VTQ_T4) XPVQ(T_VTQ_T5)
+#undef XPVQ
       default: break;
     }
-    if (af.fitq_prerot != 0)
-      fail("prefill: fitq_prerot set without active T64 kernel for {}", ggml_type_name(type));
-    if (af.tiles && af.n_tiles && pf_tpep_is_t64_ntiles(af.n_tiles)) pf_tpep_split_t64_to_t32(af, gf, s);
-    switch (type) {
-#define XPFV(T)                                                                                                      \
-  case T:                                                                                                            \
-    if (use_hilo) pf_gemm_vtq_kernel<T, true><<<gf, kPfThreads, 0, s>>>(af);                                         \
-    else pf_gemm_vtq_kernel<T, false><<<gf, kPfThreads, 0, s>>>(af);                                                 \
-    VX_CK(cudaGetLastError());                                                                                       \
-    return;
-      XPFV(T_VTQ_T2) XPFV(T_VTQ_T2P5) XPFV(T_VTQ_T3) XPFV(T_VTQ_T3P5) XPFV(T_VTQ_T4) XPFV(T_VTQ_T5)
-#undef XPFV
-      default: break;
-    }
+    if (av.fitq_prerot != 0)
+      fail("prefill: fitq_prerot set without active VTQ T64 kernel for {}", ggml_type_name(type));
   }
   if (lane::is_nl3(static_cast<int>(type)) || lane::is_nl4(static_cast<int>(type))) {
     if (a.K != quant::nl3::kCols || a.M <= 0 || a.M % 4)
@@ -1388,7 +841,7 @@ void pf_launch(uint32_t type, const PfGemmArgs& a, dim3 grid, cudaStream_t s) {
     return;
   }
   if (type == T_F32) {
-    const int env_f32_tc = pf_env_int("VX_PF_F32_TC", 1);
+    const int env_f32_tc = pf_env_int("VX_PF_F32_TC", 0);
     if (!a.exact_f32 && env_f32_tc != 0 && a.xh && (!a.hilo || a.xl) && a.xs && a.M > 0 && a.K > 0 && a.K % 32 == 0) {
       pf_launch_t<T_F32>(a, grid, s);
       VX_CK(cudaGetLastError());
@@ -1430,6 +883,16 @@ void pf_launch(uint32_t type, const PfGemmArgs& a, dim3 grid, cudaStream_t s) {
     return;
   }
   const auto info = ggml_type_info(type);
+#if defined(CX_ARCH_PACK_BLACKWELL)
+  if (type == static_cast<uint32_t>(GgmlType::MXFP8)) {
+    const int cc = pf_device_cc();
+    const bool is_t64 = (a.tiles && a.n_tiles && pf_tpep_is_t64_ntiles(a.n_tiles));
+    if (vx::arch::blackwell::bw_try_launch_pf_ggml(static_cast<int>(type), false, false, a, grid, s, cc, is_t64)) {
+      VX_CK(cudaGetLastError());
+      return;
+    }
+  }
+#endif
   if (info && a.K > 0 && a.K % static_cast<int>(info->block_elems) == 0) {
     switch (type) {
 #define X(T) case T: pf_launch_t<T>(a, grid, s); VX_CK(cudaGetLastError()); return;
@@ -1456,6 +919,10 @@ void pf_launch(uint32_t type, const PfGemmArgs& a, dim3 grid, cudaStream_t s) {
     return;
   }
   fail("prefill: no GEMM kernel for weight format {}", ggml_type_name(type));
+}
+
+bool pf_launch_ampere_t64_kcheck(uint32_t type, const kern::PfGemmArgs& a, dim3 grid, cudaStream_t s) {
+  return vx::arch::try_launch_pf_kcheck_t64(type, a, grid, s, pf_device_cc());
 }
 
 }  // namespace vx::gpu

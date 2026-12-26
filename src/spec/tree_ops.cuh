@@ -472,11 +472,13 @@ __global__ void __launch_bounds__(32, 8) tree_gdn_step_w8_kernel(
   }
 }
 
+// 4-row SMEM-staged 1-warp COL_W=8 bitwise-identical tree_gdn_step kernel:
+// stages up to 4 independent input rows via 16B float4 loads and parallelizes decay/beta transcendental prep
+// across warp lanes while keeping the recurrence bit-for-bit identical to tree_gdn_step_w8_kernel.
 __global__ void __launch_bounds__(32, 8) tree_gdn_step_stage4_kernel(
     const TreeHdr* th, const TreeReq* treqs, const Row* rows, const RequestSlot* slots, const TreeRow* trows,
     Pools p, int gl, const float* conv_out, const float* a_in, const float* b_in,
     const float* A, const float* dt_bias, Dims d, float* o_out, Scratch sc) {
-  // Stage four independent input rows. The recurrence below stays serial.
   __shared__ __align__(16) float sk4[4][128], sq4[4][128];
   __shared__ float values[4][8], decays[4], betas[4], ain[4], bin[4];
   __shared__ Row meta[4];
@@ -649,127 +651,20 @@ __global__ void __launch_bounds__(64, 6) tree_gdn_step_w16_kernel(
   }
 }
 
-
-__global__ void __launch_bounds__(128, 4) tree_gdn_step_stage4_c32_kernel(
-    const TreeHdr* th, const TreeReq* treqs, const Row* rows, const RequestSlot* slots, const TreeRow* trows,
-    Pools p, int gl, const float* conv_out, const float* a_in, const float* b_in,
-    const float* A, const float* dt_bias, Dims d, float* o_out, Scratch sc) {
-  // 4-warp x 32-contiguous-column coalesced stage-4 GDN recurrence for multi-request windows (nreq >= 2).
-  // Eliminates 16 KB strided 4-sector uncoalesced state traffic while keeping 0-ULP bit-identity with S1 and commit_gdn_kernel.
-  __shared__ __align__(16) float sk4[4][128], sq4[4][128];
-  __shared__ float values[4][32], decays[4], betas[4], ain[4], bin[4];
-  __shared__ float red_kv[4][33], red_o[4][33];
-  __shared__ Row meta[4];
-  __shared__ TreeRow tmeta[4];
-  const int head = static_cast<int>(blockIdx.x), c0 = static_cast<int>(blockIdx.y) * 32, q = static_cast<int>(blockIdx.z);
-  if (q >= th->n_req) return;
-  const TreeReq tq = treqs[q];
-  const int tid = static_cast<int>(threadIdx.x), lc = tid & 31, rg = tid >> 5, col = c0 + lc;
-  float* S = p.gdn_state + ((static_cast<int64_t>(slots[tq.req].state) * p.n_gdn + gl) * d.v_heads + head) * d.kd * d.vd;
-  const int kh = head % d.k_heads;
-  float s[32];
-#pragma unroll
-  for (int k = 0; k < 32; ++k) s[k] = kern::sld(&S[(rg * 32 + k) * d.vd + col]);
-  int cur = -1;
-  for (int base = 0; base < tq.count; base += 4) {
-    const int num = min(4, tq.count - base);
-    __syncthreads();
-    if (tid < num) {
-      const int idx = tq.first + base + tid;
-      meta[tid] = rows[idx];
-      tmeta[tid] = trows[idx];
-      const float av0 = a_in[idx * d.v_heads + head];
-      const float bv0 = b_in[idx * d.v_heads + head];
-      ain[tid] = av0;
-      bin[tid] = bv0;
-      const float av = av0 + dt_bias[head];
-      const float sp = av > 20.f ? av : log1pf(expf(av));
-      decays[tid] = expf(A[head] * sp);
-      betas[tid] = kern::sigmoid_f(bv0);
-    }
-    if (rg < num) {
-      const float* c = conv_out + static_cast<int64_t>(tq.first + base + rg) * d.conv_dim;
-      values[rg][lc] = c[2 * d.k_heads * d.kd + head * d.vd + col];
-      reinterpret_cast<float4*>(sq4[rg])[lc] = reinterpret_cast<const float4*>(c + kh * 128)[lc];
-      reinterpret_cast<float4*>(sk4[rg])[lc] = reinterpret_cast<const float4*>(c + (kh + d.k_heads) * 128)[lc];
-    }
-    __syncthreads();
-#pragma unroll 1
-    for (int j = 0; j < num; ++j) {
-      const int i = base + j, r = tq.first + i;
-      const Row row = meta[j];
-      const float* sk = sk4[j];
-      const float* sq = sq4[j];
-      const float v = values[j][lc], beta = betas[j], decay = decays[j];
-      const bool cert = certain(row);
-      if (!cert && row.parent != cur) {
-        const int par = row.parent;
-        const bool from_committed = par < 0 || certain(rows[par]);
-        const float* src = from_committed ? S : sc.frontier + (static_cast<int64_t>(trows[par].save) * d.v_heads + head) * d.kd * d.vd;
-#pragma unroll
-        for (int k = 0; k < 32; ++k) s[k] = src[(rg * 32 + k) * d.vd + col];
-      }
-      float kv = 0.f;
-#pragma unroll
-      for (int k = 0; k < 32; ++k) s[k] = s[k] * decay;
-#pragma unroll
-      for (int k = 0; k < 32; ++k) kv = fmaf(s[k], sk[rg * 32 + k], kv);
-      red_kv[rg][lc] = kv;
-      __syncthreads();
-      const float kvc = red_kv[0][lc] + red_kv[1][lc] + red_kv[2][lc] + red_kv[3][lc];
-      const float delta = (v - kvc) * beta;
-      float o = 0.f;
-#pragma unroll
-      for (int k = 0; k < 32; ++k) {
-        s[k] = fmaf(sk[rg * 32 + k], delta, s[k]);
-        o = fmaf(s[k], sq[rg * 32 + k], o);
-      }
-      if (cert && i == tq.n_certain - 1) {
-#pragma unroll
-        for (int k = 0; k < 32; ++k) kern::sst(&S[(rg * 32 + k) * d.vd + col], s[k]);
-      }
-      const TreeRow tr = tmeta[j];
-      if (!cert && tr.save >= 0) {
-        float* dst = sc.frontier + (static_cast<int64_t>(tr.save) * d.v_heads + head) * d.kd * d.vd;
-#pragma unroll
-        for (int k = 0; k < 32; ++k) dst[(rg * 32 + k) * d.vd + col] = s[k];
-      }
-      if (!cert && blockIdx.y == 0 && tid == 0) {
-        sc.gab[sidx(gl, sc.n_slots, tr.slot) * 2 * d.v_heads + head] = ain[j];
-        sc.gab[sidx(gl, sc.n_slots, tr.slot) * 2 * d.v_heads + d.v_heads + head] = bin[j];
-      }
-      red_o[rg][lc] = o;
-      __syncthreads();
-      if (rg == 0) o_out[static_cast<int64_t>(r) * d.v_heads * d.vd + head * d.vd + col] =
-          red_o[0][lc] + red_o[1][lc] + red_o[2][lc] + red_o[3][lc];
-      cur = r;
-    }
-  }
-}
-
 inline void launch_tree_gdn_step(int nreq, const TreeHdr* th, const TreeReq* treqs, const Row* rows,
                                  const RequestSlot* slots, const TreeRow* trows, Pools p, int gl,
                                  const float* conv_out, const float* a_in, const float* b_in,
                                  const float* A, const float* dt_bias, Dims d, float* o_out, Scratch sc, cudaStream_t st) {
   const int m = (d.kd == 128 && d.vd % 16 == 0) ? kern::gdn_step_mode(d.v_heads, d.vd, nreq) : 0;
   static const bool stage4 = [] {
-    const char* v = std::getenv("VX_VTQ_GDN_STAGE4");
-    return (!v || !*v) ? true : (std::atoi(v) != 0);
+    if (const char* v = std::getenv("VX_GDN_STAGE4"); v && *v) return std::atoi(v) != 0;
+    if (const char* v = std::getenv("VX_VTQ_GDN_STAGE4"); v && *v) return std::atoi(v) != 0;
+    return true;
   }();
-  static const bool gdn_c32 = [] {
-    const char* v = std::getenv("VX_VTQ_GDN_C32");
-    return (!v || !*v) ? true : (std::atoi(v) != 0);
-  }();
-  if (stage4 && d.kd == 128 && d.vd == 128 && d.conv_dim % 4 == 0 &&
+  if (stage4 && m == 1 && d.kd == 128 && (d.vd % 8 == 0) && (d.conv_dim % 4 == 0) &&
       (reinterpret_cast<uintptr_t>(conv_out) & 15u) == 0u) {
-    if (nreq >= 2 && gdn_c32) {
-      const dim3 grid_c32(static_cast<unsigned>(d.v_heads), static_cast<unsigned>(d.vd / 32), static_cast<unsigned>(nreq));
-      tree_gdn_step_stage4_c32_kernel<<<grid_c32, 128, 0, st>>>(
-          th, treqs, rows, slots, trows, p, gl, conv_out, a_in, b_in, A, dt_bias, d, o_out, sc);
-    } else {
-      tree_gdn_step_stage4_kernel<<<dim3(d.v_heads, d.vd / 8, nreq), 32, 0, st>>>(
-          th, treqs, rows, slots, trows, p, gl, conv_out, a_in, b_in, A, dt_bias, d, o_out, sc);
-    }
+    tree_gdn_step_stage4_kernel<<<dim3(d.v_heads, d.vd / 8, nreq), 32, 0, st>>>(
+        th, treqs, rows, slots, trows, p, gl, conv_out, a_in, b_in, A, dt_bias, d, o_out, sc);
   } else if (m == 1) {
     tree_gdn_step_w8_kernel<<<dim3(d.v_heads, d.vd / 8, nreq), 32, 0, st>>>(
         th, treqs, rows, slots, trows, p, gl, conv_out, a_in, b_in, A, dt_bias, d, o_out, sc);
@@ -809,7 +704,7 @@ __global__ void __launch_bounds__(256, 4) tree_qsa_prep_kernel(const WindowHeade
     x[i] = qg[static_cast<int64_t>(r) * d.q_heads * d.hd * 2 + b * 2 * d.hd + i];
     __syncthreads();
     kern::rmsnorm_smem(x, d.hd, q_norm, d.eps, sh);
-    kern::rope_smem(x, d.rot, pos, inv_freq, fast_fp32);
+    kern::rope_smem_mrope(x, d.rot, pos, row.req, p, inv_freq, fast_fp32);
     if constexpr (KvTypes<KM>::k_is_q4) {
       kern::kvq4_hadamard256_inplace(x, i);
     }
@@ -819,7 +714,7 @@ __global__ void __launch_bounds__(256, 4) tree_qsa_prep_kernel(const WindowHeade
     x[i] = kin[static_cast<int64_t>(r) * d.kv_heads * d.hd + j * d.hd + i];
     __syncthreads();
     kern::rmsnorm_smem(x, d.hd, k_norm, d.eps, sh);
-    kern::rope_smem(x, d.rot, pos, inv_freq, fast_fp32);
+    kern::rope_smem_mrope(x, d.rot, pos, row.req, p, inv_freq, fast_fp32);
     const float vv = vin[static_cast<int64_t>(r) * d.kv_heads * d.hd + j * d.hd + i];
     if (cert) {
       const int page_id = kern::page_of(p.bt_row(rs.kv_table, ql, d.max_pages)[pos / d.page]);
@@ -871,7 +766,7 @@ __global__ void __launch_bounds__(256, 4) tree_qsa_prep_kernel(const WindowHeade
     if (i < d.ix_dim) x[i] = iq_in[static_cast<int64_t>(r) * d.ix_heads * d.ix_dim + h * d.ix_dim + i];
     __syncthreads();
     kern::rmsnorm_smem(x, d.ix_dim, iq_norm, d.eps, sh);
-    kern::rope_smem(x, d.rot, pos, inv_freq, fast_fp32);
+    kern::rope_smem_mrope(x, d.rot, pos, row.req, p, inv_freq, fast_fp32);
     if (i < d.ix_dim) iq_out[static_cast<int64_t>(r) * d.ix_heads * d.ix_dim + h * d.ix_dim + i] = x[i];
   } else {
     if (th) {
@@ -903,7 +798,7 @@ __global__ void __launch_bounds__(256, 4) tree_qsa_prep_kernel(const WindowHeade
         __syncthreads();
         kern::rmsnorm_smem(x, d.ix_dim, ik_norm, d.eps, sh);
         const int start = rpos - (d.ix_ratio - 1);
-        kern::rope_smem(x, d.rot, start, inv_freq, fast_fp32);
+        kern::rope_smem_mrope(x, d.rot, start, rrow.req, p, inv_freq, fast_fp32);
         if (i < d.ix_dim) {
           if (rcert) {
             const int blk = rpos / d.ix_ratio;
@@ -952,7 +847,7 @@ __global__ void __launch_bounds__(256, 4) tree_qsa_prep_kernel(const WindowHeade
     __syncthreads();
     kern::rmsnorm_smem(x, d.ix_dim, ik_norm, d.eps, sh);
     const int start = pos - (d.ix_ratio - 1);
-    kern::rope_smem(x, d.rot, start, inv_freq, fast_fp32);
+    kern::rope_smem_mrope(x, d.rot, start, row.req, p, inv_freq, fast_fp32);
     if (i < d.ix_dim) {
       if (cert) {
         const int blk = pos / d.ix_ratio;
@@ -1323,7 +1218,7 @@ __global__ void __launch_bounds__(256, MINB) tree_qsa_attn2_part_kernel(const Wi
     }
   }
   if (!has_ram) {
-    for (int t = w; t < nt; t += 16) {  // fast 2-tier VRAM/scratch path (0 RAM pointer regs)
+    for (int t = w; t < nt; t += 16) {  // fast 2-tier VRAM/scratch path (exact v0.5.0 SASS, 0 RAM pointer regs)
       const int t2 = t + 8 < nt ? t + 8 : t;
       const bool p1 = kpg[t] != 0, p2 = kpg[t2] != 0;
       float kf[8], kg[8];
@@ -1822,17 +1717,17 @@ __global__ void __launch_bounds__(256, 2) tree_qsa_attn2_splitk_fused_kernel(
     for (int hh = 0; hh < QG; ++hh) {
       float M = -INFINITY;
       for (int c = 0; c < n_splits; ++c) {
-        const float lc = __ldcg(&part_ml[((pb0 + c) * QG + hh) * 2 + 1]);
-        if (lc > 0.f) M = fmaxf(M, __ldcg(&part_ml[((pb0 + c) * QG + hh) * 2 + 0]));
+        const float lc = part_ml[((pb0 + c) * QG + hh) * 2 + 1];
+        if (lc > 0.f) M = fmaxf(M, part_ml[((pb0 + c) * QG + hh) * 2 + 0]);
       }
       float L = 0.f, O = 0.f;
       if (isfinite(M)) {
         for (int c = 0; c < n_splits; ++c) {
-          const float lc = __ldcg(&part_ml[((pb0 + c) * QG + hh) * 2 + 1]);
+          const float lc = part_ml[((pb0 + c) * QG + hh) * 2 + 1];
           if (lc > 0.f) {
-            const float f = expf(__ldcg(&part_ml[((pb0 + c) * QG + hh) * 2 + 0]) - M);
+            const float f = expf(part_ml[((pb0 + c) * QG + hh) * 2 + 0] - M);
             L = fmaf(f, lc, L);
-            O = fmaf(f, __ldcg(&part_o[((pb0 + c) * QG + hh) * d.hd + tid]), O);
+            O = fmaf(f, part_o[((pb0 + c) * QG + hh) * d.hd + tid], O);
           }
         }
       }
@@ -2504,7 +2399,7 @@ __global__ void __launch_bounds__(1024) topk_softmax_kernel(const WindowHeader* 
     for (int i = tid; i < vocab; i += blockDim.x) {
       const float v = z[i];
       const bool after = v < prev_v || (v == prev_v && i > prev_i);
-      if (isfinite(v) && after && (v > bv || (v == bv && i < bi))) bv = v, bi = i;
+      if (after && (v > bv || (v == bv && i < bi))) bv = v, bi = i;
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
@@ -2525,11 +2420,10 @@ __global__ void __launch_bounds__(1024) topk_softmax_kernel(const WindowHeader* 
     }
     if (tid == 0) {
       const bool valid = (bi >= 0 && bi < vocab);
+      out_tok[r * k + kk] = valid ? bi : min(kk, vocab - 1);
       const float bv_s = bv * inv_t;
       const float p_val = (valid && m_fin && isfinite(bv_s) && isfinite(s) && s > 0.f) ? (expf(bv_s - m) / s) : 0.f;
-      const bool ok_out = valid && isfinite(p_val) && p_val > 0.f;
-      out_tok[r * k + kk] = ok_out ? bi : -1;
-      out_p[r * k + kk] = ok_out ? p_val : 0.f;
+      out_p[r * k + kk] = isfinite(p_val) ? p_val : 0.f;
     }
     prev_v = bv;
     prev_i = bi;
@@ -2613,7 +2507,7 @@ __global__ void __launch_bounds__(256) topk_part_kernel(const WindowHeader* hdr,
     for (int i = lo + tid; i < hi; i += blockDim.x) {
       const float v = z[i];
       const bool after = v < prev_v || (v == prev_v && i > prev_i);
-      if (isfinite(v) && after && (v > bv || (v == bv && i < bi))) bv = v, bi = i;
+      if (after && (v > bv || (v == bv && i < bi))) bv = v, bi = i;
     }
     topk_block_best(bv, bi, fsh, ish);
     if (tid == 0) o.v[kk] = bv, o.i[kk] = bi;
@@ -2648,18 +2542,17 @@ __global__ void __launch_bounds__(256) topk_merge_kernel(const WindowHeader* hdr
       const float v = q[c / k].v[c % k];
       const int i = q[c / k].i[c % k];
       const bool after = v < prev_v || (v == prev_v && i > prev_i);
-      if (isfinite(v) && after && (v > bv || (v == bv && i < bi))) bv = v, bi = i;
+      if (after && (v > bv || (v == bv && i < bi))) bv = v, bi = i;
     }
     topk_block_best(bv, bi, fsh, ish);
     if (tid == 0) {
       const bool valid = (bi >= 0 && bi < 0x7fffffff);
+      out_tok[r * k + kk] = valid ? bi : 0;
       const float bv_s = bv * inv_t;
       const float p_val = (valid && isfinite(M) && isfinite(bv_s) && isfinite(S) && S > 0.f)
                               ? (expf(bv_s - M) / S)
                               : 0.f;
-      const bool ok_out = valid && isfinite(p_val) && p_val > 0.f;
-      out_tok[r * k + kk] = ok_out ? bi : -1;
-      out_p[r * k + kk] = ok_out ? p_val : 0.f;
+      out_p[r * k + kk] = isfinite(p_val) ? p_val : 0.f;
     }
     prev_v = bv;
     prev_i = bi;
@@ -3153,11 +3046,10 @@ __global__ void __launch_bounds__(kPphFinalThreads) pph_final_kernel(const Windo
         rank += ex[c2] > ex[c] || (ex[c2] == ex[c] && (si[c2] < si[c] || (si[c2] == si[c] && c2 < c)));
       }
       if (rank < K) {
-        const bool ok_out = (si[c] >= 0 && si[c] < 0x7fffffff && m_fin && isfinite(ex[c]) && isfinite(tot) && tot > 0.f);
-        const float p_val = ok_out ? (expf(ex[c] - m) / tot) : 0.f;
-        const bool keep = ok_out && isfinite(p_val) && p_val > 0.f;
-        out_tok[static_cast<int64_t>(r) * K + rank] = keep ? vocab_ids[si[c]] : -1;
-        out_p[static_cast<int64_t>(r) * K + rank] = keep ? p_val : 0.f;
+        const int safe_i = (si[c] >= 0 && si[c] < 0x7fffffff) ? si[c] : 0;
+        out_tok[static_cast<int64_t>(r) * K + rank] = vocab_ids[safe_i];
+        out_p[static_cast<int64_t>(r) * K + rank] =
+            (m_fin && isfinite(ex[c]) && isfinite(tot) && tot > 0.f) ? (expf(ex[c] - m) / tot) : 0.f;
       }
     }
   }

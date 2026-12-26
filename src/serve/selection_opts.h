@@ -1,8 +1,9 @@
 #pragma once
 // Shared kernel Selection and relaxed-acceptance default builder for `vx serve`, `vx bench`, and CLI tools
-// (`cli.cpp`, `gpu_backend.cpp`, `vx_pf_cmd.cpp`, `vx_gpu_cmd.cpp`, `vx_main.cpp`). Ensures `--mode exact|lossless|reproducible|default|fast`,
-// `VX_MODE`, `--reproducible`, `--check-invariance`, `--check`, multi-segment `--track-opt "...|s3:...repro=1"`, and
-// individual acceleration overrides (`--route-tau`, `--pf-far-topk`, `--pf-far-near`, `--pf-lastdead`, `--relax`, `--relax-prose`, `--no-relax`)
+// (`cli.cpp`, `gpu_backend.cpp`, `vx_pf_cmd.cpp`, `vx_gpu_cmd.cpp`, `vx_main.cpp`). Ensures
+// `--mode exact|lossless|reproducible|default|fast`, `VX_MODE`, `--reproducible`, `--check-invariance`,
+// `--check`, multi-segment `--track-opt "...|s3:...repro=1"`, and individual acceleration overrides
+// (`--route-tau`, `--pf-far-topk`, `--pf-far-near`, `--pf-lastdead`, `--relax`, `--relax-prose`, `--no-relax`)
 // are consistently resolved across CLI planning/validation and GPU backend initialization.
 #include <cmath>
 #include <cstdlib>
@@ -106,6 +107,7 @@ inline kern::Selection build_serve_selection(const std::map<std::string, std::st
   kern::Selection s;
   s.mode = preset.mode;
   s.fast_preset = preset.fast_preset;
+  s.lossless_preset = preset.lossless_alias;
   s.verify = flag_on("verify");
   s.require_batch_invariance =
       flag_on("reproducible") || flag_on("check-invariance") || flag_on("check") ||
@@ -141,7 +143,8 @@ inline kern::Selection build_serve_selection(const std::map<std::string, std::st
 inline void resolve_serve_relax_defaults(const std::map<std::string, std::string>& opts,
                                          const kern::Selection& sel,
                                          float& out_relax_r,
-                                         float& out_relax_prose) {
+                                         float& out_relax_prose,
+                                         bool* out_relax_domain = nullptr) {
   auto has_key = [&](const char* k) -> bool { return opts.find(k) != opts.end(); };
   auto get_opt = [&](const char* k, const char* def_v) -> std::string {
     auto it = opts.find(k);
@@ -156,13 +159,16 @@ inline void resolve_serve_relax_defaults(const std::map<std::string, std::string
   const bool opt_in_relax = sel.has_opt_in("relax") && !dis_relax;
   const bool no_relax_flag = get_opt("no-relax", "0") != "0";
   const char* env_dr = std::getenv("VX_DEFAULT_RELAX");
-  const bool env_dr_off = env_dr && *env_dr && std::strtod(env_dr, nullptr) <= 0.0;
+  const bool env_dr_set = (env_dr != nullptr && *env_dr != '\0');
+  const bool env_dr_on = env_dr_set && std::strtod(env_dr, nullptr) > 0.0;
+  const bool env_dr_off = env_dr_set && std::strtod(env_dr, nullptr) <= 0.0;
 
+  const bool relax_is_auto = has_key("relax") && get_opt("relax", "") == "auto";
   const double explicit_relax_val =
-      has_key("relax") ? cli::parse_strict_double(get_opt("relax", "0"), "--relax") : 0.0;
+      relax_is_auto ? 0.30 : (has_key("relax") ? cli::parse_strict_double(get_opt("relax", "0"), "--relax") : 0.0);
   const double explicit_relax_prose_val =
       has_key("relax-prose") ? cli::parse_strict_double(get_opt("relax-prose", "-1"), "--relax-prose") : -1.0;
-  const bool explicit_relax = has_key("relax") && explicit_relax_val > 0.0;
+  const bool explicit_relax = has_key("relax") && (relax_is_auto || explicit_relax_val > 0.0);
   const bool explicit_relax_prose = has_key("relax-prose") && explicit_relax_prose_val > 0.0;
 
   if (no_relax_flag && (explicit_relax || explicit_relax_prose || (opt_in_relax && !sel.fast_preset))) {
@@ -178,20 +184,18 @@ inline void resolve_serve_relax_defaults(const std::map<std::string, std::string
     fail("--disable relax cannot be combined with --relax / --relax-prose");
   }
 
-  const bool dflt_on =
-      (sel.fast_preset || opt_in_relax) && !exact_or_repro && !dis_relax && !no_relax_flag && !env_dr_off;
+  // Quality-first default (v0.4.0+): `--mode default` keeps greedy speculative verification strictly lossless
+  // (`relax=0.0`) unless the user opts into `--mode fast`, `--relax auto`, explicit `--relax`, or `VX_DEFAULT_RELAX=1`.
+  const bool want_default_relax = sel.fast_preset || env_dr_on;
+  const bool dflt_on = !exact_or_repro && !dis_relax && !no_relax_flag && !env_dr_off && want_default_relax;
   const double rr = has_key("relax") ? explicit_relax_val : (dflt_on ? 0.30 : 0.0);
   if (rr < 0.0 || rr > 1.0) fail("--relax {}: expected a value in [0, 1]", rr);
-  if (has_key("relax") && !opt_in_relax && rr > 0.0 && static_cast<float>(rr) < 0.30f) {
+  if (has_key("relax") && !relax_is_auto && !opt_in_relax && rr > 0.0 && static_cast<float>(rr) < 0.30f) {
     fail("--relax below 0.30 requires --opt-in relax");
   }
   out_relax_r = static_cast<float>(rr);
 
-  const bool explicit_zero_relax = has_key("relax") && explicit_relax_val == 0.0;
-  const double rp = (explicit_zero_relax && !has_key("relax-prose"))
-                        ? 0.0
-                        : (has_key("relax-prose") ? explicit_relax_prose_val
-                                                  : ((rr > 0.0 && !env_dr_off) ? 0.10 : 0.0));
+  const double rp = has_key("relax-prose") ? explicit_relax_prose_val : ((rr > 0.0 && !env_dr_off) ? 0.10 : -1.0);
   if (has_key("relax-prose") && (rp < -1.0 || rp > 1.0)) {
     fail("--relax-prose {}: expected a value in [-1, 1]", rp);
   }
@@ -199,6 +203,11 @@ inline void resolve_serve_relax_defaults(const std::map<std::string, std::string
     fail("--relax-prose below 0.10 requires --opt-in relax");
   }
   out_relax_prose = static_cast<float>(rp);
+  if (out_relax_domain) {
+    // 5-domain adaptive relaxed acceptance activates on `--mode fast` / `--relax auto` / `VX_DEFAULT_RELAX=1`;
+    // explicit numeric `--relax <val>` preserves legacy 2-tier (base/prose) behavior for backwards compatibility.
+    *out_relax_domain = (rr > 0.0 || rp > 0.0) && (relax_is_auto || (!has_key("relax") && dflt_on));
+  }
 }
 
 }  // namespace vx::serve

@@ -391,7 +391,7 @@ Result probe_host(const Options& o) {
 #ifdef VX_VERSION_STR
   r.engine_version = VX_VERSION_STR;
 #else
-  r.engine_version = "0.3.7";
+  r.engine_version = "0.1.7";
 #endif
   r.os = platform::os_name();
   r.host = platform::hostname();
@@ -529,7 +529,25 @@ void probe_gpus_driver_fallback(Result& r, const Options& o) {
 
   // Optional NVML for PCIe gen/width, power limit, driver model
 #if defined(_WIN32)
-  LibGuard nvml_guard{LoadLibraryA("nvml.dll")};
+  auto load_nvml_w = []() -> HMODULE {
+    if (HMODULE h = LoadLibraryW(L"nvml.dll")) return h;
+    wchar_t sys_dir[MAX_PATH] = {};
+    if (GetSystemDirectoryW(sys_dir, MAX_PATH) > 0) {
+      if (HMODULE h = LoadLibraryW((std::wstring(sys_dir) + L"\\nvml.dll").c_str())) return h;
+    }
+    for (const wchar_t* env_k : {L"ProgramW6432", L"ProgramFiles"}) {
+      DWORD need = GetEnvironmentVariableW(env_k, nullptr, 0);
+      if (need == 0) continue;
+      std::wstring base(static_cast<size_t>(need), L'\0');
+      const DWORD got = GetEnvironmentVariableW(env_k, base.data(), need);
+      if (got > 0 && got < need) {
+        base.resize(static_cast<size_t>(got));
+        if (HMODULE h = LoadLibraryW((base + L"\\NVIDIA Corporation\\NVSMI\\nvml.dll").c_str())) return h;
+      }
+    }
+    return nullptr;
+  };
+  LibGuard nvml_guard{load_nvml_w()};
   HMODULE nvml = nvml_guard.h;
 #else
   LibGuard nvml_guard{dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL)};
@@ -980,8 +998,19 @@ std::string to_json(const Result& r) {
 namespace {
 
 std::string env_string(const char* name) {
-  const auto v = platform::env_utf8(name);
-  return v ? *v : std::string{};
+#if defined(_WIN32)
+  char* buf = nullptr;
+  size_t len = 0;
+  if (_dupenv_s(&buf, &len, name) == 0 && buf) {
+    std::string s(buf);
+    std::free(buf);
+    return s;
+  }
+  return {};
+#else
+  const char* v = std::getenv(name);
+  return v ? std::string(v) : std::string{};
+#endif
 }
 
 struct JVal {
@@ -1304,18 +1333,18 @@ std::filesystem::path default_cache_path(const std::string& fp) {
   const std::string fname = "probe_" + safe_fp + ".json";
 
   const std::string custom = env_string("VX_PROBE_CACHE_DIR");
-  if (!custom.empty()) return platform::utf8_path(custom) / fname;
+  if (!custom.empty()) return std::filesystem::path(custom) / fname;
 
 #if defined(_WIN32)
   const std::string local_app = env_string("LOCALAPPDATA");
-  if (!local_app.empty()) return platform::utf8_path(local_app) / "voltaxceed" / fname;
+  if (!local_app.empty()) return std::filesystem::path(local_app) / "voltaxceed" / fname;
   const std::string user_prof = env_string("USERPROFILE");
-  if (!user_prof.empty()) return platform::utf8_path(user_prof) / ".cache" / "voltaxceed" / fname;
+  if (!user_prof.empty()) return std::filesystem::path(user_prof) / ".cache" / "voltaxceed" / fname;
 #else
   const std::string xdg = env_string("XDG_CACHE_HOME");
-  if (!xdg.empty()) return platform::utf8_path(xdg) / "voltaxceed" / fname;
+  if (!xdg.empty()) return std::filesystem::path(xdg) / "voltaxceed" / fname;
   const std::string home = env_string("HOME");
-  if (!home.empty()) return platform::utf8_path(home) / ".cache" / "voltaxceed" / fname;
+  if (!home.empty()) return std::filesystem::path(home) / ".cache" / "voltaxceed" / fname;
 #endif
   const auto fallback = platform::cache_dir();
   return fallback.empty() ? std::filesystem::path(fname) : (fallback / fname);

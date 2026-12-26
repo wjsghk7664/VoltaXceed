@@ -68,7 +68,7 @@ VX_LOSS_POLICY_HD inline bool union_keep(const float* scores, int experts, int e
   return ahead < cap;
 }
 
-// Per-row dynamic routing gate threshold (VoltaXceed-DS rt_dyn_drop): drop slot when w[slot] < tau * sum(w),
+// Per-row dynamic routing gate threshold (rt_dyn_drop): drop slot when w[slot] < tau * sum(w),
 // always keeping the highest-weight slot (lowest index on a tie). No renormalisation; non-finite/negative weights keep all.
 VX_LOSS_POLICY_HD inline bool tau_drop_slot(const float* weights, int used, int slot, float tau) {
   if (!weights || !(tau > 0.f && tau < 1.f) || used <= 1 || slot < 0 || slot >= used) return false;

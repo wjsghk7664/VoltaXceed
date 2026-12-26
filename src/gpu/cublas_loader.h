@@ -19,51 +19,88 @@
 #include <climits>
 #include <cstdlib>
 #include <string>
+#include <vector>
+
+#if (defined(VX_CUDA_VERSION_MAJOR) && VX_CUDA_VERSION_MAJOR >= 13) || \
+    (defined(CUDART_VERSION) && CUDART_VERSION >= 13000)
+#define VX_CUBLAS_PREFER_13 1
+#else
+#define VX_CUBLAS_PREFER_13 0
+#endif
 
 namespace vx::gpu {
 
 inline void* dlopen_cublas(const void* anchor_sym = nullptr) {
 #if defined(_WIN32)
-  auto try_open = [](const char* path) -> void* {
-    if (!path || !*path) return nullptr;
-    return reinterpret_cast<void*>(LoadLibraryA(path));
+  auto utf8_to_wide = [](const std::string& s) -> std::wstring {
+    if (s.empty()) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring w(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
+    return w;
   };
-  if (void* h = try_open(std::getenv("VX_CUBLAS_LIB"))) return h;
-  static constexpr const char* kDllNames[] = {
-      "cublas64_13.dll",
-      "cublas64_12.dll",
+  auto env_wide = [](const wchar_t* name) -> std::wstring {
+    DWORD need = GetEnvironmentVariableW(name, nullptr, 0);
+    if (need == 0) return {};
+    std::wstring w(static_cast<size_t>(need), L'\0');
+    const DWORD got = GetEnvironmentVariableW(name, w.data(), need);
+    if (got == 0 || got >= need) return {};
+    w.resize(static_cast<size_t>(got));
+    return w;
   };
-  for (const char* name : kDllNames) {
-    if (void* h = try_open(name)) return h;
+  auto try_open_w = [](const std::wstring& path) -> void* {
+    if (path.empty()) return nullptr;
+    std::wstring norm = path;
+    for (wchar_t& ch : norm) if (ch == L'/') ch = L'\\';
+    if (norm.find(L'\\') != std::wstring::npos) {
+      if (HMODULE h = LoadLibraryExW(norm.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH)) {
+        return reinterpret_cast<void*>(h);
+      }
+    }
+    return reinterpret_cast<void*>(LoadLibraryW(norm.c_str()));
+  };
+  if (void* h = try_open_w(env_wide(L"VX_CUBLAS_LIB"))) return h;
+#if VX_CUBLAS_PREFER_13
+  static constexpr const wchar_t* kDllNames[] = {L"cublas64_13.dll", L"cublas64_12.dll"};
+#else
+  static constexpr const wchar_t* kDllNames[] = {L"cublas64_12.dll", L"cublas64_13.dll"};
+#endif
+  for (const wchar_t* name : kDllNames) {
+    if (void* h = try_open_w(name)) return h;
   }
 #ifdef VX_CUDA_BIN_DIR
   {
-    const std::string cdir(VX_CUDA_BIN_DIR);
-    for (const char* sub : {"\\x64\\cublas64_13.dll", "\\cublas64_13.dll",
-                            "\\x64\\cublas64_12.dll", "\\cublas64_12.dll"}) {
-      if (void* h = try_open((cdir + sub).c_str())) return h;
+    const std::wstring cdir = utf8_to_wide(std::string(VX_CUDA_BIN_DIR));
+    for (const wchar_t* dll : kDllNames) {
+      if (void* h = try_open_w(cdir + L"\\x64\\" + dll)) return h;
+      if (void* h = try_open_w(cdir + L"\\" + dll)) return h;
     }
   }
 #endif
-  for (const char* env_k : {"CUDA_PATH", "CUDA_HOME", "CUDAToolkit_ROOT"}) {
-    const char* base = std::getenv(env_k);
-    if (!base || !*base) continue;
-    for (const char* sub : {"\\bin\\x64\\cublas64_13.dll", "\\bin\\cublas64_13.dll",
-                            "\\bin\\x64\\cublas64_12.dll", "\\bin\\cublas64_12.dll"}) {
-      if (void* h = try_open((std::string(base) + sub).c_str())) return h;
+  for (const wchar_t* env_k : {L"CUDA_PATH", L"CUDA_HOME", L"CUDAToolkit_ROOT"}) {
+    const std::wstring base = env_wide(env_k);
+    if (base.empty()) continue;
+    for (const wchar_t* dll : kDllNames) {
+      if (void* h = try_open_w(base + L"\\bin\\x64\\" + dll)) return h;
+      if (void* h = try_open_w(base + L"\\bin\\" + dll)) return h;
     }
   }
   {
-    char mod_path[MAX_PATH] = {};
-    if (GetModuleFileNameA(nullptr, mod_path, MAX_PATH) > 0) {
-      std::string dir(mod_path);
-      const auto slash = dir.find_last_of("\\/");
-      if (slash != std::string::npos) {
-        dir.resize(slash);
-        for (const char* suf : {"\\cublas64_13.dll", "\\cublas64_12.dll",
-                                "\\..\\lib\\cublas64_13.dll", "\\..\\lib\\cublas64_12.dll"}) {
-          if (void* h = try_open((dir + suf).c_str())) return h;
-        }
+    std::wstring mod_path(MAX_PATH, L'\0');
+    for (;;) {
+      const DWORD n = GetModuleFileNameW(nullptr, mod_path.data(), static_cast<DWORD>(mod_path.size()));
+      if (n == 0) { mod_path.clear(); break; }
+      if (n < mod_path.size() - 1) { mod_path.resize(n); break; }
+      if (mod_path.size() >= 32768) { mod_path.clear(); break; }
+      mod_path.resize(mod_path.size() * 2);
+    }
+    const auto slash = mod_path.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) {
+      const std::wstring dir = mod_path.substr(0, slash);
+      for (const wchar_t* dll : kDllNames) {
+        if (void* h = try_open_w(dir + L"\\" + dll)) return h;
+        if (void* h = try_open_w(dir + L"\\..\\lib\\" + dll)) return h;
       }
     }
   }
@@ -74,11 +111,19 @@ inline void* dlopen_cublas(const void* anchor_sym = nullptr) {
     if (!path || !*path) return nullptr;
     return dlopen(path, RTLD_LAZY | RTLD_LOCAL);
   };
+#if VX_CUBLAS_PREFER_13
+  static constexpr const char* kSonames[] = {
+      "libcublas.so.13",
+      "libcublas.so.12",
+      "libcublas.so",
+  };
+#else
   static constexpr const char* kSonames[] = {
       "libcublas.so.12",
       "libcublas.so.13",
       "libcublas.so",
   };
+#endif
   auto try_dir = [&](const std::string& dir) -> void* {
     if (dir.empty()) return nullptr;
     for (const char* so : kSonames) {
@@ -127,10 +172,25 @@ inline void* dlopen_cublas(const void* anchor_sym = nullptr) {
   static constexpr const char* kFallbackDirs[] = {
       "/usr/local/cuda/lib64",
       "/usr/local/cuda/targets/x86_64-linux/lib",
+#if VX_CUBLAS_PREFER_13
+      "/usr/local/cuda-13.2/lib64",
+      "/usr/local/cuda-13.1/lib64",
+      "/usr/local/cuda-13.0/lib64",
+      "/usr/local/cuda-13/lib64",
       "/usr/local/cuda-12.9/lib64",
       "/usr/local/cuda-12.8/lib64",
       "/usr/local/cuda-12.6/lib64",
       "/usr/local/cuda-12/lib64",
+#else
+      "/usr/local/cuda-12.9/lib64",
+      "/usr/local/cuda-12.8/lib64",
+      "/usr/local/cuda-12.6/lib64",
+      "/usr/local/cuda-12/lib64",
+      "/usr/local/cuda-13.2/lib64",
+      "/usr/local/cuda-13.1/lib64",
+      "/usr/local/cuda-13.0/lib64",
+      "/usr/local/cuda-13/lib64",
+#endif
       "/usr/lib/x86_64-linux-gnu",
       "/usr/lib64",
   };

@@ -29,6 +29,18 @@ struct DeviceFaultError : Error {
       : Error(std::move(msg)), device(dev_) {}
 };
 
+#ifndef VX_KV_INVALIDATED_ERROR_DEFINED
+#define VX_KV_INVALIDATED_ERROR_DEFINED 1
+struct KvInvalidatedError : Error {
+  using Error::Error;
+};
+
+template <class... A>
+[[noreturn]] inline void fail_kv_invalidated(std::format_string<A...> fmt, A&&... a) {
+  throw KvInvalidatedError(std::format(fmt, std::forward<A>(a)...));
+}
+#endif
+
 template <class... A>
 [[noreturn]] inline void fail(std::format_string<A...> fmt, A&&... a) {
   throw Error(std::format(fmt, std::forward<A>(a)...));

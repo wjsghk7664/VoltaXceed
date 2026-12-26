@@ -8,6 +8,8 @@
 #include <format>
 #include <limits>
 #include <numeric>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "core/error.h"
 
@@ -25,7 +27,17 @@ std::string SamplerConfig::describe() const {
   if (dry_multiplier > 0.f) s += std::format(" dry(m={:g},b={:g},len={})", dry_multiplier, dry_base, dry_allowed_length);
   if (!logit_bias.empty()) s += std::format(" logit_bias({})", logit_bias.size());
   if (grammar) s += " grammar";
-  if (relaxed()) s += prose ? std::format(" relax(R={:g},prose R={:g})", relax_r, relax_r_prose) : std::format(" relax(R={:g})", relax_r);
+  if (relaxed()) {
+    const float eff_prose = (relax_r_prose >= 0.f) ? relax_r_prose : relax_r;
+    if (relax_domain && prose) {
+      s += std::format(" relax(domain:prose={:g},struct={:g},code={:g},json/think=0)",
+                       eff_prose,
+                       relax_r > 0.f ? std::min(relax_r, 0.25f) : 0.f,
+                       relax_r > 0.f ? std::max(relax_r, 0.45f) : 0.f);
+    } else {
+      s += prose ? std::format(" relax(R={:g},prose R={:g})", relax_r, eff_prose) : std::format(" relax(R={:g})", relax_r);
+    }
+  }
   s += std::format(" seed={}", seed);
   return s;
 }
@@ -66,10 +78,18 @@ void apply_dry(std::vector<float>& z, const SamplerConfig& cfg, const SamplerSta
   const int64_t L = static_cast<int64_t>(st.size());
   const int64_t W = cfg.dry_last_n < 0 ? L : std::min<int64_t>(L, cfg.dry_last_n);
   if (W < 2) return;
+  std::unordered_set<int32_t> breaker_set;
+  const bool use_breaker_set = cfg.dry_breakers.size() > 16;
+  if (use_breaker_set) {
+    breaker_set.reserve(cfg.dry_breakers.size() * 2);
+    breaker_set.insert(cfg.dry_breakers.begin(), cfg.dry_breakers.end());
+  }
   std::vector<int64_t> r(static_cast<size_t>(W));  // reversed window, breakers as unique negative symbols
   for (int64_t i = 0; i < W; ++i) {
     const int32_t t = st.at(static_cast<size_t>(L - 1 - i));
-    const bool brk = std::find(cfg.dry_breakers.begin(), cfg.dry_breakers.end(), t) != cfg.dry_breakers.end();
+    const bool brk = use_breaker_set
+                         ? (breaker_set.find(t) != breaker_set.end())
+                         : (std::find(cfg.dry_breakers.begin(), cfg.dry_breakers.end(), t) != cfg.dry_breakers.end());
     r[static_cast<size_t>(i)] = brk ? -1 - i : t;
   }
   std::vector<int64_t> zf(static_cast<size_t>(W), 0);
@@ -81,14 +101,13 @@ void apply_dry(std::vector<float>& z, const SamplerConfig& cfg, const SamplerSta
     if (i + k > rr) l = i, rr = i + k;
   }
   // a match of length m at shift k: history ending at L-1-k equals the suffix; the token after it is h[L-k]
-  std::vector<std::pair<int32_t, int64_t>> best;  // (token, longest n)
+  std::unordered_map<int32_t, int64_t> best;  // token -> longest n (O(W) total)
   for (int64_t k = 1; k < W; ++k) {
     const int64_t m = zf[static_cast<size_t>(k)];
     if (m < cfg.dry_allowed_length) continue;
     const int32_t t = st.at(static_cast<size_t>(L - k));
-    auto it = std::find_if(best.begin(), best.end(), [&](const auto& e) { return e.first == t; });
-    if (it == best.end()) best.push_back({t, m});
-    else it->second = std::max(it->second, m);
+    auto [it, inserted] = best.emplace(t, m);
+    if (!inserted && m > it->second) it->second = m;
   }
   for (const auto& [t, n] : best) {
     if (t >= 0 && t < static_cast<int32_t>(z.size()) && std::isfinite(z[static_cast<size_t>(t)])) {
@@ -194,12 +213,10 @@ void apply_mask_and_penalties(std::vector<float>& z, const SamplerConfig& cfg, c
   if (pen) {
     const size_t L = st.size();
     const size_t W = cfg.penalty_last_n < 0 ? L : std::min<size_t>(L, static_cast<size_t>(cfg.penalty_last_n));
-    std::vector<std::pair<int32_t, int32_t>> cnt;  // (token, count), in first-seen order
+    std::unordered_map<int32_t, int32_t> cnt;  // token -> count (O(W) total)
+    cnt.reserve(std::min<size_t>(W, 1024));
     for (size_t i = L - W; i < L; ++i) {
-      const int32_t t = st.at(i);
-      auto it = std::find_if(cnt.begin(), cnt.end(), [&](const auto& e) { return e.first == t; });
-      if (it == cnt.end()) cnt.push_back({t, 1});
-      else ++it->second;
+      ++cnt[st.at(i)];
     }
     const float rep_p = (std::isfinite(cfg.repeat_penalty) && cfg.repeat_penalty > 0.f) ? cfg.repeat_penalty : 1.f;
     for (const auto& [t, c] : cnt) {
@@ -439,7 +456,6 @@ Dist truncate_softmax(const std::vector<float>& z, const SamplerConfig& cfg) {
     apply_xtc(d, cfg);
     return d;
   }
-
   // temperature, then the finite candidates. One rank order for top-k and top-p: d(t) = fl(fl(z(t) * fl(1 / T)) - mx)
   // descending, ties to the lower id; e(t) = exp(double(d(t))) unnormalised (the largest is exp(0) = 1). The device
   // sampler (dsampler.h) computes the same float values.
@@ -589,7 +605,12 @@ Dist residual(const Dist& p, const Dist& q) {
       s += v;
     }
   }
-  for (auto& v : r.p) v /= s;
+  if (s > 0.0) {
+    for (auto& v : r.p) v /= s;
+  } else {
+    r.tok.clear();
+    r.p.clear();
+  }
   return r;
 }
 
@@ -602,7 +623,12 @@ Dist remove_token(const Dist& p, int32_t t) {
       r.p.push_back(p.p[i]);
       s += p.p[i];
     }
-  for (auto& v : r.p) v /= s;
+  if (s > 0.0) {
+    for (auto& v : r.p) v /= s;
+  } else {
+    r.tok.clear();
+    r.p.clear();
+  }
   return r;
 }
 
@@ -610,12 +636,17 @@ Dist restrict_to(const Dist& q, const std::vector<uint8_t>& keep) {
   Dist r;
   double s = 0;
   for (size_t i = 0; i < q.size(); ++i)
-    if (keep[static_cast<size_t>(q.tok[i])]) {
+    if (q.tok[i] >= 0 && static_cast<size_t>(q.tok[i]) < keep.size() && keep[static_cast<size_t>(q.tok[i])]) {
       r.tok.push_back(q.tok[i]);
       r.p.push_back(q.p[i]);
       s += q.p[i];
     }
-  for (auto& v : r.p) v /= s;
+  if (s > 0.0) {
+    for (auto& v : r.p) v /= s;
+  } else {
+    r.tok.clear();
+    r.p.clear();
+  }
   return r;
 }
 

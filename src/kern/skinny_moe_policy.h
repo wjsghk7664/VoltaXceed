@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include "quant/fitq.h"
 #include "quant/vtq.h"
 
 namespace vx::kern::hc3 {
@@ -129,6 +130,84 @@ inline HostVtqAct128 skinny_moe_swiglu_vtq_act128_ref(const float gate[128], con
   for (int q_dst = 0; q_dst < 4; ++q_dst) {
     dst.sum_q[q_dst] = static_cast<int16_t>(slice_sum[q_dst]);
   }
+  return dst;
+}
+
+struct SkinnyMoeFitqPlan {
+  bool use_fused_gu_swiglu = false;  // Fuse silu(g)*u + FitqAct128 inside small-M FITQ GU kernel
+  int gu_sk = 1;                     // Split-K factor for FITQ GU kernel (1, 2, or 4)
+  int dn_gy = 1;                     // SM-scaled Y grid dimension for FITQ down kernel
+};
+
+// Compute SM-scaled Split-K factor for small-M FITQ Gate+Up kernels and Y-grid for FITQ Down kernels.
+inline SkinnyMoeFitqPlan plan_skinny_moe_fitq(int sm_count,
+                                              int rows,
+                                              int cells,
+                                              int n_embd,
+                                              int n_ff,
+                                              int ep_world,
+                                              bool fitq_gu_ok,
+                                              bool fitq_dn_ok,
+                                              bool default_or_lossless,
+                                              bool strict_det,
+                                              bool env_fused_on) noexcept {
+  const auto vp = plan_skinny_moe_vtq(sm_count, rows, cells, n_embd, n_ff, ep_world,
+                                      fitq_gu_ok, fitq_dn_ok, default_or_lossless,
+                                      strict_det, env_fused_on);
+  return SkinnyMoeFitqPlan{vp.use_fused_gu_swiglu, vp.gu_sk, vp.dn_gy};
+}
+
+// Host-side mirror of FitqAct128 (144 bytes == 4 * sizeof(block_q8_1)) for CPU reference parity testing.
+struct alignas(16) HostFitqAct128 {
+  float scale = 0.0f;
+  float sum_a = 0.0f;
+  uint32_t pad[2] = {0u, 0u};
+  int32_t qs[32] = {};
+};
+static_assert(sizeof(HostFitqAct128) == 144, "HostFitqAct128 must match 144-byte FitqAct128 layout");
+
+// Pure CPU reference matching:
+//   h[i] = silu(gate[i]) * up[i]  for i in 0..127
+//   rot128_fwd(h) = fwht128(h * s_128)
+//   quantize int8 [-127, 127] into FitqAct128 (identical to fitq_k::quant_act128_in_reg).
+inline HostFitqAct128 skinny_moe_swiglu_fitq_act128_ref(const float gate[128], const float up[128]) {
+  float v[128];
+  for (int i = 0; i < 128; ++i) {
+    const float g = gate[i];
+    const float silu = g / (1.0f + std::exp(-g));
+    v[i] = silu * up[i];
+  }
+  vx::quant::fitq::rot128_fwd(v);
+
+  float mx = 0.0f;
+  for (int i = 0; i < 128; ++i) {
+    const float a = std::fabs(v[i]);
+    if (a > mx) mx = a;
+  }
+  const float scale = (mx > 0.0f && std::isfinite(mx)) ? (mx * (1.0f / 127.0f)) : 0.0f;
+  const float inv_s = (mx > 0.0f && std::isfinite(mx)) ? (127.0f / mx) : 0.0f;
+
+  HostFitqAct128 dst{};
+  dst.scale = scale;
+  dst.pad[0] = 0u;
+  dst.pad[1] = 0u;
+
+  int32_t total_sum = 0;
+  for (int lane = 0; lane < 32; ++lane) {
+    int q[4];
+    for (int k = 0; k < 4; ++k) {
+      const float scaled = v[lane * 4 + k] * inv_s;
+      const int qi = static_cast<int>(std::nearbyint(scaled));
+      q[k] = std::clamp(qi, -127, 127);
+    }
+    const uint32_t u = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q[0]))) |
+                       (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q[1]))) << 8) |
+                       (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q[2]))) << 16) |
+                       (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q[3]))) << 24);
+    dst.qs[lane] = static_cast<int32_t>(u);
+    total_sum += q[0] + q[1] + q[2] + q[3];
+  }
+  dst.sum_a = static_cast<float>(total_sum);
   return dst;
 }
 

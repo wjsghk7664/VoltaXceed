@@ -70,18 +70,15 @@ class MockBackend final : public Backend {
     info_.max_context = c_.max_context;
     info_.max_rows = c_.max_rows;
     info_.snapshots = true;
+    info_.snapshots_survive_sleep = !c_.clear_snapshots_on_sleep;
     info_.snapshot_bytes = 0;
+    info_.kv_bytes_per_token = c_.kv_bytes_per_token;
     info_.drafter = c_.drafter;
     info_.mode = c_.mode.empty() ? "mock" : c_.mode;
     info_.page_tokens = std::max(1, c_.page_tokens);
     info_.radix_cache = (c_.kv_pool_pages >= 0);
     info_.exact_prompt_reuse_only = c_.exact_prompt_reuse_only;
-    info_.embeddings = true;
-    info_.n_embd = 64;
     info_.logprobs = c_.logprobs;
-    info_.vision = c_.vision;
-    info_.image_token_id = c_.image_token_id;
-    info_.image_placeholder = c_.image_placeholder;
     slots_.resize(static_cast<size_t>(c_.max_slots));
     if (c_.kv_pool_pages >= 0) {
       page_ref_.assign(static_cast<size_t>(c_.kv_pool_pages), 0);
@@ -133,66 +130,6 @@ class MockBackend final : public Backend {
   }
   int position(int slot) const override { return static_cast<int>(slots_.at(static_cast<size_t>(slot)).ctx.size()); }
 
-  bool prepare_multimodal_prompt(std::vector<int32_t>& prompt,
-                                 const std::vector<VisionAttachment>& images,
-                                 std::vector<VisionEmbedSpan>& out_spans,
-                                 std::string& err,
-                                 int* out_http_status = nullptr) override {
-    out_spans.clear();
-    if (images.empty()) return true;
-    if (!info_.vision) {
-      if (out_http_status) *out_http_status = 400;
-      err = "multimodal/image inputs are not supported by this backend";
-      return false;
-    }
-    if (info_.image_token_id < 0 || info_.image_token_id >= c_.n_vocab) {
-      if (out_http_status) *out_http_status = 500;
-      err = "mock vision backend has invalid image_token_id";
-      return false;
-    }
-    size_t n_placeholders = 0;
-    for (int32_t tid : prompt) {
-      if (tid == info_.image_token_id) ++n_placeholders;
-    }
-    if (n_placeholders != images.size()) {
-      if (out_http_status) *out_http_status = 400;
-      err = std::format("vision placeholder count ({}) does not match image count ({})",
-                        n_placeholders, images.size());
-      return false;
-    }
-    constexpr size_t kMockImageTokens = 4;
-    std::vector<int32_t> expanded;
-    expanded.reserve(prompt.size() + images.size() * (kMockImageTokens - 1));
-    size_t img_i = 0;
-    for (int32_t tid : prompt) {
-      if (tid == info_.image_token_id) {
-        VisionEmbedSpan span;
-        span.start = expanded.size();
-        span.len = kMockImageTokens;
-        span.embeds_f16.resize(kMockImageTokens * static_cast<size_t>(std::max(1, info_.n_embd)));
-        uint64_t h = images[img_i].hash;
-        if (h == 0) {
-          h = 14695981039346656037ULL;
-          for (uint8_t b : images[img_i].bytes) {
-            h ^= b;
-            h *= 1099511628211ULL;
-          }
-        }
-        for (size_t j = 0; j < span.embeds_f16.size(); ++j) {
-          h = mix64(h ^ static_cast<uint64_t>(j));
-          span.embeds_f16[j] = static_cast<uint16_t>(0x3800u | (h & 0x03FFu));
-        }
-        for (size_t k = 0; k < kMockImageTokens; ++k) expanded.push_back(info_.image_token_id);
-        out_spans.push_back(std::move(span));
-        ++img_i;
-      } else {
-        expanded.push_back(tid);
-      }
-    }
-    prompt = std::move(expanded);
-    return true;
-  }
-
   void prefill(std::vector<PrefillItem>& items) override {
     const auto t0 = std::chrono::steady_clock::now();
     size_t n = 0;
@@ -243,6 +180,7 @@ class MockBackend final : public Backend {
   void decode_wait(int lane) override {
     auto& th = lanes_.at(static_cast<size_t>(lane));
     if (th.joinable()) th.join();
+    if (c_.decode_wait_hook) c_.decode_wait_hook(lane);
   }
   ~MockBackend() override {
     for (auto& th : lanes_)
@@ -430,6 +368,10 @@ class MockBackend final : public Backend {
 
   bool sleep() override {
     sleeping_.store(true, std::memory_order_release);
+    if (c_.clear_snapshots_on_sleep) {
+      snaps_.clear();
+      next_snap_ = 1;
+    }
     return true;
   }
   bool wake() override {
@@ -473,37 +415,79 @@ class MockBackend final : public Backend {
     }
     return false;
   }
-  bool compute_embedding(const std::vector<int32_t>& tokens,
-                         std::vector<float>& out_vec,
-                         std::string& err) override {
-    out_vec.clear();
-    if (tokens.empty()) {
-      err = "embedding input must not be empty";
-      return false;
+  bool embed(const std::vector<int32_t>& tokens, std::vector<float>& out) override {
+    if (tokens.empty()) return false;
+    if (static_cast<int>(tokens.size()) > c_.max_context) {
+      fail_request(-1, "mock: embed input of {} tokens exceeds context ({})", tokens.size(), c_.max_context);
     }
     for (size_t i = 0; i < tokens.size(); ++i) {
       if (tokens[i] < 0 || tokens[i] >= c_.n_vocab) {
-        err = std::format("mock: embedding token {} at index {} outside vocabulary ({})",
-                          tokens[i], i, c_.n_vocab);
+        fail_request(-1, "mock: embed token {} at index {} outside vocabulary ({})", tokens[i], i, c_.n_vocab);
+      }
+    }
+    constexpr size_t kMockEmbedDim = 64;
+    uint64_t h = mix64(c_.salt ^ 0x9E3779B97F4A7C15ULL ^ static_cast<uint64_t>(tokens.size()));
+    for (size_t i = 0; i < tokens.size(); ++i) {
+      h = mix64(h ^ (static_cast<uint64_t>(static_cast<uint32_t>(tokens[i])) * 0xBF58476D1CE4E5B9ULL + i));
+    }
+    out.resize(kMockEmbedDim);
+    double n2 = 0.0;
+    for (size_t d = 0; d < kMockEmbedDim; ++d) {
+      const uint64_t v = mix64(h + static_cast<uint64_t>(d) * 0x94D049BB133111EBULL);
+      const float x = static_cast<float>(static_cast<int32_t>(v >> 40) - (1 << 23)) / static_cast<float>(1 << 23);
+      out[d] = x;
+      n2 += static_cast<double>(x) * static_cast<double>(x);
+    }
+    const float inv = (n2 > 0.0) ? static_cast<float>(1.0 / std::sqrt(n2)) : 1.0f;
+    for (float& x : out) x *= inv;
+    return true;
+  }
+
+  bool load_lora_adapter(const std::string& path, float scale, std::string& err) override {
+    if (c_.lora_load_hook && !c_.lora_load_hook(path, scale, err)) return false;
+    if (path.empty() || !std::isfinite(scale) || scale < -16.0f || scale > 16.0f) {
+      err = "invalid LoRA path or scale";
+      return false;
+    }
+    std::lock_guard lk(lora_mu_);
+    // Derive adapter name from filename stem.
+    size_t slash = path.find_last_of("/\\");
+    std::string base = (slash == std::string::npos) ? path : path.substr(slash + 1);
+    const size_t dot = base.rfind('.');
+    if (dot != std::string::npos && dot > 0) base.resize(dot);
+    if (base.empty()) base = std::format("lora_{}", lora_adapters_.size());
+    for (const auto& ad : lora_adapters_) {
+      if (ad.name == base || (!ad.path.empty() && ad.path == path)) {
+        err = std::format("LoRA adapter '{}' is already loaded", base);
         return false;
       }
     }
-    const int dim = info_.n_embd;
-    out_vec.assign(static_cast<size_t>(dim), 0.0f);
-    uint64_t h = mix64(c_.salt ^ 0x454d4245443031ULL ^ static_cast<uint64_t>(tokens.size()));
-    for (size_t i = 0; i < tokens.size(); ++i) {
-      h = mix64(h ^ (static_cast<uint64_t>(static_cast<uint32_t>(tokens[i])) * 0x9e3779b97f4a7c15ULL + i));
-    }
-    double norm2 = 0.0;
-    for (int d = 0; d < dim; ++d) {
-      const uint64_t v = mix64(h + static_cast<uint64_t>(d) * 0x517cc1b727220a95ULL);
-      const float x = static_cast<float>(static_cast<double>(v >> 40) * (2.0 / 16777216.0) - 1.0);
-      out_vec[static_cast<size_t>(d)] = x;
-      norm2 += static_cast<double>(x) * static_cast<double>(x);
-    }
-    const double inv_norm = norm2 > 0.0 ? (1.0 / std::sqrt(norm2)) : 0.0;
-    for (float& x : out_vec) x = static_cast<float>(static_cast<double>(x) * inv_norm);
+    lora_adapters_.push_back(LoraAdapterState{base, path, scale, 16.0f, 1});
     return true;
+  }
+  bool unload_lora_adapter(const std::string& name_or_idx, std::string& err) override {
+    if (c_.lora_unload_hook && !c_.lora_unload_hook(name_or_idx, err)) return false;
+    std::lock_guard lk(lora_mu_);
+    if (lora_adapters_.empty()) {
+      err = "not_found";
+      return false;
+    }
+    char* end = nullptr;
+    const long idx = std::strtol(name_or_idx.c_str(), &end, 10);
+    if (end && end != name_or_idx.c_str() && *end == '\0' && idx >= 0 &&
+        static_cast<size_t>(idx) < lora_adapters_.size()) {
+      lora_adapters_.erase(lora_adapters_.begin() + idx);
+      return true;
+    }
+    for (size_t i = 0; i < lora_adapters_.size(); ++i) {
+      if (lora_adapters_[i].name == name_or_idx ||
+          (!lora_adapters_[i].path.empty() && lora_adapters_[i].path == name_or_idx)) {
+        lora_adapters_.erase(lora_adapters_.begin() + static_cast<std::ptrdiff_t>(i));
+        return true;
+      }
+    }
+    err = "not_found";
+    return false;
   }
 
   BackendStats stats() const override {
@@ -533,7 +517,6 @@ class MockBackend final : public Backend {
     for (auto& it : items) {
       it.error_status = 0;
       it.error_msg.clear();
-      it.out_logprobs.clear();
       Slot& s = at(it.slot);
       bool pushed_root = false;
       try {
@@ -546,17 +529,11 @@ class MockBackend final : public Backend {
         logits(s, z);
         spec::Dist p;
         int32_t tok = -1;
-        TokenLogprob lp;
         try {
-          std::vector<float> eff_z = z;
-          spec::apply_mask_and_penalties(eff_z, *it.cfg, after);
-          p = spec::truncate_softmax(eff_z, *it.cfg);
+          p = spec::make_dist(z.data(), static_cast<int32_t>(z.size()), *it.cfg, after);
           spec::PhiloxDecider dec(it.seed);
           const int32_t pos = static_cast<int32_t>(s.ctx.size());  // position of the token being drawn
           tok = p.tok[static_cast<size_t>(dec.pick(p, pos, 0, 0, spec::Draw::Plain))];
-          if (c_.logprobs && it.top_logprobs >= 0) {
-            lp = compute_sampling_logprob(eff_z, it.cfg->temperature, tok, it.top_logprobs);
-          }
         } catch (const RequestError&) {
           throw;
         } catch (const std::bad_alloc&) {
@@ -566,8 +543,9 @@ class MockBackend final : public Backend {
         }
         s.generated++;
         it.out.assign(1, tok);
-        if (c_.logprobs && it.top_logprobs >= 0) {
-          it.out_logprobs.assign(1, std::move(lp));
+        it.logprobs.clear();
+        if (it.want_top_logprobs >= 0) {
+          it.logprobs.push_back(compute_token_logprob(z.data(), z.size(), tok, it.want_top_logprobs));
         }
         it.flags = 0;
         *it.st = after.committed();
@@ -576,19 +554,16 @@ class MockBackend final : public Backend {
         it.error_status = re.http_status;
         it.error_msg = re.what();
         it.out.clear();
-        it.out_logprobs.clear();
       } catch (const RequestError& re) {
         if (pushed_root) s.ctx.pop_back();
         it.error_status = re.http_status;
         it.error_msg = re.what();
         it.out.clear();
-        it.out_logprobs.clear();
       } catch (const std::bad_alloc& ba) {
         if (pushed_root) s.ctx.pop_back();
         it.error_status = 503;
         it.error_msg = ba.what();
         it.out.clear();
-        it.out_logprobs.clear();
       }
     }
     if (c_.drafter) {
@@ -717,6 +692,9 @@ class MockBackend final : public Backend {
     for (int k = 0; k < 24; ++k) {  // a few likely tokens (ordinary text range), one clearly ahead
       const int32_t t = static_cast<int32_t>(mix64(h + static_cast<uint64_t>(k)) % static_cast<uint64_t>(std::min(c_.n_vocab, 150000)));
       z[static_cast<size_t>(t)] += k == 0 ? 9.f : 6.f - 0.2f * static_cast<float>(k);
+    }
+    for (int32_t b : c_.avoid_tokens) {
+      if (b >= 0 && b < c_.n_vocab) z[static_cast<size_t>(b)] -= 30.f;
     }
     for (int32_t e : c_.eos) z[static_cast<size_t>(e)] = c_.eos_after >= 0 && s.generated >= c_.eos_after ? 40.f : -4.f;
   }

@@ -1,7 +1,7 @@
 #pragma once
 // Runtime KV-cache element precision mode.
-// Default initial mode comes from the CMake build variant (VX_KV_MODE = f16 | k32 | f32 | i8 | q4 | k16v8 | k8v4),
-// while --kv f16|k32|f32|i8|q4|k16v8|k8v4, VX_KV_DTYPE, or --mode exact can switch KV precision at runtime
+// Default initial mode comes from the CMake build variant (VX_KV_MODE = f16 | k32 | f32 | i8),
+// while --kv f16|k32|f32|i8, VX_KV_DTYPE, or --mode exact can switch KV precision at runtime
 // within a single binary without recompiling.
 #include <cstdint>
 #include <cstdlib>
@@ -16,9 +16,55 @@ enum class KvMode : uint8_t {
   F32 = 2,     // K fp32 (4 B) + V fp32 (4 B): 50,688 B/tok (Exact mode)
   Int8 = 3,    // K int8 (1 B) + V int8 (1 B) + fp16 scales per 64: opt-in kv_int8
   Q4 = 4,      // K/V NVFP4 (0.5 B/elem) + E4M3 scale per 16 + 256-pt Hadamard (+ optional TurboQuant 1-bit QJL on K)
+  Fp4 = Q4,    // Compatibility alias for Xceed-Dense (`KvMode::Fp4`)
   K16V8 = 5,   // Asymmetric: K fp16 (2 B, 0 K error) + V int8 (1 B + fp16 scale/64): 12.16 bpw (-24% VRAM vs F16, opt-in kv_k16v8)
   K8V4 = 6,    // Asymmetric: K int8 (1 B + fp16 scale/64) + V NVFP4 (0.5 B + E4M3 scale/16): 6.38 bpw (-60% VRAM vs F16, opt-in kv_k8v4)
 };
+
+// Four-state host-RAM KV offloading / overflow policy (--kv-ram / VX_KV_RAM).
+// CLI --kv-ram=0 (ForceOff) overrides VX_KV_RAM=1; CLI --kv-ram / --kv-ram=1 (ForceOn) overrides VX_KV_RAM=0;
+// CLI --kv-ram=auto (Auto) overrides VX_KV_RAM=0/1 so engines do not re-read VX_KV_RAM.
+enum class KvRamPolicy : uint8_t {
+  Unset = 0,     // Neither CLI nor caller pinned policy; engine consults VX_KV_RAM (default Auto)
+  Auto = 1,      // Automatic spill/overflow when VRAM is tight (explicit --kv-ram=auto or default)
+  ForceOn = 2,   // Explicitly requested RAM KV placement / overflow
+  ForceOff = 3,  // Explicitly disabled RAM KV placement / overflow (strict VRAM-only)
+};
+
+inline std::optional<KvRamPolicy> try_parse_kv_ram_policy(std::string_view raw) {
+  size_t b = 0, e = raw.size();
+  while (b < e && (raw[b] == ' ' || raw[b] == '\t' || raw[b] == '\r' || raw[b] == '\n')) ++b;
+  while (e > b && (raw[e - 1] == ' ' || raw[e - 1] == '\t' || raw[e - 1] == '\r' || raw[e - 1] == '\n')) --e;
+  const std::string_view sv = raw.substr(b, e - b);
+  auto eq_ci = [](std::string_view a, std::string_view lit) {
+    if (a.size() != lit.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+      char c = a[i];
+      if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+      if (c != lit[i]) return false;
+    }
+    return true;
+  };
+  if (sv.empty() || eq_ci(sv, "auto")) return KvRamPolicy::Auto;
+  if (sv == "1" || sv == "2" || eq_ci(sv, "true") || eq_ci(sv, "on") || eq_ci(sv, "yes") || eq_ci(sv, "force")) {
+    return KvRamPolicy::ForceOn;
+  }
+  if (sv == "0" || eq_ci(sv, "false") || eq_ci(sv, "off") || eq_ci(sv, "no")) {
+    return KvRamPolicy::ForceOff;
+  }
+  return std::nullopt;
+}
+
+// Single-source runtime resolver used by Qwen, Mistral 5, and Gemma 4 engines (avoids std::atoi("auto") == 0 bugs
+// and ensures an explicit CLI --kv-ram=auto / 0 / 1 is never overridden by VX_KV_RAM).
+inline KvRamPolicy resolve_effective_kv_ram_policy(KvRamPolicy cfg_policy, bool legacy_kv_ram_flag = false) {
+  if (cfg_policy != KvRamPolicy::Unset) return cfg_policy;
+  if (legacy_kv_ram_flag) return KvRamPolicy::ForceOn;
+  const char* e = std::getenv("VX_KV_RAM");
+  if (!e || !*e) return KvRamPolicy::Auto;
+  if (const auto parsed = try_parse_kv_ram_policy(e)) return *parsed;
+  return KvRamPolicy::Auto;
+}
 
 inline constexpr KvMode kDefaultKvMode =
 #if defined(VX_KV_Q4)
@@ -217,7 +263,8 @@ inline std::optional<KvMode> parse_kv_mode(std::string_view raw) {
 }
 
 inline constexpr bool kv_mode_supported_for_mistral5(KvMode m) {
-  return m == KvMode::F16 || m == KvMode::F32 || m == KvMode::Int8 || m == KvMode::K16V8;
+  return m == KvMode::F16 || m == KvMode::F32 || m == KvMode::Int8 || m == KvMode::Q4 ||
+         m == KvMode::K16V8 || m == KvMode::K8V4 || m == KvMode::K32V16;
 }
 
 inline constexpr bool kv_mode_supported_for_ds41(KvMode m) {

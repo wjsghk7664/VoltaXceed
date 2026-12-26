@@ -107,26 +107,21 @@ struct RefModel::Impl {
   int max_ctx;
   float eps;
   int H = 0, HC = 0, HCH = 0;          // hidden, streams, streams x hidden
-  int64_t active_vocab = 0;            // effective vocabulary <= min(output.rows, tok_embd.rows, hp.n_vocab)
   std::vector<float> inv_freq;         // rotary, 32 entries
   int rot = 0;
 
   // ---- weights --------------------------------------------------------------------------------
   Mat mat(const std::string& name) const {
-    const auto* tw = mf.tensor(name + ".weight");
-    const auto* tb = mf.tensor(name);
-    if (tw && tb) fail("ref: duplicate tensor aliases '{}' and '{}.weight'", name, name);
-    const auto* t = tw ? tw : tb;
+    const auto* t = mf.tensor(name);
+    if (!t) t = mf.tensor(name + ".weight");
     if (!t) fail("ref: missing tensor {}", name);
-    if (t->shape.empty() || t->shape[0] == 0) fail("ref: tensor {} has empty shape", t->name);
     Mat m;
     m.data = mf.tensor_data(*t);
     m.type = t->type;
     m.ne0 = static_cast<int64_t>(t->shape.at(0));
     m.rows = static_cast<int64_t>(t->n_elems) / m.ne0;
     const auto rb = ggml_tensor_bytes(t->type, static_cast<uint64_t>(m.ne0));
-    if (!rb || *rb == 0 || static_cast<uint64_t>(m.rows) > t->nbytes / *rb)
-      fail("ref: {} rows are not whole blocks or exceed tensor bytes", name);
+    if (!rb) fail("ref: {} rows are not whole blocks", name);
     m.row_bytes = *rb;
     if (quant::dequant_l4_supported(m.type)) {
       if (m.ne0 != 2560 || (m.rows % 4) != 0 || (t->shape.size() >= 2 && (t->shape[1] % 4) != 0))
@@ -139,23 +134,6 @@ struct RefModel::Impl {
     if (!t) t = mf.tensor(name + ".weight");
     if (!t) return Mat{};
     return mat(name);
-  }
-  Mat mat_opt_exact_2d(const std::string& name, int64_t expected_cols, int64_t expected_rows) const {
-    const auto* t = mf.tensor(name);
-    if (!t) t = mf.tensor(name + ".weight");
-    if (!t) return Mat{};
-    if (t->shape.size() != 2 ||
-        static_cast<int64_t>(t->shape[0]) != expected_cols ||
-        static_cast<int64_t>(t->shape[1]) != expected_rows)
-      fail("ref: merged tensor {} has shape rank={} ({}x{}), expected 2D {}x{}", name, t->shape.size(),
-           t->shape.empty() ? 0ull : t->shape[0], t->shape.size() > 1 ? t->shape[1] : 0ull,
-           expected_cols, expected_rows);
-    const Mat m = mat(name);
-    if (m.ne0 != expected_cols || m.rows != expected_rows ||
-        static_cast<uint64_t>(m.rows) > t->nbytes / std::max<uint64_t>(1, m.row_bytes))
-      fail("ref: merged tensor {} byte span ({} x {} B) exceeds tensor bytes ({})",
-           name, m.rows, m.row_bytes, t->nbytes);
-    return m;
   }
   static Mat slice_rows(const Mat& m, int64_t row0, int64_t nrows, const std::string& name) {
     if (quant::dequant_l4_supported(m.type))
@@ -282,20 +260,16 @@ struct RefModel::Impl {
   }
 
   Mat mat_in(const gguf::ModelFiles& f, const std::string& name) const {  // mat() on another model file
-    const auto* tw = f.tensor(name + ".weight");
-    const auto* tb = f.tensor(name);
-    if (tw && tb) fail("ref: duplicate tensor aliases '{}' and '{}.weight' in the --hc-from file", name, name);
-    const auto* t = tw ? tw : tb;
+    const auto* t = f.tensor(name);
+    if (!t) t = f.tensor(name + ".weight");
     if (!t) fail("ref: missing tensor {} in the --hc-from file", name);
-    if (t->shape.empty() || t->shape[0] == 0) fail("ref: tensor {} has empty shape in the --hc-from file", t->name);
     Mat m;
     m.data = f.tensor_data(*t);
     m.type = t->type;
     m.ne0 = static_cast<int64_t>(t->shape.at(0));
     m.rows = static_cast<int64_t>(t->n_elems) / m.ne0;
     const auto rb = ggml_tensor_bytes(t->type, static_cast<uint64_t>(m.ne0));
-    if (!rb || *rb == 0 || static_cast<uint64_t>(m.rows) > t->nbytes / *rb)
-      fail("ref: {} rows are not whole blocks or exceed tensor bytes", name);
+    if (!rb) fail("ref: {} rows are not whole blocks", name);
     m.row_bytes = *rb;
     if (quant::dequant_l4_supported(m.type)) {
       if (m.ne0 != 2560 || (m.rows % 4) != 0 || (t->shape.size() >= 2 && (t->shape[1] % 4) != 0))
@@ -389,20 +363,11 @@ struct RefModel::Impl {
       w.up = hc_mat(p + "_up");
       w.has_inject = inject;
       if (inject) {
-        const Mat merged = mat_opt_exact_2d(p + "_down_inject", HCH, static_cast<int64_t>(hp.hc_low_rank + HC));
+        const Mat merged = mat_opt(p + "_down_inject");
         if (merged.data) {
-          Mat m = merged;
-          if (hc_mf) {
-            const auto* ht = hc_mf->tensor(p + "_down_inject");
-            if (!ht) ht = hc_mf->tensor(p + "_down_inject.weight");
-            if (!ht || ht->shape.size() != 2 ||
-                static_cast<int64_t>(ht->shape[0]) != HCH ||
-                static_cast<int64_t>(ht->shape[1]) != static_cast<int64_t>(hp.hc_low_rank + HC))
-              fail("ref: --hc-from {}_down_inject must have 2D shape {}x{}", p, HCH, hp.hc_low_rank + HC);
-            m = hc_mat(p + "_down_inject");
-            if (static_cast<uint64_t>(m.rows) > ht->nbytes / std::max<uint64_t>(1, m.row_bytes))
-              fail("ref: --hc-from {}_down_inject byte span exceeds tensor bytes ({})", p, ht->nbytes);
-          }
+          const Mat m = hc_mf ? hc_mat(p + "_down_inject") : merged;
+          if (m.rows != hp.hc_low_rank + HC)
+            fail("ref: {}_down_inject rows {} != hc_low_rank ({}) + hc ({})", p, m.rows, hp.hc_low_rank, HC);
           w.down = slice_rows(m, 0, hp.hc_low_rank, p + "_down_inject");
           w.inject = slice_rows(m, hp.hc_low_rank, HC, p + "_down_inject");
         } else {
@@ -429,7 +394,7 @@ struct RefModel::Impl {
       L.down_sh = mat(blk(l, "ffn_down_shexp"));
       L.sh_gate = vec(blk(l, "ffn_gate_inp_shexp"));
       if (L.kind == model::LayerKind::GDN) {
-        const Mat qkv_gate = mat_opt_exact_2d(blk(l, "attn_qkv_gate"), H, conv_dim + static_cast<int64_t>(v_heads) * vd);
+        const Mat qkv_gate = mat_opt(blk(l, "attn_qkv_gate"));
         if (qkv_gate.data) {
           L.qkv = slice_rows(qkv_gate, 0, conv_dim, blk(l, "attn_qkv_gate"));
           L.z = slice_rows(qkv_gate, conv_dim, static_cast<int64_t>(v_heads) * vd, blk(l, "attn_qkv_gate"));
@@ -437,7 +402,7 @@ struct RefModel::Impl {
           L.qkv = mat(blk(l, "attn_qkv"));
           L.z = mat(blk(l, "attn_gate"));
         }
-        const Mat ba = mat_opt_exact_2d(blk(l, "ssm_beta_alpha"), H, static_cast<int64_t>(v_heads) * 2);
+        const Mat ba = mat_opt(blk(l, "ssm_beta_alpha"));
         if (ba.data) {
           L.beta = slice_rows(ba, 0, v_heads, blk(l, "ssm_beta_alpha"));
           L.alpha = slice_rows(ba, v_heads, v_heads, blk(l, "ssm_beta_alpha"));
@@ -466,15 +431,6 @@ struct RefModel::Impl {
     hc_out = hc("output_hc", false);
     tok_embd = mat("token_embd");
     output = mat("output");
-    if (tok_embd.ne0 != H || tok_embd.rows <= 0)
-      fail("ref: token_embd shape [{}x{}] mismatches hidden size {}", tok_embd.ne0, tok_embd.rows, H);
-    if (output.ne0 != H || output.rows <= 0)
-      fail("ref: output shape [{}x{}] mismatches hidden size {}", output.ne0, output.rows, H);
-    {
-      const int64_t tok_v = hp.effective_vocab() > 0 ? static_cast<int64_t>(hp.effective_vocab()) : output.rows;
-      active_vocab = std::min({output.rows, tok_embd.rows, tok_v});
-      if (active_vocab <= 0) fail("ref: invalid active vocabulary size {}", active_vocab);
-    }
 
     if (!hp.ple_layers.empty()) {
       ple_layer = hp.ple_layers[0];  // GGUF stores the 0-based layer (HF's ple_layer_ids are 1-based)
@@ -984,8 +940,8 @@ struct RefModel::Impl {
   }
 
   void forward(int32_t token, int pos, std::vector<double>& norms, std::vector<std::vector<int>>& experts) {
-    if (token < 0 || static_cast<int64_t>(token) >= active_vocab)
-      fail("ref: token id {} out of range [0, {})", token, active_vocab);
+    if (token < 0 || static_cast<int64_t>(token) >= tok_embd.rows)
+      fail("ref: token id {} out of range [0, {})", token, tok_embd.rows);
     history.push_back(token);
     std::vector<float> x(H);
     quant::dequant_row(tok_embd.type, tok_embd.data + static_cast<uint64_t>(token) * tok_embd.row_bytes, x.data(), H);
@@ -1033,8 +989,8 @@ struct RefModel::Impl {
     }
     std::vector<float> none;
     hc_mix(hc_out, hyper, mixed, none);
-    logits.assign(static_cast<size_t>(active_vocab), 0.f);
-    matvec(output, mixed.data(), logits.data(), 0, active_vocab);
+    logits.assign(output.rows, 0.f);
+    matvec(output, mixed.data(), logits.data());
   }
 
   // ==== teacher forcing in chunks (step_chunk) ====================================================================
@@ -1355,8 +1311,8 @@ struct RefModel::Impl {
   void forward_chunk(const int32_t* tok, int N, int pos0) {
     std::vector<float> hyper(static_cast<size_t>(N) * HCH), x(H);
     for (int t = 0; t < N; ++t) {
-      if (tok[t] < 0 || static_cast<int64_t>(tok[t]) >= active_vocab)
-        fail("ref: token id {} out of range [0, {})", tok[t], active_vocab);
+      if (tok[t] < 0 || static_cast<int64_t>(tok[t]) >= tok_embd.rows)
+        fail("ref: token id {} out of range [0, {})", tok[t], tok_embd.rows);
       quant::dequant_row(tok_embd.type, tok_embd.data + static_cast<uint64_t>(tok[t]) * tok_embd.row_bytes, x.data(), H);
       for (int s = 0; s < HC; ++s) std::memcpy(&hyper[static_cast<size_t>(t) * HCH + s * H], x.data(), sizeof(float) * H);
     }
@@ -1392,8 +1348,8 @@ struct RefModel::Impl {
       for (int t = 0; t < N; ++t) perturb(&hyper[static_cast<size_t>(t) * HCH], pos0 + t, l);  // off by default
     }
     hc_mix_batch(hc_out, hyper, N, mixed, none);
-    chunk_logits.assign(static_cast<size_t>(N) * static_cast<size_t>(active_vocab), 0.f);
-    matvec_batch(output, mixed.data(), H, N, chunk_logits.data(), active_vocab, 0, active_vocab);
+    chunk_logits.assign(static_cast<size_t>(N) * output.rows, 0.f);
+    matvec_batch(output, mixed.data(), H, N, chunk_logits.data(), output.rows, 0, output.rows);
   }
 };
 

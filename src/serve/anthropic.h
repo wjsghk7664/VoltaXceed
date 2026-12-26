@@ -1,6 +1,6 @@
 #pragma once
 // Anthropic Messages API-compatible HTTP endpoints implemented as a translation layer over serve::Api:
-//   POST /v1/messages              : Anthropic messages / system / tools / tool_choice / thinking -> OpenAI
+//   POST /v1/messages              : Anthropic messages / system / tools / tool_choice / thinking / image -> OpenAI
 //                                    chat body; replies as Anthropic JSON message or typed SSE events
 //                                    (message_start, content_block_start/delta/stop, message_delta, message_stop).
 //   POST /v1/messages/count_tokens : Exact rendered prompt token count -> {"input_tokens": N}.

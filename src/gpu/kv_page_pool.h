@@ -592,4 +592,43 @@ struct KvPagePool {
   }
 };
 
+struct AutoRamKvRebalance {
+  int64_t usable_pages = 0;
+  int64_t total_pages = 0;
+  bool upfront_single = false;
+};
+
+// Rebalance VRAM KV page count after the actual mapped pinned RAM page count is known.
+// Guarantees VRAM capping (both single-slot auto RAM-KV and multi-request --kv-ram ForceOn) never shrinks
+// usable_pages + actual_ram_pages below required_total_pages (e.g. tight host RAM budget, pooled cap,
+// can_map == 0, or cudaHostAllocMapped failure).
+inline AutoRamKvRebalance rebalance_ram_kv_pool(int64_t required_total_pages, int64_t usable_pages,
+                                                int64_t total_pages, bool upfront_single,
+                                                bool capped_vram, bool single_slot,
+                                                int64_t actual_ram_pages) noexcept {
+  AutoRamKvRebalance out{usable_pages, total_pages, upfront_single};
+  if (!capped_vram) return out;
+  const int64_t got_ram = std::max<int64_t>(0, actual_ram_pages);
+  if (out.usable_pages + got_ram < required_total_pages) {
+    out.usable_pages = std::max<int64_t>(out.usable_pages, required_total_pages - got_ram);
+  }
+  if (single_slot && got_ram == 0) {
+    out.total_pages = out.usable_pages;
+    out.upfront_single = true;
+  } else {
+    out.total_pages = out.usable_pages + 1;
+    out.upfront_single = false;
+  }
+  return out;
+}
+
+// Single-request convenience wrapper (preserved for existing callers and tests).
+inline AutoRamKvRebalance rebalance_auto_ram_kv(int64_t max_pages, int64_t usable_pages,
+                                                int64_t total_pages, bool upfront_single,
+                                                bool auto_capped_single_vram,
+                                                int64_t actual_ram_pages) noexcept {
+  return rebalance_ram_kv_pool(max_pages, usable_pages, total_pages, upfront_single,
+                               auto_capped_single_vram, true, actual_ram_pages);
+}
+
 }  // namespace vx::gpu

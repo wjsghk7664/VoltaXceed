@@ -182,7 +182,15 @@ struct Pools {
   int n_gdn = 36, n_qsa = 12;
   int window_blocks = 0;        // > 0: only score the last window_blocks indexer blocks (MTP prefill window)
   KvMode kv_mode = kDefaultKvMode;
-  uint8_t bt_collapsed_2d = 0;  // Wave 2 (Pillar 5D): 0 = 3D [max_req][n_qsa][max_pages], 1 = 2D [max_req][max_pages] (+0B padding)
+  uint8_t bt_collapsed_2d = 0;  // Wave 2 (Pillar 5D): 0 = 3D [max_req][n_qsa][max_pages], 1 = 2D [max_req][max_pages]
+  // Multimodal 3D interleaved M-RoPE (Qwen4 / Qwen3-VL): zero-overhead when mrope_pos == nullptr and slot_rope_delta[req] == 0.
+  const int32_t* slot_rope_delta = nullptr;  // [max_slots] per-request decode RoPE offset
+  const int32_t* mrope_pos = nullptr;        // optional [3 * mrope_len] (T, H, W) during multimodal prefill
+  int32_t mrope_req = -1;                    // request slot owning mrope_pos (-1 = inactive)
+  int32_t mrope_base = 0;                    // first KV position covered by mrope_pos
+  int32_t mrope_len = 0;                     // number of KV positions covered by mrope_pos
+  int32_t mrope_prev_delta = 0;              // RoPE delta for positions < mrope_base (multi-turn boundary)
+  int32_t mrope_sec[3] = {11, 11, 10};       // Qwen4 interleaved M-RoPE sections [T, H, W]
 
   __host__ __device__ __forceinline__ int64_t vram_pages_stride() const {
     return n_vram_pages > 0 ? n_vram_pages : n_pages_total;
@@ -277,11 +285,22 @@ __device__ __forceinline__ int group_of(const exec::RowGroup* g, int n, int r) {
 // (avoids 32-sector uncoalesced warp stores); rows above kEmbedSmem keep the loop.
 inline constexpr int kEmbedSmem = 4096;
 [[maybe_unused]] static __global__ void embed_kernel(const WindowHeader* hdr, int type, const uint8_t* raw, int64_t raw_stride, Dims d, float* hyper,
-                                                     int32_t* d_pruned = nullptr) {
+                                                     int32_t* d_pruned = nullptr,
+                                                     const float* vis_emb = nullptr, const int32_t* vis_idx = nullptr) {
   __shared__ float ys[kEmbedSmem];
   const int r = blockIdx.x;
   if (d_pruned && threadIdx.x == 0) d_pruned[r] = 0;
   if (r >= hdr->n_rows) return;
+  if (vis_emb && vis_idx) {
+    const int vi = vis_idx[r];
+    if (vi >= 0) {
+      const float* src = vis_emb + static_cast<int64_t>(vi) * d.H;
+      float* out = hyper + static_cast<int64_t>(r) * d.HCH;
+      for (int s = 0; s < d.HC; ++s)
+        for (int i = threadIdx.x; i < d.H; i += blockDim.x) out[s * d.H + i] = src[i];
+      return;
+    }
+  }
   if (d.H <= kEmbedSmem) {
     for (int g = threadIdx.x; g < d.H / 32; g += blockDim.x) {
       float y[32];
@@ -551,6 +570,7 @@ inline constexpr int kEmbedSmem = 4096;
 }
 
 // Fused 1-warp COL_W=8 gdn_step + deterministic last-CTA single-warp gdn_out_norm (0 extra launches, L2-hot ob).
+// Saturates 82..108 SMs on low-v_heads TP-2/TP-4 decode (e.g. Qwen4 TP-4 v_heads=8 -> 128 CTAs at R=1).
 [[maybe_unused]] static __global__ void __launch_bounds__(32, 8) gdn_step_w8_norm_kernel(
     const WindowHeader* hdr, const Row* rows, const RequestSlot* slots, Pools p, int gl,
     const float* conv_out, const float* a_in, const float* b_in, const float* A, const float* dt_bias,
@@ -597,7 +617,7 @@ inline constexpr int kEmbedSmem = 4096;
   const float o3 = __shfl_sync(0xffffffffu, o, lc + 24);
   const int64_t o_base = (static_cast<int64_t>(r) * d.v_heads + head) * 128;
   if (rg == 0) o_out[o_base + col] = o0 + o1 + o2 + o3;
-  // Volta ITS: flush every rg==0 writer lane to L2/global FIRST, then warp-sync before lane 0 signals norm_cnt.
+  // Flush every rg==0 writer lane to L2/global FIRST, then warp-sync before lane 0 signals norm_cnt.
   __threadfence();
   __syncwarp();
   int is_last = 0;
@@ -642,7 +662,7 @@ inline int gdn_step_mode(int v_heads, int vd, int z_dim) {
     return (e && *e) ? std::atoi(e) : -1;
   }();
   if (env >= 0) return env;
-  // Auto-select 1-warp COL_W=8 (128+ CTAs, 0 __syncthreads()) when 16-col grid still under-fills V100 80 SMs
+  // Auto-select 1-warp COL_W=8 (128+ CTAs, 0 __syncthreads()) when 16-col grid under-fills SMs
   // (e.g. Qwen4 TP-4: 8*8 = 64 < 80 -> 8*16 = 128 CTAs!), and 2-warp COL_W=16 when 32-col grid under-fills 80 SMs.
   if (v_heads * (vd / 16) * z_dim < 80 && (vd % 8) == 0) return 1;
   return (v_heads * (vd / 32) * z_dim < 80) ? 2 : 0;
@@ -670,6 +690,19 @@ inline void launch_gdn_step(int R, const WindowHeader* hdr, const Row* rows, con
     gdn_step_kernel<<<dim3(d.v_heads, d.vd / 32, R), dim3(32, 4), 0, st>>>(
         hdr, rows, slots, p, gl, conv_out, a_in, b_in, A, dt_bias, d, o_out);
   }
+}
+
+// y = o * rsqrt(mean(o^2) + eps) * w * sigmoid(z), per value head
+[[maybe_unused]] static __global__ void __launch_bounds__(128) gdn_out_norm_kernel(const WindowHeader* hdr, const float* o, const float* z,
+                                                           const float* w, Dims d, float* y) {
+  __shared__ float sh[32];
+  const int head = blockIdx.x, r = blockIdx.y, j = threadIdx.x;
+  if (r >= hdr->n_rows) return;
+  const int64_t k = static_cast<int64_t>(r) * d.v_heads * d.vd + head * d.vd + j;
+  const float v = o[k];
+  const float ss = block_sum(v * v, sh);
+  const float rr = 1.f / sqrtf(ss / static_cast<float>(d.vd) + d.eps);
+  y[k] = v * rr * w[j] * sigmoid_f(z[k]);
 }
 
 // Fused gdn_step + gdn_out_norm (kd == 128, vd == 128): 1 CTA of 512 threads = 4 row-groups x 128 cols per (head, r).
@@ -734,7 +767,8 @@ inline void launch_gdn_step(int R, const WindowHeader* hdr, const Row* rows, con
   }
 }
 
-// 2-CTA / 4-CTA split GDN step + last-CTA fused out_norm scratch (16 rows x 64 heads max).
+// 4-CTA/head split GDN step + last-CTA fused out_norm (128 CTAs on Qwen4 / 192 on Flash-Next at R=1 -> full 108/126 SM
+// saturation across ALL R=1..16, 0-ULP deterministic (ss0+ss1)+(ss2+ss3) reduction, eliminates gdn_out_norm_kernel launch).
 static __device__ float g_gdn_ss[16 * 64 * 4];
 static __device__ unsigned g_gdn_cnt[16 * 64];
 
@@ -777,9 +811,9 @@ __device__ __forceinline__ void sst2(float2* p, float2 v) {
 #endif
 }
 
-// 128-bit float4 Zero-Atomic GDN step + fused out_norm (R >= 3, kd == 128, vd == 128):
+// Ampere v3 128-bit float4 Zero-Atomic GDN step + fused out_norm (R >= 3, kd == 128, vd == 128):
 // 1 CTA per (head, r) of 256 threads = 8 warps x 32 lanes (each lane owns 4 contiguous v-cols = 128-bit LDG/STG,
-// each warp owns 16 k-rows = 64 FP32 state regs). ZERO atomicAdd, ZERO __threadfence, ZERO ob_scratch HBM traffic.
+// each warp owns 16 k-rows = 64 FP32 state regs). ZERO atomicAdd, ZERO __threadfence, ZERO ob_scratch HBM traffic!
 [[maybe_unused]] static __global__ void __launch_bounds__(256, 2) gdn_step_norm_v4_kernel(
     const WindowHeader* hdr, const Row* rows, const RequestSlot* slots, Pools p, int gl,
     const float* __restrict__ conv_out, const float* __restrict__ a_in, const float* __restrict__ b_in,
@@ -879,7 +913,7 @@ __device__ __forceinline__ void sst2(float2* p, float2 v) {
   }
 }
 
-// 2-CTA/head 64-bit float2 split GDN step + fused out_norm (for R=1..2: 64-96 CTAs saturate V100 80 SMs with 2x wider
+// 2-CTA/head 64-bit float2 split GDN step + fused out_norm (for R=1..2: 64-128 CTAs saturate 108 SMs with 2x wider
 // coalesced float2 LDG/STG and 2x fewer global atomics vs 4-CTA scalar split).
 [[maybe_unused]] static __global__ void __launch_bounds__(256, 2) gdn_step_norm_split2_v2_kernel(
     const WindowHeader* hdr, const Row* rows, const RequestSlot* slots, Pools p, int gl,
@@ -968,11 +1002,9 @@ __device__ __forceinline__ void sst2(float2* p, float2 v) {
     float ss = fmaf(o.x, o.x, o.y * o.y);
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
-    if (lc == 0) g_gdn_ss[hkey * 4 + tile] = ss;
-    // Volta ITS: flush all 32 lanes' ob_scratch + g_gdn_ss stores globally BEFORE lane 0 signals g_gdn_cnt.
-    __threadfence();
-    __syncwarp();
     if (lc == 0) {
+      g_gdn_ss[hkey * 4 + tile] = ss;
+      __threadfence();
       s_last = (atomicAdd(&g_gdn_cnt[hkey], 1u) == 1u) ? 1 : 0;
     }
   }
@@ -1046,11 +1078,9 @@ __device__ __forceinline__ void sst2(float2* p, float2 v) {
     float ss = ov * ov;
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
-    if (lc == 0) g_gdn_ss[hkey * 4 + tile] = ss;
-    // Volta ITS: flush all 32 lanes' ob_scratch + g_gdn_ss stores globally BEFORE lane 0 signals g_gdn_cnt.
-    __threadfence();
-    __syncwarp();
     if (lc == 0) {
+      g_gdn_ss[hkey * 4 + tile] = ss;
+      __threadfence();
       s_last = (atomicAdd(&g_gdn_cnt[hkey], 1u) == 3u) ? 1 : 0;
     }
   }
@@ -1068,9 +1098,9 @@ __device__ __forceinline__ void sst2(float2* p, float2 v) {
 inline int gdn_fuse_norm_mode() {
   static const int mode = [] {
     const char* e = std::getenv("VX_GDN_FUSE_NORM");
-#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_VOLTA)
+#if defined(CX_ARCH_PACK_AMPERE)
     if (e && *e) return std::atoi(e);
-    return 1;  // 1 = 2-CTA split2_v2 (R<=2) / 1-CTA float4 v4 (R>=3), 2 = legacy 1-CTA 512T (R<=2), 3 = 4-CTA 0-ULP split, 0 = off
+    return 1;  // 1 = 4-CTA/head split fused norm (R=1..16), 2 = legacy 1-CTA 512T (R<=2), 0 = off
 #else
     return (e && *e) ? std::atoi(e) : 0;
 #endif
@@ -1115,7 +1145,7 @@ __device__ __forceinline__ void sst1_u32(uint32_t* p, uint32_t v) {
 }
 
 // Opt-in (--opt-in gdn-fp16): IEEE FP16 S1 decode GDN state with FULL FP32 recurrence math & 2x occupancy.
-// Halves HBM R+W traffic and halves state register pressure (64 -> 32 regs).
+// Halves HBM R+W traffic (33.55 MB -> 16.78 MB on R=8) and halves state register pressure (64 -> 32 regs).
 [[maybe_unused]] static __global__ void __launch_bounds__(256, 2) gdn_step_norm_v4_fp16_kernel(
     const WindowHeader* hdr, const Row* rows, const RequestSlot* slots, Pools p, int gl,
     const float* __restrict__ conv_out, const float* __restrict__ a_in, const float* __restrict__ b_in,
@@ -1310,11 +1340,9 @@ __device__ __forceinline__ void sst1_u32(uint32_t* p, uint32_t v) {
     float ss = fmaf(o.x, o.x, o.y * o.y);
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
-    if (lc == 0) g_gdn_ss[hkey * 4 + tile] = ss;
-    // Volta ITS: flush all 32 lanes' ob_scratch + g_gdn_ss stores globally BEFORE lane 0 signals g_gdn_cnt.
-    __threadfence();
-    __syncwarp();
     if (lc == 0) {
+      g_gdn_ss[hkey * 4 + tile] = ss;
+      __threadfence();
       s_last = (atomicAdd(&g_gdn_cnt[hkey], 1u) == 1u) ? 1 : 0;
     }
   }
@@ -1361,30 +1389,39 @@ inline bool try_launch_gdn_step_norm(
     int R, const WindowHeader* hdr, const Row* rows, const RequestSlot* slots, Pools p, int gl,
     const float* conv_out, const float* a_in, const float* b_in, const float* A, const float* dt_bias,
     const float* z, const float* ssm_norm, Dims d, float* y_out, cudaStream_t st,
-    float* ob_scratch = nullptr, bool batch_invariant = false, bool exact_order = false) {
+    float* ob_scratch = nullptr, bool batch_invariant = false, unsigned* norm_cnt = nullptr) {
   const int mode = gdn_fuse_norm_mode();
   if (mode <= 0 || d.kd != 128 || d.vd != 128) return false;
-  if (exact_order) return false;  // preserve 0-ULP bit-identical arithmetic order in Exact/Reproducible modes
-  if (p.gdn_state_f16 != nullptr && !batch_invariant && R >= 1 && d.v_heads > 0) {
-    if (R <= 2 && ob_scratch != nullptr && d.v_heads <= 64) {
+  if (p.gdn_state_f16 != nullptr && !batch_invariant && R >= 1 && R <= 16 && d.v_heads > 0 && d.v_heads <= 64) {
+    if (R >= 3) {
+      gdn_step_norm_v4_fp16_kernel<<<dim3(d.v_heads, R), dim3(32, 8), 0, st>>>(
+          hdr, rows, slots, p, gl, conv_out, a_in, b_in, A, dt_bias, z, ssm_norm, d, y_out);
+      return true;
+    }
+    if (ob_scratch != nullptr) {
       gdn_step_norm_split2_v2_fp16_kernel<<<dim3(d.v_heads, 2, R), dim3(32, 8), 0, st>>>(
           hdr, rows, slots, p, gl, conv_out, a_in, b_in, A, dt_bias, z, ssm_norm, d, ob_scratch, y_out);
       return true;
     }
-    gdn_step_norm_v4_fp16_kernel<<<dim3(d.v_heads, R), dim3(32, 8), 0, st>>>(
-        hdr, rows, slots, p, gl, conv_out, a_in, b_in, A, dt_bias, z, ssm_norm, d, y_out);
-    return true;
   }
-  if (mode == 1 && R >= 1 && d.v_heads > 0) {
-    if (!batch_invariant && R <= 2 && ob_scratch != nullptr && d.v_heads <= 64) {
+  if (mode == 1 && R >= 1 && R <= 16 && d.v_heads > 0 && d.v_heads <= 64) {
+    if (batch_invariant || R >= 3) {
+      // Zero-atomic 128-bit float4 1-CTA-per-head (100% batch-invariant across R=1..16; >= 96 CTAs for R >= 3!)
+      gdn_step_norm_v4_kernel<<<dim3(d.v_heads, R), dim3(32, 8), 0, st>>>(
+          hdr, rows, slots, p, gl, conv_out, a_in, b_in, A, dt_bias, z, ssm_norm, d, y_out);
+      return true;
+    }
+    // On TP-2/TP-4 where v_heads is sharded (e.g. 8 or 12), split2_v2 launches only 16..48 CTAs at R=1..2.
+    // Switch to 1-warp COL_W=8 fused norm (128..384 CTAs, 0 __syncthreads()) while keeping single-GPU (v_heads>=32) on split2_v2!
+    if (ob_scratch != nullptr && norm_cnt != nullptr && d.v_heads * 2 * R < 64 && gdn_step_norm_fuse_on()) {
+      launch_gdn_step_norm(R, hdr, rows, slots, p, gl, conv_out, a_in, b_in, A, dt_bias, z, ssm_norm, norm_cnt, d, ob_scratch, y_out, st);
+      return true;
+    }
+    if (ob_scratch != nullptr) {
       gdn_step_norm_split2_v2_kernel<<<dim3(d.v_heads, 2, R), dim3(32, 8), 0, st>>>(
           hdr, rows, slots, p, gl, conv_out, a_in, b_in, A, dt_bias, z, ssm_norm, d, ob_scratch, y_out);
       return true;
     }
-    // Zero-atomic 128-bit float4 1-CTA-per-head (100% batch-invariant across all R >= 1)
-    gdn_step_norm_v4_kernel<<<dim3(d.v_heads, R), dim3(32, 8), 0, st>>>(
-        hdr, rows, slots, p, gl, conv_out, a_in, b_in, A, dt_bias, z, ssm_norm, d, y_out);
-    return true;
   }
   if (mode == 3 && ob_scratch != nullptr && R >= 1 && R <= 16 && d.v_heads > 0 && d.v_heads <= 64) {
     gdn_step_norm_split_kernel<<<dim3(d.v_heads, 4, R), dim3(32, 4), 0, st>>>(
@@ -1395,19 +1432,6 @@ inline bool try_launch_gdn_step_norm(
   gdn_step_norm_fused_kernel<<<dim3(d.v_heads, R), dim3(128, 4), 0, st>>>(
       hdr, rows, slots, p, gl, conv_out, a_in, b_in, A, dt_bias, z, ssm_norm, d, y_out);
   return true;
-}
-
-// y = o * rsqrt(mean(o^2) + eps) * w * sigmoid(z), per value head
-[[maybe_unused]] static __global__ void __launch_bounds__(128) gdn_out_norm_kernel(const WindowHeader* hdr, const float* o, const float* z,
-                                                           const float* w, Dims d, float* y) {
-  __shared__ float sh[32];
-  const int head = blockIdx.x, r = blockIdx.y, j = threadIdx.x;
-  if (r >= hdr->n_rows) return;
-  const int64_t k = static_cast<int64_t>(r) * d.v_heads * d.vd + head * d.vd + j;
-  const float v = o[k];
-  const float ss = block_sum(v * v, sh);
-  const float rr = 1.f / sqrtf(ss / static_cast<float>(d.vd) + d.eps);
-  y[k] = v * rr * w[j] * sigmoid_f(z[k]);
 }
 
 // ---- QSA -----------------------------------------------------------------------------------------------------------
@@ -1438,6 +1462,58 @@ __device__ __forceinline__ void rope_smem(float* x, int rot, int pos, const floa
     x[i + half] = __fadd_rn(__fmul_rn(x2, c), __fmul_rn(x1, s));
   }
   __syncthreads();
+}
+// Qwen4 / Qwen3-VL 3D interleaved M-RoPE (section=[11,11,10]): falls through to standard 1D rope_smem
+// at `pos + slot_rope_delta[req]` when no multimodal prefill table is active (zero text-only overhead).
+__device__ __forceinline__ void rope_smem_mrope(float* x, int rot, int pos, int req,
+                                                const Pools& p, const float* inv_freq, int fast_fp32 = -1) {
+  if (p.mrope_pos != nullptr && req == p.mrope_req) {
+    int pt = 0, ph = 0, pw = 0;
+    const int rel = pos - p.mrope_base;
+    if (rel >= 0 && rel < p.mrope_len) {
+      pt = p.mrope_pos[rel * 3 + 0];
+      ph = p.mrope_pos[rel * 3 + 1];
+      pw = p.mrope_pos[rel * 3 + 2];
+    } else {
+      const int dp = pos + p.mrope_prev_delta;
+      pt = ph = pw = dp;
+    }
+    if (pt == ph && ph == pw) {
+      rope_smem(x, rot, pt, inv_freq, fast_fp32);
+      return;
+    }
+    const int half = rot / 2;
+    const int i = threadIdx.x;
+    float x1 = 0.f, x2 = 0.f, c = 0.f, s = 0.f;
+    if (i < half) {
+      int pi = pt;
+      if ((i % 3) == 1 && i < p.mrope_sec[1] * 3) pi = ph;
+      else if ((i % 3) == 2 && i < p.mrope_sec[2] * 3) pi = pw;
+#if VX_ARCH_SLOW_FP64
+      if (use_fast_fp32_math(fast_fp32)) {
+        const float af = __fmul_rn(static_cast<float>(pi), inv_freq[i]);
+        sincosf(af, &s, &c);
+      } else
+#endif
+      {
+        (void)fast_fp32;
+        const double a = static_cast<double>(pi) * static_cast<double>(inv_freq[i]);
+        double sd, cd;
+        sincos(a, &sd, &cd);
+        c = static_cast<float>(cd), s = static_cast<float>(sd);
+      }
+      x1 = x[i], x2 = x[i + half];
+    }
+    __syncthreads();
+    if (i < half) {
+      x[i] = __fsub_rn(__fmul_rn(x1, c), __fmul_rn(x2, s));
+      x[i + half] = __fadd_rn(__fmul_rn(x2, c), __fmul_rn(x1, s));
+    }
+    __syncthreads();
+    return;
+  }
+  const int rdelta = (p.slot_rope_delta != nullptr) ? p.slot_rope_delta[req] : 0;
+  rope_smem(x, rot, pos + rdelta, inv_freq, fast_fp32);
 }
 // RMSNorm of n (<= 256) values in smem with weights w (the GGUF weights include HF's 1 + w)
 __device__ __forceinline__ void rmsnorm_smem(float* x, int n, const float* w, float eps, float* sh) {
@@ -1472,7 +1548,7 @@ __global__ void __launch_bounds__(256) qsa_prep_kernel(const WindowHeader* hdr, 
     x[i] = qg[static_cast<int64_t>(r) * d.q_heads * d.hd * 2 + b * 2 * d.hd + i];
     __syncthreads();
     rmsnorm_smem(x, d.hd, q_norm, d.eps, sh);
-    rope_smem(x, d.rot, pos, inv_freq, fast_fp32);
+    rope_smem_mrope(x, d.rot, pos, row.req, p, inv_freq, fast_fp32);
     if constexpr (KvTypes<KM>::k_is_q4) {
       kvq4_hadamard256_inplace(x, i);
     }
@@ -1482,7 +1558,7 @@ __global__ void __launch_bounds__(256) qsa_prep_kernel(const WindowHeader* hdr, 
     x[i] = kin[static_cast<int64_t>(r) * d.kv_heads * d.hd + j * d.hd + i];
     __syncthreads();
     rmsnorm_smem(x, d.hd, k_norm, d.eps, sh);
-    rope_smem(x, d.rot, pos, inv_freq, fast_fp32);
+    rope_smem_mrope(x, d.rot, pos, row.req, p, inv_freq, fast_fp32);
     const int page_id = page_of(p.bt_row(rs.kv_table, ql, d.max_pages)[pos / d.page]);
     bool is_ram = false;
     const int64_t k = kv_index_tier(d, p, ql, page_id, pos % d.page, j, is_ram);
@@ -1511,7 +1587,7 @@ __global__ void __launch_bounds__(256) qsa_prep_kernel(const WindowHeader* hdr, 
     if (i < d.ix_dim) x[i] = iq_in[static_cast<int64_t>(r) * d.ix_heads * d.ix_dim + h * d.ix_dim + i];
     __syncthreads();
     rmsnorm_smem(x, d.ix_dim, iq_norm, d.eps, sh);
-    rope_smem(x, d.rot, pos, inv_freq, fast_fp32);
+    rope_smem_mrope(x, d.rot, pos, row.req, p, inv_freq, fast_fp32);
     if (i < d.ix_dim) iq_out[static_cast<int64_t>(r) * d.ix_heads * d.ix_dim + h * d.ix_dim + i] = x[i];
   } else {
     float* ring = p.raw_keys + (static_cast<int64_t>(rs.state) * p.n_qsa + ql) * 4 * d.ix_dim;
@@ -1527,7 +1603,7 @@ __global__ void __launch_bounds__(256) qsa_prep_kernel(const WindowHeader* hdr, 
     __syncthreads();
     rmsnorm_smem(x, d.ix_dim, ik_norm, d.eps, sh);
     const int start = pos - (d.ix_ratio - 1);
-    rope_smem(x, d.rot, start, inv_freq, fast_fp32);
+    rope_smem_mrope(x, d.rot, start, row.req, p, inv_freq, fast_fp32);
     const int blk = pos / d.ix_ratio;
     const int page_id = page_of(p.bt_row(rs.kv_table, ql, d.max_pages)[start / d.page]);
     const int per_page = d.page / d.ix_ratio;
@@ -3021,19 +3097,6 @@ inline constexpr int kCombineU = 16;
 }
 
 // ---- head ---------------------------------------------------------------------------------------------------------
-// Mask padded head rows (global id >= valid_vocab) to -INFINITY so argmax, top-k, and sampling never select them.
-[[maybe_unused]] static __global__ void mask_padded_logits_kernel(
-    const WindowHeader* hdr, float* logits, int nrows, int col_off, int valid_vocab) {
-  const int r = static_cast<int>(blockIdx.y);
-  if (r >= hdr->n_rows) return;
-  const int start_col = max(0, valid_vocab - col_off);
-  if (start_col >= nrows) return;
-  float* row = logits + static_cast<int64_t>(r) * nrows;
-  for (int c = start_col + static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x); c < nrows;
-       c += static_cast<int>(gridDim.x * blockDim.x)) {
-    row[c] = -INFINITY;
-  }
-}
 // greedy argmax over the vocabulary, ties to the lower id (two passes: 64 partials per row, then one)
 [[maybe_unused]] static __global__ void __launch_bounds__(256) argmax_partial_kernel(const WindowHeader* hdr, const float* logits, int vocab,
                                                              float* pv, int32_t* pi) {

@@ -89,6 +89,11 @@ int cpu_moe_num_threads();
 // Active NUMA shard topology detected by CpuMoePool (1..kMaxNumaShards) and strict MPOL_BIND arena allocator.
 int cpu_moe_num_numa_nodes();
 int cpu_moe_numa_node_id(int shard_idx);
+int cpu_moe_detect_pci_numa_node(const char* pci_bus_id);
+int cpu_moe_socket_numa_nodes(int base_numa_node, int* out_nodes, int max_nodes);
+bool cpu_moe_pin_current_thread_to_numa(int numa_node_id);
+bool cpu_moe_pin_current_thread_to_numa_smt_or_any(int numa_node_id);
+void cpu_moe_memcpy_nt(void* dst, const void* src, size_t n);
 void* cpu_moe_alloc_numa(size_t bytes, int numa_node_id);
 void cpu_moe_enable_thp_deferred(void* ptr, size_t bytes);
 void cpu_moe_free_numa(void* ptr, size_t bytes);

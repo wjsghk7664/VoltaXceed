@@ -3,12 +3,8 @@
 
 namespace vx::arch {
 
-const char* pack_name() { return "portable"; }
-
-void register_arch_pack_entries(vx::kern::Registry& /*reg*/) {
-  // Portable upstream base registers no GPU-generation-specific overrides.
-  // Architecture forks (VoltaXceed, AmpereXceed, BlackwellXceed) add their
-  // specialized kernel entries, measured costs, and reference verdicts here.
+void register_portable_pack_entries(vx::kern::Registry& /*reg*/) {
+  // Base portable kernels across sm_61..sm_121a are registered in src/kern/registry.cpp.
 }
 
 }  // namespace vx::arch

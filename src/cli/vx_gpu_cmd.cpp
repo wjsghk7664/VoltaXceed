@@ -36,15 +36,20 @@
 #include <vector>
 
 #include "core/error.h"
-#include "core/parse_util.h"
+#include "gemma4/gemma4_engine.h"
+#if defined(CX_ENABLE_HY4)
+#include "hy4/hy4_backend.h"
+#endif
 #include "gguf/gguf.h"
 #include "gpu/engine.h"
 #include "kern/registry.h"
 #include "mistral5/mistral5_engine.h"
 #include "model/qwen4exp.h"
+#include "plan/vram_plan_cli.h"
 #include "platform/platform.h"
 #include "probe/probe.h"
 #include "serve/selection_opts.h"
+#include "serve/tokenizer.h"
 #include "multi/multi_engine.h"
 #include "multi/split_plan.h"
 
@@ -147,27 +152,6 @@ std::vector<int> int_list(const std::string& s, const char* flag = "list") {
   }
   return out;
 }
-std::vector<int32_t> read_ids(const std::string& path) {
-  std::ifstream f(platform::utf8_path(path));
-  if (!f) fail("cannot read {}", path);
-  std::string s((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-  std::vector<int32_t> ids;
-  auto push_id = [&](const std::string& tok) {
-    const int64_t v = parse_strict_i64(tok, path.c_str());
-    if (v < std::numeric_limits<int32_t>::min() || v > std::numeric_limits<int32_t>::max()) {
-      fail("{}: token id {} out of int32 range", path, v);
-    }
-    ids.push_back(static_cast<int32_t>(v));
-  };
-  std::string cur;
-  for (char ch : s) {
-    if ((ch >= '0' && ch <= '9') || ch == '-') cur += ch;
-    else if (!cur.empty()) push_id(cur), cur.clear();
-  }
-  if (!cur.empty()) push_id(cur);
-  return ids;
-}
-
 // KL(ref || this) over the whole vocabulary in double (the same formula as vx ref --kl-ref) + both argmaxes.
 struct Kl {
   double kl = 0;
@@ -446,7 +430,13 @@ int cmd_stage_plan(const std::vector<std::string>& pos, const Opt& o) {
   if (pos.empty() || (!has(o, "cards") && !has(o, "what-if")))
     fail("usage: vx stage-plan <model.gguf> --cards D0,D1,.. | --what-if 16x8,32x8,.. [--max-context N] [--max-requests N] [--keep K]");
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
-  const auto mb = model::bind_qwen4exp(mf);
+  const auto mb = model::bind_model(mf);
+  if (mb.hp.is_mistral5())
+    fail("stage-plan is for qwen4exp PP splits; for mistral5 use `vx plan` or `vx run`/`vx serve` with --stages D0,D1,.. (native TP+EP)");
+  if (mb.hp.is_gemma4())
+    fail("stage-plan is for qwen4exp PP splits; for gemma4 use `vx plan` or `vx run`/`vx serve` with --stages D0,D1,.. (native TP+EP)");
+  if (mb.hp.is_hy4())
+    fail("stage-plan is for qwen4exp PP splits; for hy_v4_flash use `vx plan` or `vx run`/`vx serve` with --gpus D0,D1,.. (native TP+EP)");
   std::vector<probe::PairTopologyInfo> pairs;
   const bool is_what_if = has(o, "what-if");
   const auto cards = is_what_if ? what_if_cards(get(o, "what-if")) : cards_of(get(o, "cards"), &pairs);
@@ -456,6 +446,7 @@ int cmd_stage_plan(const std::vector<std::string>& pos, const Opt& o) {
   const kern::ModePreset pmp = kern::parse_mode_preset(pm, "--mode");
   plan_sel.mode = pmp.mode;
   plan_sel.fast_preset = pmp.fast_preset;
+  plan_sel.lossless_preset = pmp.lossless_alias;
   kern::validate_selection_csv(get(o, "opt-in"), has(o, "opt-in"), get(o, "disable"), has(o, "disable"));
   if (has(o, "opt-in")) plan_sel.opt_in = kern::split_selection_csv(get(o, "opt-in"), "--opt-in");
   if (has(o, "disable")) {
@@ -469,7 +460,7 @@ int cmd_stage_plan(const std::vector<std::string>& pos, const Opt& o) {
   if (has(o, "kv")) {
     const std::string kv = get(o, "kv");
     plan_kv = parse_kv_mode(kv);
-    if (!plan_kv && kv != "auto") fail("unknown --kv mode '{}': expected f16, k32, f32, k16v8, i8, k8v4, or q4", kv);
+    if (!plan_kv && kv != "auto") fail("unknown --kv mode '{}': expected f16, k32, f32, i8, or q4", kv);
   }
   const KvMode plan_km = gpu::resolve_kv_mode(plan_sel, plan_kv);
   const int kvb = (kv_k_bytes(plan_km) + kv_v_bytes(plan_km)) / 2;
@@ -515,14 +506,21 @@ int cmd_stage_trial(const std::vector<std::string>& pos, const Opt& o) {
   const auto mb = model::bind_model(mf);
   if (mb.hp.is_mistral5())
     fail("stage-trial is for qwen4exp PP splits; for mistral5 use `vx run` or `vx serve` with --stages D0,D1,.. (native TP+EP)");
+  if (mb.hp.is_gemma4())
+    fail("stage-trial is for qwen4exp PP splits; for gemma4 use `vx run` or `vx serve` with --stages D0,D1,.. (native TP+EP)");
+  if (mb.hp.is_hy4())
+    fail("stage-trial is for qwen4exp PP splits; for hy_v4_flash use `vx run` or `vx serve` with --gpus D0,D1,.. (native TP+EP)");
   std::vector<Seq> seqs;
   size_t longest = 0;
   for (const auto& f : split(get(o, "prompts"), ',')) {
-    Seq q;
-    q.name = f;
-    q.prompt = read_ids(f);
-    longest = std::max(longest, q.prompt.size());
-    seqs.push_back(std::move(q));
+    for (auto& cp : serve::load_cli_prompt_file(f, &mf, has(o, "raw"), has(o, "think"), mb.hp.effective_vocab(),
+                                                mb.hp.is_mistral5(), mb.hp.is_gemma4())) {
+      Seq q;
+      q.name = std::move(cp.name);
+      q.prompt = std::move(cp.tokens);
+      longest = std::max(longest, q.prompt.size());
+      seqs.push_back(std::move(q));
+    }
   }
   const int nb = parse_strict_int(get(o, "bench", "32"), "--bench");
   if (nb < 0) fail("--bench must be >= 0, got {}", nb);
@@ -614,7 +612,7 @@ int cmd_stage_trial(const std::vector<std::string>& pos, const Opt& o) {
 
 int cmd_kcheck(const std::vector<std::string>& pos, const Opt& o) {
   const bool synthetic = has(o, "synthetic");
-  if (!synthetic && pos.empty()) fail("usage: vx gpu-kcheck <model.gguf> [--device D] [--rows N] [--synthetic]");
+  if (pos.empty() && !synthetic) fail("usage: vx gpu-kcheck <model.gguf>|--synthetic [--device D] [--rows N]");
   const int dev = parse_strict_int(get(o, "device", "0"), "--device");
   const int rows = parse_strict_int(get(o, "rows", "64"), "--rows");
   if (dev < 0) fail("--device {}: expected >= 0", dev);
@@ -624,16 +622,60 @@ int cmd_kcheck(const std::vector<std::string>& pos, const Opt& o) {
     model::ModelBinding mb{};
     mb.hp.n_layer = 0;
     mb.hp.indexer_top_k = 2048;
-    return gpu::kernel_check(mf, mb, dev, rows, has(o, "timing")) == 0 ? 0 : 2;
+    const int f_q = gpu::kernel_check(mf, mb, dev, rows, has(o, "timing"));
+    const int f_m5 = mistral5::run_synthetic_kcheck(dev);
+    std::printf("mistral5 synthetic kernel check: %d failure(s)\n", f_m5);
+    const int f_m5_col = mistral5::run_m5_synthetic_kcheck(dev);
+    std::printf("mistral5 vtq_mod synthetic collective check: %d failure(s)\n", f_m5_col);
+    const int f_g4 = gemma4::run_synthetic_kcheck(dev);
+    std::printf("gemma4 synthetic kernel check: %d failure(s)\n", f_g4);
+    int f_hy4 = 0;
+#if defined(CX_ENABLE_HY4)
+    f_hy4 = hy4::run_cli_kcheck(dev);
+    std::printf("hy4-synth kernel check: %d failure(s)\n", f_hy4);
+#endif
+    return (f_q == 0 && f_m5 == 0 && f_m5_col == 0 && f_g4 == 0 && f_hy4 == 0) ? 0 : 2;
   }
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
   const auto mb = model::bind_model(mf);
   if (mb.hp.is_mistral5()) return mistral5::run_cli_kcheck(mf, mb, o);
+  if (mb.hp.is_gemma4()) return gemma4::run_cli_kcheck(mf, mb, o);
+#if defined(CX_ENABLE_HY4)
+  if (mb.hp.is_hy4()) return hy4::run_cli_kcheck(dev);
+#endif
   return gpu::kernel_check(mf, mb, dev, rows, has(o, "timing")) == 0 ? 0 : 2;
 }
 
-bool s3_repro_requested(const gpu::Config& c, std::string_view track_off_csv = "") {
-  return cli::track_opts_s3_repro(c.track_opts, track_off_csv);
+bool s3_repro_requested(const gpu::Config& c) {
+  if (std::find(c.tracks_off.begin(), c.tracks_off.end(), "s3") != c.tracks_off.end()) return false;
+  const auto it = c.track_opts.find("s3");
+  const char* env = std::getenv("VX_S3");
+  std::string src;
+  if (it != c.track_opts.end()) {
+    if (!it->second.empty() && it->second[0] == '+')
+      src = (env && *env ? std::string(env) + ";" : std::string()) + it->second.substr(1);
+    else
+      src = it->second;
+  } else if (env) {
+    src = env;
+  }
+  if (src.empty()) return false;
+  std::string repro_val, off_val;
+  size_t p = 0;
+  while (p <= src.size()) {
+    size_t q = src.find(';', p);
+    if (q == std::string::npos) q = src.size();
+    const std::string kv = src.substr(p, q - p);
+    if (!kv.empty()) {
+      const size_t eq = kv.find('=');
+      const std::string k = eq == std::string::npos ? kv : kv.substr(0, eq);
+      const std::string v = eq == std::string::npos ? "1" : kv.substr(eq + 1);
+      if (k == "repro") repro_val = v;
+      else if (k == "off") off_val = v;
+    }
+    p = q + 1;
+  }
+  return off_val != "1" && repro_val == "1";
 }
 
 // The engine configuration of the run options (vx run, vx stage-trial): slots / ctx_default = what the prompts need.
@@ -658,6 +700,7 @@ gpu::Config run_config(const Opt& o, size_t slots, size_t ctx_default) {
   c.pull_ctas = has(o, "pull-ctas") ? parse_strict_int(get(o, "pull-ctas", "8"), "--pull-ctas") : 0;
   if (c.pull_ctas < 0) fail("--pull-ctas {}: expected >= 0", c.pull_ctas);
   c.timing = has(o, "timing");
+  c.load_threads_explicit = has(o, "load-threads");
   c.load_threads = parse_strict_int(get(o, "load-threads", "16"), "--load-threads");
   if (c.load_threads < 1) fail("--load-threads {}: expected >= 1", c.load_threads);
   if (has(o, "load-cpus")) c.load_cpus = int_list(get(o, "load-cpus"), "--load-cpus");
@@ -667,26 +710,30 @@ gpu::Config run_config(const Opt& o, size_t slots, size_t ctx_default) {
     const kern::ModePreset mp = kern::parse_mode_preset(m, "--mode");
     c.sel.mode = mp.mode;
     c.sel.fast_preset = mp.fast_preset;
+    c.sel.lossless_preset = mp.lossless_alias;
     kern::validate_selection_csv(get(o, "opt-in"), has(o, "opt-in"), get(o, "disable"), has(o, "disable"));
     if (has(o, "opt-in")) c.sel.opt_in = kern::split_selection_csv(get(o, "opt-in"), "--opt-in");
     if (has(o, "kv")) {
       const std::string kv = get(o, "kv");
       const auto km = parse_kv_mode(kv);
-      if (!km && kv != "auto") fail("unknown --kv mode '{}': expected f16, k32, f32, k16v8, i8, k8v4, or q4", kv);
+      if (!km && kv != "auto") fail("unknown --kv mode '{}': expected f16, k32, f32, or i8", kv);
       c.kv_mode = km;
     }
+    c.kv_ram_policy = plan::resolve_cli_kv_ram(o);
+    if (c.kv_ram_policy == KvRamPolicy::ForceOn) c.kv_ram_overflow = true;
     const std::string dis = get(o, "disable", "");
     if (has(o, "disable") && dis != "none") c.sel.disable = kern::split_selection_csv(dis, "--disable");
-    if (c.sel.mode != kern::Mode::Default && dis != "none" && !c.sel.has_disable("*/dense2", false)) {
+    if (c.sel.mode != kern::Mode::Default && !c.sel.lossless_preset && dis != "none" && !c.sel.has_disable("*/dense2", false)) {
       c.sel.disable.emplace_back("*/dense2");
     }
-    if (has(o, "track-off")) c.tracks_off = cli::parse_track_off_csv(get(o, "track-off"));
-    if (has(o, "track-opt") && !cli::trim_ascii(get(o, "track-opt")).empty()) {
-      cli::parse_track_opts(get(o, "track-opt"), c.track_opts);
-    }
-    if (s3_repro_requested(c, get(o, "track-off", "")) || has(o, "check-invariance")) {
-      c.sel.require_batch_invariance = true;
-    }
+    if (has(o, "track-off")) c.tracks_off = split(get(o, "track-off"), ',');
+    if (has(o, "track-opt"))  // "s3:off=1;cpus=0-7|s2:..." - name, colon, the track's own option string
+      for (const auto& t : split(get(o, "track-opt"), '|')) {
+        const size_t colon = t.find(':');
+        if (colon == std::string::npos || colon == 0) fail("--track-opt {}: name:key=value;...", t);
+        c.track_opts[t.substr(0, colon)] = t.substr(colon + 1);
+      }
+    if (s3_repro_requested(c) || has(o, "check-invariance")) c.sel.require_batch_invariance = true;
     serve::apply_cli_selection_overrides(o, c.sel);
     kern::apply_mode_preset(c.sel, mp);
     kern::validate_selection_options(c.sel);
@@ -697,10 +744,16 @@ gpu::Config run_config(const Opt& o, size_t slots, size_t ctx_default) {
       c.ple_direct_mode = get(o, "ple-direct", "1") != "0" ? 1 : 0;
       c.ple_direct = c.ple_direct_mode != 0;
     }
-    c.ple_cache_explicit = has(o, "ple-cache-gb");
-    c.ple_cache_gb = parse_strict_double(get(o, "ple-cache-gb", "0.5"), "--ple-cache-gb");
-    if (c.ple_cache_gb < 0.0 || c.ple_cache_gb > 1e6)
-      fail("--ple-cache-gb {}: expected in [0, 1000000]", c.ple_cache_gb);
+    const std::string ple_cache_raw = get(o, "ple-cache-gb", "auto");
+    if (ple_cache_raw == "auto" || ple_cache_raw == "AUTO") {
+      c.ple_cache_gb = 0.5;
+      c.ple_cache_explicit = false;
+    } else {
+      c.ple_cache_explicit = has(o, "ple-cache-gb");
+      c.ple_cache_gb = parse_strict_double(ple_cache_raw, "--ple-cache-gb");
+      if (c.ple_cache_gb < 0.0 || c.ple_cache_gb > 1e6)
+        fail("--ple-cache-gb {}: expected in [0, 1000000] or 'auto'", c.ple_cache_gb);
+    }
     c.ple_io_threads = parse_strict_int(get(o, "ple-io-threads", "16"), "--ple-io-threads");
     if (c.ple_io_threads < 1) fail("--ple-io-threads {}: expected >= 1", c.ple_io_threads);
     c.drop_file_cache = has(o, "drop-file-cache");
@@ -773,11 +826,17 @@ gpu::Config run_config(const Opt& o, size_t slots, size_t ctx_default) {
 }
 
 int cmd_run(const std::vector<std::string>& pos, const Opt& o) {
-  if (pos.empty() || (!has(o, "prompts") && !has(o, "prompts-list")))
+  if (pos.empty())
     fail("usage: vx run <model.gguf> --prompts FILE[,FILE..] | --prompts-list FILE [options] (see src/cli/vx_gpu_cmd.cpp)");
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
   const auto mb = model::bind_model(mf);
+#if defined(CX_ENABLE_HY4)
+  if (mb.hp.is_hy4()) return hy4::run_cli_run(mf, mb, o);
+#endif
+  if (!has(o, "prompts") && !has(o, "prompts-list"))
+    fail("usage: vx run <model.gguf> --prompts FILE[,FILE..] | --prompts-list FILE [options] (see src/cli/vx_gpu_cmd.cpp)");
   if (mb.hp.is_mistral5()) return mistral5::run_cli_run(mf, mb, o);
+  if (mb.hp.is_gemma4()) return gemma4::run_cli_run(mf, mb, o);
   std::vector<Seq> seqs;
   std::vector<std::string> files = has(o, "prompts") ? split(get(o, "prompts"), ',') : std::vector<std::string>{};
   if (has(o, "prompts-list")) {  // one prompt file per line (blank lines and # comments skipped)
@@ -803,11 +862,14 @@ int cmd_run(const std::vector<std::string>& pos, const Opt& o) {
   }
   const bool limited = !lim.stops.empty() || lim.max_active != SIZE_MAX;
   for (const auto& f : files) {
-    Seq s;
-    s.name = f;
-    s.prompt = read_ids(f);
-    if (s.prompt.empty()) fail("{}: no token ids", f);
-    seqs.push_back(std::move(s));
+    for (auto& cp : serve::load_cli_prompt_file(f, &mf, has(o, "raw"), has(o, "think"), mb.hp.effective_vocab(),
+                                                mb.hp.is_mistral5(), mb.hp.is_gemma4())) {
+      Seq s;
+      s.name = std::move(cp.name);
+      s.prompt = std::move(cp.tokens);
+      if (s.prompt.empty()) fail("{}: no token ids", f);
+      seqs.push_back(std::move(s));
+    }
   }
   if (seqs.empty()) fail("run: no prompt files provided");
   const int gen = parse_strict_int(get(o, "gen", "32"), "--gen");
@@ -1082,16 +1144,14 @@ int cmd_run(const std::vector<std::string>& pos, const Opt& o) {
 
 int cmd_split(const std::vector<std::string>& pos, const Opt& o) {
   if (pos.empty())
-    fail("usage: vx split <model.gguf> [--stages auto|0,1,..] [--split auto|B1,B2,..] [--parallel auto|pp|tp_ep|hybrid] [--kv f16|k32|f32|i8]");
+    fail("usage: vx split <model.gguf> [--stages auto|0,1,..] [--split auto|B1,B2,..] [--parallel|--gpu-mode auto|pp|split|tp_ep|hybrid|peer] [--gpu-share 70:30] [--kv f16|k32|f32|i8]");
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
-  const auto mb = model::bind_qwen4exp(mf);
+  const auto mb = model::bind_model(mf);
   Opt eff = o;
   if (!has(eff, "stages")) eff["stages"] = has(eff, "cards") ? get(eff, "cards") : "auto";
   const gpu::Config c = run_config(eff, 4, 4096);
   const multi::PipelineConfig pc = multi::pipeline_from_options(eff, c, mf, mb);
-  const char* mode_s = pc.mode == multi::ParallelMode::TpEp ? "tp_ep"
-                     : pc.mode == multi::ParallelMode::Hybrid ? "hybrid"
-                     : "pp";
+  const char* mode_s = multi::parallel_mode_name(pc.mode);
   std::printf("split: mode=%s link=%s stages=%zu\n", mode_s, pc.link.c_str(), pc.stages.size());
   for (size_t k = 0; k < pc.stages.size(); ++k) {
     const auto& s = pc.stages[k];

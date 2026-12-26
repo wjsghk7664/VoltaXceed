@@ -282,6 +282,14 @@ inline constexpr M5PrefillChunkDecision choose_m5_prefill_chunk(
     }
     return {512, false, "remote_aux_tight"};
   }
+  constexpr uint64_t kMinSlack10G = 10ULL << 30;
+  constexpr uint64_t kMinSlack5G = 5ULL << 30;
+  if (n_nv_ranks >= 1 && est_nv_slack_bytes >= kMinSlack10G) {
+    return {4096, true, "vram_slack_4096"};
+  }
+  if (n_nv_ranks >= 1 && est_nv_slack_bytes >= kMinSlack5G) {
+    return {2048, true, "vram_slack_2048"};
+  }
   if (n_nv_ranks >= 1 && est_nv_slack_bytes >= kMinSlack2G) {
     return {1024, true, "vram_slack"};
   }
@@ -461,7 +469,8 @@ inline constexpr int m5_adaptive_mtp_choose_depth(
     int engine_max_d,
     bool adaptive_on,
     int cur_wb,
-    int base_d = kM5AdaptiveMtpBaseDepth) noexcept {
+    int base_d = kM5AdaptiveMtpBaseDepth,
+    bool offload_heavy = false) noexcept {
   if (policy_cap <= 0 || engine_max_d <= 0) return 0;
   const int eff_base = (base_d > 0) ? ((base_d < engine_max_d) ? base_d : engine_max_d) : 1;
   if (cur_wb > 1) {
@@ -471,8 +480,9 @@ inline constexpr int m5_adaptive_mtp_choose_depth(
   if (!adaptive_on || engine_max_d <= eff_base) {
     return (policy_cap < engine_max_d) ? policy_cap : engine_max_d;
   }
+  const int eff_min = offload_heavy ? ((eff_base < 2) ? eff_base : 2) : eff_base;
   int d = st.cur_depth;
-  if (d < eff_base) d = eff_base;
+  if (d < eff_min) d = eff_min;
   if (d > engine_max_d) d = engine_max_d;
   return (policy_cap < d) ? policy_cap : d;
 }
@@ -480,13 +490,62 @@ inline constexpr int m5_adaptive_mtp_choose_depth(
 // Updates adaptive depth after verifying a chain with `d_used` drafts and `n_acc_total` accepted tokens (1..d_used+1).
 // Responsive on structured/code/JSON (climbs 3 -> 5 after 2 consecutive full accepts, 5 -> 6 after full accept at 5),
 // zero wasted extra draft heads on prose (immediate backoff whenever extra drafts beyond base_d do not pay off!).
+// When `offload_heavy` is true (expert_residency < 50%, DDR4-BW-bound cold MoE), allows backing off to d=2 on hard
+// prose (ema < 0.65) and requires sustained streaks before stepping 3 -> 4 -> 5 (100% lossless, cuts wasted cold reads).
 inline void m5_adaptive_mtp_update(M5AdaptiveMtpState& st,
                                    int d_used,
                                    int n_acc_total,
                                    int base_d = kM5AdaptiveMtpBaseDepth,
-                                   int max_d = kM5AdaptiveMtpMaxDepth) noexcept {
+                                   int max_d = kM5AdaptiveMtpMaxDepth,
+                                   bool offload_heavy = false) noexcept {
   const int eff_base = (base_d > 0) ? base_d : 1;
   const int eff_max = (max_d >= eff_base) ? max_d : eff_base;
+  if (offload_heavy) {
+    const int eff_min = std::min(eff_base, 2);
+    const int mid_d = std::clamp(kM5AdaptiveMtpMidDepth, eff_base, eff_max);
+    if (d_used <= 0) {
+      st.cur_depth = std::clamp(st.cur_depth, eff_min, eff_max);
+      return;
+    }
+    const int acc_drafts = std::clamp(n_acc_total - 1, 0, d_used);
+    const float ratio = static_cast<float>(acc_drafts) / static_cast<float>(d_used);
+    st.ema_acc_ratio = st.ema_acc_ratio * 0.65f + ratio * 0.35f;
+    if (n_acc_total >= d_used + 1) {
+      ++st.full_streak;
+      if (st.cur_depth < eff_base) {
+        st.cur_depth = eff_base;
+      } else if (st.cur_depth <= eff_base) {
+        if (st.full_streak >= 2 && mid_d > eff_base) {
+          st.cur_depth = mid_d;
+        }
+      } else if (st.cur_depth < eff_max) {
+        if (d_used >= mid_d) {
+          st.cur_depth = eff_max;
+        }
+      }
+    } else {
+      st.full_streak = 0;
+      if (n_acc_total <= 2 && st.ema_acc_ratio < 0.55f) {
+        st.cur_depth = eff_min;
+      } else if (n_acc_total <= 2) {
+        st.cur_depth = eff_base;
+      } else if (st.cur_depth > eff_base) {
+        if (st.cur_depth > mid_d) {
+          if (n_acc_total >= st.cur_depth) {
+            // keep
+          } else if (n_acc_total == mid_d) {
+            st.cur_depth = mid_d;
+          } else {
+            st.cur_depth = eff_base;
+          }
+        } else if (n_acc_total < mid_d) {
+          st.cur_depth = eff_base;
+        }
+      }
+    }
+    st.cur_depth = std::clamp(st.cur_depth, eff_min, eff_max);
+    return;
+  }
   if (d_used <= 0) {
     st.cur_depth = std::clamp(st.cur_depth, eff_base, eff_max);
     return;
