@@ -12,7 +12,7 @@
 
 - **全 5 世代ネイティブアーキテクチャ + Pascal ポータブル互換**：
   - **Volta（`sm_70`）**：ネイティブ `HMMA.884`（`m8n8k4`）+ `VTQ 1.0`、TP=2/TP=4 Extreme Collectives、`Hy4.1-flash`（`6× V100`）、`DeepSeek-V4.1`、`NemoChonk-Flash-422B`、ゼロスピル `sm_70` Tensor Core プリフィル。
-  - **Turing（`sm_75` — 新規専用パック & フォーク）**：`IMMA.8832` によるネイティブ **TuringQ（`TQ4`）** ビットスライス `W4A8`/`W4A4`（`cos >= 0.999978`、スピル `0 B`、Quadro RTX 6000 GEMM `190.3 T` vs cuBLAS FP16 `106.5 T` / INT8 `121.5 T`）、`IMMA.8816`、`HMMA.1688`、`<= 64 KiB` 静的 SMEM 上限厳守、新規 **`TuringXceed`**（`vx`）および軽量 **`TuringXceed-Dense`**（`txd`）フォーク追加。
+  - **Turing（`sm_75` — 新規専用パック & フォーク）**：`IMMA.8832` によるネイティブ **TuringQ（`TQ4`）** ビットスライス `W4A8`/`W4A4`（`cos >= 0.999978`、スピル `0 B`、Quadro RTX 6000 GEMM `190.3 T` / E2E `156.5 T`）、`IMMA.8816`、`HMMA.1688`、`<= 64 KiB` 静的 SMEM 上限厳守、新規 **`TuringXceed`**（`vx`）および軽量 **`TuringXceed-Dense`**（`txd`）フォーク追加。
   - **Ampere（`sm_80` / `sm_86`）**：ネイティブ `FITQ 1.0` & `FITQ-128` `IMMA` + INT4 TC プリフィル（`m16n8k64`）、`82-SM` Split-K、`Lamport` NVLink AR+RMSNorm、`100%` CUDA Graph デコード、Windows 11 WDDM コミットガードおよびデュアル NUMA CPU AVX2 ハイブリッドオフロード。
   - **Ada Lovelace（`sm_89`）**：テレメトリ駆動の **`Ada-Dual-8`**（`AdaPair-S8` Direct-IMMA + ゼロスクラッチ融合 & L2 常駐 `FP8 E4M3/128` QMMA + 適応型 L2 永続化、GPU 名ハードコーディング 0）。
   - **Blackwell（`sm_100a` / `sm_120a` / `sm_121a`）**：第 5 世代ブロックスケール `NVFP4`/`MXFP4`（`m16n8k64.kind::mxf4nvf4`）および `MXFP8`（`mxf8f6f4`）、ARM64 DGX Spark（`sm_121a`）UMA 対応、PCIe 5.0 ピン留め RAM+VRAM ゼロスワップ・マルチ GPU オフロード。
@@ -30,7 +30,7 @@
 
 ## 2. 物理ルーフライン実機検証ベンチマークハイライト
 
-全 12 実機リグ（13 マスターサマリープロファイル）の完全データ・計測条件・`E[τ]`・比較表：**[docs/BENCHMARKS.ja.md](BENCHMARKS.ja.md)**。
+全 12 実機リグ（13 マスターサマリープロファイル）の完全データ・計測条件・`E[τ]` 実測表：**[docs/BENCHMARKS.ja.md](BENCHMARKS.ja.md)**。
 
 すべての実測は標準 TensorFold `sparkDash`（EN）+ `sparkDash-KO`（KO）、TTFT 分離 `vx-prefill`、ウォームアップ除外 Best-of-3（`--reps 4`）、厳密ロスレス検証（`--no-relax`）で計測しています。
 
@@ -38,7 +38,7 @@
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **6× Tesla V100-SXM2-16GB**（`sm_70`） | **`Hy4.1-flash`（`220B`）** `VTQ 3.1 bpw`（100% HBM2 + RAM Engram） | **`1,741.8 / 1,585.3 / 1,488.6`** *（8K：`1,656.2`）* | **`85.47 / 87.55`** *（C1：`14.88`）* | `DFly2.1`：**`130.46 / 180.91`**（`E[τ]` `3.51 / 5.77`） | 6 サイクル収束、`CUPTI dropped=0` |
 | **1× Tesla V100-SXM2-16GB / PCIe-32GB**（`sm_70`） | **`Muse-Glimmer-1.5-30B`** `VTQ T3.5`（16G）/ `VTQ T4`（32G） | 32G：**`1,351.4 / 1,265.4 / 1,100.1`** | 16G：**`41.89 / 42.50`** *（C1 比 +65.4%）* | `DFlash2`：16G **`192.72 / 322.72`** · 32G **`180.38 / 339.94`**（`E[τ]` 最大 `15.94`） | 32G `C=16` 合計 **`420.29`** / 純デコード **`544.76`** |
-| **1× / 2× Quadro RTX 6000 24GB**（`sm_75`） | **`Gemma-4-12B`** `VTQ`（1×）· **`NemoChonk-Nano-95B`** `VTQ 3.4 bpw`（2×） | 12B：**`1,623.4 / 1,250.7 / 940.6`** · 95B：**`2,032.8 / 2,007.7 / 1,970.7`** | 12B：**`56.64 / 57.77`** · 95B：**`127.39 / 137.63`** | 12B `DFlash2`：**`218.13 / 358.35`**（`E[τ]` 最大 `11.55`）· 95B `MTP`：**`138.12 / 161.68`**（`E[τ]` 最大 `3.18`） | `TuringQ TQ4` `W4A4` GEMM **`190.3 T`** vs `106.5 T` cuBLAS FP16（スピル `0 B`） |
+| **1× / 2× Quadro RTX 6000 24GB**（`sm_75`） | **`Gemma-4-12B`** `VTQ`（1×）· **`NemoChonk-Nano-95B`** `VTQ 3.4 bpw`（2×） | 12B：**`1,623.4 / 1,250.7 / 940.6`** · 95B：**`2,032.8 / 2,007.7 / 1,970.7`** | 12B：**`56.64 / 57.77`** · 95B：**`127.39 / 137.63`** | 12B `DFlash2`：**`218.13 / 358.35`**（`E[τ]` 最大 `11.55`）· 95B `MTP`：**`138.12 / 161.68`**（`E[τ]` 最大 `3.18`） | `TuringQ TQ4` `W4A4` GEMM **`190.3 T`** / E2E **`156.5 T`**（`cos >= 0.999978`、スピル `0 B`） |
 | **2× A100-SXM4-80GB NV12**（`sm_80`） | **`NemoChonk-Flash-422B`** `FITQ 1.0 + MTP-MXFP4`（100% HBM2e） | **`4,124.2 / 3,856.9 / 3,845.5`** *（C1：`1,266.1`）* | **`81.27 / 82.98`** *（C1：`42.19`）* | `MTP`：**`176.18 / 254.28`**（`E[τ]` `4.45 / 7.29`） | `C=16` steady **`1,194.81`** / overlap **`1,282.02`**、`CUPTI dropped=0`、スピル `0 B` |
 | **2× A100-SXM4-80GB NV12**（`sm_80`） | **`Hy4.1-flash`（`220B`）** `VTQ 3.1 bpw`（`1×` / `2×`） | 1×：**`2,444.0 / 2,358.4 / 2,298.0`** · 2×：**`3,980.1 / 3,791.1 / 3,636.6`** | 1×：**`75.80 / 76.44`** · 2×：**`94.59 / 95.97`** | `DFly2.1 v2`：1× **`101.05 / 157.11`** · 2× **`137.55 / 217.53`**（`E[τ]` 最大 `6.27`） | 10 サイクル、100% CUDA Graph、`CUPTI dropped=0` |
 | **2× A100-SXM4-80GB NV12**（`sm_80`） | **`DeepSeek-V4.1-Flash`** `VTQ-T3 + Engram-FP8 + DSpark` | **`2,075.6 / 2,582.8 / 2,662.8`** | **`70.75 / 106.22`** *（C1：`35.62`）* | `DSpark`：**`128.02 / 160.84`**（`E[τ]` `5.58 / 6.54`） | C5 収束（C4→C5 `<0.5%`）、`CUPTI dropped=0` |
@@ -91,3 +91,14 @@
 | **`AdaXceed-Dense`** | 軽量 Dense/VLM | `sm_89`（`ada;ampere;portable`） | `adx` + `vx` | `v0.1.0` → **`v1.0.0`** |
 | **`BlackwellXceed`** | MoE + Dense | `sm_100a/120a/121a`（`blackwell;ampere;portable`） | `vx`（+ スイート） | *（初回）* → **`v1.0.0`** |
 | **`BlackwellXceed-Dense`** | 軽量 Dense/VLM | `sm_120a/121a`（`blackwell;ampere;portable`） | `bxd` + `vx` | `v0.4.0` → **`v1.0.0`** |
+
+---
+
+## 6. コミュニティコントリビューターへの感謝
+
+`v1.0.0` エコシステムの品質向上に協力してくださった外部コントリビューターの皆様に感謝いたします：
+
+- **`@moamoa-code`**：`AmpereXceed-Dense#3`（`kCodeT6` 向け `kWTiles=4` + `carveout=100` および高 SM Split-K）および `AmpereXceed-Dense#4`（オプトイン・ビット完全一致 GPU packed→scaled-plain8 アンパック）。
+- **`@roger-`**：`VoltaXceed-Dense#8`（`VXD_DECODE_SPLIT` 制御の Split-K Flash-Decoding）。
+- **`@canyn-8`**：`BlackwellXceed-Dense#4`（RTX 5070 Ti 16 GB Win16G 実測ベンチマークおよび `docs/rtx5070ti-win16g.md` 再現ガイド）。
+- **`@USSUERNAME`**：`VoltaXceed#63`（スパース VTQ MoE プリフィルの cuBLAS スキップ最適化）および `VoltaXceed#58`（トークン logprobs）。

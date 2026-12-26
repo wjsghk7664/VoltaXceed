@@ -12,7 +12,7 @@
 
 - **All 5 Native Architectures + Pascal Portable Compatibility**:
   - **Volta (`sm_70`)**: Native `HMMA.884` (`m8n8k4`) + `VTQ 1.0`, TP=2/TP=4 Extreme Collectives, `Hy4.1-flash` (`6× V100`), `DeepSeek-V4.1`, `NemoChonk-Flash-422B`, and zero-spill `sm_70` Tensor-Core prefill.
-  - **Turing (`sm_75` — NEW Dedicated Pack & Forks)**: Native **TuringQ (`TQ4`)** bit-sliced `W4A8`/`W4A4` via `IMMA.8832` (`cos >= 0.999978`, `0 B` spills, `190.3 T` GEMM on Quadro RTX 6000 vs `106.5 T` cuBLAS FP16 / `121.5 T` cuBLAS INT8), `IMMA.8816`, `HMMA.1688`, strict `<= 64 KiB` SMEM compliance, plus new **`TuringXceed`** (`vx`) and lean **`TuringXceed-Dense`** (`txd`) forks.
+  - **Turing (`sm_75` — NEW Dedicated Pack & Forks)**: Native **TuringQ (`TQ4`)** bit-sliced `W4A8`/`W4A4` via `IMMA.8832` (`cos >= 0.999978`, `0 B` spills, `190.3 T` GEMM / `156.5 T` E2E on Quadro RTX 6000), `IMMA.8816`, `HMMA.1688`, strict `<= 64 KiB` SMEM compliance, plus new **`TuringXceed`** (`vx`) and lean **`TuringXceed-Dense`** (`txd`) forks.
   - **Ampere (`sm_80` / `sm_86`)**: Native `FITQ 1.0` & `FITQ-128` `IMMA` + INT4 TC prefill (`m16n8k64`), `82-SM` Split-K, `Lamport` NVLink AR+RMSNorm, `100%` CUDA Graph decode, Windows 11 WDDM commit guard & dual-NUMA CPU AVX2 hybrid offload.
   - **Ada Lovelace (`sm_89`)**: Telemetry-driven **`Ada-Dual-8`** (`AdaPair-S8` Direct-IMMA + zero-scratch fused & L2-resident `FP8 E4M3/128` QMMA + Adaptive L2 persistence, zero GPU-name hardcoding).
   - **Blackwell (`sm_100a` / `sm_120a` / `sm_121a`)**: 5th-generation block-scaled `NVFP4`/`MXFP4` (`m16n8k64.kind::mxf4nvf4`) and `MXFP8` (`mxf8f6f4`), ARM64 DGX Spark (`sm_121a`) UMA support, and PCIe 5.0 pinned-RAM+VRAM zero-swap multi-GPU offload.
@@ -30,7 +30,7 @@
 
 ## 2. Verified Physical-Roofline Benchmark Highlights
 
-Full 12-rig (13 master summary profiles) tables with exact conditions, `E[τ]`, and comparisons: **[docs/BENCHMARKS.md](BENCHMARKS.md)**.
+Full 12-rig (13 master summary profiles) tables with exact conditions and `E[τ]`: **[docs/BENCHMARKS.md](BENCHMARKS.md)**.
 
 All measurements use standardized TensorFold `sparkDash` (EN) + `sparkDash-KO` (KO), TTFT-separated `vx-prefill`, Best-of-3 excluding warmup (`--reps 4`), and strict lossless verification (`--no-relax`).
 
@@ -38,7 +38,7 @@ All measurements use standardized TensorFold `sparkDash` (EN) + `sparkDash-KO` (
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **6× Tesla V100-SXM2-16GB** (`sm_70`) | **`Hy4.1-flash` (`220B`)** `VTQ 3.1 bpw` (100% HBM2 + RAM Engram) | **`1,741.8 / 1,585.3 / 1,488.6`** *(8K: `1,656.2`)* | **`85.47 / 87.55`** *(C1: `14.88`)* | `DFly2.1`: **`130.46 / 180.91`** (`E[τ]` `3.51 / 5.77`) | 6 cycles, `CUPTI dropped=0` |
 | **1× Tesla V100-SXM2-16GB / PCIe-32GB** (`sm_70`) | **`Muse-Glimmer-1.5-30B`** `VTQ T3.5` (16G) / `VTQ T4` (32G) | 32G: **`1,351.4 / 1,265.4 / 1,100.1`** | 16G: **`41.89 / 42.50`** *(+65.4% vs C1)* | `DFlash2`: 16G **`192.72 / 322.72`** · 32G **`180.38 / 339.94`** (`E[τ]` max `15.94`) | 32G `C=16` agg **`420.29`** / pure **`544.76`** |
-| **1× / 2× Quadro RTX 6000 24GB** (`sm_75`) | **`Gemma-4-12B`** `VTQ` (1×) · **`NemoChonk-Nano-95B`** `VTQ 3.4 bpw` (2×) | 12B: **`1,623.4 / 1,250.7 / 940.6`** · 95B: **`2,032.8 / 2,007.7 / 1,970.7`** | 12B: **`56.64 / 57.77`** · 95B: **`127.39 / 137.63`** | 12B `DFlash2`: **`218.13 / 358.35`** (`E[τ]` max `11.55`) · 95B `MTP`: **`138.12 / 161.68`** (`E[τ]` max `3.18`) | `TuringQ TQ4` `W4A4` GEMM **`190.3 T`** vs `106.5 T` cuBLAS FP16 (`0 B` spill) |
+| **1× / 2× Quadro RTX 6000 24GB** (`sm_75`) | **`Gemma-4-12B`** `VTQ` (1×) · **`NemoChonk-Nano-95B`** `VTQ 3.4 bpw` (2×) | 12B: **`1,623.4 / 1,250.7 / 940.6`** · 95B: **`2,032.8 / 2,007.7 / 1,970.7`** | 12B: **`56.64 / 57.77`** · 95B: **`127.39 / 137.63`** | 12B `DFlash2`: **`218.13 / 358.35`** (`E[τ]` max `11.55`) · 95B `MTP`: **`138.12 / 161.68`** (`E[τ]` max `3.18`) | `TuringQ TQ4` `W4A4` GEMM **`190.3 T`** / E2E **`156.5 T`** (`cos >= 0.999978`, `0 B` spill) |
 | **2× A100-SXM4-80GB NV12** (`sm_80`) | **`NemoChonk-Flash-422B`** `FITQ 1.0 + MTP-MXFP4` (100% HBM2e) | **`4,124.2 / 3,856.9 / 3,845.5`** *(C1: `1,266.1`)* | **`81.27 / 82.98`** *(C1: `42.19`)* | `MTP`: **`176.18 / 254.28`** (`E[τ]` `4.45 / 7.29`) | `C=16` steady **`1,194.81`** / overlap **`1,282.02`**, `CUPTI dropped=0`, `0 B` spill |
 | **2× A100-SXM4-80GB NV12** (`sm_80`) | **`Hy4.1-flash` (`220B`)** `VTQ 3.1 bpw` (`1×` / `2×`) | 1×: **`2,444.0 / 2,358.4 / 2,298.0`** · 2×: **`3,980.1 / 3,791.1 / 3,636.6`** | 1×: **`75.80 / 76.44`** · 2×: **`94.59 / 95.97`** | `DFly2.1 v2`: 1× **`101.05 / 157.11`** · 2× **`137.55 / 217.53`** (`E[τ]` max `6.27`) | 10 cycles, 100% CUDA Graph, `CUPTI dropped=0` |
 | **2× A100-SXM4-80GB NV12** (`sm_80`) | **`DeepSeek-V4.1-Flash`** `VTQ-T3 + Engram-FP8 + DSpark` | **`2,075.6 / 2,582.8 / 2,662.8`** | **`70.75 / 106.22`** *(C1: `35.62`)* | `DSpark`: **`128.02 / 160.84`** (`E[τ]` `5.58 / 6.54`) | Converged C5 (`<0.5%` C4→C5), `CUPTI dropped=0` |
@@ -91,3 +91,14 @@ All 10 derivative repositories are synced deterministically from `CUDAXceed v1.0
 | **`AdaXceed-Dense`** | Lean Dense/VLM | `sm_89` (`ada;ampere;portable`) | `adx` + `vx` | `v0.1.0` → **`v1.0.0`** |
 | **`BlackwellXceed`** | MoE + Dense | `sm_100a/120a/121a` (`blackwell;ampere;portable`) | `vx` (+ suite) | *(Initial)* → **`v1.0.0`** |
 | **`BlackwellXceed-Dense`** | Lean Dense/VLM | `sm_120a/121a` (`blackwell;ampere;portable`) | `bxd` + `vx` | `v0.4.0` → **`v1.0.0`** |
+
+---
+
+## 6. Community Contributors
+
+Thank you to the external contributors whose pull requests and hardware measurements helped strengthen the `v1.0.0` ecosystem:
+
+- **`@moamoa-code`**: `AmpereXceed-Dense#3` (`kWTiles=4` + `carveout=100` for `kCodeT6` & high-SM Split-K) and `AmpereXceed-Dense#4` (opt-in bit-exact GPU packed→scaled-plain8 unpack).
+- **`@roger-`**: `VoltaXceed-Dense#8` (Split-K Flash-Decoding gated by `VXD_DECODE_SPLIT`).
+- **`@canyn-8`**: `BlackwellXceed-Dense#4` (RTX 5070 Ti 16 GB Win16G benchmarks and reproduction guide in `docs/rtx5070ti-win16g.md`).
+- **`@USSUERNAME`**: `VoltaXceed#63` (sparse VTQ MoE prefill skip-cuBLAS optimization) and `VoltaXceed#58` (token logprobs).

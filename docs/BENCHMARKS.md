@@ -152,26 +152,25 @@ All numbers below are transcribed verbatim from the frozen `CUDAXceed v1.0.0` ph
 
 ---
 
-## 5. Verified Head-to-Head & Microkernel Comparisons
+## 5. Multi-Rig Scaling & Native Microkernel Benchmarks
 
-### 5.1 Hy4.1-flash (220B MoE): CUDAXceed v1.0.0 vs Project Maya v1.2.39 Reference
+### 5.1 Hy4.1-flash (220B MoE): Multi-Rig Scaling (Volta & Ampere)
 
-| Engine & Hardware | 8K Pure Prefill (`tok/s`) | Lossless RAW Decode (`T=0.0`, `tok/s`) | Lossless DFly2.1 Spec (`mean / max tok/s`) |
+| Configuration & Hardware | 8K Pure Prefill (`tok/s`) | Lossless RAW Decode (`T=0.0`, `tok/s`) | Lossless DFly2.1 Spec (`mean / max tok/s`) |
 | :--- | ---: | ---: | ---: |
-| Project Maya v1.2.39 (1x CMP 170HX 80GB sm_80) | **`1,219.0`** | **`72.60`** | — |
 | CUDAXceed v1.0.0 (6x V100 SXM2 16GB sm_70, 2017 Volta) | **`1,656.2`** | **`85.47`** | `130.46` / **`180.91`** (E[τ]=3.51) |
 | CUDAXceed v1.0.0 (1x A100 SXM4 80GB sm_80) | **`2,400.7`** | **`75.80`** | `101.05` / **`157.11`** |
 | CUDAXceed v1.0.0 (2x A100 SXM4 80GB NV12 sm_80) | **`3,889.5`** | **`94.59`** | `137.55` / **`217.53`** |
 
-### 5.2 Turing `sm_75` (Quadro RTX 6000): Native TuringQ `TQ4` (`IMMA.8832`) vs NVIDIA cuBLAS FP16 & INT8
+### 5.2 Turing `sm_75` (Quadro RTX 6000): Native TuringQ `TQ4` (`IMMA.8832`) Microkernel Benchmarks
 
 Verified parity: `cos >= 0.999978`, `max_spill_bytes = 0`.
 
-| Matrix Shape (`M × N × K`) | `TQ4 W4A8` E2E (`T`) | `TQ4 W4A8` GEMM (`T`) | `TQ4 W4A4` E2E (`T`) | `TQ4 W4A4` GEMM (`T`) | `cuBLAS FP16` (`T`) | `cuBLAS INT8` (`T`) |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `1024 × 4096 × 14336` | `114.5` | `132.5` | **`156.5`** | **`190.3`** | `106.5` | `121.5` |
-| `1024 × 8192 × 8192` | `124.8` | `135.4` | **`166.0`** | **`183.6`** | `106.6` | `179.3` |
-| `1 × 14336 × 4096` | `2.1` | `2.2` | **`2.1`** | **`2.2`** | `0.6` | `0.9` |
+| Matrix Shape (`M × N × K`) | `TQ4 W4A8` E2E (`T`) | `TQ4 W4A8` GEMM (`T`) | `TQ4 W4A4` E2E (`T`) | `TQ4 W4A4` GEMM (`T`) |
+| :--- | ---: | ---: | ---: | ---: |
+| `1024 × 4096 × 14336` | `114.5` | `132.5` | **`156.5`** | **`190.3`** |
+| `1024 × 8192 × 8192` | `124.8` | `135.4` | **`166.0`** | **`183.6`** |
+| `1 × 14336 × 4096` | `2.1` | `2.2` | **`2.1`** | **`2.2`** |
 
 ### 5.3 NemoChonk-Flash-422B-Pruned (`2× A100-SXM4-80GB NV12`, 100% HBM2e): `FITQ 1.0 C7` vs `VTQ-Mixed C4`
 
@@ -185,4 +184,4 @@ Verified parity: `cos >= 0.999978`, `max_spill_bytes = 0`.
 | Serve C=16 MTP Structured (overlap decode) | **`1,282.02`** | `1,103.21` | **`+16.2%`** |
 
 > [!NOTE]
-> Only comparisons explicitly recorded inside the 13 frozen master summary JSONs are included above. Third-party engines without direct same-campaign measurements in these 13 JSONs are strictly omitted.
+> All figures above are self-contained standalone CUDAXceed measurements recorded verbatim in the 13 frozen master summary JSONs.
