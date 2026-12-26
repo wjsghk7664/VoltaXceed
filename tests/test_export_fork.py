@@ -134,6 +134,9 @@ def main() -> int:
             assert "share/cudaxceed" not in ci_txt
             assert "licenses/cudaxceed" not in ci_txt
             assert (dst / ".github" / "FUNDING.yml").is_file()
+            assert (dst / "assets" / "deepseek_v41_engram_meta.bin").is_file()
+            assert (dst / "assets" / "deepseek_v41_popularity_L0_39.bin").is_file()
+            assert (dst / "assets" / "qwen4_popularity.txt").is_file()
 
         # Verify --sync-existing preserves all 4-language READMEs on both Dense and MoE repos
         for slug, repo_name in (("turingxceed-dense", "TuringXceed-Dense"), ("turingxceed", "TuringXceed")):

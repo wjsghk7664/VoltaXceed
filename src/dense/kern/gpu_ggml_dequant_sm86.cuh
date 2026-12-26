@@ -945,6 +945,375 @@ __global__ void __launch_bounds__(256) k_ggml_gemv_sm86(
   }
 }
 
+
+// ---- Fast Vectorized Q4_K GEMV (zero-spill uint4 + SMEM double-buffered, sm_70+) ----
+__device__ __forceinline__ float q4k_fast_code_float(uint32_t c, int k) {
+  return __int_as_float(
+      __byte_perm(c, 0x3F000000u, 0x7044u | (static_cast<uint32_t>(k) << 8)));
+}
+
+__device__ __forceinline__ float q4k_fast_small_float(uint32_t v) {
+  return __int_as_float(0x4B000000u | v) - 8388608.f;
+}
+
+__device__ __forceinline__ float q4k_fast_comp(const float4& v, int k) {
+  return k == 0 ? v.x : (k == 1 ? v.y : (k == 2 ? v.z : v.w));
+}
+
+__device__ __forceinline__ uint32_t q4k_fast_word(const uint4& q, int g) {
+  return g == 0 ? q.x : (g == 1 ? q.y : (g == 2 ? q.z : q.w));
+}
+
+template <int T, int RW, int MB, typename OutSegT>
+__global__ void __launch_bounds__(256, MB) k_q4k_fast_gemv_direct(
+    const uint8_t* __restrict__ d_w, size_t rb, int N, int K,
+    const float* __restrict__ d_x, int ldx, int n, int m_offset,
+    OutSegT out_segs, bool accumulate) {
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int64_t nblk = (static_cast<int64_t>(N) + 8 * RW - 1) / (8 * RW);
+  const int nsteps = K / 512;
+  const int sb = 144 * (lane >> 4);
+  const int kk = (lane & 15) >> 1;
+  const int c8 = 8 * (kk & 3);
+  const bool up = kk >= 4;
+
+  for (int64_t bg = blockIdx.x; bg < nblk; bg += gridDim.x) {
+    const int o0 = static_cast<int>((bg * 8 + warp) * RW);
+    const uint8_t* wrow[RW];
+    bool valid[RW];
+#pragma unroll
+    for (int i = 0; i < RW; ++i) {
+      valid[i] = (o0 + i) < N;
+      const int r = min(o0 + i, N - 1);
+      wrow[i] = d_w + static_cast<size_t>(r) * rb;
+    }
+
+    float acc[RW][T];
+#pragma unroll
+    for (int i = 0; i < RW; ++i) {
+#pragma unroll
+      for (int t = 0; t < T; ++t) acc[i][t] = 0.f;
+    }
+
+    for (int st = 0; st < nsteps; ++st) {
+      float D[RW];
+      float Nv[RW];
+      uint4 q[RW];
+#pragma unroll
+      for (int i = 0; i < RW; ++i) {
+        const uint8_t* wp = wrow[i] + sb;
+        const uint4 h = __ldg(reinterpret_cast<const uint4*>(wp));
+        q[i] = __ldg(reinterpret_cast<const uint4*>(wp + 16 + 32 * (kk >> 1) + 16 * (lane & 1)));
+        wrow[i] += 288;
+        if (kk & 1) {
+          q[i].x >>= 4;
+          q[i].y >>= 4;
+          q[i].z >>= 4;
+          q[i].w >>= 4;
+        }
+        const uint32_t u0 = h.y >> c8;
+        const uint32_t u1 = h.z >> c8;
+        const uint32_t u2 = h.w >> c8;
+        const uint32_t ls = up ? ((u2 & 15u) | ((u0 >> 2) & 48u)) : (u0 & 63u);
+        const uint32_t lm = up ? (((u2 >> 4) & 15u) | ((u1 >> 2) & 48u)) : (u1 & 63u);
+        const float d_val = __half2float(__ushort_as_half(static_cast<uint16_t>(h.x & 0xffffu)));
+        const float m_val = __half2float(__ushort_as_half(static_cast<uint16_t>(h.x >> 16)));
+        D[i] = (16.f * d_val) * q4k_fast_small_float(ls);
+        Nv[i] = -fmaf(m_val, q4k_fast_small_float(lm), D[i]);
+      }
+
+      float s[RW][T];
+      float sx[T];
+#pragma unroll
+      for (int i = 0; i < RW; ++i) {
+#pragma unroll
+        for (int t = 0; t < T; ++t) s[i][t] = 0.f;
+      }
+#pragma unroll
+      for (int t = 0; t < T; ++t) sx[t] = 0.f;
+
+#pragma unroll
+      for (int g = 0; g < 4; ++g) {
+        float f[RW][4];
+#pragma unroll
+        for (int i = 0; i < RW; ++i) {
+          const uint32_t word = q4k_fast_word(q[i], g);
+          const uint32_t c = ((word << 3) & 0x78787878u) | 0x80808080u;
+#pragma unroll
+          for (int k = 0; k < 4; ++k) f[i][k] = q4k_fast_code_float(c, k);
+        }
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+          const int tr = (t < n) ? t : 0;
+          const float4 xv = __ldg(reinterpret_cast<const float4*>(
+              d_x + static_cast<size_t>(tr) * ldx + static_cast<size_t>(st) * 512 + 16 * lane + 4 * g));
+#pragma unroll
+          for (int k = 0; k < 4; ++k) sx[t] = __fadd_rn(sx[t], q4k_fast_comp(xv, k));
+#pragma unroll
+          for (int i = 0; i < RW; ++i) {
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+              s[i][t] = fmaf(f[i][k], q4k_fast_comp(xv, k), s[i][t]);
+            }
+          }
+        }
+      }
+
+#pragma unroll
+      for (int i = 0; i < RW; ++i) {
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+          acc[i][t] = fmaf(D[i], s[i][t], acc[i][t]);
+          acc[i][t] = fmaf(Nv[i], sx[t], acc[i][t]);
+        }
+      }
+    }
+
+#pragma unroll
+    for (int i = 0; i < RW; ++i) {
+      const float sc = valid[i] ? out_segs.scale_at(o0 + i) : 1.0f;
+#pragma unroll
+      for (int t = 0; t < T; ++t) {
+        float v = acc[i][t];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (lane == 0 && valid[i] && t < n) {
+          const float scaled = v * sc;
+          float* dst = out_segs.ptr(m_offset + t, o0 + i);
+          *dst = accumulate ? (*dst + scaled) : scaled;
+        }
+      }
+    }
+  }
+}
+
+template <int T, int RW, bool PF, int MB, typename OutSegT>
+__global__ void __launch_bounds__(256, MB) k_q4k_fast_gemv_staged(
+    const uint8_t* __restrict__ d_w, size_t rb, int N, int K,
+    const float* __restrict__ d_x, int ldx, int n, int m_offset,
+    OutSegT out_segs, bool accumulate) {
+  constexpr int SL = T * 128 + 8 * T;
+  __shared__ __align__(16) float4 staged[2 * SL];
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int64_t nblk = (static_cast<int64_t>(N) + 8 * RW - 1) / (8 * RW);
+  const int nsteps = K / 512;
+  const int sb = 144 * (lane >> 4);
+  const int kk = (lane & 15) >> 1;
+  const int c8 = 8 * (kk & 3);
+  const bool up = kk >= 4;
+
+  auto fetch = [&](int st, float4 (&v)[4]) {
+    if (warp >= T) return;
+    const float* xp = d_x + static_cast<size_t>(warp < n ? warp : 0) * ldx + static_cast<size_t>(st) * 512 + 16 * lane;
+#pragma unroll
+    for (int g = 0; g < 4; ++g) v[g] = __ldg(reinterpret_cast<const float4*>(xp + 4 * g));
+  };
+
+  auto store = [&](int slot, const float4 (&v)[4]) {
+    if (warp >= T) return;
+    float4* sp = staged + slot * SL;
+    float sx = 0.f;
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+      sp[warp * 128 + 32 * g + lane] = v[g];
+#pragma unroll
+      for (int k = 0; k < 4; ++k) sx = __fadd_rn(sx, q4k_fast_comp(v[g], k));
+    }
+    if constexpr (T > 4) {
+      reinterpret_cast<float*>(sp + T * 128)[warp * 32 + lane] = sx;
+    } else {
+      reinterpret_cast<float*>(sp + T * 128)[lane * T + warp] = sx;
+    }
+  };
+
+  auto load = [&](const uint8_t* wp, uint4& h, uint4& q) {
+    h = __ldg(reinterpret_cast<const uint4*>(wp + sb));
+    q = __ldg(reinterpret_cast<const uint4*>(wp + sb + 16 + 32 * (kk >> 1) + 16 * (lane & 1)));
+  };
+
+  auto decode = [&](const uint4& h, uint4& q, float& D, float& Nv) {
+    if (kk & 1) {
+      q.x >>= 4;
+      q.y >>= 4;
+      q.z >>= 4;
+      q.w >>= 4;
+    }
+    const uint32_t u0 = h.y >> c8;
+    const uint32_t u1 = h.z >> c8;
+    const uint32_t u2 = h.w >> c8;
+    const uint32_t ls = up ? ((u2 & 15u) | ((u0 >> 2) & 48u)) : (u0 & 63u);
+    const uint32_t lm = up ? (((u2 >> 4) & 15u) | ((u1 >> 2) & 48u)) : (u1 & 63u);
+    const float d_val = __half2float(__ushort_as_half(static_cast<uint16_t>(h.x & 0xffffu)));
+    const float m_val = __half2float(__ushort_as_half(static_cast<uint16_t>(h.x >> 16)));
+    D = (16.f * d_val) * q4k_fast_small_float(ls);
+    Nv = -fmaf(m_val, q4k_fast_small_float(lm), D);
+  };
+
+  for (int64_t bg = blockIdx.x; bg < nblk; bg += gridDim.x) {
+    const int o0 = static_cast<int>((bg * 8 + warp) * RW);
+    const uint8_t* wrow[RW];
+    bool valid[RW];
+#pragma unroll
+    for (int i = 0; i < RW; ++i) {
+      valid[i] = (o0 + i) < N;
+      const int r = min(o0 + i, N - 1);
+      wrow[i] = d_w + static_cast<size_t>(r) * rb;
+    }
+
+    float acc[RW][T];
+#pragma unroll
+    for (int i = 0; i < RW; ++i) {
+#pragma unroll
+      for (int t = 0; t < T; ++t) acc[i][t] = 0.f;
+    }
+
+    float4 v[4];
+    uint4 next_h, next_q;
+    fetch(0, v);
+    store(0, v);
+    if (PF) load(wrow[0], next_h, next_q);
+    __syncthreads();
+
+    for (int st = 0; st < nsteps; ++st) {
+      const bool more = (st + 1) < nsteps;
+      if (more) {
+        fetch(st + 1, v);
+        if constexpr (T > 4) store((st + 1) & 1, v);
+      }
+
+      float D[RW];
+      float Nv[RW];
+      uint4 q[RW];
+#pragma unroll
+      for (int i = 0; i < RW; ++i) {
+        uint4 h;
+        if (PF && i == 0) {
+          h = next_h;
+          q[i] = next_q;
+          if (more) load(wrow[i] + static_cast<size_t>(st + 1) * 288, next_h, next_q);
+        } else {
+          load(wrow[i] + static_cast<size_t>(st) * 288, h, q[i]);
+        }
+        decode(h, q[i], D[i], Nv[i]);
+      }
+
+      const int slot = st & 1;
+      const float4* sp = staged + slot * SL;
+      float sx[T];
+      if constexpr (T > 4) {
+        const float* sump = reinterpret_cast<const float*>(sp + T * 128);
+#pragma unroll
+        for (int t = 0; t < T; ++t) sx[t] = sump[t * 32 + lane];
+      } else {
+        float4 sums[T / 4];
+        const float4* sump = sp + T * 128 + lane * (T / 4);
+#pragma unroll
+        for (int j = 0; j < T / 4; ++j) sums[j] = sump[j];
+#pragma unroll
+        for (int j = 0; j < T / 4; ++j) {
+          sx[4 * j] = sums[j].x;
+          sx[4 * j + 1] = sums[j].y;
+          sx[4 * j + 2] = sums[j].z;
+          sx[4 * j + 3] = sums[j].w;
+        }
+      }
+
+      float s[RW][T];
+#pragma unroll
+      for (int i = 0; i < RW; ++i) {
+#pragma unroll
+        for (int t = 0; t < T; ++t) s[i][t] = 0.f;
+      }
+
+#pragma unroll
+      for (int g = 0; g < 4; ++g) {
+        float f[RW][4];
+#pragma unroll
+        for (int i = 0; i < RW; ++i) {
+          const uint32_t word = q4k_fast_word(q[i], g);
+          const uint32_t c = ((word << 3) & 0x78787878u) | 0x80808080u;
+#pragma unroll
+          for (int k = 0; k < 4; ++k) f[i][k] = q4k_fast_code_float(c, k);
+        }
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+          const float4 xv = sp[t * 128 + 32 * g + lane];
+#pragma unroll
+          for (int k = 0; k < 4; ++k) {
+#pragma unroll
+            for (int i = 0; i < RW; ++i) s[i][t] = fmaf(f[i][k], q4k_fast_comp(xv, k), s[i][t]);
+          }
+        }
+      }
+
+#pragma unroll
+      for (int i = 0; i < RW; ++i) {
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+          acc[i][t] = fmaf(D[i], s[i][t], acc[i][t]);
+          acc[i][t] = fmaf(Nv[i], sx[t], acc[i][t]);
+        }
+      }
+
+      if constexpr (T <= 4) {
+        if (more) store((st + 1) & 1, v);
+      }
+      __syncthreads();
+    }
+
+#pragma unroll
+    for (int i = 0; i < RW; ++i) {
+      const float sc = valid[i] ? out_segs.scale_at(o0 + i) : 1.0f;
+#pragma unroll
+      for (int t = 0; t < T; ++t) {
+        float vout = acc[i][t];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) vout += __shfl_xor_sync(0xffffffffu, vout, o);
+        if (lane == 0 && valid[i] && t < n) {
+          const float scaled = vout * sc;
+          float* dst = out_segs.ptr(m_offset + t, o0 + i);
+          *dst = accumulate ? (*dst + scaled) : scaled;
+        }
+      }
+    }
+  }
+}
+
+template <typename OutSegT>
+inline void launch_q4k_fast_gemv_sm86(cudaStream_t stream,
+                                      const uint8_t* d_w, size_t rb, int N, int K,
+                                      const float* d_x, int ldx, int M,
+                                      const OutSegT& out_segs, bool accumulate) {
+  for (int m0 = 0; m0 < M; m0 += 8) {
+    const int n = (M - m0 < 8) ? (M - m0) : 8;
+    const float* xm = d_x + static_cast<size_t>(m0) * ldx;
+    if (n == 1) {
+      const int blocks = (N + 31) / 32;
+      k_q4k_fast_gemv_direct<1, 4, 3, OutSegT><<<blocks, 256, 0, stream>>>(d_w, rb, N, K, xm, ldx, n, m0, out_segs, accumulate);
+    } else if (n == 2) {
+      const int blocks = (N + 31) / 32;
+      k_q4k_fast_gemv_direct<2, 4, 2, OutSegT><<<blocks, 256, 0, stream>>>(d_w, rb, N, K, xm, ldx, n, m0, out_segs, accumulate);
+    } else if (n <= 4) {
+      const int blocks = (N + 31) / 32;
+      k_q4k_fast_gemv_staged<4, 4, false, 2, OutSegT><<<blocks, 256, 0, stream>>>(d_w, rb, N, K, xm, ldx, n, m0, out_segs, accumulate);
+    } else if (n == 5) {
+      const int blocks = (N + 23) / 24;
+      k_q4k_fast_gemv_staged<5, 3, true, 2, OutSegT><<<blocks, 256, 0, stream>>>(d_w, rb, N, K, xm, ldx, n, m0, out_segs, accumulate);
+    } else if (n == 6) {
+      const int blocks = (N + 23) / 24;
+      k_q4k_fast_gemv_staged<6, 3, false, 2, OutSegT><<<blocks, 256, 0, stream>>>(d_w, rb, N, K, xm, ldx, n, m0, out_segs, accumulate);
+    } else if (n == 7) {
+      const int blocks = (N + 23) / 24;
+      k_q4k_fast_gemv_staged<7, 3, true, 2, OutSegT><<<blocks, 256, 0, stream>>>(d_w, rb, N, K, xm, ldx, n, m0, out_segs, accumulate);
+    } else {
+      const int blocks = (N + 23) / 24;
+      k_q4k_fast_gemv_staged<8, 3, true, 2, OutSegT><<<blocks, 256, 0, stream>>>(d_w, rb, N, K, xm, ldx, n, m0, out_segs, accumulate);
+    }
+  }
+}
+
 // ---- Kernel 2: Coalesced Strip Unpack -> FP16 for Ampere Tensor Core cuBLAS Prefill (M >= 16) ----
 template <int T>
 __global__ void __launch_bounds__(256) k_unpack_ggml_strip_f16(
@@ -989,6 +1358,20 @@ inline void dispatch_ggml_typed_sm86(cudaStream_t stream,
                                      bool exact_fp32, bool allow_tc,
                                      void* d_w_unpack_scratch, size_t unpack_scratch_bytes,
                                      const GgmlIqLutBlob* luts) {
+  // For Q4_K decode and speculative-verify batches (M <= 32), the fused vectorized
+  // GEMV avoids full-weight FP16 unpack traffic and outperforms strip-unpack + cuBLAS.
+  if constexpr (T == T_Q4_K) {
+    if (M <= 32) {
+      const bool aligned = ((K & 511) == 0) && ((rb & 15u) == 0u) &&
+                           ((reinterpret_cast<uintptr_t>(d_w) & 15u) == 0u) &&
+                           ((reinterpret_cast<uintptr_t>(d_x) & 15u) == 0u) &&
+                           (M == 1 || (ldx & 3) == 0);
+      if (aligned) {
+        launch_q4k_fast_gemv_sm86<OutSegT>(stream, d_w, rb, N, K, d_x, ldx, M, out_segs, accumulate);
+        return;
+      }
+    }
+  }
   if (!exact_fp32 && allow_tc && M >= 16 && d_w_unpack_scratch != nullptr && unpack_scratch_bytes > 0 &&
       dynamic_cublas().available()) {
     auto overlaps = [](const void* a, size_t ab, const void* b, size_t bb) -> bool {
@@ -1120,6 +1503,16 @@ inline void dispatch_ggml_typed_sm86(cudaStream_t stream,
           }
         }
       }
+    }
+  }
+  if constexpr (T == T_Q4_K) {
+    const bool aligned = ((K & 511) == 0) && ((rb & 15u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(d_w) & 15u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(d_x) & 15u) == 0u) &&
+                         (M == 1 || (ldx & 3) == 0);
+    if (aligned) {
+      launch_q4k_fast_gemv_sm86<OutSegT>(stream, d_w, rb, N, K, d_x, ldx, M, out_segs, accumulate);
+      return;
     }
   }
   const int grid = (N + 7) / 8;

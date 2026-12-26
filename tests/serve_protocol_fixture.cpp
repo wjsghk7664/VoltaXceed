@@ -7959,6 +7959,115 @@ void test_v100_audit_moe_serve_regressions() {
 
 }  // namespace
 
+
+void test_utf8_partial_truncation_at_max_tokens() {
+  // Build a minimal byte-level vocabulary where "OK" is token 0, each test byte is its own
+  // token, "Z" is a trailing ASCII token, and "<|im_end|>" is EOS.
+  const char* kTmpl = "{% for m in messages %}{{ m.content }}{% endfor %}";
+  vx::serve::VocabData vd = make_test_vocab(kTmpl);
+  const int32_t eos_id = vd.eos;
+  const std::vector<std::string> cases = {
+      "\xc2\xa2",          // 2-byte UTF-8: ¢
+      "\xed\x95\x9c",      // 3-byte UTF-8: 한
+      "\xf0\x9f\x98\x80",  // 4-byte UTF-8: 😀
+      "\xef\xbf\xbd",      // literal U+FFFD (must survive when complete)
+  };
+
+  vx::serve::Tokenizer tok(vd);
+  vx::serve::ChatTemplate tmpl(vd.chat_template, "", "<|im_end|>");
+  auto trie = make_trie(tok);
+
+  struct ScriptedBackend final : public vx::serve::Backend {
+    std::unique_ptr<vx::serve::Backend> inner;
+    std::vector<int32_t> script;
+    std::map<int, size_t> pos;
+    int32_t eos_tok = 0;
+    explicit ScriptedBackend(const vx::serve::MockConfig& c) : inner(vx::serve::make_mock_backend(c)), eos_tok(c.eos.empty() ? 0 : c.eos[0]) {}
+    void set_script(std::vector<int32_t> s) { script = std::move(s); }
+    const vx::serve::BackendInfo& info() const override { return inner->info(); }
+    int open() override { return inner->open(); }
+    void close(int slot) override { inner->close(slot); }
+    int position(int slot) const override { return inner->position(slot); }
+    vx::serve::BackendStats stats() const override { return inner->stats(); }
+    void prefill(std::vector<vx::serve::PrefillItem>& items) override {
+      inner->prefill(items);
+      for (auto& it : items) {
+        pos[it.slot] = 0;
+        if (it.want_logits && !script.empty()) {
+          std::fill(it.logits.begin(), it.logits.end(), -10.f);
+          it.logits[static_cast<size_t>(script[0])] = 10.f;
+          pos[it.slot] = 1;
+        }
+      }
+    }
+    void decode(std::vector<vx::serve::DecodeItem>& items) override {
+      inner->decode(items);
+      for (auto& it : items) {
+        const size_t p = pos[it.slot];
+        const int32_t next = (p < script.size()) ? script[p] : eos_tok;
+        pos[it.slot] = p + 1;
+        it.out = {next};
+        it.drafted = 0;
+      }
+    }
+  };
+
+  vx::serve::MockConfig mc;
+  mc.n_vocab = tok.n_vocab();
+  mc.eos = {eos_id};
+  mc.eos_after = 64;
+  mc.max_slots = 4;
+  mc.max_context = 512;
+  mc.max_rows = 4;
+  auto b = std::make_unique<ScriptedBackend>(mc);
+  vx::serve::SchedConfig sc;
+  sc.radix_cache = false;
+  sc.park_slots = 0;
+  sc.max_snapshots = 0;
+  vx::serve::Scheduler sched(*b, sc);
+  vx::serve::ApiConfig ac;
+  ac.model_id = "utf8-trunc-model";
+  vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+  const auto ok_toks = tok.encode("OK", false);
+  const auto z_toks = tok.encode("Z", false);
+  for (const std::string& ch : cases) {
+    const auto ch_toks = tok.encode(ch, false);
+    check(ch_toks.size() == ch.size(), "UTF-8 truncation test expects 1 byte per token");
+    std::vector<int32_t> script = ok_toks;
+    script.insert(script.end(), ch_toks.begin(), ch_toks.end());
+    script.insert(script.end(), z_toks.begin(), z_toks.end());
+    script.push_back(eos_id);
+    b->set_script(script);
+
+    for (size_t n = 1; n <= ch.size(); ++n) {
+      const std::string expected = (n == ch.size()) ? ("OK" + ch) : "OK";
+      const int limit = static_cast<int>(ok_toks.size() + n);
+      const json creq = {{"model", "utf8-trunc-model"},
+                         {"messages", json::array({{{"role", "user"}, {"content", "hi"}}})},
+                         {"max_tokens", limit},
+                         {"temperature", 0}};
+      const auto cres = api.chat(creq.dump());
+      check(cres.reply.status == 200, "UTF-8 truncation chat status 200");
+      const json cbody = json::parse(cres.reply.body);
+      const json cch = cbody["choices"][0];
+      check(cch["finish_reason"] == "length", "UTF-8 truncation chat hits length");
+      check(cch["message"]["content"] == expected, "UTF-8 truncation chat keeps only complete UTF-8");
+
+      const json rreq = {{"model", "utf8-trunc-model"},
+                         {"prompt", "hi"},
+                         {"max_tokens", limit},
+                         {"temperature", 0}};
+      const auto rres = api.completions(rreq.dump());
+      check(rres.reply.status == 200, "UTF-8 truncation completions status 200");
+      const json rbody = json::parse(rres.reply.body);
+      const json rch = rbody["choices"][0];
+      check(rch["finish_reason"] == "length", "UTF-8 truncation completions hits length");
+      check(rch["text"] == expected, "UTF-8 truncation completions keeps only complete UTF-8");
+    }
+  }
+}
+
 int main() {
   try {
     test_think_without_prefill_and_budget();
@@ -7994,6 +8103,7 @@ int main() {
     test_v040_usability_suite();
     test_v100_wave2_serve_convergence();
     test_v100_audit_moe_serve_regressions();
+    test_utf8_partial_truncation_at_max_tokens();
     std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";
     return 0;
   } catch (const std::exception& e) {

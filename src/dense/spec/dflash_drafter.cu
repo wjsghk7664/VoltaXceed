@@ -248,7 +248,13 @@ DFlashSpec parse_dflash_spec(const vx::gguf::ModelFiles& mf) {
   s.n_head_kv = u32_or("dflash.attention.head_count_kv", 8);
   s.head_dim = u32_or("dflash.attention.key_length", s.n_embd / std::max(1, s.n_head));
   s.block_size = std::clamp(u32_or("dflash.block_size", 16), 2, engine::kMaxSpecWindow);
-  s.mask_token_id = static_cast<int32_t>(u32_or("dflash.mask_token_id", 4));
+  if (const auto* mk = mf.kv("dflash.mask_token_id")) {
+    s.mask_token_id = static_cast<int32_t>(mk->as_int());
+  } else if (const auto* mk_tok = mf.kv("tokenizer.ggml.mask_token_id")) {
+    s.mask_token_id = static_cast<int32_t>(mk_tok->as_int());
+  } else {
+    s.mask_token_id = 4;
+  }
   s.rms_eps = f32_or("dflash.attention.layer_norm_rms_epsilon", 1e-6f);
   s.rope_base = f32_or("dflash.rope.freq_base", 1000000.0f);
   s.sliding_window = u32_or("dflash.attention.sliding_window", 2048);
@@ -265,13 +271,20 @@ DFlashSpec parse_dflash_spec(const vx::gguf::ModelFiles& mf) {
                  (mf.tensor("selector_hidden.weight") != nullptr);
 
   const auto* tids = mf.kv("dflash.target_layer_ids");
-  if (!tids || tids->ints.empty()) vx::fail("DFlash GGUF missing 'dflash.target_layer_ids'");
+  if (!tids || tids->ints.empty()) tids = mf.kv("dflash.target_layers");
+  if (!tids || tids->ints.empty()) {
+    vx::fail("DFlash GGUF missing 'dflash.target_layer_ids' (or 'dflash.target_layers')");
+  }
   for (int64_t id : tids->ints) s.target_layer_ids.push_back(static_cast<int32_t>(id));
 
   s.layer_is_sliding.assign(static_cast<size_t>(s.n_layer), false);
   if (const auto* lt = mf.kv("dflash.layer_types"); lt && !lt->strings.empty()) {
     for (int l = 0; l < s.n_layer && static_cast<size_t>(l) < lt->strings.size(); ++l) {
       s.layer_is_sliding[static_cast<size_t>(l)] = (lt->strings[static_cast<size_t>(l)] == "sliding_attention");
+    }
+  } else if (const auto* swp = mf.kv("dflash.attention.sliding_window_pattern"); swp && !swp->ints.empty()) {
+    for (int l = 0; l < s.n_layer && static_cast<size_t>(l) < swp->ints.size(); ++l) {
+      s.layer_is_sliding[static_cast<size_t>(l)] = (swp->ints[static_cast<size_t>(l)] != 0);
     }
   }
 
@@ -2735,7 +2748,10 @@ struct DFlashDrafter::Impl {
     }
 
     w_fc = df_upload_2d_tensor(mf, "fc.weight", spec.n_embd, spec.concat_tap_dim());
-    d_hidden_norm = df_upload_f32_tensor(mf, "hidden_norm.weight", spec.n_embd);
+    const char* hnorm_key = (mf.tensor("hidden_norm.weight") != nullptr)
+                                ? "hidden_norm.weight"
+                                : "enc.output_norm.weight";
+    d_hidden_norm = df_upload_f32_tensor(mf, hnorm_key, spec.n_embd);
     d_output_norm = df_upload_f32_tensor(mf, "output_norm.weight", spec.n_embd);
 
     const int n_vocab = target.spec().n_vocab;
@@ -2792,20 +2808,26 @@ struct DFlashDrafter::Impl {
       }
       lg.ffn_down = df_upload_2d_tensor(mf, p + "ffn_down.weight", spec.n_embd, spec.n_ff);
 
-      if (mf.tensor(p + "attn_conv_base.weight") != nullptr) {
+      const std::string acb_key = (mf.tensor(p + "attn_conv_base.weight") != nullptr)
+                                      ? (p + "attn_conv_base.weight")
+                                      : (p + "attn_conv_base");
+      if (mf.tensor(acb_key) != nullptr) {
         if (spec.conv_kernel_size <= 0) spec.conv_kernel_size = 2;
         if (spec.conv_group_size <= 0) spec.conv_group_size = 16;
         const int base_elems = 2 * spec.conv_kernel_size * spec.n_embd;
-        lg.d_attn_conv_base = df_upload_f32_tensor(mf, p + "attn_conv_base.weight", base_elems);
+        lg.d_attn_conv_base = df_upload_f32_tensor(mf, acb_key, base_elems);
         lg.w_attn_conv_proj = df_upload_2d_tensor(mf, p + "attn_conv_proj.weight", spec.conv_proj_dim(), spec.n_embd);
         lg.has_attn_conv = true;
         any_conv = true;
       }
-      if (mf.tensor(p + "ffn_conv_base.weight") != nullptr) {
+      const std::string fcb_key = (mf.tensor(p + "ffn_conv_base.weight") != nullptr)
+                                      ? (p + "ffn_conv_base.weight")
+                                      : (p + "ffn_conv_base");
+      if (mf.tensor(fcb_key) != nullptr) {
         if (spec.conv_kernel_size <= 0) spec.conv_kernel_size = 2;
         if (spec.conv_group_size <= 0) spec.conv_group_size = 16;
         const int base_elems = 2 * spec.conv_kernel_size * spec.n_embd;
-        lg.d_ffn_conv_base = df_upload_f32_tensor(mf, p + "ffn_conv_base.weight", base_elems);
+        lg.d_ffn_conv_base = df_upload_f32_tensor(mf, fcb_key, base_elems);
         lg.w_ffn_conv_proj = df_upload_2d_tensor(mf, p + "ffn_conv_proj.weight", spec.conv_proj_dim(), spec.n_embd);
         lg.has_ffn_conv = true;
         any_conv = true;

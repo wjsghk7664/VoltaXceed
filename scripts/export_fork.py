@@ -732,7 +732,7 @@ def render_dense_ci_yml(spec: TargetSpec) -> str:
           set -euo pipefail
           cmake -S . -B build-arm64 -G Ninja -DCMAKE_BUILD_TYPE=Release \\
             -D{pfx}_CUDA=ON -D{pfx}_CUDA_ARCH=121a-real -D{pfx}_WERROR=ON
-          cmake --build build-arm64 --target {bin_name} {test_bin} dense_hyper_w3_fixture fitq_encoder vtq_encoder -j
+          cmake --build build-arm64 --target {bin_name} {test_bin} dense_hyper_w3_fixture fitq_encoder vtq_encoder -j 1
           ctest --test-dir build-arm64 --output-on-failure
 """
 
@@ -939,6 +939,16 @@ def export_moe_target(cx_root: Path, spec: TargetSpec, dest: Path, sync_existing
             if "__pycache__" in f.parts:
                 continue
             copy_file_maybe_rewrite(f, dest / rel, rewrite_dense_inc=False)
+            copied += 1
+
+    # Additive-sync runtime assets/ without deleting fork-specific media (e.g. README charts/GIFs).
+    src_assets = cx_root / "assets"
+    if src_assets.is_dir():
+        for af in sorted(src_assets.rglob("*")):
+            if not af.is_file() or "__pycache__" in af.parts:
+                continue
+            rel = af.relative_to(cx_root)
+            copy_file_maybe_rewrite(af, dest / rel, rewrite_dense_inc=False)
             copied += 1
 
     # Copy top-level CMakeLists.txt, MIT license, third-party notices, and LF attributes.

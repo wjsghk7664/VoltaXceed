@@ -2163,7 +2163,13 @@ struct ApiSink final : Sink {
   void on_done(Finish f, const Usage& u, const std::string& err) override {
     if (f != Finish::Cancel && f != Finish::Error) {
       try {
-        if (!router.stopped()) router.feed(dec.flush());
+        const bool truncated = (f == Finish::Length || f == Finish::ContextFull);
+        // push() already emitted every complete UTF-8 character; at a token or context
+        // limit any bytes still buffered in dec are an incomplete trailing UTF-8 sequence.
+        if (!router.stopped() && !truncated) {
+          const std::string tail = dec.flush();
+          if (!tail.empty()) router.feed(tail);
+        }
         router.flush();
       } catch (...) {
       }
