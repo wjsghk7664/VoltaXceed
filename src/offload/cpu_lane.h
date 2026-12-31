@@ -280,6 +280,10 @@ class CpuLane {
   uint32_t l3_groups() const noexcept { return l3_groups_; }
 
  private:
+  struct E2Cache;
+  struct E2CacheDeleter {
+    void operator()(E2Cache* p) const noexcept;
+  };
   struct Worker {
     int id = 0;
     int numa_node = -1;
@@ -289,7 +293,16 @@ class CpuLane {
     CpuLaneStats st;
     uint32_t dq_seen = 0;   // the queue head at this worker's last scan that found nothing to claim
     bool dq_idle = false;
+    uint64_t max_gen = 0;   // monotonic generation water-mark owned exclusively by this worker
+    uint64_t xbuf_gen = 0;
+    int xbuf_T = 0;
+    const float* xbuf_ptrs[kItemRows] = {};
+    std::unique_ptr<E2Cache, E2CacheDeleter> e2;
   };
+  const float* ensure_xbuf(Worker* w, uint64_t generation, int T, const float* const* row_ptrs) const;
+  int compute_chunk_impl(int layer, int expert, int chunk, const float* x, int ldx, int T,
+                         const float* const* row_ptrs, uint64_t generation, Worker* w,
+                         double* out, int ldo, float* hbuf, bool allow_hobbit_q4) const;
   struct alignas(64) AreaNumaQueue {
     std::atomic_flag lock = ATOMIC_FLAG_INIT;
     uint32_t pub = 0;

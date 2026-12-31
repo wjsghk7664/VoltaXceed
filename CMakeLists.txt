@@ -1058,6 +1058,12 @@ target_include_directories(vx-offload-spec-policy-fixture PRIVATE src)
 add_test(NAME vx-offload-spec-policy-fixture COMMAND vx-offload-spec-policy-fixture)
 set_tests_properties(vx-offload-spec-policy-fixture PROPERTIES TIMEOUT 30)
 
+add_executable(vx-cpu-lane-cache-fixture tests/cpu_lane_cache_fixture.cpp)
+target_include_directories(vx-cpu-lane-cache-fixture PRIVATE src)
+target_link_libraries(vx-cpu-lane-cache-fixture PRIVATE vxhost)
+add_test(NAME vx-cpu-lane-cache-fixture COMMAND vx-cpu-lane-cache-fixture)
+set_tests_properties(vx-cpu-lane-cache-fixture PROPERTIES TIMEOUT 30)
+
 add_executable(vx-tpep-cublas-fixture tests/tpep_cublas_fixture.cpp)
 target_include_directories(vx-tpep-cublas-fixture PRIVATE src)
 target_link_libraries(vx-tpep-cublas-fixture PRIVATE vxhost)
