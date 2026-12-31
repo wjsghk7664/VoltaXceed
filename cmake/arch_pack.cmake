@@ -109,6 +109,18 @@ macro(cx_resolve_arch_packs _vx_cuda_on _vx_cuda_arch_list)
     endif()
   endforeach()
 
+  # Ada (sm_89), Hopper (sm_90a), and Blackwell (sm_100a/103a/120a/121a) all inherit Ampere's
+  # sm_80+ Tensor Core / IMMA / Q8S-HC / prefill base pack (matching fork/profiles/{ada,hopper,blackwell}xceed.cmake).
+  # Auto-include 'ampere' whenever any sm_89+ pack is requested so standalone `-DCX_ARCH_PACK=ada|hopper|blackwell`
+  # never silently locks out sm_80+ kernels, decode hooks, or registry policies.
+  set(_cx_ampere_implicit FALSE)
+  if(("ada" IN_LIST _cx_expanded_packs OR "hopper" IN_LIST _cx_expanded_packs OR "blackwell" IN_LIST _cx_expanded_packs)
+     AND NOT ("ampere" IN_LIST _cx_expanded_packs)
+     AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/arch/ampere/arch_pack.cmake")
+    list(APPEND _cx_expanded_packs "ampere")
+    set(_cx_ampere_implicit TRUE)
+  endif()
+
   # Always include portable fallback pack last so unspecialized ops/models run cleanly on every SM.
   list(APPEND _cx_expanded_packs "portable")
   list(REMOVE_DUPLICATES _cx_expanded_packs)
@@ -164,7 +176,7 @@ macro(cx_resolve_arch_packs _vx_cuda_on _vx_cuda_arch_list)
       elseif(_p STREQUAL "ampere")
         if(CX_AMPERE_CUDA_ARCHS)
           list(APPEND CX_ACTIVE_ARCH_PACKS "ampere")
-        elseif(_cx_is_auto_all)
+        elseif(_cx_is_auto_all OR _cx_ampere_implicit)
           message(STATUS "CUDAXceed multi-pack: skipping 'ampere' CUDA pack (no sm_80+ target in VX_CUDA_ARCH='${${_vx_cuda_arch_list}}')")
         else()
           message(WARNING "CUDAXceed: 'ampere' pack requested, but no sm_80+ target is in VX_CUDA_ARCH='${${_vx_cuda_arch_list}}'; skipping ampere device kernels.")
@@ -211,6 +223,10 @@ macro(cx_resolve_arch_packs _vx_cuda_on _vx_cuda_arch_list)
     string(REGEX REPLACE "[^A-Z0-9_]" "_" _p_upper "${_p_upper}")
     add_compile_definitions("CX_ARCH_PACK_${_p_upper}=1")
   endforeach()
+  if("ampere" IN_LIST CX_ACTIVE_ARCH_PACKS OR "ada" IN_LIST CX_ACTIVE_ARCH_PACKS OR
+     "hopper" IN_LIST CX_ACTIVE_ARCH_PACKS OR "blackwell" IN_LIST CX_ACTIVE_ARCH_PACKS)
+    add_compile_definitions(CX_ARCH_HAS_SM80_PLUS=1)
+  endif()
 endmacro()
 
 function(cx_apply_arch_pack)

@@ -599,7 +599,8 @@ struct Ds41SuperBalExpertCost {
 //   squarely at `nt* ~ 20..28` (~24 for mixed VTQ_T2/T3 Opt265) while scaling cleanly across slabs & topologies.
 inline Ds41SuperBalExpertCost ds41_super_bal_expert_cost(size_t exp_slab_bytes, int nt, bool has_vtq_fast,
                                                          int cc_major = 7, int cpu_threads = 64,
-                                                         int cc_minor = 0, double gpu_h2d_ref = 1.10) {
+                                                         int cc_minor = 0, double gpu_h2d_ref = 1.10,
+                                                         bool has_pinned_zc_cold = false) {
   const double slab_scale = std::max(0.40, static_cast<double>(exp_slab_bytes) / 13824000.0);
   const double ntd = static_cast<double>(std::max(0, nt));
   double cpu_base = (has_vtq_fast ? 0.055 : 0.160) * slab_scale;
@@ -607,16 +608,16 @@ inline Ds41SuperBalExpertCost ds41_super_bal_expert_cost(size_t exp_slab_bytes, 
   double gpu_h2d = gpu_h2d_ref * slab_scale;
   double gpu_slope = 0.0020;
   if (cc_major >= 8) {
-    // Ampere/Ada PCIe Gen4 (~26 GB/s H2D + 312+ TFLOPS TC) or Blackwell Gen5 (~56 GB/s H2D):
-    // Live-calibrated on 2x A100 SXM4 80GB (28-thread cgroup Vtq3Fast) and 2x RTX 4090 (Ada 3T-NT):
-    // scale CPU cost inversely when running under reduced cgroup/core quotas (<64 threads).
+    // Ampere/Ada PCIe Gen4 (~26 GB/s H2D + 312+ TFLOPS TC), Hopper Gen5 (~55 GB/s zero-copy pinned H2D),
+    // or Blackwell Gen5 (~56 GB/s H2D): scale CPU cost inversely under reduced core/cgroup quotas (<64 threads).
     const bool is_ada = (cc_major == 8 && cc_minor >= 9);
+    const bool hopper_zc = has_pinned_zc_cold && (cc_major >= 9);
     const double cpu_scale =
         (cpu_threads > 0 && cpu_threads < 64) ? std::min(3.2, 64.0 / static_cast<double>(cpu_threads)) : 1.0;
     cpu_base = (has_vtq_fast ? 0.080 : 0.190) * slab_scale * cpu_scale;
     cpu_slope = (has_vtq_fast ? 0.020 : 0.028) * cpu_scale;
-    gpu_h2d = ((cc_major >= 12) ? 0.30 : (is_ada ? 0.24 : 0.46)) * slab_scale;
-    gpu_slope = (cc_major >= 12) ? 0.0008 : 0.0010;
+    gpu_h2d = (hopper_zc ? 0.26 : ((cc_major >= 12) ? 0.30 : (is_ada ? 0.24 : 0.46))) * slab_scale;
+    gpu_slope = (cc_major >= 12 || hopper_zc) ? 0.0008 : 0.0010;
   }
   return {cpu_base + cpu_slope * ntd, gpu_h2d + gpu_slope * ntd};
 }
@@ -2111,6 +2112,125 @@ inline bool ds41_host_iommu_strict_pcie() {
 inline Ds41P2pPolicy ds41_runtime_p2p_policy(bool is_handoff = false) {
   return ds41_parse_p2p_policy(std::getenv("VXDS_P2P"),
                                is_handoff ? std::getenv("VXDS_DISABLE_P2P_HANDOFF") : nullptr);
+}
+
+// ============================================================================================================
+// Hopper 1x H100 Roofline: Zero-Copy Pinned Cold Arena, Decode GPU-Cold Steal, Super-Chunk & S3-FIFO Policies
+// ============================================================================================================
+
+struct Ds41PinColdArenaInput {
+  int env_override = -1;                 // VXDS_PIN_COLD_ARENA: -1 = auto, 0 = off, 1 = force on
+  int n_numa = 1;
+  bool use_vtq3_fast = false;
+  bool use_vtq2_fast = false;
+  bool striped_done = false;
+  int cc_major = 0;
+  uint64_t shard_bytes = 0ULL;
+  uint64_t live_mem_avail_bytes = 0ULL;
+  uint64_t other_pending_canon_bytes = 0ULL;
+  uint64_t min_unpinned_reserve_bytes = 48ULL << 30;
+};
+
+// Decide whether to chunk-register the single-NUMA canonical cold arena via `cudaHostRegisterReadOnly`
+// for zero-copy PCIe DMA directly from host DDR5 (eliminating ColdCopyPool host-to-host double copy).
+// Keeps at least `min_unpinned_reserve_bytes` (default 48 GiB) unpinned for OS + Engram mmap page cache.
+inline constexpr bool ds41_decide_pin_cold_arena(const Ds41PinColdArenaInput& in) {
+  if (in.env_override == 0) return false;
+  if (in.n_numa != 1 || in.use_vtq3_fast || in.use_vtq2_fast || in.striped_done || in.shard_bytes == 0ULL) {
+    return false;
+  }
+  if (in.env_override > 0) return true;
+  if (in.cc_major < 8) return false;
+  const uint64_t total_cold =
+      (in.shard_bytes > UINT64_MAX - in.other_pending_canon_bytes)
+          ? UINT64_MAX
+          : (in.shard_bytes + in.other_pending_canon_bytes);
+  const uint64_t req =
+      (total_cold > UINT64_MAX - in.min_unpinned_reserve_bytes)
+          ? UINT64_MAX
+          : (total_cold + in.min_unpinned_reserve_bytes);
+  return in.live_mem_avail_bytes >= req;
+}
+
+struct Ds41HopperDecStealInput {
+  int dec_gpu_cold_env = -1;      // VXDS_DECODE_GPU_COLD: -1 = auto, 0 = off, >0 = on
+  int dec_gpu_min_cold_env = -1;  // VXDS_DECODE_GPU_MIN_COLD / VXDS_DEC_GPU_MIN_COLD: <0 = unset
+  int cc_major = 0;
+  int ep_size = 1;
+  int M = 1;
+  bool has_vtq3_fast = false;
+  bool has_pinned_zc_cold = false;
+  int cpu_threads = 1;
+};
+
+struct Ds41HopperDecStealPolicy {
+  bool auto_hopper_dec_steal = false;
+  int min_cold_experts = 4;
+  double default_gpu_dec_ref_ms = 0.55;
+  double default_gpu_pf_ref_ms = 0.55;
+};
+
+// Hopper+ zero-copy PCIe Gen5 GPU-cold stealing & prefill calibration policy:
+//   - When `has_pinned_zc_cold` is true on `cc_major >= 9` (ep_size == 1, !has_vtq3_fast, cpu_threads <= 32),
+//     unlocks M >= 1 (`RAW`, `M=2`, `DSpark`, `C=8/16`), lowers `min_cold_experts` to 1, and calibrates
+//     zero-copy H2D latency (`gpu_dec_ref_ms = 0.27`, `gpu_pf_ref_ms = 0.26`).
+//   - When `!has_pinned_zc_cold`, preserves legacy M >= 3, min_cold=4, and `0.68 / 0.48` ms defaults.
+inline constexpr Ds41HopperDecStealPolicy ds41_default_hopper_zc_steal(const Ds41HopperDecStealInput& in) {
+  Ds41HopperDecStealPolicy out{};
+  const bool hopper_zc = in.has_pinned_zc_cold && (in.cc_major >= 9);
+  const int min_m = hopper_zc ? 1 : 3;
+  out.auto_hopper_dec_steal =
+      (in.dec_gpu_cold_env < 0) && (in.cc_major >= 9) && (in.ep_size == 1) &&
+      (in.M >= min_m) && !in.has_vtq3_fast && (in.cpu_threads <= 32);
+  if (in.dec_gpu_min_cold_env > 0) {
+    out.min_cold_experts = in.dec_gpu_min_cold_env;
+  } else {
+    out.min_cold_experts = in.has_pinned_zc_cold ? 1 : 4;
+  }
+  if (hopper_zc) {
+    out.default_gpu_dec_ref_ms = 0.27;
+    out.default_gpu_pf_ref_ms = 0.26;
+  } else if (in.cc_major >= 12) {
+    out.default_gpu_dec_ref_ms = 0.45;
+    out.default_gpu_pf_ref_ms = 0.30;
+  } else if (in.cc_major >= 9) {
+    out.default_gpu_dec_ref_ms = 0.68;
+    out.default_gpu_pf_ref_ms = 0.48;
+  } else {
+    out.default_gpu_dec_ref_ms = 0.55;
+    out.default_gpu_pf_ref_ms = 0.55;
+  }
+  return out;
+}
+
+inline constexpr int ds41_default_s3_cooldown(bool has_pinned_zc_cold) {
+  return has_pinned_zc_cold ? 4 : 32;
+}
+
+inline constexpr int ds41_default_s3_spec_rows(bool has_pinned_zc_cold) {
+  return has_pinned_zc_cold ? 2 : 1;
+}
+
+// Promote Hopper sm_90 (`>= 70 GiB` total VRAM: both H100 80GB and H200 141GB) super-chunk prefill to 16384
+// (clamped to `[max_chunk, min(max_ctx, super_hard_cap)]`): costs only ~0.90 GiB extra super-chunk reserve
+// (~67-100 tail experts, ~1.3% of H100 resident slots) while cutting 16K/32K cold sweeps by 2.67x-3x.
+inline constexpr int ds41_hopper_promote_super_chunk(int planned_chunk,
+                                                     int cc_major,
+                                                     int cc_minor,
+                                                     uint64_t vram_total_bytes,
+                                                     uint64_t vram_free_bytes,
+                                                     int max_ctx,
+                                                     int max_chunk,
+                                                     int super_hard_cap) {
+  if (cc_major == 9 && cc_minor == 0 &&
+      vram_total_bytes >= (70ULL << 30) && vram_free_bytes >= (16ULL << 30)) {
+    const int target = (max_ctx < 16384) ? max_ctx : 16384;
+    const int lo = (max_chunk > 0) ? max_chunk : 1;
+    const int hi = (super_hard_cap >= lo) ? super_hard_cap : lo;
+    const int clamped = (target < lo) ? lo : ((target > hi) ? hi : target);
+    return (clamped > planned_chunk) ? clamped : planned_chunk;
+  }
+  return planned_chunk;
 }
 
 }  // namespace vx::ds41

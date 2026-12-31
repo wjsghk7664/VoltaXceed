@@ -637,7 +637,7 @@ inline void register_tc2_dispatch_meta(Registry& reg, const void* gemv2_launcher
         e.default_mode_only = true;
         e.bit_class = kBitTc2Dispatch;
         e.verdicts.clear();
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_HAS_SM80_PLUS)
         // Ampere sm_80+ native mma.m16n8k16 2-limb hi+lo FP32-acc: enable in Mode::Default Pass-1
         // alongside dense2 so cold-L2 autotuned winners are selected (Mode::Exact & Mode::Reproducible
         // remain excluded via default_mode_only=true and batch_invariant=false).
@@ -659,8 +659,8 @@ inline void register_tc2_dispatch_meta(Registry& reg, const void* gemv2_launcher
                     "MIT (c) 2026 Niko1221 and the Strata contributors; MIT (c) 2023-2026 The ggml authors; MIT (VoltaXceed)",
                     "native sm_75+ mma.m16n8k16/m16n8k8 decode GEMV over 15 raw GGUF formats"};
         e.launcher = base.op == "gemv" ? tc2_launcher : nullptr;
-#if defined(CX_ARCH_PACK_AMPERE) && defined(CX_ARCH_PACK_TURING)
-        // Preserve sm_75 Turing kcheck-compat entry in multi-arch builds where both Turing & Ampere packs are active.
+#if (defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_HAS_SM80_PLUS)) && defined(CX_ARCH_PACK_TURING)
+        // Preserve sm_75 Turing kcheck-compat entry in multi-arch builds where both Turing & Ampere+ packs are active.
         {
           Entry t75 = e;
           t75.card = CardMatch{-1, -1, 0, UINT64_MAX, 75, 75};

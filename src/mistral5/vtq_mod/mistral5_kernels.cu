@@ -6771,10 +6771,14 @@ __global__ void __launch_bounds__(256) m5_dsa_radix_select_kernel(
   for (int i = tid; i < 2048; i += 256) hist[i] = 0u;
   __syncthreads();
   auto hist_add_warp = [&](uint32_t bin, bool valid) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
     const unsigned active = __ballot_sync(0xffffffffu, valid);
     if (!valid) return;
     const unsigned same = __match_any_sync(active, bin);
     if (lane == (__ffs(same) - 1)) atomicAdd(&hist[bin], static_cast<uint32_t>(__popc(same)));
+#else
+    if (valid) atomicAdd(&hist[bin], 1u);
+#endif
   };
   if ((reinterpret_cast<uintptr_t>(keys) & 15u) == 0u) {
     const int kv_len4 = kv_len >> 2;

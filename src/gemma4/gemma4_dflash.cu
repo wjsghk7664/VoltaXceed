@@ -18,6 +18,7 @@
 #include "core/error.h"
 #include "core/ggml_types.h"
 #include "gguf/gguf.h"
+#include "gpu/engine.h"
 #include "platform/platform.h"
 #include "quant/dequant.h"
 
@@ -36,6 +37,26 @@ namespace {
 
 constexpr int kDfIngestChunk = 64;
 constexpr int kDfMaxBlock = 32;
+
+size_t compute_g4df_usable_vram(int dev, size_t free_b, size_t total_b) {
+  size_t eff_free = free_b;
+#if defined(_WIN32)
+  if (total_b > 0) {
+    int tcc = 0;
+    (void)cudaDeviceGetAttribute(&tcc, cudaDevAttrTccDriver, dev);
+    if (!tcc) {
+      const size_t wddm_cap = gpu::wddm_proc_cap_bytes(total_b, false);
+      const size_t used_est = (total_b > eff_free) ? (total_b - eff_free) : 0u;
+      const size_t cap_left = (wddm_cap > used_est) ? (wddm_cap - used_est) : 0u;
+      eff_free = std::min(eff_free, cap_left);
+    }
+  }
+#else
+  (void)dev;
+  (void)total_b;
+#endif
+  return eff_free;
+}
 
 struct DevWeight {
   uint8_t* ptr = nullptr;
@@ -382,6 +403,7 @@ struct Gemma4DFlash::Impl {
   struct Layer {
     bool is_sliding = false;
     bool is_causal = false;
+    bool kv_in_ram = false;
     int kv_cap = 0;
     float* d_attn_norm = nullptr;
     float* d_ffn_norm = nullptr;
@@ -390,6 +412,8 @@ struct Gemma4DFlash::Impl {
     DevWeight wq, wk, wv, wo, wgate, wup, wdown;
     __half* d_k_cache = nullptr;  // [max_slots, kv_cap, n_head_kv, head_dim]
     __half* d_v_cache = nullptr;
+    __half* h_k_cache = nullptr;  // non-null when spilled to zero-copy mapped pinned host RAM
+    __half* h_v_cache = nullptr;
   };
 
   DFlashSpec spec;
@@ -488,15 +512,48 @@ struct Gemma4DFlash::Impl {
     G4DF_CK(cudaDeviceSynchronize());
   }
 
-  void alloc_layer_kv(Layer& lg) {
+  void alloc_layer_kv(Layer& lg, size_t& vram_kv_budget, size_t& vram_kv_used) {
     const int swa_need = spec.sliding_window + std::max(kDfMaxBlock, kDfIngestChunk) + 16;
     const int lin_need = max_context + kDfMaxBlock + 16;
     lg.kv_cap = lg.is_sliding ? std::min(lin_need, swa_need) : lin_need;
     const size_t kv_b = static_cast<size_t>(max_slots) * lg.kv_cap * spec.kv_dim() * sizeof(__half);
-    G4DF_CK(cudaMalloc(&lg.d_k_cache, kv_b));
-    G4DF_CK(cudaMalloc(&lg.d_v_cache, kv_b));
-    G4DF_CK(cudaMemset(lg.d_k_cache, 0, kv_b));
-    G4DF_CK(cudaMemset(lg.d_v_cache, 0, kv_b));
+    const size_t pair_b = 2u * kv_b;
+    const bool spill_ram = (vram_kv_used + pair_b > vram_kv_budget);
+    lg.kv_in_ram = spill_ram;
+    if (spill_ram) {
+      G4DF_CK(cudaHostAlloc(&lg.h_k_cache, kv_b, cudaHostAllocMapped));
+      G4DF_CK(cudaHostAlloc(&lg.h_v_cache, kv_b, cudaHostAllocMapped));
+      std::memset(lg.h_k_cache, 0, kv_b);
+      std::memset(lg.h_v_cache, 0, kv_b);
+      G4DF_CK(cudaHostGetDevicePointer(&lg.d_k_cache, lg.h_k_cache, 0));
+      G4DF_CK(cudaHostGetDevicePointer(&lg.d_v_cache, lg.h_v_cache, 0));
+    } else {
+      vram_kv_used += pair_b;
+      G4DF_CK(cudaMalloc(&lg.d_k_cache, kv_b));
+      G4DF_CK(cudaMalloc(&lg.d_v_cache, kv_b));
+      G4DF_CK(cudaMemset(lg.d_k_cache, 0, kv_b));
+      G4DF_CK(cudaMemset(lg.d_v_cache, 0, kv_b));
+    }
+  }
+
+  void alloc_all_layer_kvs() {
+    size_t free_b = 0, total_b = 0;
+    G4DF_CK(cudaMemGetInfo(&free_b, &total_b));
+    const size_t usable_free = compute_g4df_usable_vram(device, free_b, total_b);
+    const size_t reserve_b = 256ull << 20;  // Keep >= 256 MiB headroom after DFlash KV for target LRU / cuBLAS
+    size_t vram_kv_budget = (usable_free > reserve_b) ? (usable_free - reserve_b) : 0u;
+    size_t vram_kv_used = 0;
+    // Prioritize smaller sliding-window layers in VRAM; spill full-context layers first if tight.
+    for (int l = 0; l < spec.n_layer; ++l) {
+      if (layers[static_cast<size_t>(l)].is_sliding) {
+        alloc_layer_kv(layers[static_cast<size_t>(l)], vram_kv_budget, vram_kv_used);
+      }
+    }
+    for (int l = 0; l < spec.n_layer; ++l) {
+      if (!layers[static_cast<size_t>(l)].is_sliding) {
+        alloc_layer_kv(layers[static_cast<size_t>(l)], vram_kv_budget, vram_kv_used);
+      }
+    }
   }
 
   void init_gguf(const gguf::ModelFiles& mf) {
@@ -525,9 +582,9 @@ struct Gemma4DFlash::Impl {
       lg.wgate = upload_2d(mf, p + "ffn_gate.weight", spec.n_ff, spec.n_embd);
       lg.wup = upload_2d(mf, p + "ffn_up.weight", spec.n_ff, spec.n_embd);
       lg.wdown = upload_2d(mf, p + "ffn_down.weight", spec.n_embd, spec.n_ff);
-      alloc_layer_kv(lg);
     }
     init_common_buffers();
+    alloc_all_layer_kvs();
   }
 
   void init_safetensors(const std::filesystem::path& path) {
@@ -565,20 +622,29 @@ struct Gemma4DFlash::Impl {
       lg.wgate = upload_sf_2d(ar, f, {p1 + "mlp.gate_proj.weight", p2 + "mlp.gate_proj.weight"}, spec.n_ff, spec.n_embd);
       lg.wup = upload_sf_2d(ar, f, {p1 + "mlp.up_proj.weight", p2 + "mlp.up_proj.weight"}, spec.n_ff, spec.n_embd);
       lg.wdown = upload_sf_2d(ar, f, {p1 + "mlp.down_proj.weight", p2 + "mlp.down_proj.weight"}, spec.n_embd, spec.n_ff);
-      alloc_layer_kv(lg);
     }
     init_common_buffers();
+    alloc_all_layer_kvs();
   }
 
   void cleanup() noexcept {
     (void)cudaSetDevice(device);
     kern::cublas_destroy(cublas);
     auto cf = [](auto*& p) { if (p) { (void)cudaFree(p); p = nullptr; } };
+    auto cfh = [](auto*& p) { if (p) { (void)cudaFreeHost(p); p = nullptr; } };
     for (auto& lg : layers) {
       cf(lg.d_attn_norm); cf(lg.d_ffn_norm); cf(lg.d_q_norm); cf(lg.d_k_norm);
       cf(lg.wq.ptr); cf(lg.wk.ptr); cf(lg.wv.ptr); cf(lg.wo.ptr);
       cf(lg.wgate.ptr); cf(lg.wup.ptr); cf(lg.wdown.ptr);
-      cf(lg.d_k_cache); cf(lg.d_v_cache);
+      if (lg.kv_in_ram) {
+        cfh(lg.h_k_cache);
+        cfh(lg.h_v_cache);
+        lg.d_k_cache = nullptr;
+        lg.d_v_cache = nullptr;
+      } else {
+        cf(lg.d_k_cache);
+        cf(lg.d_v_cache);
+      }
     }
     layers.clear();
     cf(w_fc.ptr); cf(d_hidden_norm); cf(d_output_norm);
@@ -586,7 +652,6 @@ struct Gemma4DFlash::Impl {
     cf(d_tap_f32); cf(d_fc_out); cf(d_ctx_feat); cf(d_x); cf(d_x_norm);
     cf(d_q); cf(d_k_raw); cf(d_v_raw); cf(d_attn_out); cf(d_proj_tmp);
     cf(d_gate_buf); cf(d_up_buf); cf(d_logits); cf(d_argmax); cf(d_split_scratch);
-    auto cfh = [](auto*& p) { if (p) { (void)cudaFreeHost(p); p = nullptr; } };
     cfh(h_argmax_pin);
   }
 
@@ -637,6 +702,11 @@ DFlashSlotSnapshot Gemma4DFlash::snapshot_slot(int slot, cudaStream_t s) const {
   snap.k.resize(n_lay);
   snap.v.resize(n_lay);
   const size_t kv_dim = static_cast<size_t>(impl_->spec.kv_dim());
+  bool any_ram_kv = false;
+  for (const auto& lg : impl_->layers) {
+    if (lg.kv_in_ram) { any_ram_kv = true; break; }
+  }
+  if (any_ram_kv) G4DF_CK(cudaStreamSynchronize(s));
   for (size_t l = 0; l < n_lay; ++l) {
     const auto& lg = impl_->layers[l];
     const int save_toks = lg.is_sliding ? lg.kv_cap : std::min(cl, lg.kv_cap);
@@ -645,10 +715,15 @@ DFlashSlotSnapshot Gemma4DFlash::snapshot_slot(int slot, cudaStream_t s) const {
     if (bytes > 0) {
       snap.k[l].resize(bytes);
       snap.v[l].resize(bytes);
-      G4DF_CK(cudaMemcpyAsync(snap.k[l].data(), lg.d_k_cache + static_cast<size_t>(slot) * slot_stride,
-                              bytes, cudaMemcpyDeviceToHost, s));
-      G4DF_CK(cudaMemcpyAsync(snap.v[l].data(), lg.d_v_cache + static_cast<size_t>(slot) * slot_stride,
-                              bytes, cudaMemcpyDeviceToHost, s));
+      if (lg.kv_in_ram) {
+        std::memcpy(snap.k[l].data(), lg.h_k_cache + static_cast<size_t>(slot) * slot_stride, bytes);
+        std::memcpy(snap.v[l].data(), lg.h_v_cache + static_cast<size_t>(slot) * slot_stride, bytes);
+      } else {
+        G4DF_CK(cudaMemcpyAsync(snap.k[l].data(), lg.d_k_cache + static_cast<size_t>(slot) * slot_stride,
+                                bytes, cudaMemcpyDeviceToHost, s));
+        G4DF_CK(cudaMemcpyAsync(snap.v[l].data(), lg.d_v_cache + static_cast<size_t>(slot) * slot_stride,
+                                bytes, cudaMemcpyDeviceToHost, s));
+      }
     }
   }
   G4DF_CK(cudaStreamSynchronize(s));
@@ -663,6 +738,11 @@ bool Gemma4DFlash::restore_slot(const DFlashSlotSnapshot& snap, int dst_slot, cu
   }
   G4DF_CK(cudaSetDevice(impl_->device));
   const size_t kv_dim = static_cast<size_t>(impl_->spec.kv_dim());
+  bool any_ram_kv = false;
+  for (const auto& lg : impl_->layers) {
+    if (lg.kv_in_ram) { any_ram_kv = true; break; }
+  }
+  if (any_ram_kv) G4DF_CK(cudaStreamSynchronize(s));
   for (size_t l = 0; l < impl_->layers.size(); ++l) {
     const auto& lg = impl_->layers[l];
     const size_t slot_stride = static_cast<size_t>(lg.kv_cap) * kv_dim;
@@ -672,12 +752,22 @@ bool Gemma4DFlash::restore_slot(const DFlashSlotSnapshot& snap, int dst_slot, cu
       return false;
     }
     if (!snap.k[l].empty()) {
-      G4DF_CK(cudaMemcpyAsync(lg.d_k_cache + static_cast<size_t>(dst_slot) * slot_stride,
-                              snap.k[l].data(), snap.k[l].size(), cudaMemcpyHostToDevice, s));
+      if (lg.kv_in_ram) {
+        std::memcpy(lg.h_k_cache + static_cast<size_t>(dst_slot) * slot_stride,
+                    snap.k[l].data(), snap.k[l].size());
+      } else {
+        G4DF_CK(cudaMemcpyAsync(lg.d_k_cache + static_cast<size_t>(dst_slot) * slot_stride,
+                                snap.k[l].data(), snap.k[l].size(), cudaMemcpyHostToDevice, s));
+      }
     }
     if (!snap.v[l].empty()) {
-      G4DF_CK(cudaMemcpyAsync(lg.d_v_cache + static_cast<size_t>(dst_slot) * slot_stride,
-                              snap.v[l].data(), snap.v[l].size(), cudaMemcpyHostToDevice, s));
+      if (lg.kv_in_ram) {
+        std::memcpy(lg.h_v_cache + static_cast<size_t>(dst_slot) * slot_stride,
+                    snap.v[l].data(), snap.v[l].size());
+      } else {
+        G4DF_CK(cudaMemcpyAsync(lg.d_v_cache + static_cast<size_t>(dst_slot) * slot_stride,
+                                snap.v[l].data(), snap.v[l].size(), cudaMemcpyHostToDevice, s));
+      }
     }
   }
   G4DF_CK(cudaStreamSynchronize(s));

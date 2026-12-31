@@ -6734,6 +6734,170 @@ void test_ds41_resident_kv_slots_and_batching_plan() {
   std::printf("[PASS] C11B multi-slot resident KV planner & ds41_select_resident_kv_slots verified\n");
 }
 
+void test_hopper_1x_h100_zc_and_s3_policies() {
+  using namespace vx::ds41;
+  constexpr uint64_t kGiB = 1ULL << 30;
+
+  // 1) Lever #1: Single-NUMA zero-copy pinned cold arena decision (`ds41_decide_pin_cold_arena`)
+  {
+    // 222 GiB host RAM + 142 GiB cold arena (48 GiB unpinned reserve: 142 + 48 = 190 <= 222) -> pins cleanly
+    Ds41PinColdArenaInput h100_ok{};
+    h100_ok.env_override = -1;
+    h100_ok.n_numa = 1;
+    h100_ok.use_vtq3_fast = false;
+    h100_ok.use_vtq2_fast = false;
+    h100_ok.striped_done = false;
+    h100_ok.cc_major = 9;
+    h100_ok.shard_bytes = 142ULL * kGiB;
+    h100_ok.live_mem_avail_bytes = 222ULL * kGiB;
+    require_true(ds41_decide_pin_cold_arena(h100_ok),
+                 "HopperZC: 222 GiB host RAM + 142 GiB cold arena (48 GiB reserve) activates zero-copy pin");
+
+    // Boundary exact fit (190 GiB) vs 1 byte short -> strict >= boundary
+    Ds41PinColdArenaInput exact = h100_ok;
+    exact.live_mem_avail_bytes = 190ULL * kGiB;
+    require_true(ds41_decide_pin_cold_arena(exact),
+                 "HopperZC: exact 142 + 48 = 190 GiB boundary activates pin");
+    exact.live_mem_avail_bytes = 190ULL * kGiB - 1ULL;
+    require_true(!ds41_decide_pin_cold_arena(exact),
+                 "HopperZC: 1 byte below 48 GiB reserve skips pin");
+
+    // 180 GiB host RAM + 142 GiB cold arena (48 GiB reserve: 190 > 180) -> skips pin safely (no OOM!)
+    Ds41PinColdArenaInput tight_ram = h100_ok;
+    tight_ram.live_mem_avail_bytes = 180ULL * kGiB;
+    require_true(!ds41_decide_pin_cold_arena(tight_ram),
+                 "HopperZC: 180 GiB host RAM + 142 GiB cold arena skips pin safely (no OOM)");
+
+    // Multi-NUMA (n_numa = 2) -> skips single-NUMA zero-copy pin safely (even with env=1)
+    Ds41PinColdArenaInput multi_numa = h100_ok;
+    multi_numa.n_numa = 2;
+    require_true(!ds41_decide_pin_cold_arena(multi_numa),
+                 "HopperZC: n_numa=2 skips single-NUMA zero-copy pin");
+    multi_numa.env_override = 1;
+    require_true(!ds41_decide_pin_cold_arena(multi_numa),
+                 "HopperZC: n_numa=2 stays off even under VXDS_PIN_COLD_ARENA=1");
+
+    // Vtq3Fast / Vtq2Fast / striped_done / cc_major < 8 -> skips pin safely
+    Ds41PinColdArenaInput vtq3_f = h100_ok;
+    vtq3_f.use_vtq3_fast = true;
+    require_true(!ds41_decide_pin_cold_arena(vtq3_f),
+                 "HopperZC: vtq3_fast=true skips canonical zero-copy pin");
+    Ds41PinColdArenaInput vtq2_f = h100_ok;
+    vtq2_f.use_vtq2_fast = true;
+    require_true(!ds41_decide_pin_cold_arena(vtq2_f),
+                 "HopperZC: vtq2_fast=true skips canonical zero-copy pin");
+    Ds41PinColdArenaInput already_done = h100_ok;
+    already_done.striped_done = true;
+    require_true(!ds41_decide_pin_cold_arena(already_done),
+                 "HopperZC: striped_done=true skips zero-copy pin");
+    Ds41PinColdArenaInput volta = h100_ok;
+    volta.cc_major = 7;
+    require_true(!ds41_decide_pin_cold_arena(volta),
+                 "HopperZC: auto mode requires cc_major >= 8 (skips Volta)");
+
+    // Explicit env overrides: VXDS_PIN_COLD_ARENA=0 disables on H100; =1 forces on tight RAM when single-NUMA canonical
+    Ds41PinColdArenaInput env_off = h100_ok;
+    env_off.env_override = 0;
+    require_true(!ds41_decide_pin_cold_arena(env_off),
+                 "HopperZC: VXDS_PIN_COLD_ARENA=0 disables pin");
+    Ds41PinColdArenaInput env_on = tight_ram;
+    env_on.env_override = 1;
+    require_true(ds41_decide_pin_cold_arena(env_on),
+                 "HopperZC: VXDS_PIN_COLD_ARENA=1 forces pin on single-NUMA canonical arena");
+  }
+
+  // 2) Lever #2 & #5: Hopper+ zero-copy decode steal (`M=1` RAW, `M=6` DSpark, `M=8` batch) & prefill calibration
+  {
+    auto make_h100_steal = [](int M, bool zc) {
+      Ds41HopperDecStealInput in{};
+      in.dec_gpu_cold_env = -1;
+      in.dec_gpu_min_cold_env = -1;
+      in.cc_major = 9;
+      in.ep_size = 1;
+      in.M = M;
+      in.has_vtq3_fast = false;
+      in.has_pinned_zc_cold = zc;
+      in.cpu_threads = 13;
+      return ds41_default_hopper_zc_steal(in);
+    };
+
+    // RAW M=1: OFF without zc, ON with zc (min_cold=1, gpu_dec=0.27, gpu_pf=0.26)
+    const auto raw_nozc = make_h100_steal(1, false);
+    const auto raw_zc = make_h100_steal(1, true);
+    require_true(!raw_nozc.auto_hopper_dec_steal && raw_nozc.min_cold_experts == 4 &&
+                     std::fabs(raw_nozc.default_gpu_dec_ref_ms - 0.68) < 1e-9 &&
+                     std::fabs(raw_nozc.default_gpu_pf_ref_ms - 0.48) < 1e-9,
+                 "HopperZC: M=1 RAW stays off without zero-copy pin (legacy 0.68/0.48 ms, min_cold=4)");
+    require_true(raw_zc.auto_hopper_dec_steal && raw_zc.min_cold_experts == 1 &&
+                     std::fabs(raw_zc.default_gpu_dec_ref_ms - 0.27) < 1e-9 &&
+                     std::fabs(raw_zc.default_gpu_pf_ref_ms - 0.26) < 1e-9,
+                 "HopperZC: M=1 RAW activates auto steal with zero-copy pin (0.27/0.26 ms, min_cold=1)");
+
+    // DSpark M=6 and C=8 batch M=8: ON for both, with lower thresholds/latency under zc
+    const auto dspark_nozc = make_h100_steal(6, false);
+    const auto dspark_zc = make_h100_steal(6, true);
+    const auto batch_nozc = make_h100_steal(8, false);
+    const auto batch_zc = make_h100_steal(8, true);
+    require_true(dspark_nozc.auto_hopper_dec_steal && dspark_zc.auto_hopper_dec_steal &&
+                     batch_nozc.auto_hopper_dec_steal && batch_zc.auto_hopper_dec_steal &&
+                     dspark_zc.min_cold_experts == 1 && dspark_nozc.min_cold_experts == 4,
+                 "HopperZC: M=6 DSpark and M=8 batch activate steal cleanly (min_cold 1 with zc vs 4 without)");
+
+    // Guards: ep_size > 1, has_vtq3_fast, cpu_threads > 32, or explicit VXDS_DECODE_GPU_COLD=0 disable auto steal
+    Ds41HopperDecStealInput guard_in{};
+    guard_in.cc_major = 9;
+    guard_in.M = 6;
+    guard_in.has_pinned_zc_cold = true;
+    guard_in.cpu_threads = 13;
+    guard_in.ep_size = 2;
+    require_true(!ds41_default_hopper_zc_steal(guard_in).auto_hopper_dec_steal,
+                 "HopperZC: ep_size > 1 disables single-GPU auto steal");
+    guard_in.ep_size = 1;
+    guard_in.has_vtq3_fast = true;
+    require_true(!ds41_default_hopper_zc_steal(guard_in).auto_hopper_dec_steal,
+                 "HopperZC: has_vtq3_fast disables auto steal");
+    guard_in.has_vtq3_fast = false;
+    guard_in.cpu_threads = 64;
+    require_true(!ds41_default_hopper_zc_steal(guard_in).auto_hopper_dec_steal,
+                 "HopperZC: cpu_threads > 32 disables auto steal");
+    guard_in.cpu_threads = 13;
+    guard_in.dec_gpu_cold_env = 0;
+    require_true(!ds41_default_hopper_zc_steal(guard_in).auto_hopper_dec_steal,
+                 "HopperZC: VXDS_DECODE_GPU_COLD=0 disables auto steal");
+    guard_in.dec_gpu_cold_env = -1;
+    guard_in.dec_gpu_min_cold_env = 3;
+    require_true(ds41_default_hopper_zc_steal(guard_in).min_cold_experts == 3,
+                 "HopperZC: explicit dec_gpu_min_cold_env overrides default min_cold_experts");
+
+    // Super-chunk balancer zero-copy GPU cost calibration on Hopper (cc=9)
+    const Ds41SuperBalExpertCost ec_nozc = ds41_super_bal_expert_cost(13824000ULL, 64, false, 9, 13, 0, 0.42, false);
+    const Ds41SuperBalExpertCost ec_zc = ds41_super_bal_expert_cost(13824000ULL, 64, false, 9, 13, 0, 0.42, true);
+    require_true(ec_zc.gpu_ms + 0.15 < ec_nozc.gpu_ms && std::fabs(ec_zc.cpu_ms - ec_nozc.cpu_ms) < 1e-9,
+                 "HopperZC: super-chunk balancer lowers Hopper GPU cold cost from 0.46ms to 0.26ms under zero-copy pin");
+  }
+
+  // 3) Lever #5: 1x H100 80GB super-chunk promotion to 16384 (clamped to max_ctx)
+  {
+    require_true(ds41_hopper_promote_super_chunk(6144, 9, 0, 79ULL * kGiB, 78ULL * kGiB, 32768, 512, 16384) == 16384 &&
+                     ds41_hopper_promote_super_chunk(6144, 9, 0, 79ULL * kGiB, 78ULL * kGiB, 16384, 512, 16384) == 16384 &&
+                     ds41_hopper_promote_super_chunk(4096, 9, 0, 79ULL * kGiB, 78ULL * kGiB, 4096, 512, 16384) == 4096 &&
+                     ds41_hopper_promote_super_chunk(6144, 9, 0, 140ULL * kGiB, 138ULL * kGiB, 32768, 512, 16384) == 16384 &&
+                     ds41_hopper_promote_super_chunk(6144, 8, 0, 80ULL * kGiB, 78ULL * kGiB, 32768, 512, 16384) == 6144 &&
+                     ds41_hopper_promote_super_chunk(4096, 12, 0, 32ULL * kGiB, 31ULL * kGiB, 32768, 512, 4096) == 4096 &&
+                     ds41_hopper_promote_super_chunk(6144, 9, 0, 79ULL * kGiB, 12ULL * kGiB, 32768, 512, 16384) == 6144,
+                 "HopperZC: ds41_hopper_promote_super_chunk promotes H100 80GB & H200 141GB to 16384 and guards non-Hopper/low-VRAM/4K-ctx");
+  }
+
+  // 4) Lever #6: S3-FIFO zero-copy cooldown (32 -> 4) & DSpark multi-row tracking (1 -> 2)
+  {
+    require_true(ds41_default_s3_cooldown(true) == 4 && ds41_default_s3_cooldown(false) == 32 &&
+                     ds41_default_s3_spec_rows(true) == 2 && ds41_default_s3_spec_rows(false) == 1,
+                 "HopperZC: S3-FIFO defaults cooldown=4 & spec_rows=2 under zero-copy pin (32 & 1 without)");
+  }
+
+  std::printf("[PASS] Hopper 1x H100 zero-copy cold arena, M>=1 decode steal, 16K super-chunk & S3-FIFO policies verified\n");
+}
+
 }  // namespace
 
 int main() {
@@ -6755,6 +6919,7 @@ int main() {
   test_wave6b_regressions();
   test_wave6c_regressions();
   test_ds41_resident_kv_slots_and_batching_plan();
+  test_hopper_1x_h100_zc_and_s3_policies();
   test_codex_r1_extreme_squeeze_regressions();
   test_codex_r2_regressions();
   test_codex_r4_regressions();

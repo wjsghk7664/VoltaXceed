@@ -60,7 +60,8 @@ struct CardMatch {
     if (min_cc >= 0 && cc < min_cc) return false;
     if (max_cc >= 0 && cc > max_cc) return false;
     if (cc_major < 0) return k.vram >= vram_min && k.vram <= vram_max;
-    return ((k.cc_major == cc_major && k.cc_minor == cc_minor) || (cc_major == 7 && k.cc_major >= 6)) &&
+    return ((k.cc_major == cc_major && k.cc_minor == cc_minor) ||
+            (cc_major == 7 && cc_minor == 0 && k.cc_major >= 6)) &&
            k.vram >= vram_min && k.vram <= vram_max;
   }
   bool matches_exact(const CardKey& k) const {
@@ -156,7 +157,7 @@ inline bool explicit_head_rq_allowed(const Selection& sel) {
 }
 
 inline constexpr bool pf_arch_pack_is_ampere() {
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_HAS_SM80_PLUS)
   return true;
 #else
   return false;

@@ -32,6 +32,8 @@
 #include "offload/ssd_regime.h"
 
 typedef struct CUstream_st* cudaStream_t;
+typedef struct CUgraph_st* cudaGraph_t;
+typedef struct CUgraphExec_st* cudaGraphExec_t;
 
 namespace vx::tier {
 class ExpertTier;  // S5 (src/tier/expert_tier.h)
@@ -321,9 +323,9 @@ struct StageConfig {
   double roofline_bw_hbm_gbs = 0.0;    // measured HBM bandwidth (GB/s)
   double roofline_bw_cpu_gbs = 0.0;    // measured CPU-lane DRAM bandwidth (GB/s)
   // Lag-0 Shadow Quality Compensation & Safety Guardrails:
-  //   shadow_tail (default on, s3:shadow_tail=0 to disable): dynamically recover skipped window-tail cells (tail_mode == 2) in Lag-0 when surplus
-  //   RAM (tier == nullptr) and CPU/PCIe link slack exist.
-  bool shadow_tail = true;
+  //   shadow_tail (default off, opt-in via s3:shadow_tail=1): dynamically recover skipped window-tail cells (tail_mode == 2) in Lag-0 when surplus
+  //   RAM (tier == nullptr) and CPU/PCIe link slack exist. Off by default to avoid wall-clock-jitter nondeterminism at T=0.
+  bool shadow_tail = false;
   double shadow_margin_us = 45.0;
   double shadow_util_cap = 0.65;
   bool fitq_sp_allowed = false;        // VTQ experts may be packed as quadpair super-tiles when every expert is static in VRAM

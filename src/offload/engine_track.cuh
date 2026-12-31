@@ -867,7 +867,7 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
   s.cpu.act_q8_nl3 = (o.count("cpu_act") && get("cpu_act", "f32") == "q8") || act_q8_opt_in;
   s.cpu.act_q8_b32 = offload::e2_q8_b32_on() && e.cfg.sel.has_opt_in("cpu-act-q8") && reg_act_q8;
   s.cpu.act_q8 = (get("cpu_act", "f32") == "q8" || (!o.count("cpu_act") && act_q8_opt_in)) && reg_act_q8;
-  s.cpu.act_q8_fitq = (get("cpu_act", "f32") == "q8" || !o.count("cpu_act")) && reg_act_q8 && offload::fitq_cpu_i8_env_on();
+  s.cpu.act_q8_fitq = (get("cpu_act", "f32") == "q8" || (!o.count("cpu_act") && act_q8_opt_in)) && reg_act_q8 && offload::fitq_cpu_i8_env_on();
   const bool hobbit_opt_in = e.cfg.sel.has_opt_in("hobbit") && !e.cfg.sel.has_disable("hobbit") &&
                              e.cfg.sel.mode == kern::Mode::Default && !s.reproducible;
   s.cpu.hobbit_q4 = hobbit_opt_in && e.reg.find("s3_hobbit", kern::kAnyFormat, 1, e.cfg.card, e.cfg.sel) != nullptr;
@@ -1484,7 +1484,8 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
     s.p_use_ewma = 1.0 / ev;
   }
   s.g2_recent = get("g2_pick", "value") == "recent" ? 2 : 0;  // recent misses first in the g2 list (2 windows: defer_after)
-  s.shadow_tail = !s.reproducible && get("shadow_tail", "1") != "0";
+  // VoltaXceed#79: wall-clock-jitter-driven shadow_tail is opt-in only (s3:shadow_tail=1) to preserve T=0 determinism.
+  s.shadow_tail = !s.reproducible && get("shadow_tail", "0") != "0";
   s.shadow_margin_us = s3_parse_d(get("shadow_margin_us", "45.0"));
   if (!std::isfinite(s.shadow_margin_us) || s.shadow_margin_us < 0.0 || s.shadow_margin_us > 1e6)
     fail("VX_S3 shadow_margin_us={}: finite value in [0, 1e6] us required", s.shadow_margin_us);
@@ -2019,6 +2020,21 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
   bool tier_lbw_spin_stage = false;
   bool td_r6_auto_selected = false;
   std::string ap_hdr;
+  struct RooflineEstCtx {
+    bool active = false;
+    bool will_tier = false;
+    bool spec_verify_win = false;
+    bool reg_alert = false;
+    uint64_t exp_total = 0;
+    double base_active_frac = 0.0;
+    double active_exp_bytes = 0.0;
+    double fv = 0.0, hv = 0.0, h_est = 0.0, ssd_miss_frac_est = 0.0;
+    double bw_hbm = 0.0, bw_link = 0.0, bw_cpu = 0.0, bw_stream_meas = 0.0, bw_ssd = 0.0;
+    int n_workers = 0, n_w_nodes = 0, nodes_per_pkg = 0;
+    const char* reg_name = "";
+    AutoWinModel::Regime sel_reg = AutoWinModel::Regime::GpuDom;
+    AutoWinModel win_model;
+  } rf_ctx;
   if (auto_pol_ok) {
     VX_CK(cudaSetDevice(e.cfg.device));
     uint64_t exp_total = 0;
@@ -2731,52 +2747,36 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
       std::printf("[PERF-REGRESSION-ALERT] dev=%d S3 VRAM residency critically low (fv=%.2f < %.2f on %.1f GB card)\n",
                   e.cfg.device, fv, min_expected_fv, static_cast<double>(total_vram) / 1e9);
     }
-    double est_active_exp_bytes = active_exp_bytes;
-    double est_miss_elide = 1.0;
-    if (will_tier && spec_verify_win && e.cfg.max_requests <= 1) {
-      // Narrow S5 speculative chain/small-tree (VRS-SSD-FAST): correlated parent-child rows activate ~1.35x single-row
-      // unique experts per layer, and static/live tail-rank elision skips cold rank>=7-only misses before SSD read.
-      const double s5_union_frac = 1.0 - std::pow(std::clamp(1.0 - base_active_frac, 0.0, 1.0), 1.35);
-      est_active_exp_bytes = static_cast<double>(exp_total) * std::max(base_active_frac, s5_union_frac);
-      if (s.cfg.tail_rank > 0 || s.cfg.q2_live > 0) est_miss_elide = 0.44;
-    }
-    const double active_vram_bytes = static_cast<double>(e.dense_bytes) + hv * est_active_exp_bytes;
-    const double miss_bytes = (1.0 - hv) * est_active_exp_bytes * est_miss_elide;
-    const double eff_hbm_gbs = std::max(1.0, bw_hbm);
-    const double eff_link_gbs = std::max(1.0, bw_link);
-    const double vram_floor_ms = active_vram_bytes / (eff_hbm_gbs * 1e6);
-    const double ram_miss_floor_ms = miss_bytes / (std::max(1.0, bw_cpu + eff_link_gbs) * 1e6);
-    const double ssd_floor_ms = will_tier ? (miss_bytes * ssd_miss_frac_est) / (std::max(0.1, bw_ssd) * 1e6) : 0.0;
-    const double floor_ms = std::max({vram_floor_ms, ram_miss_floor_ms, ssd_floor_ms});
-    s.cfg.roofline_floor_ms = will_tier ? std::max(vram_floor_ms, ram_miss_floor_ms) : floor_ms;
-    s.cfg.roofline_vram_ms = vram_floor_ms;
-    s.cfg.roofline_dense_ms = static_cast<double>(e.dense_bytes) / (eff_hbm_gbs * 1e6);
-    s.cfg.roofline_vram_exp_ms = (hv * est_active_exp_bytes) / (eff_hbm_gbs * 1e6);
-    s.cfg.roofline_bw_hbm_gbs = eff_hbm_gbs;
-    s.cfg.roofline_bw_cpu_gbs = bw_cpu;
-    AutoWinModel est_win_model = win_model;
-    if (will_tier && spec_verify_win && e.cfg.max_requests <= 1) {
-      est_win_model.active_exp_bytes = hv * est_active_exp_bytes + miss_bytes;
-    }
-    const double pred_win_ms = std::max(floor_ms, est_win_model.eval_ms(sel_reg, n_workers, s.cfg.sched.g2_max, s.cfg.sched.policy));
-    const double est_win_ms = pred_win_ms;
-    s.cfg.sched.pred_win_ms = pred_win_ms;
     const char* env_replan = std::getenv("VX_ONLINE_REPLAN");
     const bool replan_on = o.count("online_replan") ? (o.at("online_replan") != "0")
                                                     : (!env_replan || !*env_replan || std::atoi(env_replan) != 0);
     s.cfg.sched.online_replan = replan_on && fv < 0.98;
     const char* env_log_rp = std::getenv("VX_LOG_REPLAN");
     s.cfg.sched.log_replan = (env_log_rp && *env_log_rp) ? std::atoi(env_log_rp) : 1;
-    const double est_roofline_pct = pred_win_ms > 0.0 ? std::clamp(100.0 * floor_ms / std::max(floor_ms, pred_win_ms), 0.0, 100.0) : 100.0;
-    if (will_tier) {
-      std::printf("[ROOFLINE-EST] dev=%d reg=%s fv=%.2f hv=%.2f h_est=%.3f ssd_frac=%.2f bw_hbm=%.0fGB/s bw_link=%.1fGB/s bw_cpu=%.1fGB/s(meas=%.1f,w=%d,nodes=%d/%d) bw_ssd=%.2fGB/s floor_ms=%.2f pred_win_ms=%.2f est_win_ms=%.2f est_roofline_pct=%.1f%% [calculated] status=%s\n",
-                  e.cfg.device, reg_name, fv, hv, h_est, ssd_miss_frac_est, bw_hbm, bw_link, bw_cpu, bw_stream_meas, n_workers, n_w_nodes, nodes_per_pkg,
-                  bw_ssd, floor_ms, pred_win_ms, est_win_ms, est_roofline_pct, reg_alert ? "REGRESSION-ALERT" : "OK");
-    } else {
-      std::printf("[ROOFLINE-EST] dev=%d reg=%s fv=%.2f hv=%.2f h_est=%.3f bw_hbm=%.0fGB/s bw_link=%.1fGB/s bw_cpu=%.1fGB/s(meas=%.1f,w=%d,nodes=%d/%d) floor_ms=%.2f pred_win_ms=%.2f est_win_ms=%.2f est_roofline_pct=%.1f%% [calculated] status=%s\n",
-                  e.cfg.device, reg_name, fv, hv, h_est, bw_hbm, bw_link, bw_cpu, bw_stream_meas, n_workers, n_w_nodes, nodes_per_pkg,
-                  floor_ms, pred_win_ms, est_win_ms, est_roofline_pct, reg_alert ? "REGRESSION-ALERT" : "OK");
-    }
+    // Defer roofline & est_miss_elide computation until after e.pick("s3_tail_skip") and e.pick("s3_q2_live_r7")
+    // finalize s.cfg.tail_rank / s.cfg.q2_live below.
+    rf_ctx.active = true;
+    rf_ctx.will_tier = will_tier;
+    rf_ctx.spec_verify_win = spec_verify_win;
+    rf_ctx.reg_alert = reg_alert;
+    rf_ctx.exp_total = exp_total;
+    rf_ctx.base_active_frac = base_active_frac;
+    rf_ctx.active_exp_bytes = active_exp_bytes;
+    rf_ctx.fv = fv;
+    rf_ctx.hv = hv;
+    rf_ctx.h_est = h_est;
+    rf_ctx.ssd_miss_frac_est = ssd_miss_frac_est;
+    rf_ctx.bw_hbm = bw_hbm;
+    rf_ctx.bw_link = bw_link;
+    rf_ctx.bw_cpu = bw_cpu;
+    rf_ctx.bw_stream_meas = bw_stream_meas;
+    rf_ctx.bw_ssd = bw_ssd;
+    rf_ctx.n_workers = n_workers;
+    rf_ctx.n_w_nodes = n_w_nodes;
+    rf_ctx.nodes_per_pkg = nodes_per_pkg;
+    rf_ctx.reg_name = reg_name;
+    rf_ctx.sel_reg = sel_reg;
+    rf_ctx.win_model = std::move(win_model);
   }
   // Per-layer drain records: required by S5 tier source leases and multi-stage PP; a single-stage
   // engine without a tier keeps exactly-once with the claim / take / fin words alone (k_plan reuses an area only after
@@ -2815,9 +2815,9 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
     if (e.cfg.sel.mode != kern::Mode::Default || s.cfg.reproducible) {
       fail("s3: VX_S5_WINDOW_TAIL={} requires Default mode (non-reproducible)", s5_window_tail);
     }
-    if (!e.pick("s3_tail_skip", kern::kAnyFormat, 1)) {
-      fail("s3: VX_S5_WINDOW_TAIL={} requires s3_tail_skip (tail-skip-r7) not disabled", s5_window_tail);
-    }
+    const bool wt_disabled = e.cfg.sel.has_disable("tail-skip-r7", false) ||
+                             e.cfg.sel.has_disable("s3_tail_skip", false) ||
+                             e.cfg.sel.has_disable("s3", false);
     if (s5_window_tail >= 2 && s5_window_tail <= 6) {
       if (!e.pick("s3_tail_skip_aggr", kern::kAnyFormat, 1)) {
         fail("s3: VX_S5_WINDOW_TAIL={} (rank < 7) requires Default mode (non-reproducible) and --opt-in tail-skip-aggr", s5_window_tail);
@@ -2826,6 +2826,12 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
       if (!e.pick("s3_tier_window_tail", kern::kAnyFormat, 1)) {
         fail("s3: VX_S5_WINDOW_TAIL={} requires Default mode (non-reproducible) and --opt-in tier-window-tail", s5_window_tail);
       }
+    }
+    if (!wt_disabled && !e.cfg.sel.has_opt_in("tail-skip-r7")) {
+      e.cfg.sel.opt_in.emplace_back("tail-skip-r7");
+    }
+    if (!e.pick("s3_tail_skip", kern::kAnyFormat, 1)) {
+      fail("s3: VX_S5_WINDOW_TAIL={} requires s3_tail_skip (tail-skip-r7) not disabled", s5_window_tail);
     }
   }
   if (s5_window_tail >= 1 && tier::wanted_for_s3(e, o, s.cfg)) {
@@ -2929,11 +2935,11 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
   }
   if (s.cfg.tail_rank >= 0 && !e.pick("s3_tail_skip", kern::kAnyFormat, 1)) {
     if (o.count("tail_skip") && s3_parse_i(o.at("tail_skip")) > 0) {
-      fail("s3: tail_skip={} is lossy and cannot be enabled in {} mode",
-           s.cfg.tail_rank, e.cfg.sel.mode == kern::Mode::Exact ? "Exact" : "disabled");
+      fail("s3: tail_skip={} requires Default/fast mode (non-reproducible) and --opt-in tail-skip-r7 (or --mode fast)",
+           s.cfg.tail_rank);
     }
     s.cfg.tail_rank = -1;
-    cpu_note += "S3: tail skip left out (lossy; this mode takes exact-grade entries only, or --disable s3_tail_skip/s3). ";
+    cpu_note += "S3: tail skip off by default (lossy; enable via --mode fast or --opt-in tail-skip-r7). ";
   }
   if (s.cfg.tail_rank >= 0 && s.cfg.tail_mode == 2 && s.cfg.reproducible) {  // window mode depends on co-scheduled rows (not batch-invariant)
     if (o.count("tail_skip") && s3_parse_i(o.at("tail_skip")) > 0 && o.count("tail_mode") && o.at("tail_mode") == "window") {
@@ -2941,6 +2947,11 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
     }
     s.cfg.tail_rank = -1;
     cpu_note += "S3: tail skip tail_mode=window left out in reproducible mode (it depends on the other rows of the window). ";
+  }
+  if (s.cfg.tail_rank >= 0) {
+    std::fprintf(stderr,
+                 "s3: notice: lossy tail-skip active (rank>=%d, mode=%d); use --mode lossless or --disable tail-skip-r7 for exact greedy T=0\n",
+                 s.cfg.tail_rank, s.cfg.tail_mode);
   }
   if (s.cfg.tail_defer && s.cfg.tail_rank < 0) {  // tail-defer defers the tail skip's own cells: nothing to defer without it
     s.cfg.tail_defer = 0;
@@ -3117,6 +3128,57 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
   if (s.cfg.q2_live >= 0 && !s.tier) {
     s.cfg.q2_live = -1;
     cpu_note += "S3: Q2 live set off (no S5 tier: nothing is SSD-only). ";
+  }
+  if (s.cfg.q2_live >= 0) {
+    std::fprintf(stderr,
+                 "s3: notice: lossy q2_live active (rank>=%d); use --mode default, --mode lossless, or --disable %s for exact 0-drop routing\n",
+                 s.cfg.q2_live, q2_live_feat(s.cfg.q2_live));
+  }
+  if (rf_ctx.active) {
+    double est_active_exp_bytes = rf_ctx.active_exp_bytes;
+    double est_miss_elide = 1.0;
+    if (rf_ctx.will_tier && rf_ctx.spec_verify_win && e.cfg.max_requests <= 1) {
+      // Narrow S5 speculative chain/small-tree (VRS-SSD-FAST): correlated parent-child rows activate ~1.35x single-row
+      // unique experts per layer, and static/live tail-rank elision skips cold rank>=7-only misses before SSD read.
+      const double s5_union_frac = 1.0 - std::pow(std::clamp(1.0 - rf_ctx.base_active_frac, 0.0, 1.0), 1.35);
+      est_active_exp_bytes = static_cast<double>(rf_ctx.exp_total) * std::max(rf_ctx.base_active_frac, s5_union_frac);
+      if (s.cfg.tail_rank > 0 || s.cfg.q2_live > 0) est_miss_elide = 0.44;
+    }
+    const double active_vram_bytes = static_cast<double>(e.dense_bytes) + rf_ctx.hv * est_active_exp_bytes;
+    const double miss_bytes = (1.0 - rf_ctx.hv) * est_active_exp_bytes * est_miss_elide;
+    const double eff_hbm_gbs = std::max(1.0, rf_ctx.bw_hbm);
+    const double eff_link_gbs = std::max(1.0, rf_ctx.bw_link);
+    const double vram_floor_ms = active_vram_bytes / (eff_hbm_gbs * 1e6);
+    const double ram_miss_floor_ms = miss_bytes / (std::max(1.0, rf_ctx.bw_cpu + eff_link_gbs) * 1e6);
+    const double ssd_floor_ms = rf_ctx.will_tier ? (miss_bytes * rf_ctx.ssd_miss_frac_est) / (std::max(0.1, rf_ctx.bw_ssd) * 1e6) : 0.0;
+    const double floor_ms = std::max({vram_floor_ms, ram_miss_floor_ms, ssd_floor_ms});
+    s.cfg.roofline_floor_ms = rf_ctx.will_tier ? std::max(vram_floor_ms, ram_miss_floor_ms) : floor_ms;
+    s.cfg.roofline_vram_ms = vram_floor_ms;
+    s.cfg.roofline_dense_ms = static_cast<double>(e.dense_bytes) / (eff_hbm_gbs * 1e6);
+    s.cfg.roofline_vram_exp_ms = (rf_ctx.hv * est_active_exp_bytes) / (eff_hbm_gbs * 1e6);
+    s.cfg.roofline_bw_hbm_gbs = eff_hbm_gbs;
+    s.cfg.roofline_bw_cpu_gbs = rf_ctx.bw_cpu;
+    AutoWinModel est_win_model = rf_ctx.win_model;
+    if (rf_ctx.will_tier && rf_ctx.spec_verify_win && e.cfg.max_requests <= 1) {
+      est_win_model.active_exp_bytes = rf_ctx.hv * est_active_exp_bytes + miss_bytes;
+    }
+    const double pred_win_ms = std::max(floor_ms, est_win_model.eval_ms(rf_ctx.sel_reg, rf_ctx.n_workers, s.cfg.sched.g2_max, s.cfg.sched.policy));
+    const double est_win_ms = pred_win_ms;
+    s.cfg.sched.pred_win_ms = pred_win_ms;
+    const double est_roofline_pct = pred_win_ms > 0.0 ? std::clamp(100.0 * floor_ms / std::max(floor_ms, pred_win_ms), 0.0, 100.0) : 100.0;
+    if (rf_ctx.will_tier) {
+      std::printf("[ROOFLINE-EST] dev=%d reg=%s fv=%.2f hv=%.2f h_est=%.3f ssd_frac=%.2f bw_hbm=%.0fGB/s bw_link=%.1fGB/s bw_cpu=%.1fGB/s(meas=%.1f,w=%d,nodes=%d/%d) bw_ssd=%.2fGB/s floor_ms=%.2f pred_win_ms=%.2f est_win_ms=%.2f est_roofline_pct=%.1f%% [calculated] status=%s\n",
+                  e.cfg.device, rf_ctx.reg_name, rf_ctx.fv, rf_ctx.hv, rf_ctx.h_est, rf_ctx.ssd_miss_frac_est,
+                  rf_ctx.bw_hbm, rf_ctx.bw_link, rf_ctx.bw_cpu, rf_ctx.bw_stream_meas, rf_ctx.n_workers,
+                  rf_ctx.n_w_nodes, rf_ctx.nodes_per_pkg, rf_ctx.bw_ssd, floor_ms, pred_win_ms, est_win_ms,
+                  est_roofline_pct, rf_ctx.reg_alert ? "REGRESSION-ALERT" : "OK");
+    } else {
+      std::printf("[ROOFLINE-EST] dev=%d reg=%s fv=%.2f hv=%.2f h_est=%.3f bw_hbm=%.0fGB/s bw_link=%.1fGB/s bw_cpu=%.1fGB/s(meas=%.1f,w=%d,nodes=%d/%d) floor_ms=%.2f pred_win_ms=%.2f est_win_ms=%.2f est_roofline_pct=%.1f%% [calculated] status=%s\n",
+                  e.cfg.device, rf_ctx.reg_name, rf_ctx.fv, rf_ctx.hv, rf_ctx.h_est,
+                  rf_ctx.bw_hbm, rf_ctx.bw_link, rf_ctx.bw_cpu, rf_ctx.bw_stream_meas, rf_ctx.n_workers,
+                  rf_ctx.n_w_nodes, rf_ctx.nodes_per_pkg, floor_ms, pred_win_ms, est_win_ms,
+                  est_roofline_pct, rf_ctx.reg_alert ? "REGRESSION-ALERT" : "OK");
+    }
   }
   if (s.cfg.ws_lend && s.tier) {
     s.cfg.ws_lend = false;

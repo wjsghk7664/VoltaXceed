@@ -847,6 +847,8 @@ struct SpecEngine::Impl {
   // the RAM the engine's expert pool will pin (--expert-ram-gb, else every routed expert): mtp_resident's host copy is
   // counted against the machine's RAM after it (load_drafter)
   uint64_t ram_pool_planned = 0;
+  uint64_t card_vram_planned = 0;
+  bool mtp_res_auto = false;
   std::string mtp_res_note;
   static uint64_t planned_ram_pool(const model::ModelBinding& mb, const gpu::Config& cfg) {
     const uint64_t all = mb.bytes.routed_expert;
@@ -855,16 +857,27 @@ struct SpecEngine::Impl {
   // MTP expert residency by the registry:
   // SpecConfig::mtp_resident < 0 queries the entry mtp_resident/lru. Its card match is the <= 24 GB VRAM class
   // (VRAM <= 24 GB; off on >= 32 GB cards); its verdict is Exact (the drafter's bits do not change:
-  // repro k448 = k512 10/10 with the skips off, exact greedy4 k448 = CPU ref 4/4). On: kMtpResidentAuto slots, and the RAM
-  // rule in load_drafter still decides. --mtp-resident N sets K by hand; --disable mtp_resident/lru keeps all resident.
-  // Queried before the engine exists (S2 allocates first): a registry of this one entry, the card and
-  // selection of the engine's config.
+  // repro k448 = k512 10/10 with the skips off, exact greedy4 k448 = CPU ref 4/4). On: kMtpResidentAuto slots, and
+  // load_drafter guards against VX_MMAP_OFFLOAD=auto RAM cascades and keeps <= 2.0 GB MTP tables fully VRAM-resident
+  // on >= 15 GB cards with headroom. --mtp-resident N sets K by hand; --disable mtp_resident/lru keeps all resident.
   static constexpr int kMtpResidentAuto = 448;  // must exceed what one MTP pass can touch
   static Entry mtp_resident_entry() {
     return kern::make_mtp_resident_entry(gpu::kMaxWindowRows);
   }
   void resolve_mtp_resident(const gpu::Config& cfg) {
-    if (sc.mtp_resident >= 0) return;
+    card_vram_planned = cfg.card.vram;
+    mtp_res_auto = false;
+    if (sc.mtp_resident > D.n_expert && D.n_expert > 0) {
+      std::fprintf(stderr, "warning: --mtp-resident %d exceeds model n_expert=%d; clamping to %d (all resident)\n",
+                   sc.mtp_resident, D.n_expert, D.n_expert);
+      mtp_res_note = std::format("mtp-resident {} clamped to {} (all resident)", sc.mtp_resident, D.n_expert);
+      sc.mtp_resident = D.n_expert;
+      return;
+    }
+    if (sc.mtp_resident >= 0) {
+      mtp_res_auto = sc.mtp_resident_auto_hint;
+      return;
+    }
     kern::Registry r;
     r.add(mtp_resident_entry());
     const int most = std::min(D.n_expert, Rmtp * D.n_used);  // as load_drafter's check
@@ -885,6 +898,7 @@ struct SpecEngine::Impl {
                                  eff_auto, most, Rmtp);
     else {
       sc.mtp_resident = std::min(D.n_expert, eff_auto);
+      mtp_res_auto = (sc.mtp_resident < D.n_expert);
       mtp_res_note = std::format("mtp-resident {} by the registry (mtp_resident/lru, card {:.1f} GB)", sc.mtp_resident, gb);
     }
   }
@@ -3336,6 +3350,14 @@ struct SpecEngine::Impl {
     }
     m_blob = (2 * m_slab_gu + m_slab_down + 15) & ~int64_t(15);
     // SpecConfig::mtp_resident: K < E slots in VRAM, every blob in mapped host memory, the LRU tables on the device
+    if (sc.mtp_resident > E && E > 0) {
+      std::fprintf(stderr, "warning: --mtp-resident %d exceeds model n_expert=%d; clamping to %d (all resident)\n",
+                   sc.mtp_resident, E, E);
+      if (mtp_res_note.empty()) {
+        mtp_res_note = std::format("mtp-resident {} clamped to {} (all resident)", sc.mtp_resident, E);
+      }
+      sc.mtp_resident = E;
+    }
     m_K = m_tp_active ? 0 : (sc.mtp_resident < E ? std::max(sc.mtp_resident, 0) : 0);
     if (m_K) {  // RAM headroom (measured at start-up): the expert pool + S3's margin come first, the host copy after
       // the same probe as S3's expert pool (platform/ram_probe.h): MemAvailable and every memory cgroup level - under a
@@ -3343,21 +3365,58 @@ struct SpecEngine::Impl {
       const platform::RamProbe rp = platform::ram_probe();
       // and the same margin as S3's pool probe (platform::ram_margin_gb), not the ledger's 7 GB reserve [assumption]: so
       // MTP host copies fit within tight cgroup limits when expert pool headroom permits
-      const uint64_t host = static_cast<uint64_t>(m_blob) * E;
-      const uint64_t margin = static_cast<uint64_t>(platform::ram_margin_gb(static_cast<double>(rp.avail) / 1e9) * 1e9);
-      const uint64_t eff_pool = (rp.avail > margin + host + 2000000000ull && ram_pool_planned > rp.avail)
-                                    ? std::min<uint64_t>(ram_pool_planned, rp.avail - margin - host)
-                                    : ram_pool_planned;
-      const uint64_t need = eff_pool + margin + host;
-      mtp_res_note = (mtp_res_note.empty() ? std::string() : mtp_res_note + "; ") +  // the registry's note first (resolve_mtp_resident)
-                     std::format("RAM available {:.1f} GB{} {} expert pool {:.1f} + margin {:.1f} + MTP host copy {:.3f} GB", rp.avail / 1e9,
-                                 rp.cg_limit ? std::format(" (cgroup limit {:.1f} GB; MemAvailable {:.1f} GB)", rp.cg_limit / 1e9,
-                                                           rp.mem_available / 1e9) : std::string(),
-                                 rp.avail >= need ? ">=" : "<", ram_pool_planned / 1e9, margin / 1e9, host / 1e9);
-      if (rp.avail < need) {
-        std::printf("spec: mtp-resident %d off: %s\n", m_K, mtp_res_note.c_str());
-        mtp_res_note = std::format("mtp-resident {} asked, off ({})", m_K, mtp_res_note);
+      const uint64_t host = static_cast<uint64_t>(m_blob) * static_cast<uint64_t>(E);
+      const uint64_t vram_saved = static_cast<uint64_t>(m_blob) * static_cast<uint64_t>(E - m_K);
+      const double avail_gb = static_cast<double>(rp.avail) / 1e9;
+      const uint64_t margin = static_cast<uint64_t>(platform::ram_margin_gb(avail_gb) * 1e9);
+      // Overflow-safe check for rp.avail < ram_pool_planned + margin + host.
+      // When ram_pool_planned already exceeds rp.avail, host RAM has zero surplus to pin an extra `host` GB
+      // of cudaHostAllocMapped MTP experts, so ram_short MUST evaluate true and disable host-pinning (m_K = 0).
+      const bool ram_short = (rp.avail < ram_pool_planned) ||
+                             (rp.avail - ram_pool_planned < margin) ||
+                             (rp.avail - ram_pool_planned - margin < host);
+      // VoltaXceed#80: Before allowing auto LRU to pin m_blob * E (~1.70 GB) of cudaHostAllocMapped host RAM,
+      // verify it will neither push usable RAM below S3's VX_MMAP_OFFLOAD=auto threshold (off + 4 GB + host_pin)
+      // nor pin ~1.7 GB of host RAM to save ~0.2 GB when all E/E MTP experts fit cleanly in >= 15 GB VRAM.
+      bool auto_demote_to_full = false;
+      std::string auto_reason;
+      if (mtp_res_auto) {
+        const uint64_t usable_b = (rp.avail > margin) ? (rp.avail - margin) : 0ULL;
+        const uint64_t mmap_guard_need = ram_pool_planned + 4'000'000'000ULL + host;
+        size_t free_vram = 0, total_vram = 0;
+        const bool got_vram = (!sizing_only && cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess);
+        if (!got_vram && !sizing_only) (void)cudaGetLastError();
+        const uint64_t card_vram_b = (got_vram && total_vram > 0) ? static_cast<uint64_t>(total_vram) : card_vram_planned;
+        const bool full_fits_vram =
+            card_vram_b >= 15'000'000'000ULL && host <= 2'000'000'000ULL &&
+            (sizing_only || (got_vram && free_vram >= host + 4'000'000'000ULL));
+        const bool threatens_mmap_offload = (ram_pool_planned > 0 && usable_b < mmap_guard_need);
+        if (threatens_mmap_offload) {
+          auto_demote_to_full = true;
+          auto_reason = std::format(
+              "auto LRU {}/{} -> all resident ({}/{}): pinning {:.3f} GB host RAM for {:.3f} GB VRAM savings would threaten S3 VX_MMAP_OFFLOAD=auto headroom (usable {:.1f} GB < {:.1f} GB)",
+              m_K, E, E, E, host / 1e9, vram_saved / 1e9, usable_b / 1e9, mmap_guard_need / 1e9);
+        } else if (full_fits_vram) {
+          auto_demote_to_full = true;
+          auto_reason = std::format(
+              "auto LRU {}/{} -> all resident ({}/{}): full MTP experts {:.3f} GB <= 2.0 GB fit in {:.1f} GB VRAM (0 host pin vs {:.3f} GB host pin for {:.3f} GB VRAM savings)",
+              m_K, E, E, E, host / 1e9, card_vram_b / 1e9, host / 1e9, vram_saved / 1e9);
+        }
+      }
+      if (auto_demote_to_full) {
+        mtp_res_note = auto_reason;
         m_K = 0;
+      } else {
+        mtp_res_note = (mtp_res_note.empty() ? std::string() : mtp_res_note + "; ") +  // the registry's note first (resolve_mtp_resident)
+                       std::format("RAM available {:.1f} GB{} {} expert pool {:.1f} + margin {:.1f} + MTP host copy {:.3f} GB", rp.avail / 1e9,
+                                   rp.cg_limit ? std::format(" (cgroup limit {:.1f} GB; MemAvailable {:.1f} GB)", rp.cg_limit / 1e9,
+                                                             rp.mem_available / 1e9) : std::string(),
+                                   !ram_short ? ">=" : "<", ram_pool_planned / 1e9, margin / 1e9, host / 1e9);
+        if (ram_short) {
+          std::printf("spec: mtp-resident %d off: %s\n", m_K, mtp_res_note.c_str());
+          mtp_res_note = std::format("mtp-resident {} asked, off ({})", m_K, mtp_res_note);
+          m_K = 0;
+        }
       }
     }
     if (m_K) {
@@ -3366,6 +3425,12 @@ struct SpecEngine::Impl {
       if (m_K <= most) fail("spec: mtp-resident {} must exceed the {} experts one pass of {} rows can need", m_K, most, Rmtp);
     }
     const int nres = m_K ? m_K : (m_exp_ep ? m_n_local_exp : E);
+    if (!sizing_only) {
+      const double host_pin_gb = m_K ? (static_cast<double>(m_blob) * static_cast<double>(E) / 1e9) : 0.0;
+      std::fprintf(stderr, "spec: MTP residency: %d/%d experts in VRAM (LRU=%s, host_pin=%.3f GB)%s%s\n",
+                   nres, E, m_K ? "on" : "off", host_pin_gb,
+                   mtp_res_note.empty() ? "" : " — ", mtp_res_note.c_str());
+    }
     bool experts_fresh = true;
     // weight cache (bench --arms): only when every expert is resident; when m_K > 0 the slots change at run time
     // (LRU pulls), so the next engine must not take them over - a fresh block and a full copy every time

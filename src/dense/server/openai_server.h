@@ -353,6 +353,12 @@ struct ThinkSpecialIds {
   int32_t think_close = -1;
   int32_t thought_open = -1;
   int32_t thought_close = -1;
+  int32_t tool_call_open = -1;
+  int32_t tool_call_close = -1;
+  int32_t tool_call_pipe_open = -1;   // "<|tool_call|>"
+  int32_t tool_call_pipe_close = -1;  // "<|/tool_call|>"
+  int32_t tool_call_start = -1;       // "<|tool_call_start|>"
+  int32_t tool_call_end = -1;         // "<|tool_call_end|>"
 
   static ThinkSpecialIds resolve(const tok::Tokenizer& tok) {
     ThinkSpecialIds ids;
@@ -360,6 +366,12 @@ struct ThinkSpecialIds {
     ids.think_close = tok.find_token_id("</think>");
     ids.thought_open = tok.find_token_id("<thought>");
     ids.thought_close = tok.find_token_id("</thought>");
+    ids.tool_call_open = tok.find_token_id("<tool_call>");
+    ids.tool_call_close = tok.find_token_id("</tool_call>");
+    ids.tool_call_pipe_open = tok.find_token_id("<|tool_call|>");
+    ids.tool_call_pipe_close = tok.find_token_id("<|/tool_call|>");
+    ids.tool_call_start = tok.find_token_id("<|tool_call_start|>");
+    ids.tool_call_end = tok.find_token_id("<|tool_call_end|>");
     return ids;
   }
 };
@@ -410,6 +422,225 @@ class StopSequenceFilter {
   std::string pending_;
   std::string matched_stop_;
   bool hit_ = false;
+};
+
+// Exact emitted token ID tracker for `vx_return_token_ids` supporting multi-byte UTF-8 pieces,
+// stop-sequence holdback/trimming, reasoning/tool-call channels, and streaming `delta_token_ids`.
+struct TokenIdTracker {
+  struct TokOff {
+    int32_t id = 0;
+    size_t byte_off = 0;
+    bool direct = false;
+  };
+  bool enabled = false;
+  bool has_stops = false;
+  bool stopped = false;
+  size_t fed_bytes = 0;
+  size_t emitted_bytes = 0;
+  std::deque<TokOff> pending_offsets;
+  std::vector<int32_t> pending_utf8;
+  std::vector<int32_t> acc_ids;
+
+  TokenIdTracker(bool en, bool stops_active) : enabled(en), has_stops(stops_active) {}
+
+  void note_direct_token(int32_t tid) {
+    if (!enabled || stopped) return;
+    for (int32_t pid : pending_utf8) {
+      pending_offsets.push_back(TokOff{pid, emitted_bytes, true});
+    }
+    pending_utf8.clear();
+    pending_offsets.push_back(TokOff{tid, emitted_bytes, true});
+  }
+
+  void note_pending_piece_token(int32_t tid) {
+    if (!enabled || stopped) return;
+    pending_utf8.push_back(tid);
+  }
+
+  void note_fed_text_token(int32_t tid, size_t piece_bytes) {
+    if (!enabled || stopped) return;
+    const size_t off = fed_bytes;
+    for (int32_t pid : pending_utf8) {
+      pending_offsets.push_back(TokOff{pid, off, false});
+    }
+    pending_utf8.clear();
+    pending_offsets.push_back(TokOff{tid, off, false});
+    fed_bytes += piece_bytes;
+  }
+
+  void note_flushed_utf8_fed(size_t piece_bytes) {
+    if (!enabled || stopped) return;
+    const size_t off = fed_bytes;
+    for (int32_t pid : pending_utf8) {
+      pending_offsets.push_back(TokOff{pid, off, false});
+    }
+    pending_utf8.clear();
+    fed_bytes += piece_bytes;
+  }
+
+  void advance_emitted(size_t n_bytes) {
+    if (!enabled) return;
+    emitted_bytes += n_bytes;
+  }
+
+  void mark_stopped() {
+    if (!enabled) return;
+    stopped = true;
+    while (!pending_offsets.empty() && !pending_offsets.back().direct &&
+           pending_offsets.back().byte_off >= emitted_bytes) {
+      pending_offsets.pop_back();
+    }
+    pending_utf8.clear();
+  }
+
+  std::vector<int32_t> drain_confirmed(bool include_unrouted_tail = false) {
+    std::vector<int32_t> out;
+    if (!enabled) return out;
+    while (!pending_offsets.empty() &&
+           (pending_offsets.front().direct ||
+            pending_offsets.front().byte_off < emitted_bytes ||
+            (!has_stops && !stopped) ||
+            (include_unrouted_tail && !stopped))) {
+      const int32_t tid = pending_offsets.front().id;
+      pending_offsets.pop_front();
+      acc_ids.push_back(tid);
+      out.push_back(tid);
+    }
+    if (include_unrouted_tail && !stopped && !pending_utf8.empty()) {
+      for (int32_t pid : pending_utf8) {
+        acc_ids.push_back(pid);
+        out.push_back(pid);
+      }
+      pending_utf8.clear();
+    }
+    return out;
+  }
+};
+
+template <typename LogprobInfoT>
+struct TrackedLogprobT {
+  LogprobInfoT info;
+  int text_offset = 0;
+};
+
+// Synchronizes per-token logprobs with `StopSequenceFilter` holdback & multi-byte UTF-8 pieces so:
+//   - Non-streaming responses omit logprobs belonging to stripped stop-sequence tokens.
+//   - Streaming responses emit token IDs and logprobs in lockstep, including unrouted tail tokens on finish.
+template <typename LogprobInfoT>
+struct LogprobTrackerT {
+  using Item = TrackedLogprobT<LogprobInfoT>;
+  struct PendingItem {
+    LogprobInfoT info;
+    size_t byte_off = 0;
+  };
+  bool enabled = false;
+  bool has_stops = false;
+  bool stopped = false;
+  size_t fed_bytes = 0;
+  size_t emitted_bytes = 0;
+  std::deque<PendingItem> pending_content;
+  std::deque<Item> direct_ready;
+  std::vector<LogprobInfoT> pending_utf8;
+  std::vector<Item> acc;
+
+  LogprobTrackerT(bool en, bool stops_active) : enabled(en), has_stops(stops_active) {}
+
+  void note_direct(const LogprobInfoT* lp) {
+    if (!enabled || stopped) return;
+    for (auto& plp : pending_utf8) {
+      direct_ready.push_back(Item{std::move(plp), static_cast<int>(emitted_bytes)});
+    }
+    pending_utf8.clear();
+    if (lp) direct_ready.push_back(Item{*lp, static_cast<int>(emitted_bytes)});
+  }
+
+  void note_pending_piece(const LogprobInfoT* lp) {
+    if (!enabled || stopped || !lp) return;
+    pending_utf8.push_back(*lp);
+  }
+
+  void note_fed_text(const LogprobInfoT* lp, size_t piece_bytes) {
+    if (!enabled || stopped) return;
+    const size_t off = fed_bytes;
+    for (auto& plp : pending_utf8) {
+      pending_content.push_back(PendingItem{std::move(plp), off});
+    }
+    pending_utf8.clear();
+    if (lp) pending_content.push_back(PendingItem{*lp, off});
+    fed_bytes += piece_bytes;
+  }
+
+  void note_flushed_utf8_fed(size_t piece_bytes) {
+    if (!enabled || stopped) return;
+    const size_t off = fed_bytes;
+    for (auto& plp : pending_utf8) {
+      pending_content.push_back(PendingItem{std::move(plp), off});
+    }
+    pending_utf8.clear();
+    fed_bytes += piece_bytes;
+  }
+
+  void advance_emitted(size_t n_bytes) {
+    if (!enabled) return;
+    emitted_bytes += n_bytes;
+  }
+
+  void mark_stopped() {
+    if (!enabled) return;
+    stopped = true;
+    while (!pending_content.empty() && pending_content.back().byte_off >= emitted_bytes) {
+      pending_content.pop_back();
+    }
+    pending_utf8.clear();
+  }
+
+  std::vector<Item> drain_direct() {
+    std::vector<Item> out;
+    if (!enabled) return out;
+    while (!direct_ready.empty()) {
+      out.push_back(direct_ready.front());
+      acc.push_back(std::move(direct_ready.front()));
+      direct_ready.pop_front();
+    }
+    return out;
+  }
+
+  std::vector<Item> drain_confirmed_content() {
+    std::vector<Item> out;
+    if (!enabled) return out;
+    while (!pending_content.empty() &&
+           (pending_content.front().byte_off < emitted_bytes || (!has_stops && !stopped))) {
+      Item item{std::move(pending_content.front().info),
+                static_cast<int>(pending_content.front().byte_off)};
+      pending_content.pop_front();
+      acc.push_back(item);
+      out.push_back(std::move(item));
+    }
+    return out;
+  }
+
+  std::vector<Item> drain_unrouted_tail() {
+    std::vector<Item> out;
+    if (!enabled) return out;
+    auto d = drain_direct();
+    out.insert(out.end(), std::make_move_iterator(d.begin()), std::make_move_iterator(d.end()));
+    if (!stopped) {
+      while (!pending_content.empty()) {
+        Item item{std::move(pending_content.front().info),
+                  static_cast<int>(pending_content.front().byte_off)};
+        pending_content.pop_front();
+        acc.push_back(item);
+        out.push_back(std::move(item));
+      }
+      for (auto& plp : pending_utf8) {
+        Item item{std::move(plp), static_cast<int>(emitted_bytes)};
+        acc.push_back(item);
+        out.push_back(std::move(item));
+      }
+      pending_utf8.clear();
+    }
+    return out;
+  }
 };
 
 struct ModelCatalogInfo {
@@ -544,7 +775,7 @@ struct ServerConfig {
   std::string model_id = "cudaxceed-dense";
   int default_spec_window = 16;
   int max_context = 4096;
-  int prefill_chunk_size = engine::kPrefillChunkSize;
+  int prefill_chunk_size = 0;          // 0 = auto (target.max_batch_tokens()); >0 = explicit chunk cap
   int default_max_tokens = 0;          // 0 = auto (min(4096, max_context/2))
   float default_relax_r = 0.0f;        // Default 100% strict lossless serving
   float default_relax_r_prose = 0.0f;  // Default 100% strict lossless serving
@@ -552,7 +783,7 @@ struct ServerConfig {
   bool allow_unauthenticated = false;  // explicit opt-in to bind non-loopback host without --api-key
   std::string cors_origin = "";        // opt-in CORS Access-Control-Allow-Origin (empty by default per SECURITY.md)
   size_t max_http_body_bytes = 64u << 20;  // maximum HTTP request body size in bytes (default 64 MiB)
-  size_t max_pending_jobs = 0;         // 0 = auto max(64, max_slots * 4)
+  size_t max_pending_jobs = 0;         // 0 = auto max(1024, max_slots * 16)
   std::string reasoning_replay = "auto";  // VoltaXceed-Dense#10: auto|all|last-turn|none
   bool allow_local_images = false;     // Security default: disable server-side local file reads unless opted in
   bool allow_remote_images = false;    // Security default: disable remote HTTP(S) image fetching unless opted in

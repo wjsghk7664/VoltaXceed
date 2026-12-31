@@ -29,6 +29,7 @@
 #include <vector>
 #if defined(__linux__)
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 #if defined(_MSC_VER)
@@ -6154,13 +6155,30 @@ struct Mistral5Engine::Impl {
     uint64_t p5j_unpin_bytes = 0;
     uint64_t p5j_res_bytes = 0;
     const auto p5j_t0 = std::chrono::steady_clock::now();
+#if defined(__linux__)
+    auto linux_page_size = []() noexcept -> size_t {
+      static const size_t pg = []() -> size_t {
+        const long v = ::sysconf(_SC_PAGESIZE);
+        return (v > 0 && (v & (v - 1)) == 0) ? static_cast<size_t>(v) : size_t{4096};
+      }();
+      return pg;
+    };
+    auto drop_src_pages = [&](const uint8_t* p, size_t n) noexcept {
+      const uintptr_t pg = static_cast<uintptr_t>(linux_page_size());
+      if (!p || n < pg) return;
+      const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+      const uintptr_t a0 = (addr + pg - 1u) & ~(pg - 1u);
+      const uintptr_t a1 = (addr + static_cast<uintptr_t>(n)) & ~(pg - 1u);
+      if (a1 > a0) (void)::madvise(reinterpret_cast<void*>(a0), static_cast<size_t>(a1 - a0), MADV_DONTNEED);
+    };
+#endif
     for (int i = 0; i < n_refs; ++i) {
       const auto& rf = refs[static_cast<size_t>(i)];
       MoeLayerWeights& m = *rf.m;
       const int n_off = m.E_l - m.n_res;
-      if (n_off <= 0) continue;
 
       if (m.is_fitq1) {
+        if (n_off <= 0) continue;
         const auto& ff = *rf.src_mf->fitq();
         const auto& ord = ref_order[static_cast<size_t>(i)];
         bool pinned_ok = false;
@@ -6223,24 +6241,21 @@ struct Mistral5Engine::Impl {
       const uint8_t* src_up_base = rf.src_mf->tensor_data(*tu);
       const uint8_t* src_dn_base = rf.src_mf->tensor_data(*td);
 #if defined(__linux__)
-      if (n_off == 0 && m.n_res > 0) {
-        auto drop_res_pages = [](const uint8_t* p, size_t n) {
-          const uintptr_t a0 = (reinterpret_cast<uintptr_t>(p) + 4095ULL) & ~4095ULL;
-          const uintptr_t a1 = (reinterpret_cast<uintptr_t>(p) + n) & ~4095ULL;
-          if (a1 > a0) (void)madvise(reinterpret_cast<void*>(a0), static_cast<size_t>(a1 - a0), MADV_DONTNEED);
-        };
+      if (m.n_res > 0 && !m.lru_enabled) {
+        // Reclaim completed mmap PTEs for Pass 1 VRAM-resident experts (both n_off == 0 layers and
+        // the static [e0, e0 + n_res) prefix when !lru_enabled) so host RSS does not bloat on low-RAM boxes.
         if (m.is_ragged) {
           const uint64_t bu = m.gguf_up_off[static_cast<size_t>(m.e0)];
           const uint64_t bd = m.gguf_dn_off[static_cast<size_t>(m.e0)];
-          const size_t ru = static_cast<size_t>(m.gguf_up_off[static_cast<size_t>(m.e0 + m.E_l)] - bu);
-          const size_t rd = static_cast<size_t>(m.gguf_dn_off[static_cast<size_t>(m.e0 + m.E_l)] - bd);
-          drop_res_pages(src_up_base + bu, ru);
-          drop_res_pages(src_dn_base + bd, rd);
+          const size_t ru = static_cast<size_t>(m.gguf_up_off[static_cast<size_t>(m.e0 + m.n_res)] - bu);
+          const size_t rd = static_cast<size_t>(m.gguf_dn_off[static_cast<size_t>(m.e0 + m.n_res)] - bd);
+          drop_src_pages(src_up_base + bu, ru);
+          drop_src_pages(src_dn_base + bd, rd);
         } else {
-          drop_res_pages(src_up_base + static_cast<size_t>(m.e0) * m.up_exp_bytes,
-                         static_cast<size_t>(m.E_l) * m.up_exp_bytes);
-          drop_res_pages(src_dn_base + static_cast<size_t>(m.e0) * m.down_exp_bytes,
-                         static_cast<size_t>(m.E_l) * m.down_exp_bytes);
+          drop_src_pages(src_up_base + static_cast<size_t>(m.e0) * m.up_exp_bytes,
+                         static_cast<size_t>(m.n_res) * m.up_exp_bytes);
+          drop_src_pages(src_dn_base + static_cast<size_t>(m.e0) * m.down_exp_bytes,
+                         static_cast<size_t>(m.n_res) * m.down_exp_bytes);
         }
       }
 #endif
@@ -6283,24 +6298,39 @@ struct Mistral5Engine::Impl {
           sd = src_dn_base + static_cast<size_t>(m.e0 + m.n_res) * m.down_exp_bytes;
         }
 
-        auto par_copy = [](uint8_t* dst, const uint8_t* src, size_t nbytes) {
+        auto par_copy = [&](uint8_t* dst, const uint8_t* src, size_t nbytes, bool drop_mmap_src = false) {
+          (void)drop_mmap_src;
           if (nbytes == 0) return;
           constexpr size_t kChunk = 1ULL << 20;
           const int n_chunks = static_cast<int>((nbytes + kChunk - 1) / kChunk);
           const int nt = std::min(std::max(1, fitq1_cpu::default_cpu_threads(true)), std::min(32, n_chunks));
           if (nt <= 1) {
             std::memcpy(dst, src, nbytes);
+#if defined(__linux__)
+            if (drop_mmap_src) drop_src_pages(src, nbytes);
+#endif
             return;
           }
           run_parallel_range(nt, 0, n_chunks, [&](int a, int b) {
             const size_t off = static_cast<size_t>(a) * kChunk;
             const size_t end = std::min(nbytes, static_cast<size_t>(b) * kChunk);
-            if (end > off) std::memcpy(dst + off, src + off, end - off);
+            if (end > off) {
+              std::memcpy(dst + off, src + off, end - off);
+#if defined(__linux__)
+              // Strictly inward page-aligned drop on this thread's completed slice only (never touches boundary pages).
+              if (drop_mmap_src) drop_src_pages(src + off, end - off);
+#endif
+            }
           });
+#if defined(__linux__)
+          // Mop up any full pages straddling parallel chunk boundaries once all workers have joined.
+          if (drop_mmap_src) drop_src_pages(src, nbytes);
+#endif
         };
 #if defined(__linux__)
-        auto linux_nohuge_mmap = [](size_t nbytes, size_t& out_ab) -> uint8_t* {
-          const size_t ab = (nbytes + 4095ULL) & ~4095ULL;
+        auto linux_nohuge_mmap = [&](size_t nbytes, size_t& out_ab) -> uint8_t* {
+          const size_t pg = linux_page_size();
+          const size_t ab = (nbytes + pg - 1u) & ~(pg - 1u);
           void* p = mmap(nullptr, ab, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
           if (p == MAP_FAILED) return nullptr;
           static const bool force_nohuge = []() {
@@ -6318,11 +6348,6 @@ struct Mistral5Engine::Impl {
           if (force_nohuge || ab > (256ULL << 20)) madvise(p, ab, MADV_NOHUGEPAGE);
           out_ab = ab;
           return static_cast<uint8_t*>(p);
-        };
-        auto drop_src_pages = [](const uint8_t* p, size_t n) {
-          const uintptr_t a0 = (reinterpret_cast<uintptr_t>(p) + 4095ULL) & ~4095ULL;
-          const uintptr_t a1 = (reinterpret_cast<uintptr_t>(p) + n) & ~4095ULL;
-          if (a1 > a0) (void)madvise(reinterpret_cast<void*>(a0), static_cast<size_t>(a1 - a0), MADV_DONTNEED);
         };
 #endif
 
@@ -6405,7 +6430,7 @@ struct Mistral5Engine::Impl {
               uint8_t* h_v = u_buf + r0 * vtq_row_b;
               uint8_t* h_q = r_buf + r0 * q2_row_b;
               if (use_up_pin) {
-                par_copy(p5j_sc.h_up_src, h_in, s_bytes);
+                par_copy(p5j_sc.h_up_src, h_in, s_bytes, true);
                 VX_CK(cudaMemcpyAsync(p5j_sc.d_up_src, p5j_sc.h_up_src, s_bytes, cudaMemcpyHostToDevice, Rk.stream));
                 vx::arch::blackwell::bw_m5_mxfp4_to_vtq_q2opt(
                     p5j_sc.d_up_src, rc, D_lat, pack5j_asym_up_type,
@@ -6423,12 +6448,15 @@ struct Mistral5Engine::Impl {
                 VX_CK(cudaMemcpyAsync(h_v, p5j_sc.d_up_vtq, v_bytes, cudaMemcpyDeviceToHost, Rk.stream));
                 VX_CK(cudaMemcpyAsync(h_q, p5j_sc.d_up_q2, q_bytes, cudaMemcpyDeviceToHost, Rk.stream));
                 VX_CK(cudaStreamSynchronize(Rk.stream));
+#if defined(__linux__)
+                drop_src_pages(h_in, s_bytes);
+#endif
               }
             }
             m.host_ftype_up = static_cast<uint32_t>(pack5j_asym_up_type);
 #endif
           } else {
-            par_copy(u_buf, su, ub);
+            par_copy(u_buf, su, ub, true);
           }
 #if defined(__linux__)
           drop_src_pages(su, ub);
@@ -6459,6 +6487,9 @@ struct Mistral5Engine::Impl {
                                                ? (src_dn_base + m.gguf_dn_off[static_cast<size_t>(m.e0 + le)])
                                                : (src_dn_base + static_cast<size_t>(m.e0 + le) * m.down_exp_bytes);
                     std::memcpy(p5j_sc.h_dn_src + static_cast<size_t>(k) * p5j_sc.dn_slot_b, src_e, e_db);
+#if defined(__linux__)
+                    drop_src_pages(src_e, e_db);
+#endif
                   }
                 });
               }
@@ -6532,6 +6563,9 @@ struct Mistral5Engine::Impl {
                 uint8_t* dst_e = d_buf + m.h_off_dn[static_cast<size_t>(le)];
                 float* norm_e = m.h_dn_norms.data() + m.h_dn_norm_off[static_cast<size_t>(le)];
                 mxfp4_cpu::transpose_mxfp4_row_to_nm(src_e, D_lat, ffe, dst_e, norm_e);
+#if defined(__linux__)
+                drop_src_pages(src_e, m.exp_dn_bytes_loc(le));
+#endif
               }
             });
           }
@@ -6579,10 +6613,8 @@ struct Mistral5Engine::Impl {
           uint8_t* u_map = linux_nohuge_mmap(ub, u_ab);
           uint8_t* d_map = u_map ? linux_nohuge_mmap(db, d_ab) : nullptr;
           if (u_map && d_map) {
-            par_copy(u_map, su, ub);
-            par_copy(d_map, sd, db);
-            drop_src_pages(su, ub);
-            drop_src_pages(sd, db);
+            par_copy(u_map, su, ub, true);
+            par_copy(d_map, sd, db, true);
             const cudaError_t r1 = cudaHostRegister(u_map, u_ab, cudaHostRegisterPortable);
             const cudaError_t r2 = (r1 == cudaSuccess) ? cudaHostRegister(d_map, d_ab, cudaHostRegisterPortable) : r1;
             if (r1 == cudaSuccess && r2 == cudaSuccess) {
@@ -6609,8 +6641,8 @@ struct Mistral5Engine::Impl {
             const cudaError_t e1 = cudaHostAlloc(&m.h_up_slab, ub, cudaHostAllocPortable);
             const cudaError_t e2 = (e1 == cudaSuccess) ? cudaHostAlloc(&m.h_down_slab, db, cudaHostAllocPortable) : e1;
             if (e1 == cudaSuccess && e2 == cudaSuccess) {
-              par_copy(m.h_up_slab, su, ub);
-              par_copy(m.h_down_slab, sd, db);
+              par_copy(m.h_up_slab, su, ub, true);
+              par_copy(m.h_down_slab, sd, db, true);
               m.h_pinned = true;
               m.h_owned = true;
               m.h_mmap_reg = false;

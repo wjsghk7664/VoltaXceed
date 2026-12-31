@@ -995,13 +995,13 @@
       }
     }
     double busy = 0;
-    double chunk_us[64] = {};
+    double chunk_us[CpuLaneStats::kMaxTypes] = {};
     if (lane) {
       const CpuLaneStats ls = lane->stats();
       busy = ls.busy_us - cpu_busy_last;
       cpu_busy_last = ls.busy_us;
       // H1: the real chunk time (all rows) and the measured item sum when T_cpu uses the corrected model
-      for (int t = 0; t < 64; ++t) chunk_us[t] = cfg.sched.tcpu_model ? ls.chunk_rt_us[t] : ls.chunk_us[t];
+      for (int t = 0; t < CpuLaneStats::kMaxTypes; ++t) chunk_us[t] = cfg.sched.tcpu_model ? ls.chunk_rt_us[t] : ls.chunk_us[t];
       if (cfg.sched.tcpu_model) sc->set_cpu_sum_us(ls.sum_us);
     }
     std::vector<uint32_t> types(NL);
@@ -1647,7 +1647,7 @@
         s += std::format("; NUMA local {} steal {}", ls.numa_local_chunks, ls.numa_steal_chunks);
       {  // real chunk time (all rows) of the most used gate/up type, and the item sum (EWMA, us)
         int tb = 0;
-        for (int t = 1; t < 64; ++t)
+        for (int t = 1; t < CpuLaneStats::kMaxTypes; ++t)
           if (ls.chunk_n[t] > ls.chunk_n[tb]) tb = t;
         s += std::format("; chunk {:.1f} us per row / {:.1f} us real, item sum {:.1f} us{}", ls.chunk_us[tb], ls.chunk_rt_us[tb], ls.sum_us,
                          cfg.cpu.wake ? ", wake at window open" : "");

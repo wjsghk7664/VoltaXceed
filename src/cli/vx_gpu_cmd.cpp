@@ -4,7 +4,7 @@
 //          [--check-invariance] [--bench N] [--timing] [--popularity F] [--expert-vram-gb X] [--expert-ram-gb Y]
 //          [--max-context N] [--max-requests N] [--max-rows R] [--pull-ctas K] [--load-cpus LIST] [--tokens-out PREFIX]
 //          [--mode exact|reproducible|default] [--kv f16|k32|f32|i8] [--opt-in FEAT[,FEAT..]] [--verify] [--disable op/impl[,..]]
-//          [--kl-dump F] [--track-off NAME[,..]] [--ple-map] [--ple-cache-gb X] [--ple-io-threads N] [--drop-file-cache]
+//          [--kl-dump F] [--track-off NAME[,..]] [--ple-map] [--ple-lock] [--ple-cache-gb X] [--ple-io-threads N] [--drop-file-cache]
 //          [--prompts-list FILE] [--stop-ids T1[,T2..]] [--max-active R] [--track-opt NAME:k=v;..[|NAME:..]]
 //          [--stages D0,D1[,..] [--split auto|B1[,B2..]] [--stage-cpus L0/L1/..] [--stage-load-cpus L0/L1/..]
 //           [--stage-expert-vram-gb X0/X1/..] [--stage-load-gap S] [--stage-stop-gap S] [--stage-link auto|p2p|host]]
@@ -776,6 +776,7 @@ gpu::Config run_config(const Opt& o, size_t slots, size_t ctx_default) {
       c.ple_direct_mode = get(o, "ple-direct", "1") != "0" ? 1 : 0;
       c.ple_direct = c.ple_direct_mode != 0;
     }
+    if (has(o, "ple-lock")) c.ple_lock = (get(o, "ple-lock", "1") != "0");
     const std::string ple_cache_raw = get(o, "ple-cache-gb", "auto");
     if (ple_cache_raw == "auto" || ple_cache_raw == "AUTO") {
       c.ple_cache_gb = 0.5;

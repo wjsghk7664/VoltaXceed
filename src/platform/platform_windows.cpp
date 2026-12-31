@@ -102,6 +102,9 @@ MappedFile& MappedFile::operator=(MappedFile&& o) noexcept {
     file_handle_ = o.file_handle_;
     path_ = std::move(o.path_);
     keep_ranges_ = std::move(o.keep_ranges_);
+    locked_ranges_ = std::move(o.locked_ranges_);
+    o.keep_ranges_.clear();
+    o.locked_ranges_.clear();
     o.data_ = nullptr;
     o.size_ = 0;
     o.prefetch_claimed_ = 0;
@@ -177,6 +180,10 @@ void MappedFile::advise_willneed(uint64_t offset, uint64_t length) const {
       }
     }
   }
+}
+bool MappedFile::lock_range(uint64_t /*offset*/, uint64_t /*length*/, std::string* err_out) const {
+  if (err_out) *err_out = "mlock unsupported on Windows; using PrefetchVirtualMemory";
+  return false;
 }
 void MappedFile::advise_random() const {}
 

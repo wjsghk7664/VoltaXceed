@@ -417,6 +417,7 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
     c.ple_direct_mode = get(o, "ple-direct", "1") != "0" ? 1 : 0;
     c.ple_direct = c.ple_direct_mode != 0;
   }
+  if (has(o, "ple-lock")) c.ple_lock = (get(o, "ple-lock", "1") != "0");
   const std::string ple_cache_raw = get(o, "ple-cache-gb", "auto");
   if (ple_cache_raw == "auto" || ple_cache_raw == "AUTO") {
     c.ple_cache_gb = 0.5;

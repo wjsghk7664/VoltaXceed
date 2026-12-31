@@ -33,6 +33,9 @@ if(UNIX)
 endif()
 target_link_libraries(vxds_host PUBLIC vxhost)
 target_link_libraries(vxhost PUBLIC vxds_host)
+if(NOT VX_CUDA)
+  target_compile_definitions(vxds_host PRIVATE VX_DS41_HOST_ONLY=1)
+endif()
 
 if(VX_CUDA)
   add_library(vxds_cuda STATIC

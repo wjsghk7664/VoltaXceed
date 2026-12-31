@@ -166,12 +166,16 @@ vtq_expert_gate_up2_qp_kernel(const exec::WindowHeader* hdr, const uint64_t* cel
                               const float* x, Dims d, float* hbuf) {
   constexpr int TB = quant::vtq::Traits<VTYPE>::kTileBytes;
   __shared__ float sm_x[128];
+  __shared__ quant::vtq::VtqSmemCb sm_cb;
 
   const int cell = static_cast<int>(blockIdx.y);
   const int r = cell / d.n_used;
   if (r >= hdr->n_rows || cell_ptr[cell] == 0) return;
 
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  quant::vtq::init_vtq_smem_cb(sm_cb, tid);
+  quant::vtq::VtqWarpCb<VTYPE> cb;
+  cb.init(lane, &sm_cb);
   const int q = quant::vtq::lane_quadpair(lane);
   const int j = quant::vtq::lane_row(lane);
   const int mt = static_cast<int>(blockIdx.x) * 4 + warp;  // 4 warps x 8 rows = 32 rows/CTA
@@ -201,7 +205,7 @@ vtq_expert_gate_up2_qp_kernel(const exec::WindowHeader* hdr, const uint64_t* cel
       for (int m = 0; m < 2; ++m) {
         float sc;
         uint32_t mw[8];
-        quant::vtq::vtq_load_decode_lane_qp<VTYPE, true>(tr[m] + static_cast<int64_t>(b) * TB, lane, sc, mw);
+        quant::vtq::vtq_load_decode_lane_qp<VTYPE, true>(tr[m] + static_cast<int64_t>(b) * TB, lane, cb, sc, mw);
         float p = 0.0f;
 #pragma unroll
         for (int st = 0; st < 4; ++st) {
@@ -233,12 +237,16 @@ vtq_expert_down2_qp_kernel(const exec::WindowHeader* hdr, const uint64_t* cell_p
                            const float* h, Dims d, float* out) {
   constexpr int TB = quant::vtq::Traits<VTYPE>::kTileBytes;
   __shared__ float sm_h[128];
+  __shared__ quant::vtq::VtqSmemCb sm_cb;
 
   const int cell = static_cast<int>(blockIdx.y);
   const int r = cell / d.n_used;
   if (r >= hdr->n_rows || cell_ptr[cell] == 0) return;
 
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  quant::vtq::init_vtq_smem_cb(sm_cb, tid);
+  quant::vtq::VtqWarpCb<VTYPE> cb;
+  cb.init(lane, &sm_cb);
   const int q = quant::vtq::lane_quadpair(lane);
   const int j = quant::vtq::lane_row(lane);
   const int mt = static_cast<int>(blockIdx.x) * 4 + warp;
@@ -264,7 +272,7 @@ vtq_expert_down2_qp_kernel(const exec::WindowHeader* hdr, const uint64_t* cell_p
     if (valid_tile) {
       float sc;
       uint32_t mw[8];
-      quant::vtq::vtq_load_decode_lane_qp<VTYPE, true>(trow + static_cast<int64_t>(b) * TB, lane, sc, mw);
+      quant::vtq::vtq_load_decode_lane_qp<VTYPE, true>(trow + static_cast<int64_t>(b) * TB, lane, cb, sc, mw);
       float p = 0.0f;
 #pragma unroll
       for (int st = 0; st < 4; ++st) {

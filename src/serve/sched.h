@@ -69,6 +69,7 @@ class Sink {
 struct GenRequest {
   std::vector<int32_t> prompt;
   std::vector<vision::VisionSpan> vision_spans;  // optional multimodal vision spans
+  std::shared_ptr<const std::vector<VisionEmbedSpan>> ds41_vision_spans;  // optional pre-encoded DS4.1 multimodal spans
   int max_tokens = -1;                 // -1: up to the context end
   bool ignore_eos = false;             // do not stop generation when an EOS token is sampled
   int min_tokens = 0;                  // minimum generated tokens before EOS/stop_tokens stop is allowed (0 = off)

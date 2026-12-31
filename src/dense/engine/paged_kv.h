@@ -56,6 +56,22 @@ struct PagedKvStats {
   }
 };
 
+// Conservatively merges global + SWA paged KV stats so scheduler admission/eviction
+// (`blocks_free + blocks_cached` and `blocks_free`) reflects SWA pool pressure before exhaustion.
+inline PagedKvStats combine_conservative_paged_kv_stats(const PagedKvStats& glob,
+                                                        const PagedKvStats& swa) noexcept {
+  if (swa.blocks_total <= 0) return glob;
+  PagedKvStats out = glob;
+  const int glob_avail = std::max(0, glob.blocks_free + glob.blocks_cached);
+  const int swa_avail = std::max(0, swa.blocks_free + swa.blocks_cached);
+  const int eff_avail = std::min(glob_avail, swa_avail);
+  out.blocks_total = std::min(glob.blocks_total, swa.blocks_total);
+  out.blocks_free = std::min({glob.blocks_free, swa.blocks_free, eff_avail});
+  out.blocks_cached = std::max(0, eff_avail - out.blocks_free);
+  out.blocks_active = std::max(0, out.blocks_total - eff_avail);
+  return out;
+}
+
 class PagedKvManager {
  public:
   PagedKvManager() = default;
@@ -390,6 +406,68 @@ class PagedKvManager {
     if (old_sz > 0) mark_dirty(slot_id, 0, old_sz);
   }
 
+  // Truncates `slot_id` to `new_seq_len`, unreffing tail blocks past `new_seq_len`, trimming
+  // `st.tokens`/`st.block_hashes`, resetting an unaligned partial tail block hash, and marking dirty.
+  void truncate_slot(int slot_id, int new_seq_len) {
+    if (slot_id < 0 || slot_id >= max_slots_) return;
+    const int clamped = std::max(0, new_seq_len);
+    if (clamped == 0) {
+      release_slot(slot_id);
+      return;
+    }
+    auto& st = slots_[static_cast<size_t>(slot_id)];
+    const size_t keep_blocks = static_cast<size_t>((clamped + kKvBlockSize - 1) / kKvBlockSize);
+    const int old_sz = static_cast<int>(st.blocks.size());
+    while (st.blocks.size() > keep_blocks) {
+      const int32_t bid = st.blocks.back();
+      st.blocks.pop_back();
+      dec_ref_block(bid);
+    }
+    if (static_cast<int>(st.blocks.size()) < old_sz) {
+      mark_dirty(slot_id, static_cast<int>(st.blocks.size()), old_sz);
+    }
+    if (st.block_hashes.size() > st.blocks.size()) {
+      st.block_hashes.resize(st.blocks.size());
+    }
+    if (st.tokens.size() > static_cast<size_t>(clamped)) {
+      st.tokens.resize(static_cast<size_t>(clamped));
+    }
+    if ((clamped % kKvBlockSize) != 0 && keep_blocks > 0 && st.block_hashes.size() == keep_blocks) {
+      st.block_hashes[keep_blocks - 1] = 0ULL;
+    }
+    if (st.swa_active_start_block > static_cast<int>(st.blocks.size())) {
+      st.swa_active_start_block = static_cast<int>(st.blocks.size());
+    }
+  }
+
+  // Ensures all logical blocks covering `[start_pos, start_pos + count)` are allocated and privately
+  // writable (`ref_count == 1 && !sealed`). Appends `(dst_bid, src_bid)` pairs to `cow_copies_out`
+  // when a partially-filled shared/sealed block requires Copy-on-Write before in-place mutation.
+  bool prepare_write_range(int slot_id,
+                           int start_pos,
+                           int count,
+                           std::vector<std::pair<int32_t, int32_t>>& cow_copies_out) {
+    cow_copies_out.clear();
+    if (slot_id < 0 || slot_id >= max_slots_ || start_pos < 0) return false;
+    if (count <= 0) return true;
+    const int b0 = start_pos / kKvBlockSize;
+    const int b1 = (start_pos + count - 1) / kKvBlockSize;
+    for (int lb = b0; lb <= b1; ++lb) {
+      int32_t cow_src = -1;
+      const int32_t dst_bid = ensure_writable_page(slot_id, lb, &cow_src);
+      if (dst_bid < 0) return false;
+      if (cow_src >= 0 && lb == b0 && (start_pos % kKvBlockSize) != 0) {
+        cow_copies_out.emplace_back(dst_bid, cow_src);
+      }
+    }
+    return true;
+  }
+
+  int swa_active_start_pos(int slot_id) const noexcept {
+    if (slot_id < 0 || slot_id >= max_slots_) return 0;
+    return slots_[static_cast<size_t>(slot_id)].swa_active_start_block * kKvBlockSize;
+  }
+
   // Releases old SWA blocks strictly before `keep_from_pos` (aligned down to block boundary) for `slot_id`
   // so long-context SWA slots recycle old window blocks back to the global pool!
   void trim_swa_prefix(int slot_id, int keep_from_pos) {
@@ -411,49 +489,106 @@ class PagedKvManager {
 
   // Matches longest zero-copy shared prefix (in full 16-token blocks, leaving at least 1 token to prefill)
   // for `prompt_tokens`, assigns shared physical blocks to `slot_id`, and returns `shared_tokens`.
+  // When `swa_window > 0`, trimmed blocks strictly older than `shared_tokens - swa_window` are allowed to
+  // be absent (`-1`) so SWA prefix sharing stays intact whenever all active in-window blocks are cached.
   // Returns `false` if not enough physical blocks exist to cover the prompt (even after LRU eviction).
   bool prepare_slot_for_prompt(int slot_id,
                                std::span<const int32_t> prompt_tokens,
                                int& out_shared_tokens,
-                               bool allow_prefix_share = true) {
+                               bool allow_prefix_share = true,
+                               int max_share_tokens = -1,
+                               int swa_window = 0) {
     out_shared_tokens = 0;
     if (slot_id < 0 || slot_id >= max_slots_ || prompt_tokens.empty()) return false;
     release_slot(slot_id);
 
     auto& st = slots_[static_cast<size_t>(slot_id)];
     const int prompt_len = static_cast<int>(prompt_tokens.size());
-    const int max_shareable_blocks = allow_prefix_share ? ((prompt_len - 1) / kKvBlockSize) : 0;
+    int max_shareable_blocks = allow_prefix_share ? ((prompt_len - 1) / kKvBlockSize) : 0;
+    if (max_share_tokens >= 0) {
+      max_shareable_blocks = std::min(max_shareable_blocks, max_share_tokens / kKvBlockSize);
+    }
 
-    uint64_t parent_h = 0;
     int shared_blocks = 0;
-    for (int b_idx = 0; b_idx < max_shareable_blocks; ++b_idx) {
-      const int32_t* blk_toks = prompt_tokens.data() + static_cast<size_t>(b_idx) * kKvBlockSize;
-      const uint64_t h = hash_block(parent_h, blk_toks, kKvBlockSize);
-      int matched_bid = -1;
-      auto range = cache_index_.equal_range(h);
-      for (auto it = range.first; it != range.second; ++it) {
-        const int cand_id = it->second;
-        const auto& cb = blocks_[static_cast<size_t>(cand_id)];
-        if (cb.valid && cb.sealed && cb.parent_hash == parent_h &&
-            std::equal(cb.toks.begin(), cb.toks.end(), blk_toks)) {
-          matched_bid = cand_id;
-          break;
+    int keep_blk = 0;
+    if (swa_window > 0 && max_shareable_blocks > 0) {
+      std::vector<int> matched_bids(static_cast<size_t>(max_shareable_blocks), -1);
+      std::vector<uint64_t> chain_hashes(static_cast<size_t>(max_shareable_blocks), 0ULL);
+      uint64_t parent_h = 0;
+      int last_miss = -1;
+      for (int b_idx = 0; b_idx < max_shareable_blocks; ++b_idx) {
+        const int32_t* blk_toks = prompt_tokens.data() + static_cast<size_t>(b_idx) * kKvBlockSize;
+        const uint64_t h = hash_block(parent_h, blk_toks, kKvBlockSize);
+        chain_hashes[static_cast<size_t>(b_idx)] = h;
+        int matched_bid = -1;
+        auto range = cache_index_.equal_range(h);
+        for (auto it = range.first; it != range.second; ++it) {
+          const int cand_id = it->second;
+          const auto& cb = blocks_[static_cast<size_t>(cand_id)];
+          if (cb.valid && cb.sealed && cb.parent_hash == parent_h &&
+              std::equal(cb.toks.begin(), cb.toks.end(), blk_toks)) {
+            matched_bid = cand_id;
+            break;
+          }
+        }
+        matched_bids[static_cast<size_t>(b_idx)] = matched_bid;
+        if (matched_bid < 0) {
+          last_miss = b_idx;
+        }
+        const int cand_len = (b_idx + 1) * kKvBlockSize;
+        const int cand_keep = (cand_len > swa_window) ? ((cand_len - swa_window) / kKvBlockSize) : 0;
+        if (last_miss < cand_keep) {
+          shared_blocks = b_idx + 1;
+          keep_blk = cand_keep;
+        }
+        parent_h = h;
+      }
+      st.blocks.reserve(static_cast<size_t>((prompt_len + kKvBlockSize - 1) / kKvBlockSize));
+      st.block_hashes.reserve(static_cast<size_t>((prompt_len + kKvBlockSize - 1) / kKvBlockSize));
+      for (int b_idx = 0; b_idx < shared_blocks; ++b_idx) {
+        st.block_hashes.push_back(chain_hashes[static_cast<size_t>(b_idx)]);
+        if (b_idx < keep_blk) {
+          st.blocks.push_back(-1);
+        } else {
+          const int matched_bid = matched_bids[static_cast<size_t>(b_idx)];
+          auto& mb = blocks_[static_cast<size_t>(matched_bid)];
+          ++mb.ref_count;
+          mb.last_used = ++tick_;
+          st.blocks.push_back(matched_bid);
         }
       }
-      if (matched_bid < 0) break;
-      auto& mb = blocks_[static_cast<size_t>(matched_bid)];
-      ++mb.ref_count;
-      mb.last_used = ++tick_;
-      st.blocks.push_back(matched_bid);
-      st.block_hashes.push_back(h);
-      parent_h = h;
-      ++shared_blocks;
+      st.swa_active_start_block = keep_blk;
+    } else {
+      uint64_t parent_h = 0;
+      for (int b_idx = 0; b_idx < max_shareable_blocks; ++b_idx) {
+        const int32_t* blk_toks = prompt_tokens.data() + static_cast<size_t>(b_idx) * kKvBlockSize;
+        const uint64_t h = hash_block(parent_h, blk_toks, kKvBlockSize);
+        int matched_bid = -1;
+        auto range = cache_index_.equal_range(h);
+        for (auto it = range.first; it != range.second; ++it) {
+          const int cand_id = it->second;
+          const auto& cb = blocks_[static_cast<size_t>(cand_id)];
+          if (cb.valid && cb.sealed && cb.parent_hash == parent_h &&
+              std::equal(cb.toks.begin(), cb.toks.end(), blk_toks)) {
+            matched_bid = cand_id;
+            break;
+          }
+        }
+        if (matched_bid < 0) break;
+        auto& mb = blocks_[static_cast<size_t>(matched_bid)];
+        ++mb.ref_count;
+        mb.last_used = ++tick_;
+        st.blocks.push_back(matched_bid);
+        st.block_hashes.push_back(h);
+        parent_h = h;
+        ++shared_blocks;
+      }
     }
 
     out_shared_tokens = shared_blocks * kKvBlockSize;
     if (shared_blocks > 0) {
       st.tokens.assign(prompt_tokens.begin(), prompt_tokens.begin() + out_shared_tokens);
-      stats_.prefix_hit_blocks += static_cast<uint64_t>(shared_blocks);
+      stats_.prefix_hit_blocks += static_cast<uint64_t>(shared_blocks - keep_blk);
       stats_.prefix_hit_tokens += static_cast<uint64_t>(out_shared_tokens);
     }
 
@@ -728,6 +863,10 @@ class PagedKvPool {
   int max_context() const { return max_context_; }
   int max_blocks_per_slot() const { return max_blocks_per_slot_; }
   int total_phys_blocks() const { return total_phys_blocks_; }
+  int slot_num_blocks(int slot_id) const {
+    check_slot(slot_id);
+    return static_cast<int>(slot_blocks_[static_cast<size_t>(slot_id)].size());
+  }
   bool bt_is_collapsed_2d() const noexcept { return collapse_2d_; }
   int bt_layers_stored() const noexcept { return collapse_2d_ ? 1 : n_global_layers_; }
   size_t bt_total_elems() const noexcept {

@@ -294,6 +294,15 @@ gpu::Config engine_config(const Opt& o, size_t longest, size_t n_prompts) {
     c.sel.opt_in.push_back("pf_hi");  // hi-only activations: the lossy candidate asked for by name
   }
   c.allow_hdd = has(o, "allow-hdd") && get(o, "allow-hdd", "1") != "0";
+  if (has(o, "ple-map") && get(o, "ple-map", "1") != "0") {
+    c.ple_direct = false;
+    c.ple_direct_mode = 0;
+  } else if (has(o, "ple-direct")) {
+    const bool on = get(o, "ple-direct", "1") != "0";
+    c.ple_direct = on;
+    c.ple_direct_mode = on ? 1 : 0;
+  }
+  if (has(o, "ple-lock")) c.ple_lock = (get(o, "ple-lock", "1") != "0");
   if (has(o, "track-off")) c.tracks_off = split(get(o, "track-off"), ',');  // disable registered engine tracks by name (e.g., s3)
   if (has(o, "track-opt"))  // "s3:off=1;cpus=0-7|..." as vx run
     for (const auto& t : split(get(o, "track-opt"), '|')) {

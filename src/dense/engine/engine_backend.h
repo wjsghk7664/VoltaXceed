@@ -3,6 +3,7 @@
 //   1. `GgufEngineBackend` (`src/engine/hybrid_engine.cu`): FITQ-128 / VTQ-128 / GGML GGUF models
 //   2. `Fitq1EngineBackend` (`src/engine/fitq1_engine_backend.cu`): Morrowmake FITQ 1.0 (`.fitq`) containers
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -11,6 +12,9 @@
 #include "dense/engine/hybrid_engine.h"
 
 namespace axd::engine {
+
+using SlotPrefillTapCallback =
+    std::function<void(int slot_id, const uint16_t* d_taps_bf16, int start_pos, int num_tokens)>;
 
 struct StageSlice {
   int l_begin = 0;
@@ -33,12 +37,17 @@ class EngineBackend {
   virtual bool can_reuse_slot_kv_prefix(int slot_id, int prefix_len) const = 0;
   virtual int slot_seq_len(int slot_id) const = 0;
   virtual int max_logit_rows() const = 0;
+  virtual int max_eval_batch_tokens() const { return kMaxBatchTokens; }
   virtual int device() const = 0;
   virtual bool uses_int8_kv() const = 0;
   virtual bool uses_fp4_kv() const { return false; }
   virtual int kv_xq_bits() const { return 0; }
   virtual bool uses_paged_kv() const { return false; }
   virtual PagedKvStats paged_kv_stats() const { return {}; }
+  virtual int slot_allocated_kv_blocks(int slot_id) const {
+    const int sl = slot_seq_len(slot_id);
+    return (sl > 0) ? ((sl + kKvBlockSize - 1) / kKvBlockSize) : 0;
+  }
   virtual int prepare_slot_prefix(int /*slot_id*/, std::span<const int32_t> /*prompt_tokens*/, bool /*allow_prefix_share*/) { return 0; }
   virtual void commit_slot_prefix_tokens(int /*slot_id*/, std::span<const int32_t> /*tokens*/, bool /*cacheable*/) {}
   virtual void release_slot_kv(int slot_id) { reset_slot_kv(slot_id); }
@@ -168,6 +177,14 @@ class EngineBackend {
   virtual void configure_target_taps(std::span<const int32_t> layer_ids,
                                      PrefillTapCallback on_prefill_chunk,
                                      int min_prefill_tap_pos = 0) = 0;
+  virtual void set_slot_prefill_tap_callback(SlotPrefillTapCallback /*on_slot_prefill_chunk*/) {}
+  virtual void set_slot_prefill_tap_min_pos(int /*slot_id*/, int /*min_prefill_tap_pos*/) {}
+  virtual void configure_slot_target_taps(std::span<const int32_t> layer_ids,
+                                          SlotPrefillTapCallback on_slot_prefill_chunk,
+                                          int default_min_prefill_tap_pos = 0) {
+    configure_target_taps(layer_ids, {}, default_min_prefill_tap_pos);
+    set_slot_prefill_tap_callback(std::move(on_slot_prefill_chunk));
+  }
   virtual const uint16_t* tap_buffer_bf16() const = 0;
   virtual int tap_concat_dim() const = 0;
 
@@ -205,5 +222,16 @@ bool can_use_fitq1_tp2(const fitq::Fitq1DenseWeights& weights,
 std::unique_ptr<EngineBackend> make_fitq1_tp2_engine_backend(const fitq::Fitq1DenseWeights& weights,
                                                              const plan::SplitPlan& split_plan,
                                                              const EngineConfig& cfg);
+
+// Bridge helpers forwarding slot-indexed DFlash tap configuration to `HybridDenseEngine`'s active backend.
+void configure_engine_slot_target_taps(HybridDenseEngine& engine,
+                                       std::span<const int32_t> layer_ids,
+                                       SlotPrefillTapCallback on_slot_prefill_chunk,
+                                       int default_min_prefill_tap_pos = 0);
+void set_engine_slot_prefill_tap_callback(HybridDenseEngine& engine,
+                                          SlotPrefillTapCallback on_slot_prefill_chunk);
+void set_engine_slot_prefill_tap_min_pos(HybridDenseEngine& engine,
+                                         int slot_id,
+                                         int min_prefill_tap_pos);
 
 }  // namespace axd::engine

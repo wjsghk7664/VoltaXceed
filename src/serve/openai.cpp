@@ -1460,8 +1460,9 @@ class Router {
             static const std::string kHy4WrapOpen = "<tool_calls:opensource>";
             static const std::string kHy4WrapClose = "</tool_calls:opensource>";
             for (const std::string* w : {&kHy4WrapOpen, &kHy4WrapClose}) {
-              const size_t wp = rb_.find(*w);
-              if (wp != std::string::npos) rb_.erase(wp, w->size());
+              for (size_t wp = rb_.find(*w); wp != std::string::npos; wp = rb_.find(*w)) {
+                rb_.erase(wp, w->size());
+              }
             }
           }
           const size_t p = rb_.find(open);
@@ -1488,6 +1489,11 @@ class Router {
             continue;
           }
           size_t hold = held_prefix(rb_, open);
+          if (hy4_dialect_) {
+            static constexpr std::string_view kHy4WrapOpenSv = "<tool_calls:opensource>";
+            static constexpr std::string_view kHy4WrapCloseSv = "</tool_calls:opensource>";
+            hold = std::max({hold, held_prefix(rb_, kHy4WrapOpenSv), held_prefix(rb_, kHy4WrapCloseSv)});
+          }
           if (!strict_tools_) {
             static constexpr std::string_view kDsmlOpen1 = "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "calls>";
             static constexpr std::string_view kDsmlOpen2 = "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>";
@@ -3961,7 +3967,8 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
   }
 
   std::string render(const json& j, bool& reasoning_start, int* shared_tokens, std::vector<int32_t>* tokens,
-                     std::vector<vision::VisionSpan>* vision_spans = nullptr) const {
+                     std::vector<vision::VisionSpan>* vision_spans = nullptr,
+                     std::shared_ptr<const std::vector<VisionEmbedSpan>>* ds41_vision_spans = nullptr) const {
     if (!j.is_object()) throw ApiError(400, "request body must be a JSON object");
     if (!tmpl) throw ApiError(500, "the model has no chat template", "server_error");
     if (!j.contains("messages") || !j["messages"].is_array() || j["messages"].empty())
@@ -4029,7 +4036,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
             } else {
               throw ApiError(400, "image_url content part must contain image_url.url string", "invalid_request_error", "messages");
             }
-            if (!s.backend().vision_encoder()) {
+            if (!s.backend().vision_encoder() && !s.backend().info().has_vision) {
               throw ApiError(400, "vision model (mmproj) is not loaded; start server with --mmproj <file.gguf>",
                              "invalid_request_error", "messages");
             }
@@ -4262,9 +4269,77 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
       } else {
         const auto enc = s.backend().vision_encoder();
         if (!enc) {
-          throw ApiError(400, "vision model (mmproj) is not loaded; start server with --mmproj <file.gguf>",
-                         "invalid_request_error", "messages");
-        }
+          if (!s.backend().info().has_vision) {
+            throw ApiError(400, "vision model (mmproj) is not loaded; start server with --mmproj <file.gguf>",
+                           "invalid_request_error", "messages");
+          }
+          const int32_t max_v = active_vocab();
+          const int32_t img_tid = s.backend().info().image_token_id;
+          if (img_tid < 0 || img_tid >= max_v) {
+            throw ApiError(400, "backend vision image placeholder token id is not configured",
+                           "invalid_request_error", "messages");
+          }
+          tokens->clear();
+          if (vision_spans) vision_spans->clear();
+          if (ds41_vision_spans) ds41_vision_spans->reset();
+
+          auto encode_slice_ds41 = [&](size_t seg_beg, size_t seg_end) {
+            if (seg_beg >= seg_end) return;
+            std::vector<std::pair<size_t, size_t>> sub_lit;
+            for (const auto& [lb, le] : literal_spans) {
+              if (le <= seg_beg || lb >= seg_end) continue;
+              sub_lit.emplace_back(std::max(lb, seg_beg) - seg_beg, std::min(le, seg_end) - seg_beg);
+            }
+            const auto part_toks = tok.encode_with_literal_spans(text.substr(seg_beg, seg_end - seg_beg), true, sub_lit);
+            tokens->insert(tokens->end(), part_toks.begin(), part_toks.end());
+          };
+
+          std::vector<VisionAttachment> attachments;
+          attachments.reserve(raw_images.size());
+          size_t pos = 0;
+          while (pos < text.size()) {
+            const size_t hit = text.find(img_pfx, pos);
+            if (hit == std::string::npos) {
+              encode_slice_ds41(pos, text.size());
+              break;
+            }
+            encode_slice_ds41(pos, hit);
+            const size_t idx_beg = hit + img_pfx.size();
+            const size_t idx_end = text.find("__", idx_beg);
+            if (idx_end == std::string::npos) {
+              encode_slice_ds41(hit, text.size());
+              break;
+            }
+            const size_t img_idx = static_cast<size_t>(std::stoull(text.substr(idx_beg, idx_end - idx_beg)));
+            if (img_idx >= raw_images.size()) {
+              throw ApiError(500, "internal vision placeholder index error", "server_error");
+            }
+            tokens->push_back(img_tid);
+            VisionAttachment att;
+            att.bytes = raw_images[img_idx];
+            uint64_t h = 14695981039346656037ULL;
+            for (uint8_t b : att.bytes) {
+              h ^= b;
+              h *= 1099511628211ULL;
+            }
+            att.hash = h;
+            attachments.push_back(std::move(att));
+            pos = idx_end + 2;
+          }
+          maybe_prepend_bos(*tokens);
+
+          auto spans = std::make_shared<std::vector<VisionEmbedSpan>>();
+          std::string mm_err;
+          int mm_status = 400;
+          if (!s.backend().prepare_multimodal_prompt(*tokens, attachments, *spans, mm_err, &mm_status)) {
+            const int st = (mm_status >= 400) ? mm_status : 400;
+            throw ApiError(st, mm_err.empty() ? "multimodal prompt preparation failed" : mm_err,
+                           st >= 500 ? "server_error" : "invalid_request_error", "messages");
+          }
+          if (ds41_vision_spans && !spans->empty()) {
+            *ds41_vision_spans = std::move(spans);
+          }
+        } else {
         const int32_t max_v = active_vocab();
         const bool is_g4_vis = gemma4_dialect || (enc->config().vision_arch == vision::VisionArch::Gemma4);
         const bool is_m5_vis = !is_g4_vis && (mistral_dialect || (enc->config().vision_arch == vision::VisionArch::Mistral5));
@@ -4401,6 +4476,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
           const int32_t shift = static_cast<int32_t>(tokens->size() - before_bos);
           for (auto& sp : *vision_spans) sp.token_offset += shift;
         }
+        }
       }
     }
     if (shared_tokens && tokens) {
@@ -4425,6 +4501,10 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
             if (vision_spans) {
               for (const auto& sp : *vision_spans)
                 if (sp.token_offset >= 0) cap_vis = std::min(cap_vis, static_cast<size_t>(sp.token_offset));
+            }
+            if (ds41_vision_spans && *ds41_vision_spans) {
+              for (const auto& sp : **ds41_vision_spans)
+                cap_vis = std::min(cap_vis, sp.start);
             }
             if (pt.size() < cap_vis && std::equal(pt.begin(), pt.end(), tokens->begin()))
               *shared_tokens = static_cast<int>(pt.size());
@@ -4574,7 +4654,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     common(j, g, c.default_max_tokens, &explicit_pos_relax, true, &n_choices);
     bool reasoning = false;
     int shared = 0;
-    render(j, reasoning, &shared, &g.prompt, &g.vision_spans);
+    render(j, reasoning, &shared, &g.prompt, &g.vision_spans, &g.ds41_vision_spans);
     const int32_t max_v = active_vocab();
     for (int32_t tid : g.prompt) {
       if (tid < 0 || tid >= max_v)

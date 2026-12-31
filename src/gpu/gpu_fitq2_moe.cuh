@@ -103,6 +103,9 @@ struct Fitq2MoeLayerMeta {
   bool any_gu_rot_out = false;
   bool any_down_rot_out = false;
   bool any_split_gu = false;
+  // Fast-path flag: true when every VRAM expert has down_rot_in in {1, 128} (enables 1-launch fused FWHT128+A8).
+  bool all_down_rot_in_1_or_128 = false;
+  int max_down_rot_in = 0;  // optional exact max down_rot_in across VRAM experts (0 = infer upper bound from inter_dim)
 };
 
 // Device-resident descriptor for an embedding / PLE / Engram table (`exact`, `int8row`, or `packedrow`).
@@ -129,6 +132,8 @@ struct Fitq2ActScratch {
   size_t cap_moe_gu_floats = 0;
   size_t cap_moe_mid_floats = 0;
   size_t cap_moe_down_floats = 0;
+  size_t cap_experts = 0;
+  size_t cap_grp_cells = 0;
 
   int8_t* d_a8 = nullptr;
   float* d_scale = nullptr;
@@ -145,6 +150,19 @@ struct Fitq2ActScratch {
   int32_t* d_down_counts = nullptr;   // [16]
   int32_t* d_gu_cells = nullptr;      // [16 * cap_cells]
   int32_t* d_down_cells = nullptr;    // [16 * cap_cells]
+  // Zero-D2H-sync GPU expert grouping buffers for batched M > 1 MoE.
+  int32_t* d_exp_counts = nullptr;    // [cap_experts]
+  int32_t* d_exp_offsets = nullptr;   // [cap_experts]
+  int32_t* d_exp_cursor = nullptr;    // [cap_experts]
+  int32_t* d_sorted_cells = nullptr;  // [cap_grp_cells]
+  int32_t* d_gu_n_grps = nullptr;     // [16]
+  int32_t* d_gu_grp_exp = nullptr;    // [16 * cap_grp_cells]
+  int32_t* d_gu_grp_off = nullptr;    // [16 * cap_grp_cells]
+  int32_t* d_gu_grp_cnt = nullptr;    // [16 * cap_grp_cells]
+  int32_t* d_dn_n_grps = nullptr;     // [16]
+  int32_t* d_dn_grp_exp = nullptr;    // [16 * cap_grp_cells]
+  int32_t* d_dn_grp_off = nullptr;    // [16 * cap_grp_cells]
+  int32_t* d_dn_grp_cnt = nullptr;    // [16 * cap_grp_cells]
   float* d_moe_gu = nullptr;          // [cap_cells * 2 * inter]
   float* d_moe_mid = nullptr;         // [cap_cells * inter]
   float* d_moe_down_tmp = nullptr;    // [cap_cells * hidden]
@@ -158,8 +176,11 @@ struct Fitq2ActScratch {
 
   void release();
   cudaError_t ensure_linear(int max_rows, int max_dim, int min_a8_block = 16);
+  cudaError_t ensure_rot_tmp(size_t need_floats);
+  cudaError_t ensure_mid_a8(size_t need_bytes);
   cudaError_t ensure_moe(int max_rows, int top_k, int hidden_dim, int inter_dim,
                          bool need_gu_buf, bool need_down_tmp);
+  cudaError_t ensure_moe_groups(int n_experts, int n_cells);
 };
 
 // Forward input rotation: `d_out[m] = H_{rot_in}(d_x[m] * diag(d_sig_in))` (supports rot_in in 1..4096).
@@ -175,6 +196,18 @@ cudaError_t launch_fitq2_rot_in_f16_to_f32(const __half* d_x, int M, int K,
 cudaError_t launch_fitq2_quantize_a8(const float* d_x, int M, int K, int b_a8,
                                      int8_t* d_a8, float* d_scale, int32_t* d_sum_a,
                                      cudaStream_t stream);
+
+// Fused input rotation + Block-128 dynamic INT8 quantization.
+// Uses single-launch warp-in-register FWHT-128 + A8 when `rot_in == 128 && b_a8 == 128` (zero `d_rot_tmp` round-trip).
+cudaError_t launch_fitq2_rot_quant_a8_f32(const float* d_x, int M, int K,
+                                          const uint32_t* d_sig_in, int rot_in, int b_a8,
+                                          int8_t* d_a8, float* d_scale, int32_t* d_sum_a,
+                                          float* d_rot_tmp, cudaStream_t stream);
+
+cudaError_t launch_fitq2_rot_quant_a8_f16(const __half* d_x, int M, int K,
+                                          const uint32_t* d_sig_in, int rot_in, int b_a8,
+                                          int8_t* d_a8, float* d_scale, int32_t* d_sum_a,
+                                          float* d_rot_tmp, cudaStream_t stream);
 
 // Inverse output rotation: `d_y[m] = diag(d_sig_out) * H_{rot_out}(d_y_in[m])` (with optional accumulate).
 cudaError_t launch_fitq2_inv_rot_out_f32(const float* d_y_in, int M, int N,

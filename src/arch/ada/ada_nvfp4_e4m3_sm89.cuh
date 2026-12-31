@@ -354,7 +354,9 @@ inline bool can_ada_nvfp4_fp8_pre_quant_a(
   if (all_m_act_b + 512ull > scratch_bytes) return false;
 
   const bool fused_allowed = ada_feature_enabled(env.enable_ada_pack, env.enable_nvfp4_fused_fp8, true);
+  const bool block128_supported = tel.is_ada_exact() || tel.cc() >= 120;
   const bool prefer_fused =
+      !block128_supported ||
       (env.enable_nvfp4_fused_fp8 == AdaTriState::On) ||
       (env.enable_nvfp4_fused_fp8 == AdaTriState::Auto && (M < 512 || scratch_bytes < (size_t(32) * 1024 * 1024)));
   if (prefer_fused && fused_allowed) {
@@ -1261,7 +1263,9 @@ inline bool launch_ada_nvfp4_fp8_gemm(
   //     across 8..16 M-tiles for +4..5% higher 4K-32K long-prefill throughput (still falls back to Fused if scratch is tight).
   const bool fused_allowed = ada_feature_enabled(env.enable_ada_pack, env.enable_nvfp4_fused_fp8,
                                                  tel.cc() >= 89 && tel.compiled_has_fp8);
+  const bool block128_supported = tel.is_ada_exact() || tel.cc() >= 120;
   const bool prefer_fused =
+      !block128_supported ||
       (env.enable_nvfp4_fused_fp8 == AdaTriState::On) ||
       (env.enable_nvfp4_fused_fp8 == AdaTriState::Auto && (M < 512 || scratch_bytes < (size_t(32) * 1024 * 1024)));
   if (prefer_fused && fused_allowed) {
@@ -1270,6 +1274,7 @@ inline bool launch_ada_nvfp4_fp8_gemm(
       return true;
     }
   }
+  if (!block128_supported) return false;
 
   auto try_fused_fallback = [&]() -> bool {
     if (!prefer_fused && fused_allowed) {

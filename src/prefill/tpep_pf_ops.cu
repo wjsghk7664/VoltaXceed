@@ -11,6 +11,11 @@
 #include <immintrin.h>
 #endif
 #include "prefill/tpep_cublas.cuh"
+#include "quant/vtq.h"
+#if defined(CX_ARCH_PACK_VOLTA)
+#include "arch/volta/pf_flash_attn_volta.cuh"
+#include "arch/volta/pf_gdn_wy2_volta.cuh"
+#endif
 #if defined(CX_ARCH_PACK_TURING)
 #include "arch/turing/pf_attn_gdn_sm75.h"
 #include "arch/turing/pf_fitq_imma_turing.cuh"
@@ -3972,9 +3977,24 @@ void pf_launch_gdn_gch_tpep(bool use_gch6, dim3 grid, cudaStream_t s,
                             const float* conv_out, const float* a_in, const float* b_in,
                             const float* A, const float* dt_bias, Dims d, float* o_out,
                             int gch_min, unsigned* flag, int max_group_rows,
-                            float* gdn_state_bak, bool allow_ch64, unsigned force_ov) {
+                            float* gdn_state_bak, bool allow_ch64, unsigned force_ov,
+                            const int32_t* host_group_n,
+                            void* ext0, size_t ext0_bytes,
+                            void* ext1, size_t ext1_bytes) {
   int dev = 0; if (cudaGetDevice(&dev) == cudaSuccess) pf_tpep_cublas_invalidate_x(dev);
   ProfScope ps(2, "gdn_gch6_tpep", s);
+#if defined(CX_ARCH_PACK_VOLTA)
+  if (use_gch6 && max_group_rows > 0 && !pf_tpep_device_shared(dev) && pf_tpep_dev_cc(dev) == 70 &&
+      vx::gpu::volta_wy2::try_launch_gdn_volta_wy2(
+          dev, 7, 0, static_cast<int>(grid.y), s, groups, host_group_n, max_group_rows,
+          slots, p, gl, conv_out, a_in, b_in, A, dt_bias, d, o_out, gch_min, flag,
+          ext0, ext0_bytes, ext1, ext1_bytes, gdn_state_bak, allow_ch64)) {
+    VX_CK(cudaGetLastError());
+    return;
+  }
+#else
+  (void)host_group_n; (void)ext0; (void)ext0_bytes; (void)ext1; (void)ext1_bytes;
+#endif
 #if defined(CX_ARCH_PACK_AMPERE)
   if (use_gch6 && max_group_rows > 0 && !pf_tpep_device_shared(dev) &&
       vx::arch::ampere_pf_ops::try_launch_gdn_ampere(
@@ -3984,7 +4004,8 @@ void pf_launch_gdn_gch_tpep(bool use_gch6, dim3 grid, cudaStream_t s,
     VX_CK(cudaGetLastError());
     return;
   }
-#else
+#endif
+#if !defined(CX_ARCH_PACK_VOLTA) && !defined(CX_ARCH_PACK_AMPERE)
   (void)max_group_rows; (void)allow_ch64;
 #endif
   if (gdn_state_bak != nullptr) {
@@ -4017,6 +4038,30 @@ bool pf_tpep_try_launch_qsa_attn_ampere(int cc_major, int optin_smem, bool is_de
                                         const exec::RequestSlot* slots, Pools p, int ql,
                                         const float* q, const float* qg, const int32_t* sel, const int32_t* n_sel,
                                         int sel_stride, Dims d, float* att, bool hilo) {
+#if defined(CX_ARCH_PACK_VOLTA)
+  {
+    int dev_v = 0;
+    if (cudaGetDevice(&dev_v) == cudaSuccess && pf_tpep_dev_cc(dev_v) == 70 && !hilo) {
+      if (is_dense_causal && vx::gpu::volta_fa2::pf_volta_fa2_dense_enabled()) {
+        pf_tpep_cublas_invalidate_x(dev_v);
+        ProfScope ps_v(6, "qsa_fa2_volta", s);
+        if (vx::gpu::volta_fa2::try_launch_fa2_dense_volta(
+                7, 0, n_rows, s, rows, slots, p, ql, q, qg, d, att, hilo)) {
+          VX_CK(cudaGetLastError());
+          return true;
+        }
+      } else if (!is_dense_causal && sel && n_sel && vx::gpu::volta_fa2::pf_volta_fa2_sparse_enabled()) {
+        pf_tpep_cublas_invalidate_x(dev_v);
+        ProfScope ps_v(3, "qsa_sparse_fa2_volta", s);
+        if (vx::gpu::volta_fa2::try_launch_fa2_sparse_volta(
+                7, 0, n_rows, s, rows, slots, p, ql, q, qg, sel, n_sel, sel_stride, d, att, hilo)) {
+          VX_CK(cudaGetLastError());
+          return true;
+        }
+      }
+    }
+  }
+#endif
 #if defined(CX_ARCH_PACK_TURING)
   {
     int dev_t = 0;
@@ -5175,6 +5220,7 @@ __global__ void pf_fitq_cublas_or_flag_kernel(unsigned int* flags, unsigned int 
 
 static PfFitqCublasMoeDev g_fitq_moe_dev[64];
 
+template <bool VTQ_ROT>
 __global__ void __launch_bounds__(256, 4) pf_fitq_cublas_gather_rot_f16_kernel(
     const float* __restrict__ raw_x, int64_t raw_ldx,
     const int32_t* __restrict__ order, const int32_t* __restrict__ n_tiles,
@@ -5196,7 +5242,11 @@ __global__ void __launch_bounds__(256, 4) pf_fitq_cublas_gather_rot_f16_kernel(
   for (int b = 0; b < nb; ++b) {
     const float4 v = __ldg(reinterpret_cast<const float4*>(src + b * 128) + lane);
     float v0 = v.x, v1 = v.y, v2 = v.z, v3 = v.w;
-    pf_fwht128_sign_reg(v0, v1, v2, v3, lane);
+    if constexpr (VTQ_ROT) {
+      quant::vtq::rot128_2x64_in_reg(v0, v1, v2, v3, lane);
+    } else {
+      pf_fwht128_sign_reg(v0, v1, v2, v3, lane);
+    }
     const __half2 h01 = __floats2half2_rn(v0, v1);
     const __half2 h23 = __floats2half2_rn(v2, v3);
     reinterpret_cast<uint2*>(dst + b * 128)[lane] = make_uint2(
@@ -5388,19 +5438,169 @@ __global__ void __launch_bounds__(256, VX_CLAMP_MIN_BLOCKS(256, 6)) pf_deq_fitq_
   }
 }
 
+__device__ __forceinline__ uint4 pf_vtq_mw2_to_f16x8(uint32_t m_lo4, uint32_t m_hi4, __half2 d_h2) {
+  uint32_t h01 = 0u, h23 = 0u, h45 = 0u, h67 = 0u;
+  quant::vtq::bytes4_to_half2x2_0x6000(m_lo4, h01, h23);
+  quant::vtq::bytes4_to_half2x2_0x6000(m_hi4, h45, h67);
+  const __half2 s01 = __hmul2(*reinterpret_cast<const __half2*>(&h01), d_h2);
+  const __half2 s23 = __hmul2(*reinterpret_cast<const __half2*>(&h23), d_h2);
+  const __half2 s45 = __hmul2(*reinterpret_cast<const __half2*>(&h45), d_h2);
+  const __half2 s67 = __hmul2(*reinterpret_cast<const __half2*>(&h67), d_h2);
+  return make_uint4(
+      *reinterpret_cast<const uint32_t*>(&s01),
+      *reinterpret_cast<const uint32_t*>(&s23),
+      *reinterpret_cast<const uint32_t*>(&s45),
+      *reinterpret_cast<const uint32_t*>(&s67));
+}
+
+__device__ __forceinline__ void pf_st_cs_u4(void* dst, uint4 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};"
+               :: "l"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+#else
+  *reinterpret_cast<uint4*>(dst) = v;
+#endif
+}
+
+// Coalesced zero-bank-conflict VTQ Quadpair super-tile -> FP16 rotated-basis dequantizer (sm_70+, 0 B spills).
+template <int VTYPE>
+__global__ void __launch_bounds__(256, VX_CLAMP_MIN_BLOCKS(256, 4)) pf_deq_vtq_qp_experts_rot_f16_kernel(
+    const uint64_t* __restrict__ eptr_act, int64_t w_off, int M, int nb, int nb_shift,
+    __half* __restrict__ dst_f16) {
+  constexpr int TB = quant::vtq::Traits<VTYPE>::kTileBytes;
+  __shared__ quant::vtq::VtqSmemLut<VTYPE> sm_lut;
+  const int tid = static_cast<int>(threadIdx.x);
+  quant::vtq::init_vtq_smem_lut<VTYPE>(sm_lut, tid, 256);
+  __syncthreads();
+
+  const int g = static_cast<int>(blockIdx.y);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int j = quant::vtq::lane_row(lane);
+  const int q = quant::vtq::lane_quadpair(lane);
+  const int K = nb << 7;
+  const int m_tiles = M >> 3;
+  const int total_tiles = m_tiles * nb;
+  const int stride = static_cast<int>(gridDim.x) * 8;
+  const int nb_mask = nb - 1;
+  const bool pow2_nb = (nb_shift >= 0);
+  const int64_t tile_row_bytes = static_cast<int64_t>(nb) * TB;
+  const uint8_t* base = reinterpret_cast<const uint8_t*>(eptr_act[g]) + w_off;
+  __half* dst_g = dst_f16 + static_cast<int64_t>(g) * static_cast<int64_t>(M) * static_cast<int64_t>(K);
+
+  for (int ti = static_cast<int>(blockIdx.x) * 8 + warp; ti < total_tiles; ti += stride) {
+    const int mt = pow2_nb ? (ti >> nb_shift) : (ti / nb);
+    const int b = pow2_nb ? (ti & nb_mask) : (ti - mt * nb);
+    const uint8_t* tile_ptr = base + static_cast<int64_t>(mt) * tile_row_bytes + static_cast<int64_t>(b) * TB;
+    float d_f32 = 0.0f;
+    uint32_t mw[8];
+    quant::vtq::vtq_load_decode_lane_qp_lut<VTYPE, true>(tile_ptr, lane, sm_lut, d_f32, mw);
+    const __half2 d_h2 = __float2half2_rn(d_f32);
+    const int row = (mt << 3) + j;
+    __half* dst_blk = dst_g + static_cast<int64_t>(row) * K + (b << 7) + (q << 4);
+    pf_st_cs_u4(dst_blk + 0,  pf_vtq_mw2_to_f16x8(mw[0], mw[1], d_h2));
+    pf_st_cs_u4(dst_blk + 8,  pf_vtq_mw2_to_f16x8(mw[2], mw[3], d_h2));
+    pf_st_cs_u4(dst_blk + 64, pf_vtq_mw2_to_f16x8(mw[4], mw[5], d_h2));
+    pf_st_cs_u4(dst_blk + 72, pf_vtq_mw2_to_f16x8(mw[6], mw[7], d_h2));
+  }
+}
+
+// Coalesced zero-bank-conflict canonical row-major VTQ -> FP16 rotated-basis dequantizer (sm_70+, 0 B spills).
+template <int VTYPE>
+__global__ void __launch_bounds__(256, VX_CLAMP_MIN_BLOCKS(256, 4)) pf_deq_vtq_canon_experts_rot_f16_kernel(
+    const uint64_t* __restrict__ eptr_act, int64_t w_off, int64_t row_bytes,
+    int M, int nb, int nb_shift, __half* __restrict__ dst_f16) {
+  constexpr int BB = quant::vtq::Traits<VTYPE>::kBlockBytes;
+  __shared__ quant::vtq::VtqSmemLut<VTYPE> sm_lut;
+  const int tid = static_cast<int>(threadIdx.x);
+  quant::vtq::init_vtq_smem_lut<VTYPE>(sm_lut, tid, 256);
+  __syncthreads();
+
+  const int g = static_cast<int>(blockIdx.y);
+  const int lane = tid & 31;
+  const int q = lane & 3;
+  const int blk_in_cta = tid >> 2;  // 64 blocks per CTA (4 lanes per block, 1 slice per lane)
+  const int K = nb << 7;
+  const int expert_blks = M * nb;
+  const int stride = static_cast<int>(gridDim.x) * 64;
+  const int nb_mask = nb - 1;
+  const bool pow2_nb = (nb_shift >= 0);
+  const uint8_t* base = reinterpret_cast<const uint8_t*>(eptr_act[g]) + w_off;
+  __half* dst_g = dst_f16 + static_cast<int64_t>(g) * static_cast<int64_t>(M) * static_cast<int64_t>(K);
+
+  for (int bi = static_cast<int>(blockIdx.x) * 64 + blk_in_cta; bi < expert_blks; bi += stride) {
+    const int row = pow2_nb ? (bi >> nb_shift) : (bi / nb);
+    const int b = pow2_nb ? (bi & nb_mask) : (bi - row * nb);
+    const uint8_t* blk = base + static_cast<int64_t>(row) * row_bytes + static_cast<int64_t>(b) * BB;
+    const __half2 d_h2 = __half2half2(__ushort_as_half(quant::vtq::rd_u16_le(blk)));
+    uint32_t mw[8];
+    quant::vtq::decode_slice_canonical_smem<VTYPE>(blk + 2, q, lane, sm_lut, mw);
+    __half* dst_blk = dst_g + static_cast<int64_t>(row) * K + (b << 7) + (q << 4);
+    pf_st_cs_u4(dst_blk + 0,  pf_vtq_mw2_to_f16x8(mw[0], mw[1], d_h2));
+    pf_st_cs_u4(dst_blk + 8,  pf_vtq_mw2_to_f16x8(mw[2], mw[3], d_h2));
+    pf_st_cs_u4(dst_blk + 64, pf_vtq_mw2_to_f16x8(mw[4], mw[5], d_h2));
+    pf_st_cs_u4(dst_blk + 72, pf_vtq_mw2_to_f16x8(mw[6], mw[7], d_h2));
+  }
+}
+
 static void launch_deq_fitq_experts_rot_f16(uint32_t ftype, const uint64_t* eptr_act, int64_t w_off,
                                             int64_t row_bytes, int n_act, int M, int K,
-                                            __half* dst_f16, cudaStream_t s) {
+                                            __half* dst_f16, cudaStream_t s, bool is_qp = false) {
   const int nb = K >> 7;
   int nb_shift = -1;
   if (nb > 0 && (nb & (nb - 1)) == 0) {
     nb_shift = 0;
     while ((1 << nb_shift) < nb) ++nb_shift;
   }
+  const int ft = static_cast<int>(ftype);
+  if (quant::vtq::is_vtq(ft)) {
+    if (is_qp) {
+      const int total_tiles = (M >> 3) * nb;
+      const unsigned gx = static_cast<unsigned>(std::clamp<int>((total_tiles + 7) / 8, 1, 65535));
+      const dim3 grid(gx, static_cast<unsigned>(n_act));
+      switch (ft) {
+        case quant::vtq::kVTQ_T2:
+          pf_deq_vtq_qp_experts_rot_f16_kernel<quant::vtq::kVTQ_T2><<<grid, 256, 0, s>>>(eptr_act, w_off, M, nb, nb_shift, dst_f16); break;
+        case quant::vtq::kVTQ_T2P5:
+          pf_deq_vtq_qp_experts_rot_f16_kernel<quant::vtq::kVTQ_T2P5><<<grid, 256, 0, s>>>(eptr_act, w_off, M, nb, nb_shift, dst_f16); break;
+        case quant::vtq::kVTQ_T3:
+          pf_deq_vtq_qp_experts_rot_f16_kernel<quant::vtq::kVTQ_T3><<<grid, 256, 0, s>>>(eptr_act, w_off, M, nb, nb_shift, dst_f16); break;
+        case quant::vtq::kVTQ_T3P5:
+          pf_deq_vtq_qp_experts_rot_f16_kernel<quant::vtq::kVTQ_T3P5><<<grid, 256, 0, s>>>(eptr_act, w_off, M, nb, nb_shift, dst_f16); break;
+        case quant::vtq::kVTQ_T4:
+          pf_deq_vtq_qp_experts_rot_f16_kernel<quant::vtq::kVTQ_T4><<<grid, 256, 0, s>>>(eptr_act, w_off, M, nb, nb_shift, dst_f16); break;
+        case quant::vtq::kVTQ_T5:
+          pf_deq_vtq_qp_experts_rot_f16_kernel<quant::vtq::kVTQ_T5><<<grid, 256, 0, s>>>(eptr_act, w_off, M, nb, nb_shift, dst_f16); break;
+        default:
+          fail("prefill: unsupported VTQ type {} in cuBLAS MoE dequant", ftype);
+      }
+    } else {
+      const int expert_blks = M * nb;
+      const unsigned gx = static_cast<unsigned>(std::clamp<int>((expert_blks + 63) / 64, 1, 65535));
+      const dim3 grid(gx, static_cast<unsigned>(n_act));
+      switch (ft) {
+        case quant::vtq::kVTQ_T2:
+          pf_deq_vtq_canon_experts_rot_f16_kernel<quant::vtq::kVTQ_T2><<<grid, 256, 0, s>>>(eptr_act, w_off, row_bytes, M, nb, nb_shift, dst_f16); break;
+        case quant::vtq::kVTQ_T2P5:
+          pf_deq_vtq_canon_experts_rot_f16_kernel<quant::vtq::kVTQ_T2P5><<<grid, 256, 0, s>>>(eptr_act, w_off, row_bytes, M, nb, nb_shift, dst_f16); break;
+        case quant::vtq::kVTQ_T3:
+          pf_deq_vtq_canon_experts_rot_f16_kernel<quant::vtq::kVTQ_T3><<<grid, 256, 0, s>>>(eptr_act, w_off, row_bytes, M, nb, nb_shift, dst_f16); break;
+        case quant::vtq::kVTQ_T3P5:
+          pf_deq_vtq_canon_experts_rot_f16_kernel<quant::vtq::kVTQ_T3P5><<<grid, 256, 0, s>>>(eptr_act, w_off, row_bytes, M, nb, nb_shift, dst_f16); break;
+        case quant::vtq::kVTQ_T4:
+          pf_deq_vtq_canon_experts_rot_f16_kernel<quant::vtq::kVTQ_T4><<<grid, 256, 0, s>>>(eptr_act, w_off, row_bytes, M, nb, nb_shift, dst_f16); break;
+        case quant::vtq::kVTQ_T5:
+          pf_deq_vtq_canon_experts_rot_f16_kernel<quant::vtq::kVTQ_T5><<<grid, 256, 0, s>>>(eptr_act, w_off, row_bytes, M, nb, nb_shift, dst_f16); break;
+        default:
+          fail("prefill: unsupported VTQ type {} in cuBLAS MoE dequant", ftype);
+      }
+    }
+    return;
+  }
   const int expert_blks = M * nb;
   const unsigned gx = static_cast<unsigned>(std::clamp<int>((expert_blks + 7) / 8, 1, 65535));
   const dim3 grid(gx, static_cast<unsigned>(n_act));
-  switch (static_cast<int>(ftype)) {
+  switch (ft) {
     case quant::fitq::kFITQ_T2:
       pf_deq_fitq_experts_rot_f16_kernel<quant::fitq::kFITQ_T2><<<grid, 256, 0, s>>>(eptr_act, w_off, row_bytes, M, nb, nb_shift, dst_f16); break;
     case quant::fitq::kFITQ_T2P5:
@@ -5414,10 +5614,11 @@ static void launch_deq_fitq_experts_rot_f16(uint32_t ftype, const uint64_t* eptr
     case quant::fitq::kFITQ_T5:
       pf_deq_fitq_t5_experts_rot_f16_kernel<<<grid, 256, 0, s>>>(eptr_act, w_off, row_bytes, M, nb, nb_shift, dst_f16); break;
     default:
-      fail("prefill: unsupported FITQ type {} in cuBLAS MoE dequant", ftype);
+      fail("prefill: unsupported FITQ/VTQ type {} in cuBLAS MoE dequant", ftype);
   }
 }
 
+template <bool VTQ_ROT>
 __global__ void __launch_bounds__(256, 4) pf_fitq_cublas_silu_rot_f16_kernel(
     const __half* __restrict__ gu_f16, const int32_t* __restrict__ order,
     const int32_t* __restrict__ n_tiles, int npos, int ff, __half* __restrict__ h_f16) {
@@ -5442,7 +5643,11 @@ __global__ void __launch_bounds__(256, 4) pf_fitq_cublas_silu_rot_f16_kernel(
     float v1 = __fdividef(g01.y, 1.0f + __expf(-g01.y)) * u01.y;
     float v2 = __fdividef(g23.x, 1.0f + __expf(-g23.x)) * u23.x;
     float v3 = __fdividef(g23.y, 1.0f + __expf(-g23.y)) * u23.y;
-    pf_fwht128_sign_reg(v0, v1, v2, v3, lane);
+    if constexpr (VTQ_ROT) {
+      quant::vtq::rot128_2x64_in_reg(v0, v1, v2, v3, lane);
+    } else {
+      pf_fwht128_sign_reg(v0, v1, v2, v3, lane);
+    }
     const __half2 h01 = __floats2half2_rn(v0, v1);
     const __half2 h23 = __floats2half2_rn(v2, v3);
     reinterpret_cast<uint2*>(h_row + b * 128)[lane] = make_uint2(
@@ -6228,26 +6433,36 @@ void pf_ampere_fitq_imma_bind_ext_ws(int dev, const PfFitqImmaExtWs* ws) {
 }
 
 bool pf_ampere_fitq_cublas_moe_available(int dev, int cc_major, uint32_t t_gu, uint32_t t_down,
-                                         int n_f, int n_local, int H, int ff, int k_keep, int npos) {
+                                         int n_f, int n_local, int H, int ff, int k_keep, int npos,
+                                         bool fitq_sp_gu, bool fitq_sp_dn) {
   (void)cc_major;
-  if (dev < 0 || dev >= 64 || pf_tpep_dev_cc(dev) < 75) return false;
+  if (dev < 0 || dev >= 64 || pf_tpep_dev_cc(dev) < 70) return false;
   if (pf_tpep_device_shared(dev)) return false;
   if (n_f <= 0 || n_local <= 0 || n_local > 512 || H <= 0 || ff <= 0 || k_keep <= 0 || npos <= 0) return false;
   if ((H & 127) != 0 || (ff & 127) != 0) return false;
-  if (!quant::fitq::is_fitq(static_cast<int>(t_gu)) || !quant::fitq::is_fitq(static_cast<int>(t_down))) return false;
+  const bool gu_fitq = quant::fitq::is_fitq(static_cast<int>(t_gu));
+  const bool dn_fitq = quant::fitq::is_fitq(static_cast<int>(t_down));
+  const bool gu_vtq  = quant::vtq::is_vtq(static_cast<int>(t_gu));
+  const bool dn_vtq  = quant::vtq::is_vtq(static_cast<int>(t_down));
+  if (!(gu_fitq || gu_vtq) || !(dn_fitq || dn_vtq)) return false;
+  if ((fitq_sp_gu && !gu_vtq) || (fitq_sp_dn && !dn_vtq)) return false;
+  const bool both_fitq = gu_fitq && dn_fitq;
 #if defined(CX_ARCH_PACK_TURING)
-  if (pf_tpep_dev_cc(dev) == 75 && pf_moe_zerosync_env_on() && vx::arch::turing_pf_imma::env_enabled(dev)) {
+  if (both_fitq && pf_tpep_dev_cc(dev) == 75 && pf_moe_zerosync_env_on() && vx::arch::turing_pf_imma::env_enabled(dev)) {
     auto& SI = g_fitq_imma_turing_dev[dev];
     std::lock_guard<std::mutex> lk(SI.mu);
     if (vx::arch::turing_pf_imma::ensure_ws(SI, dev, n_local, H, ff, n_f, npos, n_f * k_keep)) return true;
   }
 #endif
 #if defined(CX_ARCH_PACK_AMPERE)
-  if (pf_tpep_dev_cc(dev) >= 80 && pf_moe_zerosync_env_on() && vx::arch::ampere_pf_imma::env_enabled(dev)) {
+  if (both_fitq && pf_tpep_dev_cc(dev) >= 80 && pf_moe_zerosync_env_on() && vx::arch::ampere_pf_imma::env_enabled(dev)) {
     auto& SI = g_fitq_imma_dev[dev];
     std::lock_guard<std::mutex> lk(SI.mu);
     if (vx::arch::ampere_pf_imma::ensure_ws(SI, dev, n_local, H, ff, n_f, npos, n_f * k_keep)) return true;
   }
+#endif
+#if !defined(CX_ARCH_PACK_TURING) && !defined(CX_ARCH_PACK_AMPERE)
+  (void)both_fitq;
 #endif
   if (!pf_fitq_cublas_env_on() || n_f < 64) return false;
   if (!g_cublas_api.load() || !g_cublas_api.gemm_grouped_batched_ex_fn) return false;
@@ -6267,10 +6482,21 @@ bool pf_ampere_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
                                    const int32_t* n_tiles,
                                    const uint64_t* eptr, int ep_lo, int64_t slab_gu, int64_t gu_row, int64_t down_row,
                                    int n_f, int n_local, int H, int ff, int k_keep, int npos,
-                                   unsigned int* d_flags, cudaStream_t s) {
+                                   unsigned int* d_flags, cudaStream_t s,
+                                   bool fitq_sp_gu, bool fitq_sp_dn) {
   if (dev < 0 || dev >= 64 || !raw_x || slab_gu != static_cast<int64_t>(ff) * gu_row) return false;
+  const bool gu_fitq = quant::fitq::is_fitq(static_cast<int>(t_gu));
+  const bool dn_fitq = quant::fitq::is_fitq(static_cast<int>(t_down));
+  const bool gu_vtq  = quant::vtq::is_vtq(static_cast<int>(t_gu));
+  const bool dn_vtq  = quant::vtq::is_vtq(static_cast<int>(t_down));
+  if (!(gu_fitq || gu_vtq) || !(dn_fitq || dn_vtq)) return false;
+  if ((fitq_sp_gu && (!gu_vtq || gu_row != static_cast<int64_t>(H >> 7) * quant::vtq::block_bytes(static_cast<int>(t_gu)) || (slab_gu & 15) != 0)) ||
+      (fitq_sp_dn && (!dn_vtq || down_row != static_cast<int64_t>(ff >> 7) * quant::vtq::block_bytes(static_cast<int>(t_down)) || ((2 * slab_gu) & 15) != 0))) {
+    return false;
+  }
+  const bool both_fitq = gu_fitq && dn_fitq;
 #if defined(CX_ARCH_PACK_TURING)
-  if (pf_tpep_dev_cc(dev) == 75 && pf_moe_zerosync_env_on() && vx::arch::turing_pf_imma::env_enabled(dev)) {
+  if (both_fitq && pf_tpep_dev_cc(dev) == 75 && pf_moe_zerosync_env_on() && vx::arch::turing_pf_imma::env_enabled(dev)) {
     ProfScope ps_imma(4, "fitq_imma_moe_turing", s);
     auto& SI = g_fitq_imma_turing_dev[dev];
     std::lock_guard<std::mutex> lk_i(SI.mu);
@@ -6298,7 +6524,7 @@ bool pf_ampere_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
   }
 #endif
 #if defined(CX_ARCH_PACK_AMPERE)
-  if (pf_tpep_dev_cc(dev) >= 80 && pf_moe_zerosync_env_on() && vx::arch::ampere_pf_imma::env_enabled(dev)) {
+  if (both_fitq && pf_tpep_dev_cc(dev) >= 80 && pf_moe_zerosync_env_on() && vx::arch::ampere_pf_imma::env_enabled(dev)) {
     ProfScope ps_imma(4, "fitq_imma_moe", s);
     auto& SI = g_fitq_imma_dev[dev];
     std::lock_guard<std::mutex> lk_i(SI.mu);
@@ -6373,6 +6599,8 @@ bool pf_ampere_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
 #endif
 #if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_TURING)
   g_fitq_moe_used_imma[dev].store(0, std::memory_order_release);
+#else
+  (void)both_fitq;
 #endif
   auto& api = g_cublas_api;
   if (!api.gemm_grouped_batched_ex_fn) return false;
@@ -6390,8 +6618,13 @@ bool pf_ampere_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
   VX_CK(cudaMemcpyAsync(S.h_cnt, fill_cnt, static_cast<size_t>(n_local) * sizeof(int32_t), cudaMemcpyDeviceToHost, s));
   VX_CK(cudaMemcpyAsync(S.h_off, off, static_cast<size_t>(n_local) * sizeof(int32_t), cudaMemcpyDeviceToHost, s));
   VX_CK(cudaMemcpyAsync(S.h_eptr, eptr + ep_lo, static_cast<size_t>(n_local) * sizeof(uint64_t), cudaMemcpyDeviceToHost, s));
-  pf_fitq_cublas_gather_rot_f16_kernel<<<(npos + 7) / 8, 256, 0, s>>>(
-      raw_x, raw_ldx, order, n_tiles, npos, cells, H, k_keep, S.x_f16, S.inv_pos);
+  if (gu_vtq) {
+    pf_fitq_cublas_gather_rot_f16_kernel<true><<<(npos + 7) / 8, 256, 0, s>>>(
+        raw_x, raw_ldx, order, n_tiles, npos, cells, H, k_keep, S.x_f16, S.inv_pos);
+  } else {
+    pf_fitq_cublas_gather_rot_f16_kernel<false><<<(npos + 7) / 8, 256, 0, s>>>(
+        raw_x, raw_ldx, order, n_tiles, npos, cells, H, k_keep, S.x_f16, S.inv_pos);
+  }
   VX_CK(cudaStreamSynchronize(s));
 
   int n_act = 0;
@@ -6446,17 +6679,17 @@ bool pf_ampere_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
   VX_CK(cudaMemcpyAsync(S.d_A, S.h_A, static_cast<size_t>(n_act) * sizeof(void*), cudaMemcpyHostToDevice, s));
   VX_CK(cudaMemcpyAsync(S.d_B, S.h_B, static_cast<size_t>(n_act) * sizeof(void*), cudaMemcpyHostToDevice, s));
   VX_CK(cudaMemcpyAsync(S.d_C, S.h_C, static_cast<size_t>(n_act) * sizeof(void*), cudaMemcpyHostToDevice, s));
-  launch_deq_fitq_experts_rot_f16(t_gu, S.d_eptr_act, 0, gu_row, n_act, 2 * ff, H, S.w_f16, s);
+  launch_deq_fitq_experts_rot_f16(t_gu, S.d_eptr_act, 0, gu_row, n_act, 2 * ff, H, S.w_f16, s, fitq_sp_gu);
 
   if (overlap_dn) {
     // Launch deq(Down) on aux_stream right after deq(GU) completes so it runs strictly in parallel with GU GEMM!
     VX_CK(cudaEventRecord(S.ev_eptr_ready, s));
     VX_CK(cudaStreamWaitEvent(S.aux_stream, S.ev_eptr_ready, 0));
-    launch_deq_fitq_experts_rot_f16(t_down, S.d_eptr_act, 2 * slab_gu, down_row, n_act, H, ff, w_dn_dst, S.aux_stream);
+    launch_deq_fitq_experts_rot_f16(t_down, S.d_eptr_act, 2 * slab_gu, down_row, n_act, H, ff, w_dn_dst, S.aux_stream, fitq_sp_dn);
     VX_CK(cudaEventRecord(S.ev_dn_ready, S.aux_stream));
   }
 
-  // Step 3: Grouped FP16 Tensor Core GEMM for stacked [gate; up] -> FP16 (COMPUTE_32F accumulation; cuBLAS requires Ctype=R_16F on sm_80)
+  // Step 3: Grouped FP16 Tensor Core GEMM for stacked [gate; up] -> FP16 (COMPUTE_32F accumulation; cuBLAS requires Ctype=R_16F on sm_70+)
   {
     std::lock_guard<std::mutex> lk_d(D.op_mu);
     pf_tpep_cublas_bind_stream_locked(D, s);
@@ -6469,9 +6702,14 @@ bool pf_ampere_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
     if (rc != 0) fail("prefill: cublasGemmGroupedBatchedEx(gate_up) failed rc={}", rc);
   }
 
-  // Step 4: Fused SiLU(gate)*up + block-128 FWHT rotation -> h_f16
-  pf_fitq_cublas_silu_rot_f16_kernel<<<(npos + 7) / 8, 256, 0, s>>>(
-      reinterpret_cast<const __half*>(S.gu_f32), order, n_tiles, npos, ff, S.h_f16);
+  // Step 4: Fused SiLU(gate)*up + block-128 FWHT (FITQ) or 2x64 R_64 (VTQ) rotation -> h_f16
+  if (dn_vtq) {
+    pf_fitq_cublas_silu_rot_f16_kernel<true><<<(npos + 7) / 8, 256, 0, s>>>(
+        reinterpret_cast<const __half*>(S.gu_f32), order, n_tiles, npos, ff, S.h_f16);
+  } else {
+    pf_fitq_cublas_silu_rot_f16_kernel<false><<<(npos + 7) / 8, 256, 0, s>>>(
+        reinterpret_cast<const __half*>(S.gu_f32), order, n_tiles, npos, ff, S.h_f16);
+  }
 
   // Step 5: Dequant down -> FP16 (already overlapped on aux_stream if overlap_dn) + Grouped FP16 Tensor Core GEMM -> y_f16
   int g = 0;
@@ -6494,7 +6732,7 @@ bool pf_ampere_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
   if (overlap_dn) {
     VX_CK(cudaStreamWaitEvent(s, S.ev_dn_ready, 0));
   } else {
-    launch_deq_fitq_experts_rot_f16(t_down, S.d_eptr_act, 2 * slab_gu, down_row, n_act, H, ff, w_dn_dst, s);
+    launch_deq_fitq_experts_rot_f16(t_down, S.d_eptr_act, 2 * slab_gu, down_row, n_act, H, ff, w_dn_dst, s, fitq_sp_dn);
   }
 
   {

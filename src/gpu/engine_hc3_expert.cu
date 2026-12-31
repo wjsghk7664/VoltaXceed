@@ -24,12 +24,15 @@ bool launch_gu_to_hbuf(int gu_type, const exec::WindowHeader* hdr, const uint64_
   const bool gu_is_iq4_q4k = (base_gu == T_IQ4_XS || base_gu == T_Q4_K);
   const int def_gu = gu_is_iq4_q4k ? 2 : 1;
   const int gsel = ea ? K.early_gu : (K.gu_set ? K.gu : (use_av_q8 ? def_gu : (gu_is_iq4_q4k ? 2 : K.gu)));
-  const uint64_t gu_mask = K.gu_types | K.gu_types_v4;
+  const GgmlTypeBitset gu_mask = K.gu_types | K.gu_types_v4;
   const bool gu_xq = xq_k::is_xq_blk128(gu_type) && ((d.H % 128) == 0);
+  const bool volta_vtq_on = volta_vtq_hc3_active();
+  const bool gu_vtq = volta_vtq_on && quant::vtq::is_vtq(gu_type) && ((d.H % 128) == 0);
   const bool gu_q8_dis = (base_gu == T_Q8_0) && !q8_on();
   const bool gu_nvfp4_dis = (base_gu == T_MXFP4 || base_gu == T_NVFP4) && !nvfp4_on(rows);
   const bool gu_iq4_dis = gu_is_iq4_q4k && !iq4_q4k_on(rows);
-  const bool gu_mask_ok = gu_xq || (base_gu >= 0 && base_gu < 64 && (((gu_mask >> base_gu) & 1ull) != 0ull));
+  const bool gu_type_ok = (base_gu < 64) ? true : (gu_xq || gu_vtq);
+  const bool gu_mask_ok = gu_type_ok && gu_mask.test(base_gu);
   const int gum = (!gu_q8_dis && !gu_nvfp4_dis && !gu_iq4_dis && gu_mask_ok) ? gsel : 0;
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) dev = 0;
@@ -68,7 +71,7 @@ bool launch_gu_to_hbuf(int gu_type, const exec::WindowHeader* hdr, const uint64_
   bps_imma = std::clamp(bps_imma, 1, max_bps);
   const bool gu_fitq = quant::fitq::is_fitq(gu_type) && ((d.H % 128) == 0);
   const bool gu_r128 = gu_fitq || gu_xq;
-  const int64_t nx = gu_r128 ? 0 : (static_cast<int64_t>(rows) * d.H);
+  const int64_t nx = (gu_r128 || gu_vtq) ? 0 : (static_cast<int64_t>(rows) * d.H);
   prep_kernel<<<1 + static_cast<unsigned>((nx + 255) / 256), 256, 0, s>>>(
       hdr, cp, cells, d.n_used, sc.groups, x, nx, sc.xq, gum == 2 ? sc.xq2 : nullptr);
   if (gu_r128) {
@@ -76,6 +79,13 @@ bool launch_gu_to_hbuf(int gu_type, const exec::WindowHeader* hdr, const uint64_
     fitq_k::fitq_hc3_quant_x_kernel<<<qblks, 256, 0, s>>>(
         hdr, x, d.H, rows, reinterpret_cast<fitq_k::FitqAct128*>(sc.xq));
   }
+#if defined(CX_ARCH_PACK_VOLTA)
+  else if (gu_vtq) {
+    const unsigned qblks = static_cast<unsigned>((static_cast<int64_t>(rows) * (d.H / 128) + 7) / 8);
+    vtq_k::vtq_hc3_quant_x_kernel<<<qblks, 256, 0, s>>>(
+        hdr, x, d.H, rows, reinterpret_cast<vtq_k::VtqAct128*>(sc.xq));
+  }
+#endif
   Layout lay{slab, 2 * slab, slab / d.ff, down_row, d.ff, d.H, vx::kern::lane::base(gu_type), 0};
   const Groups* G = sc.groups;
   const bool is_g3 = vx::kern::lane::is_nl3(gu_type) || vx::kern::lane::is_nl4(gu_type);
@@ -114,6 +124,18 @@ bool launch_gu_to_hbuf(int gu_type, const exec::WindowHeader* hdr, const uint64_
     VX_HC3_FQ_CASE(T_FITQ_T2) VX_HC3_FQ_CASE(T_FITQ_T2P5) VX_HC3_FQ_CASE(T_FITQ_T3)
     VX_HC3_FQ_CASE(T_FITQ_T3P5) VX_HC3_FQ_CASE(T_FITQ_T4) VX_HC3_FQ_CASE(T_FITQ_T5)
 #undef VX_HC3_FQ_CASE
+#if defined(CX_ARCH_PACK_VOLTA)
+#define VX_HC3_VQ_CASE(T)                                                                                            \
+  case T:                                                                                                            \
+    vtq_k::vtq_hc3_gulop_canon_kernel<T><<<nb, 256, 0, s>>>(                                                         \
+        G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok,                                                          \
+        reinterpret_cast<const vtq_k::VtqAct128*>(sc.xq), lay.up_off, lay.gu_row, lay.n_ff, lay.n_embd,              \
+        sc.gate, sc.up);                                                                                             \
+    break;
+    VX_HC3_VQ_CASE(T_VTQ_T2) VX_HC3_VQ_CASE(T_VTQ_T2P5) VX_HC3_VQ_CASE(T_VTQ_T3)
+    VX_HC3_VQ_CASE(T_VTQ_T3P5) VX_HC3_VQ_CASE(T_VTQ_T4) VX_HC3_VQ_CASE(T_VTQ_T5)
+#undef VX_HC3_VQ_CASE
+#endif
     default: fail("hc3: no gulop kernel for ggml type {}", gu_type);
   }
   }

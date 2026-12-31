@@ -25,6 +25,8 @@ if [[ -z "${VX_BIN:-}" || ! -x "${VX_BIN}" ]]; then
   exit 2
 fi
 
+VX_BIN="$(cd "$(dirname "${VX_BIN}")" && pwd)/$(basename "${VX_BIN}")"
+
 export E2E_LANE="mock"
 export E2E_CTX="${E2E_CTX:-4096}"
 export E2E_SLOTS="${E2E_SLOTS:-8}"
@@ -33,10 +35,13 @@ export PYTHONUTF8=1
 
 echo "[Lane A: CPU Mock CI] VX_BIN=${VX_BIN} E2E_CTX=${E2E_CTX} E2E_SLOTS=${E2E_SLOTS}"
 
+# cd into SCRIPT_DIR and use --opt=value form so pytest 7.x (e.g. Ubuntu 24.04 python3-pytest)
+# discovers conftest.py before parsing custom CLI options instead of mistaking option values for paths.
+cd "${SCRIPT_DIR}"
 exec "${PYTHON_BIN}" -m pytest \
   -c "${SCRIPT_DIR}/pytest.ini" \
-  --lane mock \
-  --vx-bin "${VX_BIN}" \
+  "--lane=mock" \
+  "--vx-bin=${VX_BIN}" \
   -m "selfcheck or (mock and not live_gpu and not windows)" \
   "${SCRIPT_DIR}" \
   "$@"

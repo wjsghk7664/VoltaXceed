@@ -39,6 +39,8 @@ if [[ -z "${E2E_MOE_MODEL:-}" && -z "${E2E_DENSE_MODEL:-}" && -z "${E2E_DS41_MOD
   exit 2
 fi
 
+VX_BIN="$(cd "$(dirname "${VX_BIN}")" && pwd)/$(basename "${VX_BIN}")"
+
 export E2E_LANE="live_linux"
 export E2E_CTX="${E2E_CTX:-4096}"
 export E2E_SLOTS="${E2E_SLOTS:-8}"
@@ -57,10 +59,11 @@ fi
 echo "[Lane B: Linux Live GPU] VX_BIN=${VX_BIN} CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES}"
 echo "[Lane B: Linux Live GPU] MARKERS=(${MARKER_EXPR})"
 
+cd "${SCRIPT_DIR}"
 exec "${PYTHON_BIN}" -m pytest \
   -c "${SCRIPT_DIR}/pytest.ini" \
-  --lane live_linux \
-  --vx-bin "${VX_BIN}" \
+  "--lane=live_linux" \
+  "--vx-bin=${VX_BIN}" \
   -m "${MARKER_EXPR}" \
   "${SCRIPT_DIR}" \
   "$@"

@@ -2809,9 +2809,16 @@ struct Prefiller::Impl {
         if (has_gch) {
           const bool q4_v4_ok = use_gch6 && (gch_fn_shape || gch_fn_tp2_shape || gch_q4_tp4_shape || gch_q4_tp2_shape || gch_q4_shape);
           if (gch_tpep_shape || q4_v4_ok) {
+            int32_t h_gn[kPfMaxGroups]{};
+            for (int gi = 0; gi < sb.ng && gi < kPfMaxGroups; ++gi) {
+              h_gn[gi] = sb.groups[static_cast<size_t>(gi)].n;
+            }
+            const size_t pg_h_bytes = PG.h ? (static_cast<size_t>(pf_x_rows(static_cast<int64_t>(cpos_cap))) * static_cast<size_t>(D.H) * sizeof(__half)) : 0;
+            const size_t pb_h_bytes = PB.h ? (static_cast<size_t>(pf_x_rows(static_cast<int64_t>(cpos_cap))) * static_cast<size_t>(D.ff) * sizeof(__half)) : 0;
             pf_launch_gdn_gch_tpep(use_gch6, dim3(D.v_heads, sb.ng), cs, grk, I.d_slots, I.P, w.gl, conv_out, ab_a, ab_b,
                                    w.A, w.dt, D, ob, gch_min, gch_flag, max_grp_n,
-                                   gdn_state_bak, !pf_repro_or_exact(), force_ov);
+                                   gdn_state_bak, !pf_repro_or_exact(), force_ov,
+                                   h_gn, PG.h, pg_h_bytes, PB.h, pb_h_bytes);
           } else {
             pf_gdn_save_state_kernel<<<dim3(D.v_heads, sb.ng), 256, 0, cs>>>(grk, I.d_slots, I.P, w.gl, D, gch_min, gdn_state_bak, gch_flag, force_ov);
             if (gch_q4_shape && use_gch6)
@@ -3113,8 +3120,9 @@ struct Prefiller::Impl {
         const bool sh_cublas = w_cublas_dense_ok(w.gate_sh) && w_cublas_dense_ok(w.up_sh);
         const bool is_r128_gu = quant::fitq::is_fitq(static_cast<int>(w.t_gu)) || ggml_is_vxq2(w.t_gu) || ggml_is_atxq(w.t_gu);
         const bool is_r128_dn = quant::fitq::is_fitq(static_cast<int>(w.t_down)) || ggml_is_vxq2(w.t_down) || ggml_is_atxq(w.t_down);
+        const bool is_vtq_pair_sp = quant::vtq::is_vtq(static_cast<int>(w.t_gu)) && quant::vtq::is_vtq(static_cast<int>(w.t_down));
         const bool defer_sp_prep = !eff_hilo() && !pf_repro_or_exact() && (sh_native || sh_cublas) &&
-                                   is_r128_gu && is_r128_dn;
+                                   ((is_r128_gu && is_r128_dn) || (I.cfg.card.cc_major >= 7 && is_vtq_pair_sp));
         if (defer_sp_prep) {
           const size_t sh_w = std::max(static_cast<size_t>(w.gate_sh.nrows) * static_cast<size_t>(w.gate_sh.ncols),
                                        static_cast<size_t>(w.up_sh.nrows) * static_cast<size_t>(w.up_sh.ncols));
@@ -3132,7 +3140,7 @@ struct Prefiller::Impl {
                                   (quant::fitq::is_fitq(static_cast<int>(w.t_down)) || ggml_is_vxq2(w.t_down) || ggml_is_atxq(w.t_down));
         const bool defer_pa_prep = !eff_hilo() && !pf_repro_or_exact() && (ffn_in_native || ffn_in_cublas) &&
                                    (is_r128_pair ||
-                                    (I.cfg.card.cc_major >= 12 &&
+                                    (I.cfg.card.cc_major >= 7 &&
                                      quant::vtq::is_vtq(static_cast<int>(w.t_gu)) && quant::vtq::is_vtq(static_cast<int>(w.t_down))));
         if (defer_pa_prep) {
           const size_t ffn_in_w = std::max({
@@ -3191,50 +3199,55 @@ struct Prefiller::Impl {
       const int moe_ep_lo = tpep ? I.tp_ep_lo : 0;
       const bool fitq_t64_ok = allow_t64_tiles && use_tpep_moe_plan && !dev_shared &&
                                pf_fitq_t64_available(I.cfg.card.cc_major) && pf_tpep_is_t64_ntiles(n_tiles);
-      static const bool env_pf_moe_zerosync = [] {
+      static const int env_pf_moe_zerosync_raw = [] {
         const char* s = std::getenv("VX_PF_MOE_ZEROSYNC");
-        return !s || !*s || std::atoi(s) != 0;
+        return (s && *s) ? (std::atoi(s) != 0 ? 1 : 0) : -1;
       }();
+      const bool is_volta_sm70 = (I.cfg.card.cc_major == 7 && I.cfg.card.cc_minor == 0);
+      const bool env_pf_moe_zerosync = (env_pf_moe_zerosync_raw >= 0) ? (env_pf_moe_zerosync_raw != 0) : !is_volta_sm70;
+      const bool gu_is_vtq = quant::vtq::is_vtq(static_cast<int>(w.t_gu));
+      const bool dn_is_vtq = quant::vtq::is_vtq(static_cast<int>(w.t_down));
+      const bool has_t64_moe =
+          fitq_t64_ok &&
+          ((quant::fitq::is_fitq(static_cast<int>(w.t_gu)) && quant::fitq::is_fitq(static_cast<int>(w.t_down))) ||
+           (is_volta_sm70 && gu_is_vtq && dn_is_vtq));
       const bool prefer_zerosync_t64 =
           !pf_ampere_fitq_imma_env_enabled(I.cfg.device) &&
           vx::prefill::pf_moe_prefer_zerosync_t64(
-              n_f, D.H, D.ff,
-              fitq_t64_ok && quant::fitq::is_fitq(static_cast<int>(w.t_gu)) &&
-                  quant::fitq::is_fitq(static_cast<int>(w.t_down)),
+              n_f, D.H, D.ff, has_t64_moe,
               false, dev_shared, use_hilo != 0, pf_repro_or_exact(), env_pf_moe_zerosync);
-      const bool gu_is_vtq = quant::vtq::is_vtq(static_cast<int>(w.t_gu));
-      const bool dn_is_vtq = quant::vtq::is_vtq(static_cast<int>(w.t_down));
       const bool vtq_direct_ok = gu_is_vtq && dn_is_vtq && ((D.H % 128) == 0) && ((D.ff % 128) == 0);
       const bool skip_sparse_vtq = pf_skip_sparse_vtq(
           cells, D.n_expert, tpep != nullptr, fitq_t64_ok, vtq_direct_ok,
           pf_vtq_min_cells(I.n_model_layers, D));
-      const bool fitq_cublas_moe = !skip_sparse_vtq && !use_hilo && !pf_repro_or_exact() && !dev_shared &&
-                                   !w.exp_tp && !prefer_zerosync_t64 &&
-                                   (w.slab_gu == static_cast<int64_t>(D.ff) * (w.slab_gu / D.ff)) &&
-                                   pf_ampere_fitq_cublas_moe_available(I.cfg.device, I.cfg.card.cc_major,
-                                                                       w.t_gu, w.t_down, n_f, moe_n_local, D.H, D.ff, k_keep, npos);
-      const bool fitq_gu_prerot = fitq_t64_ok && quant::fitq::is_fitq(static_cast<int>(w.t_gu)) && ((D.H % 128) == 0);
-      const bool fitq_dn_prerot = fitq_t64_ok && quant::fitq::is_fitq(static_cast<int>(w.t_down)) && ((D.ff % 128) == 0);
-      const bool vtq_gu_prerot = fitq_t64_ok && I.cfg.card.cc_major == 7 && I.cfg.card.cc_minor == 0 &&
-                                 gu_is_vtq && ((D.H % 128) == 0) &&
-                                 (((w.slab_gu / D.ff) & 1) == 0) && ((w.slab_gu & 1) == 0);
-      const bool vtq_dn_prerot = fitq_t64_ok && I.cfg.card.cc_major == 7 && I.cfg.card.cc_minor == 0 &&
-                                 dn_is_vtq && ((D.ff % 128) == 0) &&
-                                 ((w.down_row & 1) == 0) && (((2 * w.slab_gu) & 1) == 0);
-      if ((w.fitq_sp_gu && !vtq_gu_prerot) || (w.fitq_sp_dn && !vtq_dn_prerot))
-        fail("prefill: layer {} holds VTQ quadpair experts but the T64 VTQ path is unavailable (run with --disable fitq_sp)", l);
 #if defined(CX_ARCH_PACK_BLACKWELL)
       const bool bw_vtq_moe =
           !use_hilo && !pf_repro_or_exact() && !dev_shared &&
           I.cfg.card.cc_major >= 12 &&
           allow_t64_tiles && use_tpep_moe_plan && pf_tpep_is_t64_ntiles(n_tiles) &&
-          quant::vtq::is_vtq(static_cast<int>(w.t_gu)) && quant::vtq::is_vtq(static_cast<int>(w.t_down)) &&
+          gu_is_vtq && dn_is_vtq &&
           (D.H % 128) == 0 && (D.ff % 128) == 0 &&
           (w.slab_gu == static_cast<int64_t>(D.ff) * (w.slab_gu / D.ff)) &&
           PG.h && PB.h && hbuf && yfx;
 #else
       const bool bw_vtq_moe = false;
 #endif
+      const bool fitq_cublas_moe = !bw_vtq_moe && !skip_sparse_vtq && !use_hilo && !pf_repro_or_exact() && !dev_shared &&
+                                   !w.exp_tp && !prefer_zerosync_t64 &&
+                                   (w.slab_gu == static_cast<int64_t>(D.ff) * (w.slab_gu / D.ff)) &&
+                                   pf_ampere_fitq_cublas_moe_available(I.cfg.device, I.cfg.card.cc_major,
+                                                                       w.t_gu, w.t_down, n_f, moe_n_local, D.H, D.ff, k_keep, npos,
+                                                                       w.fitq_sp_gu, w.fitq_sp_dn);
+      const bool fitq_gu_prerot = fitq_t64_ok && quant::fitq::is_fitq(static_cast<int>(w.t_gu)) && ((D.H % 128) == 0);
+      const bool fitq_dn_prerot = fitq_t64_ok && quant::fitq::is_fitq(static_cast<int>(w.t_down)) && ((D.ff % 128) == 0);
+      const bool vtq_gu_prerot = fitq_t64_ok && is_volta_sm70 &&
+                                 gu_is_vtq && ((D.H % 128) == 0) &&
+                                 (((w.slab_gu / D.ff) & 1) == 0) && ((w.slab_gu & 1) == 0);
+      const bool vtq_dn_prerot = fitq_t64_ok && is_volta_sm70 &&
+                                 dn_is_vtq && ((D.ff % 128) == 0) &&
+                                 ((w.down_row & 1) == 0) && (((2 * w.slab_gu) & 1) == 0);
+      if (!fitq_cublas_moe && ((w.fitq_sp_gu && !vtq_gu_prerot) || (w.fitq_sp_dn && !vtq_dn_prerot)))
+        fail("prefill: layer {} holds VTQ quadpair experts but the T64 VTQ path is unavailable (run with --disable fitq_sp)", l);
       if (!fitq_cublas_moe && !bw_vtq_moe) {
         if (fitq_imma_ws_on || !PB.h || !PG.h || !yfx || !gbuf || !ubuf || !hbuf)
           fail("prefill: FITQ IMMA unified workspace fallback unavailable (fitq_imma_ws_on={})", fitq_imma_ws_on ? 1 : 0);
@@ -3298,8 +3311,10 @@ struct Prefiller::Impl {
         used_fitq_cublas_moe = pf_ampere_fitq_cublas_moe_run(
             I.cfg.device, w.t_gu, w.t_down, mixed, D.H,
             fill, off, order, n_tiles, eptr, moe_ep_lo, w.slab_gu, w.slab_gu / D.ff, w.down_row,
-            n_f, moe_n_local, D.H, D.ff, k_keep, npos, d_flags, cs);
+            n_f, moe_n_local, D.H, D.ff, k_keep, npos, d_flags, cs, w.fitq_sp_gu, w.fitq_sp_dn);
         if (!used_fitq_cublas_moe) {
+          if ((w.fitq_sp_gu && !vtq_gu_prerot) || (w.fitq_sp_dn && !vtq_dn_prerot))
+            fail("prefill: layer {} holds VTQ quadpair experts but the T64 VTQ path is unavailable (run with --disable fitq_sp)", l);
           if (fitq_imma_ws_on || !PB.h || !PG.h || !yfx || !gbuf || !ubuf || !hbuf)
             fail("prefill: FITQ IMMA unified workspace fallback unavailable (fitq_imma_ws_on={})", fitq_imma_ws_on ? 1 : 0);
           if (!ffn_pa_prepped_full) {
@@ -4796,8 +4811,9 @@ struct Prefiller::Impl {
                     ok_ov ? "ok  " : "FAIL", h_gf, h_fb, h_cf, max_do, max_ds);
         cudaFree(d_bak), cudaFree(d_gf), cudaFree(d_cf), cudaFree(d_fb);
       }
-      // Native Ampere 2-stage m16n8k16 GDN parity (non-multiple-of-32 Tg=64 + overflow fallback)
-      if (I.cfg.card.cc_major >= 8) {
+      // Native Volta WY2 / Ampere 2-stage GDN parity (Tg=64 + overflow fallback)
+      if (I.cfg.card.cc_major >= 8 || (I.cfg.card.cc_major == 7 && I.cfg.card.cc_minor == 0)) {
+        const bool is_volta_kc = (I.cfg.card.cc_major == 7 && I.cfg.card.cc_minor == 0);
         VX_CK(cudaMemcpy(d_conv, h_conv.data(), h_conv.size() * 4, cudaMemcpyHostToDevice));
         VX_CK(cudaMemset(d_s_loop, 0, n_state * 4));
         VX_CK(cudaMemset(d_s_gch, 0, n_state * 4));
@@ -4831,9 +4847,9 @@ struct Prefiller::Impl {
         const double rs_ = std::sqrt(ns_ / std::max(ds_, 1e-30));
         const bool ok_amp = (h_af == 0u) && ro < 5e-3 && rs_ < 5e-3;
         fails += !ok_amp;
-        std::printf("%s pf-gdn-ampere-2stage vs loop (%d tokens, 48 heads): rel L2 err out %.2e, state %.2e, flag=%u\n",
-                    ok_amp ? "ok  " : "FAIL", Tg, ro, rs_, h_af);
-        // Overflow fallback check on Ampere 2-stage GDN
+        std::printf("%s %s vs loop (%d tokens, 48 heads): rel L2 err out %.2e, state %.2e, flag=%u\n",
+                    ok_amp ? "ok  " : "FAIL", is_volta_kc ? "pf-gdn-volta-wy2" : "pf-gdn-ampere-2stage", Tg, ro, rs_, h_af);
+        // Overflow fallback check on Volta WY2 / Ampere 2-stage GDN
         std::vector<float> hc_ov = h_conv;
         for (int t = 0; t < Tg; ++t) hc_ov[static_cast<size_t>(t) * dg.conv_dim + 2 * dg.k_heads * dg.kd] = 1.0e5f;
         std::vector<float> hs0(n_state);
@@ -4872,15 +4888,16 @@ struct Prefiller::Impl {
         for (size_t i = 0; i < n_state; ++i) mds = std::max(mds, std::abs(static_cast<double>(hs_gch[i]) - hs_loop[i]));
         const bool ok_aov = (h_af != 0u) && (h_fb == 1u) && (h_cf == 0u) && mdo == 0.0 && mds == 0.0;
         fails += !ok_aov;
-        std::printf("%s pf-gdn-ampere-overflow-fallback (flag=%u, fallbacks=%u, cum_flags=%u, max_diff out=%.2e state=%.2e)\n",
-                    ok_aov ? "ok  " : "FAIL", h_af, h_fb, h_cf, mdo, mds);
+        std::printf("%s %s-overflow-fallback (flag=%u, fallbacks=%u, cum_flags=%u, max_diff out=%.2e state=%.2e)\n",
+                    ok_aov ? "ok  " : "FAIL", is_volta_kc ? "pf-gdn-volta-wy2" : "pf-gdn-ampere", h_af, h_fb, h_cf, mdo, mds);
         cudaFree(d_bak), cudaFree(d_af), cudaFree(d_cf), cudaFree(d_fb);
       }
       cudaFree(d_grp), cudaFree(d_rslot), cudaFree(d_conv), cudaFree(d_a), cudaFree(d_b), cudaFree(d_A), cudaFree(d_dt);
       cudaFree(d_s_loop), cudaFree(d_s_gch), cudaFree(d_o_loop), cudaFree(d_o_gch);
     }
-    // Native Ampere QSA Prefill Attention parity (dense FA2 Br=64 Bc=32 AND sparse coalesced cp.async, hilo=0/1)
-    if (I.cfg.card.cc_major >= 8 && D.hd == kPfAttnHd) {
+    // Native Volta FA2 / Ampere QSA Prefill Attention parity (dense FA2 AND sparse on sm_80+, dense FA2 !hilo on sm_70)
+    if ((I.cfg.card.cc_major >= 8 || (I.cfg.card.cc_major == 7 && I.cfg.card.cc_minor == 0)) && D.hd == kPfAttnHd) {
+      const bool is_volta_qsa = (I.cfg.card.cc_major == 7 && I.cfg.card.cc_minor == 0);
       const int nr_q = 80, ctx_q = 140, n_pages_q = 16;
       Dims dq = D;
       dq.q_heads = 16; dq.kv_heads = 2; dq.hd = 256; dq.page = 16; dq.max_pages = n_pages_q;
@@ -4944,6 +4961,7 @@ struct Prefiller::Impl {
       VX_CK(cudaMemcpy(href.data(), d_att_ref, href.size() * 4, cudaMemcpyDeviceToHost));
       for (int dense_m : {1, 0}) {
         for (int hl : {0, 1}) {
+          if (is_volta_qsa && (hl != 0 || dense_m == 0)) continue;
           VX_CK(cudaMemsetAsync(d_att_amp, 0, h_q.size() * 4, cs));
           const bool launched = pf_tpep_try_launch_qsa_attn_ampere(
               I.cfg.card.cc_major, optin_smem, dense_m != 0, nr_q, cs,
@@ -4959,8 +4977,9 @@ struct Prefiller::Impl {
           const double tol = hl ? 2e-5 : 2e-3;
           const bool ok_q = launched && rel < tol;
           fails += !ok_q;
-          std::printf("%s pf-qsa-ampere-%s (G=8, hilo=%d, %d rows): rel L2 err %.2e\n",
-                      ok_q ? "ok  " : "FAIL", dense_m ? "fa2-dense" : "sparse", hl, nr_q, rel);
+          std::printf("%s pf-qsa-%s-%s (G=8, hilo=%d, %d rows): rel L2 err %.2e\n",
+                      ok_q ? "ok  " : "FAIL", is_volta_qsa ? "volta" : "ampere",
+                      dense_m ? "fa2-dense" : "sparse", hl, nr_q, rel);
         }
       }
       cudaFree(d_bt_q); cudaFree(d_sel_q); cudaFree(d_nsel_q); cudaFree(d_kq); cudaFree(d_vq);

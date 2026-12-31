@@ -850,10 +850,13 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
     const int nv_beg_probe = pp_hybrid ? 1 : 0;
     for (int r = 0; r < W; ++r) {
       size_t vf = 0, vt = 0;
-      if (cudaSetDevice(dev_order[static_cast<size_t>(r)]) == cudaSuccess &&
+      const int dev = dev_order[static_cast<size_t>(r)];
+      if (cudaSetDevice(dev) == cudaSuccess &&
           cudaMemGetInfo(&vf, &vt) == cudaSuccess) {
-        if (ep_aux && r >= n_nv_probe) min_aux_free = std::min<uint64_t>(min_aux_free, static_cast<uint64_t>(vf));
-        else if (r >= nv_beg_probe) min_nv_free = std::min<uint64_t>(min_nv_free, static_cast<uint64_t>(vf));
+        const uint64_t usable_vf =
+            compute_m5_usable_vram_after_wddm(dev, vf, vt, cfg.vram_margin_gb, 0ULL);
+        if (ep_aux && r >= n_nv_probe) min_aux_free = std::min<uint64_t>(min_aux_free, usable_vf);
+        else if (r >= nv_beg_probe) min_nv_free = std::min<uint64_t>(min_nv_free, usable_vf);
       } else {
         (void)cudaGetLastError();
       }
@@ -861,53 +864,119 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
     if (min_nv_free == UINT64_MAX) min_nv_free = 0ULL;
     if (min_aux_free == UINT64_MAX) min_aux_free = 0ULL;
     uint64_t est_model_tot = 0ULL;
-    for (const auto* t : mf->tensors()) est_model_tot += t->nbytes;
-    const uint64_t est_per_nv = (n_nv_probe > 0) ? (est_model_tot / static_cast<uint64_t>(n_nv_probe)) : est_model_tot;
+    uint64_t est_dense_tot = 0ULL;
+    for (const auto* t : mf->tensors()) {
+      if (!t) continue;
+      est_model_tot += t->nbytes;
+      const std::string_view nm = t->name;
+      if (nm.find("ffn_up_exps") == std::string_view::npos &&
+          nm.find("ffn_down_exps") == std::string_view::npos) {
+        est_dense_tot += t->nbytes;
+      }
+    }
+    const uint64_t n_nv_u64 = static_cast<uint64_t>(std::max(1, n_nv_probe));
+    const uint64_t est_per_nv = (n_nv_probe > 0) ? (est_model_tot / n_nv_u64) : est_model_tot;
     const uint64_t est_nv_slack = (min_nv_free > est_per_nv) ? (min_nv_free - est_per_nv) : 0ULL;
-    const M5PrefillChunkDecision pc_dec = choose_m5_prefill_chunk(
-        cfg.prefill_chunk, pc_env, cfg.exact_mode, pp_hybrid, has_remote_aux_cfg,
-        n_nv_probe, n_aux_probe, min_nv_free, min_aux_free, est_nv_slack);
-    cfg.prefill_chunk = pc_dec.chunk;
-    // Offloading >= 20 GiB GPUs (e.g., 2x RTX 6000 / 4090 / 3090 / 5090 / A100 running 422B VTQ) stream ~100 GB
-    // of cold experts per prefill chunk; upgrading 512 -> 2048 cuts cold-expert PCIe+CPU sweeps 4.0x for ~2% VRAM cost!
-    if (pc_env == 0 && !cfg.exact_mode && !pp_hybrid && !has_remote_aux_cfg &&
-        cfg.prefill_chunk == 512 && est_nv_slack == 0ULL && min_nv_free >= (20ULL << 30)) {
-      cfg.prefill_chunk = 2048;
-    }
-    // SuperChunk-Auto: when ample VRAM slack exists above weights (> 2 GiB) and user did not pass an
-    // explicit chunk override, scale prefill_chunk cleanly by hardware M_ridge * E / K_top within slack!
-    if (pc_env == 0 && !cfg.exact_mode && !pp_hybrid && !has_remote_aux_cfg &&
-        est_nv_slack >= (2ULL << 30) && n_nv_probe > 0) {
-      cudaDeviceProp p0{};
-      (void)cudaGetDeviceProperties(&p0, dev_order[static_cast<size_t>(nv_beg_probe)]);
-      vx::plan::SuperChunkPlanInput sc_in{};
-      sc_in.cc_major = p0.major;
-      sc_in.cc_minor = p0.minor;
-      sc_in.sm_count = p0.multiProcessorCount;
-      sc_in.vram_total_bytes = static_cast<uint64_t>(p0.totalGlobalMem);
-      sc_in.vram_free_bytes = est_nv_slack;
-      sc_in.integrated = (p0.integrated != 0);
-      sc_in.weight_bpw = 4.0;
-      sc_in.n_experts = std::max(1, hp.n_expert);
-      sc_in.top_k = std::max(1, hp.n_expert_used);
-      sc_in.per_token_ws_bytes = 256ULL * 1024ULL;
-      sc_in.vram_reserve_bytes = 1ULL << 30;
-      sc_in.free_vram_fraction = 0.25;
-      sc_in.min_chunk = std::max(1024, cfg.prefill_chunk);
-      sc_in.max_chunk = std::min(cfg.max_context, 4096);
-      sc_in.align = 512;
-      const int sc_chunk = vx::plan::plan_moe_super_chunk(sc_in).chunk;
-      if (sc_chunk > cfg.prefill_chunk) cfg.prefill_chunk = sc_chunk;
-    }
-    // Cycle 4B: Workload-aware multi-GPU S3 offload auto prefill_chunk policy.
-    // For dedicated `vx-prefill` (prefill_only), auto-upgrade 512 -> 2048 (3.59x faster 4K/16K/32K prefill!).
-    // For interactive decode/MTP (`vx bench` / `vx-serve`), keep 512 to maximize resident VRAM expert hit rate!
-    if (cfg.prefill_only && cfg.prefill_chunk == 512 && pc_env == 0 &&
-        !cfg.exact_mode && !pp_hybrid && !has_remote_aux_cfg &&
-        W >= 4 && min_nv_free >= (14ULL << 30) &&
-        (!ep_aux || min_aux_free >= (14ULL << 30)) &&
-        est_model_tot > min_nv_free * static_cast<uint64_t>(std::max(1, n_nv_probe))) {
-      cfg.prefill_chunk = 2048;
+    const uint64_t est_dense_per_nv = (n_nv_probe > 0) ? ((est_dense_tot + n_nv_u64 - 1ULL) / n_nv_u64) : est_dense_tot;
+    const uint64_t kv_bytes_per_tok_layer =
+        (kv_mode == KvMode::F32) ? (512ULL * 4ULL)
+        : (kv_mode == KvMode::F16) ? (512ULL * 2ULL)
+        : (kv_mode == KvMode::Int8) ? (512ULL + 16ULL)
+        : (256ULL * 2ULL + 256ULL + 8ULL);  // K16V8
+    const uint64_t est_h_l =
+        static_cast<uint64_t>(std::max(1, (H_gdp + std::max(1, n_nv_probe) - 1) / std::max(1, n_nv_probe)));
+    const uint64_t est_kv_per_nv =
+        static_cast<uint64_t>(cfg.max_requests) *
+        (static_cast<uint64_t>(n_mqa) * static_cast<uint64_t>(cfg.max_context) *
+             (kv_bytes_per_tok_layer + static_cast<uint64_t>(idx_D) * 2ULL) +
+         static_cast<uint64_t>(n_gdp) * est_h_l * (64ULL * 64ULL * 4ULL + 704ULL * 4ULL * 4ULL));
+    const uint64_t avail_after_dense_kv =
+        (min_nv_free > est_dense_per_nv + est_kv_per_nv)
+            ? (min_nv_free - est_dense_per_nv - est_kv_per_nv)
+            : 0ULL;
+    auto est_chunk_scratch_bytes = [&](int chunk_rows) -> uint64_t {
+      const uint64_t br_u = static_cast<uint64_t>(std::max(cfg.max_rows, chunk_rows));
+      const int nv_div = std::max(1, n_nv_probe);
+      const uint64_t q_l = static_cast<uint64_t>(std::max(1, (H_q + nv_div - 1) / nv_div));
+      const uint64_t f_l = static_cast<uint64_t>(std::max(1, (dense_ff + nv_div - 1) / nv_div));
+      const uint64_t sf_l = static_cast<uint64_t>(std::max(1, (shared_ff + nv_div - 1) / nv_div));
+      const uint64_t d_mult = mtp_mf ? 14ULL : 10ULL;
+      const uint64_t ar_mult = (n_nv_probe > 1) ? ((cfg.exact_mode || cfg.reproducible) ? 16ULL : 8ULL) : 4ULL;
+      const uint64_t max_k = std::max<uint64_t>({static_cast<uint64_t>(D), f_l, sf_l, q_l * 256ULL,
+                                                 mtp_mf ? (2ULL * static_cast<uint64_t>(D)) : 0ULL});
+      const uint64_t row_bytes =
+          d_mult * static_cast<uint64_t>(D) * 4ULL +
+          est_h_l * 1540ULL * 4ULL +
+          q_l * 770ULL * 4ULL +
+          std::max(f_l, sf_l) * 4ULL +
+          static_cast<uint64_t>(D_lat + D) * ar_mult +
+          ((max_k + 31ULL) / 32ULL) * 36ULL +
+          static_cast<uint64_t>(E + 2 * K_top + 2 * D_lat + 2 * idx_D + idx_H * (idx_D + 1) + 512) * 4ULL +
+          static_cast<uint64_t>(D_lat) * 4ULL +
+          static_cast<uint64_t>(K_top) * 12ULL;
+      // Add 256 MiB fixed scratch overhead (144 MiB d_exp_h cap + logits/top-k/context misc).
+      return br_u * row_bytes + (256ULL << 20);
+    };
+
+    if (pc_env > 0) {
+      cfg.prefill_chunk = std::clamp(pc_env, 64, 4096);
+    } else if (!cfg.prefill_chunk_explicit) {
+      const M5PrefillChunkDecision pc_dec = choose_m5_prefill_chunk(
+          cfg.prefill_chunk, pc_env, cfg.exact_mode, pp_hybrid, has_remote_aux_cfg,
+          n_nv_probe, n_aux_probe, min_nv_free, min_aux_free, est_nv_slack);
+      cfg.prefill_chunk = pc_dec.chunk;
+      // Offloading >= 20 GiB GPUs (e.g., 2x RTX 6000 / 4090 / 3090 / 5090 / A100 running 422B VTQ) stream ~100 GB
+      // of cold experts per prefill chunk; upgrading 512 -> 2048 cuts cold-expert PCIe+CPU sweeps 4.0x for ~2% VRAM cost!
+      if (!cfg.prefill_chunk_explicit && pc_env == 0 && !cfg.exact_mode && !pp_hybrid && !has_remote_aux_cfg &&
+          cfg.prefill_chunk == 512 && est_nv_slack == 0ULL && min_nv_free >= (20ULL << 30)) {
+        cfg.prefill_chunk = 2048;
+      }
+      // SuperChunk-Auto: when ample VRAM slack exists above weights (> 2 GiB) and user did not pass an
+      // explicit chunk override, scale prefill_chunk cleanly by hardware M_ridge * E / K_top within slack!
+      if (!cfg.prefill_chunk_explicit && pc_env == 0 && !cfg.exact_mode && !pp_hybrid && !has_remote_aux_cfg &&
+          est_nv_slack >= (2ULL << 30) && n_nv_probe > 0) {
+        cudaDeviceProp p0{};
+        (void)cudaGetDeviceProperties(&p0, dev_order[static_cast<size_t>(nv_beg_probe)]);
+        vx::plan::SuperChunkPlanInput sc_in{};
+        sc_in.cc_major = p0.major;
+        sc_in.cc_minor = p0.minor;
+        sc_in.sm_count = p0.multiProcessorCount;
+        sc_in.vram_total_bytes = static_cast<uint64_t>(p0.totalGlobalMem);
+        sc_in.vram_free_bytes = est_nv_slack;
+        sc_in.integrated = (p0.integrated != 0);
+        sc_in.weight_bpw = 4.0;
+        sc_in.n_experts = std::max(1, hp.n_expert);
+        sc_in.top_k = std::max(1, hp.n_expert_used);
+        sc_in.per_token_ws_bytes = 256ULL * 1024ULL;
+        sc_in.vram_reserve_bytes = 1ULL << 30;
+        sc_in.free_vram_fraction = 0.25;
+        sc_in.min_chunk = std::max(1024, cfg.prefill_chunk);
+        sc_in.max_chunk = std::min(cfg.max_context, 4096);
+        sc_in.align = 512;
+        const int sc_chunk = vx::plan::plan_moe_super_chunk(sc_in).chunk;
+        if (sc_chunk > cfg.prefill_chunk) cfg.prefill_chunk = sc_chunk;
+      }
+      // Cycle 4B (VoltaXceed #82): Workload-aware S3 offload auto prefill_chunk policy for W >= 1 (16 GiB+ cards).
+      // - Dedicated `vx-prefill` (prefill_only): upgrade to 4096 when post-dense/KV VRAM headroom fits scratch + 2 GiB,
+      //   else 2048 when it fits scratch + 1 GiB (never OOMs on 16 GiB V100).
+      // - Interactive serve/bench (!prefill_only) on 1-2x16 GiB offloading: upgrade 512 -> 2048 when >= 4 GiB remains
+      //   after scratch for resident experts (4x fewer cold-expert sweeps for ~0.9 GiB/GPU), while keeping 4x16 GiB at 512.
+      const bool offload_16g_eligible =
+          !cfg.prefill_chunk_explicit && pc_env == 0 && !cfg.exact_mode && !pp_hybrid && !has_remote_aux_cfg &&
+          W >= 1 && min_nv_free >= (14ULL << 30) &&
+          (!ep_aux || min_aux_free >= (14ULL << 30)) &&
+          est_model_tot > min_nv_free * n_nv_u64;
+      if (offload_16g_eligible && cfg.prefill_only && cfg.prefill_chunk < 4096) {
+        if (cfg.max_context > 2048 && avail_after_dense_kv >= est_chunk_scratch_bytes(4096) + (2ULL << 30)) {
+          cfg.prefill_chunk = 4096;
+        } else if (cfg.prefill_chunk < 2048 && cfg.max_context > 512 &&
+                   avail_after_dense_kv >= est_chunk_scratch_bytes(2048) + (1ULL << 30)) {
+          cfg.prefill_chunk = 2048;
+        }
+      } else if (offload_16g_eligible && !cfg.prefill_only && cfg.prefill_chunk == 512 && n_nv_probe <= 2 &&
+                 cfg.max_context > 512 && avail_after_dense_kv >= est_chunk_scratch_bytes(2048) + (4ULL << 30)) {
+        cfg.prefill_chunk = 2048;
+      }
     }
   }
 

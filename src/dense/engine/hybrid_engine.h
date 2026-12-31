@@ -34,7 +34,7 @@ namespace axd::engine {
 
 inline constexpr int kMaxSpecWindow = 32;
 inline constexpr int kPrefillChunkSize = 512;
-inline constexpr int kMaxBatchSlots = 32;
+inline constexpr int kMaxBatchSlots = 128;
 inline constexpr int kMaxBatchTokens = 256;
 
 struct EngineConfig {
@@ -44,10 +44,11 @@ struct EngineConfig {
   plan::TpLinkMode tp_link_mode = plan::TpLinkMode::Auto;
   bool tp_keep_full_head_on_rank0 = false;  // Retain full [0, n_vocab) LM head on Rank 0 for TP=1 DFlash sharing
   int max_context = 4096;
-  int max_slots = 1;            // Number of concurrent KV cache slots (1..32; >1 enables Continuous Batching)
+  int max_slots = 1;            // Number of concurrent KV cache slots (1..128; >1 enables Continuous Batching)
   int paged_kv_pool_tokens = 0; // >0 with max_slots > 1 enables Dynamic Paged KV + Zero-Copy Radix Prefix Sharing
   int cpu_threads = 0;          // 0 = auto memory-controller NUMA physical cores
   bool exact_fp32_fitq = false; // true = exact FP32 rotated FITQ on GPU & CPU, false = fast Tensor Core / dp4a + vpmaddubsw
+  bool deterministic = false;   // true = enforce deterministic zero-atomic reduction order (--mode reproducible/exact)
   bool allow_imma = true;       // true = use Volta sm_70 FP16 WMMA or Ampere sm_80+ INT8 IMMA Tensor Core for M >= 8 & Prefill
   bool force_wmma_fp16 = false; // true = force Volta sm_70 FP16 WMMA Tensor Core path even on sm_80+ (for kcheck parity)
   int kv_int8_override = -1;    // -1 = follow SplitPlan.opts.kv_fp8_or_q8, 0 = force FP16 KV, 1 = force INT8 KV
@@ -168,6 +169,7 @@ struct MultimodalEmbedSpan {
   const float* embeds_f32 = nullptr; // Host [num_tokens, n_embd] FP32 embeddings (already perception-normed)
   int hidden_size = 0;              // Must match target `spec.n_embd` when > 0
   size_t num_elems = 0;             // Total elements in `embeds_f32` buffer (>= num_tokens * n_embd when > 0)
+  uint64_t content_hash = 0;        // Non-zero image content signature for safe multimodal prefix reuse
 };
 
 struct DecodeGraphKey {
@@ -361,6 +363,7 @@ class HybridDenseEngine {
   int kv_xq_bits() const;
   bool uses_paged_kv() const;
   PagedKvStats paged_kv_stats() const;
+  int slot_allocated_kv_blocks(int slot_id) const;
   const model::DenseModelSpec& spec() const;
   const plan::SplitPlan& split_plan() const;
   const EngineStats& stats() const;
@@ -433,6 +436,8 @@ class HybridDenseEngine {
 
   // Maximum resident GPU logit rows available after `evaluate_batch(..., keep_device_logits=true)`.
   int max_logit_rows() const;
+  // Maximum total verification/decode tokens accepted by a single `evaluate_batch()` call on this backend.
+  int max_eval_batch_tokens() const;
 
   // Query GPU softmax probabilities for an arbitrary contiguous slice `[row_offset .. row_offset + M)` of resident `d_logits_`.
   void query_gpu_tree_probs_offset(int row_offset, int M, float temperature, float min_p,
@@ -505,6 +510,9 @@ class HybridDenseEngine {
   DualRankExecutor* tp2_executor() const;
   bool supports_dflash() const;
   const uint16_t* tap_buffer_bf16_rank(int rank) const;
+
+  // Slot-indexed prefill tap delegation (direct `backend_` forwarding, no global registry):
+  EngineBackend* raw_backend() const noexcept { return backend_.get(); }
 
  private:
   std::unique_ptr<EngineBackend> backend_;

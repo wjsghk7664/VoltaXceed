@@ -31,6 +31,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -54,6 +55,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using json = nlohmann::ordered_json;
@@ -214,6 +216,229 @@ struct ScriptedBackend : vx::serve::Backend {
   vx::serve::BackendStats stats() const override {
     std::lock_guard lk(mu);
     return st;
+  }
+};
+
+// Holds the engine mutex throughout a gated prefill while publishing observability
+// snapshots through the same independent lock/atomic scheme as Mistral5GpuBackend.
+struct BlockingPrefillSnapshotBackend final : public vx::serve::Backend {
+  vx::serve::BackendInfo bi;
+  mutable std::mutex mu_;
+  mutable std::mutex stat_mu_;
+  vx::serve::BackendStats st_{};
+  vx::serve::BackendStats cached_st_{};
+  uint64_t engine_prefill_tokens_ = 0;
+  uint64_t cached_engine_prefill_tokens_ = 0;
+  int engine_mtp_depth_ = 0;
+  int cached_mtp_depth_ = 0;
+  std::atomic<bool> sleeping_{false};
+
+  std::mutex gate_mu_;
+  std::condition_variable gate_cv_;
+  bool prefill_entered = false;
+  bool release_prefill_requested = false;
+  bool slot_open = false;
+  size_t slot_position = 0;
+
+  // Status gate: armed once and consumed by the first status_json() call, the same
+  // one-shot scheme Gemma4StatusSnapshotBackend uses.
+  mutable std::mutex status_gate_mu_;
+  mutable std::condition_variable status_gate_cv_;
+  mutable bool status_gate_armed_ = false;
+  mutable bool status_gate_entered_ = false;
+  mutable bool status_gate_released_ = false;
+
+  BlockingPrefillSnapshotBackend(int32_t n_vocab, int32_t eos_id) {
+    bi.name = "blocking-prefill-snapshot";
+    bi.n_vocab = n_vocab;
+    bi.eos = {eos_id};
+    bi.max_slots = 1;
+    bi.max_context = 4096;
+    bi.max_rows = 4;
+    bi.prefill_rows = 4096;
+    bi.mode = "default";
+  }
+
+  const vx::serve::BackendInfo& info() const override { return bi; }
+
+  int open() override {
+    std::lock_guard lk(mu_);
+    if (slot_open || sleeping_.load(std::memory_order_acquire)) return -1;
+    slot_open = true;
+    slot_position = 0;
+    return 0;
+  }
+
+  void close(int slot) override {
+    std::lock_guard lk(mu_);
+    if (slot == 0) {
+      slot_open = false;
+      slot_position = 0;
+    }
+  }
+
+  int position(int slot) const override {
+    std::lock_guard lk(mu_);
+    return slot == 0 ? static_cast<int>(slot_position) : 0;
+  }
+
+  bool wait_until_prefill_entered() {
+    std::unique_lock lk(gate_mu_);
+    return gate_cv_.wait_for(lk, std::chrono::seconds(5), [&] { return prefill_entered; });
+  }
+
+  void release_prefill() {
+    {
+      std::lock_guard lk(gate_mu_);
+      release_prefill_requested = true;
+    }
+    gate_cv_.notify_all();
+  }
+
+  void sync_cached_stats_locked() {
+    std::lock_guard lk(stat_mu_);
+    cached_st_ = st_;
+    cached_engine_prefill_tokens_ = engine_prefill_tokens_;
+  }
+
+  void prefill(std::vector<vx::serve::PrefillItem>& items) override {
+    std::lock_guard engine_lk(mu_);
+    {
+      std::unique_lock gate_lk(gate_mu_);
+      prefill_entered = true;
+      gate_cv_.notify_all();
+      (void)gate_cv_.wait_for(gate_lk, std::chrono::seconds(10), [&] { return release_prefill_requested; });
+    }
+    for (auto& it : items) {
+      slot_position += it.tokens.size();
+      st_.prefill_tokens += it.tokens.size();
+      engine_prefill_tokens_ += it.tokens.size();
+      if (it.want_logits) {
+        it.logits.assign(static_cast<size_t>(bi.n_vocab), -10.f);
+        it.logits[static_cast<size_t>(bi.eos[0])] = 20.f;
+      }
+    }
+    st_.prefill_ms += 25.0;
+    sync_cached_stats_locked();
+  }
+
+  bool embed(const std::vector<int32_t>& tokens, std::vector<float>& out) override {
+    std::lock_guard engine_lk(mu_);
+    engine_prefill_tokens_ += tokens.size();
+    out.assign(8, 0.5f);
+    sync_cached_stats_locked();
+    return true;
+  }
+
+  void decode(std::vector<vx::serve::DecodeItem>& items) override {
+    std::lock_guard engine_lk(mu_);
+    ++st_.windows;
+    st_.decode_rows += items.size();
+    for (auto& it : items) it.out = {bi.eos[0]};
+    sync_cached_stats_locked();
+  }
+
+  vx::serve::BackendStats stats() const override {
+    std::lock_guard lk(stat_mu_);
+    return cached_st_;
+  }
+
+  bool sleep() override {
+    std::lock_guard lk(mu_);
+    {
+      std::lock_guard stat_lk(stat_mu_);
+      sleeping_.store(true, std::memory_order_release);
+    }
+    return true;
+  }
+
+  bool wake() override {
+    std::lock_guard lk(mu_);
+    return wake_with_engine_locked(engine_mtp_depth_, 0);
+  }
+
+  bool wake_with_engine(int mtp_depth, uint64_t engine_prefill_tokens) {
+    std::lock_guard lk(mu_);
+    return wake_with_engine_locked(mtp_depth, engine_prefill_tokens);
+  }
+
+  bool sleeping() const override { return sleeping_.load(std::memory_order_acquire); }
+
+  std::string status_json() const override {
+    if (sleeping_.load(std::memory_order_acquire)) {
+      return "{\"arch\":\"mistral5\",\"sleeping\":true}";
+    }
+    {
+      std::unique_lock gate_lk(status_gate_mu_);
+      if (status_gate_armed_) {
+        status_gate_armed_ = false;
+        status_gate_entered_ = true;
+        status_gate_cv_.notify_all();
+        if (!status_gate_cv_.wait_for(gate_lk, std::chrono::seconds(5), [&] { return status_gate_released_; })) {
+          throw std::runtime_error("mistral5 status gate release timed out");
+        }
+      }
+    }
+    uint64_t prefill_tokens = 0;
+    int mtp_depth = 0;
+    {
+      std::lock_guard stat_lk(stat_mu_);
+      if (sleeping_.load(std::memory_order_relaxed)) {
+        return "{\"arch\":\"mistral5\",\"sleeping\":true}";
+      }
+      prefill_tokens = cached_engine_prefill_tokens_;
+      mtp_depth = cached_mtp_depth_;
+    }
+    return std::format("{{\"arch\":\"mistral5\",\"sleeping\":false,\"mtp_depth\":{},\"prefill_tokens\":{}}}",
+                       mtp_depth, prefill_tokens);
+  }
+
+  void pause_status_after_first_check() {
+    std::lock_guard lk(status_gate_mu_);
+    status_gate_armed_ = true;
+    status_gate_entered_ = false;
+    status_gate_released_ = false;
+  }
+
+  bool wait_until_status_first_check() {
+    std::unique_lock lk(status_gate_mu_);
+    return status_gate_cv_.wait_for(lk, std::chrono::seconds(5), [&] { return status_gate_entered_; });
+  }
+
+  void release_status_after_first_check() {
+    {
+      std::lock_guard lk(status_gate_mu_);
+      status_gate_released_ = true;
+    }
+    status_gate_cv_.notify_all();
+  }
+
+  // Seeds one completed prefill of n tokens so stats() and the status snapshot share a known old value.
+  void seed_prefill(size_t n) {
+    release_prefill();
+    vx::serve::PrefillItem item;
+    item.slot = 0;
+    item.tokens.assign(n, 3);
+    item.want_logits = true;
+    std::vector<vx::serve::PrefillItem> items{item};
+    prefill(items);
+  }
+
+ private:
+  // Caller holds mu_. Publishes depth, cached stats, engine tokens and awake in one critical section.
+  bool wake_with_engine_locked(int mtp_depth, uint64_t engine_prefill_tokens) {
+    engine_mtp_depth_ = mtp_depth;
+    engine_prefill_tokens_ = engine_prefill_tokens;
+    const int depth = engine_mtp_depth_;
+    const uint64_t tokens = engine_prefill_tokens_;
+    {
+      std::lock_guard stat_lk(stat_mu_);
+      cached_mtp_depth_ = depth;
+      cached_st_ = st_;
+      cached_engine_prefill_tokens_ = tokens;
+      sleeping_.store(false, std::memory_order_release);
+    }
+    return true;
   }
 };
 
@@ -698,6 +923,572 @@ void test_http_endpoints_and_metadata() {
 
   sched.stop();
   svr.stop();
+}
+
+void test_metrics_nonblocking_during_prefill() {
+  static constexpr const char* kTmpl =
+      "{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}"
+      "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+  vx::serve::Tokenizer tok(make_test_vocab(kTmpl));
+  vx::serve::ChatTemplate tmpl(kTmpl, "", "<|im_end|>");
+  auto trie = make_trie(tok);
+  BlockingPrefillSnapshotBackend backend(tok.n_vocab(), tok.data().eos);
+  vx::serve::SchedConfig sc;
+  sc.park_slots = 0;
+  sc.max_snapshots = 0;
+  vx::serve::Scheduler sched(backend, sc);
+  vx::serve::ApiConfig ac;
+  ac.model_id = "metrics-lock-split";
+  ac.reuse = false;
+  ac.share_system_prompt = false;
+  ac.temperature = 0.f;
+  vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+  vx::serve::HttpConfig hc;
+  hc.host = "127.0.0.1";
+  hc.port = 0;
+  vx::serve::HttpServer svr(api, hc);
+  svr.start();
+  httplib::Client cli("127.0.0.1", svr.port());
+  cli.set_read_timeout(2, 0);
+
+  int chat_status = -1;
+  std::thread chat_th([&] {
+    try {
+      const std::string req = json{
+          {"model", "metrics-lock-split"},
+          {"messages", json::array({json{{"role", "user"}, {"content", "hold prefill"}}})},
+          {"max_tokens", 1},
+          {"temperature", 0},
+          {"stream", false},
+      }.dump();
+      chat_status = api.chat(req).reply.status;
+    } catch (const std::exception&) {
+      chat_status = -1;
+    }
+  });
+
+  const bool entered = backend.wait_until_prefill_entered();
+  const auto metric_at = [&](const char* path) {
+    const auto t0 = std::chrono::steady_clock::now();
+    auto result = cli.Get(path);
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return std::pair{std::move(result), elapsed_ms};
+  };
+  auto [metrics_during, metrics_during_ms] = metric_at("/metrics");
+  auto [status_during, status_during_ms] = metric_at("/v1/status");
+  auto [slots_during, slots_during_ms] = metric_at("/slots");
+
+  backend.release_prefill();
+  chat_th.join();
+  auto [metrics_after, metrics_after_ms] = metric_at("/metrics");
+  (void)metrics_after_ms;
+  auto status_before_embed = cli.Get("/v1/status");
+  auto embed_completed = cli.Post("/v1/embeddings", R"({"model":"metrics-lock-split","input":"embed stats"})",
+                                  "application/json");
+  auto status_after_embed = cli.Get("/v1/status");
+
+  auto wait_sleep_state = [&](bool expected) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (backend.sleeping() != expected && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return backend.sleeping() == expected;
+  };
+  sched.request_sleep();
+  const bool sleep_entered = wait_sleep_state(true);
+  auto metrics_sleep = cli.Get("/metrics");
+  auto status_sleep = cli.Get("/v1/status");
+  sched.request_wake();
+  const bool wake_entered = wait_sleep_state(false);
+  auto metrics_wake = cli.Get("/metrics");
+
+  sched.stop();
+  svr.stop();
+
+  // 1. The background request reached the gated prefill and completed after release.
+  check(entered && chat_status == 200, "metrics lock split #1: gated prefill entered and chat completed");
+
+  // 2. /metrics avoids mu_ and returns the previous complete snapshot promptly while prefill is blocked.
+  check(metrics_during && metrics_during->status == 200 && metrics_during_ms < 1500.0 &&
+            metrics_during->body.find("vx_up 1\n") != std::string::npos &&
+            metrics_during->body.find("vx_sleeping 0\n") != std::string::npos &&
+            metrics_during->body.find("vx_prefill_tokens_total 0\n") != std::string::npos,
+        "metrics lock split #2: /metrics is nonblocking and returns the previous snapshot");
+
+  // 3. /v1/status and /slots also stay responsive while the engine mutex is held.
+  const json status_during_json = status_during && status_during->status == 200 ? json::parse(status_during->body) : json{};
+  const json slots_during_json = slots_during && slots_during->status == 200 ? json::parse(slots_during->body) : json{};
+  check(status_during && status_during->status == 200 && status_during_ms < 1500.0 &&
+            slots_during && slots_during->status == 200 && slots_during_ms < 1500.0 &&
+            status_during_json.contains("engine_detail") &&
+            status_during_json["engine_detail"].value("arch", "") == "mistral5" &&
+            slots_during_json.is_array() && !slots_during_json.empty(),
+        "metrics lock split #3: /v1/status and /slots are nonblocking with valid JSON");
+
+  // 4. Releasing prefill publishes the new cumulative token and duration snapshot.
+  const auto completed_stats = backend.stats();
+  const std::string token_metric = std::format("vx_prefill_tokens_total {}\n", completed_stats.prefill_tokens);
+  const std::string duration_metric =
+      std::format("vx_prefill_duration_seconds_total {:.6f}\n", completed_stats.prefill_ms / 1000.0);
+  check(metrics_after && metrics_after->status == 200 && completed_stats.prefill_tokens > 0 && completed_stats.prefill_ms > 0 &&
+            metrics_after->body.find(token_metric) != std::string::npos &&
+            metrics_after->body.find(duration_metric) != std::string::npos,
+        "metrics lock split #4: completed prefill publishes token and duration counters");
+
+  // 5. Embedding publishes the engine prefill-token snapshot through /v1/status.
+  const json status_before_embed_json =
+      status_before_embed && status_before_embed->status == 200 ? json::parse(status_before_embed->body) : json{};
+  const json status_after_embed_json =
+      status_after_embed && status_after_embed->status == 200 ? json::parse(status_after_embed->body) : json{};
+  const uint64_t prefill_before_embed =
+      status_before_embed_json.contains("engine_detail")
+          ? status_before_embed_json["engine_detail"].value("prefill_tokens", uint64_t{0})
+          : uint64_t{0};
+  const uint64_t prefill_after_embed =
+      status_after_embed_json.contains("engine_detail")
+          ? status_after_embed_json["engine_detail"].value("prefill_tokens", uint64_t{0})
+          : uint64_t{0};
+  check(status_before_embed && status_before_embed->status == 200 && embed_completed && embed_completed->status == 200 &&
+            status_after_embed && status_after_embed->status == 200 &&
+            status_before_embed_json.contains("engine_detail") && status_after_embed_json.contains("engine_detail") &&
+            prefill_after_embed > prefill_before_embed,
+        "metrics lock split #5: embedding publishes engine prefill_tokens through /v1/status");
+
+  // 6. Sleep/wake transitions are deadline-polled before checking metrics/status.
+  const json status_sleep_json = status_sleep && status_sleep->status == 200 ? json::parse(status_sleep->body) : json{};
+  check(sleep_entered && wake_entered && metrics_sleep && metrics_sleep->status == 200 &&
+            metrics_sleep->body.find("vx_sleeping 1\n") != std::string::npos &&
+            metrics_sleep->body.find(token_metric) != std::string::npos &&
+            status_sleep_json.contains("engine_detail") && status_sleep_json["engine_detail"].value("sleeping", false) &&
+            metrics_wake && metrics_wake->status == 200 && metrics_wake->body.find("vx_sleeping 0\n") != std::string::npos,
+        "metrics lock split #6: sleep preserves counters and wake restores vx_sleeping 0");
+}
+
+struct Gemma4StatusSnapshotBackend final : public vx::serve::Backend {
+  struct CachedEngineInfo {
+    int world_size = 2;
+    bool p2p_nvlink = true;
+    int kv_ram_layers = 0;
+    int dflash_block_size = 16;
+  };
+  struct CachedEngineStats {
+    uint64_t prefill_tokens = 0;
+    uint64_t decode_tokens = 0;
+    uint64_t dflash_windows = 4;
+    uint64_t dflash_accepted = 8;
+  };
+
+  vx::serve::BackendInfo info_;
+  mutable std::mutex mu_;
+  mutable std::mutex stat_mu_;
+  vx::serve::BackendStats st_{};
+  vx::serve::BackendStats cached_st_{};
+  CachedEngineInfo cached_ei_{};
+  CachedEngineStats cached_es_{};
+  std::atomic<bool> sleeping_{false};
+  int generation_ = 2;
+
+  mutable std::mutex gate_mu_;
+  mutable std::condition_variable gate_cv_;
+  mutable bool gate_armed_ = false;
+  mutable bool gate_entered_ = false;
+  mutable bool gate_released_ = false;
+
+  Gemma4StatusSnapshotBackend() {
+    info_.name = "gemma4-status-snapshot";
+    info_.n_vocab = 8;
+    info_.eos = {1};
+    info_.max_slots = 1;
+    info_.max_context = 4096;
+    info_.max_rows = 1;
+    publish_engine_state_locked(2, 120, 45);
+  }
+
+  const vx::serve::BackendInfo& info() const override { return info_; }
+  int open() override { return sleeping() ? -1 : 0; }
+  void close(int slot) override { (void)slot; }
+  int position(int slot) const override { return slot == 0 ? 0 : -1; }
+  void prefill(std::vector<vx::serve::PrefillItem>& items) override { (void)items; }
+  void decode(std::vector<vx::serve::DecodeItem>& items) override { (void)items; }
+
+  vx::serve::BackendStats stats() const override {
+    std::lock_guard lk(stat_mu_);
+    return cached_st_;
+  }
+
+  bool sleep() override {
+    std::lock_guard engine_lk(mu_);
+    if (sleeping_.load(std::memory_order_relaxed)) return true;
+    std::lock_guard stat_lk(stat_mu_);
+    sleeping_.store(true, std::memory_order_release);
+    return true;
+  }
+
+  bool wake() override {
+    std::lock_guard engine_lk(mu_);
+    if (!sleeping_.load(std::memory_order_relaxed)) return true;
+    const int next = generation_ + 1;
+    publish_engine_state_locked(next, static_cast<uint64_t>(next) * 100, static_cast<uint64_t>(next) * 10);
+    return true;
+  }
+
+  bool wake_with_stats(int kv_ram_layers, uint64_t prefill_tokens, uint64_t decode_tokens) {
+    std::lock_guard engine_lk(mu_);
+    publish_engine_state_locked(kv_ram_layers, prefill_tokens, decode_tokens);
+    return true;
+  }
+
+  bool sleeping() const override { return sleeping_.load(std::memory_order_acquire); }
+
+  std::string status_json() const override {
+    if (sleeping_.load(std::memory_order_acquire)) {
+      return "{\"arch\":\"gemma4\",\"sleeping\":true}";
+    }
+    {
+      std::unique_lock gate_lk(gate_mu_);
+      if (gate_armed_) {
+        gate_armed_ = false;
+        gate_entered_ = true;
+        gate_cv_.notify_all();
+        if (!gate_cv_.wait_for(gate_lk, std::chrono::seconds(5), [&] { return gate_released_; })) {
+          throw std::runtime_error("gemma4 status gate release timed out");
+        }
+      }
+    }
+    CachedEngineStats es{};
+    CachedEngineInfo ei{};
+    {
+      std::lock_guard stat_lk(stat_mu_);
+      if (sleeping_.load(std::memory_order_relaxed)) {
+        return "{\"arch\":\"gemma4\",\"sleeping\":true}";
+      }
+      es = cached_es_;
+      ei = cached_ei_;
+    }
+    const double etau = es.dflash_windows > 0
+                            ? 1.0 + static_cast<double>(es.dflash_accepted) / static_cast<double>(es.dflash_windows)
+                            : 1.0;
+    return std::format(
+        "{{\"arch\":\"gemma4\",\"world\":{},\"p2p\":{},\"offloading\":{},\"expert_residency\":{:.4f},"
+        "\"kv_ram_layers\":{},\"dflash\":{},\"dflash_block\":{},\"dflash_etau\":{:.3f},\"prefill_tokens\":{},\"decode_tokens\":{}}}",
+        ei.world_size,
+        ei.p2p_nvlink ? "true" : "false",
+        "false",
+        1.0,
+        ei.kv_ram_layers,
+        "true",
+        ei.dflash_block_size,
+        etau,
+        es.prefill_tokens,
+        es.decode_tokens);
+  }
+
+  void pause_status_after_first_check() {
+    std::lock_guard lk(gate_mu_);
+    gate_armed_ = true;
+    gate_entered_ = false;
+    gate_released_ = false;
+  }
+
+  bool wait_until_status_first_check() {
+    std::unique_lock lk(gate_mu_);
+    return gate_cv_.wait_for(lk, std::chrono::seconds(5), [&] { return gate_entered_; });
+  }
+
+  void release_status_after_first_check() {
+    {
+      std::lock_guard lk(gate_mu_);
+      gate_released_ = true;
+    }
+    gate_cv_.notify_all();
+  }
+
+ private:
+  void publish_engine_state_locked(int kv_ram_layers, uint64_t prefill_tokens, uint64_t decode_tokens) {
+    CachedEngineInfo new_ei{};
+    new_ei.kv_ram_layers = kv_ram_layers;
+    CachedEngineStats new_es{};
+    new_es.prefill_tokens = prefill_tokens;
+    new_es.decode_tokens = decode_tokens;
+    std::lock_guard stat_lk(stat_mu_);
+    cached_ei_ = new_ei;
+    cached_st_ = st_;
+    cached_es_ = new_es;
+    sleeping_.store(false, std::memory_order_release);
+    generation_ = kv_ram_layers;
+  }
+};
+
+struct Hy4StatsOnlySnapshotBackend final : public vx::serve::Backend {
+  vx::serve::BackendInfo info_;
+  mutable std::mutex mu_;
+  mutable std::mutex stat_mu_;
+  vx::serve::BackendStats stats_{};
+  vx::serve::BackendStats cached_stats_{};
+
+  Hy4StatsOnlySnapshotBackend() {
+    info_.name = "hy4-stats-only-snapshot";
+    info_.n_vocab = 8;
+    info_.eos = {1};
+    info_.max_slots = 1;
+    info_.max_context = 4096;
+    info_.max_rows = 1;
+  }
+
+  const vx::serve::BackendInfo& info() const override { return info_; }
+  int open() override { return 0; }
+  void close(int slot) override { (void)slot; }
+  int position(int slot) const override { return slot == 0 ? 0 : -1; }
+  void prefill(std::vector<vx::serve::PrefillItem>& items) override { (void)items; }
+  void decode(std::vector<vx::serve::DecodeItem>& items) override { (void)items; }
+
+  vx::serve::BackendStats stats() const override {
+    std::lock_guard lk(stat_mu_);
+    return cached_stats_;
+  }
+
+  void set_prefill_tokens(uint64_t value) {
+    std::lock_guard engine_lk(mu_);
+    stats_.prefill_tokens = value;
+    sync_cached_stats_locked();
+  }
+
+ private:
+  void sync_cached_stats_locked() {
+    std::lock_guard stat_lk(stat_mu_);
+    cached_stats_ = stats_;
+  }
+};
+
+void test_mistral5_status_json_wake_snapshot_consistency() {
+  // 1. A query paused immediately after its first false load must recheck sleep under stat_mu_.
+  BlockingPrefillSnapshotBackend sleep_backend(8, 1);
+  sleep_backend.seed_prefill(7);
+  sleep_backend.pause_status_after_first_check();
+  std::string sleep_response;
+  std::string sleep_error;
+  std::thread sleep_query([&] {
+    try {
+      sleep_response = sleep_backend.status_json();
+    } catch (const std::exception& e) {
+      sleep_error = e.what();
+    }
+  });
+  const bool sleep_gate_entered = sleep_backend.wait_until_status_first_check();
+  const bool sleep_ok = sleep_backend.sleep();
+  sleep_backend.release_status_after_first_check();
+  sleep_query.join();
+  const json sleep_json = sleep_error.empty() ? json::parse(sleep_response) : json{};
+  const auto sleep_stats = sleep_backend.stats();
+  check(sleep_gate_entered && sleep_ok && sleep_error.empty() && sleep_json.value("sleeping", false) &&
+            !sleep_json.contains("prefill_tokens") && sleep_stats.prefill_tokens == 7,
+        "mistral5 snapshot race #1: stat_mu_ recheck hides the old engine after sleep");
+
+  // 2. A sleep/wake pair while paused must publish exactly one complete new generation, never a mixed pair.
+  BlockingPrefillSnapshotBackend wake_backend(8, 1);
+  wake_backend.seed_prefill(7);
+  wake_backend.pause_status_after_first_check();
+  std::string wake_response;
+  std::string wake_error;
+  std::thread wake_query([&] {
+    try {
+      wake_response = wake_backend.status_json();
+    } catch (const std::exception& e) {
+      wake_error = e.what();
+    }
+  });
+  const bool wake_gate_entered = wake_backend.wait_until_status_first_check();
+  const bool transition_sleep_ok = wake_backend.sleep();
+  const bool transition_wake_ok = wake_backend.wake_with_engine(6, 0);
+  wake_backend.release_status_after_first_check();
+  wake_query.join();
+  const json wake_json = wake_error.empty() ? json::parse(wake_response) : json{};
+  const int wake_depth = wake_json.value("mtp_depth", -1);
+  const uint64_t wake_prefill = wake_json.value("prefill_tokens", uint64_t{0});
+  const auto wake_stats = wake_backend.stats();
+  check(wake_gate_entered && transition_sleep_ok && transition_wake_ok && wake_error.empty() &&
+            !wake_json.value("sleeping", true) && wake_depth == 6 && wake_prefill == 0 &&
+            !(wake_depth == 6 && wake_prefill == 7) && wake_stats.prefill_tokens == 7,
+        "mistral5 snapshot race #2: wake publishes new engine info and stats in one critical section");
+
+  // 3. Every observed generation must satisfy the deterministic info/stat mapping under parallel transitions.
+  BlockingPrefillSnapshotBackend stress_backend(8, 1);
+  stress_backend.seed_prefill(7);
+  stress_backend.sleep();
+  stress_backend.wake_with_engine(1, 100);
+  std::atomic<bool> stress_stop{false};
+  std::atomic<int> observed_generation{1};
+  std::atomic<int> awake_responses{0};
+  std::atomic<int> mixed_responses{0};
+  std::string stress_error;
+  std::thread stress_query([&] {
+    try {
+      while (!stress_stop.load(std::memory_order_acquire)) {
+        const json current = json::parse(stress_backend.status_json());
+        if (current.value("sleeping", false)) continue;
+        const int depth = current.value("mtp_depth", -1);
+        const uint64_t tokens = current.value("prefill_tokens", uint64_t{0});
+        const auto st = stress_backend.stats();
+        ++awake_responses;
+        if (depth < 1 || tokens != static_cast<uint64_t>(depth) * 100 || st.prefill_tokens != 7 ||
+            st.prefill_ms != 25.0) {
+          ++mixed_responses;
+        }
+        observed_generation.store(depth, std::memory_order_release);
+      }
+    } catch (const std::exception& e) {
+      stress_error = e.what();
+    }
+  });
+  bool stress_completed = true;
+  for (int generation = 2; generation <= 256; ++generation) {
+    if (!stress_backend.sleep() ||
+        !stress_backend.wake_with_engine(generation, static_cast<uint64_t>(generation) * 100)) {
+      stress_completed = false;
+      break;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (observed_generation.load(std::memory_order_acquire) != generation &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    if (observed_generation.load(std::memory_order_acquire) != generation) {
+      stress_completed = false;
+      break;
+    }
+  }
+  stress_stop.store(true, std::memory_order_release);
+  stress_query.join();
+  check(stress_completed && stress_error.empty() && awake_responses.load() >= 255 && mixed_responses.load() == 0,
+        "mistral5 snapshot race #3: 255 parallel sleep/wake generations never mix engine info and stats");
+}
+
+void test_gemma4_status_json_wake_snapshot_consistency() {
+  // 1. A query paused immediately after its first false load must recheck sleep under stat_mu_.
+  Gemma4StatusSnapshotBackend sleep_backend;
+  sleep_backend.pause_status_after_first_check();
+  std::string sleep_response;
+  std::string sleep_error;
+  std::thread sleep_query([&] {
+    try {
+      sleep_response = sleep_backend.status_json();
+    } catch (const std::exception& e) {
+      sleep_error = e.what();
+    }
+  });
+  const bool sleep_gate_entered = sleep_backend.wait_until_status_first_check();
+  const bool sleep_ok = sleep_backend.sleep();
+  sleep_backend.release_status_after_first_check();
+  sleep_query.join();
+  const json sleep_json = sleep_error.empty() ? json::parse(sleep_response) : json{};
+  check(sleep_gate_entered && sleep_ok && sleep_error.empty() && sleep_json.value("sleeping", false),
+        "gemma4 snapshot race #1: stat_mu_ recheck hides the old engine after sleep");
+
+  // 2. A sleep/wake pair while paused must publish exactly one complete new generation, never a mixed pair.
+  Gemma4StatusSnapshotBackend wake_backend;
+  wake_backend.pause_status_after_first_check();
+  std::string wake_response;
+  std::string wake_error;
+  std::thread wake_query([&] {
+    try {
+      wake_response = wake_backend.status_json();
+    } catch (const std::exception& e) {
+      wake_error = e.what();
+    }
+  });
+  const bool wake_gate_entered = wake_backend.wait_until_status_first_check();
+  const bool transition_sleep_ok = wake_backend.sleep();
+  const bool transition_wake_ok = wake_backend.wake_with_stats(6, 0, 0);
+  wake_backend.release_status_after_first_check();
+  wake_query.join();
+  const json wake_json = wake_error.empty() ? json::parse(wake_response) : json{};
+  const int wake_kv = wake_json.value("kv_ram_layers", -1);
+  const uint64_t wake_prefill = wake_json.value("prefill_tokens", uint64_t{0});
+  const uint64_t wake_decode = wake_json.value("decode_tokens", uint64_t{0});
+  check(wake_gate_entered && transition_sleep_ok && transition_wake_ok && wake_error.empty() &&
+            wake_json.size() == 11 && wake_kv == 6 && wake_prefill == 0 && wake_decode == 0 &&
+            !(wake_kv == 6 && wake_prefill == 120),
+        "gemma4 snapshot race #2: wake publishes new engine info and stats in one critical section");
+
+  // 3. Every observed generation must satisfy the deterministic info/stat mapping under parallel transitions.
+  Gemma4StatusSnapshotBackend stress_backend;
+  stress_backend.sleep();
+  stress_backend.wake_with_stats(1, 100, 10);
+  std::atomic<bool> stress_stop{false};
+  std::atomic<int> observed_generation{1};
+  std::atomic<int> awake_responses{0};
+  std::atomic<int> mixed_responses{0};
+  std::string stress_error;
+  std::thread stress_query([&] {
+    try {
+      while (!stress_stop.load(std::memory_order_acquire)) {
+        const json current = json::parse(stress_backend.status_json());
+        if (current.value("sleeping", false)) continue;
+        const int kv = current.value("kv_ram_layers", -1);
+        const uint64_t prefill = current.value("prefill_tokens", uint64_t{0});
+        const uint64_t decode = current.value("decode_tokens", uint64_t{0});
+        ++awake_responses;
+        if (kv < 1 || prefill != static_cast<uint64_t>(kv) * 100 || decode != static_cast<uint64_t>(kv) * 10) {
+          ++mixed_responses;
+        }
+        observed_generation.store(kv, std::memory_order_release);
+      }
+    } catch (const std::exception& e) {
+      stress_error = e.what();
+    }
+  });
+  bool stress_completed = true;
+  for (int generation = 2; generation <= 256; ++generation) {
+    if (!stress_backend.sleep() ||
+        !stress_backend.wake_with_stats(generation, static_cast<uint64_t>(generation) * 100,
+                                        static_cast<uint64_t>(generation) * 10)) {
+      stress_completed = false;
+      break;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (observed_generation.load(std::memory_order_acquire) != generation &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    if (observed_generation.load(std::memory_order_acquire) != generation) {
+      stress_completed = false;
+      break;
+    }
+  }
+  stress_stop.store(true, std::memory_order_release);
+  stress_query.join();
+  check(stress_completed && stress_error.empty() && awake_responses.load() >= 255 && mixed_responses.load() == 0,
+        "gemma4 snapshot race #3: 255 parallel sleep/wake generations never mix engine info and stats");
+
+  // 4. HY4 keeps the base sleep/status contract and stats() does not wait for the engine mutex.
+  Hy4StatsOnlySnapshotBackend hy4_backend;
+  hy4_backend.set_prefill_tokens(77);
+  std::mutex hy4_done_mu;
+  std::condition_variable hy4_done_cv;
+  bool hy4_returned = false;
+  uint64_t hy4_prefill = 0;
+  bool hy4_timely = false;
+  {
+    std::unique_lock engine_hold(hy4_backend.mu_);
+    std::thread hy4_stats_query([&] {
+      const auto snapshot = hy4_backend.stats();
+      {
+        std::lock_guard lk(hy4_done_mu);
+        hy4_prefill = snapshot.prefill_tokens;
+        hy4_returned = true;
+      }
+      hy4_done_cv.notify_all();
+    });
+    {
+      std::unique_lock hy4_done_lk(hy4_done_mu);
+      hy4_timely = hy4_done_cv.wait_for(hy4_done_lk, std::chrono::milliseconds(2000), [&] { return hy4_returned; });
+    }
+    engine_hold.unlock();
+    hy4_stats_query.join();
+  }
+  check(hy4_timely && hy4_returned && hy4_prefill == 77 && !hy4_backend.sleeping() && hy4_backend.status_json() == "{}",
+        "hy4 snapshot race #4: stats is nonblocking and base sleeping/status_json remain unchanged");
 }
 
 void test_dmtp_policy_host() {
@@ -9277,6 +10068,9 @@ int main() {
     test_think_without_prefill_and_budget();
     test_streaming_tool_calls_json_fallback_and_gbnf();
     test_http_endpoints_and_metadata();
+    test_metrics_nonblocking_during_prefill();
+    test_mistral5_status_json_wake_snapshot_consistency();
+    test_gemma4_status_json_wake_snapshot_consistency();
     test_configurable_http_limits();
     test_v061_cross_audit_regressions();
     test_dmtp_policy_host();

@@ -122,7 +122,7 @@ struct Args {
 };
 
 const std::set<std::string> kMainBooleanOr01Flags = {
-    "verify", "reproducible", "no-prefill", "no-drafter", "no-draft", "no-engram", "no-think", "main-head", "ple-map", "ple-direct", "allow-hdd", "no-relax", "pf-lastdead"};
+    "verify", "reproducible", "no-prefill", "no-drafter", "no-draft", "no-engram", "no-think", "main-head", "ple-map", "ple-direct", "ple-lock", "allow-hdd", "no-relax", "pf-lastdead"};
 
 const std::set<std::string> kMainTriAuto01Flags = {"kv-ram"};
 
@@ -2848,7 +2848,7 @@ int main(int argc, char** argv) {
         "kv-xq2", "kv-xq3", "kv-xq4",
         "chat", "no-chat", "allow-remote-images", "unlock-concurrency", "max-slots-unlock",
         "batch", "check-invariance", "timing", "verify", "reproducible", "raw", "think",
-        "no-think", "ple-map", "drop-file-cache", "allow-hdd", "help"};
+        "no-think", "ple-map", "ple-direct", "ple-lock", "drop-file-cache", "allow-hdd", "help"};
     for (int i = 2; i < argc; ++i) {
       const std::string_view a = argv[i] ? std::string_view(argv[i]) : std::string_view();
       if (a.empty()) continue;
@@ -3001,7 +3001,7 @@ int main(int argc, char** argv) {
       usage();
       return 1;
     }
-    const std::set<std::string> flags = {"no-mem", "no-link", "no-gpu", "no-prefill", "no-draft", "no-engram", "no-think", "probe", "remeasure", "tensors", "lookahead", "skip-renorm", "batch", "check-invariance", "timing", "synthetic", "registry", "stage2", "ple-map", "drop-file-cache", "allow-hdd", "notice", "raw", "think", "once", "live", "help"};
+    const std::set<std::string> flags = {"no-mem", "no-link", "no-gpu", "no-prefill", "no-draft", "no-engram", "no-think", "probe", "remeasure", "tensors", "lookahead", "skip-renorm", "batch", "check-invariance", "timing", "synthetic", "registry", "stage2", "ple-map", "ple-direct", "ple-lock", "drop-file-cache", "allow-hdd", "notice", "raw", "think", "once", "live", "help"};
     const Args a = parse(argc, argv, 2, flags);
     if (a.has("help")) {
       usage();

@@ -430,7 +430,7 @@ CpuLaneStats CpuLane::stats() const {
       }
     }
     s.busy_us += rd(w->st.busy_us);
-    for (int t = 0; t < 64; ++t) {
+    for (int t = 0; t < CpuLaneStats::kMaxTypes; ++t) {
       const uint64_t n = rd(w->st.chunk_n[t]);
       if (n) {
         s.chunk_us[t] = (s.chunk_us[t] * static_cast<double>(s.chunk_n[t]) + rd(w->st.chunk_us[t]) * static_cast<double>(n)) /
@@ -450,7 +450,7 @@ CpuLaneStats CpuLane::stats() const {
   s.numa_local_chunks -= base_.numa_local_chunks, s.numa_steal_chunks -= base_.numa_steal_chunks;
   s.busy_us -= base_.busy_us;
   s.dq_chunks -= base_.dq_chunks, s.dq_skipped -= base_.dq_skipped, s.dq_items -= base_.dq_items, s.dq_busy_us -= base_.dq_busy_us;
-  for (int t = 0; t < 64; ++t) s.chunk_n[t] -= base_.chunk_n[t];
+  for (int t = 0; t < CpuLaneStats::kMaxTypes; ++t) s.chunk_n[t] -= base_.chunk_n[t];
   s.sum_n -= base_.sum_n;
   return s;
 }
@@ -472,6 +472,63 @@ bool CpuLane::accepts(uint32_t type, Role role) {
 
 int CpuLane::compute_chunk(int layer, int expert, int chunk, const float* x, int ldx, int T, double* out, int ldo, float* hbuf,
                            bool allow_hobbit_q4) const {
+  return compute_chunk_impl(layer, expert, chunk, x, ldx, T, nullptr, 0, 0, nullptr, out, ldo, hbuf, allow_hobbit_q4);
+}
+
+#if defined(VX_E2_Q8)
+struct CpuLane::E2Cache {
+  static constexpr size_t kRowSlots = 32;
+  struct RowMeta {
+    uint64_t gen = 0;
+    uint32_t pub = 0;
+    const float* src = nullptr;
+    int len = 0;
+    int kind = -1;
+  };
+  std::unique_ptr<E2Scratch> sc;
+  uint64_t xq_gen = 0;
+  uint32_t xq_pub = 0;
+  int xq_kind = -1;
+  int xq_T = 0;
+  const float* xq_ptrs[kItemRows] = {};
+  std::unique_ptr<e2::ActBuf> row_buf;
+  RowMeta row_meta[kRowSlots] = {};
+};
+#else
+struct CpuLane::E2Cache {};
+#endif
+
+void CpuLane::E2CacheDeleter::operator()(E2Cache* p) const noexcept { delete p; }
+
+const float* CpuLane::ensure_xbuf(Worker* w, uint64_t generation, uint32_t pub, int T, const float* const* row_ptrs) const {
+  if (!w || !row_ptrs || T <= 0) return w ? w->xbuf.data() : nullptr;
+  const bool can_cache = (generation != 0 && T <= kItemRows && generation >= w->max_gen);
+  if (can_cache) {
+    if (generation == w->xbuf_gen && pub == w->xbuf_pub && T == w->xbuf_T &&
+        std::memcmp(w->xbuf_ptrs, row_ptrs, sizeof(const float*) * static_cast<size_t>(T)) == 0) {
+      return w->xbuf.data();
+    }
+    w->max_gen = generation;
+  } else {
+    w->xbuf_gen = 0;
+    w->xbuf_pub = 0;
+    w->xbuf_T = 0;
+  }
+  for (int r = 0; r < T; ++r) {
+    std::memcpy(w->xbuf.data() + static_cast<size_t>(r) * H_, row_ptrs[r], sizeof(float) * H_);
+  }
+  if (can_cache) {
+    w->xbuf_gen = generation;
+    w->xbuf_pub = pub;
+    w->xbuf_T = T;
+    std::memcpy(w->xbuf_ptrs, row_ptrs, sizeof(const float*) * static_cast<size_t>(T));
+  }
+  return w->xbuf.data();
+}
+
+int CpuLane::compute_chunk_impl(int layer, int expert, int chunk, const float* x, int ldx, int T,
+                                const float* const* row_ptrs, uint64_t generation, uint32_t pub, Worker* w,
+                                double* out, int ldo, float* hbuf, bool allow_hobbit_q4) const {
   if (layer < 0 || static_cast<size_t>(layer) >= L_.size() || expert < 0 || expert >= E_ || T < 0)
     fail("cpu_lane: compute_chunk out of bounds (layer={}, expert={}, T={})", layer, expert, T);
   LayerFmt f = L_[static_cast<size_t>(layer)];
@@ -530,6 +587,23 @@ int CpuLane::compute_chunk(int layer, int expert, int chunk, const float* x, int
   const size_t drb = he.down_cc ? static_cast<size_t>(dslice) : static_cast<size_t>(f.down_row);
   int path = he.down_cc ? kPathCc : 0;
 #if defined(VX_E2_Q8)
+  auto get_sc = [&](int need_nn) -> E2Scratch* {
+    if (w) {
+      if (!w->e2) w->e2.reset(new E2Cache());
+      E2Cache* ec = w->e2.get();
+      if (!ec->sc || ec->sc->rows < T || ec->sc->H != H_ || ec->sc->nn < need_nn) {
+        ec->sc = std::make_unique<E2Scratch>(std::max(T, kItemRows), H_, max_nn_);
+        ec->xq_gen = 0;
+        ec->xq_pub = 0;
+      }
+      return ec->sc.get();
+    }
+    thread_local std::unique_ptr<E2Scratch> tls_sc;
+    if (!tls_sc || tls_sc->rows < T || tls_sc->H != H_ || tls_sc->nn < need_nn) {
+      tls_sc = std::make_unique<E2Scratch>(std::max(T, kItemRows), H_, max_nn_);
+    }
+    return tls_sc.get();
+  };
   const auto gq = static_cast<e2::QType>(base_gu), dq = static_cast<e2::QType>(f.t_down);
   const int gu_blk = e2::act_blk(e2::act_kind(gq));
   const int dn_blk = e2::act_blk(e2::act_kind(dq));
@@ -537,9 +611,61 @@ int CpuLane::compute_chunk(int layer, int expert, int chunk, const float* x, int
   if (q8_aligned && cpu::is_x86_simd(isa_) && cfg_.act_q8 && e2_q8_gu(base_gu, cfg_.act_q8_nl3, cfg_.act_q8_b32) && e2_q8_dn(f.t_down) &&
       (!he.r4_codes || e2::avx2::r4_q8_ok(gq))) {  // lossy int8 activations
     path |= kPathQ8;
-    thread_local std::unique_ptr<E2Scratch> sc;
-    if (!sc || sc->rows < T || sc->H != H_ || sc->nn < nn) sc = std::make_unique<E2Scratch>(std::max(T, kItemRows), H_, max_nn_);
-    e2::quantize_act(x, ldx, T, H_, e2::act_kind(gq), sc->xq.a);
+    E2Scratch* sc = get_sc(nn);
+    if (T > 0) {
+      const e2::ActKind kind = e2::act_kind(gq);
+      const bool can_cache = (w != nullptr && row_ptrs != nullptr && generation != 0 && T <= kItemRows && generation >= w->max_gen);
+      if (can_cache) {
+        E2Cache* ec = w->e2.get();
+        w->max_gen = generation;
+        sc->xq.a.kind = kind;
+        sc->xq.a.T = T;
+        sc->xq.a.n = H_;
+        sc->xq.a.blk = gu_blk;
+        if (!(ec->xq_gen == generation && ec->xq_pub == pub && ec->xq_kind == static_cast<int>(kind) && ec->xq_T == T &&
+              std::memcmp(ec->xq_ptrs, row_ptrs, sizeof(const float*) * static_cast<size_t>(T)) == 0)) {
+          if (!ec->row_buf) ec->row_buf = std::make_unique<e2::ActBuf>(static_cast<int>(E2Cache::kRowSlots), H_);
+          const size_t nb = static_cast<size_t>(H_ / gu_blk);
+          const size_t d_stride = static_cast<size_t>(H_ / 32);
+          const size_t bs_elems = static_cast<size_t>(H_ / 64) * 8;
+          for (int r = 0; r < T; ++r) {
+            const uint64_t key = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(row_ptrs[r])) >> 6;
+            const size_t slot = static_cast<size_t>((key * 0x9e3779b97f4a7c15ull) >> 59) & (E2Cache::kRowSlots - 1);
+            auto& meta = ec->row_meta[slot];
+            e2::ActQ dst = act_rows(sc->xq.a, r, 1);
+            if (meta.gen == generation && meta.pub == pub && meta.src == row_ptrs[r] && meta.len == H_ &&
+                meta.kind == static_cast<int>(kind)) {
+              std::memcpy(dst.q, ec->row_buf->a.q + slot * static_cast<size_t>(H_), static_cast<size_t>(H_));
+              std::memcpy(dst.d, ec->row_buf->a.d + slot * d_stride, nb * sizeof(float));
+              if (kind == e2::ActKind::Q8_64P) {
+                std::memcpy(dst.bs, ec->row_buf->a.bs + slot * bs_elems, bs_elems * sizeof(int32_t));
+              }
+            } else {
+              e2::quantize_act(row_ptrs[r], H_, 1, H_, kind, dst);
+              std::memcpy(ec->row_buf->a.q + slot * static_cast<size_t>(H_), dst.q, static_cast<size_t>(H_));
+              std::memcpy(ec->row_buf->a.d + slot * d_stride, dst.d, nb * sizeof(float));
+              if (kind == e2::ActKind::Q8_64P) {
+                std::memcpy(ec->row_buf->a.bs + slot * bs_elems, dst.bs, bs_elems * sizeof(int32_t));
+              }
+              meta = {generation, pub, row_ptrs[r], H_, static_cast<int>(kind)};
+            }
+          }
+          ec->xq_gen = generation;
+          ec->xq_pub = pub;
+          ec->xq_kind = static_cast<int>(kind);
+          ec->xq_T = T;
+          std::memcpy(ec->xq_ptrs, row_ptrs, sizeof(const float*) * static_cast<size_t>(T));
+        }
+      } else {
+        if (w && w->e2) {
+          w->e2->xq_gen = 0;
+          w->e2->xq_pub = 0;
+        }
+        const float* x_ptr = (w && row_ptrs) ? ensure_xbuf(w, generation, pub, T, row_ptrs) : x;
+        const int eff_ldx = (w && row_ptrs) ? H_ : ldx;
+        e2::quantize_act(x_ptr, eff_ldx, T, H_, kind, sc->xq.a);
+      }
+    }
     float* g = sc->gu.data();
     float* u = g + static_cast<size_t>(T) * nn;
     if (he.r4_codes) {  // R4 copy: sign-magnitude form, bit-identical to the grid kernel on the raw rows
@@ -601,11 +727,13 @@ int CpuLane::compute_chunk(int layer, int expert, int chunk, const float* x, int
       fitq_i8_allowed && !gw.r4 &&
       (quant::fitq::is_fitq(static_cast<int>(base_gu)) || ggml_is_vxq2(base_gu) || ggml_is_atxq(base_gu)) &&
       (H_ % 128) == 0;
+  const float* x_ptr = (w && row_ptrs) ? ensure_xbuf(w, generation, pub, T, row_ptrs) : x;
+  const int eff_ldx = (w && row_ptrs) ? H_ : ldx;
   if (use_fitq_i8_gu) {
     path |= kPathQ8;
-    cpu::chunk_gate_up_q8(isa_, gw, nn, H_, x, ldx, T, hbuf, nn);
+    cpu::chunk_gate_up_q8(isa_, gw, nn, H_, x_ptr, eff_ldx, T, hbuf, nn);
   } else {
-    cpu::chunk_gate_up(isa_, gw, nn, H_, x, ldx, T, hbuf, nn, cfg_.accum);
+    cpu::chunk_gate_up(isa_, gw, nn, H_, x_ptr, eff_ldx, T, hbuf, nn, cfg_.accum);
   }
 #if defined(VX_E2_Q8)
   static const bool hybrid_q8_dn = [] {
@@ -616,9 +744,7 @@ int CpuLane::compute_chunk(int layer, int expert, int chunk, const float* x, int
     const auto dq_kind = e2::act_kind(dq);
     if ((nn % e2::act_blk(dq_kind)) == 0) {
       path |= kPathQ8;
-      thread_local std::unique_ptr<E2Scratch> sc;
-      if (!sc || sc->rows < T || sc->H != H_ || sc->nn < nn)
-        sc = std::make_unique<E2Scratch>(std::max(T, kItemRows), H_, max_nn_);
+      E2Scratch* sc = get_sc(nn);
       e2::quantize_act(hbuf, nn, T, nn, dq_kind, sc->hq.a);
       float* y = sc->y.data();
       for (int t0 = 0; t0 < T; t0 += 4)
@@ -709,14 +835,17 @@ void CpuLane::process(Worker* w, int a, uint32_t pub, uint32_t unit, bool retire
       const uint64_t c0 = dg ? platform::now_ns() : 0;
       const double t0 = now_us();
       const exec::WorkRow* rows = v_.rows(a, j);
+      const float* row_ptrs[kItemRows] = {};
       for (int r = 0; r < T; ++r) {
         if (rows[r].row < 0 || rows[r].row >= v_.L.MR)
           fail("cpu_lane: row {} out of range [0, {})", rows[r].row, v_.L.MR);
-        std::memcpy(w->xbuf.data() + static_cast<size_t>(r) * H_, v_.x(a, rows[r].row), sizeof(float) * H_);
+        row_ptrs[r] = v_.x(a, rows[r].row);
       }
       // partial rows of this chunk: partial(a, j, r, c) for r = 0..T-1, stride NC * H between rows
       const bool allow_hobbit = (it->flags & kItemFlagHobbitLow4) != 0u;
-      const int path = compute_chunk(it->layer, it->expert, c, w->xbuf.data(), H_, T, v_.partial(a, j, 0, c), static_cast<int>(v_.L.NC) * H_, w->hbuf.data(), allow_hobbit);
+      const int path = compute_chunk_impl(it->layer, it->expert, c, nullptr, H_, T, row_ptrs, generation, pub, w,
+                                          v_.partial(a, j, 0, c), static_cast<int>(v_.L.NC) * H_, w->hbuf.data(),
+                                          allow_hobbit);
       if (cfg_.sim_ram_gbs > 0) {
         const LayerFmt& lf_mc = L_[it->layer];
         const double ch_bytes = static_cast<double>(lf_mc.blob) / std::max(1, lf_mc.nc);
@@ -746,7 +875,7 @@ void CpuLane::process(Worker* w, int a, uint32_t pub, uint32_t unit, bool retire
       if (path & kPathR4) bump(w->st.r4_chunks, uint64_t{1});
       if (path & kPathCc) bump(w->st.cc_chunks, uint64_t{1});
       const LayerFmt& lf = L_[it->layer];
-      const uint32_t ty = lf.t_gu & 63;
+      const uint32_t ty = lf.t_gu < static_cast<uint32_t>(CpuLaneStats::kMaxTypes) ? lf.t_gu : 0u;
       const double per = dt / std::max(1, T) * cpu::kChunk / std::max(1, lf.cb[c + 1] - lf.cb[c]);  // per 64-neuron chunk
       const double rt = dt * cpu::kChunk / std::max(1, lf.cb[c + 1] - lf.cb[c]);  // wall-clock chunk time across all rows
       static const bool dyn_ewma_clamp = [] {
@@ -1061,6 +1190,9 @@ bool CpuLane::try_dq(Worker* w) {
       if (ch < 0 || ch >= dq_.NC || nch <= 0 || nch > dq_.NC || q->layer < 0 ||
           static_cast<size_t>(q->layer) >= L_.size() || q->expert < 0 || q->expert >= E_)
         fail("cpu_lane: dq slot out of range (ch={}, nch={}, layer={}, expert={})", ch, nch, q->layer, q->expert);
+      w->xbuf_gen = 0;
+      w->xbuf_pub = 0;
+      w->xbuf_T = 0;
       std::memcpy(w->xbuf.data(), dq_.x + static_cast<size_t>(best) * H_, sizeof(float) * H_);
       const bool allow_hobbit = (q->flags & static_cast<uint32_t>(kItemFlagHobbitLow4)) != 0u;
       compute_chunk(q->layer, q->expert, ch, w->xbuf.data(), H_, 1, part + static_cast<size_t>(ch) * H_, H_, w->hbuf.data(), allow_hobbit);
@@ -1138,6 +1270,11 @@ void CpuLane::run(Worker* w) {
     std::vector<float> lh(w->hbuf.size(), 0.f);
     w->xbuf.swap(lx);
     w->hbuf.swap(lh);
+    w->max_gen = 0;
+    w->xbuf_gen = 0;
+    w->xbuf_pub = 0;
+    w->xbuf_T = 0;
+    w->e2.reset();
   }
 #if defined(__linux__)
   if (cfg_.wake) prctl(PR_SET_TIMERSLACK, 1000UL, 0, 0, 0);  // keep a 50 us nap near 50 us instead of ~100 us (default slack 50 us)

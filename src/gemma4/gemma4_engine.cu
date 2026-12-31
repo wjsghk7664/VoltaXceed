@@ -44,6 +44,7 @@
 #include "gemma4/gemma4_dflash.h"
 #include "gemma4/gemma4_kernels.cuh"
 #include "gguf/gguf.h"
+#include "gpu/engine.h"
 #include "plan/super_chunk_policy.h"
 #include "gpu/device_ctx.cuh"
 #include "mistral5/mistral5_fitq1.cuh"
@@ -73,6 +74,26 @@ constexpr int kMaxChainsBatch = 8;
 double now_ms() {
   using clk = std::chrono::steady_clock;
   return std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count();
+}
+
+size_t compute_g4_usable_vram(int dev, size_t free_b, size_t total_b) {
+  size_t eff_free = free_b;
+#if defined(_WIN32)
+  if (total_b > 0) {
+    int tcc = 0;
+    (void)cudaDeviceGetAttribute(&tcc, cudaDevAttrTccDriver, dev);
+    if (!tcc) {
+      const size_t wddm_cap = gpu::wddm_proc_cap_bytes(total_b, false);
+      const size_t used_est = (total_b > eff_free) ? (total_b - eff_free) : 0u;
+      const size_t cap_left = (wddm_cap > used_est) ? (wddm_cap - used_est) : 0u;
+      eff_free = std::min(eff_free, cap_left);
+    }
+  }
+#else
+  (void)dev;
+  (void)total_b;
+#endif
+  return eff_free;
 }
 
 size_t kv_data_bytes(KvMode m, bool is_k, size_t n_elems) {
@@ -886,7 +907,8 @@ struct Gemma4Engine::Impl {
           cudaDeviceProp prop{};
           if (cudaSetDevice(dev) == cudaSuccess) {
             if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
-              min_free_b = std::min<uint64_t>(min_free_b, static_cast<uint64_t>(fb));
+              const size_t usable_fb = compute_g4_usable_vram(dev, fb, tb);
+              min_free_b = std::min<uint64_t>(min_free_b, static_cast<uint64_t>(usable_fb));
               min_tot_b = std::min<uint64_t>(min_tot_b, static_cast<uint64_t>(tb));
             }
             if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
@@ -1312,21 +1334,94 @@ struct Gemma4Engine::Impl {
       }
 
       // 2b) Allocate KV pools per layer (VRAM by default; zero-copy mapped pinned Host RAM when cfg.kv_ram or auto-rescued on tight VRAM)
+      const int max_q_dim = std::max(rc.Q_l * hp.key_length_swa, rc.Q_l * hp.key_length);
+      const int max_kv_dim = std::max(hp.head_count_kv_arr.empty() ? 8 : *std::max_element(hp.head_count_kv_arr.begin(), hp.head_count_kv_arr.end()),
+                                      hp.n_head_kv) * std::max(hp.key_length_swa, hp.key_length);
+      const size_t mb_sz = static_cast<size_t>(max_batch);
+      const size_t max_cells = mb_sz * static_cast<size_t>(hp.n_expert_used);
+      const size_t est_split_floats = static_cast<size_t>(std::min(max_batch, 16)) * rc.Q_l * 32u *
+                                      static_cast<size_t>(std::max(hp.key_length_swa, hp.key_length) + 2);
+      const int logit_rows = std::min(max_batch, std::max(cfg.max_rows, kMaxVerifyChain));
+      const int mask_words = (n_vocab + 31) / 32;
       {
         const size_t ms = static_cast<size_t>(cfg.max_requests);
         size_t total_kv_b = 0;
         for (const auto& lg : rc.layers) {
           total_kv_b += ms * (lg.kv_k_slot_bytes + lg.kv_v_slot_bytes + lg.kv_ks_slot_bytes + lg.kv_vs_slot_bytes);
         }
+        // Estimate Step 3 (activation + logits scratch) and Step 4 (DFlash drafter weights + KV + scratch on rank 0)
+        // so KV placement never starves subsequent mandatory VRAM allocations on tight / WDDM cards.
+        size_t est_step3_act_b =
+            mb_sz * (4u * sizeof(int32_t) +
+                     (9u * static_cast<size_t>(hp.n_embd) +
+                      2u * static_cast<size_t>(max_q_dim) +
+                      2u * static_cast<size_t>(max_kv_dim) +
+                      2u * static_cast<size_t>(rc.sh_S_l) +
+                      static_cast<size_t>(hp.n_expert)) * sizeof(float)) +
+            max_cells * (2u * sizeof(int32_t) + 2u * sizeof(float) +
+                         ((any_mixed_gate_up ? 2u : 1u) * static_cast<size_t>(hp.expert_ff) +
+                          (det_mode ? static_cast<size_t>(hp.n_embd) : 0u)) * sizeof(float)) +
+            est_split_floats * sizeof(float) +
+            ((rk == 0 && p2p_enabled) ? (mb_sz * static_cast<size_t>(hp.n_embd) * sizeof(float)) : 0u) +
+            static_cast<size_t>(logit_rows) *
+                (static_cast<size_t>(rc.V_l) * sizeof(float) +
+                 129u * (sizeof(float) + sizeof(int32_t)) +
+                 static_cast<size_t>(mask_words) * sizeof(uint32_t)) +
+            ((rk == 0 && n_taps > 0) ? (mb_sz * static_cast<size_t>(n_taps) * static_cast<size_t>(hp.n_embd) * sizeof(uint16_t)) : 0u);
+        size_t est_step4_dflash_b = 0;
+        if (rk == 0 && (dflash_mf || !dflash_sf_dir.empty())) {
+          if (dflash_mf) {
+            for (const auto* dt : dflash_mf->tensors()) {
+              if (dt) est_step4_dflash_b += dt->nbytes + 64u;
+            }
+            const auto kv_i = [&](std::string_view k, int def) {
+              const auto* kv = dflash_mf->kv(k);
+              return kv ? static_cast<int>(kv->as_int()) : def;
+            };
+            const int df_layers = std::max(1, kv_i("dflash.block_count", 5));
+            const int df_kv_dim = std::max(1, kv_i("dflash.attention.head_count_kv", 8)) *
+                                  std::max(1, kv_i("dflash.attention.key_length", 128));
+            const int df_swa = std::max(0, kv_i("dflash.attention.sliding_window", 2048));
+            const int lin_need = cfg.max_context + 32 + 16;
+            const int swa_need = (df_swa > 0) ? std::min(lin_need, df_swa + 64 + 16) : lin_need;
+            // Conservative: reserve 1 full-context layer + (df_layers - 1) sliding layers for K+V FP16.
+            const size_t per_tok_kv = 2u * ms * static_cast<size_t>(df_kv_dim) * sizeof(__half);
+            est_step4_dflash_b += static_cast<size_t>(lin_need) * per_tok_kv;
+            if (df_layers > 1) {
+              est_step4_dflash_b += static_cast<size_t>(df_layers - 1) * static_cast<size_t>(swa_need) * per_tok_kv;
+            }
+          } else {
+            const DFlashSpec dsp = parse_dflash_safetensors_spec(dflash_sf_dir);
+            const size_t fc_b = static_cast<size_t>(dsp.n_embd) * static_cast<size_t>(dsp.concat_tap_dim()) * 2u;
+            const size_t one_layer_w =
+                (2u * static_cast<size_t>(dsp.q_dim()) + 2u * static_cast<size_t>(dsp.kv_dim()) +
+                 3u * static_cast<size_t>(dsp.n_ff)) * static_cast<size_t>(dsp.n_embd) * 2u;
+            est_step4_dflash_b += fc_b + static_cast<size_t>(dsp.n_layer) * one_layer_w;
+            const int lin_need = cfg.max_context + 32 + 16;
+            const int swa_need = dsp.sliding_window + 64 + 16;
+            const size_t per_tok_kv = 2u * ms * static_cast<size_t>(dsp.kv_dim()) * sizeof(__half);
+            for (int dl = 0; dl < dsp.n_layer; ++dl) {
+              const bool is_sl = (static_cast<size_t>(dl) < dsp.layer_is_sliding.size()) &&
+                                 dsp.layer_is_sliding[static_cast<size_t>(dl)] && (dsp.sliding_window > 0);
+              const int cap = is_sl ? std::min(lin_need, swa_need) : lin_need;
+              est_step4_dflash_b += static_cast<size_t>(cap) * per_tok_kv;
+            }
+          }
+          // DFlash common scratch buffers (logits + activations + cublas headroom).
+          est_step4_dflash_b += 32u * static_cast<size_t>(n_vocab) * sizeof(float) + (64ull << 20);
+        }
+
         size_t free_kv_b = 0, total_kv_dev_b = 0;
         G4_CK(cudaMemGetInfo(&free_kv_b, &total_kv_dev_b));
+        const size_t usable_kv_free_b = compute_g4_usable_vram(rc.dev, free_kv_b, total_kv_dev_b);
         const KvRamPolicy eff_kvr = resolve_effective_kv_ram_policy(cfg.kv_ram_policy, cfg.kv_ram);
         const bool kv_ram_allowed = (eff_kvr != KvRamPolicy::ForceOff);
-        const size_t kv_margin_b = static_cast<size_t>(std::max(0.0, cfg.vram_margin_gb) * 1e9) + (512ull << 20);
+        const size_t future_reserve_b = std::max<size_t>(512ull << 20, est_step3_act_b + est_step4_dflash_b + (256ull << 20));
+        const size_t kv_margin_b = static_cast<size_t>(std::max(0.0, cfg.vram_margin_gb) * 1e9) + future_reserve_b;
         const bool force_all_ram = (eff_kvr == KvRamPolicy::ForceOn);
-        // Auto-rescue: if putting all KV in VRAM would leave less than (margin + 512 MiB) for activations/LRU,
+        // Auto-rescue: if putting all KV in VRAM would leave less than (margin + Step 3/4 activations/DFlash + LRU headroom),
         // spill Global long-context layers (and SWA layers if still needed) into mapped pinned Host RAM.
-        size_t vram_kv_budget = (free_kv_b > kv_margin_b) ? (free_kv_b - kv_margin_b) : 0u;
+        size_t vram_kv_budget = (usable_kv_free_b > kv_margin_b) ? (usable_kv_free_b - kv_margin_b) : 0u;
         size_t vram_kv_used = 0;
         auto alloc_kv_buf = [&](void*& dev_ptr, void*& host_ptr, size_t bytes, bool in_ram) {
           if (bytes == 0) return;
@@ -1361,12 +1456,6 @@ struct Gemma4Engine::Impl {
       }
 
       // 3) Allocate activation scratch buffers on this rank
-      const int max_q_dim = std::max(rc.Q_l * hp.key_length_swa, rc.Q_l * hp.key_length);
-      const int max_kv_dim = std::max(hp.head_count_kv_arr.empty() ? 8 : *std::max_element(hp.head_count_kv_arr.begin(), hp.head_count_kv_arr.end()),
-                                      hp.n_head_kv) * std::max(hp.key_length_swa, hp.key_length);
-      const size_t mb_sz = static_cast<size_t>(max_batch);
-      const size_t max_cells = mb_sz * static_cast<size_t>(hp.n_expert_used);
-
       G4_CK(cudaMalloc(&rc.d_tok_ids, mb_sz * sizeof(int32_t)));
       G4_CK(cudaMalloc(&rc.d_slot_ids, mb_sz * sizeof(int32_t)));
       G4_CK(cudaMalloc(&rc.d_pos_ids, mb_sz * sizeof(int32_t)));
@@ -1397,8 +1486,7 @@ struct Gemma4Engine::Impl {
       G4_CK(cudaMalloc(&rc.d_moe_out, mb_sz * hp.n_embd * sizeof(float)));
       G4_CK(cudaMalloc(&rc.d_m1, mb_sz * hp.n_embd * sizeof(float)));
       G4_CK(cudaMalloc(&rc.d_m2, mb_sz * hp.n_embd * sizeof(float)));
-      rc.split_scratch_floats = static_cast<size_t>(std::min(max_batch, 16)) * rc.Q_l * 32u *
-                                static_cast<size_t>(std::max(hp.key_length_swa, hp.key_length) + 2);
+      rc.split_scratch_floats = est_split_floats;
       G4_CK(cudaMalloc(&rc.d_split_scratch, rc.split_scratch_floats * sizeof(float)));
       G4_CK(cudaMalloc(&rc.d_img_bidir_end, mb_sz * sizeof(int32_t)));
       if (rk == 0 && p2p_enabled) {
@@ -1420,14 +1508,12 @@ struct Gemma4Engine::Impl {
       G4_CK(cudaHostAlloc(&rc.h_top_w_pin, max_cells * sizeof(float), cudaHostAllocDefault));
       G4_CK(cudaHostAlloc(&rc.h_img_bidir_pin, mb_sz * sizeof(int32_t), cudaHostAllocDefault));
 
-      const int logit_rows = std::min(max_batch, std::max(cfg.max_rows, kMaxVerifyChain));
       G4_CK(cudaMalloc(&rc.d_logits, static_cast<size_t>(logit_rows) * rc.V_l * sizeof(float)));
       G4_CK(cudaMalloc(&rc.d_max_val, static_cast<size_t>(logit_rows) * sizeof(float)));
       G4_CK(cudaMalloc(&rc.d_argmax, static_cast<size_t>(logit_rows) * sizeof(int32_t)));
       G4_CK(cudaMalloc(&rc.d_topk_vals, static_cast<size_t>(logit_rows) * 128u * sizeof(float)));
       G4_CK(cudaMalloc(&rc.d_topk_ids, static_cast<size_t>(logit_rows) * 128u * sizeof(int32_t)));
       G4_CK(cudaMalloc(&rc.d_topk_cnt, static_cast<size_t>(logit_rows) * sizeof(int32_t)));
-      const int mask_words = (n_vocab + 31) / 32;
       G4_CK(cudaMalloc(&rc.d_mask_words, static_cast<size_t>(logit_rows) * mask_words * sizeof(uint32_t)));
       G4_CK(cudaMalloc(&rc.d_pen_descs, static_cast<size_t>(logit_rows) * sizeof(mistral5::kern::M5PenaltyDesc)));
       if (rk == 0 && n_taps > 0) {
@@ -1486,9 +1572,10 @@ struct Gemma4Engine::Impl {
       // 5) 3-Tier Routed Expert Placement (Tier 1 Static VRAM + Tier 2 Dynamic VRAM LRU + Tier 3 mmap CPU Hybrid)
       size_t free_b = 0, total_b = 0;
       G4_CK(cudaMemGetInfo(&free_b, &total_b));
+      const size_t usable_free_b = compute_g4_usable_vram(rc.dev, free_b, total_b);
       const size_t margin_b = static_cast<size_t>(std::max(0.0, cfg.vram_margin_gb) * 1e9);
       const size_t cublas_reserve_b = 96ull << 20;  // 96 MiB reserve for cuBLAS dequant FP16 tiles
-      size_t avail_b = (free_b > margin_b + cublas_reserve_b) ? (free_b - margin_b - cublas_reserve_b) : 0u;
+      size_t avail_b = (usable_free_b > margin_b + cublas_reserve_b) ? (usable_free_b - margin_b - cublas_reserve_b) : 0u;
       if (cfg.expert_vram_gb >= 0.0) {
         avail_b = std::min(avail_b, static_cast<size_t>(cfg.expert_vram_gb * 1e9));
       }

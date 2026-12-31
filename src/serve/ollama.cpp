@@ -166,6 +166,8 @@ struct Conv {
   std::string reason = "stop";
   std::map<int, std::pair<std::string, std::string>> pending_tcs;  // index -> (name, accumulated JSON args)
   json pending_lp = nullptr;
+  std::shared_ptr<EventQueue> stream_q;
+  bool emitted_done = false;
 
   static json extract_lp(const json& ch) {
     if (!ch.contains("logprobs") || ch["logprobs"].is_null()) return nullptr;
@@ -187,14 +189,23 @@ struct Conv {
   }
 
   std::string line(const std::string& ev) {
-    if (ev == "[DONE]") return "";
+    if (ev == "[DONE]") {
+      if (!emitted_done && stream_q && stream_q->cancelled()) {
+        emitted_done = true;
+        return dumps(json{{"error", "request cancelled"}, {"done", true}});
+      }
+      return "";
+    }
     json c;
     try {
       c = json::parse(ev);
     } catch (const std::exception&) {
       return "";
     }
-    if (c.contains("error")) return dumps(json{{"error", c["error"].value("message", std::string("error"))}});
+    if (c.contains("error")) {
+      emitted_done = true;
+      return dumps(json{{"error", c["error"].value("message", std::string("error"))}});
+    }
     json out = {{"model", model}, {"created_at", now_iso()}};
     if (c.contains("usage") && !c["usage"].is_null() && (!c.contains("choices") || c["choices"].empty())) {
       if (chat) {
@@ -209,6 +220,7 @@ struct Conv {
         pending_lp = nullptr;
       }
       final_fields(out, c["usage"], reason);
+      emitted_done = true;
       return dumps(out);
     }
     if (!c.contains("choices") || c["choices"].empty()) return "";
@@ -261,6 +273,7 @@ OllamaResult finish(Api::Result r, const std::string& model, bool chat) {
     auto conv = std::make_shared<Conv>();
     conv->model = model;
     conv->chat = chat;
+    conv->stream_q = r.stream;
     o.line = [conv](const std::string& ev) { return conv->line(ev); };
     return o;
   }

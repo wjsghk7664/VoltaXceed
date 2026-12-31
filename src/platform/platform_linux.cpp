@@ -5,6 +5,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/utsname.h>
@@ -16,6 +17,7 @@
 #include <cerrno>
 #include <cstring>
 #include <cstdlib>
+#include <format>
 #include <fstream>
 #include <limits>
 #include <map>
@@ -177,8 +179,15 @@ void MappedFile::close() {
     }
   }
   if (data_) {
+    for (const auto& [lb, le] : locked_ranges_) {
+      if (le > lb) ::munlock(const_cast<uint8_t*>(data_ + lb), static_cast<size_t>(le - lb));
+    }
+    locked_ranges_.clear();
     ::munmap(const_cast<uint8_t*>(data_), size_);
+  } else {
+    locked_ranges_.clear();
   }
+  keep_ranges_.clear();
   data_ = nullptr;
   size_ = 0;
 }
@@ -226,6 +235,76 @@ void MappedFile::advise_willneed(uint64_t offset, uint64_t length) const {
     ::madvise(const_cast<uint8_t*>(data_ + b), e - b, MADV_WILLNEED);
   }
 }
+bool MappedFile::lock_range(uint64_t offset, uint64_t length, std::string* err_out) const {
+  if (!data_ || offset >= size_ || length == 0) {
+    if (err_out) *err_out = "invalid or empty mapping range";
+    return false;
+  }
+  const long ps_raw = ::sysconf(_SC_PAGESIZE);
+  const uint64_t kPage = (ps_raw > 0 && (ps_raw & (ps_raw - 1)) == 0) ? static_cast<uint64_t>(ps_raw) : 4096ULL;
+  const uint64_t clamped_len = std::min(length, size_ - offset);
+  const uint64_t end_raw = offset + clamped_len;
+  const uint64_t b = offset & ~(kPage - 1);
+  const uint64_t e = (size_ <= kPage - 1 || end_raw > size_ - (kPage - 1))
+                         ? size_
+                         : std::min(size_, (end_raw + kPage - 1) & ~(kPage - 1));
+  if (e <= b) {
+    if (err_out) *err_out = "empty page-aligned range";
+    return false;
+  }
+  uint64_t already_locked = 0;
+  {
+    std::lock_guard<std::mutex> lk(keep_mu_);
+    keep_ranges_.emplace_back(b, e);
+    for (const auto& [lb, le] : locked_ranges_) {
+      if (lb <= b && le >= e) return true;  // already locked
+      if (le > lb) already_locked += (le - lb);
+    }
+  }
+  const uint64_t total_len = e - b;
+  struct rlimit rl {};
+  if (::getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+    const uint64_t soft_limit = static_cast<uint64_t>(rl.rlim_cur);
+    const uint64_t req_total = (already_locked > std::numeric_limits<uint64_t>::max() - total_len)
+                                   ? std::numeric_limits<uint64_t>::max()
+                                   : (already_locked + total_len);
+    if (soft_limit < req_total) {
+      if (err_out) {
+        *err_out = std::format(
+            "RLIMIT_MEMLOCK soft limit ({:.2f} MB / {} bytes) < required {:.2f} GB ({} bytes); "
+            "set `ulimit -l unlimited` or systemd `LimitMEMLOCK=infinity`",
+            static_cast<double>(soft_limit) / 1e6, static_cast<unsigned long long>(soft_limit),
+            static_cast<double>(req_total) / 1e9, static_cast<unsigned long long>(req_total));
+      }
+      return false;
+    }
+  }
+  constexpr uint64_t kChunk = 256ULL << 20;
+  uint64_t locked_end = b;
+  while (locked_end < e) {
+    const uint64_t chunk = std::min<uint64_t>(kChunk, e - locked_end);
+    if (::mlock(const_cast<uint8_t*>(data_ + locked_end), static_cast<size_t>(chunk)) != 0) {
+      const int err = errno;
+      if (locked_end > b) {
+        ::munlock(const_cast<uint8_t*>(data_ + b), static_cast<size_t>(locked_end - b));
+      }
+      if (err_out) {
+        *err_out = std::format(
+            "mlock({:.2f} GB at offset {}) failed after {:.2f} GB: {} (errno {}); "
+            "set `ulimit -l unlimited` or systemd `LimitMEMLOCK=infinity` and check free RAM",
+            static_cast<double>(total_len) / 1e9, static_cast<unsigned long long>(b),
+            static_cast<double>(locked_end - b) / 1e9, std::strerror(err), err);
+      }
+      return false;
+    }
+    locked_end += chunk;
+  }
+  {
+    std::lock_guard<std::mutex> lk(keep_mu_);
+    locked_ranges_.emplace_back(b, e);
+  }
+  return true;
+}
 void MappedFile::advise_random() const {
   if (!data_ || size_ == 0) return;
   ::madvise(const_cast<uint8_t*>(data_), size_, MADV_RANDOM);
@@ -241,6 +320,9 @@ MappedFile& MappedFile::operator=(MappedFile&& o) noexcept {
     prefetch_cancel_ = std::move(o.prefetch_cancel_);
     path_ = std::move(o.path_);
     keep_ranges_ = std::move(o.keep_ranges_);
+    locked_ranges_ = std::move(o.locked_ranges_);
+    o.keep_ranges_.clear();
+    o.locked_ranges_.clear();
     o.data_ = nullptr;
     o.size_ = 0;
     o.prefetch_claimed_ = 0;

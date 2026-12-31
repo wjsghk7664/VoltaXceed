@@ -89,13 +89,24 @@ void apply_mode_preset(Selection& sel, const ModePreset& preset) {
   sel.mode = preset.mode;
   sel.fast_preset = preset.fast_preset;
   sel.lossless_preset = preset.lossless_alias;
-  if (sel.fast_preset && sel.mode == Mode::Default && !sel.require_batch_invariance) {
+  if (sel.mode == Mode::Default && !sel.require_batch_invariance) {
     auto add_opt_if_enabled = [&](const char* feat) {
       if (!sel.has_disable(feat) && !sel.has_opt_in(feat)) sel.opt_in.emplace_back(feat);
     };
-    add_opt_if_enabled("pf_hi");
-    if (sel.pf_far_topk != 0) add_opt_if_enabled("pf_far");
-    add_opt_if_enabled("relax");
+    if (sel.fast_preset) {
+      add_opt_if_enabled("pf_hi");
+      if (sel.pf_far_topk != 0) add_opt_if_enabled("pf_far");
+      add_opt_if_enabled("relax");
+      add_opt_if_enabled("tail-skip-r7");
+      add_opt_if_enabled("q2-live-r7");
+      add_opt_if_enabled("cpu-act-q8");
+    }
+    // S5 window-tail opt-ins (tier-window-tail / tail-skip-aggr) depend on s3_tail_skip (tail-skip-r7).
+    // Bundle the prerequisite automatically while honoring explicit --disable tail-skip-r7 / s3_tail_skip / s3.
+    if ((sel.has_opt_in("tier-window-tail") || sel.has_opt_in("tail-skip-aggr")) &&
+        !sel.has_disable("s3_tail_skip", false) && !sel.has_disable("s3", false)) {
+      add_opt_if_enabled("tail-skip-r7");
+    }
   }
 }
 
@@ -831,7 +842,7 @@ Entry make_mtp_resident_entry(int max_window_rows) {
   e.r_max = max_window_rows;
   e.card.vram_max = 26000000000ull;
   e.batch_invariant = true;
-  e.model = Cost{0.0, 0.0, 0.0, false, "MTP misses pulled inside the pass (dense3: +0.05..0.07 ms per cycle)"};
+  e.model = Cost{0.0, 0.0, 0.0, false, "MTP misses pulled inside the pass (load_drafter guards against VX_MMAP_OFFLOAD=auto RAM cascade and keeps <= 2.0 GB MTP tables fully resident on >= 15 GB cards)"};
   e.origin = Origin{"ours (MTP LRU)", "mtp_lru_plan_kernel / mtp_pull_kernel (src/spec/tree_ops.cuh)",
                     "", "MIT (VoltaXceed)", "code"};
   Verdict v{Precision::Exact, 1, max_window_rows, 0.0, 0.0, true,

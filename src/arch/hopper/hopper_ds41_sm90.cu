@@ -2491,11 +2491,11 @@ bool hopper_ds41_force_linear_wgmma() {
   return env.master_hopper && env.linear_wgmma && env.force_linear_wgmma;
 }
 
-bool hopper_ds41_try_mhc_mix_proj(const __half* x, const float* hc_fn, float* scratch_f32,
-                                  int M, int D, cudaStream_t stream, bool* out_used_splitk,
-                                  bool strict_lossless) {
+static bool hopper_ds41_try_mhc_mix_proj_impl(const __half* x, const float* hc_fn, float* scratch_f32,
+                                              int M, int D, cudaStream_t stream, bool* out_used_splitk,
+                                              bool strict_lossless, bool force_for_kcheck) {
   const auto& env = read_hopper_ds41_env();
-  if (strict_lossless || !env.master_hopper || !env.mhc_tf32) return false;
+  if (strict_lossless || !env.master_hopper || (!force_for_kcheck && !env.mhc_tf32)) return false;
   if (M < 64 || D <= 0 || (D & 31) != 0 || !x || !hc_fn || !scratch_f32) return false;
   if ((reinterpret_cast<uintptr_t>(x) & 15u) != 0u ||
       (reinterpret_cast<uintptr_t>(hc_fn) & 15u) != 0u) {
@@ -2522,6 +2522,13 @@ bool hopper_ds41_try_mhc_mix_proj(const __half* x, const float* hc_fn, float* sc
     if (out_used_splitk) *out_used_splitk = false;
   }
   return true;
+}
+
+bool hopper_ds41_try_mhc_mix_proj(const __half* x, const float* hc_fn, float* scratch_f32,
+                                  int M, int D, cudaStream_t stream, bool* out_used_splitk,
+                                  bool strict_lossless) {
+  return hopper_ds41_try_mhc_mix_proj_impl(
+      x, hc_fn, scratch_f32, M, D, stream, out_used_splitk, strict_lossless, /*force_for_kcheck=*/false);
 }
 
 HopperDs41L2Guard::HopperDs41L2Guard(cudaStream_t stream, const void* base_ptr, size_t num_bytes, int dev)
@@ -3867,7 +3874,8 @@ int run_hopper_ds41_sm90_kcheck(int dev) {
       cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice);
 
       bool used_sk = false;
-      const bool ok = hopper_ds41_try_mhc_mix_proj(d_x, d_w, d_out, M, D, stream, &used_sk);
+      const bool ok = hopper_ds41_try_mhc_mix_proj_impl(
+          d_x, d_w, d_out, M, D, stream, &used_sk, /*strict_lossless=*/false, /*force_for_kcheck=*/true);
       cudaStreamSynchronize(stream);
       std::vector<float> h_out(static_cast<size_t>(M) * 25ULL);
       cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(float), cudaMemcpyDeviceToHost);

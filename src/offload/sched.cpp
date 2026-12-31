@@ -290,7 +290,8 @@ void Scheduler::window(const std::vector<LayerObs>& obs, double window_us, doubl
     if (o.link_pulls > 0) ++pull_layers;
     win_fb_chunks += o.fallback_chunks;
     if (chunk_us_by_type && l < static_cast<int>(gu_type_of_layer.size())) {
-      const double c = chunk_us_by_type[gu_type_of_layer[L] & 63];
+      const uint32_t ty = gu_type_of_layer[L];
+      const double c = chunk_us_by_type[ty < 128u ? ty : 0u];
       if (std::isfinite(c) && c > 0.0 && c <= 1e6) chunk_us_[L] = c;
     }
     // pull_async: the main stream's plan end -> join start holds the GPU work and, past it, the wait for the pull stream

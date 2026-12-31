@@ -48,7 +48,7 @@ enum : uint8_t {
   kLetterLower = 6,  // Ll
 };
 
-enum class PreKind : uint8_t { Qwen35, Tekken, TekkenNum3, Gemma4Spm, HyV4 };
+enum class PreKind : uint8_t { Qwen35, LlamaBpe, Gpt2, Tekken, TekkenNum3, Gemma4Spm, HyV4 };
 
 constexpr std::string_view kSpmSpace = "\xE2\x96\x81";  // U+2581 '▁'
 
@@ -373,7 +373,7 @@ uint32_t lower_ascii(uint32_t c) { return (c >= 'A' && c <= 'Z') ? c + 32 : c; }
 // the next search starts at its end. Every code point starts a match of B, C, D or G, so no text is skipped.
 // piece(a, b) gets each piece as code point indices.
 template <class F>
-void split_qwen35(const uint32_t* cp, size_t n, const uint8_t* cls, F&& piece) {
+void split_qwen35(const uint32_t* cp, size_t n, const uint8_t* cls, F&& piece, bool num3 = false) {
   size_t i = 0;
   while (i < n) {
     const uint32_t c = cp[i];
@@ -396,7 +396,15 @@ void split_qwen35(const uint32_t* cp, size_t n, const uint8_t* cls, F&& piece) {
         e = j;
       }
     }
-    if (!e && k == kNum) e = i + 1;  // C
+    if (!e && k == kNum) {  // C: \p{N} (Qwen35) or \p{N}{1,3} (Llama3/LlamaBpe)
+      if (num3) {
+        size_t j = i + 1;
+        while (j < n && (j - i) < 3 && cls[cp[j]] == kNum) ++j;
+        e = j;
+      } else {
+        e = i + 1;
+      }
+    }
     if (!e) {                        // D: the optional lead is U+0020 only
       size_t j = i;
       if (c == ' ' && i + 1 < n && cls[cp[i + 1]] == kOther) j = i + 1;
@@ -416,6 +424,64 @@ void split_qwen35(const uint32_t* cp, size_t n, const uint8_t* cls, F&& piece) {
         e = j - 1;  // F: the run but its last character, which goes with the text after it
       else
         e = j;  // F at the end of the text, or G
+    }
+    piece(i, e);
+    i = e;
+  }
+}
+
+// OpenAI GPT-2 original pre-tokenizer over code points cp[0, n):
+//   's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
+template <class F>
+void split_gpt2(const uint32_t* cp, size_t n, const uint8_t* cls, F&& piece) {
+  auto is_gpt2_other = [](uint8_t k) -> bool { return k != kSpace && !is_letter(k) && k != kNum; };
+  size_t i = 0;
+  while (i < n) {
+    const uint32_t c = cp[i];
+    size_t e = 0;
+    // Alt 1: lowercase ASCII contractions ('s|'t|'re|'ve|'m|'ll|'d)
+    if (c == '\'' && i + 1 < n) {
+      const uint32_t c1 = cp[i + 1];
+      if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
+        e = i + 2;
+      } else if (i + 2 < n) {
+        const uint32_t c2 = cp[i + 2];
+        if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) e = i + 3;
+      }
+    }
+    // Alt 2:  ?\p{L}+
+    if (!e) {
+      size_t j = i;
+      if (c == ' ' && i + 1 < n && is_letter(cls[cp[i + 1]])) j = i + 1;
+      if (is_letter(cls[cp[j]])) {
+        for (++j; j < n && is_letter(cls[cp[j]]);) ++j;
+        e = j;
+      }
+    }
+    // Alt 3:  ?\p{N}+ (unbounded consecutive digits)
+    if (!e) {
+      size_t j = i;
+      if (c == ' ' && i + 1 < n && cls[cp[i + 1]] == kNum) j = i + 1;
+      if (cls[cp[j]] == kNum) {
+        for (++j; j < n && cls[cp[j]] == kNum;) ++j;
+        e = j;
+      }
+    }
+    // Alt 4:  ?[^\s\p{L}\p{N}]+
+    if (!e) {
+      size_t j = i;
+      if (c == ' ' && i + 1 < n && is_gpt2_other(cls[cp[i + 1]])) j = i + 1;
+      if (is_gpt2_other(cls[cp[j]])) {
+        for (++j; j < n && is_gpt2_other(cls[cp[j]]);) ++j;
+        e = j;
+      }
+    }
+    // Alt 5/6: \s+(?!\S)|\s+
+    if (!e) {
+      size_t j = i;
+      while (j < n && cls[cp[j]] == kSpace) ++j;
+      if (j - i >= 2 && j < n) e = j - 1;
+      else e = j;
     }
     piece(i, e);
     i = e;
@@ -649,7 +715,13 @@ void split_text(std::string_view text, const uint8_t* cls, PreKind pre, Scratch&
   auto emit = [&](size_t a, size_t b) { piece(s.off[a], s.off[b]); };
   switch (pre) {
     case PreKind::Qwen35:
-      split_qwen35(s.cp.data(), s.cp.size(), cls, emit);
+      split_qwen35(s.cp.data(), s.cp.size(), cls, emit, /*num3=*/false);
+      break;
+    case PreKind::LlamaBpe:
+      split_qwen35(s.cp.data(), s.cp.size(), cls, emit, /*num3=*/true);
+      break;
+    case PreKind::Gpt2:
+      split_gpt2(s.cp.data(), s.cp.size(), cls, emit);
       break;
     case PreKind::Tekken:
       split_tekken(s.cp.data(), s.cp.size(), cls, false, emit);
@@ -1055,16 +1127,21 @@ Tokenizer::Tokenizer(VocabData v) : impl_(std::make_unique<Impl>()) {
     m.is_spm = true;
     m.pre = PreKind::Gemma4Spm;
   } else if (d.model == "gpt2") {
-    if (d.pre == "qwen35" || d.pre == "qwen4" || d.pre == "qwen2" || d.pre == "default" || d.pre.empty()) {
+    if (d.pre == "qwen35" || d.pre == "qwen4" || d.pre == "qwen3" || d.pre == "qwen2" ||
+        d.pre == "deepseek-r1-qwen" || d.pre == "default" || d.pre.empty()) {
       m.pre = PreKind::Qwen35;
+    } else if (d.pre == "llama-bpe" || d.pre == "llama3" || d.pre == "smaug-bpe") {
+      m.pre = PreKind::LlamaBpe;
+    } else if (d.pre == "gpt-2") {
+      m.pre = PreKind::Gpt2;
     } else if (d.pre == "tekken") {
       m.pre = PreKind::Tekken;
     } else if (d.pre == "tekken-num3") {
       m.pre = PreKind::TekkenNum3;
-    } else if (d.pre == "hy_v4" || d.pre == "hy4" || d.pre == "hy_v4_flash") {
+    } else if (d.pre == "hy_v4" || d.pre == "hy4" || d.pre == "hy_v4_flash" || d.pre == "deepseek-v3") {
       m.pre = PreKind::HyV4;
     } else {
-      fail("tokenizer: pre-tokenizer '{}' is not implemented (qwen35/qwen4/qwen2/default/tekken/tekken-num3/gemma4/hy_v4 only)", d.pre);
+      fail("tokenizer: pre-tokenizer '{}' is not implemented (qwen35/qwen4/qwen3/qwen2/deepseek-r1-qwen/llama-bpe/llama3/smaug-bpe/gpt-2/deepseek-v3/default/tekken/tekken-num3/gemma4/hy_v4 only)", d.pre);
     }
   } else {
     fail("tokenizer: model '{}' is not supported (gpt2/llama/gemma4 only)", d.model);
@@ -1094,8 +1171,12 @@ Tokenizer::Tokenizer(VocabData v) : impl_(std::make_unique<Impl>()) {
       }
     }
   } else {
-    for (size_t i = 0; i < n; ++i)
-      if (!m.ids.emplace(d.tokens[i], static_cast<int32_t>(i)).second) fail("tokenizer: duplicate token {} '{}'", i, d.tokens[i]);
+    for (size_t i = 0; i < n; ++i) {
+      if (d.tokens[i].empty()) continue;
+      if (!m.ids.emplace(d.tokens[i], static_cast<int32_t>(i)).second) {
+        fail("tokenizer: duplicate token {} '{}'", i, d.tokens[i]);
+      }
+    }
 
     const auto alphabet = byte_alphabet();
     for (uint32_t b = 0; b < 256; ++b) {
@@ -1115,19 +1196,16 @@ Tokenizer::Tokenizer(VocabData v) : impl_(std::make_unique<Impl>()) {
     const std::string_view line = d.merges[r];
     const size_t sp = line.find(' ');
     if (sp == std::string_view::npos || line.find(' ', sp + 1) != std::string_view::npos) {
-      if (m.is_spm) continue;
-      fail("tokenizer: merge {} is not a pair: '{}'", r, d.merges[r]);
+      continue;
     }
     const int32_t l = m.find(line.substr(0, sp)), rt = m.find(line.substr(sp + 1));
     if (l < 0 || rt < 0) {
-      if (m.is_spm) continue;
-      fail("tokenizer: merge {} names a token outside the vocabulary: '{}'", r, d.merges[r]);
+      continue;
     }
     joined.assign(line.substr(0, sp)).append(line.substr(sp + 1));
     const int32_t id = m.find(joined);
     if (id < 0) {
-      if (m.is_spm) continue;
-      fail("tokenizer: merge {} makes a token outside the vocabulary: '{}'", r, d.merges[r]);
+      continue;
     }
     m.merges.set(l, rt, {static_cast<int32_t>(r), id});
     ++loaded_merges;
@@ -1780,13 +1858,16 @@ VocabData load_vocab_hf_tokenizer_json_impl(const fs::path& tok_json_path, const
   v.tokens.resize(max_id);
   v.scores.assign(max_id, 0.0f);
   v.types.assign(max_id, kTokNormal);
+  std::vector<uint8_t> assigned(max_id, 0u);
   if (vocab_is_obj) {
     for (auto it = model["vocab"].begin(); it != model["vocab"].end(); ++it) {
       const int64_t id = it.value().get<int64_t>();
       if (id >= 0 && static_cast<size_t>(id) < max_id) {
-        v.tokens[static_cast<size_t>(id)] = it.key();
+        const size_t idx = static_cast<size_t>(id);
+        v.tokens[idx] = it.key();
+        assigned[idx] = 1u;
         if (v.model != "gpt2" && parse_hex_byte_token(it.key()) >= 0) {
-          v.types[static_cast<size_t>(id)] = kTokByte;
+          v.types[idx] = kTokByte;
         }
       }
     }
@@ -1796,6 +1877,7 @@ VocabData load_vocab_hf_tokenizer_json_impl(const fs::path& tok_json_path, const
       if (arr[i].is_array() && arr[i].size() >= 2) {
         v.tokens[i] = arr[i][0].get<std::string>();
         v.scores[i] = arr[i][1].get<float>();
+        assigned[i] = 1u;
         if (v.model != "gpt2" && parse_hex_byte_token(v.tokens[i]) >= 0) {
           v.types[i] = kTokByte;
         }
@@ -1809,10 +1891,12 @@ VocabData load_vocab_hf_tokenizer_json_impl(const fs::path& tok_json_path, const
       const int64_t id = at["id"].get<int64_t>();
       if (id < 0 || static_cast<size_t>(id) >= max_id) continue;
       const std::string content = at["content"].get<std::string>();
-      v.tokens[static_cast<size_t>(id)] = content;
+      const size_t idx = static_cast<size_t>(id);
+      v.tokens[idx] = content;
+      assigned[idx] = 1u;
       const bool sp = at.value("special", false);
       const bool is_unused = (content.rfind("<unused", 0) == 0);
-      v.types[static_cast<size_t>(id)] = is_unused ? kTokUnused : (sp ? kTokControl : kTokUserDefined);
+      v.types[idx] = is_unused ? kTokUnused : (sp ? kTokControl : kTokUserDefined);
       if (content == "<bos>" && v.bos < 0) v.bos = static_cast<int32_t>(id);
       else if ((content == "<eos>" || content == "<turn|>") && v.eos < 0) v.eos = static_cast<int32_t>(id);
       else if (content == "<pad>" && v.pad < 0) v.pad = static_cast<int32_t>(id);
@@ -1825,6 +1909,12 @@ VocabData load_vocab_hf_tokenizer_json_impl(const fs::path& tok_json_path, const
       } else if (content == "<\xEF\xBD\x9C" "hy_pad:opensource\xEF\xBD\x9C>" && v.pad < 0) {
         v.pad = static_cast<int32_t>(id);
       }
+    }
+  }
+  for (size_t i = 0; i < max_id; ++i) {
+    if (!assigned[i]) {
+      v.tokens[i] = "<SPECIAL_" + std::to_string(i) + ">";
+      v.types[i] = kTokUnused;
     }
   }
 

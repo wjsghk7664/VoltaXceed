@@ -420,12 +420,14 @@
       return;
     }
 #endif
-    if (hc3_sc[0].groups && E->pick("hc3_expert", kAnyFormat, rb) &&
+    const bool vtq_verify_block = quant::vtq::is_vtq(static_cast<int>(w.t_gu)) &&
+                                  E->cfg.card.cc_major == 7 && E->cfg.card.cc_minor == 0 && E->cfg.sel.verify;
+    if (!vtq_verify_block && hc3_sc[0].groups && E->pick("hc3_expert", kAnyFormat, rb) &&
         (nl3 || E->need("expert_gate_up", static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.t_gu))), rb)->impl == "dense2") &&
         kern::hc3::serves(static_cast<int>(w.t_gu), de, C, layer)) {
       const auto* dn_e = E->need("expert_down", w.t_down, rb);
       const bool all_vram = (s3 && s3->all_vram_static()) || (E && E->n_ram == 0);
-      if (!w.fitq_sp_dn && dense::expert_down2_supported(static_cast<int>(w.t_down), de, w.down_row) && dn_e->impl == "dense2") {
+      if (!w.fitq_sp_gu && !w.fitq_sp_dn && dense::expert_down2_supported(static_cast<int>(w.t_down), de, w.down_row) && dn_e->impl == "dense2") {
         E->hc3_active = true;
         if (E->cfg.sel.mode != kern::Mode::Exact) E->record_lossy("hc3-int8");
         const bool allow_fused_gu_swiglu =
@@ -438,7 +440,8 @@
         ck();
         return;
       }
-      if (gpu::Engine::Impl::launch_hc3_gu_to_hbuf(static_cast<int>(w.t_gu), d_hdr, cp, w.slab_gu, w.down_row, mixed, de, hbuf, C,
+      if (!w.fitq_sp_gu &&
+          gpu::Engine::Impl::launch_hc3_gu_to_hbuf(static_cast<int>(w.t_gu), d_hdr, cp, w.slab_gu, w.down_row, mixed, de, hbuf, C,
                                                    hc3_sc[cells ? 1 : 0], st, layer, all_vram)) {
         E->hc3_active = true;
         if (E->cfg.sel.mode != kern::Mode::Exact) E->record_lossy("hc3-int8");
@@ -547,7 +550,7 @@
     s2_hc_prenormed = false;
     if (s2_hc_q8s_will_run(h)) {
       h6_offer = nullptr;
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_HAS_SM80_PLUS)
       const bool all_vram = (s3 && s3->all_vram_static()) || (E && E->n_ram == 0);
       const bool r5_coop = all_vram && E && !E->tp_dense_active &&
                            E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance &&
@@ -1065,8 +1068,9 @@
         kern::hc3::launch_fused_route_prep_ep4(
             R, d_hdr, rlog, shl, l, E->d_vram_ptr, E->tp_ep_lo, ep_n,
             chosen, wts, sg, cell_ptr, E->stats, hc3_sc[0], mixed, D, st,
-            kern::hc3::needs_r128_act(static_cast<int>(w.t_gu)),
-            inline_shg ? w.shg.d : nullptr, inline_shg ? static_cast<int>(w.shg.type) : T_F32, rp_gum == 2);
+            kern::hc3::fused_rp_uses_r128_act(static_cast<int>(w.t_gu)),
+            inline_shg ? w.shg.d : nullptr, inline_shg ? static_cast<int>(w.shg.type) : T_F32,
+            kern::hc3::fused_rp_uses_two_limb_or_vtq(static_cast<int>(w.t_gu), rp_gum));
         ck();
         fused_rp = true;
       } else if (E->cfg.sel.mode != kern::Mode::Exact) {
@@ -1349,7 +1353,8 @@
       kern::hc3::launch_fused_route_prep(
           R, d_hdr, rlog, shl, l, svp, 0, D.n_expert,
           chosen, wts, sg, cell_ptr, E->stats, hc3_sc[0], mixed, D, st,
-          kern::hc3::needs_r128_act(static_cast<int>(w.t_gu)), true, rp_gum == 2,
+          kern::hc3::fused_rp_uses_r128_act(static_cast<int>(w.t_gu)), true,
+          kern::hc3::fused_rp_uses_two_limb_or_vtq(static_cast<int>(w.t_gu), rp_gum),
           fuse_shg ? w.shg.d : nullptr, fuse_shg ? static_cast<int>(w.shg.type) : T_F32);
       ck();
       fused_rp = true;
@@ -1383,7 +1388,7 @@
   }
 
   const gpu::HcW* s2_ss4_combine_target(int l, int R) const {
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_HAS_SM80_PLUS)
     if (!E || l < 0 || E->tp_dense_active || !E->hc_ss4_fuse_on() || R < 1 || R > 16 || D.HC != 4 ||
         (D.H != 2048 && D.H != 2560) || D.n_used > 16 || sc.diag_s1 != 0 ||
         E->cfg.sel.mode == kern::Mode::Exact || E->cfg.sel.require_batch_invariance ||
@@ -1403,7 +1408,7 @@
   }
 
   void s2_combine_or_ss4(int l, int R) {
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_HAS_SM80_PLUS)
     if (const gpu::HcW* nh = s2_ss4_combine_target(l, R)) {
       dense::p15::launch_moe_combine_ss4(
           d_hdr, R, D.H, dbuf, wts, sg, ds, inj, D.n_used, hyper, nh->norm, normed, st);
@@ -1420,7 +1425,7 @@
   void shared_gate_up(const gpu::LayerW& w, int R) {
     const int fs = w.gate_sh.nrows;
     if (fs > 640 * 4) fail("spec: shared expert width {} exceeds the buffer", fs);
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_HAS_SM80_PLUS)
     if (R >= 1 && R <= 16 && E && w.gate_sh.lora_slot < 0 && w.up_sh.lora_slot < 0 &&
         !w.gate_sh.dense_q8s && !w.up_sh.dense_q8s &&
         E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance &&

@@ -1,5 +1,11 @@
 #include "ds41/vxds_format.h"
 #include "ds41/ds41_config.h"
+#if defined(VX_DS41_HOST_ONLY)
+#ifndef VX_DS41_VISION_GRID_ONLY
+#define VX_DS41_VISION_GRID_ONLY 1
+#endif
+#include "ds41/ds41_engine.h"
+#endif
 #include "ds41/ds41_sidecar_select.h"
 #include "fitq/fitq2_file.h"
 #include "platform/platform.h"
@@ -2374,5 +2380,13 @@ std::filesystem::path find_bundled_asset(const std::filesystem::path& model_dir,
                                          const char* filename) {
   return find_bundled_asset_impl(model_dir, env_name, filename);
 }
+
+#if defined(VX_DS41_HOST_ONLY)
+Ds41GpuKvSlab::~Ds41GpuKvSlab() {
+  ptr = nullptr;
+  cap_bytes = 0;
+  used_bytes = 0;
+}
+#endif
 
 }  // namespace vx::ds41

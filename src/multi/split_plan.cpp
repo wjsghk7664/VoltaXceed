@@ -1142,6 +1142,7 @@ void configure_startup_budget(PlanIn& in, const gguf::ModelFiles& mf, const mode
       cfg.ple_cache_gb = parse_double_strict(ple_raw, "--ple-cache-gb");
     }
     cfg.ple_direct = get("ple-direct", cfg.ple_direct ? "1" : "0") != "0";
+    if (options.count("ple-lock")) cfg.ple_lock = get("ple-lock", "1") != "0";
     if (options.count("mode")) {
       const kern::ModePreset mp = kern::parse_mode_preset(get("mode", "default"), "--mode");
       cfg.sel.mode = mp.mode;
@@ -1151,8 +1152,18 @@ void configure_startup_budget(PlanIn& in, const gguf::ModelFiles& mf, const mode
     if (options.count("opt-in")) cfg.sel.opt_in = kern::split_selection_csv(get("opt-in", ""), "--opt-in");
     const std::string dis = get("disable", "");
     if (options.count("disable") && dis != "none") cfg.sel.disable = kern::split_selection_csv(dis, "--disable");
-    if (const auto it = options.find("track-opt"); it != options.end() && it->second.starts_with("s3:"))
-      cfg.track_opts["s3"] = it->second.substr(3);
+    if (const auto it = options.find("track-opt"); it != options.end()) {
+      for (const auto& seg : split_str(it->second, '|')) {
+        if (seg.starts_with("s3:")) {
+          const std::string rhs = seg.substr(3);
+          if (!rhs.empty()) {
+            std::string& dst = cfg.track_opts["s3"];
+            if (!dst.empty()) dst.push_back(';');
+            dst += rhs;
+          }
+        }
+      }
+    }
     if (options.count("track-off")) cfg.tracks_off = split_str(get("track-off", ""), ',');
   }
   kern::validate_selection_options(cfg.sel);

@@ -672,8 +672,12 @@ int main(int argc, char** argv) {
       vx::kern::Selection sel_def;
       sel_def.mode = vx::kern::Mode::Default;
       sel_def.require_batch_invariance = false;
-      check(reg.find("s3_q2_live_r7", vx::kern::kAnyFormat, 1, v100, sel_def) != nullptr,
-            "s3_q2_live_r7 must be Lossy::DefaultOn in Mode::Default (!reproducible)");
+      check(reg.find("s3_q2_live_r7", vx::kern::kAnyFormat, 1, v100, sel_def) == nullptr,
+            "s3_q2_live_r7 must be Lossy::OptIn (off in plain Mode::Default)");
+      vx::kern::Selection sel_fast;
+      vx::kern::apply_mode_preset(sel_fast, vx::kern::parse_mode_preset("fast"));
+      check(reg.find("s3_q2_live_r7", vx::kern::kAnyFormat, 1, v100, sel_fast) != nullptr,
+            "s3_q2_live_r7 must be active under --mode fast");
       check(reg.find("pf_gemm_hi", 12 /* Q4_K */, 64, v100, sel_def) == nullptr,
             "pf_gemm_hi must be off by default when VX_PF_HI_DEFAULT is unset");
       check(reg.find("pf_moe_far", vx::kern::kAnyFormat, 64, v100, sel_def) == nullptr,
@@ -685,13 +689,15 @@ int main(int argc, char** argv) {
       check(reg.find("s3_tail_depth", vx::kern::kAnyFormat, 1, v100, sel_def) == nullptr,
             "s3_tail_depth must require explicit opt_in");
 
-      sel_def.opt_in = {"pf_hi", "pf_far", "q2-skip-r7", "q2-live-r8", "tail-depth"};
+      sel_def.opt_in = {"pf_hi", "pf_far", "q2-skip-r7", "q2-live-r7", "q2-live-r8", "tail-depth"};
       check(reg.find("pf_gemm_hi", 12 /* Q4_K */, 64, v100, sel_def) != nullptr,
             "pf_gemm_hi selected when opted in");
       check(reg.find("pf_moe_far", vx::kern::kAnyFormat, 64, v100, sel_def) != nullptr,
             "pf_moe_far selected when opted in");
       check(reg.find("s3_q2_skip_r7", vx::kern::kAnyFormat, 1, v100, sel_def) != nullptr,
             "s3_q2_skip_r7 selected when opted in");
+      check(reg.find("s3_q2_live_r7", vx::kern::kAnyFormat, 1, v100, sel_def) != nullptr,
+            "s3_q2_live_r7 selected when opted in");
       check(reg.find("s3_q2_live_r8", vx::kern::kAnyFormat, 1, v100, sel_def) != nullptr,
             "s3_q2_live_r8 selected when opted in");
       check(reg.find("s3_tail_depth", vx::kern::kAnyFormat, 1, v100, sel_def) != nullptr,
@@ -951,16 +957,27 @@ int main(int argc, char** argv) {
         sel_ex.mode = vx::kern::Mode::Exact;
         const auto* e_act_def = reg.find("moe_cpu_act", vx::kern::kAnyFormat, 1, v100, sel_d);
         const auto* e_act_ex = reg.find("moe_cpu_act", vx::kern::kAnyFormat, 1, v100, sel_ex);
-        vx::kern::Selection sel_dis_act = sel_d;
+        vx::kern::Selection sel_opt_act = sel_d;
+        sel_opt_act.opt_in = {"cpu-act-q8"};
+        const auto* e_act_opt = reg.find("moe_cpu_act", vx::kern::kAnyFormat, 1, v100, sel_opt_act);
+        vx::kern::Selection sel_fast_act;
+        vx::kern::apply_mode_preset(sel_fast_act, vx::kern::parse_mode_preset("fast"));
+        const auto* e_act_fast = reg.find("moe_cpu_act", vx::kern::kAnyFormat, 1, v100, sel_fast_act);
+        vx::kern::Selection sel_dis_act;
         sel_dis_act.disable = {"cpu-act-q8"};
+        vx::kern::apply_mode_preset(sel_dis_act, vx::kern::parse_mode_preset("fast"));
         const auto* e_act_dis = reg.find("moe_cpu_act", vx::kern::kAnyFormat, 1, v100, sel_dis_act);
-        check(e_act_def && e_act_def->impl == "cpu-act-q8" &&
+        check(e_act_def && e_act_def->impl == "fp32" &&
               e_act_ex && e_act_ex->impl == "fp32" &&
+              e_act_opt && e_act_opt->impl == "cpu-act-q8" &&
+              e_act_fast && e_act_fast->impl == "cpu-act-q8" &&
               (!e_act_dis || e_act_dis->impl == "fp32"),
-              "moe_cpu_act must default to cpu-act-q8 in Default mode, fp32 in Exact mode, and honor --disable cpu-act-q8");
-        check(reg.find("s3_tail_depth_r6", vx::kern::kAnyFormat, 1, v100, sel_d) != nullptr &&
-              reg.find("s3_tail_depth_r6", vx::kern::kAnyFormat, 1, v100, sel_ex) == nullptr,
-              "s3_tail_depth_r6 must be DefaultOn in Default mode and excluded in Exact mode");
+              "moe_cpu_act must default to fp32 in plain Default/Exact mode, activate cpu-act-q8 with --mode fast or --opt-in cpu-act-q8, and honor --disable cpu-act-q8");
+        check(reg.find("s3_tail_depth_r6", vx::kern::kAnyFormat, 1, v100, sel_d) == nullptr &&
+              reg.find("s3_tail_depth_r6", vx::kern::kAnyFormat, 1, v100, sel_ex) == nullptr &&
+              reg.find("s3_tail_skip", vx::kern::kAnyFormat, 1, v100, sel_d) == nullptr &&
+              reg.find("s3_tail_skip", vx::kern::kAnyFormat, 1, v100, sel_ex) == nullptr,
+              "s3_tail_depth_r6 and s3_tail_skip must be OptIn (off in Default without opt-in and excluded in Exact)");
         check(reg.find("s3_layer_topk", vx::kern::kAnyFormat, 1, v100, sel_d) == nullptr &&
               reg.find("s3_tail_depth", vx::kern::kAnyFormat, 1, v100, sel_d) == nullptr &&
               reg.find("s3_tail_vram", vx::kern::kAnyFormat, 1, v100, sel_d) == nullptr &&
@@ -970,9 +987,11 @@ int main(int argc, char** argv) {
               reg.find("s3_tail_skip_aggr", vx::kern::kAnyFormat, 1, v100, sel_d) == nullptr,
               "lossy OptIn entries must remain off unless opted in");
         vx::kern::Selection sel_opt_tv = sel_d;
-        sel_opt_tv.opt_in = {"tail-vram", "tail-depth", "q2-live-spec", "late-join", "tail-defer", "tail-skip-aggr"};
+        sel_opt_tv.opt_in = {"tail-vram", "tail-depth", "tail-depth-r6", "tail-skip-r7", "q2-live-spec", "late-join", "tail-defer", "tail-skip-aggr"};
         check(reg.find("s3_tail_vram", vx::kern::kAnyFormat, 1, v100, sel_opt_tv) != nullptr &&
               reg.find("s3_tail_depth", vx::kern::kAnyFormat, 1, v100, sel_opt_tv) != nullptr &&
+              reg.find("s3_tail_depth_r6", vx::kern::kAnyFormat, 1, v100, sel_opt_tv) != nullptr &&
+              reg.find("s3_tail_skip", vx::kern::kAnyFormat, 1, v100, sel_opt_tv) != nullptr &&
               reg.find("s3_q2_live_spec", vx::kern::kAnyFormat, 1, v100, sel_opt_tv) != nullptr &&
               reg.find("s3_late_join", vx::kern::kAnyFormat, 1, v100, sel_opt_tv) != nullptr &&
               reg.find("s3_tail_defer", vx::kern::kAnyFormat, 1, v100, sel_opt_tv) != nullptr &&
@@ -6851,8 +6870,18 @@ int main(int argc, char** argv) {
       const auto pol_fitq_only = vx::offload::resolve_cpu_act_q8(
           /*has_explicit=*/false, /*explicit_is_q8=*/false, /*reg_act_q8=*/true,
           /*e2=*/false, /*fitq=*/true, /*fv=*/0.5, /*auto_reg=*/false, /*opt_in=*/false);
-      check(!pol_fitq_only.e2 && pol_fitq_only.fitq,
-            "PASS 55.5: Default non-reproducible FITQ-only offload must enable FITQ INT8 without enabling E2");
+      check(!pol_fitq_only.e2 && !pol_fitq_only.fitq,
+            "PASS 55.5: FITQ-only offload with auto_reg=false and opt_in=false must keep FITQ INT8 off");
+      const auto pol_fitq_auto = vx::offload::resolve_cpu_act_q8(
+          /*has_explicit=*/false, /*explicit_is_q8=*/false, /*reg_act_q8=*/true,
+          /*e2=*/false, /*fitq=*/true, /*fv=*/0.5, /*auto_reg=*/true, /*opt_in=*/false);
+      check(!pol_fitq_auto.e2 && pol_fitq_auto.fitq,
+            "PASS 55.5: FITQ-only offload with auto_reg=true must enable FITQ INT8 without enabling E2");
+      const auto pol_fitq_optin = vx::offload::resolve_cpu_act_q8(
+          /*has_explicit=*/false, /*explicit_is_q8=*/false, /*reg_act_q8=*/true,
+          /*e2=*/false, /*fitq=*/true, /*fv=*/0.5, /*auto_reg=*/false, /*opt_in=*/true);
+      check(!pol_fitq_optin.e2 && pol_fitq_optin.fitq,
+            "PASS 55.5: FITQ-only offload with opt_in=true must enable FITQ INT8 without enabling E2");
       const auto pol_fitq_exp = vx::offload::resolve_cpu_act_q8(
           /*has_explicit=*/true, /*explicit_is_q8=*/true, /*reg_act_q8=*/true,
           /*e2=*/false, /*fitq=*/true, /*fv=*/1.0, /*auto_reg=*/false, /*opt_in=*/false);
@@ -6861,8 +6890,13 @@ int main(int argc, char** argv) {
       const auto pol_mixed = vx::offload::resolve_cpu_act_q8(
           /*has_explicit=*/false, /*explicit_is_q8=*/false, /*reg_act_q8=*/true,
           /*e2=*/true, /*fitq=*/true, /*fv=*/0.5, /*auto_reg=*/false, /*opt_in=*/false);
-      check(!pol_mixed.e2 && pol_mixed.fitq,
-            "PASS 55.5: mixed FITQ+E2 model with auto_regime=false must NOT bypass E2 INT8 gate");
+      check(!pol_mixed.e2 && !pol_mixed.fitq,
+            "PASS 55.5: mixed FITQ+E2 model with auto_regime=false and opt_in=false must keep both E2 and FITQ INT8 off");
+      const auto pol_mixed_optin = vx::offload::resolve_cpu_act_q8(
+          /*has_explicit=*/false, /*explicit_is_q8=*/false, /*reg_act_q8=*/true,
+          /*e2=*/true, /*fitq=*/true, /*fv=*/0.5, /*auto_reg=*/false, /*opt_in=*/true);
+      check(pol_mixed_optin.e2 && pol_mixed_optin.fitq,
+            "PASS 55.5: mixed FITQ+E2 model with opt_in=true must enable both E2 and FITQ INT8");
       const auto pol_e2_hi = vx::offload::resolve_cpu_act_q8(
           /*has_explicit=*/false, /*explicit_is_q8=*/false, /*reg_act_q8=*/true,
           /*e2=*/true, /*fitq=*/false, /*fv=*/0.98, /*auto_reg=*/true, /*opt_in=*/false);
@@ -6872,8 +6906,8 @@ int main(int argc, char** argv) {
       // 55.6: MoeStage::Impl::load() finalizer keeps FITQ-only INT8 alive and preserves E2/FITQ isolation
       {
         vx::offload::CpuLaneConfig cfg_fitq_only;
-        cfg_fitq_only.act_q8 = pol_fitq_only.e2;
-        cfg_fitq_only.act_q8_fitq = pol_fitq_only.fitq;
+        cfg_fitq_only.act_q8 = pol_fitq_optin.e2;
+        cfg_fitq_only.act_q8_fitq = pol_fitq_optin.fitq;
         vx::offload::finalize_cpu_act_q8(cfg_fitq_only, /*e2_q8_built=*/true, /*simd_ok=*/true,
                                          /*any_e2_offload=*/false, /*any_fitq_offload=*/true);
         check(!cfg_fitq_only.act_q8 && cfg_fitq_only.act_q8_fitq,
@@ -8206,14 +8240,26 @@ int main(int argc, char** argv) {
         const auto sel_def = vx::serve::build_serve_selection({});
         expect_throws([&] { vx::plan::validate_mistral5_cli_opts({{"lora", "adapter.gguf"}}, sel_def); },
                       "PASS 59: validate_mistral5_cli_opts rejects active --lora");
-        expect_throws([&] { vx::plan::validate_mistral5_cli_opts({{"lang-guard", "auto"}}, sel_def); },
-                      "PASS 59: validate_mistral5_cli_opts rejects active --lang-guard");
-        expect_throws([&] { vx::plan::validate_mistral5_cli_opts({{"lang-profile", "en"}}, sel_def); },
-                      "PASS 59: validate_mistral5_cli_opts rejects active --lang-profile");
+        // Issue #82: primary mistral5 (is_vtq_mod=false) degrades --lang-guard auto / --lang-profile gracefully
+        // with a warning, while keeping --lang-guard force / --ban-mask / --ko-en-penalty fail-closed.
+        vx::plan::validate_mistral5_cli_opts({{"lang-guard", "auto"}}, sel_def);
+        vx::plan::validate_mistral5_cli_opts({{"lang-profile", "en"}}, sel_def);
+        expect_throws([&] { vx::plan::validate_mistral5_cli_opts({{"lang-guard", "force"}}, sel_def); },
+                      "PASS 59: validate_mistral5_cli_opts rejects active --lang-guard force");
         expect_throws([&] { vx::plan::validate_mistral5_cli_opts({{"ban-mask", "b.txt"}}, sel_def); },
                       "PASS 59: validate_mistral5_cli_opts rejects active --ban-mask");
         expect_throws([&] { vx::plan::validate_mistral5_cli_opts({{"ko-en-penalty", "force:3.0"}}, sel_def); },
                       "PASS 59: validate_mistral5_cli_opts rejects active --ko-en-penalty force:3.0");
+        // Issue #82: vtq_mod Mistral 5 backend natively supports --lora, --lang-guard, --lang-profile, --ban-mask, --ko-en-penalty.
+        vx::plan::validate_mistral5_cli_opts(
+            {{"lora", "adapter.gguf"}, {"lang-guard", "force"}, {"lang-profile", "en"},
+             {"ban-mask", "b.txt"}, {"ko-en-penalty", "force:3.0"}},
+            sel_def, /*is_vtq_mod=*/true);
+        // Issue #82: Gemma 4 degrades --lang-guard auto / --lang-profile gracefully while rejecting force / ban-mask.
+        vx::plan::validate_gemma4_cli_opts({{"lang-guard", "auto"}}, sel_def);
+        vx::plan::validate_gemma4_cli_opts({{"lang-profile", "en"}}, sel_def);
+        expect_throws([&] { vx::plan::validate_gemma4_cli_opts({{"lang-guard", "force"}}, sel_def); },
+                      "PASS 59: validate_gemma4_cli_opts rejects active --lang-guard force");
         expect_throws([&] { vx::plan::validate_mistral5_cli_opts({{"kv", "i8"}}, sel_def); },
                       "PASS 59: validate_mistral5_cli_opts rejects --kv i8 without --opt-in kv_int8");
         const auto sel_i8 = vx::serve::build_serve_selection({{"opt-in", "kv_int8"}});
@@ -8384,13 +8430,15 @@ int main(int argc, char** argv) {
         expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"draft", "bogus"}}, 4, 8192, 3, nullptr, false); },
                       "PASS 59: mistral5 --draft bogus is rejected");
 
-        // Unsupported LoRA & language-guard options must fail fast (while off/0/none/false remain allowed)
+        // Unsupported LoRA & hard language-guard options must fail fast; Issue #82 gracefully degrades
+        // --lang-guard auto / --lang-profile on primary mistral5 with a warning, while off/0/none/false remain allowed.
         expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"lora", "adapter.gguf"}}, 4, 8192, 3, nullptr, false); },
                       "PASS 59: mistral5 rejects active --lora");
         expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"lang-guard", "force-en"}}, 4, 8192, 3, nullptr, false); },
-                      "PASS 59: mistral5 rejects active --lang-guard");
-        expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"lang-profile", "en"}}, 4, 8192, 3, nullptr, false); },
-                      "PASS 59: mistral5 rejects active --lang-profile");
+                      "PASS 59: mistral5 rejects active --lang-guard force");
+        const auto c_lg_auto = vx::mistral5::parse_mistral5_config(
+            {{"lang-guard", "auto"}, {"lang-profile", "en"}}, 4, 8192, 3, nullptr, false);
+        check(c_lg_auto.max_requests == 4, "PASS 59: mistral5 gracefully degrades --lang-guard auto and --lang-profile");
         expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"ban-mask", "b.txt"}}, 4, 8192, 3, nullptr, false); },
                       "PASS 59: mistral5 rejects active --ban-mask");
         expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"ko-en-penalty", "on"}}, 4, 8192, 3, nullptr, false); },
@@ -8824,7 +8872,10 @@ int main(int argc, char** argv) {
         const auto c_mm = vx::gemma4::parse_gemma4_config({{"mmproj", "mm.gguf"}, {"kv-ram", "1"}}, 1, 8192, 15, nullptr, false);
         check(c_mm.kv_ram, "PASS 61: gemma4 accepts --mmproj and --kv-ram");
         expect_g4_reject({{"lora", "l.gguf"}}, "PASS 61: gemma4 rejects --lora");
-        expect_g4_reject({{"lang-guard", "auto"}}, "PASS 61: gemma4 rejects --lang-guard");
+        const auto c_g4_lg = vx::gemma4::parse_gemma4_config(
+            {{"lang-guard", "auto"}, {"lang-profile", "en"}}, 1, 8192, 15, nullptr, false);
+        check(c_g4_lg.max_requests == 1, "PASS 61: gemma4 gracefully degrades --lang-guard auto and --lang-profile");
+        expect_g4_reject({{"lang-guard", "force"}}, "PASS 61: gemma4 rejects --lang-guard force");
         expect_g4_reject({{"ko-en-penalty", "on"}}, "PASS 61: gemma4 rejects --ko-en-penalty");
       }
 #endif
@@ -9598,10 +9649,19 @@ int main(int argc, char** argv) {
 #if defined(VX_HAVE_CUDA)
     {
       int ndev = 0;
-      if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev > 0) {
+      const cudaError_t derr = cudaGetDeviceCount(&ndev);
+      if (derr == cudaSuccess && ndev > 0) {
         vx::gpu::selftest_engine_repairs(0);
         std::puts("PASS 32 GPU engine open_request rollback, 2-phase CoW KV rollback, and MultiEngine recovery verified");
       } else {
+        (void)cudaGetLastError();
+        const char* req_gpu = std::getenv("VX_REQUIRE_GPU");
+        if (req_gpu != nullptr && req_gpu[0] != '\0' && std::atoi(req_gpu) != 0) {
+          std::fprintf(stderr,
+                       "FAIL: PASS 32 GPU engine repair selftest requires a CUDA device (VX_REQUIRE_GPU=1, err=%d, ndev=%d)\n",
+                       static_cast<int>(derr), ndev);
+          return 1;
+        }
         std::puts("PASS 32 GPU engine repair selftest skipped (no CUDA device visible)");
       }
     }

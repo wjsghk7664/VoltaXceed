@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -62,6 +63,32 @@ bool has_opt(const Opt& o, const std::string& k) { return o.count(k) > 0; }
 bool flag_on(const Opt& o, const std::string& k) {
   const auto it = o.find(k);
   return it != o.end() && it->second != "0";
+}
+
+bool is_auto_kw(std::string_view raw) {
+  std::string s(cli::trim_ascii(raw));
+  for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  return s == "auto";
+}
+
+int choose_gemma4_auto_ctx(uint64_t avail_vram_b, uint64_t phys_vram_b, size_t n_devs, int slots, int ctx_train) {
+  const uint64_t eff = (avail_vram_b > 0) ? avail_vram_b : phys_vram_b;
+  int cap = 8192;
+  if (eff == 0) {
+    cap = 8192;
+  } else if (eff < 7'000'000'000ULL) {
+    cap = 4096;
+  } else if (eff < 11'000'000'000ULL) {
+    cap = 8192;
+  } else if (eff < 19'000'000'000ULL) {
+    cap = (slots <= 1) ? 16384 : 8192;
+  } else if (eff < 36'000'000'000ULL) {
+    cap = (slots <= 2 || n_devs >= 2) ? 16384 : 8192;
+  } else {
+    cap = (slots <= 4 || n_devs >= 2) ? 32768 : 16384;
+  }
+  if (ctx_train > 0) cap = std::min(cap, ctx_train);
+  return std::max(512, cap);
 }
 
 std::vector<std::string> split_str(const std::string& s, char c) {
@@ -419,7 +446,15 @@ class Gemma4GpuBackend final : public serve::Backend {
       : mf_(mf), mb_(mb) {
     std::string mode_label = "default";
     const bool pin_slots = has_opt(o, "slots") || has_opt(o, "max-requests") || has_opt(o, "requests");
-    const bool pin_ctx = has_opt(o, "ctx") || has_opt(o, "max-context");
+    const bool has_num_ctx =
+        (has_opt(o, "ctx") && !is_auto_kw(get_opt(o, "ctx"))) ||
+        (has_opt(o, "max-context") && !is_auto_kw(get_opt(o, "max-context")));
+    const bool ctx_is_auto =
+        !has_num_ctx &&
+        (flag_on(o, "ctx-auto") ||
+         (has_opt(o, "ctx") && is_auto_kw(get_opt(o, "ctx"))) ||
+         (has_opt(o, "max-context") && is_auto_kw(get_opt(o, "max-context"))));
+    const bool pin_ctx = has_num_ctx;
 
     // Consumer 8-12 GB OOB defaults when slots/ctx are unpinned (16 GB+ stays 4x8192).
     int default_slots = 4;
@@ -427,8 +462,10 @@ class Gemma4GpuBackend final : public serve::Backend {
     uint64_t min_phys_vram = 0;
     uint64_t min_avail_vram = 0;
     int cc_maj = 8, cc_min = 0;
+    size_t n_devs_probed = 1;
     {
       const std::vector<int> devs = parse_device_list(o, true);
+      n_devs_probed = std::max<size_t>(1, devs.size());
       probe::Result pr;
       probe::Options po;
       po.measure_memory = false;
@@ -447,11 +484,28 @@ class Gemma4GpuBackend final : public serve::Backend {
       }
       if (min_phys_vram > 0 && plan::is_small_vram_card(min_phys_vram)) {
         if (!pin_slots) default_slots = plan::recommended_serve_slots(min_phys_vram);
-        if (!pin_ctx) default_ctx = plan::recommended_serve_context(min_phys_vram);
+        if (!pin_ctx && !ctx_is_auto) default_ctx = plan::recommended_serve_context(min_phys_vram);
       }
     }
 
-    cfg_ = parse_gemma4_config(o, default_slots, default_ctx, 15, &mode_label, true);
+    Opt eff_o = o;
+    if (ctx_is_auto) {
+      int eff_slots = default_slots;
+      if (has_opt(o, "max-requests")) eff_slots = cli::parse_strict_int(get_opt(o, "max-requests"), "--max-requests");
+      else if (has_opt(o, "slots")) eff_slots = cli::parse_strict_int(get_opt(o, "slots"), "--slots");
+      else if (has_opt(o, "requests")) eff_slots = cli::parse_strict_int(get_opt(o, "requests"), "--requests");
+      default_ctx = choose_gemma4_auto_ctx(min_avail_vram, min_phys_vram, n_devs_probed, eff_slots, mb.hp.ctx_train);
+      eff_o.erase("ctx-auto");
+      if (has_opt(eff_o, "ctx") && is_auto_kw(get_opt(eff_o, "ctx"))) eff_o.erase("ctx");
+      if (has_opt(eff_o, "max-context") && is_auto_kw(get_opt(eff_o, "max-context"))) eff_o.erase("max-context");
+      notes += std::format("gemma4: --ctx auto selected max_context={} (usable_vram={:.2f} GB/GPU, slots={}, devs={})\n",
+                           default_ctx, static_cast<double>(min_avail_vram) / 1e9, eff_slots, n_devs_probed);
+      std::fprintf(stderr,
+                   "[vx serve gemma4] --ctx auto selected max_context=%d (usable_vram=%.2f GB/GPU, slots=%d, devs=%zu)\n",
+                   default_ctx, static_cast<double>(min_avail_vram) / 1e9, eff_slots, n_devs_probed);
+    }
+
+    cfg_ = parse_gemma4_config(eff_o, default_slots, default_ctx, 15, &mode_label, true);
 
     // Honor dynamic VRAM budget planner KV compression (Int8 / Q4) when --kv / VX_KV_DTYPE is unpinned.
     if (!cfg_.exact_mode && !cfg_.reproducible && min_avail_vram > 0) {
@@ -583,6 +637,7 @@ class Gemma4GpuBackend final : public serve::Backend {
     info_.expert_residency = ei.expert_residency;
     info_.logprobs = true;
     info_.supports_ko_en_penalty = false;
+    info_.supports_lang_guard = false;
     switch (ei.kv_mode) {
       case KvMode::F16: info_.lossy.push_back("kv_fp16"); break;
       case KvMode::K32V16: info_.lossy.push_back("kv_k32"); break;
@@ -631,6 +686,7 @@ class Gemma4GpuBackend final : public serve::Backend {
       info_.vision_device = cfg_.devices.empty() ? 0 : cfg_.devices[0];
     }
     if (!vision_notes.empty()) notes += vision_notes;
+    publish_engine_state_locked();
   }
 
   const serve::BackendInfo& info() const override { return info_; }
@@ -638,14 +694,19 @@ class Gemma4GpuBackend final : public serve::Backend {
 
   bool embed(const std::vector<int32_t>& tokens, std::vector<float>& out) override {
     std::lock_guard<std::mutex> lk(mu_);
-    if (sleeping_ || !eng_) return false;
+    bool st_dirty = false;
+    StatsSyncGuard stats_sync{*this, st_dirty};
+    if (sleeping_.load(std::memory_order_relaxed) || !eng_) return false;
+    st_dirty = true;
     eng_->embed(tokens, out);
+    sync_cached_stats_locked();
+    st_dirty = false;
     return true;
   }
 
   int open() override {
     std::lock_guard<std::mutex> lk(mu_);
-    if (sleeping_ || !eng_) return -1;
+    if (sleeping_.load(std::memory_order_relaxed) || !eng_) return -1;
     const int sl = eng_->open_slot();
     if (sl >= 0 && static_cast<size_t>(sl) < slot_hist_.size()) {
       slot_hist_[static_cast<size_t>(sl)].clear();
@@ -668,11 +729,14 @@ class Gemma4GpuBackend final : public serve::Backend {
 
   void prefill(std::vector<serve::PrefillItem>& items) override {
     std::lock_guard<std::mutex> lk(mu_);
-    if (sleeping_ || !eng_) fail("gemma4: backend is sleeping");
+    bool st_dirty = false;
+    StatsSyncGuard stats_sync{*this, st_dirty};
+    if (sleeping_.load(std::memory_order_relaxed) || !eng_) fail("gemma4: backend is sleeping");
     const double t0 = now_sec();
     for (auto& it : items) {
       if (it.cancel_fn && it.cancel_fn()) continue;
       if (it.tokens.empty()) continue;
+      st_dirty = true;
       eng_->prefill(it.slot, it.tokens, it.want_logits, it.want_logits ? &it.logits : nullptr,
                     nullptr, false, nullptr, 0,
                     it.vision_spans.empty() ? nullptr : &it.vision_spans,
@@ -680,13 +744,18 @@ class Gemma4GpuBackend final : public serve::Backend {
       append_slot_hist(it.slot, it.tokens.data(), it.tokens.size());
       st_.prefill_tokens += it.tokens.size();
     }
+    st_dirty = true;
     st_.prefill_ms += (now_sec() - t0) * 1e3;
+    sync_cached_stats_locked();
+    st_dirty = false;
   }
 
   void decode(std::vector<serve::DecodeItem>& items) override {
     std::lock_guard<std::mutex> lk(mu_);
+    bool st_dirty = false;
+    StatsSyncGuard stats_sync{*this, st_dirty};
     if (items.empty()) return;
-    if (sleeping_ || !eng_) fail("gemma4: backend is sleeping");
+    if (sleeping_.load(std::memory_order_relaxed) || !eng_) fail("gemma4: backend is sleeping");
     const double t0 = now_sec();
 
     static const bool grammar_jump_on = [] {
@@ -846,6 +915,7 @@ class Gemma4GpuBackend final : public serve::Backend {
           }
           if (all_ds && any_sampled) {
             std::vector<int32_t> sampled_toks;
+            st_dirty = true;
             if (eng_->decode_batch_ds(ds_rows, ds_params, ds_pos, sampled_toks) && sampled_toks.size() == pb) {
               for (size_t k = 0; k < pb; ++k) {
                 auto& it = items[plain_idx[p0 + k]];
@@ -862,6 +932,7 @@ class Gemma4GpuBackend final : public serve::Backend {
                   it.flags = check_eos_flags(it, it.out);
                 }
               }
+              st_dirty = true;
               st_.decode_rows += pb;
               continue;
             }
@@ -919,6 +990,7 @@ class Gemma4GpuBackend final : public serve::Backend {
           }
         }
         StepOut so;
+        st_dirty = true;
         eng_->decode_batch(rows, so);
         for (size_t k = 0; k < pb; ++k) {
           auto& it = items[plain_idx[p0 + k]];
@@ -971,6 +1043,7 @@ class Gemma4GpuBackend final : public serve::Backend {
             it.error_msg = e.what();
           }
         }
+        st_dirty = true;
         st_.decode_rows += pb;
       }
     }
@@ -1027,6 +1100,7 @@ class Gemma4GpuBackend final : public serve::Backend {
                   }
                 };
               }
+              st_dirty = true;
               if (eng_->dflash_propose_and_verify_ds(it0.slot, it0.root, eff_cap0, cur_pos0, dp0,
                                                      chain_toks, n_acc_drafts, bonus, gram_fn)) {
                 std::vector<int32_t> acc_draft_toks;
@@ -1045,7 +1119,9 @@ class Gemma4GpuBackend final : public serve::Backend {
                 cm0.slot = it0.slot;
                 cm0.tokens = chain_toks;
                 cm0.n_accept_total = 1 + n_acc_drafts;
+                st_dirty = true;
                 eng_->commit_chains({cm0});
+                st_dirty = true;
                 st_.decode_rows += chain_toks.size();
                 it0.out = std::move(out_toks);
                 it0.drafted = static_cast<int>(chain_toks.size()) - 1;
@@ -1154,6 +1230,7 @@ class Gemma4GpuBackend final : public serve::Backend {
             vin[k].tokens.reserve(trees[k].nodes.size());
             for (const auto& nd : trees[k].nodes) vin[k].tokens.push_back(nd.token);
             actual_wave_rows += static_cast<int>(vin[k].tokens.size());
+            st_dirty = true;
             st_.decode_rows += vin[k].tokens.size();
 
             const bool use_relax = cfgs[k].greedy() && it.relax_r > 0.0f && !cfg_.exact_mode && !cfg_.reproducible;
@@ -1239,6 +1316,7 @@ class Gemma4GpuBackend final : public serve::Backend {
         }
 
         std::vector<ChainVerifyOut> vout;
+        st_dirty = true;
         eng_->verify_chains(active_vin, vout);
 
         std::vector<ChainCommitIn> commits(active_vin.size());
@@ -1345,21 +1423,25 @@ class Gemma4GpuBackend final : public serve::Backend {
             commits[ai].n_accept_total = 1;
           }
         }
+        st_dirty = true;
         eng_->commit_chains(commits);
         w0 += wb;
       }
     }
 
+    st_dirty = true;
     st_.windows += 1;
     st_.decode_ms += (now_sec() - t0) * 1e3;
     const EngineStats es = eng_->stats();
     st_.misses = es.expert_misses;
     st_.miss_bytes = es.expert_miss_bytes;
+    sync_cached_stats_locked(&es);
+    st_dirty = false;
   }
 
   serve::SnapshotId snapshot(int slot) override {
     std::lock_guard<std::mutex> lk(mu_);
-    if (sleeping_ || !eng_) return -1;
+    if (sleeping_.load(std::memory_order_relaxed) || !eng_) return -1;
     const double t0 = now_sec();
     const int64_t id = eng_->snapshot_slot(slot);
     if (id >= 0) {
@@ -1368,13 +1450,14 @@ class Gemma4GpuBackend final : public serve::Backend {
       }
       st_.snapshots += 1;
       st_.snapshot_ms += (now_sec() - t0) * 1e3;
+      sync_cached_stats_locked();
     }
     return id;
   }
 
   bool restore(serve::SnapshotId id, int slot) override {
     std::lock_guard<std::mutex> lk(mu_);
-    if (sleeping_ || !eng_) return false;
+    if (sleeping_.load(std::memory_order_relaxed) || !eng_) return false;
     const double t0 = now_sec();
     const bool ok = eng_->restore_slot(id, slot);
     if (ok) {
@@ -1385,6 +1468,7 @@ class Gemma4GpuBackend final : public serve::Backend {
       }
       st_.restores += 1;
       st_.restore_ms += (now_sec() - t0) * 1e3;
+      sync_cached_stats_locked();
     }
     return ok;
   }
@@ -1402,58 +1486,102 @@ class Gemma4GpuBackend final : public serve::Backend {
 
   bool sleep() override {
     std::lock_guard<std::mutex> lk(mu_);
-    if (sleeping_) return true;
+    if (sleeping_.load(std::memory_order_relaxed)) return true;
     eng_.reset();
     snap_hist_.clear();
     for (auto& h : slot_hist_) h.clear();
-    sleeping_ = true;
+    {
+      std::lock_guard<std::mutex> stat_lk(stat_mu_);
+      sleeping_.store(true, std::memory_order_release);
+    }
     return true;
   }
 
   bool wake() override {
     std::lock_guard<std::mutex> lk(mu_);
-    if (!sleeping_) return true;
+    if (!sleeping_.load(std::memory_order_relaxed)) return true;
     eng_ = std::make_unique<Gemma4Engine>(mf_, mb_, cfg_);
     slot_hist_.assign(static_cast<size_t>(std::max(0, info_.max_slots)), {});
-    sleeping_ = false;
+    publish_engine_state_locked();
     return true;
   }
 
   bool sleeping() const override {
-    std::lock_guard<std::mutex> lk(mu_);
-    return sleeping_;
+    return sleeping_.load(std::memory_order_acquire);
   }
 
   serve::BackendStats stats() const override {
-    std::lock_guard<std::mutex> lk(mu_);
-    return st_;
+    std::lock_guard<std::mutex> lk(stat_mu_);
+    return cached_st_;
   }
 
   std::string status_json() const override {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (sleeping_ || !eng_) {
+    if (sleeping_.load(std::memory_order_acquire)) {
       return "{\"arch\":\"gemma4\",\"sleeping\":true}";
     }
-    const EngineStats es = eng_->stats();
+    EngineStats es{};
+    CachedEngineInfo ei{};
+    {
+      std::lock_guard<std::mutex> lk(stat_mu_);
+      if (sleeping_.load(std::memory_order_relaxed)) {
+        return "{\"arch\":\"gemma4\",\"sleeping\":true}";
+      }
+      es = cached_es_;
+      ei = cached_ei_;
+    }
     const double etau = es.dflash_windows > 0
                             ? 1.0 + static_cast<double>(es.dflash_accepted) / static_cast<double>(es.dflash_windows)
                             : 1.0;
     return std::format(
         "{{\"arch\":\"gemma4\",\"world\":{},\"p2p\":{},\"offloading\":{},\"expert_residency\":{:.4f},"
         "\"kv_ram_layers\":{},\"dflash\":{},\"dflash_block\":{},\"dflash_etau\":{:.3f},\"prefill_tokens\":{},\"decode_tokens\":{}}}",
-        info_.tp_ep ? eng_->info().world_size : 1,
-        eng_->info().p2p_nvlink ? "true" : "false",
+        info_.tp_ep ? ei.world_size : 1,
+        ei.p2p_nvlink ? "true" : "false",
         info_.offloading ? "true" : "false",
         info_.expert_residency,
-        eng_->info().kv_ram_layers,
+        ei.kv_ram_layers,
         info_.drafter ? "true" : "false",
-        eng_->info().dflash_block_size,
+        ei.dflash_block_size,
         etau,
         es.prefill_tokens,
         es.decode_tokens);
   }
 
  private:
+  void sync_cached_stats_locked(const EngineStats* pre_fetched_es = nullptr) noexcept {
+    const EngineStats es = pre_fetched_es ? *pre_fetched_es : (eng_ ? eng_->stats() : EngineStats{});
+    std::lock_guard<std::mutex> lk(stat_mu_);
+    cached_st_ = st_;
+    if (pre_fetched_es || eng_) cached_es_ = es;
+  }
+
+  void publish_engine_state_locked() noexcept {
+    if (!eng_) return;
+    const EngineInfo& engine_info = eng_->info();
+    CachedEngineInfo new_ei{};
+    new_ei.world_size = engine_info.world_size;
+    new_ei.p2p_nvlink = engine_info.p2p_nvlink;
+    new_ei.kv_ram_layers = engine_info.kv_ram_layers;
+    new_ei.dflash_block_size = engine_info.dflash_block_size;
+    const EngineStats new_es = eng_->stats();
+    std::lock_guard<std::mutex> lk(stat_mu_);
+    cached_ei_ = new_ei;
+    cached_st_ = st_;
+    cached_es_ = new_es;
+    sleeping_.store(false, std::memory_order_release);
+  }
+
+  struct StatsSyncGuard {
+    Gemma4GpuBackend& self;
+    bool& dirty;
+    StatsSyncGuard(Gemma4GpuBackend& s, bool& d) noexcept : self(s), dirty(d) {}
+    StatsSyncGuard(const StatsSyncGuard&) = delete;
+    StatsSyncGuard& operator=(const StatsSyncGuard&) = delete;
+    ~StatsSyncGuard() {
+      if (dirty) self.sync_cached_stats_locked();
+    }
+  };
+
   void append_slot_hist(int slot, const int32_t* toks, size_t n) {
     if (slot < 0 || static_cast<size_t>(slot) >= slot_hist_.size() || !toks || n == 0) return;
     auto& h = slot_hist_[static_cast<size_t>(slot)];
@@ -1484,7 +1612,7 @@ class Gemma4GpuBackend final : public serve::Backend {
   Gemma4Config cfg_;
   std::unique_ptr<Gemma4Engine> eng_;
   std::shared_ptr<vision::VisionEncoder> vision_;
-  bool sleeping_ = false;
+  std::atomic<bool> sleeping_{false};
   serve::BackendInfo info_;
   int base_draft_depth_ = 0;
   bool gpu_topk_enabled_ = true;
@@ -1492,7 +1620,16 @@ class Gemma4GpuBackend final : public serve::Backend {
   std::vector<std::vector<int32_t>> slot_hist_;
   std::map<int64_t, std::vector<int32_t>> snap_hist_;
   mutable std::mutex mu_;
+  mutable std::mutex stat_mu_;
   serve::BackendStats st_{};
+  serve::BackendStats cached_st_{};
+  EngineStats cached_es_{};
+  struct CachedEngineInfo {
+    int world_size = 1;
+    bool p2p_nvlink = false;
+    int kv_ram_layers = 0;
+    int dflash_block_size = 0;
+  } cached_ei_{};
 };
 
 struct DecodeSeqResult {
@@ -1619,8 +1756,41 @@ Gemma4Config parse_gemma4_config(const std::map<std::string, std::string>& o,
   if (c.max_requests < 1 || c.max_requests > 4096) {
     fail("gemma4: --max-requests {}: expected in [1, 4096]", c.max_requests);
   }
-  c.max_context = has_opt(norm, "max-context") ? cli::parse_strict_int(get_opt(norm, "max-context"), "--max-context")
-                  : (has_opt(norm, "ctx") ? cli::parse_strict_int(get_opt(norm, "ctx"), "--ctx") : default_ctx);
+  const bool has_num_mctx = has_opt(norm, "max-context") && !is_auto_kw(get_opt(norm, "max-context"));
+  const bool has_num_ctx = has_opt(norm, "ctx") && !is_auto_kw(get_opt(norm, "ctx"));
+  const bool ctx_auto_req =
+      !has_num_mctx && !has_num_ctx &&
+      (flag_on(norm, "ctx-auto") ||
+       (has_opt(norm, "max-context") && is_auto_kw(get_opt(norm, "max-context"))) ||
+       (has_opt(norm, "ctx") && is_auto_kw(get_opt(norm, "ctx"))));
+  if (has_num_mctx) {
+    c.max_context = cli::parse_strict_int(get_opt(norm, "max-context"), "--max-context");
+  } else if (has_num_ctx) {
+    c.max_context = cli::parse_strict_int(get_opt(norm, "ctx"), "--ctx");
+  } else if (ctx_auto_req && probe_devices) {
+    uint64_t min_avail = 0, min_phys = 0;
+    probe::Result pr;
+    probe::Options po;
+    po.measure_memory = false;
+    po.measure_links = false;
+    probe::probe_gpus(pr, po);
+    for (int dev : c.devices) {
+      for (const auto& g : pr.gpus) {
+        if (g.index == dev && g.error.empty()) {
+          const uint64_t b = plan::effective_card_vram_budget(g.vram_total, g.vram_free, g.driver_model, dev);
+          if (b > 0) min_avail = (min_avail == 0) ? b : std::min(min_avail, b);
+          if (g.vram_total > 0) min_phys = (min_phys == 0) ? g.vram_total : std::min(min_phys, g.vram_total);
+          break;
+        }
+      }
+    }
+    c.max_context = choose_gemma4_auto_ctx(min_avail, min_phys, std::max<size_t>(1, c.devices.size()), c.max_requests, 0);
+    std::fprintf(stderr,
+                 "[gemma4] --ctx auto selected max_context=%d (usable_vram=%.2f GB/GPU, slots=%d, devs=%zu)\n",
+                 c.max_context, static_cast<double>(min_avail) / 1e9, c.max_requests, c.devices.size());
+  } else {
+    c.max_context = default_ctx;
+  }
   if (c.max_context < 2) fail("gemma4: --max-context {}: expected >= 2", c.max_context);
   if (has_opt(norm, "max-rows")) {
     c.max_rows = cli::parse_strict_int(get_opt(norm, "max-rows"), "--max-rows");

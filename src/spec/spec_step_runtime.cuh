@@ -5909,17 +5909,19 @@ std::string SpecEngine::report() const { impl_->require_open();
   for (int b : I.buckets) s += std::format(" {}", b);
   s += std::format("), {} requests, {} frontier slots, staging {} slots ({:.2f} GB); S2 buffers {:.3f} GB\n", I.sc.max_req, I.sc.max_save,
                    I.sc.staging_slots, I.slot_bytes * I.sc.staging_slots / 1e9, (I.bytes - I.mtp_bytes) / 1e9);
-  if (I.mtp)
-    s += std::format("  MTP drafter {} ({:.3f} GB: experts {} x {:.2f} MB {}, head {}), hidden norm {}, MTP buckets up to {}{}\n", I.sc.drafter,
+  if (I.mtp) {
+    const int eff_res = I.m_K ? I.m_K : (I.m_exp_ep ? I.m_n_local_exp : I.D.n_expert);
+    const double host_pin_gb = I.m_K ? (static_cast<double>(I.m_blob) * static_cast<double>(I.D.n_expert) / 1e9) : 0.0;
+    s += std::format("  MTP drafter {} ({:.3f} GB: experts {} x {:.2f} MB {}, head {}), hidden norm {}, MTP buckets up to {}\n", I.sc.drafter,
                      I.mtp_bytes / 1e9, I.D.n_expert, I.m_blob / 1e6, ggml_type_name(I.m_t_gu),
                      I.m_pph ? std::format("PPH r{} preview + main Q6_K re-score of {}, tail kappa {:.4g}", I.pph_r, sd::kPphM, I.pph_kappa)
                              : I.m_head_own ? std::string(ggml_type_name(I.m_head.type)) : std::string("main"),
                      I.sc.mtp_joint_norm ? "joint" : "per stream",
-                     I.Rmtp,
-                     I.m_K ? std::format("; mtp-resident {} of {} experts in VRAM (LRU, pulls from {:.3f} GB mapped host; {})", I.m_K,
-                                         I.D.n_expert, static_cast<double>(I.m_blob) * I.D.n_expert / 1e9, I.mtp_res_note)
-                           : (I.mtp_res_note.empty() ? std::string() : "; " + I.mtp_res_note));
-  else s += "  MTP drafter: none\n";
+                     I.Rmtp);
+    s += std::format("  MTP residency: {}/{} experts in VRAM (LRU={}, host_pin={:.3f} GB){}\n",
+                     eff_res, I.D.n_expert, I.m_K ? "on" : "off", host_pin_gb,
+                     I.mtp_res_note.empty() ? std::string() : " — " + I.mtp_res_note);
+  } else s += "  MTP drafter: none\n";
   if (I.mtp) {
     const auto* fingerprint = (I.dmf && !I.dmf_embedded) ? I.dmf->kv("vx.drafter.fingerprint") : nullptr;
     const std::string fp_str = fingerprint ? fingerprint->as_string()
@@ -6871,9 +6873,28 @@ uint64_t SpecEngine::prefix_compat_hash() const {
     // Compute-affecting runtime precision, requantization, GDN state, routing, TP/EP, and prefill/Dense-R/Far settings
     mix_u64(static_cast<uint64_t>(E.cfg.sel.mode));
 #if defined(CX_ARCH_PACK_VOLTA)
-    // Keep persisted prefixes from the lossy VTQ activation path separate.
-    if (kern::hc3::volta_vtq_hc3_allowed(E.cfg.card, E.cfg.sel) && vx::kern::hc3::env_on()) {
-      mix_u64(0x5654514843330001ULL);
+    // Keep persisted prefixes from the lossy VTQ activation path separate (both QP opt-in and canonical default).
+    if (E.cfg.card.cc_major == 7 && E.cfg.card.cc_minor == 0 &&
+        E.cfg.sel.mode == kern::Mode::Default && !E.cfg.sel.require_batch_invariance &&
+        !E.cfg.sel.verify && vx::kern::hc3::env_on()) {
+      if (kern::hc3::volta_vtq_hc3_allowed(E.cfg.card, E.cfg.sel)) {
+        mix_u64(0x5654514843330001ULL);
+      } else {
+        const char* ev = std::getenv("VX_VOLTA_VTQ_HC3");
+        bool canon_on = true;
+        if (ev && *ev) {
+          const std::string_view sv(ev);
+          if (sv == "auto" || sv == "AUTO" || sv == "Auto" || sv == "1" || sv == "on" || sv == "ON" ||
+              sv == "true" || sv == "TRUE") {
+            canon_on = true;
+          } else if (sv == "0" || sv == "off" || sv == "OFF" || sv == "false" || sv == "FALSE") {
+            canon_on = false;
+          } else {
+            canon_on = std::atoi(ev) != 0;
+          }
+        }
+        if (canon_on) mix_u64(0x5654514843330002ULL);
+      }
     }
 #endif
     const bool eff_pf_hilo = gpu::pf_resolve_hilo(E.cfg.sel, E.cfg.card.cc_major, E.cfg.card.cc_minor, /*throw_on_invalid=*/false);

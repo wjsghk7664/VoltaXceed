@@ -190,7 +190,7 @@ const std::set<std::string> kFlags = {
     "no-vision", "no-external-mmproj", "drafter-auto", "mmproj-auto", "help"};
 
 const std::set<std::string> kBooleanOr01Flags = {
-    "verify", "reproducible", "no-prefill", "no-drafter", "allow-hdd", "snapshots-off", "ple-map", "ple-direct",
+    "verify", "reproducible", "no-prefill", "no-drafter", "allow-hdd", "snapshots-off", "ple-map", "ple-direct", "ple-lock",
     "main-head", "mtp-attn-c16", "mtp-in-fuse", "mtp-miss-skip", "topk-mapped", "qsa-short",
     "qsa-long", "after-late", "commit-sync", "s3-prune", "commit-pass0", "dsampler", "no-relax",
     "no-hf-token", "allow-custom-manifest-hashes", "pf-lastdead"};
@@ -202,7 +202,7 @@ const std::set<std::string> kValueOpts = {
     "max-rows", "mtp-rows", "max-save", "s3-staging", "staging-slots", "mock-window-ms", "mock-row-ms",
     "mock-prefill-ms", "mock-eos-after", "mock-lanes", "mock-miss-ms", "mock-kv-pages", "stages", "device",
     "replicas", "parallel", "gpu-mode", "gpu-share", "n", "concurrency", "max-active", "max-queue", "queue-timeout-s", "ram-guard-gb",
-    "repeat-stop", "max-think-tokens", "reasoning-budget-tokens", "reasoning-replay", "mix", "decode-gap-ms", "chunk-min", "chunk-max", "debug-prefill-path",
+    "repeat-stop", "max-think-tokens", "reasoning-budget-tokens", "reasoning-replay", "mix", "decode-gap-ms", "chunk", "chunk-min", "chunk-max", "debug-prefill-path",
     "min-reuse", "snapshots", "park", "idle-sleep", "prefix-cache-dir", "prefix-cache-ram", "prefix-cache-max-gb",
     "lora", "draft", "draft-conf", "depth-rule", "debug-stagger",
     "model-id", "default-max-tokens", "temperature", "top-p", "top-k", "min-p", "top-nsigma", "xtc-probability", "xtc-threshold",
@@ -460,6 +460,10 @@ Args parse(int argc, char** argv, int from) {
   if (a.opt.count("ctx") && to_lower_copy(a.opt["ctx"]) == "auto") {
     a.opt.erase("ctx");
     a.opt["ctx-auto"] = "1";
+  }
+  if (a.has("chunk")) {
+    const int ch = cli::parse_strict_int(a.get("chunk"), "--chunk");
+    if (ch < 1) fail("--chunk {}: expected positive integer (>= 1)", ch);
   }
   plan::normalize_cli_gpu_selection_opts(a.opt);
   return a;
@@ -1558,12 +1562,12 @@ SchedConfig sched_config(const Args& a, const Backend& b, const ModelCtx* m = nu
     c.cost.prefill_pass_fixed_ms = c.prefill_pass_fixed_ms;
   }
   c.prefill_chunk_min = a.geti("chunk-min", 16);
-  c.prefill_chunk_max = a.geti("chunk-max", 0);
+  c.prefill_chunk_max = a.has("chunk-max") ? a.geti("chunk-max", 0) : a.geti("chunk", 0);
   if (c.prefill_chunk_min < 1) fail("--chunk-min {}: expected >= 1", c.prefill_chunk_min);
   if (c.prefill_chunk_max < 0) fail("--chunk-max {}: expected >= 0", c.prefill_chunk_max);
   if (c.prefill_chunk_max > 0 && c.prefill_chunk_max < c.prefill_chunk_min) {
-    if (a.has("chunk-min") && a.has("chunk-max")) {
-      throw std::runtime_error("--chunk-max must be >= --chunk-min (or 0 for backend default)");
+    if (a.has("chunk-min") && (a.has("chunk-max") || a.has("chunk"))) {
+      throw std::runtime_error("--chunk-max/--chunk must be >= --chunk-min (or 0 for backend default)");
     }
     c.prefill_chunk_min = c.prefill_chunk_max;
   }
@@ -2152,6 +2156,41 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
     }
   }
 
+  auto resolve_primary_cc_major = [&](const Args& args_for_dev) -> int {
+    if (!want_gpu) return 0;
+    std::vector<probe::GpuInfo> gpus_pool;
+    if (active_pr && !active_pr->gpus.empty()) {
+      gpus_pool = active_pr->gpus;
+    } else {
+      probe::Result tmp_pr;
+      probe::Options po;
+      po.measure_memory = false;
+      po.measure_links = false;
+      probe::probe_gpus(tmp_pr, po);
+      gpus_pool = std::move(tmp_pr.gpus);
+    }
+    if (gpus_pool.empty()) return 0;
+    const std::optional<std::string_view> stages_sv =
+        args_for_dev.has("stages") ? std::optional<std::string_view>(args_for_dev.opt.at("stages")) : std::nullopt;
+    const std::optional<std::string_view> dev_sv =
+        args_for_dev.has("device") ? std::optional<std::string_view>(args_for_dev.opt.at("device")) : std::nullopt;
+    std::vector<int> sel_ids;
+    try {
+      sel_ids = plan::resolve_cli_selected_gpu_indices(stages_sv, dev_sv, gpus_pool);
+    } catch (const std::exception&) {
+      sel_ids.clear();
+    }
+    if (!sel_ids.empty()) {
+      for (const auto& g : gpus_pool) {
+        if (g.index == sel_ids[0] && g.error.empty()) return g.cc_major;
+      }
+    }
+    for (const auto& g : gpus_pool) {
+      if (g.error.empty()) return g.cc_major;
+    }
+    return 0;
+  };
+
   // Unified ServeRuntime builder used by initial startup, live hot-swap/load, and swap failure rollback.
   auto build_runtime = [&](const Args& runtime_args,
                            std::unique_ptr<ServeRuntime> target,
@@ -2239,9 +2278,16 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
         next_a.opt["model-id"] = b.model_id;
         if (!no_drafter_cli && !b.drafter_path.empty()) {
           next_a.opt["drafter"] = path_to_utf8(b.drafter_path);
+          next_a.opt["drafter-auto"] = "1";
           next_a.opt.erase("no-drafter");
         } else {
           next_a.opt.erase("drafter");
+          next_a.opt.erase("drafter-auto");
+        }
+        if (!no_drafter_cli && !b.dflash_dir.empty()) {
+          next_a.opt["dflash2-dir"] = path_to_utf8(b.dflash_dir);
+        } else {
+          next_a.opt.erase("dflash2-dir");
         }
         apply_discovered_vision_opts(next_a, b, no_vision_cli, /*reset_existing=*/true);
       }
@@ -2251,6 +2297,9 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
         next_a.opt.erase("mmproj-auto");
       }
       next_a.opt.erase("no-external-mmproj");
+      next_a.opt.erase("drafter");
+      next_a.opt.erase("drafter-auto");
+      next_a.opt.erase("dflash2-dir");
       std::string perr;
       if (!validate_swap_file(new_model, "model", perr, /*allow_fitq_dir=*/true)) {
         return swap_err(400, perr, "invalid_request_error");
@@ -2288,6 +2337,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       const std::string d = j["drafter"].get<std::string>();
       if (d.empty() || d == "none" || d == "off") {
         next_a.opt.erase("drafter");
+        next_a.opt.erase("drafter-auto");
         next_a.opt["no-drafter"] = "1";
       } else {
         if ((want_gpu || !swap_root.empty()) && !spec::is_embedded_drafter_spec(d)) {
@@ -2297,6 +2347,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
           }
         }
         next_a.opt.erase("no-drafter");
+        next_a.opt.erase("drafter-auto");
         next_a.opt["drafter"] = d;
       }
     }
@@ -2383,6 +2434,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       }
       next_a.opt["ctx"] = std::to_string(cv);
       next_a.opt.erase("max-context");
+      next_a.opt.erase("ctx-auto");
     }
 
     auto next_rt = std::make_unique<ServeRuntime>();
@@ -2390,7 +2442,12 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       load_model(next_a, next_rt->m, want_gpu);
       if (next_rt->m.mb && next_rt->m.mb->hp.is_mistral5()) {
         const kern::Selection next_sel = parse_selection(next_a);
-        plan::validate_mistral5_cli_opts(next_a.opt, next_sel);
+        const bool is_vtq_mod =
+            next_rt->m.mf &&
+            plan::is_mistral5_vtq_mod_target(*next_rt->m.mf, next_a.opt,
+                                             vision::has_vision_tensors(*next_rt->m.mf),
+                                             resolve_primary_cc_major(next_a));
+        plan::validate_mistral5_cli_opts(next_a.opt, next_sel, is_vtq_mod);
       } else if (next_rt->m.mb && next_rt->m.mb->hp.is_gemma4()) {
         const kern::Selection next_sel = parse_selection(next_a);
         plan::validate_gemma4_cli_opts(next_a.opt, next_sel);
@@ -2499,7 +2556,12 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
             auto init_rt = std::make_unique<ServeRuntime>();
             load_model(a_serve, init_rt->m, want_gpu);
             if (init_rt->m.mb && init_rt->m.mb->hp.is_mistral5()) {
-              plan::validate_mistral5_cli_opts(a_serve.opt, sel);
+              const bool is_vtq_mod =
+                  init_rt->m.mf &&
+                  plan::is_mistral5_vtq_mod_target(*init_rt->m.mf, a_serve.opt,
+                                                   vision::has_vision_tensors(*init_rt->m.mf),
+                                                   resolve_primary_cc_major(a_serve));
+              plan::validate_mistral5_cli_opts(a_serve.opt, sel, is_vtq_mod);
             } else if (init_rt->m.mb && init_rt->m.mb->hp.is_gemma4()) {
               plan::validate_gemma4_cli_opts(a_serve.opt, sel);
             } else if (init_rt->m.mb && init_rt->m.mb->hp.is_hy4()) {
@@ -2560,7 +2622,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
               const bool lg_off = !a_serve.has("lang-guard") && (!env_lg || !*env_lg || std::string_view(env_lg) == "off" || std::string_view(env_lg) == "0");
               const bool unshaped_full_vocab =
                   serve_ac.temperature >= 0.99f && serve_ac.top_p >= 0.99f && serve_ac.top_k == 0 && serve_ac.min_p <= 0.0f;
-              if (want_gpu && (lg_off || unshaped_full_vocab)) {
+              if (want_gpu && rt->backends[0]->info().supports_lang_guard && (lg_off || unshaped_full_vocab)) {
                 std::printf(
                     "tip: for cleaner KO/EN quality (less foreign-script mixing / coined words), consider `--lang-guard auto "
                     "--temperature 0.6 --top-p 0.90 --top-k 30 --min-p 0.05` (see docs/QUALITY_GUIDE.ko.md)\n");
@@ -5128,7 +5190,7 @@ void usage() {
       "           [--mmproj <mmproj.gguf>] [--no-vision] [--no-drafter] [--vision-max-tokens N]\n"
       "           [--host 127.0.0.1] [--port 8080] [--api-key K] [--cors-origin O] [--ctx auto|N] [--max-active N]\n"
       "           [--max-queue N] [--queue-timeout-s S] [--ram-guard-gb GB] [--repeat-stop 0] [--max-think-tokens N]\n"
-      "           [--mix interleave|separate] [--decode-gap-ms 200] [--no-reuse] [--park N] [--snapshots N] [--idle-sleep S]\n"
+      "           [--mix interleave|separate] [--decode-gap-ms 200] [--chunk N] [--no-reuse] [--park N] [--snapshots N] [--idle-sleep S]\n"
       "           [--prefix-cache-dir DIR] [--prefix-cache-ram MB] [--prefix-cache-max-gb GB] [--lora FILE[:SCALE]]\n"
       "           [--draft N] [--no-think] [--temperature T] [--top-p P] [--top-k K] [--min-p P]\n"
       "           [--repeat-penalty R] [--presence-penalty P] [--frequency-penalty F] [--penalty-last-n N] [--dry-multiplier M]\n"
@@ -5144,7 +5206,7 @@ void usage() {
       "  vx ctl status|sleep|wake|cancel ID|swap MODEL|lora [load PATH [SCALE] | unload NAME|IDX | NAME SCALE] [--url ...]\n"
       "  vx plan <model.gguf> [--notice] [--ctx auto|N] [--slots N] [--kv f16|k32|f32|i8] [--remeasure]\n"
       "  vx probe [--remeasure]\n"
-      "  vx bench <model.gguf> --set FILE [--n 1,2,4,8] [--parallel auto|pp|tp_ep|hybrid] [--kv f16|k32|f32|i8] [--max-tokens 128] [--temperature 0] [--check-invariance] [--cancel-after K] [--turns 2] [--out F]\n"
+      "  vx bench <model.gguf> --set FILE [--n 1,2,4,8] [--parallel auto|pp|tp_ep|hybrid] [--kv f16|k32|f32|i8] [--chunk N] [--max-tokens 128] [--temperature 0] [--check-invariance] [--cancel-after K] [--turns 2] [--out F]\n"
       "  vx pull [<preset|owner/repo>] [--list] [--dir DIR] [--check] [--yes] [--conns N]\n"
       "  vx fetch-mtp OUT_DIR [--yes] [--check] [--no-hf-token]\n"
       "  vx export-tokenizer <model.gguf> OUT_DIR\n"

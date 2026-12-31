@@ -313,6 +313,7 @@ class GpuExpertPool {
   bool vram_only_aux() const { return vram_only_aux_; }
   bool has_vtq2_fast() const { return has_vtq2_fast_; }
   bool has_vtq3_fast() const { return has_vtq3_fast_; }
+  bool has_pinned_zc_cold() const { return has_pinned_zc_cold_; }
   bool s3_promo_enabled() const { return s3_promo_enabled_; }
   int vram_pinned_slots() const { return vram_pinned_cnt_; }
   size_t dyn_slot_stride() const { return dyn_slot_stride_; }
@@ -366,6 +367,13 @@ class GpuExpertPool {
   }
 
   void copy_cold_expert_to_buf(int idx, uint8_t* dst) const;
+  const uint8_t* pinned_zc_cold_ptr(int idx) const {
+    if (idx < 0 || static_cast<size_t>(idx) >= expert_pinned_zc_.size() ||
+        !expert_pinned_zc_[static_cast<size_t>(idx)]) {
+      return nullptr;
+    }
+    return striped_slabs_[static_cast<size_t>(idx)].w1[0];
+  }
   bool has_host_copy(int idx) const;
   uint8_t* dyn_slot_ptr(int slot) const {
     return dyn_arena_base_ + static_cast<size_t>(slot - vram_pinned_cnt_) * dyn_slot_stride_;
@@ -418,6 +426,8 @@ class GpuExpertPool {
   std::vector<void*> pinned_chunks_;
   std::vector<std::pair<void*, size_t>> numa_arenas_;
   std::vector<void*> registered_chunks_;
+  std::vector<uint8_t> expert_pinned_zc_;
+  bool has_pinned_zc_cold_ = false;
 
   // Resident VRAM cache: vram_ptrs_[idx] != nullptr if resident in VRAM, nullptr if host-only
   int vram_cap_ = 0;
@@ -447,6 +457,7 @@ class GpuExpertPool {
   int s3_ghost_cap_ = 0;
   int s3_cooldown_cfg_ = 4;
   int s3_cooldown_rem_ = 0;
+  int s3_spec_rows_ = 1;
   std::vector<int32_t> slot_owner_;
   std::vector<int32_t> vram_slot_;
   std::vector<uint8_t> pinned_slot_;

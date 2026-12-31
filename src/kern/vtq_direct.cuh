@@ -555,7 +555,7 @@ inline void launch_direct(int mode, int cells, int n_embd, int n_ff, cudaStream_
   const int m_rows = Down ? n_embd : (2 * n_ff);
   const int total_tiles = m_rows >> 3;
   if (total_tiles <= 0) return;
-  const int max_gy = (cells <= 160) ? 48 : ((cells <= 640) ? 64 : 128);
+  const int max_gy = (cells <= 160) ? 64 : ((cells <= 640) ? 64 : 128);
   const int eff_gy = (Down && gy_override > 0) ? std::clamp(gy_override, 1, std::max(1, cells))
                                                : std::clamp(cells, 1, max_gy);
   const dim3 grid(static_cast<unsigned>((total_tiles + 3) >> 2), static_cast<unsigned>(eff_gy));

@@ -1115,13 +1115,13 @@ class Fitq1EngineBackend final : public EngineBackend {
     max_slots_ = std::clamp(cfg_.max_slots, 1, kMaxBatchSlots);
     slot_seq_len_.assign(static_cast<size_t>(max_slots_), 0);
     slot_max_seq_.assign(static_cast<size_t>(max_slots_), 0);
-    int uniform_swa_win = 0;
+    prefill_tap_min_pos_per_slot_.assign(static_cast<size_t>(max_slots_), 0);
+    uniform_swa_win_ = 0;
     size_t swa_kv_row_bytes = 0;
     for (int l = stage_.l_begin; l < stage_.l_end; ++l) {
       const auto& ls = spec_.layers[static_cast<size_t>(l)];
       if (ls.is_sliding) {
-        uniform_swa_win = std::max(uniform_swa_win, ls.sliding_window);
-        min_swa_win_ = (min_swa_win_ == 0) ? ls.sliding_window : std::min(min_swa_win_, ls.sliding_window);
+        uniform_swa_win_ = std::max(uniform_swa_win_, ls.sliding_window);
         const size_t kv_row =
             kv_fp4_ ? (static_cast<size_t>(ls.kv_dim() >> 1) * 2ull + static_cast<size_t>(ls.kv_dim() >> 5) * 4ull)
                     : (kv_int8_ ? (static_cast<size_t>(ls.kv_dim()) * 2ull + static_cast<size_t>(ls.n_head_kv) * 4ull)
@@ -1129,7 +1129,7 @@ class Fitq1EngineBackend final : public EngineBackend {
         swa_kv_row_bytes += kv_row;
       }
     }
-    has_swa_layers_ = (uniform_swa_win > 0);
+    has_swa_layers_ = (uniform_swa_win_ > 0);
     use_paged_kv_ = (max_slots_ > 1) && (cfg_.paged_kv_pool_tokens > 0 || plan_.paged_kv_global_blocks > 0);
 
     int env_max_batch_req = 0;
@@ -1177,7 +1177,7 @@ class Fitq1EngineBackend final : public EngineBackend {
         swa_ring_slack = want_slack;
       }
     }
-    uniform_swa_ring_cap_ = (uniform_swa_win > 0) ? (uniform_swa_win + swa_ring_slack) : 0;
+    uniform_swa_ring_cap_ = (uniform_swa_win_ > 0) ? (uniform_swa_win_ + swa_ring_slack) : 0;
     uniform_swa_slot_stride_ = (uniform_swa_ring_cap_ > 0) ? (uniform_swa_ring_cap_ + kMaxSpecWindow + 8) : 0;
     uniform_glob_slot_stride_ = cfg_.max_context + kMaxSpecWindow + 8;
 
@@ -1863,8 +1863,8 @@ class Fitq1EngineBackend final : public EngineBackend {
       }
       // Hard safety invariant: a contiguous SWA ring of capacity `sliding_window + slack` cannot accept
       // a prefill chunk larger than `slack` without aliasing live in-window K/V rows before attention.
-      if (!use_paged_kv_ && has_swa_layers_ && uniform_swa_ring_cap_ > uniform_swa_win) {
-        max_batch_ = std::min(max_batch_, uniform_swa_ring_cap_ - uniform_swa_win);
+      if (!use_paged_kv_ && has_swa_layers_ && uniform_swa_ring_cap_ > uniform_swa_win_) {
+        max_batch_ = std::min(max_batch_, uniform_swa_ring_cap_ - uniform_swa_win_);
       }
     }
     stats_.max_batch = max_batch_;
@@ -1920,6 +1920,9 @@ class Fitq1EngineBackend final : public EngineBackend {
           max_batch_, max_k_dim, compute_stream_,
           /*alloc_imma4=*/(cfg_.allow_imma && !fitq1_a16_), /*large_splitk=*/true);
     }
+#if defined(CX_ARCH_PACK_HOPPER)
+    vx::arch::hopper::prealloc_hopper_fa3_splitkv_scratch(cfg_.device, compute_stream_);
+#endif
     AXD_F1_CK(cudaMalloc(&d_ffn_in_i8_, mb * spec_.n_embd * sizeof(int8_t)));
     AXD_F1_CK(cudaMalloc(&d_ffn_in_scale_, mb * static_cast<size_t>(max_ffn_in_blocks_) * sizeof(float)));
     AXD_F1_CK(cudaMalloc(&d_ffn_in_sum_, mb * static_cast<size_t>(max_ffn_in_blocks_) * sizeof(int32_t)));
@@ -2229,6 +2232,9 @@ class Fitq1EngineBackend final : public EngineBackend {
     if (compute_stream_) {
       vx::dense_fitq1::release_m5_fitq1_scratch(compute_stream_);
       vx::dense_fitq2::release_fitq2_scratch(compute_stream_);
+#if defined(CX_ARCH_PACK_HOPPER)
+      vx::arch::hopper::release_hopper_fa3_splitkv_scratch(cfg_.device, compute_stream_);
+#endif
     }
     cst(compute_stream_);
     cst(dma_stream_);
@@ -2251,6 +2257,7 @@ class Fitq1EngineBackend final : public EngineBackend {
   int seq_len() const override { return slot_seq_len_[0]; }
   int max_slots() const override { return max_slots_; }
   int max_logit_rows() const override { return logit_row_cap_; }
+  int max_eval_batch_tokens() const override { return std::min(kMaxBatchTokens, max_batch_); }
   int max_batch_tokens() const override { return max_batch_; }
   bool supports_batched_prefill() const override {
     return max_slots_ > 1 && stage_.is_first && stage_.is_last && !kv_fp4_ && !has_long_rope_;
@@ -2264,6 +2271,9 @@ class Fitq1EngineBackend final : public EngineBackend {
     }
     slot_seq_len_[static_cast<size_t>(slot_id)] = 0;
     slot_max_seq_[static_cast<size_t>(slot_id)] = 0;
+    if (static_cast<size_t>(slot_id) < prefill_tap_min_pos_per_slot_.size()) {
+      prefill_tap_min_pos_per_slot_[static_cast<size_t>(slot_id)] = prefill_tap_min_pos_;
+    }
     if (slot_id == 0) {
       seq_len_ = 0;
       max_seq_since_reset_ = 0;
@@ -2275,6 +2285,11 @@ class Fitq1EngineBackend final : public EngineBackend {
     validate_slot(slot_id);
     auto& sl = slot_seq_len_[static_cast<size_t>(slot_id)];
     sl = std::clamp(new_seq_len, 0, sl);
+    if (use_paged_kv_) {
+      paged_glob_.truncate_slot(slot_id, sl);
+      if (has_swa_layers_) paged_swa_.truncate_slot(slot_id, sl);
+      upload_slot_block_table(slot_id);
+    }
     if (slot_id == 0) {
       seq_len_ = sl;
       last_tree_m_ = 0;
@@ -2290,7 +2305,9 @@ class Fitq1EngineBackend final : public EngineBackend {
       const auto& ls = spec_.layers[static_cast<size_t>(l)];
       if (!ls.is_sliding) continue;
       const auto& rt = layers_[static_cast<size_t>(l)];
-      const int overwritten_end = std::max(0, msl - rt.swa_ring_cap);
+      const int overwritten_end = use_paged_kv_
+                                      ? paged_swa_.swa_active_start_pos(slot_id)
+                                      : std::max(0, msl - rt.swa_ring_cap);
       const int oldest_needed = std::max(0, prefix_len - ls.sliding_window + 1);
       if (overwritten_end > oldest_needed) return false;
     }
@@ -2306,7 +2323,13 @@ class Fitq1EngineBackend final : public EngineBackend {
   bool uses_fp4_kv() const override { return kv_fp4_; }
   bool uses_paged_kv() const override { return use_paged_kv_; }
   PagedKvStats paged_kv_stats() const override {
-    return use_paged_kv_ ? paged_glob_.stats() : PagedKvStats{};
+    if (!use_paged_kv_) return PagedKvStats{};
+    const PagedKvStats g = paged_glob_.stats();
+    return has_swa_layers_ ? combine_conservative_paged_kv_stats(g, paged_swa_.stats()) : g;
+  }
+  int slot_allocated_kv_blocks(int slot_id) const override {
+    validate_slot(slot_id);
+    return use_paged_kv_ ? static_cast<int>(paged_glob_.slot_block_table(slot_id).size()) : 0;
   }
 
   void upload_slot_block_table(int slot_id) {
@@ -2336,8 +2359,87 @@ class Fitq1EngineBackend final : public EngineBackend {
                                 cudaMemcpyHostToDevice, compute_stream_));
     };
     sync_bt(paged_glob_.slot_block_table(slot_id), h_bt_glob_pin_, d_block_tables_glob_);
+    paged_glob_.clear_dirty_slot(slot_id);
     if (has_swa_layers_) {
       sync_bt(paged_swa_.slot_block_table(slot_id), h_bt_swa_pin_, d_block_tables_swa_);
+      paged_swa_.clear_dirty_slot(slot_id);
+    }
+  }
+
+  void exec_paged_cow_copies(const std::vector<std::pair<int32_t, int32_t>>& swa_copies,
+                             const std::vector<std::pair<int32_t, int32_t>>& glob_copies) {
+    if (swa_copies.empty() && glob_copies.empty()) return;
+    AXD_F1_CK(cudaSetDevice(cfg_.device));
+    std::vector<int32_t> src_swa, dst_swa, src_glob, dst_glob;
+    src_swa.reserve(swa_copies.size() * kKvBlockSize);
+    dst_swa.reserve(swa_copies.size() * kKvBlockSize);
+    for (const auto& [dst_bid, src_bid] : swa_copies) {
+      for (int j = 0; j < kKvBlockSize; ++j) {
+        src_swa.push_back(src_bid * kKvBlockSize + j);
+        dst_swa.push_back(dst_bid * kKvBlockSize + j);
+      }
+    }
+    src_glob.reserve(glob_copies.size() * kKvBlockSize);
+    dst_glob.reserve(glob_copies.size() * kKvBlockSize);
+    for (const auto& [dst_bid, src_bid] : glob_copies) {
+      for (int j = 0; j < kKvBlockSize; ++j) {
+        src_glob.push_back(src_bid * kKvBlockSize + j);
+        dst_glob.push_back(dst_bid * kKvBlockSize + j);
+      }
+    }
+    const size_t max_rows = std::max(src_swa.size(), src_glob.size());
+    const int max_kv_blocks = (max_kv_dim_ + 255) / 256;
+    const dim3 grid(static_cast<unsigned>(std::max(1, max_kv_blocks)),
+                    static_cast<unsigned>(stage_.l_end - stage_.l_begin));
+    for (size_t off = 0; off < max_rows; off += static_cast<size_t>(kMaxBatchTokens)) {
+      const int n_swa = (off < src_swa.size())
+                            ? static_cast<int>(std::min<size_t>(kMaxBatchTokens, src_swa.size() - off))
+                            : 0;
+      const int n_glob = (off < src_glob.size())
+                             ? static_cast<int>(std::min<size_t>(kMaxBatchTokens, src_glob.size() - off))
+                             : 0;
+      if (n_swa == 0 && n_glob == 0) break;
+      if (embd_pin_pending_ && ev_embd_copied_) {
+        host_spin_wait_event(ev_embd_copied_);
+        embd_pin_pending_ = false;
+      }
+      if (n_swa > 0) {
+        std::memcpy(h_batch_commit_src_swa_pin_, src_swa.data() + off, static_cast<size_t>(n_swa) * sizeof(int32_t));
+        std::memcpy(h_batch_commit_dst_swa_pin_, dst_swa.data() + off, static_cast<size_t>(n_swa) * sizeof(int32_t));
+        AXD_F1_CK(cudaMemcpyAsync(d_batch_commit_src_swa_, h_batch_commit_src_swa_pin_,
+                                  static_cast<size_t>(n_swa) * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, compute_stream_));
+        AXD_F1_CK(cudaMemcpyAsync(d_batch_commit_dst_swa_, h_batch_commit_dst_swa_pin_,
+                                  static_cast<size_t>(n_swa) * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, compute_stream_));
+      }
+      if (n_glob > 0) {
+        std::memcpy(h_batch_commit_src_glob_pin_, src_glob.data() + off, static_cast<size_t>(n_glob) * sizeof(int32_t));
+        std::memcpy(h_batch_commit_dst_glob_pin_, dst_glob.data() + off, static_cast<size_t>(n_glob) * sizeof(int32_t));
+        AXD_F1_CK(cudaMemcpyAsync(d_batch_commit_src_glob_, h_batch_commit_src_glob_pin_,
+                                  static_cast<size_t>(n_glob) * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, compute_stream_));
+        AXD_F1_CK(cudaMemcpyAsync(d_batch_commit_dst_glob_, h_batch_commit_dst_glob_pin_,
+                                  static_cast<size_t>(n_glob) * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, compute_stream_));
+      }
+      if (ev_embd_copied_) {
+        AXD_F1_CK(cudaEventRecord(ev_embd_copied_, compute_stream_));
+        embd_pin_pending_ = true;
+      }
+      if (kv_fp4_) {
+        k_fitq1_commit_kv_batch_all_layers<2><<<grid, 256, 0, compute_stream_>>>(
+            d_kv_commit_descs_, d_batch_commit_src_swa_, d_batch_commit_dst_swa_, n_swa,
+            d_batch_commit_src_glob_, d_batch_commit_dst_glob_, n_glob);
+      } else if (kv_int8_) {
+        k_fitq1_commit_kv_batch_all_layers<1><<<grid, 256, 0, compute_stream_>>>(
+            d_kv_commit_descs_, d_batch_commit_src_swa_, d_batch_commit_dst_swa_, n_swa,
+            d_batch_commit_src_glob_, d_batch_commit_dst_glob_, n_glob);
+      } else {
+        k_fitq1_commit_kv_batch_all_layers<0><<<grid, 256, 0, compute_stream_>>>(
+            d_kv_commit_descs_, d_batch_commit_src_swa_, d_batch_commit_dst_swa_, n_swa,
+            d_batch_commit_src_glob_, d_batch_commit_dst_glob_, n_glob);
+      }
     }
   }
 
@@ -2355,14 +2457,29 @@ class Fitq1EngineBackend final : public EngineBackend {
     int shared = shared_g;
     if (has_swa_layers_) {
       int shared_s = 0;
-      if (!paged_swa_.prepare_slot_for_prompt(slot_id, prompt_tokens, shared_s, allow_prefix_share)) {
+      if (!paged_swa_.prepare_slot_for_prompt(
+              slot_id, prompt_tokens, shared_s, allow_prefix_share && (shared_g > 0),
+              shared_g, uniform_swa_win_)) {
         paged_glob_.release_slot(slot_id);
         vx::fail("Fitq1EngineBackend::prepare_slot_prefix: paged SWA KV pool exhausted for slot {}", slot_id);
       }
-      if (shared_g != shared_s) {
-        paged_glob_.prepare_slot_for_prompt(slot_id, prompt_tokens, shared_g, false);
-        paged_swa_.prepare_slot_for_prompt(slot_id, prompt_tokens, shared_s, false);
-        shared = 0;
+      if (shared_s < shared_g) {
+        if (!paged_glob_.prepare_slot_for_prompt(
+                slot_id, prompt_tokens, shared_g, shared_s > 0, shared_s)) {
+          paged_swa_.release_slot(slot_id);
+          vx::fail("Fitq1EngineBackend::prepare_slot_prefix: paged global KV pool exhausted for slot {}", slot_id);
+        }
+        if (shared_g != shared_s) {
+          if (!paged_glob_.prepare_slot_for_prompt(slot_id, prompt_tokens, shared_g, false) ||
+              !paged_swa_.prepare_slot_for_prompt(slot_id, prompt_tokens, shared_s, false)) {
+            paged_glob_.release_slot(slot_id);
+            paged_swa_.release_slot(slot_id);
+            vx::fail("Fitq1EngineBackend::prepare_slot_prefix: paged KV pool exhausted on fallback for slot {}", slot_id);
+          }
+          shared = 0;
+        } else {
+          shared = shared_s;
+        }
       } else {
         shared = shared_g;
       }
@@ -2488,7 +2605,9 @@ class Fitq1EngineBackend final : public EngineBackend {
     const bool same = (layer_ids.size() == tap_layer_ids_.size()) &&
                       std::equal(layer_ids.begin(), layer_ids.end(), tap_layer_ids_.begin());
     on_prefill_tap_chunk_ = std::move(on_prefill_chunk);
+    on_slot_prefill_tap_chunk_ = nullptr;
     prefill_tap_min_pos_ = std::max(0, min_prefill_tap_pos);
+    prefill_tap_min_pos_per_slot_.assign(static_cast<size_t>(max_slots_), prefill_tap_min_pos_);
     if (same && (layer_ids.empty() || d_tap_bf16_ != nullptr)) return;
     invalidate_cuda_graphs();
     tap_layer_ids_.assign(layer_ids.begin(), layer_ids.end());
@@ -2506,6 +2625,19 @@ class Fitq1EngineBackend final : public EngineBackend {
       AXD_F1_CK(cudaMalloc(&d_tap_bf16_, need));
       d_tap_alloc_bytes_ = need;
     }
+  }
+
+  void set_slot_prefill_tap_callback(SlotPrefillTapCallback on_slot_prefill_chunk) override {
+    on_slot_prefill_tap_chunk_ = std::move(on_slot_prefill_chunk);
+    if (on_slot_prefill_tap_chunk_) on_prefill_tap_chunk_ = nullptr;
+  }
+
+  void set_slot_prefill_tap_min_pos(int slot_id, int min_prefill_tap_pos) override {
+    validate_slot(slot_id);
+    if (static_cast<size_t>(slot_id) >= prefill_tap_min_pos_per_slot_.size()) {
+      prefill_tap_min_pos_per_slot_.resize(static_cast<size_t>(max_slots_), prefill_tap_min_pos_);
+    }
+    prefill_tap_min_pos_per_slot_[static_cast<size_t>(slot_id)] = std::max(0, min_prefill_tap_pos);
   }
 
   const uint16_t* tap_buffer_bf16() const override { return d_tap_bf16_; }
@@ -2663,14 +2795,16 @@ class Fitq1EngineBackend final : public EngineBackend {
       std::vector<int32_t> pos(static_cast<size_t>(chunk));
       std::vector<int32_t> sl_swa, sl_glob;
       if (use_paged_kv_) {
-        if (!paged_glob_.ensure_capacity(slot_id, cur_seq + chunk)) {
+        std::vector<std::pair<int32_t, int32_t>> cow_glob, cow_swa;
+        if (!paged_glob_.prepare_write_range(slot_id, cur_seq, chunk, cow_glob)) {
           vx::fail("Fitq1EngineBackend::prefill_slot: paged global KV pool exhausted (slot={}, len={})",
                    slot_id, cur_seq + chunk);
         }
-        if (has_swa_layers_ && !paged_swa_.ensure_capacity(slot_id, cur_seq + chunk)) {
+        if (has_swa_layers_ && !paged_swa_.prepare_write_range(slot_id, cur_seq, chunk, cow_swa)) {
           vx::fail("Fitq1EngineBackend::prefill_slot: paged SWA KV pool exhausted (slot={}, len={})",
                    slot_id, cur_seq + chunk);
         }
+        exec_paged_cow_copies(cow_swa, cow_glob);
         upload_slot_block_table(slot_id);
         sl_glob.resize(static_cast<size_t>(chunk));
         if (has_swa_layers_) sl_swa.resize(static_cast<size_t>(chunk));
@@ -2722,24 +2856,27 @@ class Fitq1EngineBackend final : public EngineBackend {
                    nullptr, d_bt_swa, d_bt_glob);
       cur_seq += chunk;
       cur_max_seq = std::max(cur_max_seq, cur_seq);
-      if (use_paged_kv_ && has_swa_layers_ && cur_seq > min_swa_win_ + kPrefillChunkSize) {
-        paged_swa_.trim_swa_prefix(slot_id, cur_seq - min_swa_win_);
+      if (use_paged_kv_ && has_swa_layers_ && cur_seq > uniform_swa_win_ + kPrefillChunkSize) {
+        paged_swa_.trim_swa_prefix(slot_id, cur_seq - uniform_swa_win_);
       }
       if (slot_id == 0) {
         seq_len_ = cur_seq;
         max_seq_since_reset_ = cur_max_seq;
       }
-      if (on_prefill_tap_chunk_ && d_tap_bf16_ != nullptr &&
-          (prefill_tap_min_pos_ <= 0 || (chunk_start_pos + chunk > prefill_tap_min_pos_))) {
+      const int min_tap_pos = slot_prefill_tap_min_pos(slot_id);
+      if ((on_slot_prefill_tap_chunk_ || on_prefill_tap_chunk_) && d_tap_bf16_ != nullptr &&
+          (min_tap_pos <= 0 || (chunk_start_pos + chunk > min_tap_pos))) {
         AXD_F1_CK(cudaStreamSynchronize(compute_stream_));
         const size_t tap_row_elems = tap_layer_ids_.size() * static_cast<size_t>(spec_.n_embd);
-        const int start_sub = (prefill_tap_min_pos_ > chunk_start_pos)
-                                  ? (prefill_tap_min_pos_ - chunk_start_pos)
-                                  : 0;
+        const int start_sub = (min_tap_pos > chunk_start_pos) ? (min_tap_pos - chunk_start_pos) : 0;
         for (int sub = start_sub; sub < chunk; sub += kPrefillChunkSize) {
           const int n_sub = std::min(kPrefillChunkSize, chunk - sub);
-          on_prefill_tap_chunk_(d_tap_bf16_ + static_cast<size_t>(sub) * tap_row_elems,
-                                chunk_start_pos + sub, n_sub);
+          const uint16_t* tap_ptr = d_tap_bf16_ + static_cast<size_t>(sub) * tap_row_elems;
+          if (on_slot_prefill_tap_chunk_) {
+            on_slot_prefill_tap_chunk_(slot_id, tap_ptr, chunk_start_pos + sub, n_sub);
+          } else {
+            on_prefill_tap_chunk_(tap_ptr, chunk_start_pos + sub, n_sub);
+          }
         }
       }
       if (is_last && stage_.is_last) {
@@ -2775,14 +2912,14 @@ class Fitq1EngineBackend final : public EngineBackend {
     int max_seq_toks = 0;
     int max_prefix_len = 0;
     int n_finished = 0;
-    uint32_t used_mask = 0u;
+    uint8_t used_slots[kMaxBatchSlots] = {};
     for (int s = 0; s < n_seqs; ++s) {
       const auto& sl = slices[static_cast<size_t>(s)];
       validate_slot(sl.slot_id);
-      if ((used_mask & (1u << sl.slot_id)) != 0u) {
+      if (used_slots[static_cast<size_t>(sl.slot_id)] != 0u) {
         vx::fail("Fitq1EngineBackend::prefill_batch: duplicate slot_id {}", sl.slot_id);
       }
-      used_mask |= (1u << sl.slot_id);
+      used_slots[static_cast<size_t>(sl.slot_id)] = 1u;
       const int mc = static_cast<int>(sl.tokens.size());
       if (mc <= 0) vx::fail("Fitq1EngineBackend::prefill_batch: empty slice for slot {}", sl.slot_id);
       const int cur_seq = slot_seq_len_[static_cast<size_t>(sl.slot_id)];
@@ -2865,14 +3002,16 @@ class Fitq1EngineBackend final : public EngineBackend {
       const int mc = static_cast<int>(sl.tokens.size());
       const int cur_seq = slot_seq_len_[static_cast<size_t>(sid)];
       if (use_paged_kv_) {
-        if (!paged_glob_.ensure_capacity(sid, cur_seq + mc)) {
+        std::vector<std::pair<int32_t, int32_t>> cow_glob, cow_swa;
+        if (!paged_glob_.prepare_write_range(sid, cur_seq, mc, cow_glob)) {
           vx::fail("Fitq1EngineBackend::prefill_batch: paged global KV pool exhausted (slot={}, len={})",
                    sid, cur_seq + mc);
         }
-        if (has_swa_layers_ && !paged_swa_.ensure_capacity(sid, cur_seq + mc)) {
+        if (has_swa_layers_ && !paged_swa_.prepare_write_range(sid, cur_seq, mc, cow_swa)) {
           vx::fail("Fitq1EngineBackend::prefill_batch: paged SWA KV pool exhausted (slot={}, len={})",
                    sid, cur_seq + mc);
         }
+        exec_paged_cow_copies(cow_swa, cow_glob);
         upload_slot_block_table(sid);
       }
       const int base_swa = use_paged_kv_ ? sid : (sid * swa_stride);
@@ -2962,8 +3101,8 @@ class Fitq1EngineBackend final : public EngineBackend {
       int& cur_max_seq = slot_max_seq_[static_cast<size_t>(sid)];
       cur_seq += static_cast<int>(sl.tokens.size());
       cur_max_seq = std::max(cur_max_seq, cur_seq);
-      if (use_paged_kv_ && has_swa_layers_ && cur_seq > min_swa_win_ + kPrefillChunkSize) {
-        paged_swa_.trim_swa_prefix(sid, cur_seq - min_swa_win_);
+      if (use_paged_kv_ && has_swa_layers_ && cur_seq > uniform_swa_win_ + kPrefillChunkSize) {
+        paged_swa_.trim_swa_prefix(sid, cur_seq - uniform_swa_win_);
       }
       if (sid == 0) {
         seq_len_ = cur_seq;
@@ -3183,12 +3322,14 @@ class Fitq1EngineBackend final : public EngineBackend {
     std::vector<int32_t> pos(static_cast<size_t>(chunk));
     std::vector<int32_t> sl_swa, sl_glob;
     if (use_paged_kv_) {
-      if (!paged_glob_.ensure_capacity(slot_id, cur_seq + chunk)) {
+      std::vector<std::pair<int32_t, int32_t>> cow_glob, cow_swa;
+      if (!paged_glob_.prepare_write_range(slot_id, cur_seq, chunk, cow_glob)) {
         vx::fail("Fitq1EngineBackend::pipeline_prefill_chunk: paged global pool exhausted");
       }
-      if (has_swa_layers_ && !paged_swa_.ensure_capacity(slot_id, cur_seq + chunk)) {
+      if (has_swa_layers_ && !paged_swa_.prepare_write_range(slot_id, cur_seq, chunk, cow_swa)) {
         vx::fail("Fitq1EngineBackend::pipeline_prefill_chunk: paged SWA pool exhausted");
       }
+      exec_paged_cow_copies(cow_swa, cow_glob);
       upload_slot_block_table(slot_id);
       sl_glob.resize(static_cast<size_t>(chunk));
       if (has_swa_layers_) sl_swa.resize(static_cast<size_t>(chunk));
@@ -3444,14 +3585,14 @@ class Fitq1EngineBackend final : public EngineBackend {
     int total_m = 0;
     int max_seq_toks = 0;
     int max_prefix_len = 0;
-    uint32_t used_slot_mask = 0u;
+    uint8_t used_slots[kMaxBatchSlots] = {};
     for (int s = 0; s < n_seqs; ++s) {
       const auto& w = windows[static_cast<size_t>(s)];
       validate_slot(w.slot_id);
-      if ((used_slot_mask & (1u << w.slot_id)) != 0u) {
+      if (used_slots[static_cast<size_t>(w.slot_id)] != 0u) {
         vx::fail("Fitq1EngineBackend::evaluate_batch: duplicate slot_id {}", w.slot_id);
       }
-      used_slot_mask |= (1u << w.slot_id);
+      used_slots[static_cast<size_t>(w.slot_id)] = 1u;
       const int mc = static_cast<int>(w.tokens.size());
       if (mc <= 0 || mc > kMaxSpecWindow) {
         vx::fail("Fitq1EngineBackend::evaluate_batch: slot {} tokens.size()={} out of [1, {}]",
@@ -3534,12 +3675,14 @@ class Fitq1EngineBackend final : public EngineBackend {
       const bool direct_ar = (mc == 1 && w.parent.empty());
       if (use_paged_kv_) {
         if (direct_ar) {
-          if (!paged_glob_.ensure_capacity(sid, sl + 1)) {
+          std::vector<std::pair<int32_t, int32_t>> cow_glob, cow_swa;
+          if (!paged_glob_.prepare_write_range(sid, sl, 1, cow_glob)) {
             vx::fail("Fitq1EngineBackend::evaluate_batch: paged global KV pool exhausted for slot {}", sid);
           }
-          if (has_swa_layers_ && !paged_swa_.ensure_capacity(sid, sl + 1)) {
+          if (has_swa_layers_ && !paged_swa_.prepare_write_range(sid, sl, 1, cow_swa)) {
             vx::fail("Fitq1EngineBackend::evaluate_batch: paged SWA KV pool exhausted for slot {}", sid);
           }
+          exec_paged_cow_copies(cow_swa, cow_glob);
         }
         upload_slot_block_table(sid);
       }
@@ -3688,12 +3831,14 @@ class Fitq1EngineBackend final : public EngineBackend {
       const int base_swa = c.slot_id * swa_stride;
       const int base_glob = c.slot_id * glob_stride;
       if (use_paged_kv_) {
-        if (!paged_glob_.ensure_capacity(c.slot_id, sl + K)) {
+        std::vector<std::pair<int32_t, int32_t>> cow_glob, cow_swa;
+        if (!paged_glob_.prepare_write_range(c.slot_id, sl, K, cow_glob)) {
           vx::fail("commit_batch_paths: paged global KV pool exhausted for slot {}", c.slot_id);
         }
-        if (has_swa_layers_ && !paged_swa_.ensure_capacity(c.slot_id, sl + K)) {
+        if (has_swa_layers_ && !paged_swa_.prepare_write_range(c.slot_id, sl, K, cow_swa)) {
           vx::fail("commit_batch_paths: paged SWA KV pool exhausted for slot {}", c.slot_id);
         }
+        exec_paged_cow_copies(cow_swa, cow_glob);
       }
       for (int step = 0; step < K; ++step) {
         const int node = c.accepted_nodes[static_cast<size_t>(step)];
@@ -3718,8 +3863,11 @@ class Fitq1EngineBackend final : public EngineBackend {
       }
       sl += K;
       slot_max_seq_[static_cast<size_t>(c.slot_id)] = std::max(slot_max_seq_[static_cast<size_t>(c.slot_id)], sl);
-      if (use_paged_kv_ && has_swa_layers_ && sl > min_swa_win_ + kPrefillChunkSize) {
-        paged_swa_.trim_swa_prefix(c.slot_id, sl - min_swa_win_);
+      if (use_paged_kv_ && has_swa_layers_ && sl > uniform_swa_win_ + kPrefillChunkSize) {
+        paged_swa_.trim_swa_prefix(c.slot_id, sl - uniform_swa_win_);
+      }
+      if (use_paged_kv_) {
+        upload_slot_block_table(c.slot_id);
       }
       if (c.slot_id == 0) {
         seq_len_ = sl;
@@ -5047,7 +5195,8 @@ class Fitq1EngineBackend final : public EngineBackend {
         if (batch_args != nullptr) {
           const int ns = kern::gpu::compute_flash_batch_splits(
               M, batch_args->n_seqs, batch_args->max_seq_toks, batch_args->max_prefix_len,
-              ls.n_head, ls.n_head_kv, ls.head_dim, ls.is_sliding, ls.sliding_window);
+              ls.n_head, ls.n_head_kv, ls.head_dim, ls.is_sliding, ls.sliding_window,
+              h_tree_mask != nullptr);
           sp_hash ^= (static_cast<uint64_t>(ns) + 1ULL) *
                      (0x9E3779B97F4A7C15ULL + static_cast<uint64_t>(l) * 0x94D049BB133111EBULL);
         }
@@ -5098,6 +5247,9 @@ class Fitq1EngineBackend final : public EngineBackend {
           return;
         }
         // seen == 1: capture graph cleanly after warmup has initialized all Split-K scratch & SMEM attributes!
+#if defined(CX_ARCH_PACK_HOPPER)
+        vx::arch::hopper::prealloc_hopper_fa3_splitkv_scratch(cfg_.device, compute_stream_);
+#endif
         cudaGraph_t graph = nullptr;
         {
           vx::gpu::ScopedStreamCapture cap(compute_stream_);
@@ -5259,8 +5411,10 @@ class Fitq1EngineBackend final : public EngineBackend {
             d_x_, spec_.n_embd, d_ffn_accum_, spec_.n_embd, nullptr, 0,
             ls.has_post_ffn_norm ? rt.d_post_ffn_norm : nullptr,
             rt.d_layer_scalar, spec_.n_embd, post_eps, spec_.norm_add_unit_offset);
+        const int cur_min_tap_pos =
+            (batch_args != nullptr) ? 0 : slot_prefill_tap_min_pos(active_prefill_slot_);
         if (d_tap_bf16_ != nullptr && !tap_layer_ids_.empty() &&
-            (!is_prefill_chunk || prefill_tap_min_pos_ <= 0 || (prefix_before + M > prefill_tap_min_pos_))) {
+            (!is_prefill_chunk || cur_min_tap_pos <= 0 || (prefix_before + M > cur_min_tap_pos))) {
           const int num_taps = static_cast<int>(tap_layer_ids_.size());
           for (int ts = 0; ts < num_taps; ++ts) {
             if (tap_layer_ids_[static_cast<size_t>(ts)] == l) {
@@ -5535,8 +5689,10 @@ class Fitq1EngineBackend final : public EngineBackend {
       dp_toc(dp_post);
 
       // Capture DFlash Target Taps if enabled
+      const int cur_min_tap_pos_off =
+          (batch_args != nullptr) ? 0 : slot_prefill_tap_min_pos(active_prefill_slot_);
       if (d_tap_bf16_ != nullptr && !tap_layer_ids_.empty() &&
-          (!is_prefill_chunk || prefill_tap_min_pos_ <= 0 || (prefix_before + M > prefill_tap_min_pos_))) {
+          (!is_prefill_chunk || cur_min_tap_pos_off <= 0 || (prefix_before + M > cur_min_tap_pos_off))) {
         const int num_taps = static_cast<int>(tap_layer_ids_.size());
         for (int ts = 0; ts < num_taps; ++ts) {
           if (tap_layer_ids_[static_cast<size_t>(ts)] == l) {
@@ -5630,7 +5786,8 @@ class Fitq1EngineBackend final : public EngineBackend {
       return false;
     }
 
-    const bool want_taps = (on_prefill_tap_chunk_ && d_tap_bf16_ != nullptr && !tap_layer_ids_.empty());
+    const bool want_taps = ((on_slot_prefill_tap_chunk_ || on_prefill_tap_chunk_) &&
+                            d_tap_bf16_ != nullptr && !tap_layer_ids_.empty());
     const int num_taps = want_taps ? static_cast<int>(tap_layer_ids_.size()) : 0;
     std::vector<std::vector<uint16_t>> h_sc_taps_slot;
     std::vector<uint16_t> h_tap_interleave;
@@ -5941,7 +6098,11 @@ class Fitq1EngineBackend final : public EngineBackend {
           AXD_F1_CK(cudaMemcpy(d_tap_bf16_, h_tap_interleave.data(),
                                static_cast<size_t>(n_sub) * tap_row_elems * sizeof(uint16_t),
                                cudaMemcpyHostToDevice));
-          on_prefill_tap_chunk_(d_tap_bf16_, sc_base_pos + sub, n_sub);
+          if (on_slot_prefill_tap_chunk_) {
+            on_slot_prefill_tap_chunk_(active_prefill_slot_, d_tap_bf16_, sc_base_pos + sub, n_sub);
+          } else if (on_prefill_tap_chunk_) {
+            on_prefill_tap_chunk_(d_tap_bf16_, sc_base_pos + sub, n_sub);
+          }
         }
       }
 
@@ -5982,7 +6143,7 @@ class Fitq1EngineBackend final : public EngineBackend {
   bool kv_fp4_ = false;
   bool use_paged_kv_ = false;
   bool has_swa_layers_ = false;
-  int min_swa_win_ = 0;
+  int uniform_swa_win_ = 0;
   int bt_stride_ = 0;
   int paged_glob_blocks_ = 0;
   int paged_swa_blocks_ = 0;
@@ -6147,7 +6308,16 @@ class Fitq1EngineBackend final : public EngineBackend {
   uint16_t* d_tap_bf16_ = nullptr;
   size_t d_tap_alloc_bytes_ = 0;
   PrefillTapCallback on_prefill_tap_chunk_;
+  SlotPrefillTapCallback on_slot_prefill_tap_chunk_;
   int prefill_tap_min_pos_ = 0;
+  std::vector<int> prefill_tap_min_pos_per_slot_;
+
+  int slot_prefill_tap_min_pos(int slot_id) const noexcept {
+    if (slot_id >= 0 && static_cast<size_t>(slot_id) < prefill_tap_min_pos_per_slot_.size()) {
+      return prefill_tap_min_pos_per_slot_[static_cast<size_t>(slot_id)];
+    }
+    return prefill_tap_min_pos_;
+  }
 
   std::unique_ptr<vx::dense_fitq1_cpu::Fitq1DenseFfnCpuPool> cpu_pool_;
   std::unique_ptr<vx::dense_fitq2_cpu::Fitq2DenseFfnCpuPool> cpu_pool_v2_;

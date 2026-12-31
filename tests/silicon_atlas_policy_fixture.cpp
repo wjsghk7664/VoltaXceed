@@ -207,6 +207,10 @@ int main() {
       }
     } else {
       (void)cudaGetLastError();
+      const char* req_gpu = std::getenv("VX_REQUIRE_GPU");
+      if (req_gpu != nullptr && req_gpu[0] != '\0' && std::atoi(req_gpu) != 0) {
+        check(false, "T8.0: VX_REQUIRE_GPU=1 set but no CUDA device is visible");
+      }
     }
   }
 #endif

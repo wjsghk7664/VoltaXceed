@@ -6115,12 +6115,16 @@ __device__ __forceinline__ void m5_dsa_radix_select_body(
     uint32_t& sh_b1, uint32_t& sh_b2, uint32_t& sh_b3, uint32_t& sh_thresh,
     int& sh_rem, int& sh_out_cnt, int& sh_eq_cnt, int32_t* __restrict__ out) {
   auto warp_hist_add = [&](bool match, uint32_t bin) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
     const uint32_t active = __ballot_sync(0xffffffffu, match);
     if (!match) return;
     const uint32_t same = __match_any_sync(active, bin);
     if (lane == (__ffs(static_cast<int>(same)) - 1)) {
       atomicAdd(&hist[bin], static_cast<uint32_t>(__popc(same)));
     }
+#else
+    if (match) atomicAdd(&hist[bin], 1u);
+#endif
   };
   const bool align16 = ((reinterpret_cast<uintptr_t>(keys) & 15u) == 0u);
   const int n4 = kv_len >> 2;

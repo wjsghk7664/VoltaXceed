@@ -100,6 +100,7 @@ struct Scheduler::Req {
   bool think_open_allowed = false;  // may enter <think> when model emits think_start_id near start of reply
   bool think_header_pending = false;  // waiting for optional channel header token (e.g. Gemma 4 "thought") right after think_start_id
   bool suppress_overlap = false;  // suppress L1 window overlap near or at reasoning budget cap
+  bool kv_contaminated = false;   // true when speculative commit diverged from delivered tokens (never park slot)
   int think_tokens = 0;           // tokens generated inside <think>
   std::string vision_key;         // SHA-256 summary of vision spans (empty for text-only)
   size_t first_vision_pos = std::numeric_limits<size_t>::max();  // index of first vision token in prompt
@@ -372,6 +373,34 @@ uint64_t Scheduler::submit_local(GenRequest g) {
   r->vision_key = vision::build_vision_cache_key(r->g.vision_spans);
   for (const auto& sp : r->g.vision_spans) {
     if (sp.token_offset >= 0) r->first_vision_pos = std::min(r->first_vision_pos, static_cast<size_t>(sp.token_offset));
+  }
+  if (r->g.ds41_vision_spans && !r->g.ds41_vision_spans->empty()) {
+    uint64_t h1 = 14695981039346656037ULL;
+    uint64_t h2 = 0x9E3779B97F4A7C15ULL;
+    auto mix2 = [&](uint64_t v) {
+      h1 ^= v;
+      h1 *= 1099511628211ULL;
+      h2 = (h2 ^ (v + 0x9E3779B97F4A7C15ULL + (h2 << 6) + (h2 >> 2))) * 0xBF58476D1CE4E5B9ULL;
+    };
+    mix2(static_cast<uint64_t>(r->g.ds41_vision_spans->size()));
+    for (const auto& sp : *r->g.ds41_vision_spans) {
+      r->first_vision_pos = std::min(r->first_vision_pos, sp.start);
+      mix2(static_cast<uint64_t>(sp.start));
+      mix2(static_cast<uint64_t>(sp.len));
+      mix2(static_cast<uint64_t>(sp.embeds_f16.size()));
+      const size_t n = sp.embeds_f16.size();
+      size_t idx = 0;
+      for (; idx + 4 <= n; idx += 4) {
+        const uint64_t packed =
+            static_cast<uint64_t>(sp.embeds_f16[idx]) |
+            (static_cast<uint64_t>(sp.embeds_f16[idx + 1]) << 16) |
+            (static_cast<uint64_t>(sp.embeds_f16[idx + 2]) << 32) |
+            (static_cast<uint64_t>(sp.embeds_f16[idx + 3]) << 48);
+        mix2(packed);
+      }
+      for (; idx < n; ++idx) mix2(static_cast<uint64_t>(sp.embeds_f16[idx]));
+    }
+    r->vision_key += std::format("|ds41:{:016x}{:016x}", h1, h2);
   }
   if (!r->g.sampler.prose && c_.prose) r->g.sampler.prose = c_.prose;
   if (r->g.sampler.prose) {
@@ -2705,11 +2734,15 @@ void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks, const std::vec
   if (lps && lps->size() == toks.size()) keep_lps.reserve(toks.size());
   Finish f = Finish::None;
   int32_t next_root = toks.empty() ? -1 : toks.back();
+  const size_t committed_in_toks = toks.empty() ? 0u : (toks.size() - 1u);
   for (size_t i = 0; i < toks.size(); ++i) {
     int32_t t = toks[i];
+    bool stop_after_think_cap = false;
     // Reasoning budget guard (adapted from BASALT src/server/service.py:324-328, MIT):
     // track tokens generated inside <think>...</think>; when the budget is reached on the uncommitted bonus token
     // (i + 1 == toks.size()), replace it with </think> so both the output stream and the next decode window exit <think>.
+    // If reached mid-speculative-chain (i + 1 < toks.size()), cap immediately without overshooting think_cap and mark
+    // the slot's KV contaminated so finish() discards rather than parks the diverged KV state.
     if (!r.in_think && r.think_open_allowed) {
       if (t == r.g.think_start_id) {
         r.in_think = true;
@@ -2741,16 +2774,29 @@ void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks, const std::vec
         if (think_cap > 0 && r.think_tokens + 8 >= think_cap) {
           r.suppress_overlap = true;
         }
-        if (think_cap > 0 && r.think_tokens >= think_cap && r.g.think_end_id >= 0 && i + 1 == toks.size()) {
-          if (!b_.has_inflight_overlap()) {
-            t = r.g.think_end_id;
-            next_root = t;
-            r.in_think = false;
-            r.suppress_overlap = false;
+        if (think_cap > 0 && r.think_tokens >= think_cap && r.g.think_end_id >= 0) {
+          if (i + 1 == toks.size()) {
+            if (!b_.has_inflight_overlap()) {
+              t = r.g.think_end_id;
+              next_root = t;
+              r.in_think = false;
+              r.suppress_overlap = false;
+            } else {
+              // An overlap wave is already in flight with the committed root; keep in_think and suppress_overlap set so
+              // the next window drains the wave cleanly and replaces its bonus token with </think>.
+              r.suppress_overlap = true;
+            }
           } else {
-            // An overlap wave is already in flight with the committed root; keep in_think and suppress_overlap set so
-            // the next window drains the wave cleanly and replaces its bonus token with </think>.
-            r.suppress_overlap = true;
+            r.kv_contaminated = true;
+            stop_after_think_cap = true;
+            if (!b_.has_inflight_overlap()) {
+              t = r.g.think_end_id;
+              next_root = t;
+              r.in_think = false;
+              r.suppress_overlap = false;
+            } else {
+              r.suppress_overlap = true;
+            }
           }
         }
       }
@@ -2762,6 +2808,11 @@ void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks, const std::vec
     if ((!no_eos_stop && (!r.g.ignore_eos || r.g.sampler.grammar != nullptr) &&
          std::find(eos.begin(), eos.end(), t) != eos.end()) ||
         std::find(r.g.stop_tokens.begin(), r.g.stop_tokens.end(), t) != r.g.stop_tokens.end()) {
+      if (i < committed_in_toks) {
+        const size_t excess = committed_in_toks - i;
+        if (r.hist.size() >= excess) r.hist.resize(r.hist.size() - excess);
+        r.kv_contaminated = true;
+      }
       f = Finish::Stop;
       break;
     }
@@ -2781,11 +2832,24 @@ void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks, const std::vec
       r.repeat_cnt = 1;
     }
     if (rep_stop > 0 && r.repeat_cnt >= rep_stop) {
+      if (i + 1 < committed_in_toks) {
+        const size_t excess = committed_in_toks - (i + 1);
+        if (r.hist.size() >= excess) r.hist.resize(r.hist.size() - excess);
+        r.kv_contaminated = true;
+      }
       f = Finish::Length;
       break;
     }
     if (r.g.max_tokens >= 0 && r.generated >= r.g.max_tokens) {
+      if (i + 1 < committed_in_toks) {
+        const size_t excess = committed_in_toks - (i + 1);
+        if (r.hist.size() >= excess) r.hist.resize(r.hist.size() - excess);
+        r.kv_contaminated = true;
+      }
       f = Finish::Length;
+      break;
+    }
+    if (stop_after_think_cap) {
       break;
     }
   }
@@ -2828,7 +2892,10 @@ void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks, const std::vec
         finish(r, Finish::Error, "sink on_tokens callback failed", 500);
         return;
       }
-      if (!want_more && f == Finish::None) f = Finish::Stop;
+      if (!want_more && f == Finish::None) {
+        if (committed_in_toks > 0) r.kv_contaminated = true;
+        f = Finish::Stop;
+      }
     }
   }
   if (f == Finish::None && static_cast<int>(r.hist.size()) + 2 >= b_.info().max_context) f = Finish::ContextFull;
@@ -2885,6 +2952,7 @@ void Scheduler::finish(Req& r, Finish f, const std::string& err, int err_status)
     }
   }
   const bool park = !backend_faulted_ && !b_.has_inflight_overlap() && !b_.info().exact_prompt_reuse_only &&
+                    !r.kv_contaminated &&
                     (f == Finish::Stop || f == Finish::Length) && r.g.reuse && c_.park_slots > 0 &&
                     static_cast<int>(r.hist.size()) >= c_.min_reuse_tokens &&
                     static_cast<int>(r.hist.size()) == slot_pos;
@@ -3162,6 +3230,10 @@ bool Scheduler::tick() {
       items[0].prefix_tokens = r.fed;
       items[0].remaining_tokens = remaining;
       items[0].segment_tokens = segment;
+      items[0].chunk_start_pos = r.fed;
+      if (r.g.ds41_vision_spans && !r.g.ds41_vision_spans->empty()) {
+        items[0].ds41_vision_spans = r.g.ds41_vision_spans;
+      }
       items[0].cancel_fn = [this, rid = r.id, sink = r.g.sink]() -> bool {
         if (safe_cancelled(sink.get())) return true;
         std::lock_guard lk(mu_);
@@ -3350,16 +3422,26 @@ DecodeItem Scheduler::item_for(Req& r, int need) const {
       it.policy.relax_r = it.relax_r >= 0.f ? it.relax_r : 0.f;
     }
   }
+  const int think_cap = r.g.max_think_tokens >= 0 ? r.g.max_think_tokens : c_.max_think_tokens;
+  const bool active_think_cap = (think_cap > 0 && r.g.think_end_id >= 0 && (r.in_think || r.think_open_allowed));
+  const int think_draft_cap = !active_think_cap
+                                  ? std::numeric_limits<int>::max()
+                                  : (r.in_think ? std::max(0, think_cap - r.think_tokens - 1)
+                                                : std::max(0, think_cap));
   const int min_tok_draft_cap = active_min_tok ? std::max(0, r.g.min_tokens - r.generated - 1) : std::numeric_limits<int>::max();
-  if (active_min_tok) {
+  const int draft_cap = std::min(min_tok_draft_cap, think_draft_cap);
+  if (active_min_tok || active_think_cap) {
     it.policy.hard_max_draft = (it.policy.hard_max_draft >= 0)
-                                   ? std::min<int32_t>(it.policy.hard_max_draft, static_cast<int32_t>(min_tok_draft_cap))
-                                   : static_cast<int32_t>(min_tok_draft_cap);
+                                   ? std::min<int32_t>(it.policy.hard_max_draft, static_cast<int32_t>(draft_cap))
+                                   : static_cast<int32_t>(draft_cap);
   }
-  it.policy.max_nodes = std::min(std::max(0, need - 1), min_tok_draft_cap);
+  it.policy.max_nodes = std::min(std::max(0, need - 1), draft_cap);
   if (it.policy.max_nodes > 0 &&
       (it.policy.max_depth == 0 || (it.policy.branch <= 1 && r.g.draft_nodes > c_.policy.max_nodes))) {
     it.policy.max_depth = std::max(it.policy.max_depth, it.policy.max_nodes);
+  }
+  if (active_think_cap) {
+    it.policy.max_depth = std::min(it.policy.max_depth, draft_cap);
   }
   // the deepest draft node stays inside the context: root at hist.size(), node at depth d at hist.size() + d <= ctx - 1
   // (a fully accepted chain must not commit past the request's KV pages)
@@ -3376,8 +3458,8 @@ DecodeItem Scheduler::item_for(Req& r, int need) const {
   const int rem = r.g.max_tokens > 0 ? (r.g.max_tokens - r.generated) : clamped_room;
   const bool any_pf = !queue_.empty() || (inflight_.load(std::memory_order_relaxed) > static_cast<int>(active_.size())) ||
                       std::any_of(active_.begin(), active_.end(), [](const auto& a) { return a->state == Req::State::Prefill; });
-  const int think_cap = r.g.max_think_tokens >= 0 ? r.g.max_think_tokens : c_.max_think_tokens;
-  const bool near_think_cap = (think_cap > 0 && r.in_think && r.think_tokens + 8 >= think_cap);
+  const bool near_think_cap =
+      (think_cap > 0 && ((r.in_think && r.think_tokens + 8 >= think_cap) || (r.think_open_allowed && think_cap <= 8)));
   const bool near_min_tok_end = (active_min_tok && (r.g.min_tokens - r.generated <= 8));
   it.suppress_overlap = r.suppress_overlap || near_think_cap || near_min_tok_end;
   const int max_emit = 1 + std::max(it.policy.max_nodes, 5);

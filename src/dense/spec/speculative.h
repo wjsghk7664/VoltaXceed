@@ -37,6 +37,8 @@ struct SpecConfig {
   float relax_r = 0.0f;       // 0.0f = 100% strict lossless; > 0.0f (e.g. 0.30) = VoltaXceed quality-gated relaxed greedy
   float relax_r_prose = 0.0f; // Prose relaxed threshold (e.g. 0.10 when ProseState detects prose)
   bool adaptive_relax = true; // VoltaXceed Adaptive Variable Relaxed Acceptance (VXD_ADAPTIVE_RELAX=1)
+  bool ignore_eos = false;                     // Do not stop generation when an EOS/stop token is sampled
+  int min_tokens = 0;                          // Minimum generated tokens before EOS/stop tokens are allowed (0 = off)
   std::vector<int32_t> extra_eos_ids;          // Additional stop tokens (e.g. `<|eot|>`, `<turn|>`)
   const JsonSchemaGrammar* grammar = nullptr;  // Optional Grammar-Guided JSON Schema constraint
   const tok::Tokenizer* tokenizer = nullptr;   // Optional tokenizer enabling VoltaXceed `ProseState` & special-token guard

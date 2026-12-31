@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic SSOT Fork Exporter for the CUDAXceed v1.1.1 Ecosystem.
+"""Deterministic SSOT Fork Exporter for the CUDAXceed v1.2.1 Ecosystem.
 
 Exports specialized repositories directly from the unified CUDAXceed source tree:
   - MoE + Dense specialized repos (`voltaxceed`, `turingxceed`, `amperexceed`, `adaxceed`, `hopperxceed`, `blackwellxceed`):
@@ -7,7 +7,7 @@ Exports specialized repositories directly from the unified CUDAXceed source tree
   - Lean standalone Dense/VLM repos (`voltaxceed-dense`, `turingxceed-dense`, `amperexceed-dense`,
     `adaxceed-dense`, `hopperxceed-dense`, `blackwellxceed-dense`):
       Lightweight ~175-file Dense-only tree (`src/dense/*` -> `src/*` + exact shared core
-      closure + standalone `CMakeLists.txt` v1.1.1 + unified CI/Release workflows + `ptxas` zero-spill gate),
+      closure + standalone `CMakeLists.txt` v1.2.1 + unified CI/Release workflows + `ptxas` zero-spill gate),
       completely free of MoE source bloat.
 
 Usage:
@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Iterable
 
 
-VERSION = "1.1.1"
+VERSION = "1.2.1"
 
 INCLUDE_DENSE_RE = re.compile(r'^(\s*#\s*include\s+")dense/([^"]+")', re.M)
 
@@ -277,6 +277,7 @@ DENSE_SHARED_SRC_FILES = [
     "arch/hopper/hopper_nvfp4_e4m3_sm90.cuh",
     "arch/hopper/hopper_fa3_d128_sm90.cuh",
     "arch/hopper/hopper_m5_mxfp4_sm90.cuh",
+    "arch/hopper/hopper_q8s_sm90.cuh",
     "arch/hopper/hopper_pdl.cuh",
     "arch/hopper/hopper_policy.h",
     "arch/hopper/hopper_tma.cuh",
@@ -305,6 +306,7 @@ DENSE_SHARED_SRC_FILES = [
     "gguf/gguf.h",
     "gpu/arch_policy.cuh",
     "gpu/device_ctx.cuh",
+    "gpu/green_ctx.cuh",
     "kern/expert_lane_layout.h",
     "kern/dense_gemv_dec.cuh",
     "kern/dense_tc2_mma.cuh",
@@ -869,6 +871,8 @@ def render_dense_cmakelists(spec: TargetSpec) -> str:
     pack_defs = [f'CX_ARCH_PACK_NAME="{",".join(packs)}"']
     for p in packs:
         pack_defs.append(f"CX_ARCH_PACK_{p.upper()}=1")
+    if any(p in ("ampere", "ada", "hopper", "blackwell") for p in packs):
+        pack_defs.append("CX_ARCH_HAS_SM80_PLUS=1")
     pack_defs_str = " ".join(pack_defs)
 
     if spec.slug == "voltaxceed-dense":
@@ -1850,7 +1854,7 @@ def export_moe_target(cx_root: Path, spec: TargetSpec, dest: Path, sync_existing
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Export specialized Xceed v1.1.1 repos from CUDAXceed SSOT")
+    ap = argparse.ArgumentParser(description="Export specialized Xceed v1.2.1 repos from CUDAXceed SSOT")
     ap.add_argument(
         "--target",
         required=True,

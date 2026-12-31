@@ -117,7 +117,7 @@ __global__ void __launch_bounds__(256, MIN_BLOCKS) k_ada_fp8_block128_gemm_sm89(
     const uint8_t* __restrict__ a_codes,
     const float* __restrict__ a_scales,
     int M, OutSegT out_segs, bool accumulate, int m_offset = 0, int group_m = 8) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ >= 1200)
   static constexpr int kBK = 64;
   static constexpr int kStages = 3;
   static constexpr int kWM = BM / 2;         // 32 (BM=64) or 64 (BM=128)
@@ -520,7 +520,8 @@ inline bool launch_ada_fp8_block128_gemm(
     int M, const OutSegT& out_segs, bool accumulate,
     const AdaDeviceTelemetry& tel, const AdaEnvConfig& env,
     int m_offset = 0) {
-  if (N_strip <= 0 || K <= 0 || M <= 0 || (K & 127) != 0 || !tel.compiled_has_fp8) return false;
+  if (N_strip <= 0 || K <= 0 || M <= 0 || (K & 127) != 0 || !tel.compiled_has_fp8 ||
+      !(tel.is_ada_exact() || tel.cc() >= 120)) return false;
   const AdaFp8TilePlan tp = plan_ada_fp8_tile(M, N_strip, K, tel, env);
   const int dev = tel.device;
   const int group_m = vx::gpu::recommended_gemm_group_m(tel.l2_bytes);

@@ -211,7 +211,10 @@ def validate_json_schema(instance: Any, schema: Dict[str, Any]) -> None:
     if has_jsonschema():
         import jsonschema  # type: ignore
 
-        jsonschema.validate(instance=instance, schema=schema)
+        try:
+            jsonschema.validate(instance=instance, schema=schema)
+        except jsonschema.ValidationError as exc:
+            raise AssertionError(str(exc)) from exc
     else:
         _validate_json_schema_builtin(instance, schema)
 

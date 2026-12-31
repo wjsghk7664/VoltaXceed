@@ -84,6 +84,12 @@ inline bool needs_r128_act(int type) {
                        ggml_is_vxq2(static_cast<uint32_t>(type)) ||
                        ggml_is_atxq(static_cast<uint32_t>(type)));
 }
+inline bool fused_rp_uses_r128_act(int gu_type) {
+  return needs_r128_act(gu_type) || quant::vtq::is_vtq(gu_type);
+}
+inline bool fused_rp_uses_two_limb_or_vtq(int gu_type, int rp_gum) {
+  return quant::vtq::is_vtq(gu_type) || (rp_gum == 2);
+}
 int fused_rp_gum(int gu_type, int down_type, const Dims& d, int cells, int layer, bool all_vram);
 bool can_inline_shg(const uint8_t* shg_w, int shg_type, int H);
 

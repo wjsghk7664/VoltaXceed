@@ -40,7 +40,7 @@ _WEIGHT_HINTS: dict[str, int] = {
     "engine_dense_gemv_store.cu.o": 350,
     "engine_s1_gemv.cu.o": 340,
     "gpu_fitq2.cu.o": 420,
-    "hopper_kernels.cu.o": 360,
+    "hopper_kernels.cu.o": 950,
     "fitq1_engine_backend.cu.o": 320,
     "fitq1_tp2_backend.cu.o": 300,
     "pp_engine.cu.o": 280,

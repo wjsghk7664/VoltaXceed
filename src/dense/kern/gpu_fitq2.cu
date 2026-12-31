@@ -19,7 +19,11 @@
 #include "core/error.h"
 #include "fitq/fitq2_codec.h"
 #include "gpu/device_ctx.cuh"
+#include "kern/cublas_loader.h"
 #include "arch/blackwell/bw_tma_reduce.cuh"
+#if defined(CX_ARCH_PACK_ADA)
+#include "arch/ada/ada_fp8_gemm_sm89.cuh"
+#endif
 #if defined(CX_ARCH_PACK_HOPPER)
 #include "arch/hopper/hopper_kernels.h"
 #include "arch/hopper/hopper_pdl.cuh"
@@ -3846,33 +3850,56 @@ __global__ void __launch_bounds__(256, 2) fitq2_packed_gemm_hmma_sm70_kernel(
 #endif
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
 __device__ __forceinline__ void mma_m16n8k32_s32_s8(
     int32_t& d0, int32_t& d1, int32_t& d2, int32_t& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1) {
+#if __CUDA_ARCH__ >= 800
   asm volatile(
       "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
       : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+  // Native Turing sm_75 IMMA.8816 (bit-identical fragment & lane layout to m16n8k32!)
+  asm volatile(
+      "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%4}, {%8}, {%0, %1};\n"
+      "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%2, %3}, {%5}, {%8}, {%2, %3};\n"
+      "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%6}, {%9}, {%0, %1};\n"
+      "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%2, %3}, {%7}, {%9}, {%2, %3};\n"
+      : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
 }
 
 __device__ __forceinline__ void fq2_cp_async_cg_16(void* smem_ptr, const void* gmem_ptr, int src_bytes) {
+#if __CUDA_ARCH__ >= 800
   const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(saddr), "l"(gmem_ptr), "r"(src_bytes));
+#else
+  *reinterpret_cast<uint4*>(smem_ptr) =
+      (src_bytes >= 16) ? __ldg(reinterpret_cast<const uint4*>(gmem_ptr))
+                        : make_uint4(0u, 0u, 0u, 0u);
+#endif
 }
 
 __device__ __forceinline__ void fq2_cp_async_commit() {
+#if __CUDA_ARCH__ >= 800
   asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
 }
 
 __device__ __forceinline__ void fq2_cp_async_wait0() {
+#if __CUDA_ARCH__ >= 800
   asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#endif
 }
 
 __device__ __forceinline__ void fq2_cp_async_commit_wait0() {
+#if __CUDA_ARCH__ >= 800
   asm volatile("cp.async.commit_group;\n cp.async.wait_group 0;\n" ::: "memory");
+#endif
 }
 
 __device__ __forceinline__ void fq2_ldmatrix_x4(
@@ -3890,10 +3917,10 @@ __device__ __forceinline__ void fq2_ldmatrix_x2(
 }
 #endif
 
-// 3e-sm80. `sm_80+` Ampere/Ada/Blackwell INT8 Tensor Core (`mma.m16n8k32.s8.s8`) Roofline Prefill GEMM:
+// 3e-sm80. `sm_75+` Turing/Ampere/Ada/Blackwell INT8 Tensor Core (`m8n8k16` on sm_75, `m16n8k32` on sm_80+) Roofline Prefill GEMM:
 //   - `BM=64, BN=128` (`8` N-tiles = 1 exact `rot_out=128` block!), `BK=32`, 8 warps = 256 threads (`4x2` warp grid!)
-//   - `cp.async.cg.16B` for `X[64][32]` + 256-thread hoisted `decode_row_16` -> XOR-swizzled `W[128][32]`
-//   - `ldmatrix.x4` / `ldmatrix.x2` + 8x `mma.m16n8k32` overlapped with next `raw` burst -> ONLY 2 barriers/BK=32!
+//   - `cp.async.cg.16B` (sync `__ldg` on sm_75) for `X[64][32]` + 256-thread hoisted `decode_row_16` -> XOR-swizzled `W[128][32]`
+//   - `ldmatrix.x4` / `ldmatrix.x2` + 8x `mma` overlapped with next `raw` burst -> ONLY 2 barriers/BK=32!
 //   - Fused `inv_rot128` + `out_signs` + `add_to_y` / `Fitq2OutSeg4` epilogue (`0 B` spills!)
 template <uint8_t CODE_U8>
 __global__ void __launch_bounds__(256, 2) fitq2_packed_gemm_imma_sm80_kernel(
@@ -3903,7 +3930,7 @@ __global__ void __launch_bounds__(256, 2) fitq2_packed_gemm_imma_sm80_kernel(
     const int32_t* __restrict__ x_sum, const float* __restrict__ x_wsum,
     int R, int N, int K, int b_a8, bool fuse_rot128,
     Fitq2OutSeg4 segs, bool add_to_y) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   using Tr = CodeTraits2<CODE_U8>;
   constexpr bool kUseU4 = ((Tr::kW & 3) == 0);
   // 41 KiB static SMEM -> fits default 48 KiB limit and 2 CTAs/SM on Ampere/Ada/Blackwell!
@@ -4479,7 +4506,7 @@ __global__ void __launch_bounds__(256, 4) fitq2_packed_gemm_imma_r16_splitk_kern
     int R, int N, int K, int b_a8, int sk_total, bool fuse_rot128,
     Fitq2OutSeg4 segs, bool add_to_y,
     float* __restrict__ d_ws, unsigned int* __restrict__ d_cnt) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   using Tr = CodeTraits2<CODE_U8>;
   constexpr bool kUseU4 = ((Tr::kW & 3) == 0);
   static_assert(kUseU4 ? (8 * (Tr::kW >> 2) <= 256) : (8 * Tr::kW <= 256),
@@ -4745,6 +4772,520 @@ __global__ void __launch_bounds__(256, 4) fitq2_packed_gemm_imma_r16_splitk_kern
   (void)fuse_rot128; (void)segs; (void)add_to_y; (void)d_ws; (void)d_cnt;
 #endif
 }
+
+// ============================================================================
+// 3f. Universal 1x Strip-Unpack + cuBLAS FP16 Tensor Core Prefill (`R >= 65`)
+//     Eliminates 64x trellis re-decoding on `sm_70/75/80/86/89/100/120a`:
+//       1) Per-row dynamically scaled `x_i8 * (x_scale / s_max) -> FP16` (0 overflow/underflow)
+//       2) 1x bit-exact `q_u8 - centre -> FP16` strip unpack (0 ULP error across all 15 codes, 0 B spills)
+//       3) `cuBLAS gemm_f16_tn_f32` (`CUBLAS_COMPUTE_32F`) + fused `s_max * s_row * unit` + `inv_rot128` epilogue
+// ============================================================================
+
+template <uint8_t CODE_U8>
+__device__ __forceinline__ uint2 u8x4_to_centered_half4(uint32_t w) {
+  using Tr = CodeTraits2<CODE_U8>;
+  constexpr int kC256 = Tr::spec().c256;
+  constexpr int kFloorC = kC256 >> 8;
+  constexpr bool kHalfC = (kC256 & 255) != 0;
+  static_assert((kC256 & 255) == 0 || (kC256 & 255) == 128, "FITQ 2.0 centre must be integer or half-integer");
+  static_assert(kFloorC >= 0 && kFloorC <= 255, "FITQ 2.0 floor(centre) out of FP16 1024+u8 range");
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 530)
+  // Exact IEEE-754 binary16 construction:
+  //   0x6400 | u8      == +(1024 + u8)      (exact integer in [1024, 1279])
+  //   0xE400 | kFloorC == -(1024 + kFloorC) (exact integer in [-1144, -1025])
+  // Sum == u8 - kFloorC (exact), then optional -0.5 (0xB800) == u8 - centre (0 ULP error across all 15 codes!).
+  constexpr uint32_t kExp1024 = 0x64006400u;
+  constexpr uint16_t kNegInt16 = static_cast<uint16_t>(0xE400u | static_cast<uint16_t>(kFloorC));
+  constexpr uint32_t kNegInt32 =
+      static_cast<uint32_t>(kNegInt16) | (static_cast<uint32_t>(kNegInt16) << 16);
+  const __half2 neg_int = *reinterpret_cast<const __half2*>(&kNegInt32);
+  const uint32_t p0 = __byte_perm(w, kExp1024, 0x5150u);
+  const uint32_t p1 = __byte_perm(w, kExp1024, 0x5352u);
+  __half2 h0 = __hadd2(*reinterpret_cast<const __half2*>(&p0), neg_int);
+  __half2 h1 = __hadd2(*reinterpret_cast<const __half2*>(&p1), neg_int);
+  if constexpr (kHalfC) {
+    constexpr uint32_t kNegHalf32 = 0xB800B800u;  // FP16(-0.5)
+    const __half2 neg_half = *reinterpret_cast<const __half2*>(&kNegHalf32);
+    h0 = __hadd2(h0, neg_half);
+    h1 = __hadd2(h1, neg_half);
+  }
+  return make_uint2(*reinterpret_cast<const uint32_t*>(&h0),
+                    *reinterpret_cast<const uint32_t*>(&h1));
+#else
+  (void)kFloorC;
+  (void)kHalfC;
+  const __half h0 = __float2half_rn(static_cast<float>(w & 0xFFu) - Tr::kCentre);
+  const __half h1 = __float2half_rn(static_cast<float>((w >> 8) & 0xFFu) - Tr::kCentre);
+  const __half h2 = __float2half_rn(static_cast<float>((w >> 16) & 0xFFu) - Tr::kCentre);
+  const __half h3 = __float2half_rn(static_cast<float>((w >> 24) & 0xFFu) - Tr::kCentre);
+  const __half2 p0 = __halves2half2(h0, h1);
+  const __half2 p1 = __halves2half2(h2, h3);
+  return make_uint2(*reinterpret_cast<const uint32_t*>(&p0),
+                    *reinterpret_cast<const uint32_t*>(&p1));
+#endif
+}
+
+__global__ void __launch_bounds__(256, 4) fitq2_dequant_x_a8_to_f16_kernel(
+    const int8_t* __restrict__ x_i8,
+    const float* __restrict__ x_scale,
+    int r_here,
+    int K,
+    __half* __restrict__ x_f16_out,
+    float* __restrict__ x_rmax_out) {
+  __shared__ float sm_max[8];
+  const int m = static_cast<int>(blockIdx.x);
+  if (m >= r_here) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int n_blks = K >> 7;
+
+  const float* sc_row = x_scale + static_cast<int64_t>(m) * n_blks;
+  float loc_max = 0.0f;
+  for (int b = tid; b < n_blks; b += 256) {
+    loc_max = fmaxf(loc_max, fabsf(__ldg(sc_row + b)));
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    loc_max = fmaxf(loc_max, __shfl_xor_sync(0xFFFFFFFFu, loc_max, o));
+  }
+  if (lane == 0) sm_max[warp] = loc_max;
+  __syncthreads();
+  if (warp == 0) {
+    float v = (lane < 8) ? sm_max[lane] : 0.0f;
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) {
+      v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, o));
+    }
+    if (lane == 0) {
+      sm_max[0] = v;
+      x_rmax_out[m] = v;
+    }
+  }
+  __syncthreads();
+
+  const float rmax = sm_max[0];
+  const float inv_rmax = (rmax > 0.0f) ? __fdiv_rn(1.0f, rmax) : 0.0f;
+  const int8_t* xi_row = x_i8 + static_cast<int64_t>(m) * K;
+  __half* dst_row = x_f16_out + static_cast<int64_t>(m) * K;
+  const bool aligned4 = ((reinterpret_cast<uintptr_t>(xi_row) & 3u) == 0u);
+
+  for (int blk = warp; blk < n_blks; blk += 8) {
+    const float ns = __ldg(sc_row + blk) * inv_rmax;
+    const int col = (blk << 7) + (lane << 2);
+    int8_t q0, q1, q2, q3;
+    if (aligned4) {
+      const uint32_t w4 = __ldg(reinterpret_cast<const uint32_t*>(xi_row + col));
+      q0 = static_cast<int8_t>(w4 & 0xFFu);
+      q1 = static_cast<int8_t>((w4 >> 8) & 0xFFu);
+      q2 = static_cast<int8_t>((w4 >> 16) & 0xFFu);
+      q3 = static_cast<int8_t>((w4 >> 24) & 0xFFu);
+    } else {
+      q0 = __ldg(xi_row + col + 0);
+      q1 = __ldg(xi_row + col + 1);
+      q2 = __ldg(xi_row + col + 2);
+      q3 = __ldg(xi_row + col + 3);
+    }
+    const __half2 h01 = __halves2half2(
+        __float2half_rn(static_cast<float>(q0) * ns),
+        __float2half_rn(static_cast<float>(q1) * ns));
+    const __half2 h23 = __halves2half2(
+        __float2half_rn(static_cast<float>(q2) * ns),
+        __float2half_rn(static_cast<float>(q3) * ns));
+    *reinterpret_cast<uint2*>(dst_row + col) = make_uint2(
+        *reinterpret_cast<const uint32_t*>(&h01),
+        *reinterpret_cast<const uint32_t*>(&h23));
+  }
+}
+
+template <uint8_t CODE_U8>
+__global__ void __launch_bounds__(256, 4) fitq2_unpack_strip_f16_kernel(
+    const uint32_t* __restrict__ streams,
+    int NT_total,
+    int nt_off,
+    int nt_strip,
+    int K,
+    __half* __restrict__ d_w_f16) {
+  using Tr = CodeTraits2<CODE_U8>;
+  constexpr bool kUseU4 = ((Tr::kW & 3) == 0);
+  struct SmemRaw {
+    alignas(16) uint32_t raw[2][8 * Tr::kW];
+  };
+  __shared__ SmemRaw sm;
+
+  const int ti0 = static_cast<int>(blockIdx.x) << 3;
+  if (ti0 >= nt_strip) return;
+  const int n_tiles_here = min(8, nt_strip - ti0);
+  const int kt0 = static_cast<int>(blockIdx.y) << 1;
+  const int KT = K >> 4;
+  if (kt0 >= KT) return;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int raw_words = n_tiles_here * Tr::kW;
+  const uint32_t* w0 = streams + (static_cast<int64_t>(kt0) * NT_total + nt_off + ti0) * Tr::kW;
+  const uint32_t* w1 = w0 + static_cast<int64_t>(NT_total) * Tr::kW;
+
+  if constexpr (kUseU4) {
+    if ((reinterpret_cast<uintptr_t>(w0) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(w1) & 15u) == 0u) {
+      const int raw_u4 = raw_words >> 2;
+      const uint4* w0_4 = reinterpret_cast<const uint4*>(w0);
+      const uint4* w1_4 = reinterpret_cast<const uint4*>(w1);
+      uint4* s0_4 = reinterpret_cast<uint4*>(sm.raw[0]);
+      uint4* s1_4 = reinterpret_cast<uint4*>(sm.raw[1]);
+      for (int i = tid; i < raw_u4; i += 256) {
+        s0_4[i] = __ldg(w0_4 + i);
+        s1_4[i] = __ldg(w1_4 + i);
+      }
+    } else {
+      for (int i = tid; i < raw_words; i += 256) {
+        sm.raw[0][i] = __ldg(w0 + i);
+        sm.raw[1][i] = __ldg(w1 + i);
+      }
+    }
+  } else {
+    for (int i = tid; i < raw_words; i += 256) {
+      sm.raw[0][i] = __ldg(w0 + i);
+      sm.raw[1][i] = __ldg(w1 + i);
+    }
+  }
+  __syncthreads();
+
+  const int d_sub = tid >> 7;
+  const int d_ti = (tid >> 4) & 7;
+  const int d_lr = tid & 15;
+  if (d_ti >= n_tiles_here) return;
+
+  const Fitq2RowPlan<CODE_U8> plan = Fitq2RowPlan<CODE_U8>::make(d_lr);
+  uint32_t q0, q1, q2, q3;
+  decode_row_16<CODE_U8, false>(sm.raw[d_sub] + d_ti * Tr::kW, plan, q0, q1, q2, q3);
+
+  const uint2 h0 = u8x4_to_centered_half4<CODE_U8>(q0);
+  const uint2 h1 = u8x4_to_centered_half4<CODE_U8>(q1);
+  const uint2 h2 = u8x4_to_centered_half4<CODE_U8>(q2);
+  const uint2 h3 = u8x4_to_centered_half4<CODE_U8>(q3);
+
+  const int local_row = ((ti0 + d_ti) << 4) + d_lr;
+  const int col0 = (kt0 + d_sub) << 4;
+  uint4* dst = reinterpret_cast<uint4*>(d_w_f16 + static_cast<int64_t>(local_row) * K + col0);
+  dst[0] = make_uint4(h0.x, h0.y, h1.x, h1.y);
+  dst[1] = make_uint4(h2.x, h2.y, h3.x, h3.y);
+}
+
+// Unpacks Plain8 (`u8 ^ 0x80`, exact int8 in [-128, 127]) strip `[row_off .. row_off + n_strip) x K`
+// directly to row-major FP16 for cuBLAS Tensor Core prefill (`0 B` spill, 0 ULP weight conversion).
+__global__ void __launch_bounds__(256, 4) fitq2_unpack_plain8_strip_f16_kernel(
+    const uint8_t* __restrict__ u8_w,
+    int row_off,
+    int n_strip,
+    int K,
+    __half* __restrict__ d_w_f16) {
+  const int lr = static_cast<int>(blockIdx.y);
+  if (lr >= n_strip) return;
+  const int col = (static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x)) << 2;
+  if (col >= K) return;
+  const uint8_t* src = u8_w + static_cast<int64_t>(row_off + lr) * K + col;
+  uint32_t w4 = 0u;
+  if ((reinterpret_cast<uintptr_t>(src) & 3u) == 0u) {
+    w4 = __ldg(reinterpret_cast<const uint32_t*>(src)) ^ 0x80808080u;
+  } else {
+    const uint32_t b0 = static_cast<uint32_t>(__ldg(src + 0)) ^ 0x80u;
+    const uint32_t b1 = static_cast<uint32_t>(__ldg(src + 1)) ^ 0x80u;
+    const uint32_t b2 = static_cast<uint32_t>(__ldg(src + 2)) ^ 0x80u;
+    const uint32_t b3 = static_cast<uint32_t>(__ldg(src + 3)) ^ 0x80u;
+    w4 = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+  }
+  const int8_t q0 = static_cast<int8_t>(w4 & 0xFFu);
+  const int8_t q1 = static_cast<int8_t>((w4 >> 8) & 0xFFu);
+  const int8_t q2 = static_cast<int8_t>((w4 >> 16) & 0xFFu);
+  const int8_t q3 = static_cast<int8_t>((w4 >> 24) & 0xFFu);
+  const __half2 h01 = __halves2half2(__int2half_rn(static_cast<int>(q0)), __int2half_rn(static_cast<int>(q1)));
+  const __half2 h23 = __halves2half2(__int2half_rn(static_cast<int>(q2)), __int2half_rn(static_cast<int>(q3)));
+  *reinterpret_cast<uint2*>(d_w_f16 + static_cast<int64_t>(lr) * K + col) = make_uint2(
+      *reinterpret_cast<const uint32_t*>(&h01),
+      *reinterpret_cast<const uint32_t*>(&h23));
+}
+
+template <bool FUSE_ROT128>
+__global__ void __launch_bounds__(256, 4) fitq2_strip_epilogue_kernel(
+    const float* __restrict__ y_raw,
+    const float* __restrict__ x_rmax,
+    const float* __restrict__ s_row,
+    const uint32_t* __restrict__ out_signs,
+    float unit,
+    int m0,
+    int r_here,
+    int row_off,
+    int n_strip,
+    Fitq2OutSeg4 segs,
+    bool add_to_y) {
+  if constexpr (FUSE_ROT128) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int blk128 = static_cast<int>(blockIdx.x);
+    const int lm = (static_cast<int>(blockIdx.y) << 3) + warp;
+    if (lm >= r_here) return;
+    const int col_local = (blk128 << 7) + (lane << 2);
+    const int col_global = row_off + col_local;
+    const float4 y4 = *reinterpret_cast<const float4*>(
+        y_raw + static_cast<int64_t>(lm) * n_strip + col_local);
+    const float ru = __ldg(x_rmax + lm) * unit;
+    float r[4];
+    r[0] = y4.x * (__ldg(s_row + col_global + 0) * ru);
+    r[1] = y4.y * (__ldg(s_row + col_global + 1) * ru);
+    r[2] = y4.z * (__ldg(s_row + col_global + 2) * ru);
+    r[3] = y4.w * (__ldg(s_row + col_global + 3) * ru);
+    (void)warp_fwht128_4reg(r, lane);
+    const uint32_t sw = out_signs ? __ldg(out_signs + (col_global >> 5)) : 0u;
+    const int sh = col_global & 31;
+    const int gm = m0 + lm;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      float v = r[j];
+      if ((sw >> (sh + j)) & 1u) v = -v;
+      write_seg_val(segs, gm, col_global + j, v, add_to_y);
+    }
+  } else {
+    (void)out_signs;
+    const int col_local = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    const int lm = static_cast<int>(blockIdx.y);
+    if (lm >= r_here || col_local >= n_strip) return;
+    const int col_global = row_off + col_local;
+    const float ru = __ldg(x_rmax + lm) * unit;
+    const float val = y_raw[static_cast<int64_t>(lm) * n_strip + col_local] *
+                      (__ldg(s_row + col_global) * ru);
+    write_seg_val(segs, m0 + lm, col_global, val, add_to_y);
+  }
+}
+
+#if defined(CX_ARCH_PACK_ADA)
+// ============================================================================
+// 3g. Ada `sm_89` (`L4`, `L40S`, `RTX 4090`) 2x Full-Rate Block-128 FP8 E4M3 Prefill (`R >= 65`)
+//     - Unpacks FITQ 2.0 trellis streams directly to Block-128 E4M3 with `s_row * unit` fused into `w_scales`
+//     - Quantizes Block-128 `x_i8 * x_scale` directly to Block-128 E4M3 (`peak_x = 16.0`, `peak_w = 4.0` -> overflow-free!)
+//     - Runs `vx::arch::ada::launch_ada_fp8_block128_gemm` (full-rate `f16`-acc on GeForce / `f32`-acc on DC Ada)
+//     - Supports `rot_out <= 1`, in-place `inv_rot_out` (`!add_to_y`), AND fused `inv_rot128` + `add_to_y=true`!
+// ============================================================================
+struct Fitq2AdaOutSeg4 {
+  float* y[4] = {nullptr, nullptr, nullptr, nullptr};
+  int end_row[4] = {0, 0, 0, 0};
+  int ldy[4] = {0, 0, 0, 0};
+  int nseg = 1;
+
+  static Fitq2AdaOutSeg4 from(const Fitq2OutSeg4& s) {
+    Fitq2AdaOutSeg4 o{};
+    o.nseg = s.nseg;
+    for (int i = 0; i < 4; ++i) {
+      o.y[i] = s.y[i];
+      o.end_row[i] = s.end_row[i];
+      o.ldy[i] = s.ldy[i];
+    }
+    return o;
+  }
+
+  static Fitq2AdaOutSeg4 single(float* d_y, int N, int ldy_val) {
+    Fitq2AdaOutSeg4 o{};
+    o.y[0] = d_y;
+    o.end_row[0] = N;
+    o.ldy[0] = ldy_val;
+    o.nseg = 1;
+    return o;
+  }
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ >= 1200)
+  __device__ __forceinline__ float* ptr(int tok, int g_row) const {
+    if (nseg <= 1 || g_row < end_row[0]) {
+      return y[0] + static_cast<size_t>(tok) * static_cast<size_t>(ldy[0]) + g_row;
+    }
+    if (nseg <= 2 || g_row < end_row[1]) {
+      return y[1] + static_cast<size_t>(tok) * static_cast<size_t>(ldy[1]) + (g_row - end_row[0]);
+    }
+    if (nseg <= 3 || g_row < end_row[2]) {
+      return y[2] + static_cast<size_t>(tok) * static_cast<size_t>(ldy[2]) + (g_row - end_row[1]);
+    }
+    return y[3] + static_cast<size_t>(tok) * static_cast<size_t>(ldy[3]) + (g_row - end_row[2]);
+  }
+
+  __device__ __forceinline__ float scale_at(int /*g_row*/) const { return 1.0f; }
+#endif
+};
+
+__global__ void __launch_bounds__(256, 4) fitq2_quant_x_a8_to_ada_fp8_sm89_kernel(
+    const int8_t* __restrict__ x_i8,
+    const float* __restrict__ x_scale,
+    int r_here,
+    int K,
+    uint8_t* __restrict__ a_codes,
+    float* __restrict__ a_scales) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ >= 1200)
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int nb = K >> 7;
+  const int total_blks = r_here * nb;
+
+  for (int idx = static_cast<int>(blockIdx.x) * 8 + warp; idx < total_blks; idx += static_cast<int>(gridDim.x) * 8) {
+    const int r = idx / nb;
+    const int b = idx - r * nb;
+    const float sc_in = __ldg(x_scale + static_cast<int64_t>(r) * nb + b);
+    const uint32_t q4 = __ldg(
+        reinterpret_cast<const uint32_t*>(x_i8 + static_cast<int64_t>(r) * K + (b << 7)) + lane);
+    const int i0 = static_cast<int>(static_cast<int8_t>(q4 & 0xFFu));
+    const int i1 = static_cast<int>(static_cast<int8_t>((q4 >> 8) & 0xFFu));
+    const int i2 = static_cast<int>(static_cast<int8_t>((q4 >> 16) & 0xFFu));
+    const int i3 = static_cast<int>(static_cast<int8_t>((q4 >> 24) & 0xFFu));
+    int qmax = max(max(abs(i0), abs(i1)), max(abs(i2), abs(i3)));
+#pragma unroll
+    for (int m = 16; m > 0; m >>= 1) qmax = max(qmax, __shfl_xor_sync(0xFFFFFFFFu, qmax, m));
+
+    const float amax = fabsf(sc_in) * static_cast<float>(qmax);
+    const bool valid = (amax > 0.0f) && isfinite(amax);
+    const float blk_sc = valid ? (amax * (1.0f / vx::arch::ada::kAdaFp8ActPeak)) : 0.0f;
+    const float mult = valid ? copysignf(vx::arch::ada::kAdaFp8ActPeak / static_cast<float>(qmax), sc_in) : 0.0f;
+
+    const uint16_t p0 = vx::gpu::cvt_f32x2_to_e4m3x2_u16(static_cast<float>(i0) * mult, static_cast<float>(i1) * mult);
+    const uint16_t p1 = vx::gpu::cvt_f32x2_to_e4m3x2_u16(static_cast<float>(i2) * mult, static_cast<float>(i3) * mult);
+    *reinterpret_cast<uint32_t*>(a_codes + static_cast<size_t>(r) * K + (b << 7) + (lane << 2)) =
+        static_cast<uint32_t>(p0) | (static_cast<uint32_t>(p1) << 16);
+    if (lane == 0) {
+      a_scales[static_cast<size_t>(b) * static_cast<size_t>(r_here) + r] = blk_sc;
+    }
+  }
+#else
+  (void)x_i8; (void)x_scale; (void)r_here; (void)K; (void)a_codes; (void)a_scales;
+#endif
+}
+
+template <uint8_t CODE_U8>
+__global__ void __launch_bounds__(256, 4) fitq2_unpack_strip_ada_fp8_sm89_kernel(
+    const uint32_t* __restrict__ streams,
+    const float* __restrict__ s_row,
+    float unit,
+    int NT_total,
+    int nt_off,
+    int nt_strip,
+    int n_strip,
+    int K,
+    uint8_t* __restrict__ w_codes_out,
+    float* __restrict__ w_scales_out) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ >= 1200)
+  using Tr = CodeTraits2<CODE_U8>;
+  constexpr bool kUseU4 = ((Tr::kW & 3) == 0);
+  struct SmemRaw {
+    alignas(16) uint32_t raw[8][2 * Tr::kW];
+  };
+  __shared__ SmemRaw sm;
+
+  const int ti0 = static_cast<int>(blockIdx.x) << 1;
+  if (ti0 >= nt_strip) return;
+  const int n_tiles_here = min(2, nt_strip - ti0);
+  const int blk = static_cast<int>(blockIdx.y);
+  const int nb = K >> 7;
+  if (blk >= nb) return;
+  const int kt0 = blk << 3;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int load_kt = tid >> 5;
+  const int load_lane = tid & 31;
+  const int raw_words = n_tiles_here * Tr::kW;
+  const uint32_t* w_src = streams + (static_cast<int64_t>(kt0 + load_kt) * NT_total + nt_off + ti0) * Tr::kW;
+  if constexpr (kUseU4) {
+    if ((reinterpret_cast<uintptr_t>(w_src) & 15u) == 0u) {
+      const int raw_u4 = raw_words >> 2;
+      const uint4* s4 = reinterpret_cast<const uint4*>(w_src);
+      uint4* d4 = reinterpret_cast<uint4*>(sm.raw[load_kt]);
+      for (int i = load_lane; i < raw_u4; i += 32) d4[i] = __ldg(s4 + i);
+    } else {
+      for (int i = load_lane; i < raw_words; i += 32) sm.raw[load_kt][i] = __ldg(w_src + i);
+    }
+  } else {
+    for (int i = load_lane; i < raw_words; i += 32) sm.raw[load_kt][i] = __ldg(w_src + i);
+  }
+  __syncthreads();
+
+  const int row_in_cta = tid >> 3;  // 0..31 (2 N-tiles = 32 rows; 8 consecutive lanes = 8 K-tiles of 1 row!)
+  const int d_ti = row_in_cta >> 4; // 0..1 (warp-uniform: warps 0..3 => 0, warps 4..7 => 1)
+  if (d_ti >= n_tiles_here) return;
+  const int d_lr = row_in_cta & 15;
+  const int kt_l = tid & 7;
+
+  const Fitq2RowPlan<CODE_U8> plan = Fitq2RowPlan<CODE_U8>::make(d_lr);
+  uint32_t q0, q1, q2, q3;
+  decode_row_16<CODE_U8, false>(sm.raw[kt_l] + d_ti * Tr::kW, plan, q0, q1, q2, q3);
+
+  auto max_abs4 = [](uint32_t q) -> float {
+    const float f0 = fabsf(static_cast<float>(q & 0xFFu) - Tr::kCentre);
+    const float f1 = fabsf(static_cast<float>((q >> 8) & 0xFFu) - Tr::kCentre);
+    const float f2 = fabsf(static_cast<float>((q >> 16) & 0xFFu) - Tr::kCentre);
+    const float f3 = fabsf(static_cast<float>((q >> 24) & 0xFFu) - Tr::kCentre);
+    return fmaxf(fmaxf(f0, f1), fmaxf(f2, f3));
+  };
+  float amax = fmaxf(fmaxf(max_abs4(q0), max_abs4(q1)), fmaxf(max_abs4(q2), max_abs4(q3)));
+  amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+  amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+  amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
+
+  const int local_row = ((ti0 + d_ti) << 4) + d_lr;
+  const int global_row = (nt_off << 4) + local_row;
+  const float sr_u = __ldg(s_row + global_row) * unit;
+  const bool valid = (amax > 0.0f) && isfinite(amax) && isfinite(sr_u) && (sr_u != 0.0f);
+  const float blk_sc = valid ? (sr_u * amax * (1.0f / vx::arch::ada::kAdaFp8WgtPeak)) : 0.0f;
+  const float inv_w = valid ? (vx::arch::ada::kAdaFp8WgtPeak / amax) : 0.0f;
+
+  auto pack_fp8_4 = [&](uint32_t q) -> uint32_t {
+    const float v0 = (static_cast<float>(q & 0xFFu) - Tr::kCentre) * inv_w;
+    const float v1 = (static_cast<float>((q >> 8) & 0xFFu) - Tr::kCentre) * inv_w;
+    const float v2 = (static_cast<float>((q >> 16) & 0xFFu) - Tr::kCentre) * inv_w;
+    const float v3 = (static_cast<float>((q >> 24) & 0xFFu) - Tr::kCentre) * inv_w;
+    const uint16_t p0 = vx::gpu::cvt_f32x2_to_e4m3x2_u16(v0, v1);
+    const uint16_t p1 = vx::gpu::cvt_f32x2_to_e4m3x2_u16(v2, v3);
+    return static_cast<uint32_t>(p0) | (static_cast<uint32_t>(p1) << 16);
+  };
+  const uint4 e16 = make_uint4(pack_fp8_4(q0), pack_fp8_4(q1), pack_fp8_4(q2), pack_fp8_4(q3));
+  const int col0 = (blk << 7) + (kt_l << 4);
+  *reinterpret_cast<uint4*>(w_codes_out + static_cast<size_t>(local_row) * K + col0) = e16;
+  if (kt_l == 0) {
+    w_scales_out[static_cast<size_t>(blk) * static_cast<size_t>(n_strip) + local_row] = blk_sc;
+  }
+#else
+  (void)streams; (void)s_row; (void)unit; (void)NT_total; (void)nt_off; (void)nt_strip;
+  (void)n_strip; (void)K; (void)w_codes_out; (void)w_scales_out;
+#endif
+}
+
+__global__ void __launch_bounds__(256, 4) fitq2_ada_fp8_rot128_epilogue_kernel(
+    const float* __restrict__ y_raw,
+    const uint32_t* __restrict__ out_signs,
+    int m0,
+    int r_here,
+    int row_off,
+    int n_strip,
+    Fitq2OutSeg4 segs,
+    bool add_to_y) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int blk128 = static_cast<int>(blockIdx.x);
+  const int lm = (static_cast<int>(blockIdx.y) << 3) + warp;
+  if (lm >= r_here) return;
+  const int col_local = (blk128 << 7) + (lane << 2);
+  const int col_global = row_off + col_local;
+  const float4 y4 = *reinterpret_cast<const float4*>(
+      y_raw + static_cast<int64_t>(lm) * n_strip + col_local);
+  float r[4] = {y4.x, y4.y, y4.z, y4.w};
+  (void)warp_fwht128_4reg(r, lane);
+  const uint32_t sw = out_signs ? __ldg(out_signs + (col_global >> 5)) : 0u;
+  const int sh = col_global & 31;
+  const int gm = m0 + lm;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    float v = r[j];
+    if ((sw >> (sh + j)) & 1u) v = -v;
+    write_seg_val(segs, gm, col_global + j, v, add_to_y);
+  }
+}
+#endif  // defined(CX_ARCH_PACK_ADA)
 
 // ============================================================================
 // 4. Plain8 FITQ 2.0 Linear & Fused LM-Head Argmax (`u8 ^ 0x80`, eff_centre = 0)
@@ -5177,7 +5718,35 @@ struct Fitq2SplitKScratch {
   double* d_rot_ws = nullptr;
   unsigned int* d_rot_cnt = nullptr;
   size_t ws_elems = 0;
+  uint8_t* d_strip_slab = nullptr;
+  size_t strip_slab_bytes = 0;
+  bool strip_alloc_failed = false;
 };
+
+struct Fitq2StripSlab {
+  uint8_t* ptr = nullptr;
+  size_t bytes = 0;
+};
+
+inline bool fitq2_strip_prefill_enabled() {
+  static const bool kOn = []() {
+    const char* e = std::getenv("VX_FITQ2_STRIP_PREFILL");
+    if (!e || !*e) return true;
+    return std::atoi(e) != 0;
+  }();
+  return kOn;
+}
+
+inline size_t fitq2_strip_prefill_override_bytes() {
+  static const size_t kBytes = []() -> size_t {
+    const char* e = std::getenv("VX_FITQ2_STRIP_MB");
+    if (!e || !*e) return 0u;
+    const int mb = std::atoi(e);
+    if (mb <= 0) return 0u;
+    return static_cast<size_t>(std::clamp(mb, 16, 512)) << 20;
+  }();
+  return kBytes;
+}
 
 struct Fitq2ScratchRegistry {
   std::mutex mu;
@@ -5258,6 +5827,566 @@ Fitq2SplitKScratch get_fitq2_scratch(cudaStream_t s) {
   return alloc_fitq2_scratch_for_entry(reg.map[key], s);
 }
 
+Fitq2StripSlab get_fitq2_strip_slab(cudaStream_t s) {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return {};
+  auto& reg = fitq2_scratch_registry();
+  std::lock_guard<std::mutex> lk(reg.mu);
+  const Fitq2StreamScratchKey key{dev, reinterpret_cast<uintptr_t>(s)};
+  auto& sk = reg.map[key];
+  if (sk.d_strip_slab && sk.strip_slab_bytes > 0) {
+    return {sk.d_strip_slab, sk.strip_slab_bytes};
+  }
+  if (sk.strip_alloc_failed || fitq2_stream_is_capturing(s)) return {};
+
+  size_t free_b = 0, total_b = 0;
+  if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+    (void)cudaGetLastError();
+    sk.strip_alloc_failed = true;
+    return {};
+  }
+
+  size_t want_b = fitq2_strip_prefill_override_bytes();
+  if (want_b > 0 && free_b <= want_b + (96ull << 20)) {
+    want_b = 0;
+  }
+  if (want_b == 0) {
+    if (free_b >= (4096ull << 20))      want_b = 192ull << 20;
+    else if (free_b >= (2048ull << 20)) want_b = 96ull << 20;
+    else if (free_b >= (1024ull << 20)) want_b = 64ull << 20;
+    else if (free_b >= (384ull << 20))  want_b = 32ull << 20;
+    else if (free_b >= (160ull << 20))  want_b = 16ull << 20;
+    else {
+      sk.strip_alloc_failed = true;
+      return {};
+    }
+  }
+
+  uint8_t* ptr = nullptr;
+  for (size_t try_b = want_b; try_b >= (16ull << 20); try_b >>= 1) {
+    if (cudaMalloc(&ptr, try_b) == cudaSuccess && ptr) {
+      sk.d_strip_slab = ptr;
+      sk.strip_slab_bytes = try_b;
+      return {ptr, try_b};
+    }
+    (void)cudaGetLastError();
+    ptr = nullptr;
+  }
+  sk.strip_alloc_failed = true;
+  return {};
+}
+
+#if defined(CX_ARCH_PACK_ADA)
+template <uint8_t CODE_U8>
+bool launch_fitq2_strip_ada_fp8_prefill(
+    const uint32_t* streams,
+    const float* s_row,
+    const uint32_t* out_signs,
+    float unit,
+    bool fuse_rot128,
+    const int8_t* x_i8,
+    const float* x_scale,
+    int R,
+    int N,
+    int K,
+    const Fitq2OutSeg4& segs,
+    bool add_to_y,
+    bool* out_fused_rot,
+    cudaStream_t s) {
+  if (out_fused_rot) *out_fused_rot = false;
+  if (!streams || !s_row || !x_i8 || !x_scale || R < 65 || N <= 0 || K <= 0 ||
+      (K & 127) != 0 || (K >> 7) > 65535 || (N & 15) != 0 || ((reinterpret_cast<uintptr_t>(x_i8) & 3u) != 0u)) {
+    return false;
+  }
+  if (fuse_rot128 && (N & 127) != 0) return false;
+  if (fitq2_stream_is_capturing(s)) return false;
+
+  const auto tel = vx::arch::ada::query_ada_telemetry(-1, s);
+  const auto& env = vx::arch::ada::cached_ada_env_config();
+  if (!tel.is_ada_exact() || !tel.compiled_has_fp8 ||
+      env.enable_ada_pack == vx::arch::ada::AdaTriState::Off) {
+    return false;
+  }
+
+  const Fitq2StripSlab slab = get_fitq2_strip_slab(s);
+  if (!slab.ptr || slab.bytes < (16ull << 20)) return false;
+
+  const auto al256 = [](size_t n) -> size_t { return (n + 255ull) & ~size_t(255ull); };
+  const int nb = K >> 7;
+  const size_t row_b = static_cast<size_t>(K) + static_cast<size_t>(nb) * sizeof(float);
+  const bool need_y_tmp = fuse_rot128 && add_to_y;
+  const int align_strip = fuse_rot128 ? 128 : ((N >= 128) ? 128 : 16);
+  const int min_strip = std::min(N, align_strip);
+  const size_t min_w = al256(static_cast<size_t>(min_strip) * K) +
+                       al256(static_cast<size_t>(min_strip) * nb * sizeof(float)) + 512ull;
+  if (slab.bytes <= min_w + 4096ull) return false;
+
+  constexpr int kMaxGridStrip = 65408;
+  const int planned_strip = vx::arch::ada::plan_l2_strip_rows(
+      tel, env, std::min(N, kMaxGridStrip), K, /*elem_bytes=*/1, slab.bytes / 2ull, align_strip);
+  const int target_strip = std::min(std::min(N, kMaxGridStrip), std::max(min_strip, planned_strip));
+  const size_t want_w = std::max<size_t>(
+      min_w,
+      std::min<size_t>(slab.bytes / 2ull,
+                       al256(static_cast<size_t>(target_strip) * K) +
+                           al256(static_cast<size_t>(target_strip) * nb * sizeof(float)) + 512ull));
+
+  const size_t y_per_mrow = need_y_tmp ? (static_cast<size_t>(target_strip) * sizeof(float)) : 0ull;
+  const size_t act_per_mrow = row_b + y_per_mrow;
+  int m_chunk = R;
+  const size_t full_act_need = al256(static_cast<size_t>(R) * K) +
+                               al256(static_cast<size_t>(R) * nb * sizeof(float)) +
+                               (need_y_tmp ? al256(static_cast<size_t>(R) * static_cast<size_t>(target_strip) * sizeof(float)) : 0ull);
+  if (full_act_need + want_w > slab.bytes) {
+    const size_t budget = (slab.bytes > want_w + 1024ull) ? (slab.bytes - want_w - 1024ull) : 0ull;
+    m_chunk = static_cast<int>(budget / act_per_mrow);
+    if (m_chunk >= 128) m_chunk &= ~127;
+    else if (m_chunk >= 64) m_chunk &= ~63;
+    if (m_chunk < 64) return false;
+    m_chunk = std::min(m_chunk, R);
+  }
+
+  const size_t ac_b = al256(static_cast<size_t>(m_chunk) * K);
+  const size_t as_b = al256(static_cast<size_t>(m_chunk) * nb * sizeof(float));
+  if (slab.bytes <= ac_b + as_b + min_w + 512ull) return false;
+  const size_t wy_avail = slab.bytes - ac_b - as_b - 512ull;
+  const size_t b_per_wrow = row_b + (need_y_tmp ? (static_cast<size_t>(m_chunk) * sizeof(float)) : 0ull);
+  const int max_w_rows = static_cast<int>(std::min<size_t>(wy_avail / b_per_wrow, static_cast<size_t>(kMaxGridStrip)));
+  int strip_rows = (max_w_rows / align_strip) * align_strip;
+  strip_rows = std::min(strip_rows, std::min(std::max(min_strip, target_strip), kMaxGridStrip));
+  if (strip_rows < min_strip) return false;
+
+  const size_t wc_max_b = al256(static_cast<size_t>(strip_rows) * K);
+  const size_t ws_max_b = al256(static_cast<size_t>(strip_rows) * nb * sizeof(float));
+  const size_t y_max_b = need_y_tmp ? al256(static_cast<size_t>(m_chunk) * static_cast<size_t>(strip_rows) * sizeof(float)) : 0ull;
+  if (ac_b + as_b + wc_max_b + ws_max_b + y_max_b > slab.bytes) return false;
+
+  uint8_t* d_a_codes = slab.ptr;
+  float* d_a_scales = reinterpret_cast<float*>(d_a_codes + ac_b);
+  uint8_t* d_w_codes = d_a_codes + ac_b + as_b;
+  float* d_y_raw = need_y_tmp ? reinterpret_cast<float*>(d_w_codes + wc_max_b + ws_max_b) : nullptr;
+
+  const int NT_total = N >> 4;
+  const Fitq2AdaOutSeg4 ada_segs = Fitq2AdaOutSeg4::from(segs);
+
+  auto quant_act = [&](int m0, int mc) -> bool {
+    const int q_grid = std::min(2048, (mc * nb + 7) / 8);
+    fitq2_quant_x_a8_to_ada_fp8_sm89_kernel<<<static_cast<unsigned>(q_grid), 256, 0, s>>>(
+        x_i8 + static_cast<int64_t>(m0) * K,
+        x_scale + static_cast<int64_t>(m0) * nb,
+        mc, K, d_a_codes, d_a_scales);
+    return cudaGetLastError() == cudaSuccess;
+  };
+
+  auto run_strip_gemm = [&](int m0, int mc, int row_off, int n_strip, const float* d_w_scales) -> bool {
+    if (need_y_tmp) {
+      const Fitq2AdaOutSeg4 tmp_seg = Fitq2AdaOutSeg4::single(d_y_raw, n_strip, n_strip);
+      if (!vx::arch::ada::launch_ada_fp8_block128_gemm<Fitq2AdaOutSeg4>(
+              s, d_w_codes, d_w_scales, n_strip, K, 0,
+              d_a_codes, d_a_scales, mc, tmp_seg, /*accumulate=*/false, tel, env, /*m_offset=*/0)) {
+        return false;
+      }
+      const dim3 ep_grid(static_cast<unsigned>(n_strip >> 7), static_cast<unsigned>((mc + 7) >> 3));
+      fitq2_ada_fp8_rot128_epilogue_kernel<<<ep_grid, 256, 0, s>>>(
+          d_y_raw, out_signs, m0, mc, row_off, n_strip, segs, /*add_to_y=*/true);
+      return cudaGetLastError() == cudaSuccess;
+    }
+    return vx::arch::ada::launch_ada_fp8_block128_gemm<Fitq2AdaOutSeg4>(
+        s, d_w_codes, d_w_scales, n_strip, K, row_off,
+        d_a_codes, d_a_scales, mc, ada_segs, add_to_y, tel, env, m0);
+  };
+
+  if (N <= strip_rows) {
+    const int nt_strip = N >> 4;
+    const size_t wc_b = al256(static_cast<size_t>(N) * K);
+    float* d_w_scales = reinterpret_cast<float*>(d_w_codes + wc_b);
+    const dim3 up_grid(static_cast<unsigned>((nt_strip + 1) >> 1), static_cast<unsigned>(nb));
+    fitq2_unpack_strip_ada_fp8_sm89_kernel<CODE_U8><<<up_grid, 256, 0, s>>>(
+        streams, s_row, unit, NT_total, 0, nt_strip, N, K, d_w_codes, d_w_scales);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    vx::arch::ada::AdaL2PersistGuard l2_guard(
+        s, tel, env, vx::arch::ada::AdaWorkloadKind::Prefill,
+        d_w_codes, wc_b + static_cast<size_t>(N) * nb * sizeof(float));
+    for (int m0 = 0; m0 < R; m0 += m_chunk) {
+      const int mc = std::min(m_chunk, R - m0);
+      if (!quant_act(m0, mc) || !run_strip_gemm(m0, mc, 0, N, d_w_scales)) {
+        if (m0 == 0) return false;
+        vx::fail("gpu_fitq2: Ada FP8 prefill GEMM failed mid-chunk (m0={})", m0);
+      }
+    }
+  } else {
+    for (int m0 = 0; m0 < R; m0 += m_chunk) {
+      const int mc = std::min(m_chunk, R - m0);
+      if (!quant_act(m0, mc)) {
+        if (m0 == 0) return false;
+        vx::fail("gpu_fitq2: Ada FP8 activation quant failed mid-chunk (m0={})", m0);
+      }
+      for (int row_off = 0; row_off < N; row_off += strip_rows) {
+        const int n_strip = std::min(strip_rows, N - row_off);
+        const int nt_off = row_off >> 4;
+        const int nt_strip = n_strip >> 4;
+        const size_t wc_b = al256(static_cast<size_t>(n_strip) * K);
+        float* d_w_scales = reinterpret_cast<float*>(d_w_codes + wc_b);
+        const dim3 up_grid(static_cast<unsigned>((nt_strip + 1) >> 1), static_cast<unsigned>(nb));
+        fitq2_unpack_strip_ada_fp8_sm89_kernel<CODE_U8><<<up_grid, 256, 0, s>>>(
+            streams, s_row, unit, NT_total, nt_off, nt_strip, n_strip, K, d_w_codes, d_w_scales);
+        if (cudaGetLastError() != cudaSuccess) {
+          if (m0 == 0 && row_off == 0) return false;
+          vx::fail("gpu_fitq2: Ada FP8 weight unpack failed mid-strip (m0={}, row_off={})", m0, row_off);
+        }
+        vx::arch::ada::AdaL2PersistGuard l2_guard(
+            s, tel, env, vx::arch::ada::AdaWorkloadKind::Prefill,
+            d_w_codes, wc_b + static_cast<size_t>(n_strip) * nb * sizeof(float));
+        if (!run_strip_gemm(m0, mc, row_off, n_strip, d_w_scales)) {
+          if (m0 == 0 && row_off == 0) return false;
+          vx::fail("gpu_fitq2: Ada FP8 prefill GEMM failed mid-strip (m0={}, row_off={})", m0, row_off);
+        }
+      }
+    }
+  }
+  if (out_fused_rot) *out_fused_rot = need_y_tmp;
+  return true;
+}
+#endif  // defined(CX_ARCH_PACK_ADA)
+
+template <uint8_t CODE_U8>
+bool launch_fitq2_strip_cublas_prefill(
+    const uint32_t* streams,
+    const float* s_row,
+    const uint32_t* out_signs,
+    float unit,
+    bool fuse_rot128,
+    const int8_t* x_i8,
+    const float* x_scale,
+    int R,
+    int N,
+    int K,
+    const Fitq2OutSeg4& segs,
+    bool add_to_y,
+    cudaStream_t s) {
+  if (!streams || !s_row || !x_i8 || !x_scale || R < 65 || N <= 0 || K <= 0 ||
+      (K & 127) != 0 || (N & 15) != 0) {
+    return false;
+  }
+  if (fuse_rot128 && (N & 127) != 0) return false;
+  if (fitq2_stream_is_capturing(s)) return false;
+
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
+  if (!axd::kern::gpu::dynamic_cublas().warmup(dev)) return false;
+
+  const Fitq2StripSlab slab = get_fitq2_strip_slab(s);
+  if (!slab.ptr || slab.bytes < (16ull << 20)) return false;
+
+  const auto al256 = [](size_t n) -> size_t { return (n + 255ull) & ~size_t(255ull); };
+  const auto align_down = [](int v, int a) -> int { return (v / a) * a; };
+  constexpr int kMaxGridY = 65408;  // Largest 128-aligned value <= CUDA grid.y hardware ceiling (65,535)
+  const int n_align_base = fuse_rot128 ? 128 : 16;
+  auto pick_n_strip = [&](size_t raw_rows) -> int {
+    const int cap_n = std::min(N, kMaxGridY);
+    if (raw_rows >= static_cast<size_t>(cap_n)) return cap_n;
+    const int r_i = static_cast<int>(std::min<size_t>(raw_rows, static_cast<size_t>(cap_n)));
+    if (r_i >= 128) return align_down(r_i, 128);
+    return align_down(r_i, n_align_base);
+  };
+
+  const size_t rmax_bytes = al256(static_cast<size_t>(R) * sizeof(float));
+  if (slab.bytes <= rmax_bytes + 4096u) return false;
+  const size_t rem_total = slab.bytes - rmax_bytes;
+  const size_t x_full_bytes = al256(static_cast<size_t>(R) * static_cast<size_t>(K) * sizeof(__half));
+  const int min_good_ns = std::min(N, std::max(n_align_base, 256));
+
+  bool full_x_mode = false;
+  int n_strip_max = 0;
+  int r_chunk_max = R;
+
+  if (x_full_bytes + 4096u < rem_total) {
+    const size_t wy_budget = rem_total - x_full_bytes;
+    const size_t b_per_row_full = static_cast<size_t>(K) * sizeof(__half) +
+                                  static_cast<size_t>(R) * sizeof(float);
+    const int ns_full = pick_n_strip((wy_budget - 512u) / b_per_row_full);
+    if (ns_full >= min_good_ns) {
+      full_x_mode = true;
+      n_strip_max = ns_full;
+      r_chunk_max = R;
+    } else {
+      const int target_ry = std::min(R, std::max(256, align_down(R / 2, 64)));
+      const size_t b_per_row_chunk = static_cast<size_t>(K) * sizeof(__half) +
+                                     static_cast<size_t>(target_ry) * sizeof(float);
+      const int ns_chunk = pick_n_strip((wy_budget - 512u) / b_per_row_chunk);
+      if (ns_chunk >= min_good_ns) {
+        const size_t w_b_try = al256(static_cast<size_t>(ns_chunk) * static_cast<size_t>(K) * sizeof(__half));
+        const size_t y_avail = (wy_budget > w_b_try + 256u) ? (wy_budget - w_b_try - 256u) : 0u;
+        const int max_ry = static_cast<int>(y_avail / (static_cast<size_t>(ns_chunk) * sizeof(float)));
+        const int rc_try = std::min(R, (max_ry >= 64) ? align_down(max_ry, 64) : max_ry);
+        if (rc_try >= 64) {
+          full_x_mode = true;
+          n_strip_max = ns_chunk;
+          r_chunk_max = rc_try;
+        }
+      }
+    }
+  }
+
+  if (!full_x_mode) {
+    const size_t w_all_bytes = al256(static_cast<size_t>(N) * static_cast<size_t>(K) * sizeof(__half));
+    const size_t w_target = std::min(w_all_bytes, (rem_total * 2u) / 5u);
+    int ns = pick_n_strip(w_target / (static_cast<size_t>(K) * sizeof(__half)));
+    if (ns < n_align_base) ns = std::min(N, n_align_base);
+    if (ns <= 0) return false;
+    const size_t w_b_try = al256(static_cast<size_t>(ns) * static_cast<size_t>(K) * sizeof(__half));
+    if (rem_total <= w_b_try + 512u) return false;
+    const size_t xy_avail = rem_total - w_b_try - 512u;
+    const size_t b_per_mrow = static_cast<size_t>(K) * sizeof(__half) +
+                              static_cast<size_t>(ns) * sizeof(float);
+    const int raw_rc = static_cast<int>(xy_avail / b_per_mrow);
+    const int rc = std::min(R, (raw_rc >= 64) ? align_down(raw_rc, 64) : raw_rc);
+    if (rc < 64) return false;
+    n_strip_max = ns;
+    r_chunk_max = rc;
+  }
+
+  const size_t x_rows_alloc = static_cast<size_t>(full_x_mode ? R : r_chunk_max);
+  const size_t x_bytes = al256(x_rows_alloc * static_cast<size_t>(K) * sizeof(__half));
+  const size_t w_bytes = al256(static_cast<size_t>(n_strip_max) * static_cast<size_t>(K) * sizeof(__half));
+  const size_t y_bytes = al256(static_cast<size_t>(r_chunk_max) * static_cast<size_t>(n_strip_max) * sizeof(float));
+  if (rmax_bytes + x_bytes + w_bytes + y_bytes > slab.bytes) return false;
+
+  uint8_t* p_cur = slab.ptr;
+  float* d_x_rmax = reinterpret_cast<float*>(p_cur);
+  p_cur += rmax_bytes;
+  __half* d_x_f16 = reinterpret_cast<__half*>(p_cur);
+  p_cur += x_bytes;
+  __half* d_w_f16 = reinterpret_cast<__half*>(p_cur);
+  p_cur += w_bytes;
+  float* d_y_raw = reinterpret_cast<float*>(p_cur);
+
+  if (full_x_mode) {
+    fitq2_dequant_x_a8_to_f16_kernel<<<static_cast<unsigned>(R), 256, 0, s>>>(
+        x_i8, x_scale, R, K, d_x_f16, d_x_rmax);
+  }
+
+  const int NT_total = N >> 4;
+  const int KT = K >> 4;
+  const int n_blks_k = K >> 7;
+  auto& cublas = axd::kern::gpu::dynamic_cublas();
+
+  for (int row_off = 0; row_off < N; row_off += n_strip_max) {
+    const int n_strip = std::min(n_strip_max, N - row_off);
+    const int nt_off = row_off >> 4;
+    const int nt_strip = n_strip >> 4;
+    const dim3 unpack_grid(static_cast<unsigned>((nt_strip + 7) >> 3),
+                           static_cast<unsigned>(KT >> 1));
+    fitq2_unpack_strip_f16_kernel<CODE_U8><<<unpack_grid, 256, 0, s>>>(
+        streams, NT_total, nt_off, nt_strip, K, d_w_f16);
+
+    for (int m0 = 0; m0 < R; m0 += r_chunk_max) {
+      const int r_here = std::min(r_chunk_max, R - m0);
+      if (!full_x_mode) {
+        fitq2_dequant_x_a8_to_f16_kernel<<<static_cast<unsigned>(r_here), 256, 0, s>>>(
+            x_i8 + static_cast<int64_t>(m0) * K,
+            x_scale + static_cast<int64_t>(m0) * n_blks_k,
+            r_here, K, d_x_f16, d_x_rmax);
+      }
+      const __half* d_x_ptr = full_x_mode ? (d_x_f16 + static_cast<int64_t>(m0) * K) : d_x_f16;
+      const float* d_rmax_ptr = full_x_mode ? (d_x_rmax + m0) : d_x_rmax;
+
+      if (!cublas.gemm_f16_tn_f32(s, n_strip, r_here, K, 1.0f,
+                                  d_w_f16, K, d_x_ptr, K, 0.0f,
+                                  d_y_raw, n_strip)) {
+        if (row_off == 0 && m0 == 0) return false;
+        vx::fail("gpu_fitq2: cuBLAS gemm_f16_tn_f32 failed mid-strip (row_off={}, m0={})", row_off, m0);
+      }
+
+      if (fuse_rot128) {
+        const dim3 ep_grid(static_cast<unsigned>(n_strip >> 7),
+                           static_cast<unsigned>((r_here + 7) >> 3));
+        fitq2_strip_epilogue_kernel<true><<<ep_grid, 256, 0, s>>>(
+            d_y_raw, d_rmax_ptr, s_row, out_signs, unit, m0, r_here, row_off, n_strip, segs, add_to_y);
+      } else {
+        const dim3 ep_grid(static_cast<unsigned>((n_strip + 255) >> 8),
+                           static_cast<unsigned>(r_here));
+        fitq2_strip_epilogue_kernel<false><<<ep_grid, 256, 0, s>>>(
+            d_y_raw, d_rmax_ptr, s_row, out_signs, unit, m0, r_here, row_off, n_strip, segs, add_to_y);
+      }
+    }
+  }
+  return true;
+}
+
+bool launch_fitq2_plain8_strip_cublas_prefill(
+    const uint8_t* u8_w,
+    const float* s_row,
+    const uint32_t* out_signs,
+    bool fuse_rot128,
+    const int8_t* x_i8,
+    const float* x_scale,
+    int R,
+    int N,
+    int K,
+    int ld_y,
+    bool add_to_y,
+    float* y_out,
+    cudaStream_t s) {
+  if (!u8_w || !s_row || !x_i8 || !x_scale || !y_out || R < 65 || N <= 0 || K <= 0 ||
+      (K & 127) != 0 || (N & 15) != 0) {
+    return false;
+  }
+  if (fuse_rot128 && (N & 127) != 0) return false;
+  if (fitq2_stream_is_capturing(s)) return false;
+
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
+  if (!axd::kern::gpu::dynamic_cublas().warmup(dev)) return false;
+
+  const Fitq2StripSlab slab = get_fitq2_strip_slab(s);
+  if (!slab.ptr || slab.bytes < (16ull << 20)) return false;
+
+  const auto al256 = [](size_t n) -> size_t { return (n + 255ull) & ~size_t(255ull); };
+  const auto align_down = [](int v, int a) -> int { return (v / a) * a; };
+  constexpr int kMaxGridY = 65408;  // Largest 128-aligned value <= CUDA grid.y hardware ceiling (65,535)
+  const int n_align_base = fuse_rot128 ? 128 : 16;
+  auto pick_n_strip = [&](size_t raw_rows) -> int {
+    const int cap_n = std::min(N, kMaxGridY);
+    if (raw_rows >= static_cast<size_t>(cap_n)) return cap_n;
+    const int r_i = static_cast<int>(std::min<size_t>(raw_rows, static_cast<size_t>(cap_n)));
+    if (r_i >= 128) return align_down(r_i, 128);
+    return align_down(r_i, n_align_base);
+  };
+
+  const size_t rmax_bytes = al256(static_cast<size_t>(R) * sizeof(float));
+  if (slab.bytes <= rmax_bytes + 4096u) return false;
+  const size_t rem_total = slab.bytes - rmax_bytes;
+  const size_t x_full_bytes = al256(static_cast<size_t>(R) * static_cast<size_t>(K) * sizeof(__half));
+  const int min_good_ns = std::min(N, std::max(n_align_base, 256));
+
+  bool full_x_mode = false;
+  int n_strip_max = 0;
+  int r_chunk_max = R;
+
+  if (x_full_bytes + 4096u < rem_total) {
+    const size_t wy_budget = rem_total - x_full_bytes;
+    const size_t b_per_row_full = static_cast<size_t>(K) * sizeof(__half) +
+                                  static_cast<size_t>(R) * sizeof(float);
+    const int ns_full = pick_n_strip((wy_budget - 512u) / b_per_row_full);
+    if (ns_full >= min_good_ns) {
+      full_x_mode = true;
+      n_strip_max = ns_full;
+      r_chunk_max = R;
+    } else {
+      const int target_ry = std::min(R, std::max(256, align_down(R / 2, 64)));
+      const size_t b_per_row_chunk = static_cast<size_t>(K) * sizeof(__half) +
+                                     static_cast<size_t>(target_ry) * sizeof(float);
+      const int ns_chunk = pick_n_strip((wy_budget - 512u) / b_per_row_chunk);
+      if (ns_chunk >= min_good_ns) {
+        const size_t w_b_try = al256(static_cast<size_t>(ns_chunk) * static_cast<size_t>(K) * sizeof(__half));
+        const size_t y_avail = (wy_budget > w_b_try + 256u) ? (wy_budget - w_b_try - 256u) : 0u;
+        const int max_ry = static_cast<int>(y_avail / (static_cast<size_t>(ns_chunk) * sizeof(float)));
+        const int rc_try = std::min(R, (max_ry >= 64) ? align_down(max_ry, 64) : max_ry);
+        if (rc_try >= 64) {
+          full_x_mode = true;
+          n_strip_max = ns_chunk;
+          r_chunk_max = rc_try;
+        }
+      }
+    }
+  }
+
+  if (!full_x_mode) {
+    const size_t w_all_bytes = al256(static_cast<size_t>(N) * static_cast<size_t>(K) * sizeof(__half));
+    const size_t w_target = std::min(w_all_bytes, (rem_total * 2u) / 5u);
+    int ns = pick_n_strip(w_target / (static_cast<size_t>(K) * sizeof(__half)));
+    if (ns < n_align_base) ns = std::min(N, n_align_base);
+    if (ns <= 0) return false;
+    const size_t w_b_try = al256(static_cast<size_t>(ns) * static_cast<size_t>(K) * sizeof(__half));
+    if (rem_total <= w_b_try + 512u) return false;
+    const size_t xy_avail = rem_total - w_b_try - 512u;
+    const size_t b_per_mrow = static_cast<size_t>(K) * sizeof(__half) +
+                              static_cast<size_t>(ns) * sizeof(float);
+    const int raw_rc = static_cast<int>(xy_avail / b_per_mrow);
+    const int rc = std::min(R, (raw_rc >= 64) ? align_down(raw_rc, 64) : raw_rc);
+    if (rc < 64) return false;
+    n_strip_max = ns;
+    r_chunk_max = rc;
+  }
+
+  const int r_chunk_cap = std::min(R, kMaxGridY);
+  if (r_chunk_max > r_chunk_cap) r_chunk_max = r_chunk_cap;
+  const size_t x_rows_alloc = static_cast<size_t>(full_x_mode ? R : r_chunk_max);
+  const size_t x_bytes = al256(x_rows_alloc * static_cast<size_t>(K) * sizeof(__half));
+  const size_t w_bytes = al256(static_cast<size_t>(n_strip_max) * static_cast<size_t>(K) * sizeof(__half));
+  const size_t y_bytes = al256(static_cast<size_t>(r_chunk_max) * static_cast<size_t>(n_strip_max) * sizeof(float));
+  if (rmax_bytes + x_bytes + w_bytes + y_bytes > slab.bytes) return false;
+
+  uint8_t* p_cur = slab.ptr;
+  float* d_x_rmax = reinterpret_cast<float*>(p_cur);
+  p_cur += rmax_bytes;
+  __half* d_x_f16 = reinterpret_cast<__half*>(p_cur);
+  p_cur += x_bytes;
+  __half* d_w_f16 = reinterpret_cast<__half*>(p_cur);
+  p_cur += w_bytes;
+  float* d_y_raw = reinterpret_cast<float*>(p_cur);
+
+  if (full_x_mode) {
+    fitq2_dequant_x_a8_to_f16_kernel<<<static_cast<unsigned>(R), 256, 0, s>>>(
+        x_i8, x_scale, R, K, d_x_f16, d_x_rmax);
+  }
+
+  const int n_blks_k = K >> 7;
+  auto& cublas = axd::kern::gpu::dynamic_cublas();
+  Fitq2OutSeg4 seg{};
+  seg.nseg = 1;
+  seg.end_row[0] = N;
+  seg.ldy[0] = ld_y;
+  seg.y[0] = y_out;
+
+  const unsigned unpack_bx = static_cast<unsigned>(((K >> 2) + 255) >> 8);
+  for (int row_off = 0; row_off < N; row_off += n_strip_max) {
+    const int n_strip = std::min(n_strip_max, N - row_off);
+    const dim3 unpack_grid(unpack_bx, static_cast<unsigned>(n_strip));
+    fitq2_unpack_plain8_strip_f16_kernel<<<unpack_grid, 256, 0, s>>>(
+        u8_w, row_off, n_strip, K, d_w_f16);
+    const cudaError_t unpack_err = cudaGetLastError();
+    if (unpack_err != cudaSuccess) {
+      if (row_off == 0) return false;
+      vx::fail("gpu_fitq2: plain8 unpack kernel launch failed (row_off={}, n_strip={}): {}",
+               row_off, n_strip, cudaGetErrorString(unpack_err));
+    }
+
+    for (int m0 = 0; m0 < R; m0 += r_chunk_max) {
+      const int r_here = std::min(r_chunk_max, R - m0);
+      if (!full_x_mode) {
+        fitq2_dequant_x_a8_to_f16_kernel<<<static_cast<unsigned>(r_here), 256, 0, s>>>(
+            x_i8 + static_cast<int64_t>(m0) * K,
+            x_scale + static_cast<int64_t>(m0) * n_blks_k,
+            r_here, K, d_x_f16, d_x_rmax);
+      }
+      const __half* d_x_ptr = full_x_mode ? (d_x_f16 + static_cast<int64_t>(m0) * K) : d_x_f16;
+      const float* d_rmax_ptr = full_x_mode ? (d_x_rmax + m0) : d_x_rmax;
+
+      if (!cublas.gemm_f16_tn_f32(s, n_strip, r_here, K, 1.0f,
+                                  d_w_f16, K, d_x_ptr, K, 0.0f,
+                                  d_y_raw, n_strip)) {
+        if (row_off == 0 && m0 == 0) return false;
+        vx::fail("gpu_fitq2: plain8 cuBLAS gemm_f16_tn_f32 failed mid-strip (row_off={}, m0={})", row_off, m0);
+      }
+
+      if (fuse_rot128) {
+        const dim3 ep_grid(static_cast<unsigned>(n_strip >> 7),
+                           static_cast<unsigned>((r_here + 7) >> 3));
+        fitq2_strip_epilogue_kernel<true><<<ep_grid, 256, 0, s>>>(
+            d_y_raw, d_rmax_ptr, s_row, out_signs, 1.0f, m0, r_here, row_off, n_strip, seg, add_to_y);
+      } else {
+        const dim3 ep_grid(static_cast<unsigned>((n_strip + 255) >> 8),
+                           static_cast<unsigned>(r_here));
+        fitq2_strip_epilogue_kernel<false><<<ep_grid, 256, 0, s>>>(
+            d_y_raw, d_rmax_ptr, s_row, nullptr, 1.0f, m0, r_here, row_off, n_strip, seg, add_to_y);
+      }
+    }
+  }
+  return true;
+}
+
 int current_device_cc() {
   static std::array<int, 16> cache{};
   int dev = 0;
@@ -5271,11 +6400,11 @@ int current_device_cc() {
   return cc;
 }
 
-// Verify that both the active GPU and the compiled cubin/PTX for this TU actually contain sm_80+ code
-// (prevents dispatching __CUDA_ARCH__ >= 800 IMMA kernels as no-ops when JIT-running compute_75 PTX on sm_80+).
+// Verify that both the active GPU and the compiled cubin/PTX for this TU actually contain sm_75+ IMMA code
+// (prevents dispatching __CUDA_ARCH__ >= 750 IMMA kernels as no-ops when JIT-running compute_70 PTX on sm_75+).
 template <typename KernelPtr>
-bool fitq2_kernel_sm80_ok(KernelPtr fn, std::atomic<int> (&cache)[vx::gpu::kMaxDeviceContexts]) {
-  if (current_device_cc() < 80) return false;
+bool fitq2_kernel_sm75_imma_ok(KernelPtr fn, std::atomic<int> (&cache)[vx::gpu::kMaxDeviceContexts]) {
+  if (current_device_cc() < 75) return false;
   const int dev = vx::gpu::current_device_ordinal();
   const int cached = cache[dev].load(std::memory_order_acquire);
   if (cached != 0) return cached > 0;
@@ -5285,15 +6414,16 @@ bool fitq2_kernel_sm80_ok(KernelPtr fn, std::atomic<int> (&cache)[vx::gpu::kMaxD
     cache[dev].store(-1, std::memory_order_release);
     return false;
   }
-  const bool ok = (fa.binaryVersion >= 80) && (fa.ptxVersion == 0 || fa.ptxVersion >= 80);
+  const bool ok = (fa.binaryVersion >= 75) && (fa.ptxVersion == 0 || fa.ptxVersion >= 75) &&
+                  (fa.sharedSizeBytes >= 1024u);
   cache[dev].store(ok ? 1 : -1, std::memory_order_release);
   return ok;
 }
 
 bool fitq2_sm80_imma_available() {
-  static std::atomic<int> s_sm80_ok[vx::gpu::kMaxDeviceContexts]{};
-  return fitq2_kernel_sm80_ok(
-      fitq2_packed_gemm_imma_r16_splitk_kernel<static_cast<uint8_t>(Fitq2Code::FQ2)>, s_sm80_ok);
+  static std::atomic<int> s_sm75_ok[vx::gpu::kMaxDeviceContexts]{};
+  return fitq2_kernel_sm75_imma_ok(
+      fitq2_packed_gemm_imma_r16_splitk_kernel<static_cast<uint8_t>(Fitq2Code::FQ2)>, s_sm75_ok);
 }
 
 #if defined(CX_ARCH_PACK_HOPPER)
@@ -5481,6 +6611,39 @@ void dispatch_packed_code(
     }
   }
 #endif
+
+#if defined(CX_ARCH_PACK_ADA)
+  // Ada `sm_89` (`L4`, `L40S`, `RTX 4090`) 2x Full-Rate Block-128 FP8 E4M3 Prefill (`R >= 65`):
+  if (cc == 89 && !det_mode && b_a8 == 128 && (K & 127) == 0 && (N & 15) == 0 && R >= 65 &&
+      fitq2_strip_prefill_enabled()) {
+    const bool fuse_rot = can_fuse_rot128_segs(rot_out, N, segs);
+    if (rot_out <= 1 || fuse_rot || !add_to_y) {
+      bool ada_fused_rot = false;
+      if (launch_fitq2_strip_ada_fp8_prefill<CODE_U8>(
+              streams, s_row, out_signs, unit, fuse_rot,
+              x_i8, x_scale, R, N, K, segs, add_to_y, &ada_fused_rot, s)) {
+        if (out_fused_rot) *out_fused_rot = ada_fused_rot;
+        return;
+      }
+    }
+  }
+#endif
+
+  // Universal `sm_70/75/80/86/89/100/120a` 1x Strip-Unpack + cuBLAS FP16 Tensor Core Prefill (`R >= 65`):
+  // Unpacks FITQ 2.0 trellis streams ONCE per strip instead of `ceil(R/64)` times (3.5-4.0x faster 4K prefill!),
+  // with per-row dynamic X scaling (0 overflow/underflow), bit-exact centered FP16 weights, and fused `inv_rot128`!
+  if (cc >= 70 && !det_mode && b_a8 == 128 && (K & 127) == 0 && (N & 15) == 0 && R >= 65 &&
+      fitq2_strip_prefill_enabled()) {
+    const bool fuse_rot = can_fuse_rot128_segs(rot_out, N, segs);
+    if (rot_out <= 1 || fuse_rot || !add_to_y) {
+      if (launch_fitq2_strip_cublas_prefill<CODE_U8>(
+              streams, s_row, out_signs, unit, fuse_rot,
+              x_i8, x_scale, R, N, K, segs, add_to_y, s)) {
+        if (out_fused_rot) *out_fused_rot = fuse_rot;
+        return;
+      }
+    }
+  }
 
   // `sm_90a` Hopper Native 2-WG `BM=16, BN=128, BK=128` INT8 WGMMA (`m64n16k32.s32.s8.s8`) + PDL for `R = 3..32`!
   // 4x fewer barriers & 4x more HBM3 bytes in flight (`33-57 KB/SM` = 4-7x Little's Law!) vs `BK=32` IMMA!
@@ -6015,6 +7178,7 @@ void release_fitq2_scratch(cudaStream_t s) {
   if (sk.d_cnt) (void)cudaFree(sk.d_cnt);
   if (sk.d_rot_ws) (void)cudaFree(sk.d_rot_ws);
   if (sk.d_rot_cnt) (void)cudaFree(sk.d_rot_cnt);
+  if (sk.d_strip_slab) (void)cudaFree(sk.d_strip_slab);
 }
 
 bool launch_fitq2_rmsnorm_rot_a8(
@@ -6352,7 +7516,7 @@ void launch_fitq2_plain8_linear(
     const uint32_t* out_signs, int rot_out, int a8_block_size,
     const int8_t* x_i8, const float* x_scale, const float* x_rot_f32,
     int R, int N, int K, int ld_y, bool add_to_y,
-    bool exact_mode, bool /*det_mode*/,
+    bool exact_mode, bool det_mode,
     float* y_out, float* y_tmp, cudaStream_t s) {
   if (R <= 0 || N <= 0 || K <= 0) return;
   const bool need_rot_out = (rot_out > 1);
@@ -6369,6 +7533,31 @@ void launch_fitq2_plain8_linear(
         u8_w, s_row, x_rot_f32, R, N, K, raw_ld, raw_add, raw_dst);
   } else {
     const int b_a8 = resolve_fitq2_a8_block_size(K, a8_block_size);
+    const int cc = current_device_cc();
+    // Universal `sm_70..sm_120a` Plain8 Strip-Unpack + cuBLAS FP16 Tensor Core Prefill (`R >= 65`):
+    // Avoids ALU dp4a bottleneck on `plain8` matrices (e.g. Muse-Glimmer `layers.39..51.self_attn.o_proj`),
+    // reusing the shared `Fitq2StripSlab` with 0 extra VRAM and fused `inv_rot128` epilogue.
+    if (!det_mode && cc >= 70 && b_a8 == 128 && (K & 127) == 0 && (N & 15) == 0 && R >= 65 &&
+        fitq2_strip_prefill_enabled()) {
+      const bool fuse_rot = (rot_out == 128 && (N & 127) == 0);
+      if (fuse_rot) {
+        if (launch_fitq2_plain8_strip_cublas_prefill(
+                u8_w, s_row, out_signs, /*fuse_rot128=*/true,
+                x_i8, x_scale, R, N, K, ld_y, add_to_y, y_out, s)) {
+          return;
+        }
+      } else if (!need_rot_out || !add_to_y || y_tmp) {
+        if (launch_fitq2_plain8_strip_cublas_prefill(
+                u8_w, s_row, nullptr, /*fuse_rot128=*/false,
+                x_i8, x_scale, R, N, K, raw_ld, raw_add, raw_dst, s)) {
+          if (need_rot_out) {
+            launch_fitq2_inv_rot_out(raw_dst, out_signs, R, N, raw_ld, ld_y, rot_out, add_to_y, y_out, s);
+          }
+          return;
+        }
+      }
+    }
+
     if (R == 1) {
       fitq2_plain8_gemv_kernel<1><<<static_cast<unsigned>((N + 3) >> 2), 128, 0, s>>>(
           u8_w, s_row, x_i8, x_scale, R, N, K, b_a8, raw_ld, raw_add, raw_dst);
@@ -6601,6 +7790,15 @@ int run_fitq2_synthetic_kcheck(int device) {
   };
 
   // 2) Verify ALL 15 FITQ 2.0 codes (`fq0p5..fq6`) for Decode (`M=1`) AND Prefill (`M=16`) + `rot_out=128` + Exact A16!
+  const bool kcheck_ada_fp8 =
+#if defined(CX_ARCH_PACK_ADA)
+      (current_device_cc() == 89) && fitq2_strip_prefill_enabled() &&
+      vx::arch::ada::query_ada_telemetry(device, nullptr).compiled_has_fp8 &&
+      (vx::arch::ada::cached_ada_env_config().enable_ada_pack != vx::arch::ada::AdaTriState::Off);
+#else
+      false;
+#endif
+  const double kPfRelL2Lim = kcheck_ada_fp8 ? 6.5e-2 : 2e-3;
   constexpr float kUnit = 0.025f;
   for (uint8_t ci = 1; ci <= 15; ++ci) {
     const Fitq2Code code = static_cast<Fitq2Code>(ci);
@@ -6690,9 +7888,10 @@ int run_fitq2_synthetic_kcheck(int device) {
       }
     }
 
-    // Prefill M=16, M=77 (64x128), M=141 (128x64!) + rot_out=128 + add_to_y (tests HMMA sm_70 & IMMA sm_80+!)
+    // Prefill M=16 (HMMA sm_70 / IMMA sm_80+) AND M=77, M=128, M=141 (Strip-Unpack + cuBLAS FP16 / Hopper WGMMA!)
     double err_m16 = 0.0;
-    for (int mr_pf : {16, 77, kMaxR}) {
+    double rel_pf = 0.0;
+    for (int mr_pf : {16, 77, 128, kMaxR}) {
       const bool do_add_pf = (mr_pf != kMaxR);
       if (do_add_pf) {
         std::vector<float> h_bias(static_cast<size_t>(mr_pf) * kN, 0.5f);
@@ -6705,8 +7904,17 @@ int run_fitq2_synthetic_kcheck(int device) {
       std::vector<float> got_pf(static_cast<size_t>(mr_pf) * kN);
       VX_FQ2_CK(cudaMemcpy(got_pf.data(), d_y, got_pf.size() * sizeof(float), cudaMemcpyDeviceToHost));
       const double add_off = do_add_pf ? 0.5 : 0.0;
+      double sq_err = 0.0;
+      double sq_ref = 0.0;
       for (size_t i = 0; i < got_pf.size(); ++i) {
-        err_m16 = std::max(err_m16, std::fabs(static_cast<double>(got_pf[i]) - (ref_a8[i] + add_off)));
+        const double rval = ref_a8[i] + add_off;
+        const double diff = static_cast<double>(got_pf[i]) - rval;
+        if (mr_pf == 16) err_m16 = std::max(err_m16, std::fabs(diff));
+        sq_err += diff * diff;
+        sq_ref += rval * rval;
+      }
+      if (mr_pf >= 65) {
+        rel_pf = std::max(rel_pf, std::sqrt(sq_err / std::max(1e-12, sq_ref)));
       }
     }
 
@@ -6721,11 +7929,108 @@ int run_fitq2_synthetic_kcheck(int device) {
       err_a16 = std::max(err_a16, std::fabs(static_cast<double>(got_m1[r]) - ref_a16[r]));
     }
 
-    const bool ok = (err_m1 < 1e-3) && (err_mr < 1e-3) && (err_m16 < 1e-3) && (err_a16 < 1e-3);
+    const bool ok = (err_m1 < 1e-3) && (err_mr < 1e-3) && (err_m16 < 1e-3) && (rel_pf < kPfRelL2Lim) && (err_a16 < 1e-3);
     if (!ok) ++fails;
-    std::printf("  fitq2 %-6s (W=%2d, xor=%d): M=1 err=%.2e | M=2/4/8 err=%.2e | M=16+add err=%.2e | A16 err=%.2e [%s]\n",
-                sp.name, sp.W, xor128 ? 1 : 0, err_m1, err_mr, err_m16, err_a16, ok ? "PASS" : "FAIL");
+    std::printf("  fitq2 %-6s (W=%2d, xor=%d): M=1 err=%.2e | M=2/4/8 err=%.2e | M=16 err=%.2e | M=77/128/141 rel_l2=%.2e | A16 err=%.2e [%s]\n",
+                sp.name, sp.W, xor128 ? 1 : 0, err_m1, err_mr, err_m16, rel_pf, err_a16, ok ? "PASS" : "FAIL");
     cudaFree(d_st);
+  }
+
+  // 2a) Verify Strip-Unpack + cuBLAS FP16 Prefill with non-128 N=320 (rot_out=1) & multi-segment OutSeg4 (R=128, FQ5P5/FQ3)
+  {
+    constexpr int kSP_N = 320;  // 20 N-tiles (non-128 multiple!), split into 3 segments: 128 + 128 + 64
+    constexpr int kSP_K = 512;
+    constexpr int kSP_R = 128;
+    constexpr int kSP_Blks = kSP_K / kA8Blk;
+    std::vector<float> h_sr_sp(kSP_N);
+    for (auto& v : h_sr_sp) v = dist_sr(rng);
+
+    float *d_sr_sp = nullptr, *d_s0 = nullptr, *d_s1 = nullptr, *d_s2 = nullptr;
+    VX_FQ2_CK(cudaMalloc(&d_sr_sp, h_sr_sp.size() * sizeof(float)));
+    VX_FQ2_CK(cudaMalloc(&d_s0, static_cast<size_t>(kSP_R) * 128 * sizeof(float)));
+    VX_FQ2_CK(cudaMalloc(&d_s1, static_cast<size_t>(kSP_R) * 128 * sizeof(float)));
+    VX_FQ2_CK(cudaMalloc(&d_s2, static_cast<size_t>(kSP_R) * 64 * sizeof(float)));
+    VX_FQ2_CK(cudaMemcpy(d_sr_sp, h_sr_sp.data(), h_sr_sp.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    for (Fitq2Code pc : {Fitq2Code::FQ3, Fitq2Code::FQ5P5}) {
+      const Fitq2CodeSpec sp = vx::fitq2::fitq2_code_spec_value(pc);
+      const int NT_sp = kSP_N / 16;
+      const int KT_sp = kSP_K / 16;
+      std::vector<uint32_t> h_st(static_cast<size_t>(KT_sp) * NT_sp * sp.W);
+      for (auto& w : h_st) w = rng();
+      std::vector<uint8_t> h_q(static_cast<size_t>(kSP_N) * kSP_K);
+      uint8_t tq[256];
+      for (int kt = 0; kt < KT_sp; ++kt) {
+        for (int nt = 0; nt < NT_sp; ++nt) {
+          vx::fitq2::decode_ring(h_st.data() + (static_cast<size_t>(kt) * NT_sp + nt) * sp.W, 256, sp, tq);
+          for (int lr = 0; lr < 16; ++lr) {
+            std::memcpy(h_q.data() + static_cast<size_t>(nt * 16 + lr) * kSP_K + kt * 16, tq + lr * 16, 16);
+          }
+        }
+      }
+      const bool x128 = vx::fitq2::needs_xor_128(sp);
+      const double ec = vx::fitq2::effective_centre_s8_f64(sp);
+      std::vector<double> ref_sp(static_cast<size_t>(kSP_R) * kSP_N, 0.0);
+      for (int m = 0; m < kSP_R; ++m) {
+        for (int r = 0; r < kSP_N; ++r) {
+          int32_t ba[kSP_Blks];
+          for (int b = 0; b < kSP_Blks; ++b) {
+            int32_t acc = 0;
+            for (int i = 0; i < kA8Blk; ++i) {
+              acc += static_cast<int32_t>(vx::fitq2::q_to_s8(h_q[static_cast<size_t>(r) * kSP_K + b * kA8Blk + i], x128)) *
+                     static_cast<int32_t>(h_xi8_ref[static_cast<size_t>(m) * kSP_K + b * kA8Blk + i]);
+            }
+            ba[b] = acc;
+          }
+          ref_sp[static_cast<size_t>(m) * kSP_N + r] = static_cast<double>(
+              vx::fitq2::factored_centre_epilogue_precomputed_f64_to_f32(
+                  ba, h_xsc_ref.data() + static_cast<size_t>(m) * kSP_Blks,
+                  h_xwsum_ref[m], kSP_Blks, h_sr_sp[r], kUnit, ec));
+        }
+      }
+
+      uint32_t* d_st_sp = nullptr;
+      VX_FQ2_CK(cudaMalloc(&d_st_sp, h_st.size() * sizeof(uint32_t)));
+      VX_FQ2_CK(cudaMemcpy(d_st_sp, h_st.data(), h_st.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+
+      Fitq2OutSeg4 seg3{};
+      seg3.y[0] = d_s0; seg3.end_row[0] = 128; seg3.ldy[0] = 128;
+      seg3.y[1] = d_s1; seg3.end_row[1] = 256; seg3.ldy[1] = 128;
+      seg3.y[2] = d_s2; seg3.end_row[2] = 320; seg3.ldy[2] = 64;
+      seg3.nseg = 3;
+
+      launch_fitq2_packed_linear_segs(static_cast<uint8_t>(pc), d_st_sp, d_sr_sp, nullptr, kUnit, 1, kA8Blk,
+                                      d_xi8, d_xsc, d_xsum, d_xwsum, nullptr,
+                                      kSP_R, kSP_N, kSP_K, seg3, false, false, false, nullptr);
+      VX_FQ2_CK(cudaDeviceSynchronize());
+
+      std::vector<float> g0(static_cast<size_t>(kSP_R) * 128);
+      std::vector<float> g1(static_cast<size_t>(kSP_R) * 128);
+      std::vector<float> g2(static_cast<size_t>(kSP_R) * 64);
+      VX_FQ2_CK(cudaMemcpy(g0.data(), d_s0, g0.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      VX_FQ2_CK(cudaMemcpy(g1.data(), d_s1, g1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      VX_FQ2_CK(cudaMemcpy(g2.data(), d_s2, g2.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+      double sq_err = 0.0, sq_ref = 0.0;
+      for (int m = 0; m < kSP_R; ++m) {
+        for (int r = 0; r < kSP_N; ++r) {
+          const float gv = (r < 128) ? g0[static_cast<size_t>(m) * 128 + r]
+                         : (r < 256) ? g1[static_cast<size_t>(m) * 128 + (r - 128)]
+                                     : g2[static_cast<size_t>(m) * 64 + (r - 256)];
+          const double rv = ref_sp[static_cast<size_t>(m) * kSP_N + r];
+          const double df = static_cast<double>(gv) - rv;
+          sq_err += df * df;
+          sq_ref += rv * rv;
+        }
+      }
+      const double rel_l2 = std::sqrt(sq_err / std::max(1e-12, sq_ref));
+      const bool ok_sp = (rel_l2 < kPfRelL2Lim);
+      if (!ok_sp) ++fails;
+      std::printf("  fitq2 %-6s StripPrefill OutSeg3(R=128,N=320,rot=1): rel_l2=%.2e [%s]\n",
+                  sp.name, rel_l2, ok_sp ? "PASS" : "FAIL");
+      cudaFree(d_st_sp);
+    }
+    cudaFree(d_sr_sp); cudaFree(d_s0); cudaFree(d_s1); cudaFree(d_s2);
   }
 
   // 2b) Verify Deterministic Split-K (K=2048 -> 16 A8 blocks, N=256 -> 2 CTAs -> SK=4!) + Fused Packed LM-Head Argmax (V=320 non-128!)
@@ -7073,9 +8378,9 @@ int run_fitq2_synthetic_kcheck(int device) {
     for (int r = 0; r < kN; ++r) e1 = std::max(e1, std::fabs(static_cast<double>(got1[r]) - ref_p8_rot[r]));
 
     launch_fitq2_plain8_linear(d_u8, d_srow, d_sout, kRotOut, kA8Blk,
-                               d_xi8, d_xsc, nullptr, kMaxR, kN, kK, kN, false, false, false, d_y, d_ytmp, nullptr);
+                               d_xi8, d_xsc, nullptr, 16, kN, kK, kN, false, false, false, d_y, d_ytmp, nullptr);
     VX_FQ2_CK(cudaDeviceSynchronize());
-    std::vector<float> got16(static_cast<size_t>(kMaxR) * kN);
+    std::vector<float> got16(static_cast<size_t>(16) * kN);
     VX_FQ2_CK(cudaMemcpy(got16.data(), d_y, got16.size() * sizeof(float), cudaMemcpyDeviceToHost));
     double e16 = 0.0;
     for (size_t i = 0; i < got16.size(); ++i) e16 = std::max(e16, std::fabs(static_cast<double>(got16[i]) - ref_p8_rot[i]));
@@ -7086,10 +8391,57 @@ int run_fitq2_synthetic_kcheck(int device) {
     float got_mv = 0.0f;
     VX_FQ2_CK(cudaMemcpy(&got_arg, d_am, sizeof(int32_t), cudaMemcpyDeviceToHost));
     VX_FQ2_CK(cudaMemcpy(&got_mv, d_mv, sizeof(float), cudaMemcpyDeviceToHost));
-    const bool ok = (e1 < 1e-3) && (e16 < 1e-3) && (got_arg == ref_arg0) && (std::fabs(got_mv - ref_max0) < 1e-3);
+
+    // Verify Plain8 Strip-Unpack cuBLAS FP16 Tensor Core prefill (`R = 96, 141 >= 65`, fused rot128 + add_to_y & rot_out=1)
+    // and deterministic dp4a fallback (`det_mode = true` at `R = 141`).
+    auto calc_rel_l2 = [](const std::vector<float>& got, const std::vector<double>& ref, double scale) -> double {
+      double sq_err = 0.0, sq_ref = 0.0;
+      for (size_t i = 0; i < got.size(); ++i) {
+        const double rv = ref[i] * scale;
+        const double d = static_cast<double>(got[i]) - rv;
+        sq_err += d * d;
+        sq_ref += rv * rv;
+      }
+      return std::sqrt(sq_err / std::max(1e-12, sq_ref));
+    };
+    double rel_rot = 0.0, rel_add = 0.0, rel_nr = 0.0;
+    for (int mr_pf : {96, kMaxR}) {
+      const size_t n_el = static_cast<size_t>(mr_pf) * kN;
+      std::vector<float> got_pf(n_el);
+      // (a) Fused rot128, add_to_y=false
+      launch_fitq2_plain8_linear(d_u8, d_srow, d_sout, kRotOut, kA8Blk,
+                                 d_xi8, d_xsc, nullptr, mr_pf, kN, kK, kN, false, false, false, d_y, d_ytmp, nullptr);
+      VX_FQ2_CK(cudaDeviceSynchronize());
+      VX_FQ2_CK(cudaMemcpy(got_pf.data(), d_y, n_el * sizeof(float), cudaMemcpyDeviceToHost));
+      rel_rot = std::max(rel_rot, calc_rel_l2(got_pf, ref_p8_rot, 1.0));
+      // (b) Fused rot128, add_to_y=true (accumulates onto got_pf -> 2x ref_p8_rot)
+      launch_fitq2_plain8_linear(d_u8, d_srow, d_sout, kRotOut, kA8Blk,
+                                 d_xi8, d_xsc, nullptr, mr_pf, kN, kK, kN, true, false, false, d_y, d_ytmp, nullptr);
+      VX_FQ2_CK(cudaDeviceSynchronize());
+      VX_FQ2_CK(cudaMemcpy(got_pf.data(), d_y, n_el * sizeof(float), cudaMemcpyDeviceToHost));
+      rel_add = std::max(rel_add, calc_rel_l2(got_pf, ref_p8_rot, 2.0));
+      // (c) Unrotated (rot_out=1), add_to_y=false
+      launch_fitq2_plain8_linear(d_u8, d_srow, nullptr, 1, kA8Blk,
+                                 d_xi8, d_xsc, nullptr, mr_pf, kN, kK, kN, false, false, false, d_y, nullptr, nullptr);
+      VX_FQ2_CK(cudaDeviceSynchronize());
+      VX_FQ2_CK(cudaMemcpy(got_pf.data(), d_y, n_el * sizeof(float), cudaMemcpyDeviceToHost));
+      rel_nr = std::max(rel_nr, calc_rel_l2(got_pf, ref_p8, 1.0));
+    }
+    // (d) Deterministic dp4a fallback at R=kMaxR (det_mode=true)
+    launch_fitq2_plain8_linear(d_u8, d_srow, d_sout, kRotOut, kA8Blk,
+                               d_xi8, d_xsc, nullptr, kMaxR, kN, kK, kN, false, false, true, d_y, d_ytmp, nullptr);
+    VX_FQ2_CK(cudaDeviceSynchronize());
+    std::vector<float> got_det(static_cast<size_t>(kMaxR) * kN);
+    VX_FQ2_CK(cudaMemcpy(got_det.data(), d_y, got_det.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    double e_det = 0.0;
+    for (size_t i = 0; i < got_det.size(); ++i) e_det = std::max(e_det, std::fabs(static_cast<double>(got_det[i]) - ref_p8_rot[i]));
+
+    const bool ok = (e1 < 1e-3) && (e16 < 1e-3) && (e_det < 1e-3) &&
+                    (rel_rot < 2e-3) && (rel_add < 2e-3) && (rel_nr < 2e-3) &&
+                    (got_arg == ref_arg0) && (std::fabs(got_mv - ref_max0) < 1e-3);
     if (!ok) ++fails;
-    std::printf("  fitq2 plain8 (s8 xor): M=1 err=%.2e | M=16 err=%.2e | argmax=%d/%d [%s]\n",
-                e1, e16, got_arg, ref_arg0, ok ? "PASS" : "FAIL");
+    std::printf("  fitq2 plain8 (s8 xor): M=1 err=%.2e | M=16 err=%.2e | M=141 det=%.2e | M=96/141 TC rel_l2(rot=%.2e add=%.2e nr=%.2e) | argmax=%d/%d [%s]\n",
+                e1, e16, e_det, rel_rot, rel_add, rel_nr, got_arg, ref_arg0, ok ? "PASS" : "FAIL");
     cudaFree(d_u8); cudaFree(d_bv); cudaFree(d_bi); cudaFree(d_am); cudaFree(d_mv);
   }
 

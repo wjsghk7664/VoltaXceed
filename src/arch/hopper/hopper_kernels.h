@@ -212,7 +212,85 @@ bool hopper_launch_mxfp8_linear(
     size_t scratch_bytes,
     cudaStream_t stream);
 
-// Returns true on Hopper (`cc == 90`) when `ggml_type` (NVFP4 / MXFP4 / MXFP8) is guaranteed to enter
+// Hopper sm_90a Native FP8 E4M3 WGMMA (`128x256 V2` / `128x128 V2` + TMA + PDL) for `GgmlType::Q8_0`
+// (34 B per 32 elems: 2 B FP16 d + 32 B int8 qs -> Block-128 E4M3 strip + `d_sfb_t`).
+// Toggleable via `VX_HOPPER_Q8_FP8_WGMMA=0` (default ON for `M >= 32`).
+bool hopper_launch_q8_0_linear(
+    const uint8_t* d_w,
+    size_t row_stride_bytes,
+    int N,
+    int K,
+    const float* d_x_f32,
+    int ldx,
+    const void* d_x_f16,
+    int M,
+    const HopperOutSeg4& out_segs,
+    bool accumulate,
+    void* d_scratch,
+    size_t scratch_bytes,
+    cudaStream_t stream);
+
+// Hopper sm_90a Exact Lossless Split-Q8S (`Q8_0` Planar Layout) helpers & full-range dispatcher:
+//   - Toggleable via `VX_HOPPER_Q8S=0` (default ON on Hopper cc==90).
+//   - `M = 1..4`: HBM3 streaming L1::no_allocate.L2::256B + in-CTA Q8_1 + PDL GEMV (`0` extra quant launch)
+//   - `M = 5..128` (or up to `VX_HOPPER_Q8S_DIRECT_MAX_M`): Zero-strip direct INT8 WGMMA (`W x X^T`) + TMA 2D + Split-K + PDL
+//   - `M >= 129`: Coalesced 128-bit Q8S -> Block-128 E4M3 strip -> Persistent 128x256 / 128x128 V2 QGMMA
+//   - `exact_fp32 || !allow_tc || force_wmma_fp16`: Exact FP32 Q8S GEMV (never falls through to raw 34B Q8_0!)
+bool hopper_q8s_enabled();
+size_t hopper_q8s_total_bytes(int nrows, int ncols);
+void hopper_pack_q8_0_concat_q8s(
+    const uint8_t* const* seg_ptrs,
+    const int* seg_rows,
+    int n_segs,
+    size_t src_rb,
+    uint8_t* dst,
+    int ncols);
+
+// Native Hopper sm_90a Warp-Cooperative GQA-Shared Paged Decode Attention (`D = 128`, `M_seq = 1`,
+// single-seq `C=1` or multi-seq batched `C=1..128`, INT8/FP16 KV, Paged/Contig, SWA, Softcap, Split-KV, PDL).
+// `d_seqs_raw`: nullptr for single-seq `M=1` mode, or `const BatchSeqDesc*` (`4 x int32_t`) for batched mode.
+bool hopper_launch_paged_decode_gqa_d128(
+    bool kv_int8,
+    const float* d_q,
+    const void* d_k_cache,
+    const void* d_v_cache,
+    const void* d_seqs_raw,
+    int n_seqs,
+    int total_M,
+    int prefix_len_single,
+    const int32_t* d_prefix_len_ptr,
+    int n_head,
+    int n_head_kv,
+    float attn_scale,
+    float softcap,
+    bool is_sliding,
+    int sliding_window,
+    int kv_ring_cap,
+    const int32_t* d_positions,
+    const int32_t* d_kv_slots,
+    float* d_attn_out,
+    const void* d_k_scale,
+    const void* d_v_scale,
+    const int32_t* d_block_tables,
+    int block_table_stride,
+    cudaStream_t stream);
+
+bool hopper_launch_q8s_linear(
+    const uint8_t* d_w_q8s,
+    int N,
+    int K,
+    const float* d_x_f32,
+    int ldx,
+    int M,
+    const HopperOutSeg4& out_segs,
+    bool accumulate,
+    bool exact_fp32,
+    bool allow_tc,
+    void* d_scratch,
+    size_t scratch_bytes,
+    cudaStream_t stream);
+
+// Returns true on Hopper (`cc == 90`) when `ggml_type` (NVFP4 / MXFP4 / MXFP8 / Q8_0) is guaranteed to enter
 // Hopper's direct-from-FP32 FP8 WGMMA path (`k_hopper_quantize_act_e4m3_128_sm90<false>`) so callers
 // can safely omit redundant `F32 -> F16` activation casts (`VX_HOPPER_SKIP_F16_CAST=0` disables).
 // Preserves `F16` activations for `M = 1..64` on `NVFP4-SP` (`k_hopper_nvfp4_sp_m1_sm90` / `sp_tc_sm90`).

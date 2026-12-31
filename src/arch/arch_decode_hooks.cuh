@@ -4,7 +4,7 @@
 // Supports any combination of CX_ARCH_PACK_VOLTA, CX_ARCH_PACK_TURING, CX_ARCH_PACK_AMPERE, and CX_ARCH_PACK_BLACKWELL
 // (as well as portable-only builds) with zero ODR collisions and runtime dispatch by device_cc_code().
 
-#if defined(CX_ARCH_PACK_VOLTA) || defined(CX_ARCH_PACK_TURING) || defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_VOLTA) || defined(CX_ARCH_PACK_TURING) || defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_HAS_SM80_PLUS)
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -135,7 +135,7 @@ __device__ float g_hc_xnscl[1][1];
 #include "turing/arch_decode_hooks.cuh"
 #endif
 
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_HAS_SM80_PLUS)
 #include "ampere/arch_decode_hooks.cuh"
 #endif
 
@@ -153,7 +153,7 @@ inline bool hc_q8s_on() {
 #if defined(CX_ARCH_PACK_TURING)
   if (cc == 75) return turing::hc_q8s_on();
 #endif
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_HAS_SM80_PLUS)
   if (cc >= 80) return ampere::hc_q8s_on();
 #endif
   (void)cc;
@@ -168,7 +168,7 @@ inline bool ss4_on() {
 #if defined(CX_ARCH_PACK_TURING)
   if (cc == 75) return turing::ss4_on();
 #endif
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_HAS_SM80_PLUS)
   if (cc >= 80) return ampere::ss4_on();
 #endif
   (void)cc;
@@ -199,7 +199,7 @@ inline bool fused_rp_on() {
 #if defined(CX_ARCH_PACK_TURING)
   if (cc == 75) return turing::fused_rp_on();
 #endif
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_HAS_SM80_PLUS)
   if (cc >= 80) return ampere::fused_rp_on();
 #endif
   (void)cc;
@@ -207,7 +207,7 @@ inline bool fused_rp_on() {
 }
 
 inline bool hc_q8s_r1_dp4a_on() {
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_HAS_SM80_PLUS)
   return current_device_cc() >= 80 ? ampere::hc_q8s_r1_dp4a_on() : false;
 #else
   return false;
@@ -223,7 +223,7 @@ inline bool hc_q8s_supported(int dn_nc, int dn_nr, int up_nc, int up_nr, int H, 
 #if defined(CX_ARCH_PACK_TURING)
   if (cc == 75) return turing::hc_q8s_supported(dn_nc, dn_nr, up_nc, up_nr, H, HC, has_inject, inj_type, inj_nc, inj_nr);
 #endif
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_HAS_SM80_PLUS)
   if (cc >= 80) return ampere::hc_q8s_supported(dn_nc, dn_nr, up_nc, up_nr, H, HC, has_inject, inj_type, inj_nc, inj_nr);
 #endif
   (void)cc; (void)dn_nc; (void)dn_nr; (void)up_nc; (void)up_nr; (void)H; (void)HC;
@@ -265,7 +265,7 @@ inline void launch_hc_q8s(
     return;
   }
 #endif
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_HAS_SM80_PLUS)
   if (cc >= 80) {
     ampere::launch_hc_q8s(hdr, R, wdn_q8s, wup_q8s, winj, inj_type, inj_rb, has_inject,
                           norm, eps, hyper, ldx, hyp4s, t320, ldt, inj, mixed, pre_ss, st, H,
@@ -297,7 +297,7 @@ inline void launch_moe_combine_ss4(
     return;
   }
 #endif
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_HAS_SM80_PLUS)
   if (cc >= 80) {
     ampere::launch_moe_combine_ss4(hdr, R, H, dbuf, wts, sg, shared, inj, n_used, hyper, next_nw, next_hyp4s, st);
     return;
@@ -307,7 +307,7 @@ inline void launch_moe_combine_ss4(
   (void)inj; (void)n_used; (void)hyper; (void)next_nw; (void)next_hyp4s; (void)st;
 }
 
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_HAS_SM80_PLUS)
 inline void launch_hc_up_mix_q4k(
     const exec::WindowHeader* hdr, int R, const uint8_t* wup,
     const float* tin, int ldt, const float* normed, int H, float* mixed, cudaStream_t st) {
@@ -349,7 +349,7 @@ inline void init_device() {
 #if defined(CX_ARCH_PACK_TURING)
   if (cc == 75) { turing::init_device(); return; }
 #endif
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_HAS_SM80_PLUS)
   if (cc >= 80) { ampere::init_device(); return; }
 #endif
   (void)cc;
@@ -415,7 +415,7 @@ inline int router_bf16_tc_mode() {
 #if defined(CX_ARCH_PACK_TURING)
   if (cc == 75) return turing::router_bf16_tc_mode();
 #endif
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_HAS_SM80_PLUS)
   if (cc >= 80) return ampere::router_bf16_tc_mode();
 #endif
   (void)cc;
@@ -443,7 +443,7 @@ inline bool try_launch_router_bf16_tc(int type, const GemvArgs& a, int rc, cudaS
 #if defined(CX_ARCH_PACK_TURING)
   if (cc == 75) return turing::try_launch_router_bf16_tc(type, a, rc, st);
 #endif
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_HAS_SM80_PLUS)
   if (cc >= 80) return ampere::try_launch_router_bf16_tc(type, a, rc, st);
 #endif
   (void)cc; (void)type; (void)a; (void)rc; (void)st;
@@ -458,7 +458,7 @@ inline bool try_launch_f16_or_q8_tc(int type, const GemvArgs& a, int rc, cudaStr
 #if defined(CX_ARCH_PACK_TURING)
   if (cc == 75) return turing::try_launch_f16_or_q8_tc(type, a, rc, st);
 #endif
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_HAS_SM80_PLUS)
   if (cc >= 80) return ampere::try_launch_f16_or_q8_tc(type, a, rc, st);
 #endif
   (void)cc; (void)type; (void)a; (void)rc; (void)st;
@@ -489,7 +489,7 @@ inline void init_device() {
 #if defined(CX_ARCH_PACK_TURING)
   if (cc == 75) { turing::init_device(); return; }
 #endif
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_HAS_SM80_PLUS)
   if (cc >= 80) { ampere::init_device(); return; }
 #endif
   (void)cc;

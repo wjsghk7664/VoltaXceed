@@ -4144,19 +4144,45 @@ __global__ void s7_count_bad_kernel(const float* p, size_t n, uint32_t ep, uint3
   if (b) atomicAdd(bad, b);
 }
 
-inline uint32_t tp_host_flags() {
-  static const uint32_t f = [] {
-    uint32_t v = 1u;
-    const char* f16 = std::getenv("VX_TP_HOST_FP16");
-    const int f16v = (f16 && *f16) ? std::atoi(f16) : 0;
-    if (f16v != 0) v |= 2u;
-    if (f16v == 2) v |= 8u;
-    const char* cr = std::getenv("VX_TP_HOST_CPU_REDUCE");
-    const bool cr_on = (!cr || !*cr) ? true : (std::atoi(cr) != 0);
-    if (cr_on) v |= 4u;
-    return v;
-  }();
-  return f;
+// Canonical parser for VX_TP_HOST_FP16:
+//   unset / "" / "auto" (case-insensitive) -> 1 in Default non-invariant/non-verify mode, else 0
+//   "0" -> 0 (FP32 D2H + FP32 host sum + FP32 H2D)
+//   "1" -> 1 (FP16 D2H + F16C FP32 host sum + FP16 H2D)
+//   "2" -> 2 (FP16 D2H + F16C FP32 host sum + FP32 H2D)
+inline int resolve_tp_host_fp16_mode_local(const char* env_val, bool allow_auto_fp16) noexcept {
+  if (!env_val) return allow_auto_fp16 ? 1 : 0;
+  while (*env_val == ' ' || *env_val == '\t') ++env_val;
+  if (*env_val == '\0') return allow_auto_fp16 ? 1 : 0;
+  const char* p = env_val;
+  if ((p[0] == 'a' || p[0] == 'A') && (p[1] == 'u' || p[1] == 'U') &&
+      (p[2] == 't' || p[2] == 'T') && (p[3] == 'o' || p[3] == 'O')) {
+    const char* tail = p + 4;
+    while (*tail == ' ' || *tail == '\t') ++tail;
+    if (*tail == '\0') return allow_auto_fp16 ? 1 : 0;
+  }
+  const int v = std::atoi(env_val);
+  if (v == 2) return 2;
+  return v != 0 ? 1 : 0;
+}
+
+inline uint32_t tp_host_flags_impl(bool allow_auto_fp16) {
+  uint32_t v = 1u;
+  // VX_TP_HOST_FP16=auto (default): symmetric FP16 push -> F16C FP32 host sum -> FP16 pull in Default
+  // mode (halving Pure-PCIe D2H+H2D wire traffic across AllReduces/step), and lossless FP32 wire (0)
+  // whenever Exact, Reproducible, batch-invariance, or verify mode is active.
+  const int f16v = resolve_tp_host_fp16_mode_local(std::getenv("VX_TP_HOST_FP16"), allow_auto_fp16);
+  if (f16v != 0) v |= 2u;
+  if (f16v == 2) v |= 8u;
+  const char* cr = std::getenv("VX_TP_HOST_CPU_REDUCE");
+  const bool cr_on = (!cr || !*cr) ? true : (std::atoi(cr) != 0);
+  if (cr_on) v |= 4u;
+  return v;
+}
+
+inline uint32_t tp_host_flags(const Engine::Impl& e) {
+  const bool allow_auto_fp16 = (e.cfg.sel.mode == kern::Mode::Default &&
+                                !e.cfg.sel.require_batch_invariance && !e.cfg.sel.verify);
+  return tp_host_flags_impl(allow_auto_fp16);
 }
 
 static inline float s7_f16_to_f32_scalar(uint16_t h) {
@@ -5570,9 +5596,10 @@ bool tp_ep_moe_step(Engine::Impl& e, int l, int R, bool timed, cudaStream_t s, v
   if (sh_ovl && sh_at == 0) fork_sh();
   const int C_s1 = R * e.D.n_used;
   const int ep_n = e.tp_ep_hi - e.tp_ep_lo;
+  const bool vtq_verify_block = quant::vtq::is_vtq(static_cast<int>(w.t_gu)) && e.cfg.sel.verify;
   const int rp_gum =
-      (kern::dense::p15::fused_rp_on() && e.cfg.sel.mode == kern::Mode::Default && !e.cfg.sel.require_batch_invariance &&
-       !w.exp_tp && e.n_ram == 0 && (ep_n > 0 && ep_n <= 512) && R >= 1 && R <= 16 &&
+      (!vtq_verify_block && kern::dense::p15::fused_rp_on() && e.cfg.sel.mode == kern::Mode::Default && !e.cfg.sel.require_batch_invariance &&
+       !w.exp_tp && !w.fitq_sp_gu && !w.fitq_sp_dn && e.n_ram == 0 && (ep_n > 0 && ep_n <= 512) && R >= 1 && R <= 16 &&
        e.hc3_sc[0].groups && e.pick("hc3_expert", kern::kAnyFormat, e.sel_rows(R)) &&
        (kern::lane::is_nl3(static_cast<int>(w.t_gu)) || kern::lane::is_nl4(static_cast<int>(w.t_gu)) ||
         e.need("expert_gate_up", static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.t_gu))), e.sel_rows(R))->impl == "dense2") &&
@@ -5593,11 +5620,13 @@ bool tp_ep_moe_step(Engine::Impl& e, int l, int R, bool timed, cudaStream_t s, v
   if (sh_ovl && sh_at == 1) fork_sh();
   bool fused_rp = false;
   if (will_fused_rp) {
+    const bool use_r128_x = kern::hc3::fused_rp_uses_r128_act(static_cast<int>(w.t_gu));
+    const bool use_two_limb_or_vtq = kern::hc3::fused_rp_uses_two_limb_or_vtq(static_cast<int>(w.t_gu), rp_gum);
     kern::hc3::launch_fused_route_prep_ep4(
         R, e.d_hdr, e.rlog, e.shl, l, e.d_vram_ptr, e.tp_ep_lo, ep_n,
         e.chosen, e.wts, e.sg, e.cell_ptr, e.stats, e.hc3_sc[0], e.mixed, e.D, s,
-        kern::hc3::needs_r128_act(static_cast<int>(w.t_gu)),
-        inline_shg ? w.shg.d : nullptr, inline_shg ? static_cast<int>(w.shg.type) : T_F32, rp_gum == 2);
+        use_r128_x,
+        inline_shg ? w.shg.d : nullptr, inline_shg ? static_cast<int>(w.shg.type) : T_F32, use_two_limb_or_vtq);
     e.ck();
     fused_rp = true;
   } else if (e.cfg.sel.mode != kern::Mode::Exact) {
@@ -5876,7 +5905,7 @@ void prepare_load(Engine::Impl& e) {
     s->exec_topo.link_kind = s->host_link ? multi::CommLinkKind::HostMailbox
                                           : (s->nvlink_clique ? multi::CommLinkKind::NvLinkMesh
                                                               : multi::CommLinkKind::PcieP2P);
-    s->h_tpep.host = opt_host ? tp_host_flags() : 0u;
+    s->h_tpep.host = opt_host ? tp_host_flags(e) : 0u;
     s->h_tpep.tp_red_data = nullptr;
     s->h_tpep.tp_red_flag = nullptr;
     for (int p = 0; p < kMaxTpEpPeers; ++p) {
@@ -6457,9 +6486,18 @@ void link_tp_ep_stages(const std::vector<gpu::Engine*>& stages, bool host_mailbo
     }
   }
 
+  bool allow_auto_fp16 = true;
+  for (int k = 0; k < world; ++k) {
+    const auto& sel = stages[static_cast<size_t>(k)]->impl().cfg.sel;
+    if (sel.mode != kern::Mode::Default || sel.require_batch_invariance || sel.verify) {
+      allow_auto_fp16 = false;
+    }
+  }
+  const uint32_t shared_host_flags = host_mailbox ? gpu::s7track::tp_host_flags_impl(allow_auto_fp16) : 0u;
+
   for (int k = 0; k < world; ++k) {
     Stage* s = st[static_cast<size_t>(k)];
-    s->h_tpep.host = host_mailbox ? gpu::s7track::tp_host_flags() : 0u;
+    s->h_tpep.host = shared_host_flags;
     s->h_tpep.tp_red_data = red_data_ptrs[static_cast<size_t>(k)];
     s->h_tpep.tp_red_flag = red_flag_ptrs[static_cast<size_t>(k)];
     for (int p = 0; p < world; ++p) {

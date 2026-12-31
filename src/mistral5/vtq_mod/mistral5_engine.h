@@ -33,7 +33,8 @@ struct Mistral5Config {
   int max_context = 8192;           // max tokens per slot
   int max_rows = 64;                // max rows per batched decode/verify window
   int prefill_chunk = 512;          // chunk size for chunked prefill
-  bool prefill_only = false;        // true in `vx-prefill` CLI (enables auto 2048 chunk without stealing decode VRAM)
+  bool prefill_chunk_explicit = false; // true when user passed explicit --chunk
+  bool prefill_only = false;        // true in `vx-prefill` CLI (enables auto 2048/4096 chunk without stealing decode VRAM)
   KvMode kv_mode = KvMode::F16;     // F16 (default), F32 (exact), Int8, or K16V8
   double expert_vram_gb = -1.0;     // < 0: auto-size per GPU from free VRAM minus margin
   double vram_margin_gb = 0.35;     // VRAM safety margin left free per GPU (lazy prefill scratch needs ~0.1 GB)

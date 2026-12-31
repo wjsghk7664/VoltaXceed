@@ -89,14 +89,15 @@ if ($markerExpr) {
     Write-Host "[Lane C: Windows Live GPU] MARKERS=($markerExpr)"
 }
 
+$VxBin = (Resolve-Path -LiteralPath $VxBin).Path
 $argsList = @(
     "-m", "pytest",
     "-c", (Join-Path $ScriptDir "pytest.ini"),
     "-o", "cache_dir=$CacheDir",
-    "--lane", "live_windows",
-    "--vx-bin", $VxBin,
-    "--ctx", "$Ctx",
-    "--slots", "$Slots"
+    "--lane=live_windows",
+    "--vx-bin=$VxBin",
+    "--ctx=$Ctx",
+    "--slots=$Slots"
 )
 if ($markerExpr) {
     $argsList += @("-m", $markerExpr)
@@ -106,5 +107,11 @@ if ($PytestArgs.Count -gt 0) {
     $argsList += $PytestArgs
 }
 
-& $PythonBin @argsList
-exit $LASTEXITCODE
+Push-Location $ScriptDir
+try {
+    & $PythonBin @argsList
+    $rc = $LASTEXITCODE
+} finally {
+    Pop-Location
+}
+exit $rc

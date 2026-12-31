@@ -108,6 +108,57 @@ __device__ __forceinline__ void warpgroup_fence_f32x64(float (&acc)[64]) {
 #endif
 }
 
+__device__ __forceinline__ void warpgroup_fence_s32x4(int32_t (&acc)[4]) {
+#if VX_ARCH_HAS_HOPPER_WGMMA
+  asm volatile(""
+               : "+r"(acc[0]), "+r"(acc[1]), "+r"(acc[2]), "+r"(acc[3])
+               :: "memory");
+#else
+  (void)acc;
+#endif
+}
+
+__device__ __forceinline__ void warpgroup_fence_s32x8(int32_t (&acc)[8]) {
+#if VX_ARCH_HAS_HOPPER_WGMMA
+  asm volatile(""
+               : "+r"(acc[0]), "+r"(acc[1]), "+r"(acc[2]), "+r"(acc[3]),
+                 "+r"(acc[4]), "+r"(acc[5]), "+r"(acc[6]), "+r"(acc[7])
+               :: "memory");
+#else
+  (void)acc;
+#endif
+}
+
+__device__ __forceinline__ void warpgroup_fence_s32x16(int32_t (&acc)[16]) {
+#if VX_ARCH_HAS_HOPPER_WGMMA
+  asm volatile(""
+               : "+r"(acc[0]),  "+r"(acc[1]),  "+r"(acc[2]),  "+r"(acc[3]),
+                 "+r"(acc[4]),  "+r"(acc[5]),  "+r"(acc[6]),  "+r"(acc[7]),
+                 "+r"(acc[8]),  "+r"(acc[9]),  "+r"(acc[10]), "+r"(acc[11]),
+                 "+r"(acc[12]), "+r"(acc[13]), "+r"(acc[14]), "+r"(acc[15])
+               :: "memory");
+#else
+  (void)acc;
+#endif
+}
+
+__device__ __forceinline__ void warpgroup_fence_s32x32(int32_t (&acc)[32]) {
+#if VX_ARCH_HAS_HOPPER_WGMMA
+  asm volatile(""
+               : "+r"(acc[0]),  "+r"(acc[1]),  "+r"(acc[2]),  "+r"(acc[3]),
+                 "+r"(acc[4]),  "+r"(acc[5]),  "+r"(acc[6]),  "+r"(acc[7]),
+                 "+r"(acc[8]),  "+r"(acc[9]),  "+r"(acc[10]), "+r"(acc[11]),
+                 "+r"(acc[12]), "+r"(acc[13]), "+r"(acc[14]), "+r"(acc[15]),
+                 "+r"(acc[16]), "+r"(acc[17]), "+r"(acc[18]), "+r"(acc[19]),
+                 "+r"(acc[20]), "+r"(acc[21]), "+r"(acc[22]), "+r"(acc[23]),
+                 "+r"(acc[24]), "+r"(acc[25]), "+r"(acc[26]), "+r"(acc[27]),
+                 "+r"(acc[28]), "+r"(acc[29]), "+r"(acc[30]), "+r"(acc[31])
+               :: "memory");
+#else
+  (void)acc;
+#endif
+}
+
 __device__ __forceinline__ void warpgroup_fence_s32x64(int32_t (&acc)[64]) {
 #if VX_ARCH_HAS_HOPPER_WGMMA
   asm volatile(""
@@ -223,6 +274,93 @@ __device__ __forceinline__ void wgmma_m64n64k16_f32_f16_rs(
         "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]),
         "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]),
         "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31])
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+        "l"(desc_b), "r"(static_cast<int>(ScaleD)), "n"(TransB));
+#else
+  (void)d; (void)a0; (void)a1; (void)a2; (void)a3; (void)desc_b;
+#endif
+}
+
+// FP16 WGMMA `m64n128k16.f32.f16.f16` (SS & RS — 2x N-width for 3-WG Ping-Pong FlashAttention-3!).
+template <int ScaleD = 1, int TransA = 0, int TransB = 0>
+__device__ __forceinline__ void wgmma_m64n128k16_f32_f16_ss(
+    float (&d)[64], uint64_t desc_a, uint64_t desc_b) {
+#if VX_ARCH_HAS_HOPPER_WGMMA
+  asm volatile(
+      "{\n\t"
+      ".reg .pred p;\n\t"
+      "setp.ne.b32 p, %66, 0;\n\t"
+      "wgmma.mma_async.sync.aligned.m64n128k16.f32.f16.f16 "
+      "{%0,  %1,  %2,  %3,  %4,  %5,  %6,  %7,  "
+      " %8,  %9,  %10, %11, %12, %13, %14, %15, "
+      " %16, %17, %18, %19, %20, %21, %22, %23, "
+      " %24, %25, %26, %27, %28, %29, %30, %31, "
+      " %32, %33, %34, %35, %36, %37, %38, %39, "
+      " %40, %41, %42, %43, %44, %45, %46, %47, "
+      " %48, %49, %50, %51, %52, %53, %54, %55, "
+      " %56, %57, %58, %59, %60, %61, %62, %63}, "
+      "%64, %65, p, 1, 1, %67, %68;\n\t"
+      "}\n"
+      : "+f"(d[0]),  "+f"(d[1]),  "+f"(d[2]),  "+f"(d[3]),
+        "+f"(d[4]),  "+f"(d[5]),  "+f"(d[6]),  "+f"(d[7]),
+        "+f"(d[8]),  "+f"(d[9]),  "+f"(d[10]), "+f"(d[11]),
+        "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]),
+        "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]),
+        "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]),
+        "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]),
+        "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31]),
+        "+f"(d[32]), "+f"(d[33]), "+f"(d[34]), "+f"(d[35]),
+        "+f"(d[36]), "+f"(d[37]), "+f"(d[38]), "+f"(d[39]),
+        "+f"(d[40]), "+f"(d[41]), "+f"(d[42]), "+f"(d[43]),
+        "+f"(d[44]), "+f"(d[45]), "+f"(d[46]), "+f"(d[47]),
+        "+f"(d[48]), "+f"(d[49]), "+f"(d[50]), "+f"(d[51]),
+        "+f"(d[52]), "+f"(d[53]), "+f"(d[54]), "+f"(d[55]),
+        "+f"(d[56]), "+f"(d[57]), "+f"(d[58]), "+f"(d[59]),
+        "+f"(d[60]), "+f"(d[61]), "+f"(d[62]), "+f"(d[63])
+      : "l"(desc_a), "l"(desc_b), "r"(static_cast<int>(ScaleD)),
+        "n"(TransA), "n"(TransB));
+#else
+  (void)d; (void)desc_a; (void)desc_b;
+#endif
+}
+
+template <int ScaleD = 1, int TransB = 0>
+__device__ __forceinline__ void wgmma_m64n128k16_f32_f16_rs(
+    float (&d)[64],
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint64_t desc_b) {
+#if VX_ARCH_HAS_HOPPER_WGMMA
+  asm volatile(
+      "{\n\t"
+      ".reg .pred p;\n\t"
+      "setp.ne.b32 p, %69, 0;\n\t"
+      "wgmma.mma_async.sync.aligned.m64n128k16.f32.f16.f16 "
+      "{%0,  %1,  %2,  %3,  %4,  %5,  %6,  %7,  "
+      " %8,  %9,  %10, %11, %12, %13, %14, %15, "
+      " %16, %17, %18, %19, %20, %21, %22, %23, "
+      " %24, %25, %26, %27, %28, %29, %30, %31, "
+      " %32, %33, %34, %35, %36, %37, %38, %39, "
+      " %40, %41, %42, %43, %44, %45, %46, %47, "
+      " %48, %49, %50, %51, %52, %53, %54, %55, "
+      " %56, %57, %58, %59, %60, %61, %62, %63}, "
+      "{%64, %65, %66, %67}, %68, p, 1, 1, %70;\n\t"
+      "}\n"
+      : "+f"(d[0]),  "+f"(d[1]),  "+f"(d[2]),  "+f"(d[3]),
+        "+f"(d[4]),  "+f"(d[5]),  "+f"(d[6]),  "+f"(d[7]),
+        "+f"(d[8]),  "+f"(d[9]),  "+f"(d[10]), "+f"(d[11]),
+        "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]),
+        "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]),
+        "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]),
+        "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]),
+        "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31]),
+        "+f"(d[32]), "+f"(d[33]), "+f"(d[34]), "+f"(d[35]),
+        "+f"(d[36]), "+f"(d[37]), "+f"(d[38]), "+f"(d[39]),
+        "+f"(d[40]), "+f"(d[41]), "+f"(d[42]), "+f"(d[43]),
+        "+f"(d[44]), "+f"(d[45]), "+f"(d[46]), "+f"(d[47]),
+        "+f"(d[48]), "+f"(d[49]), "+f"(d[50]), "+f"(d[51]),
+        "+f"(d[52]), "+f"(d[53]), "+f"(d[54]), "+f"(d[55]),
+        "+f"(d[56]), "+f"(d[57]), "+f"(d[58]), "+f"(d[59]),
+        "+f"(d[60]), "+f"(d[61]), "+f"(d[62]), "+f"(d[63])
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
         "l"(desc_b), "r"(static_cast<int>(ScaleD)), "n"(TransB));
 #else
@@ -398,6 +536,45 @@ __device__ __forceinline__ void wgmma_m64n32k32_s32_s8_ss(
         "+r"(d[4]),  "+r"(d[5]),  "+r"(d[6]),  "+r"(d[7]),
         "+r"(d[8]),  "+r"(d[9]),  "+r"(d[10]), "+r"(d[11]),
         "+r"(d[12]), "+r"(d[13]), "+r"(d[14]), "+r"(d[15])
+      : "l"(desc_a), "l"(desc_b), "r"(static_cast<int>(ScaleD)));
+#else
+  (void)d; (void)desc_a; (void)desc_b;
+#endif
+}
+
+template <int ScaleD = 1>
+__device__ __forceinline__ void wgmma_m64n16k32_s32_s8_ss(
+    int32_t (&d)[8], uint64_t desc_a, uint64_t desc_b) {
+#if VX_ARCH_HAS_HOPPER_WGMMA
+  asm volatile(
+      "{\n\t"
+      ".reg .pred p;\n\t"
+      "setp.ne.b32 p, %10, 0;\n\t"
+      "wgmma.mma_async.sync.aligned.m64n16k32.s32.s8.s8 "
+      "{%0, %1, %2, %3, %4, %5, %6, %7}, "
+      "%8, %9, p;\n\t"
+      "}\n"
+      : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]),
+        "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7])
+      : "l"(desc_a), "l"(desc_b), "r"(static_cast<int>(ScaleD)));
+#else
+  (void)d; (void)desc_a; (void)desc_b;
+#endif
+}
+
+template <int ScaleD = 1>
+__device__ __forceinline__ void wgmma_m64n8k32_s32_s8_ss(
+    int32_t (&d)[4], uint64_t desc_a, uint64_t desc_b) {
+#if VX_ARCH_HAS_HOPPER_WGMMA
+  asm volatile(
+      "{\n\t"
+      ".reg .pred p;\n\t"
+      "setp.ne.b32 p, %6, 0;\n\t"
+      "wgmma.mma_async.sync.aligned.m64n8k32.s32.s8.s8 "
+      "{%0, %1, %2, %3}, "
+      "%4, %5, p;\n\t"
+      "}\n"
+      : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
       : "l"(desc_a), "l"(desc_b), "r"(static_cast<int>(ScaleD)));
 #else
   (void)d; (void)desc_a; (void)desc_b;

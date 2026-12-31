@@ -143,7 +143,7 @@ inline CpuActQ8Policy resolve_cpu_act_q8(bool has_explicit_cpu_act, bool explici
     return out;
   }
   out.e2 = (fv < 0.95) && any_e2_q8_layer && (act_q8_auto_regime || act_q8_opt_in);
-  out.fitq = any_fitq_q8_layer;
+  out.fitq = (fv < 0.95) && any_fitq_q8_layer && (act_q8_auto_regime || act_q8_opt_in);
   return out;
 }
 
@@ -222,11 +222,12 @@ struct CpuLaneStats {
   // Deferred CPU queue (low priority, not in busy_us / chunk_us): chunks computed, chunks skipped (cancelled), cells summed
   uint64_t dq_chunks = 0, dq_skipped = 0, dq_items = 0;
   double dq_busy_us = 0;
+  static constexpr int kMaxTypes = 128;
   // EWMA compute time of one 64-neuron chunk (T = 1 equivalent: time / rows x 64 / chunk neurons) by gate/up ggml type
-  double chunk_us[64] = {};
-  uint64_t chunk_n[64] = {};
+  double chunk_us[kMaxTypes] = {};
+  uint64_t chunk_n[kMaxTypes] = {};
   // EWMA of the wall-clock time of one 64-neuron chunk across all rows (time x 64 / chunk neurons), unit of T_cpu rounds
-  double chunk_rt_us[64] = {};
+  double chunk_rt_us[kMaxTypes] = {};
   // EWMA of the last finisher's sum of one item (all rows), part of the CPU fixed cost L0
   double sum_us = 0;
   uint64_t sum_n = 0;
@@ -280,6 +281,10 @@ class CpuLane {
   uint32_t l3_groups() const noexcept { return l3_groups_; }
 
  private:
+  struct E2Cache;
+  struct E2CacheDeleter {
+    void operator()(E2Cache* p) const noexcept;
+  };
   struct Worker {
     int id = 0;
     int numa_node = -1;
@@ -289,7 +294,17 @@ class CpuLane {
     CpuLaneStats st;
     uint32_t dq_seen = 0;   // the queue head at this worker's last scan that found nothing to claim
     bool dq_idle = false;
+    uint64_t max_gen = 0;   // monotonic generation water-mark owned exclusively by this worker
+    uint64_t xbuf_gen = 0;
+    uint32_t xbuf_pub = 0;
+    int xbuf_T = 0;
+    const float* xbuf_ptrs[kItemRows] = {};
+    std::unique_ptr<E2Cache, E2CacheDeleter> e2;
   };
+  const float* ensure_xbuf(Worker* w, uint64_t generation, uint32_t pub, int T, const float* const* row_ptrs) const;
+  int compute_chunk_impl(int layer, int expert, int chunk, const float* x, int ldx, int T,
+                         const float* const* row_ptrs, uint64_t generation, uint32_t pub, Worker* w,
+                         double* out, int ldo, float* hbuf, bool allow_hobbit_q4) const;
   struct alignas(64) AreaNumaQueue {
     std::atomic_flag lock = ATOMIC_FLAG_INIT;
     uint32_t pub = 0;

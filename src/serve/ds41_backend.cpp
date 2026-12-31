@@ -14,6 +14,7 @@
 #include <cstring>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -90,6 +91,47 @@ std::string trim_ws(std::string s) {
 std::string to_lower_ascii(std::string s) {
   for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
   return s;
+}
+
+void mix_fnv1a64(uint64_t& h, uint64_t v) {
+  h ^= v;
+  h *= 1099511628211ULL;
+}
+
+void mix_bytes_fnv1a64(uint64_t& h, const void* data, size_t len) {
+  const auto* p = static_cast<const unsigned char*>(data);
+  for (size_t i = 0; i < len; ++i) {
+    mix_fnv1a64(h, p[i]);
+  }
+}
+
+void mix_file_identity_fnv1a64(uint64_t& h, const fs::path& p) {
+  if (p.empty()) {
+    mix_fnv1a64(h, 0ULL);
+    return;
+  }
+  const std::string name_u8 = platform::path_to_utf8(p.filename());
+  mix_bytes_fnv1a64(h, name_u8.data(), name_u8.size());
+  mix_fnv1a64(h, 0xFFULL);
+  std::error_code ec;
+  const uint64_t fsz = fs::is_regular_file(p, ec) ? static_cast<uint64_t>(fs::file_size(p, ec)) : 0ULL;
+  mix_fnv1a64(h, fsz);
+  if (fsz == 0ULL) return;
+  std::ifstream ifs(p, std::ios::binary);
+  if (!ifs) return;
+  constexpr size_t kSampleBytes = 65536u;
+  std::vector<char> buf(kSampleBytes);
+  const size_t head_n = static_cast<size_t>(std::min<uint64_t>(fsz, kSampleBytes));
+  ifs.read(buf.data(), static_cast<std::streamsize>(head_n));
+  const std::streamsize got_head = ifs.gcount();
+  if (got_head > 0) mix_bytes_fnv1a64(h, buf.data(), static_cast<size_t>(got_head));
+  if (fsz > kSampleBytes) {
+    const uint64_t tail_off = fsz - static_cast<uint64_t>(std::min<uint64_t>(fsz, kSampleBytes));
+    ifs.seekg(static_cast<std::streamoff>(tail_off), std::ios::beg);
+    ifs.read(buf.data(), static_cast<std::streamsize>(kSampleBytes));
+    const std::streamsize got_tail = ifs.gcount();
+    if (got_tail > 0) mix_bytes_fnv1a64(h, buf.data(), static_cast<size_t>(got_tail));
+  }
 }
 
 uint16_t ds41_host_f32_to_f16(float f) {
@@ -727,7 +769,9 @@ class Ds41Backend final : public Backend {
     }
     const int req_chunk = has_opt(eff_opt, "chunk-max")
                               ? std::clamp(cli::parse_strict_int(get_opt(eff_opt, "chunk-max"), "--chunk-max"), 64, 4096)
-                              : 512;
+                              : (has_opt(eff_opt, "chunk")
+                                     ? std::clamp(cli::parse_strict_int(get_opt(eff_opt, "chunk"), "--chunk"), 64, 4096)
+                                     : 512);
 
     ds41::PipelineConfig pcfg;
     pcfg.l_begin = 0;
@@ -1051,6 +1095,31 @@ class Ds41Backend final : public Backend {
     info_.expert_residency = pipeline_.vram_residency_ratio();
     info_.offloading = true;
 
+    route_tau_ = pcfg.route_tau;
+    pf_far_topk_ = pcfg.pf_far_topk;
+    pf_far_near_ = pcfg.pf_far_near;
+    tail_skip_ = pcfg.tail_skip;
+    tail_skip_renorm_ = pcfg.tail_skip_renorm;
+    w2_q8_ = pcfg.w2_q8;
+    ced_min_ = pcfg.ced_min;
+    smart_vram_nv3_pct_ = pol.smart_vram_nv3_pct;
+    {
+      uint64_t mh = 14695981039346656037ULL;
+      for (const auto& cp : rp.core_paths) mix_file_identity_fnv1a64(mh, cp);
+      model_identity_hash_ = mh;
+      uint64_t eh = 14695981039346656037ULL;
+      if (pipeline_.has_engram()) {
+        mix_file_identity_fnv1a64(eh, rp.engram_path);
+        mix_file_identity_fnv1a64(eh, rp.engram_meta_bin_path);
+      }
+      engram_identity_hash_ = eh;
+      uint64_t dh = 14695981039346656037ULL;
+      if (pipeline_.has_dspark()) {
+        mix_file_identity_fnv1a64(dh, rp.dspark_path);
+      }
+      dspark_identity_hash_ = dh;
+    }
+
     // Pack #DS5: Closed-loop offload-aware speculative tree/chain pruner (default ON unless
     // VXDS_OFFLOAD_SPEC=0 or legacy VXDS_DSPARK_MIN_DRAFT/VXDS_DSPARK_MIN_CONF was explicitly pinned).
     {
@@ -1087,7 +1156,7 @@ class Ds41Backend final : public Backend {
                                  const std::vector<VisionAttachment>& images,
                                  std::vector<VisionEmbedSpan>& out_spans,
                                  std::string& err,
-                                 int* out_http_status = nullptr) override {
+                                 int* out_http_status = nullptr) const override {
     auto fail_mm = [&](int status, std::string msg) -> bool {
       if (out_http_status) *out_http_status = status;
       err = std::move(msg);
@@ -1443,16 +1512,31 @@ class Ds41Backend final : public Backend {
 
   uint64_t prefix_compat_hash() const override {
     uint64_t h = 14695981039346656037ULL;
-    auto mix = [&](uint64_t v) {
-      h ^= v;
-      h *= 1099511628211ULL;
-    };
+    auto mix = [&](uint64_t v) { mix_fnv1a64(h, v); };
     for (unsigned char c : info_.name) mix(c);
+    mix(0xFFULL);
+    for (unsigned char c : info_.mode) mix(c);
+    mix(0xFFULL);
+    mix(model_identity_hash_);
     mix(static_cast<uint64_t>(max_ctx_));
+    mix(static_cast<uint64_t>(strict_lossless_ ? 1 : 0));
     mix(static_cast<uint64_t>(pipeline_.actual_exact_head() ? 1 : 0));
     mix(static_cast<uint64_t>(pipeline_.expert_dtype()));
     mix(static_cast<uint64_t>(pipeline_.source_format()));
     mix(static_cast<uint64_t>(info_.exact_prompt_reuse_only ? 1 : 0));
+    const float norm_tau = (route_tau_ == 0.0f) ? 0.0f : route_tau_;
+    mix(static_cast<uint64_t>(std::bit_cast<uint32_t>(norm_tau)));
+    mix(static_cast<uint64_t>(static_cast<uint32_t>(pf_far_topk_)));
+    mix(static_cast<uint64_t>(static_cast<uint32_t>(pf_far_near_)));
+    mix(static_cast<uint64_t>(static_cast<uint32_t>(tail_skip_)));
+    mix(static_cast<uint64_t>(tail_skip_renorm_ ? 1 : 0));
+    mix(static_cast<uint64_t>(w2_q8_ ? 1 : 0));
+    mix(static_cast<uint64_t>(ced_min_ ? 1 : 0));
+    mix(static_cast<uint64_t>(static_cast<uint32_t>(smart_vram_nv3_pct_)));
+    mix(static_cast<uint64_t>(pipeline_.has_engram() ? 1 : 0));
+    mix(engram_identity_hash_);
+    mix(static_cast<uint64_t>(pipeline_.has_dspark() ? 1 : 0));
+    mix(dspark_identity_hash_);
     return h ? h : 1ULL;
   }
 
@@ -3703,6 +3787,17 @@ class Ds41Backend final : public Backend {
   int32_t image_token_id_ = ds41::Config::kImageTokenId;
   bool strict_lossless_ = false;
   bool adaptive_relax_on_ = false;
+  uint64_t model_identity_hash_ = 0;
+  uint64_t engram_identity_hash_ = 0;
+  uint64_t dspark_identity_hash_ = 0;
+  float route_tau_ = 0.0f;
+  int pf_far_topk_ = 0;
+  int pf_far_near_ = 4096;
+  int tail_skip_ = 0;
+  bool tail_skip_renorm_ = true;
+  bool w2_q8_ = false;
+  bool ced_min_ = true;
+  int smart_vram_nv3_pct_ = 0;
   ds41::Ds41StagePipeline pipeline_;
   ds41::kern::GpuSamplerWorkspace gpu_sampler_;
   BackendInfo info_;

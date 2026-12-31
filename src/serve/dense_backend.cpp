@@ -63,23 +63,97 @@ int parse_int_opt(const Opt& o, const std::string& k, int def_val) {
   return v;
 }
 
-std::vector<int> parse_device_list(const Opt& o) {
-  std::string raw = get_opt(o, "device", "");
-  if (raw.empty()) raw = get_opt(o, "stages", "");
-  if (raw.empty() || raw == "auto") return {};
-  std::vector<int> devs;
-  std::stringstream ss(raw);
-  std::string item;
-  while (std::getline(ss, item, ',')) {
-    const size_t colon = item.find(':');
-    if (colon != std::string::npos) item.resize(colon);
-    if (item.empty()) continue;
+std::string trim_ws(std::string_view sv) {
+  size_t b = 0, e = sv.size();
+  while (b < e && std::isspace(static_cast<unsigned char>(sv[b]))) ++b;
+  while (e > b && std::isspace(static_cast<unsigned char>(sv[e - 1]))) --e;
+  return std::string(sv.substr(b, e - b));
+}
+
+std::string to_lower_ascii(std::string s) {
+  for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  return s;
+}
+
+std::string strip_layers_suffix(std::string tok) {
+  tok = trim_ws(tok);
+  const size_t c1 = tok.find(':');
+  // Only strip ":layers" when there is a single ':' and no '.' after it (preserves PCI bus IDs like "0000:01:00.0").
+  if (c1 != std::string::npos && tok.find(':', c1 + 1) == std::string::npos &&
+      tok.find('.', c1 + 1) == std::string::npos) {
+    tok.erase(c1);
+  }
+  return tok;
+}
+
+int resolve_gpu_token_strict(const std::string& raw, const std::vector<probe::GpuInfo>& gpus, const char* flag) {
+  const std::string tok = strip_layers_suffix(raw);
+  if (tok.empty()) fail("dense backend: {}: empty GPU specifier", flag);
+  const bool all_digits = std::all_of(tok.begin(), tok.end(), [](unsigned char c) { return c >= '0' && c <= '9'; });
+  if (all_digits) {
+    size_t end_pos = 0;
+    int id = -1;
     try {
-      devs.push_back(std::stoi(item));
-    } catch (...) {
+      id = std::stoi(tok, &end_pos);
+    } catch (const std::exception&) {
+      fail("dense backend: {}: invalid GPU index '{}'", flag, raw);
+    }
+    if (end_pos != tok.size() || id < 0) {
+      fail("dense backend: {}: invalid GPU index '{}'", flag, raw);
+    }
+    for (const auto& g : gpus) {
+      if (g.index == id && g.error.empty()) return id;
+    }
+    fail("dense backend: {}: GPU index {} not found among {} usable CUDA device(s)", flag, id, gpus.size());
+  }
+  const std::string tl = to_lower_ascii(tok);
+  for (const auto& g : gpus) {
+    if (!g.error.empty()) continue;
+    if (!g.uuid.empty()) {
+      const std::string ul = to_lower_ascii(g.uuid);
+      if (ul == tl || (tl.size() >= 6 && ul.rfind(tl, 0) == 0)) return g.index;
+    }
+    if (!g.pci_bus_id.empty()) {
+      const std::string bl = to_lower_ascii(g.pci_bus_id);
+      if (bl == tl || (tl.size() >= 2 && bl.find(tl) != std::string::npos)) return g.index;
     }
   }
+  fail("dense backend: {}: unknown or unavailable GPU '{}'", flag, raw);
+}
+
+std::vector<int> parse_device_list(const Opt& o, const std::vector<probe::GpuInfo>& gpus) {
+  const char* flag = "--stages";
+  std::string raw = trim_ws(get_opt(o, "stages", ""));
+  if (raw.empty() || to_lower_ascii(raw) == "auto") {
+    flag = "--device";
+    raw = trim_ws(get_opt(o, "device", ""));
+  }
+  const std::string raw_lo = to_lower_ascii(raw);
+  if (raw.empty() || raw_lo == "auto") return {};
+  std::vector<int> devs;
+  size_t p = 0;
+  while (p < raw.size()) {
+    size_t q = raw.find_first_of(",;", p);
+    if (q == std::string::npos) q = raw.size();
+    const std::string item = trim_ws(std::string_view(raw).substr(p, q - p));
+    if (item.empty()) {
+      fail("dense backend: {}: empty GPU entry in '{}'", flag, raw);
+    }
+    const int id = resolve_gpu_token_strict(item, gpus, flag);
+    if (std::find(devs.begin(), devs.end(), id) == devs.end()) {
+      devs.push_back(id);
+    }
+    p = q + 1;
+  }
+  if (devs.empty()) fail("dense backend: {}: empty GPU list '{}'", flag, raw);
   return devs;
+}
+
+bool is_paged_kv_exhausted_error(std::string_view msg) {
+  std::string lo = to_lower_ascii(std::string(msg));
+  return lo.find("exhausted") != std::string::npos &&
+         (lo.find("paged") != std::string::npos || lo.find("swa") != std::string::npos ||
+          lo.find("kv") != std::string::npos);
 }
 
 bool is_plain_greedy_cfg(const spec::SamplerConfig& c) {
@@ -98,8 +172,9 @@ class DenseBackend final : public Backend {
                const Opt& opt,
                std::string& notes) {
     const fs::path mp = platform::utf8_path(model_path);
+    const bool mode_from_cli = has_opt(opt, "mode") && !trim_ws(get_opt(opt, "mode")).empty();
     const std::string mode_str = kern::resolve_mode_string(
-        has_opt(opt, "mode") ? std::optional<std::string>(get_opt(opt, "mode")) : std::nullopt,
+        mode_from_cli ? std::optional<std::string>(get_opt(opt, "mode")) : std::nullopt,
         "default");
     const kern::ModePreset mode_preset = kern::parse_mode_preset(mode_str, "--mode");
     const bool exact_mode = (mode_preset.mode == kern::Mode::Exact);
@@ -115,21 +190,41 @@ class DenseBackend final : public Backend {
       fail("dense backend: no CUDA GPUs detected");
     }
 
-    const std::vector<int> req_devs = parse_device_list(opt);
+    const std::vector<int> req_devs = parse_device_list(opt, pr.gpus);
     const int primary_dev = !req_devs.empty() ? req_devs.front() : 0;
     axd::plan::HardwareEnvelope hw = axd::plan::envelope_from_probe(pr, primary_dev);
 
-    // Resolve KV mode (default INT8 KV in default/fast mode, FP16 in exact mode):
+    // Resolve KV mode (default INT8 KV in default/fast mode, FP16 in exact mode; honor --kv then VX_KV_DTYPE).
+    // Apply Dense exact policy last (matching `axd_main.cpp`): CLI `--mode exact` keeps FP16 KV even if
+    // `VX_KV_DTYPE` is set in the environment, while conflicting explicit CLI `--kv` fails closed.
     KvMode eff_kv = exact_mode ? KvMode::F16 : KvMode::Int8;
-    if (has_opt(opt, "kv")) {
-      const std::string kv_raw = get_opt(opt, "kv");
-      if (!kv_raw.empty() && kv_raw != "auto") {
-        const auto parsed = parse_kv_mode(kv_raw);
-        if (!parsed.has_value()) {
-          fail("--kv {}: expected f16, f32, i8, q4, or auto", kv_raw);
+    const bool kv_from_cli = has_opt(opt, "kv") && !trim_ws(get_opt(opt, "kv")).empty();
+    std::string kv_raw;
+    const char* kv_src = "--kv";
+    if (kv_from_cli) {
+      kv_raw = trim_ws(get_opt(opt, "kv"));
+    } else if (const char* env_kv = std::getenv("VX_KV_DTYPE"); env_kv && *env_kv) {
+      kv_raw = trim_ws(env_kv);
+      kv_src = "VX_KV_DTYPE";
+    }
+    std::optional<KvMode> parsed_kv;
+    if (!kv_raw.empty()) {
+      const std::string kv_lo = to_lower_ascii(kv_raw);
+      if (kv_lo != "auto") {
+        parsed_kv = parse_kv_mode(kv_lo);
+        if (!parsed_kv.has_value()) {
+          fail("{} '{}': expected f16, k32, f32, k16v8, i8, k8v4, q4, or auto", kv_src, kv_raw);
         }
-        eff_kv = *parsed;
+        eff_kv = *parsed_kv;
       }
+    }
+    if (exact_mode) {
+      if (parsed_kv.has_value() && *parsed_kv != KvMode::F16) {
+        if (kv_from_cli || !mode_from_cli) {
+          fail("--mode exact requires FP16 KV cache and conflicts with {} '{}'", kv_src, kv_raw);
+        }
+      }
+      eff_kv = KvMode::F16;
     }
     const bool kv_fp4 = (eff_kv == KvMode::Q4 || eff_kv == KvMode::K8V4);
     const bool kv_int8 = !kv_fp4 && (eff_kv == KvMode::Int8 || eff_kv == KvMode::K16V8);
@@ -140,11 +235,20 @@ class DenseBackend final : public Backend {
         has_opt(opt, "slots") ? parse_int_opt(opt, "slots", 4) : parse_int_opt(opt, "requests", 4),
         1, axd::engine::kMaxBatchSlots - 1);
     const int eng_slots = user_slots + 1;
-    const std::string raw_ctx = has_opt(opt, "ctx") ? get_opt(opt, "ctx") : get_opt(opt, "max-context", "");
-    const bool ctx_is_auto = (raw_ctx == "auto" || raw_ctx == "AUTO" || get_opt(opt, "ctx-auto", "0") == "1");
+    const std::string raw_ctx = has_opt(opt, "ctx") ? trim_ws(get_opt(opt, "ctx")) : trim_ws(get_opt(opt, "max-context", ""));
+    const std::string raw_ctx_lo = to_lower_ascii(raw_ctx);
+    const bool has_numeric_ctx = !raw_ctx.empty() && raw_ctx_lo != "auto";
+    const bool ctx_is_auto = !has_numeric_ctx && (raw_ctx_lo == "auto" || get_opt(opt, "ctx-auto", "0") == "1");
     int req_ctx = ctx_is_auto
                       ? 8192
                       : std::max(64, has_opt(opt, "ctx") ? parse_int_opt(opt, "ctx", 8192) : parse_int_opt(opt, "max-context", 8192));
+
+    const axd::plan::ParallelPref parallel_pref =
+        has_opt(opt, "parallel") ? axd::plan::parse_parallel_pref(to_lower_ascii(trim_ws(get_opt(opt, "parallel"))))
+                                 : axd::plan::ParallelPref::Auto;
+    const axd::plan::TpLinkMode tp_link_mode =
+        has_opt(opt, "tp-link") ? axd::plan::parse_tp_link_mode(to_lower_ascii(trim_ws(get_opt(opt, "tp-link"))))
+                                : axd::plan::TpLinkMode::Auto;
 
     axd::plan::PlanOptions plan_opts;
     plan_opts.max_context = req_ctx;
@@ -152,6 +256,8 @@ class DenseBackend final : public Backend {
     plan_opts.kv_fp8_or_q8 = kv_int8;
     plan_opts.kv_fp4 = kv_fp4;
     plan_opts.drafter_vram_bytes = 0;
+    plan_opts.parallel_pref = parallel_pref;
+    plan_opts.tp_link_mode = tp_link_mode;
     if (req_devs.size() >= 2) {
       plan_opts.devices = req_devs;
       plan_opts.device_hints.reserve(req_devs.size());
@@ -192,10 +298,14 @@ class DenseBackend final : public Backend {
     axd::engine::EngineConfig ecfg;
     ecfg.device = primary_dev;
     if (req_devs.size() >= 2) ecfg.devices = req_devs;
+    ecfg.parallel_pref = parallel_pref;
+    ecfg.tp_link_mode = tp_link_mode;
     ecfg.max_context = req_ctx;
     ecfg.max_slots = eng_slots;
     ecfg.cpu_threads = parse_int_opt(opt, "threads", 0);
     ecfg.exact_fp32_fitq = exact_mode;
+    ecfg.deterministic = exact_mode || (mode_preset.mode == kern::Mode::Reproducible) ||
+                         (has_opt(opt, "reproducible") && get_opt(opt, "reproducible", "1") != "0");
     ecfg.kv_fp4 = kv_fp4;
     ecfg.kv_int8_override = kv_fp4 ? 0 : (kv_int8 ? 1 : 0);
 
@@ -288,6 +398,7 @@ class DenseBackend final : public Backend {
     info_.expert_residency = sp.ffn_vram_ratio;
     info_.radix_cache = false;  // DenseBackend does not expose save_prefix/restore_prefix to Scheduler.
     info_.page_tokens = axd::engine::kKvBlockSize;
+    info_.supports_lang_guard = false;
     info_.supports_ko_en_penalty = false;
 
     if (!notes.empty() && notes.back() != '\n') notes.push_back('\n');
@@ -347,10 +458,17 @@ class DenseBackend final : public Backend {
         it.logits.resize(static_cast<size_t>(info_.n_vocab));
       }
       if (!it.tokens.empty()) {
-        engine_->prefill_slot(
-            es,
-            std::span<const int32_t>(it.tokens.data(), it.tokens.size()),
-            it.want_logits ? it.logits.data() : nullptr);
+        try {
+          engine_->prefill_slot(
+              es,
+              std::span<const int32_t>(it.tokens.data(), it.tokens.size()),
+              it.want_logits ? it.logits.data() : nullptr);
+        } catch (const std::exception& e) {
+          if (is_paged_kv_exhausted_error(e.what())) {
+            fail_resource(it.slot, "dense: {}", e.what());
+          }
+          throw;
+        }
         tok_cnt += it.tokens.size();
       } else if (it.want_logits) {
         std::fill(it.logits.begin(), it.logits.end(), 0.0f);
@@ -420,10 +538,28 @@ class DenseBackend final : public Backend {
 
     if (!wins.empty()) {
       std::vector<int32_t> argmax_out(wins.size(), 0);
-      engine_->evaluate_batch(wins, argmax_out.data(), need_any_logits);
-      engine_->commit_batch_paths(commits);
+      bool batch_kv_exhausted = false;
+      std::string batch_kv_err;
+      try {
+        engine_->evaluate_batch(wins, argmax_out.data(), need_any_logits);
+        engine_->commit_batch_paths(commits);
+      } catch (const std::exception& e) {
+        if (is_paged_kv_exhausted_error(e.what())) {
+          batch_kv_exhausted = true;
+          batch_kv_err = e.what();
+        } else {
+          throw;
+        }
+      }
 
-      for (size_t row = 0; row < valid_indices.size(); ++row) {
+      if (batch_kv_exhausted) {
+        for (size_t row = 0; row < valid_indices.size(); ++row) {
+          auto& it = items[valid_indices[row]];
+          it.error_status = 503;
+          it.error_msg = std::format("dense: {}", batch_kv_err);
+          it.out.clear();
+        }
+      } else for (size_t row = 0; row < valid_indices.size(); ++row) {
         auto& it = items[valid_indices[row]];
         const spec::SamplerState& after = after_states[row];
         try {
@@ -482,8 +618,15 @@ class DenseBackend final : public Backend {
     ensure_paged_room(-1, 0, static_cast<int>(tokens.size()));
     out.resize(static_cast<size_t>(engine_->spec().n_embd));
     // Runs strictly on isolated engine slot 0 (never assigned to user slots 1..max_slots).
-    engine_->extract_embedding(std::span<const int32_t>(tokens.data(), tokens.size()),
-                               out.data(), /*mean_pool=*/false, /*l2_normalize=*/true);
+    try {
+      engine_->extract_embedding(std::span<const int32_t>(tokens.data(), tokens.size()),
+                                 out.data(), /*mean_pool=*/false, /*l2_normalize=*/true);
+    } catch (const std::exception& e) {
+      if (is_paged_kv_exhausted_error(e.what())) {
+        fail_resource(-1, "dense: {}", e.what());
+      }
+      throw;
+    }
     return true;
   }
 
@@ -494,7 +637,7 @@ class DenseBackend final : public Backend {
   int kv_free_pages() const override {
     if (!engine_->uses_paged_kv()) return -1;
     const auto pst = engine_->paged_kv_stats();
-    return pst.blocks_free + pst.blocks_cached;
+    return std::max(0, pst.blocks_free + pst.blocks_cached);
   }
 
   int kv_total_pages() const override {

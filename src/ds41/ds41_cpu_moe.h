@@ -61,6 +61,11 @@ bool cpu_moe_supports_vtq3_fast();
 // Returns true when this build has AVX2 Vtq2Fast40 kernels enabled.
 bool cpu_moe_supports_vtq2_fast();
 
+// Returns true when 512-bit ZMM AVX-512 VNNI kernels are active on this CPU
+// (auto-enabled on zero-downclock AVX512_BF16 CPUs such as Sapphire Rapids / Zen 4+,
+// overridable via VXDS_CPU_ZMM=0|1 and disabled by VXDS_CPU_VNNI=0).
+bool cpu_moe_supports_avx512_zmm_fast();
+
 // Returns true when compact 50 B canonical VTQ_T3 rows with in-register AVX2 decode are explicitly forced
 // via VXDS_CPU_VTQ3_COMPACT=1 (or when auto RAM-aware Vtq3Fast falls back on tight-RAM hosts).
 // Set VXDS_CPU_VTQ3_COMPACT=1 to force 50 B canonical rows, or VXDS_CPU_VTQ3_COMPACT=0 to force 72 B Vtq3Fast.

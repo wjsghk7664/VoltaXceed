@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -14,6 +15,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "core/error.h"
@@ -34,6 +36,11 @@ std::string opt_get(const Opt& o, const std::string& k, const std::string& def =
   return (it == o.end()) ? def : it->second;
 }
 
+std::string opt_nonempty(const Opt& o, const std::string& k, const std::string& def = "") {
+  const auto it = o.find(k);
+  return (it == o.end() || it->second.empty()) ? def : it->second;
+}
+
 bool opt_has(const Opt& o, const std::string& k) {
   return o.find(k) != o.end();
 }
@@ -50,9 +57,96 @@ double opt_dbl(const Opt& o, const std::string& k, double def) {
   return std::atof(it->second.c_str());
 }
 
+std::string to_lower_ascii(std::string s) {
+  for (char& ch : s) {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+  return s;
+}
+
+std::string trim_ws(std::string_view sv) {
+  size_t b = 0, e = sv.size();
+  while (b < e && std::isspace(static_cast<unsigned char>(sv[b]))) ++b;
+  while (e > b && std::isspace(static_cast<unsigned char>(sv[e - 1]))) --e;
+  return std::string(sv.substr(b, e - b));
+}
+
+bool opt_flag_on(const Opt& o, const std::string& k) {
+  const auto it = o.find(k);
+  if (it == o.end()) return false;
+  const std::string lo = to_lower_ascii(trim_ws(it->second));
+  return lo != "0" && lo != "false" && lo != "off" && lo != "no";
+}
+
+int resolve_cuda_device_token(std::string_view raw_tok) {
+  std::string tok = trim_ws(raw_tok);
+  // Strip optional `:layers` suffix while preserving PCI bus IDs (e.g., `0000:01:00.0`).
+  const size_t c1 = tok.find(':');
+  if (c1 != std::string::npos && tok.find(':', c1 + 1) == std::string::npos &&
+      tok.find('.', c1 + 1) == std::string::npos) {
+    tok = tok.substr(0, c1);
+  }
+  if (tok.empty()) fail("hy4: empty GPU specifier in --device/--stages");
+
+  int n_devs = 0;
+  if (cudaGetDeviceCount(&n_devs) != cudaSuccess) {
+    (void)cudaGetLastError();
+    n_devs = 0;
+  }
+
+  bool all_digits = true;
+  for (char ch : tok) {
+    if (ch < '0' || ch > '9') {
+      all_digits = false;
+      break;
+    }
+  }
+  if (all_digits) {
+    char* endp = nullptr;
+    const long long idx = std::strtoll(tok.c_str(), &endp, 10);
+    if (!endp || *endp != '\0' || idx < 0 || idx > 1024 || (n_devs > 0 && idx >= n_devs)) {
+      fail("hy4: invalid CUDA device index '{}' ({} visible device(s))", tok, n_devs);
+    }
+    return static_cast<int>(idx);
+  }
+
+  int pci_dev = -1;
+  if (cudaDeviceGetByPCIBusId(&pci_dev, tok.c_str()) == cudaSuccess && pci_dev >= 0) {
+    return pci_dev;
+  }
+  (void)cudaGetLastError();
+
+  const std::string tl = to_lower_ascii(tok);
+  for (int i = 0; i < n_devs; ++i) {
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, i) == cudaSuccess) {
+      char uuid_buf[64];
+      const auto* b = reinterpret_cast<const unsigned char*>(prop.uuid.bytes);
+      std::snprintf(uuid_buf, sizeof(uuid_buf),
+                    "gpu-%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                    b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                    b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+      const std::string ul(uuid_buf);
+      if (ul == tl || (tl.size() >= 6 && ul.rfind(tl, 0) == 0)) return i;
+    }
+    char bus_buf[64] = {};
+    if (cudaDeviceGetPCIBusId(bus_buf, static_cast<int>(sizeof(bus_buf)), i) == cudaSuccess) {
+      const std::string bl = to_lower_ascii(bus_buf);
+      if (bl == tl || (tl.size() >= 2 && bl.find(tl) != std::string::npos)) return i;
+    }
+  }
+  (void)cudaGetLastError();
+  fail("hy4: unknown or unavailable GPU specifier '{}'", tok);
+}
+
 std::vector<int> parse_devices(const Opt& o) {
-  std::string raw = opt_get(o, "gpus", opt_get(o, "devices", opt_get(o, "device", "")));
-  if (raw == "auto" || raw == "all") {
+  std::string raw = opt_nonempty(o, "gpus",
+                                 opt_nonempty(o, "stages",
+                                              opt_nonempty(o, "devices",
+                                                           opt_nonempty(o, "device", ""))));
+  raw = trim_ws(raw);
+  const std::string raw_lo = to_lower_ascii(raw);
+  if (raw_lo == "auto" || raw_lo == "all") {
     int n = 0;
     if (cudaGetDeviceCount(&n) == cudaSuccess && n > 0) {
       std::vector<int> out;
@@ -75,26 +169,34 @@ std::vector<int> parse_devices(const Opt& o) {
   std::stringstream ss(raw);
   std::string tok;
   while (std::getline(ss, tok, ',')) {
-    if (!tok.empty()) out.push_back(std::atoi(tok.c_str()));
+    const std::string trimmed = trim_ws(tok);
+    if (!trimmed.empty()) {
+      const int dev = resolve_cuda_device_token(trimmed);
+      if (std::find(out.begin(), out.end(), dev) == out.end()) out.push_back(dev);
+    }
   }
   return out.empty() ? std::vector<int>{0} : out;
 }
 
-Hy4EngineConfig parse_hy4_config(const Opt& o) {
+Hy4EngineConfig parse_hy4_config(const Opt& o, std::string* resolved_mode_label = nullptr) {
   Hy4EngineConfig cfg;
   cfg.devices = parse_devices(o);
-  cfg.max_context = opt_int(o, "ctx", opt_int(o, "context", 8192));
-  cfg.max_slots = opt_int(o, "slots", opt_int(o, "max-slots", 2));
-  cfg.prefill_chunk = opt_int(o, "prefill-chunk", 0);  // 0 = auto-size up to 4096 from free VRAM!
+  cfg.max_context = opt_int(o, "ctx", opt_int(o, "context", opt_int(o, "max-context", 8192)));
+  cfg.max_slots = opt_int(o, "slots", opt_int(o, "max-slots", opt_int(o, "max-requests", 2)));
+  cfg.prefill_chunk = opt_int(o, "prefill-chunk", opt_int(o, "chunk", 0));  // 0 = auto-size up to 4096 from free VRAM!
   cfg.cpu_moe_threads = opt_int(o, "cpu-threads", 0);
   cfg.vram_margin_gb = opt_dbl(o, "vram-margin-gb", 0.6);
   cfg.expert_vram_gb = opt_dbl(o, "expert-vram-gb", -1.0);
-  if (opt_has(o, "no-engram") || opt_get(o, "engram") == "off" || opt_get(o, "engram") == "0") {
+  const std::string engram_lo = to_lower_ascii(trim_ws(opt_get(o, "engram", "")));
+  if (opt_flag_on(o, "no-engram") || engram_lo == "off" || engram_lo == "0") {
     cfg.enable_engram = false;
   } else if (opt_has(o, "engram") && !opt_get(o, "engram").empty()) {
     cfg.engram_path_override = opt_get(o, "engram");
   }
-  if (opt_has(o, "no-draft") || opt_has(o, "no-drafter") || opt_get(o, "draft") == "0" || opt_get(o, "dfly") == "off") {
+  const std::string draft_raw = to_lower_ascii(trim_ws(opt_nonempty(o, "draft", opt_nonempty(o, "draft-depth", ""))));
+  const std::string dfly_lo = to_lower_ascii(trim_ws(opt_get(o, "dfly", "")));
+  if (opt_flag_on(o, "no-draft") || opt_flag_on(o, "no-drafter") || opt_flag_on(o, "no-spec") ||
+      draft_raw == "0" || draft_raw == "off" || draft_raw == "none" || dfly_lo == "off") {
     cfg.enable_dfly = false;
     cfg.dfly_draft_depth = 0;
   } else {
@@ -103,11 +205,72 @@ Hy4EngineConfig parse_hy4_config(const Opt& o) {
     } else if (opt_has(o, "drafter") && !opt_get(o, "drafter").empty()) {
       cfg.dfly_path_override = opt_get(o, "drafter");
     }
-    cfg.dfly_draft_depth = std::clamp(opt_int(o, "draft", opt_int(o, "draft-depth", 7)), 0, 7);
+    if (draft_raw.empty() || draft_raw == "auto") {
+      cfg.dfly_draft_depth = 7;
+    } else {
+      char* endp = nullptr;
+      const long parsed_depth = std::strtol(draft_raw.c_str(), &endp, 10);
+      if (!endp || *endp != '\0' || parsed_depth < 0) {
+        fail("hy4: invalid --draft '{}': expected 'auto' or non-negative integer", draft_raw);
+      }
+      cfg.dfly_draft_depth = std::clamp(static_cast<int>(parsed_depth), 0, 7);
+      if (cfg.dfly_draft_depth == 0) cfg.enable_dfly = false;
+    }
     cfg.dfly_conf_thresh = static_cast<float>(opt_dbl(o, "draft-conf", 0.0));
   }
-  if (opt_get(o, "mode") == "exact") cfg.exact_mode = true;
+  std::string mode_raw = to_lower_ascii(trim_ws(opt_get(o, "mode", "")));
+  if (mode_raw.empty()) {
+    if (const char* em = std::getenv("VX_MODE"); em && *em) mode_raw = to_lower_ascii(trim_ws(em));
+  }
+  if (mode_raw == "exact" || mode_raw == "reproducible" || opt_flag_on(o, "reproducible")) {
+    cfg.exact_mode = true;
+  }
+  if (resolved_mode_label) {
+    if (mode_raw == "reproducible" || (mode_raw.empty() && opt_flag_on(o, "reproducible"))) {
+      *resolved_mode_label = "reproducible";
+    } else if (cfg.exact_mode) {
+      *resolved_mode_label = "exact";
+    } else {
+      *resolved_mode_label = "default";
+    }
+  }
   return cfg;
+}
+
+bool hy4_is_sticky_cuda_fault(cudaError_t ce) {
+  switch (ce) {
+    case cudaErrorIllegalAddress:
+    case cudaErrorAssert:
+    case cudaErrorHardwareStackError:
+    case cudaErrorLaunchFailure:
+    case cudaErrorIllegalInstruction:
+    case cudaErrorMisalignedAddress:
+    case cudaErrorECCUncorrectable:
+    case cudaErrorDevicesUnavailable:
+    case cudaErrorUnknown:
+      return true;
+    default:
+      return false;
+  }
+}
+
+[[noreturn]] void throw_hy4_classified_error(int slot, const char* op, const std::string& msg) {
+  const cudaError_t ce = cudaPeekAtLastError();
+  if (hy4_is_sticky_cuda_fault(ce)) {
+    fail_device(-1, "hy4 {} fatal CUDA fault ({}): {}", op, cudaGetErrorString(ce), msg);
+  }
+  (void)cudaGetLastError();
+  if (ce == cudaErrorMemoryAllocation ||
+      msg.find("out of memory") != std::string::npos ||
+      msg.find("cudaMalloc") != std::string::npos) {
+    fail_resource(slot, "hy4 {} out of memory: {}", op, msg);
+  }
+  const bool client_err =
+      (msg.find("context length") != std::string::npos) ||
+      (msg.find("invalid") != std::string::npos) ||
+      (msg.find("grammar") != std::string::npos) ||
+      (msg.find("masked") != std::string::npos);
+  throw RequestError(slot, std::format("hy4 {}: {}", op, msg), client_err ? 400 : 500);
 }
 
 inline int32_t sample_token_from_dist(const spec::Dist& d, double u) {
@@ -208,7 +371,10 @@ spec::Dist make_dist_fast(const float* logits, int V, const spec::SamplerConfig&
 class Hy4ServeBackend final : public serve::Backend {
  public:
   Hy4ServeBackend(std::unique_ptr<Hy4Engine> eng, serve::BackendInfo info)
-      : eng_(std::move(eng)), info_(std::move(info)) {}
+      : eng_(std::move(eng)), info_(std::move(info)) {
+    info_.supports_lang_guard = false;
+    info_.supports_ko_en_penalty = false;
+  }
 
   const serve::BackendInfo& info() const override { return info_; }
 
@@ -229,21 +395,41 @@ class Hy4ServeBackend final : public serve::Backend {
 
   void prefill(std::vector<serve::PrefillItem>& items) override {
     std::lock_guard<std::mutex> lk(mu_);
+    bool st_dirty = false;
+    StatsSyncGuard stats_sync{*this, st_dirty};
     const auto t0 = Clock::now();
     for (auto& it : items) {
+      if (it.cancel_fn && it.cancel_fn()) continue;
       if (it.tokens.empty()) continue;
       std::string err;
       std::vector<float>* lout = it.want_logits ? &it.logits : nullptr;
-      if (!eng_->forward(it.slot, it.tokens, lout, /*all_row_logits=*/false, &err)) {
-        fail("hy4 prefill: {}", err);
+      try {
+        if (!eng_->forward(it.slot, it.tokens, lout, /*all_row_logits=*/false, &err)) {
+          throw_hy4_classified_error(it.slot, "prefill", err);
+        }
+      } catch (const DeviceFaultError&) {
+        throw;
+      } catch (const RequestError& re) {
+        if (re.slot < 0) throw RequestError(it.slot, re.what(), re.http_status);
+        throw;
+      } catch (const std::bad_alloc& ba) {
+        fail_resource(it.slot, "hy4 prefill out of host memory: {}", ba.what());
+      } catch (const std::exception& e) {
+        throw_hy4_classified_error(it.slot, "prefill", e.what());
       }
+      st_dirty = true;
       stats_.prefill_tokens += it.tokens.size();
     }
+    st_dirty = true;
     stats_.prefill_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    sync_cached_stats_locked();
+    st_dirty = false;
   }
 
   void decode(std::vector<serve::DecodeItem>& items) override {
     std::lock_guard<std::mutex> lk(mu_);
+    bool st_dirty = false;
+    StatsSyncGuard stats_sync{*this, st_dirty};
     const auto t0 = Clock::now();
     const int V = eng_->vocab_size();
 
@@ -252,215 +438,275 @@ class Hy4ServeBackend final : public serve::Backend {
       it.logprobs.clear();
       it.drafted = 0;
       it.relaxed = 0;
+      it.error_status = 0;
+      it.error_msg.clear();
 
-      const spec::SamplerConfig cfg = it.cfg ? *it.cfg : spec::SamplerConfig{};
-      spec::SamplerState st = it.st ? *it.st : spec::SamplerState{};
-      const int start_pos = eng_->slot_pos(it.slot);
+      try {
+        const spec::SamplerConfig cfg = it.cfg ? *it.cfg : spec::SamplerConfig{};
+        spec::SamplerState st = it.st ? *it.st : spec::SamplerState{};
+        const int start_pos = eng_->slot_pos(it.slot);
 
-      // 1) Optional DFly2.1 draft proposal (lossless!)
-      DflyProposal prop;
-      const int want_k = (eng_->has_dfly() && it.policy.max_nodes > 0)
-                             ? std::min<int>(it.policy.max_nodes, eng_->config().dfly_draft_depth)
-                             : 0;
-      std::vector<float> draft_logits_host;
-      if (want_k > 0) {
-        const auto handles = eng_->make_dfly_handles(it.slot);
-        uint64_t rng = it.seed;
-        if (eng_->dfly().propose(it.root, start_pos, eng_->last_h_t_dev(), handles,
-                                 want_k, cfg.temperature, cfg.top_p, eng_->config().dfly_conf_thresh,
-                                 rng, prop, eng_->primary_stream())) {
-          it.drafted = static_cast<int>(prop.tokens.size());
-        }
-      }
-
-      // 2) Target verification forward over [root, d_0, d_1, ..., d_{K-1}]
-      std::vector<int32_t> batch_toks;
-      batch_toks.reserve(1 + prop.tokens.size());
-      batch_toks.push_back(it.root);
-      for (int32_t d : prop.tokens) batch_toks.push_back(d);
-
-      const bool plain_no_extras =
-          (it.want_top_logprobs < 0) && (cfg.grammar == nullptr) &&
-          (cfg.dry_multiplier <= 0.f) && cfg.logit_bias.empty() &&
-          (cfg.top_nsigma <= 0.f) && (cfg.xtc_probability <= 0.f) &&
-          !(cfg.penalty_last_n != 0 &&
-            (cfg.repeat_penalty != 1.f || cfg.presence_penalty != 0.f || cfg.frequency_penalty != 0.f));
-      const bool plain_gpu_greedy = cfg.greedy() && plain_no_extras;
-      const bool plain_gpu_temp = (!cfg.greedy()) && plain_no_extras && (cfg.temperature > 0.0f) && eng_->supports_gpu_temp_verify();
-
-      st = spec::advance(st, cfg, it.root);
-      int n_acc = 0;
-      int32_t bonus = -1;
-      std::string err;
-
-      if (plain_gpu_greedy) {
-        std::vector<int32_t> target_argmax;
-        if (!eng_->forward_greedy(it.slot, batch_toks, &target_argmax, /*all_row_logits=*/true, &err)) {
-          fail("hy4 decode: {}", err);
-        }
-        for (int j = 0; j < static_cast<int>(prop.tokens.size()); ++j) {
-          const int32_t d_tok = prop.tokens[j];
-          const int32_t t_best = target_argmax[j];
-          if (d_tok == t_best) {
-            it.out.push_back(d_tok);
-            st = spec::advance(st, cfg, d_tok);
-            ++n_acc;
-          } else {
-            bonus = t_best;
-            break;
+        // 1) Optional DFly2.1 draft proposal (lossless!)
+        DflyProposal prop;
+        const int want_k = (eng_->has_dfly() && it.policy.max_nodes > 0)
+                               ? std::min<int>(it.policy.max_nodes, eng_->config().dfly_draft_depth)
+                               : 0;
+        std::vector<float> draft_logits_host;
+        if (want_k > 0) {
+          const auto handles = eng_->make_dfly_handles(it.slot);
+          uint64_t rng = it.seed;
+          if (eng_->dfly().propose(it.root, start_pos, eng_->last_h_t_dev(), handles,
+                                   want_k, cfg.temperature, cfg.top_p, eng_->config().dfly_conf_thresh,
+                                   rng, prop, eng_->primary_stream())) {
+            it.drafted = static_cast<int>(prop.tokens.size());
           }
         }
-        if (bonus < 0) {
-          bonus = target_argmax[prop.tokens.size()];
-        }
-      } else {
-        bool used_gpu_temp = false;
-        bool need_host_fb = false;
-        if (plain_gpu_temp) {
-          int gpu_acc = 0;
-          int32_t gpu_bonus = -1;
-          if (!eng_->forward_verify_temp(it.slot, batch_toks,
-                                         prop.draft_logits_dev,
-                                         prop.tokens.empty() ? nullptr : prop.tokens.data(),
-                                         static_cast<int>(prop.tokens.size()),
-                                         cfg.temperature, cfg.top_p, cfg.min_p, cfg.top_k,
-                                         it.seed, start_pos,
-                                         gpu_acc, gpu_bonus, need_host_fb, &err)) {
-            fail("hy4 decode: {}", err);
-          }
-          if (!need_host_fb) {
-            for (int j = 0; j < gpu_acc && j < static_cast<int>(prop.tokens.size()); ++j) {
-              it.out.push_back(prop.tokens[j]);
-              st = spec::advance(st, cfg, prop.tokens[j]);
-            }
-            n_acc = gpu_acc;
-            bonus = gpu_bonus;
-            used_gpu_temp = true;
-          }
-        }
-        if (!used_gpu_temp) {
-          std::vector<float> target_logits;
-          if (need_host_fb) {
-            // Target forward already executed on GPU; pull computed logits directly without re-running!
-            const size_t n_rows = prop.tokens.size() + 1;
-            target_logits.resize(n_rows * static_cast<size_t>(V));
-            cudaMemcpy(target_logits.data(), eng_->last_logits_dev(),
-                       target_logits.size() * sizeof(float), cudaMemcpyDeviceToHost);
-          } else {
-            if (!eng_->forward(it.slot, batch_toks, &target_logits, /*all_row_logits=*/true, &err)) {
-              fail("hy4 decode: {}", err);
-            }
-          }
-          if (!cfg.greedy() && prop.draft_logits_dev && !prop.tokens.empty()) {
-            draft_logits_host.resize(prop.tokens.size() * static_cast<size_t>(V));
-            cudaMemcpy(draft_logits_host.data(), prop.draft_logits_dev,
-                       draft_logits_host.size() * sizeof(float), cudaMemcpyDeviceToHost);
-          }
 
-          // 3) Lossless verification (T == 0 exact greedy; T > 0 exact Leviathan/Chen rejection sampling!)
-          spec::SamplerConfig draft_dist_cfg{};
-          draft_dist_cfg.temperature = cfg.temperature;
-          draft_dist_cfg.top_p = cfg.top_p;
+        // 2) Target verification forward over [root, d_0, d_1, ..., d_{K-1}]
+        std::vector<int32_t> batch_toks;
+        batch_toks.reserve(1 + prop.tokens.size());
+        batch_toks.push_back(it.root);
+        for (int32_t d : prop.tokens) batch_toks.push_back(d);
 
-          auto lp_masked = [&](const float* row, int32_t tok, const spec::SamplerState& cur_st) {
-            std::vector<float> z_lp(row, row + V);
-            spec::apply_mask_and_penalties(z_lp, cfg, cur_st);
-            return serve::compute_token_logprob(z_lp.data(), z_lp.size(), tok, it.want_top_logprobs);
-          };
+        const bool plain_no_extras =
+            (it.want_top_logprobs < 0) && (cfg.grammar == nullptr) &&
+            (cfg.dry_multiplier <= 0.f) && cfg.logit_bias.empty() &&
+            (cfg.top_nsigma <= 0.f) && (cfg.xtc_probability <= 0.f) &&
+            !(cfg.penalty_last_n != 0 &&
+              (cfg.repeat_penalty != 1.f || cfg.presence_penalty != 0.f || cfg.frequency_penalty != 0.f));
+        const bool plain_gpu_greedy = cfg.greedy() && plain_no_extras;
+        const bool plain_gpu_temp = (!cfg.greedy()) && plain_no_extras && (cfg.temperature > 0.0f) && eng_->supports_gpu_temp_verify();
 
+        st = spec::advance(st, cfg, it.root);
+        int n_acc = 0;
+        int32_t bonus = -1;
+        std::string err;
+
+        if (plain_gpu_greedy) {
+          std::vector<int32_t> target_argmax;
+          if (!eng_->forward_greedy(it.slot, batch_toks, &target_argmax, /*all_row_logits=*/true, &err)) {
+            throw_hy4_classified_error(it.slot, "decode", err);
+          }
           for (int j = 0; j < static_cast<int>(prop.tokens.size()); ++j) {
-            const float* trow = target_logits.data() + static_cast<size_t>(j) * V;
-            const spec::Dist p = make_dist_fast(trow, V, cfg, st);
             const int32_t d_tok = prop.tokens[j];
-            const int pos_j = start_pos + 1 + j;
-
-            if (cfg.greedy()) {
-              const int32_t t_best = p.argmax();
-              if (d_tok == t_best) {
-                it.out.push_back(d_tok);
-                if (it.want_top_logprobs >= 0) {
-                  it.logprobs.push_back(lp_masked(trow, d_tok, st));
-                }
-                st = spec::advance(st, cfg, d_tok);
-                ++n_acc;
-              } else {
-                bonus = t_best;
-                if (it.want_top_logprobs >= 0) {
-                  it.logprobs.push_back(lp_masked(trow, bonus, st));
-                }
-                break;
-              }
+            const int32_t t_best = target_argmax[j];
+            if (d_tok == t_best) {
+              it.out.push_back(d_tok);
+              st = spec::advance(st, cfg, d_tok);
+              ++n_acc;
             } else {
-              // Lossless rejection sampling with exact Philox uniforms!
-              const float* qrow = draft_logits_host.data() + static_cast<size_t>(j) * V;
-              const spec::Dist q = make_dist_fast(qrow, V, draft_dist_cfg, st);
-              const double pd = p.prob(d_tok);
-              const double qd = q.prob(d_tok);
-              const double u_acc = spec::uniform(it.seed, pos_j, 0, j, spec::Draw::Accept);
-              if (qd > 0.0 && u_acc * qd < pd) {
-                it.out.push_back(d_tok);
-                if (it.want_top_logprobs >= 0) {
-                  it.logprobs.push_back(lp_masked(trow, d_tok, st));
-                }
-                st = spec::advance(st, cfg, d_tok);
-                ++n_acc;
-              } else {
-                spec::Dist res = spec::residual(p, q);
-                const double u_res = spec::uniform(it.seed, pos_j, 0, j, spec::Draw::Residual);
-                bonus = res.empty() ? sample_token_from_dist(p, u_res) : sample_token_from_dist(res, u_res);
-                if (it.want_top_logprobs >= 0) {
-                  it.logprobs.push_back(lp_masked(trow, bonus, st));
-                }
-                break;
-              }
+              bonus = t_best;
+              break;
             }
           }
-
-          // If all K draft tokens were accepted (or K == 0), sample bonus token from row K!
           if (bonus < 0) {
-            const int last_row = static_cast<int>(prop.tokens.size());
-            const float* trow = target_logits.data() + static_cast<size_t>(last_row) * V;
-            const spec::Dist p = make_dist_fast(trow, V, cfg, st);
-            const int pos_b = start_pos + 1 + last_row;
-            if (cfg.greedy()) {
-              bonus = p.argmax();
-            } else {
-              const double u = spec::uniform(it.seed, pos_b, 0, 0, spec::Draw::Plain);
-              bonus = sample_token_from_dist(p, u);
+            bonus = target_argmax[prop.tokens.size()];
+          }
+        } else {
+          bool used_gpu_temp = false;
+          bool need_host_fb = false;
+          if (plain_gpu_temp) {
+            int gpu_acc = 0;
+            int32_t gpu_bonus = -1;
+            if (!eng_->forward_verify_temp(it.slot, batch_toks,
+                                           prop.draft_logits_dev,
+                                           prop.tokens.empty() ? nullptr : prop.tokens.data(),
+                                           static_cast<int>(prop.tokens.size()),
+                                           cfg.temperature, cfg.top_p, cfg.min_p, cfg.top_k,
+                                           it.seed, start_pos,
+                                           gpu_acc, gpu_bonus, need_host_fb, &err)) {
+              throw_hy4_classified_error(it.slot, "decode", err);
             }
-            if (it.want_top_logprobs >= 0) {
-              it.logprobs.push_back(lp_masked(trow, bonus, st));
+            if (!need_host_fb) {
+              for (int j = 0; j < gpu_acc && j < static_cast<int>(prop.tokens.size()); ++j) {
+                it.out.push_back(prop.tokens[j]);
+                st = spec::advance(st, cfg, prop.tokens[j]);
+              }
+              n_acc = gpu_acc;
+              bonus = gpu_bonus;
+              used_gpu_temp = true;
+            }
+          }
+          if (!used_gpu_temp) {
+            std::vector<float> target_logits;
+            if (need_host_fb) {
+              // Target forward already executed on GPU; pull computed logits directly without re-running!
+              const size_t n_rows = prop.tokens.size() + 1;
+              target_logits.resize(n_rows * static_cast<size_t>(V));
+              cudaMemcpy(target_logits.data(), eng_->last_logits_dev(),
+                         target_logits.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            } else {
+              if (!eng_->forward(it.slot, batch_toks, &target_logits, /*all_row_logits=*/true, &err)) {
+                throw_hy4_classified_error(it.slot, "decode", err);
+              }
+            }
+            if (!cfg.greedy() && prop.draft_logits_dev && !prop.tokens.empty()) {
+              draft_logits_host.resize(prop.tokens.size() * static_cast<size_t>(V));
+              cudaMemcpy(draft_logits_host.data(), prop.draft_logits_dev,
+                         draft_logits_host.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            }
+
+            // 3) Lossless verification (T == 0 exact greedy; T > 0 exact Leviathan/Chen rejection sampling!)
+            spec::SamplerConfig draft_dist_cfg{};
+            draft_dist_cfg.temperature = cfg.temperature;
+            draft_dist_cfg.top_p = cfg.top_p;
+
+            auto lp_masked = [&](const float* row, int32_t tok, const spec::SamplerState& cur_st) {
+              std::vector<float> z_lp(row, row + V);
+              spec::apply_mask_and_penalties(z_lp, cfg, cur_st);
+              return serve::compute_token_logprob(z_lp.data(), z_lp.size(), tok, it.want_top_logprobs);
+            };
+
+            for (int j = 0; j < static_cast<int>(prop.tokens.size()); ++j) {
+              const float* trow = target_logits.data() + static_cast<size_t>(j) * V;
+              const spec::Dist p = make_dist_fast(trow, V, cfg, st);
+              if (p.empty()) fail_request(it.slot, "hy4 decode: grammar masked all tokens");
+              const int32_t d_tok = prop.tokens[j];
+              const int pos_j = start_pos + 1 + j;
+
+              if (cfg.greedy()) {
+                const int32_t t_best = p.argmax();
+                if (d_tok == t_best) {
+                  it.out.push_back(d_tok);
+                  if (it.want_top_logprobs >= 0) {
+                    it.logprobs.push_back(lp_masked(trow, d_tok, st));
+                  }
+                  st = spec::advance(st, cfg, d_tok);
+                  ++n_acc;
+                } else {
+                  bonus = t_best;
+                  if (it.want_top_logprobs >= 0) {
+                    it.logprobs.push_back(lp_masked(trow, bonus, st));
+                  }
+                  break;
+                }
+              } else {
+                // Lossless rejection sampling with exact Philox uniforms!
+                const float* qrow = draft_logits_host.data() + static_cast<size_t>(j) * V;
+                const spec::Dist q = make_dist_fast(qrow, V, draft_dist_cfg, st);
+                const double pd = p.prob(d_tok);
+                const double qd = q.prob(d_tok);
+                const double u_acc = spec::uniform(it.seed, pos_j, 0, j, spec::Draw::Accept);
+                if (qd > 0.0 && u_acc * qd < pd) {
+                  it.out.push_back(d_tok);
+                  if (it.want_top_logprobs >= 0) {
+                    it.logprobs.push_back(lp_masked(trow, d_tok, st));
+                  }
+                  st = spec::advance(st, cfg, d_tok);
+                  ++n_acc;
+                } else {
+                  spec::Dist res = spec::residual(p, q);
+                  const double u_res = spec::uniform(it.seed, pos_j, 0, j, spec::Draw::Residual);
+                  bonus = res.empty() ? sample_token_from_dist(p, u_res) : sample_token_from_dist(res, u_res);
+                  if (it.want_top_logprobs >= 0) {
+                    it.logprobs.push_back(lp_masked(trow, bonus, st));
+                  }
+                  break;
+                }
+              }
+            }
+
+            // If all K draft tokens were accepted (or K == 0), sample bonus token from row K!
+            if (bonus < 0) {
+              const int last_row = static_cast<int>(prop.tokens.size());
+              const float* trow = target_logits.data() + static_cast<size_t>(last_row) * V;
+              const spec::Dist p = make_dist_fast(trow, V, cfg, st);
+              if (p.empty()) fail_request(it.slot, "hy4 decode: grammar masked all tokens");
+              const int pos_b = start_pos + 1 + last_row;
+              if (cfg.greedy()) {
+                bonus = p.argmax();
+              } else {
+                const double u = spec::uniform(it.seed, pos_b, 0, 0, spec::Draw::Plain);
+                bonus = sample_token_from_dist(p, u);
+              }
+              if (it.want_top_logprobs >= 0) {
+                it.logprobs.push_back(lp_masked(trow, bonus, st));
+              }
             }
           }
         }
-      }
 
-      it.out.push_back(bonus);
-      // Roll back rejected speculative KV / indexer / Engram positions & promote accepted row's h_t + DSA selection!
-      const int committed_pos = start_pos + 1 + n_acc;
-      eng_->rollback_slot(it.slot, committed_pos);
-      if (!prop.tokens.empty()) {
-        eng_->select_verify_row(it.slot, n_acc, committed_pos - 1);
-      }
+        it.out.push_back(bonus);
+        // Roll back rejected speculative KV / indexer / Engram positions & promote accepted row's h_t + DSA selection!
+        const int committed_pos = start_pos + 1 + n_acc;
+        eng_->rollback_slot(it.slot, committed_pos);
+        if (!prop.tokens.empty()) {
+          eng_->select_verify_row(it.slot, n_acc, committed_pos - 1);
+        }
 
-      if (it.st) *it.st = st.committed();
-      ++stats_.windows;
-      stats_.decode_rows += batch_toks.size();
+        if (it.st) *it.st = st.committed();
+        st_dirty = true;
+        ++stats_.windows;
+        stats_.decode_rows += batch_toks.size();
+      } catch (const DeviceFaultError&) {
+        throw;
+      } catch (const RequestError& re) {
+        if (items.size() == 1) {
+          if (re.slot < 0) throw RequestError(it.slot, re.what(), re.http_status);
+          throw;
+        }
+        it.out.clear();
+        it.logprobs.clear();
+        it.error_status = re.http_status > 0 ? re.http_status : 400;
+        it.error_msg = re.what();
+      } catch (const std::bad_alloc& ba) {
+        if (items.size() == 1) {
+          fail_resource(it.slot, "hy4 decode out of host memory: {}", ba.what());
+        }
+        it.out.clear();
+        it.logprobs.clear();
+        it.error_status = 503;
+        it.error_msg = ba.what();
+      } catch (const std::exception& e) {
+        if (items.size() == 1) {
+          throw_hy4_classified_error(it.slot, "decode", e.what());
+        }
+        const cudaError_t ce = cudaPeekAtLastError();
+        if (hy4_is_sticky_cuda_fault(ce)) {
+          fail_device(-1, "hy4 decode fatal CUDA fault ({}): {}", cudaGetErrorString(ce), e.what());
+        }
+        (void)cudaGetLastError();
+        it.out.clear();
+        it.logprobs.clear();
+        it.error_status = 500;
+        it.error_msg = std::format("hy4 decode: {}", e.what());
+      }
     }
 
+    st_dirty = true;
     stats_.decode_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    sync_cached_stats_locked();
+    st_dirty = false;
   }
 
   serve::BackendStats stats() const override {
-    std::lock_guard<std::mutex> lk(mu_);
-    return stats_;
+    std::lock_guard<std::mutex> lk(stat_mu_);
+    return cached_stats_;
   }
 
  private:
+  void sync_cached_stats_locked() noexcept {
+    std::lock_guard<std::mutex> lk(stat_mu_);
+    cached_stats_ = stats_;
+  }
+
+  struct StatsSyncGuard {
+    Hy4ServeBackend& self;
+    bool& dirty;
+    StatsSyncGuard(Hy4ServeBackend& s, bool& d) noexcept : self(s), dirty(d) {}
+    StatsSyncGuard(const StatsSyncGuard&) = delete;
+    StatsSyncGuard& operator=(const StatsSyncGuard&) = delete;
+    ~StatsSyncGuard() {
+      if (dirty) self.sync_cached_stats_locked();
+    }
+  };
+
   mutable std::mutex mu_;
+  mutable std::mutex stat_mu_;
   std::unique_ptr<Hy4Engine> eng_;
   serve::BackendInfo info_;
-  serve::BackendStats stats_;
+  serve::BackendStats stats_{};
+  serve::BackendStats cached_stats_{};
 };
 
 }  // namespace
@@ -471,7 +717,8 @@ std::unique_ptr<serve::Backend> make_gpu_backend(
     const std::vector<int32_t>& eos_tokens,
     const std::map<std::string, std::string>& opt,
     std::string& notes) {
-  Hy4EngineConfig cfg = parse_hy4_config(opt);
+  std::string mode_label = "default";
+  Hy4EngineConfig cfg = parse_hy4_config(opt, &mode_label);
   auto eng = std::make_unique<Hy4Engine>();
   std::string err;
   if (!eng->load(mf, mb, cfg, &err)) {
@@ -498,7 +745,9 @@ std::unique_ptr<serve::Backend> make_gpu_backend(
   info.expert_residency = eng->stats().expert_residency();
   info.n_embd = eng->hidden_size();
   info.logprobs = true;
-  info.mode = cfg.exact_mode ? "exact" : "default";
+  info.supports_lang_guard = false;
+  info.supports_ko_en_penalty = false;
+  info.mode = mode_label;
   notes = info.name;
   return std::make_unique<Hy4ServeBackend>(std::move(eng), std::move(info));
 }

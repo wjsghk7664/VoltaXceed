@@ -58,7 +58,7 @@ inline constexpr const char* kPfCompiledCudaArchs = nullptr;
 #endif
 
 // Returns true iff compiled CUDA target list provides an sm_80+ SASS or PTX image runnable on (cc_major, cc_minor).
-// When csv == nullptr (host-only build without VX_CUDA), assumes sm_80+ support whenever CX_ARCH_PACK_AMPERE is active.
+// When csv == nullptr (host-only build without VX_CUDA), assumes sm_80+ support whenever CX_ARCH_PACK_AMPERE / CX_ARCH_HAS_SM80_PLUS is active.
 inline bool pf_compiled_arch_supports_sm80(int cc_major, int cc_minor,
                                            const char* csv = kPfCompiledCudaArchs) {
   if (cc_major * 10 + cc_minor < 80) return false;

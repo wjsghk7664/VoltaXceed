@@ -1018,16 +1018,22 @@ namespace vx::offload {
           break;
         }
       }
-      if (!any_lane_canon) {
-        int mmap_mode = -1;  // -1 = auto, 0 = off, 1 = force on
-        if (const char* env_mm = std::getenv("VX_MMAP_OFFLOAD"); env_mm && *env_mm) {
-          std::string mv(env_mm);
-          for (char& ch : mv) {
-            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
-          }
-          if (mv == "0" || mv == "off" || mv == "false" || mv == "no") mmap_mode = 0;
-          else if (mv == "1" || mv == "on" || mv == "true" || mv == "yes") mmap_mode = 1;
+      int mmap_mode = -1;  // -1 = auto, 0 = off, 1 = force on
+      if (const char* env_mm = std::getenv("VX_MMAP_OFFLOAD"); env_mm && *env_mm) {
+        std::string mv(env_mm);
+        for (char& ch : mv) {
+          if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
         }
+        if (mv == "0" || mv == "off" || mv == "false" || mv == "no") mmap_mode = 0;
+        else if (mv == "1" || mv == "on" || mv == "true" || mv == "yes") mmap_mode = 1;
+      }
+      if (any_lane_canon) {
+        if (mmap_mode == 1) {
+          std::fprintf(stderr,
+                       "s3: warning: VX_MMAP_OFFLOAD=1 skipped because L4 lane-permuted expert weights are active "
+                       "(set VX_EXP_LANE_LAYOUT=0 to keep canonical GGUF slabs for zero-copy mmap offload)\n");
+        }
+      } else {
         bool want_mmap = (mmap_mode == 1);
         if (mmap_mode < 0) {
           const platform::RamProbe rp_mm = platform::ram_probe();
@@ -1035,15 +1041,16 @@ namespace vx::offload {
           const double usable_mm_gb = avail_mm_gb - platform::ram_margin_gb(avail_mm_gb);
           const uint64_t usable_mm_b = usable_mm_gb > 0.0 ? static_cast<uint64_t>(usable_mm_gb * 1e9) : 0ULL;
           // Auto-enable when copying offloaded experts into pinned RAM leaves < 4 GB usable headroom
-          // (or on Windows WDDM where CUDA pins at most ~50% of physical RAM).
+          // (including extreme RAM pressure where usable_mm_b == 0 with real rp_mm.avail > 0,
+          // or on Windows WDDM where CUDA pins at most ~50% of physical RAM).
 #if defined(_WIN32)
           const uint64_t phys_ram_total = platform::memory_info().total;
           const uint64_t wddm_pin_cap = phys_ram_total > 0 ? (phys_ram_total * 45ULL) / 100ULL : 0ULL;
-          if ((usable_mm_b > 0 && usable_mm_b < off + 4'000'000'000ULL) || (wddm_pin_cap > 0 && off > wddm_pin_cap)) {
+          if ((rp_mm.avail > 0 && usable_mm_b < off + 4'000'000'000ULL) || (wddm_pin_cap > 0 && off > wddm_pin_cap)) {
             want_mmap = true;
           }
 #else
-          if (usable_mm_b > 0 && usable_mm_b < off + 4'000'000'000ULL) {
+          if (rp_mm.avail > 0 && usable_mm_b < off + 4'000'000'000ULL) {
             want_mmap = true;
           }
 #endif

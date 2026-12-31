@@ -1875,7 +1875,7 @@ __global__ void __launch_bounds__(256, 4) k_hopper_unpack_mxfp8_strip_e4m3_sm90(
 //       on `2x m64n128k32`: peer WG pre-queues directly behind our final `k3` (0 TC drain cycles!)
 //     - `setmaxnreg 40 / 232`: `facc0[64] + facc1[64] + acc[64] = 192` accum regs -> 0 B spills!
 // =================================================================================================
-template <bool USE_CLUSTER = false, bool HAS_BLOCK_SCALE = true>
+template <bool USE_CLUSTER = false, bool HAS_BLOCK_SCALE = true, bool K256 = false>
 __global__ void __launch_bounds__(384, 1) k_hopper_fp8_wgmma_128x256_v2_sm90(
     const __grid_constant__ HopperTensorMap tmap_a,
     const __grid_constant__ HopperTensorMap tmap_b,
@@ -1896,7 +1896,6 @@ __global__ void __launch_bounds__(384, 1) k_hopper_fp8_wgmma_128x256_v2_sm90(
   constexpr uint32_t kTileBytesA = 128u * 128u;
   constexpr uint32_t kTileBytesB = 256u * 128u;
   constexpr uint32_t kSfbBytes = HAS_BLOCK_SCALE ? (256u * static_cast<uint32_t>(sizeof(float))) : 0u;
-  constexpr uint32_t kStageTxBytes = kTileBytesA + kTileBytesB + kSfbBytes;
 
   struct alignas(1024) Fp8128x256Smem {
     alignas(1024) uint8_t A[kStages][128 * 128];                      //  64 KiB
@@ -1966,7 +1965,9 @@ __global__ void __launch_bounds__(384, 1) k_hopper_fp8_wgmma_128x256_v2_sm90(
                 }
               }
             }
-            mbarrier_arrive_expect_tx(&sm.full_bar[st], kStageTxBytes);
+            const bool load_sfb = HAS_BLOCK_SCALE && (!K256 || ((blk & 1) == 0));
+            const uint32_t tx_b = kTileBytesA + kTileBytesB + (load_sfb ? kSfbBytes : 0u);
+            mbarrier_arrive_expect_tx(&sm.full_bar[st], tx_b);
             tma_load_2d(sm.A[st], &tmap_a, blk << 7, m0, &sm.full_bar[st]);
             if constexpr (USE_CLUSTER) {
               if (rank == 0u) {
@@ -1978,11 +1979,15 @@ __global__ void __launch_bounds__(384, 1) k_hopper_fp8_wgmma_128x256_v2_sm90(
               tma_load_2d(sm.B[st] + 16384, &tmap_b, blk << 7, n_loc0 + 128, &sm.full_bar[st]);
             }
             if constexpr (HAS_BLOCK_SCALE) {
-              tma_cp_async_bulk_1d(
-                  sm.sfb[g_step & 7],
-                  sfb_t + static_cast<size_t>(blk) * static_cast<size_t>(sfb_stride) + n_loc0,
-                  kSfbBytes,
-                  &sm.full_bar[st]);
+              if (load_sfb) {
+                const int sfb_slot = K256 ? ((g_step >> 1) & 7) : (g_step & 7);
+                const int sfb_blk = K256 ? (blk >> 1) : blk;
+                tma_cp_async_bulk_1d(
+                    sm.sfb[sfb_slot],
+                    sfb_t + static_cast<size_t>(sfb_blk) * static_cast<size_t>(sfb_stride) + n_loc0,
+                    kSfbBytes,
+                    &sm.full_bar[st]);
+              }
             }
           }
         }
@@ -2024,13 +2029,131 @@ __global__ void __launch_bounds__(384, 1) k_hopper_fp8_wgmma_128x256_v2_sm90(
           facc1[i] = 0.0f;
         }
 
+        const int n_sfa_cols = K256 ? (n_kblks >> 1) : n_kblks;
         const float* sfa_r0 = (HAS_BLOCK_SCALE && sfa && gm0 < M)
-                                  ? (sfa + static_cast<int64_t>(gm0) * n_kblks)
+                                  ? (sfa + static_cast<int64_t>(gm0) * n_sfa_cols)
                                   : nullptr;
         const float* sfa_r1 = (HAS_BLOCK_SCALE && sfa && gm1 < M)
-                                  ? (sfa + static_cast<int64_t>(gm1) * n_kblks)
+                                  ? (sfa + static_cast<int64_t>(gm1) * n_sfa_cols)
                                   : nullptr;
 
+        if constexpr (K256) {
+          // Block-256 Mode (`8x QGMMA = 512 cyc` per promotion -> 100% hides FP32 promotion & halves bar.sync!).
+#pragma unroll 1
+          for (int blk = 0; blk < n_kblks; blk += 2, g_step += 2) {
+            const int st0 = g_step & 3;
+            const int st1 = (g_step + 1) & 3;
+            const int sfb_st = (g_step >> 1) & 7;
+            const uint32_t wait_ph = (g_step >> 2) & 1u;
+            const int b2 = blk >> 1;
+            const float sa0 = (HAS_BLOCK_SCALE && sfa_r0) ? __ldg(sfa_r0 + b2) : 1.0f;
+            const float sa1 = (HAS_BLOCK_SCALE && sfa_r1) ? __ldg(sfa_r1 + b2) : 1.0f;
+            const uint32_t st0_u = static_cast<uint32_t>(__shfl_sync(0xFFFFFFFFu, st0, 0));
+            const uint32_t st1_u = static_cast<uint32_t>(__shfl_sync(0xFFFFFFFFu, st1, 0));
+            const uint64_t da_0 = da0 + (static_cast<uint64_t>(st0_u) << 10);
+            const uint64_t da_1 = da0 + (static_cast<uint64_t>(st1_u) << 10);
+            const uint64_t db_lo0 = db0 + (static_cast<uint64_t>(st0_u) << 11);
+            const uint64_t db_lo1 = db0 + (static_cast<uint64_t>(st1_u) << 11);
+            const uint64_t db_hi0 = db_lo0 + 1024ull;
+            const uint64_t db_hi1 = db_lo1 + 1024ull;
+
+            mbarrier_wait_parity(&sm.full_bar[st0], wait_ph);
+            mbarrier_wait_parity(&sm.full_bar[st1], wait_ph);
+
+            // Sub-step A: 8x consecutive QGMMA on B_lo across K=256 (512 cycles!)
+            if (wg_u == 0) asm volatile("bar.sync 2, 256;\n" ::: "memory");
+            else           asm volatile("bar.sync 3, 256;\n" ::: "memory");
+
+            wgmma_fence();
+            wgmma_m64n128k32_f32_e4m3_ss<0>(acc, da_0 + 0ull, db_lo0 + 0ull);
+            wgmma_m64n128k32_f32_e4m3_ss<1>(acc, da_0 + 2ull, db_lo0 + 2ull);
+            wgmma_m64n128k32_f32_e4m3_ss<1>(acc, da_0 + 4ull, db_lo0 + 4ull);
+            wgmma_m64n128k32_f32_e4m3_ss<1>(acc, da_0 + 6ull, db_lo0 + 6ull);
+            wgmma_m64n128k32_f32_e4m3_ss<1>(acc, da_1 + 0ull, db_lo1 + 0ull);
+            wgmma_m64n128k32_f32_e4m3_ss<1>(acc, da_1 + 2ull, db_lo1 + 2ull);
+            wgmma_m64n128k32_f32_e4m3_ss<1>(acc, da_1 + 4ull, db_lo1 + 4ull);
+            wgmma_commit_group();
+            wgmma_m64n128k32_f32_e4m3_ss<1>(acc, da_1 + 6ull, db_lo1 + 6ull);
+            wgmma_commit_group();
+            wgmma_wait_group<1>();
+
+            if (wg_u == 0) asm volatile("bar.arrive 3, 256;\n" ::: "memory");
+            else           asm volatile("bar.arrive 2, 256;\n" ::: "memory");
+
+            wgmma_wait_group<0>();
+            warpgroup_fence_f32x64(acc);
+
+            if constexpr (HAS_BLOCK_SCALE) {
+              const float* sm_sfb_lo = sm.sfb[sfb_st];
+#pragma unroll
+              for (int i = 0; i < 16; ++i) {
+                const int c0 = (i << 3) + (t4 << 1);
+                const float sb0 = sm_sfb_lo[c0];
+                const float sb1 = sm_sfb_lo[c0 + 1];
+                facc0[4 * i + 0] = fmaf(sa0 * sb0, acc[4 * i + 0], facc0[4 * i + 0]);
+                facc0[4 * i + 1] = fmaf(sa0 * sb1, acc[4 * i + 1], facc0[4 * i + 1]);
+                facc0[4 * i + 2] = fmaf(sa1 * sb0, acc[4 * i + 2], facc0[4 * i + 2]);
+                facc0[4 * i + 3] = fmaf(sa1 * sb1, acc[4 * i + 3], facc0[4 * i + 3]);
+              }
+            } else {
+#pragma unroll
+              for (int i = 0; i < 64; ++i) facc0[i] += acc[i];
+            }
+
+            // Sub-step B: 8x consecutive QGMMA on B_hi across K=256 (512 cycles!)
+            if (wg_u == 0) asm volatile("bar.sync 2, 256;\n" ::: "memory");
+            else           asm volatile("bar.sync 3, 256;\n" ::: "memory");
+
+            wgmma_fence();
+            wgmma_m64n128k32_f32_e4m3_ss<0>(acc, da_0 + 0ull, db_hi0 + 0ull);
+            wgmma_m64n128k32_f32_e4m3_ss<1>(acc, da_0 + 2ull, db_hi0 + 2ull);
+            wgmma_m64n128k32_f32_e4m3_ss<1>(acc, da_0 + 4ull, db_hi0 + 4ull);
+            wgmma_m64n128k32_f32_e4m3_ss<1>(acc, da_0 + 6ull, db_hi0 + 6ull);
+            wgmma_m64n128k32_f32_e4m3_ss<1>(acc, da_1 + 0ull, db_hi1 + 0ull);
+            wgmma_m64n128k32_f32_e4m3_ss<1>(acc, da_1 + 2ull, db_hi1 + 2ull);
+            wgmma_m64n128k32_f32_e4m3_ss<1>(acc, da_1 + 4ull, db_hi1 + 4ull);
+            wgmma_commit_group();
+            wgmma_m64n128k32_f32_e4m3_ss<1>(acc, da_1 + 6ull, db_hi1 + 6ull);
+            wgmma_commit_group();
+            wgmma_wait_group<1>();
+
+            if (wg_u == 0) asm volatile("bar.arrive 3, 256;\n" ::: "memory");
+            else           asm volatile("bar.arrive 2, 256;\n" ::: "memory");
+
+            wgmma_wait_group<0>();
+            if (elect_one_sync()) {
+              mbarrier_arrive(&sm.empty_bar[st0]);
+              mbarrier_arrive(&sm.empty_bar[st1]);
+              if constexpr (USE_CLUSTER) {
+                if (rank == 0u) {
+                  mbarrier_arrive(&sm.empty_bar_b[st0]);
+                  mbarrier_arrive(&sm.empty_bar_b[st1]);
+                } else {
+                  hop_mbarrier_arrive_cluster(&sm.empty_bar_b[st0], 0u);
+                  hop_mbarrier_arrive_cluster(&sm.empty_bar_b[st1], 0u);
+                }
+              }
+            }
+            warpgroup_fence_f32x64(acc);
+
+            if constexpr (HAS_BLOCK_SCALE) {
+              const float* sm_sfb_hi = sm.sfb[sfb_st] + 128;
+#pragma unroll
+              for (int i = 0; i < 16; ++i) {
+                const int c0 = (i << 3) + (t4 << 1);
+                const float sb0 = sm_sfb_hi[c0];
+                const float sb1 = sm_sfb_hi[c0 + 1];
+                facc1[4 * i + 0] = fmaf(sa0 * sb0, acc[4 * i + 0], facc1[4 * i + 0]);
+                facc1[4 * i + 1] = fmaf(sa0 * sb1, acc[4 * i + 1], facc1[4 * i + 1]);
+                facc1[4 * i + 2] = fmaf(sa1 * sb0, acc[4 * i + 2], facc1[4 * i + 2]);
+                facc1[4 * i + 3] = fmaf(sa1 * sb1, acc[4 * i + 3], facc1[4 * i + 3]);
+              }
+            } else {
+#pragma unroll
+              for (int i = 0; i < 64; ++i) facc1[i] += acc[i];
+            }
+          }
+        } else {
 #pragma unroll 1
         for (int blk = 0; blk < n_kblks; ++blk, ++g_step) {
           const int st = g_step & 3;
@@ -2129,6 +2252,7 @@ __global__ void __launch_bounds__(384, 1) k_hopper_fp8_wgmma_128x256_v2_sm90(
             for (int i = 0; i < 64; ++i) facc1[i] += acc[i];
           }
         }
+        }  // end if constexpr (K256)
 
         if (work_idx + work_stride >= total_work) {
           pdl_launch_dependents();
@@ -2173,12 +2297,65 @@ __global__ void __launch_bounds__(384, 1) k_hopper_fp8_wgmma_128x256_v2_sm90(
             float* const row_p0 = (gm0 < M) ? (y_seg + static_cast<size_t>(gm0) * static_cast<size_t>(ldy_s) + col_base) : nullptr;
             float* const row_p1 = (gm1 < M) ? (y_seg + static_cast<size_t>(gm1) * static_cast<size_t>(ldy_s) + col_base) : nullptr;
             if (aligned2 && !accumulate) {
+              if (n_valid_tile == 128) {
 #pragma unroll
-              for (int i = 0; i < 16; ++i) {
-                const int c0 = (i << 3) + (t4 << 1);
-                if (c0 < n_valid_tile) {
+                for (int i = 0; i < 16; ++i) {
+                  const int c0 = (i << 3) + (t4 << 1);
                   if (row_p0) *reinterpret_cast<float2*>(row_p0 + c0) = make_float2(fhalf[4 * i + 0] * seg_sc, fhalf[4 * i + 1] * seg_sc);
                   if (row_p1) *reinterpret_cast<float2*>(row_p1 + c0) = make_float2(fhalf[4 * i + 2] * seg_sc, fhalf[4 * i + 3] * seg_sc);
+                }
+              } else {
+#pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                  const int c0 = (i << 3) + (t4 << 1);
+                  if (c0 < n_valid_tile) {
+                    if (row_p0) *reinterpret_cast<float2*>(row_p0 + c0) = make_float2(fhalf[4 * i + 0] * seg_sc, fhalf[4 * i + 1] * seg_sc);
+                    if (row_p1) *reinterpret_cast<float2*>(row_p1 + c0) = make_float2(fhalf[4 * i + 2] * seg_sc, fhalf[4 * i + 3] * seg_sc);
+                  }
+                }
+              }
+            } else if (aligned2 && accumulate) {
+              if (n_valid_tile == 128) {
+                // 2x-batched LDG.E.64 preload hides residual read latency on Wo/Down!
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                  const int i0 = j << 1;
+                  const int i1 = i0 + 1;
+                  const int c0 = (i0 << 3) + (t4 << 1);
+                  const int c1 = (i1 << 3) + (t4 << 1);
+                  if (row_p0) {
+                    float2* p0a = reinterpret_cast<float2*>(row_p0 + c0);
+                    float2* p0b = reinterpret_cast<float2*>(row_p0 + c1);
+                    const float2 ca = *p0a;
+                    const float2 cb = *p0b;
+                    *p0a = make_float2(fmaf(fhalf[4 * i0 + 0], seg_sc, ca.x), fmaf(fhalf[4 * i0 + 1], seg_sc, ca.y));
+                    *p0b = make_float2(fmaf(fhalf[4 * i1 + 0], seg_sc, cb.x), fmaf(fhalf[4 * i1 + 1], seg_sc, cb.y));
+                  }
+                  if (row_p1) {
+                    float2* p1a = reinterpret_cast<float2*>(row_p1 + c0);
+                    float2* p1b = reinterpret_cast<float2*>(row_p1 + c1);
+                    const float2 ca = *p1a;
+                    const float2 cb = *p1b;
+                    *p1a = make_float2(fmaf(fhalf[4 * i0 + 2], seg_sc, ca.x), fmaf(fhalf[4 * i0 + 3], seg_sc, ca.y));
+                    *p1b = make_float2(fmaf(fhalf[4 * i1 + 2], seg_sc, cb.x), fmaf(fhalf[4 * i1 + 3], seg_sc, cb.y));
+                  }
+                }
+              } else {
+#pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                  const int c0 = (i << 3) + (t4 << 1);
+                  if (c0 < n_valid_tile) {
+                    if (row_p0) {
+                      float2* p0 = reinterpret_cast<float2*>(row_p0 + c0);
+                      const float2 cur = *p0;
+                      *p0 = make_float2(fmaf(fhalf[4 * i + 0], seg_sc, cur.x), fmaf(fhalf[4 * i + 1], seg_sc, cur.y));
+                    }
+                    if (row_p1) {
+                      float2* p1 = reinterpret_cast<float2*>(row_p1 + c0);
+                      const float2 cur = *p1;
+                      *p1 = make_float2(fmaf(fhalf[4 * i + 2], seg_sc, cur.x), fmaf(fhalf[4 * i + 3], seg_sc, cur.y));
+                    }
+                  }
                 }
               }
             } else {
@@ -2521,6 +2698,23 @@ __global__ void __launch_bounds__(384, 1) k_hopper_fp8_wgmma_128x128_v2_sm90(
               if (c0 < n_valid_tile) {
                 if (row_p0) *reinterpret_cast<float2*>(row_p0 + c0) = make_float2(facc[4 * i + 0] * seg_sc, facc[4 * i + 1] * seg_sc);
                 if (row_p1) *reinterpret_cast<float2*>(row_p1 + c0) = make_float2(facc[4 * i + 2] * seg_sc, facc[4 * i + 3] * seg_sc);
+              }
+            }
+          } else if (aligned2 && accumulate) {
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+              const int c0 = (i << 3) + (t4 << 1);
+              if (c0 < n_valid_tile) {
+                if (row_p0) {
+                  float2* p0 = reinterpret_cast<float2*>(row_p0 + c0);
+                  const float2 cur = *p0;
+                  *p0 = make_float2(fmaf(facc[4 * i + 0], seg_sc, cur.x), fmaf(facc[4 * i + 1], seg_sc, cur.y));
+                }
+                if (row_p1) {
+                  float2* p1 = reinterpret_cast<float2*>(row_p1 + c0);
+                  const float2 cur = *p1;
+                  *p1 = make_float2(fmaf(facc[4 * i + 2], seg_sc, cur.x), fmaf(facc[4 * i + 3], seg_sc, cur.y));
+                }
               }
             }
           } else {

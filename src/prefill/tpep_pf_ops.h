@@ -123,13 +123,16 @@ bool pf_hc_up_q8s_f16_out(int dev, const kern::PfGemmArgs& a, __half* y_f16, cud
 bool pf_hc_up_mix_q8s_f16_fused(int dev, const exec::WindowHeader* hdr, const kern::PfGemmArgs& a,
                                 const __half* normed_f16, kern::Dims d, float* mixed, cudaStream_t s);
 
-// TP-4 GDN chunked TC recurrence for (HK=4, HV=12, CC=2560) and native Ampere 2-stage m16n8k16 GDN (CH=32/64 + fused backup)
+// TP-4 GDN chunked TC recurrence for (HK=4, HV=12, CC=2560), Volta 2-stage WY2 (sm_70), and native Ampere 2-stage m16n8k16 GDN (CH=32/64 + fused backup)
 void pf_launch_gdn_gch_tpep(bool use_gch6, dim3 grid, cudaStream_t s,
                             const kern::PfGroup* groups, const exec::RequestSlot* slots, kern::Pools p, int gl,
                             const float* conv_out, const float* a_in, const float* b_in,
                             const float* A, const float* dt_bias, kern::Dims d, float* o_out,
                             int gch_min, unsigned* flag, int max_group_rows = 0,
-                            float* gdn_state_bak = nullptr, bool allow_ch64 = true, unsigned force_ov = 0u);
+                            float* gdn_state_bak = nullptr, bool allow_ch64 = true, unsigned force_ov = 0u,
+                            const int32_t* host_group_n = nullptr,
+                            void* ext0 = nullptr, size_t ext0_bytes = 0,
+                            void* ext1 = nullptr, size_t ext1_bytes = 0);
 
 // Native Ampere QSA Prefill Attention (FA2 dense causal for pos < 2048 + coalesced cp.async sparse for pos >= 2048)
 bool pf_tpep_try_launch_qsa_attn_ampere(int cc_major, int optin_smem, bool is_dense_causal, int n_rows, cudaStream_t s,
@@ -160,18 +163,21 @@ void pf_tpep_moe_plan(const int32_t* chosen, int cells, int ep_lo, int ep_hi, co
 bool pf_tpep_launch_moe_gu_silu(uint32_t type, const kern::PfGemmArgs& a, int64_t slab_gu, float* hbuf,
                                 dim3 grid, cudaStream_t s);
 
-// Ampere+ (sm_80+) cuBLAS Grouped-Batched FP16 Tensor Core FITQ MoE prefill fast path (--opt-in pf_hi):
-// Dequantizes active experts once in the rotated basis, runs cublasGemmGroupedBatchedEx for stacked [gate;up] & down,
-// and combines directly with zero 64-bit atomics (supports both single-GPU and multi-GPU TP-EP [ep_lo, ep_lo+n_local)).
+// Volta+ (sm_70+) cuBLAS Grouped-Batched FP16 Tensor Core FITQ/VTQ MoE prefill fast path (--opt-in pf_hi):
+// Dequantizes active experts once in the rotated basis (FITQ R_128 or VTQ 2xR_64, canonical or Quadpair),
+// runs cublasGemmGroupedBatchedEx for stacked [gate;up] & down, and combines directly with zero 64-bit atomics
+// (supports both single-GPU and multi-GPU TP-EP [ep_lo, ep_lo+n_local); Turing/Ampere+ FITQ prefer native IMMA).
 bool pf_ampere_fitq_cublas_moe_available(int dev, int cc_major, uint32_t t_gu, uint32_t t_down,
-                                         int n_f, int n_local, int H, int ff, int k_keep, int npos);
+                                         int n_f, int n_local, int H, int ff, int k_keep, int npos,
+                                         bool fitq_sp_gu = false, bool fitq_sp_dn = false);
 bool pf_ampere_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
                                    const float* raw_x, int64_t raw_ldx,
                                    const int32_t* fill_cnt, const int32_t* off, const int32_t* order,
                                    const int32_t* n_tiles,
                                    const uint64_t* eptr, int ep_lo, int64_t slab_gu, int64_t gu_row, int64_t down_row,
                                    int n_f, int n_local, int H, int ff, int k_keep, int npos,
-                                   unsigned int* d_flags, cudaStream_t s);
+                                   unsigned int* d_flags, cudaStream_t s,
+                                   bool fitq_sp_gu = false, bool fitq_sp_dn = false);
 void pf_ampere_fitq_cublas_combine(int dev, const exec::WindowHeader* hdr, int n_f, int k_keep,
                                    const float* wts, const float* sg, const float* shared,
                                    const float* inj, kern::Dims d, float* hyper, cudaStream_t s);

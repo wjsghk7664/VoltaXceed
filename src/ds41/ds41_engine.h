@@ -214,7 +214,9 @@ struct DsparkKvSnapshot {
   void clear_preserving_gpu_slabs() {
     win_kv.clear();
     for (auto& sl : gpu_slabs) {
-      if (sl) sl->used_bytes = 0;
+      if (!sl) continue;
+      if (sl.use_count() > 1) sl.reset();
+      else sl->used_bytes = 0;
     }
   }
 };
@@ -248,7 +250,9 @@ struct Ds41KvSnapshot {
       main_hiddens.clear();
       main_hiddens_rows = 0;
       for (auto& sl : gpu_slabs) {
-        if (sl) sl->used_bytes = 0;
+        if (!sl) continue;
+        if (sl.use_count() > 1) sl.reset();
+        else sl->used_bytes = 0;
       }
     }
   };
@@ -1216,6 +1220,7 @@ class Ds41StagePipeline {
   int resident_kv_slots() const { return resident_kv_slots_; }
   uint64_t kv_global_reset_epoch() const { return kv_global_reset_epoch_; }
   bool has_dspark() const { return (dspark_ && dspark_->is_loaded()) || (pp_peer_active_ && pp_remote_has_dspark_); }
+  bool has_engram() const { return has_engram_; }
   bool actual_exact_head() const { return pp_peer_active_ ? pp_remote_exact_head_ : actual_exact_head_; }
   bool is_remote_pp() const { return pp_peer_active_; }
   int pp_split_layer() const { return pp_split_layer_; }
@@ -1230,7 +1235,7 @@ class Ds41StagePipeline {
   }
   DType expert_dtype() const { return expert_dtype_; }
   SourceFormat source_format() const { return shard_.source_format(); }
-  VisionEngine* vision() { return vision_.get(); }
+  VisionEngine* vision() const { return vision_.get(); }
   void set_micro_prof_enabled(bool en) {
     micro_prof_enabled_ = en;
     micro_prof_.reset(en);

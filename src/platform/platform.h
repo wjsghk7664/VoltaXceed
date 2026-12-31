@@ -58,6 +58,9 @@ class MappedFile {
   // Windows: VirtualUnlock moves clean mapped pages (outside keep_ranges when !whole_file) from the working set to the Standby List.
   void drop_cache(bool whole_file) const;
   void advise_willneed(uint64_t offset, uint64_t length) const;
+  // Locks [offset, offset + length) in physical RAM (Linux mlock in 256 MiB chunks, pre-checking RLIMIT_MEMLOCK).
+  // Returns true on success; on failure rolls back partial locks, fills *err_out if non-null, and returns false.
+  bool lock_range(uint64_t offset, uint64_t length, std::string* err_out = nullptr) const;
   void advise_random() const;
 
  private:
@@ -69,6 +72,7 @@ class MappedFile {
   mutable std::shared_ptr<std::atomic<bool>> prefetch_cancel_;
   mutable std::mutex keep_mu_;
   mutable std::vector<std::pair<uint64_t, uint64_t>> keep_ranges_;
+  mutable std::vector<std::pair<uint64_t, uint64_t>> locked_ranges_;
   void* handle_ = nullptr;      // Windows: file mapping handle
   void* file_handle_ = nullptr; // Windows: file handle
 };

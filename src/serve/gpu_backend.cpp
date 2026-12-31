@@ -356,6 +356,9 @@ class GpuBackend final : public Backend {
       c.ple_direct = on;
       c.ple_direct_mode = on ? 1 : 0;
     }
+    if (eff_opts.count("ple-lock")) {
+      c.ple_lock = get(eff_opts, "ple-lock", "1") != "0";
+    }
     c.ple_io_threads = parse_strict_int(get(eff_opts, "ple-qd", "16"), "--ple-qd");
     if (c.ple_io_threads < 1) fail("--ple-qd {}: expected >= 1", c.ple_io_threads);
     c.allow_hdd = get(eff_opts, "allow-hdd", "0") != "0";
@@ -415,11 +418,11 @@ class GpuBackend final : public Backend {
     kern::validate_lossy_env_gates(
         c.sel, c.prefill_allowed && std::find(c.tracks_off.begin(), c.tracks_off.end(), "s4") == c.tracks_off.end());
     if (eff_opts.count("track-opt")) {
-      const std::string t = get(eff_opts, "track-opt", "");
-      const size_t q = t.find(':');
-      if (q == std::string::npos) fail("--track-opt NAME:key=value;...");
-      std::string name = t.substr(0, q), body = t.substr(q + 1);
-      c.track_opts[name] = body;
+      for (const auto& t : split(get(eff_opts, "track-opt", ""), '|')) {
+        const size_t q = t.find(':');
+        if (q == std::string::npos || q == 0) fail("--track-opt {}: NAME:key=value;...", t);
+        c.track_opts[t.substr(0, q)] = t.substr(q + 1);
+      }
     }
     double card_h2d_gbs = 0.0;
     double card_d2h_gbs = 0.0;
@@ -1930,18 +1933,27 @@ class GpuBackend final : public Backend {
     sc.mtp_in_fuse = get(o, "mtp-in-fuse", "1") != "0";
     sc.mtp_miss_skip = get(o, "mtp-miss-skip", "0") != "0";
     sc.mtp_resident = explicit_mtp_resident_early;
+    sc.mtp_resident_auto_hint = false;
     if (dmtp_diet_active && !has_explicit_mtp_resident_early && sc.mtp_resident < 0 &&
         mb.hp.n_expert >= 128 && allow_mtp_lru_early) {
       const int diet_res =
           spec::dflash2::compute_dmtp_diet_mtp_resident(mb.hp.n_expert, mb.hp.n_expert_used, sc.mtp_max_rows);
-      if (diet_res > 0) sc.mtp_resident = diet_res;
+      if (diet_res > 0) {
+        sc.mtp_resident = diet_res;
+        sc.mtp_resident_auto_hint = true;
+      }
       std::fprintf(stderr,
                    "[vx serve] note: lightweight DMTP diet active (main-head=%d, mtp_rows=%d, mtp_resident=%d/%d, dflash2 q4=%d)\n",
                    sc.draft_with_main_head ? 1 : 0, sc.mtp_max_rows, sc.mtp_resident, mb.hp.n_expert, vram_plan.dflash2_q4);
     }
     sc.after_late = get(o, "after-late", "1") == "1";
-    sc.commit_sync = get(o, "commit-sync", "0") != "0";
-    if (const char* cs_e = std::getenv("VX_COMMIT_SYNC"); cs_e && *cs_e) sc.commit_sync = (std::atoi(cs_e) != 0);
+    if (o.count("commit-sync")) {
+      sc.commit_sync = get(o, "commit-sync", "0") != "0";
+    } else if (const char* cs_e = std::getenv("VX_COMMIT_SYNC"); cs_e && *cs_e) {
+      sc.commit_sync = (std::atoi(cs_e) != 0);
+    } else {
+      sc.commit_sync = false;
+    }
     sc.s3_prune = get(o, "s3-prune", "1") != "0";
     sc.ple_ahead = parse_strict_int(get(o, "ple-ahead", "2"), "--ple-ahead");
     if (sc.ple_ahead < 0) fail("--ple-ahead {}: expected >= 0", sc.ple_ahead);
@@ -2184,7 +2196,10 @@ class GpuBackend final : public Backend {
               mb.hp.n_expert >= 128 && allow_mtp_lru_early) {
             const int diet_res =
                 spec::dflash2::compute_dmtp_diet_mtp_resident(mb.hp.n_expert, mb.hp.n_expert_used, sc.mtp_max_rows);
-            if (diet_res > 0) sc.mtp_resident = diet_res;
+            if (diet_res > 0) {
+              sc.mtp_resident = diet_res;
+              sc.mtp_resident_auto_hint = true;
+            }
           }
         }
         const bool s4_active_fb = c.prefill_allowed && !s4_track_off;

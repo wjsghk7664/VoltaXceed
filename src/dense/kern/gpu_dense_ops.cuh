@@ -34,6 +34,20 @@
 #include "arch/hopper/hopper_kernels.h"
 #include "arch/hopper/hopper_pdl.cuh"
 #define AXD_PDL_RESTRICT CX_PDL_RESTRICT
+namespace vx::arch::hopper {
+void prealloc_hopper_fa3_splitkv_scratch(int dev, cudaStream_t stream);
+void release_hopper_fa3_splitkv_scratch(int dev, cudaStream_t stream);
+int hopper_compute_paged_decode_gqa_splits(
+    int dev,
+    bool is_batched,
+    bool has_device_prefix_len,
+    int n_seqs,
+    int prefix_len,
+    int n_head,
+    int n_head_kv,
+    bool is_sliding,
+    int sliding_window);
+}  // namespace vx::arch::hopper
 #else
 #define AXD_PDL_RESTRICT __restrict__
 #endif
@@ -169,13 +183,13 @@ __device__ __forceinline__ void axd_prefetch_l1(const void* p) {
 #endif
 }
 
-// ---- 1. RMSNorm (`M` rows x `D` cols, with optional zero-copy mapped host mirror `y_mapped`) ----
+// ---- 1. RMSNorm (`M` rows x `D` cols, with optional zero-copy mapped host mirror `y_mapped` + Hopper PDL) ----
 static __global__ void __launch_bounds__(256) k_rmsnorm_rows(
-    const float* __restrict__ x, int ldx,
+    const float* AXD_PDL_RESTRICT x, int ldx,
     const float* __restrict__ w, int D, float eps, bool add_unit_offset,
-    float* __restrict__ y, int ldy,
-    float* __restrict__ y_mapped = nullptr, int ldm = 0,
-    __half* __restrict__ y_f16 = nullptr) {
+    float* AXD_PDL_RESTRICT y, int ldy,
+    float* AXD_PDL_RESTRICT y_mapped = nullptr, int ldm = 0,
+    __half* AXD_PDL_RESTRICT y_f16 = nullptr) {
   __shared__ float warp_sums[8];
   __shared__ float s_bcast;
   const int m = static_cast<int>(blockIdx.x);
@@ -194,13 +208,14 @@ static __global__ void __launch_bounds__(256) k_rmsnorm_rows(
   const bool reg_cache = vec4 && (D4 <= 2048);
   float4 x_reg[8];
   float sq = 0.0f;
+  axd_pdl_wait();
   if (reg_cache) {
     const float4* x4 = reinterpret_cast<const float4*>(xm);
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
       const int i = tid + (k << 8);
       if (i < D4) {
-        const float4 v = __ldg(x4 + i);
+        const float4 v = x4[i];
         x_reg[k] = v;
         sq = __fmaf_rn(v.x, v.x, sq);
         sq = __fmaf_rn(v.y, v.y, sq);
@@ -211,7 +226,7 @@ static __global__ void __launch_bounds__(256) k_rmsnorm_rows(
   } else if (vec4) {
     const float4* x4 = reinterpret_cast<const float4*>(xm);
     for (int i = tid; i < D4; i += 256) {
-      const float4 v = __ldg(x4 + i);
+      const float4 v = x4[i];
       sq = __fmaf_rn(v.x, v.x, sq);
       sq = __fmaf_rn(v.y, v.y, sq);
       sq = __fmaf_rn(v.z, v.z, sq);
@@ -273,7 +288,7 @@ static __global__ void __launch_bounds__(256) k_rmsnorm_rows(
     float4* m4 = mm ? reinterpret_cast<float4*>(mm) : nullptr;
     uint2* h4 = hm ? reinterpret_cast<uint2*>(hm) : nullptr;
     for (int i = tid; i < D4; i += 256) {
-      const float4 v = __ldg(x4 + i);
+      const float4 v = x4[i];
       float4 o;
       if (w4) {
         const float4 wv = __ldg(w4 + i);
@@ -307,6 +322,27 @@ static __global__ void __launch_bounds__(256) k_rmsnorm_rows(
       if (hm) hm[i] = __float2half_rn(out_v);
     }
   }
+  axd_pdl_launch_dependents();
+}
+
+inline void launch_rmsnorm_rows(cudaStream_t stream,
+                                const float* x, int ldx,
+                                const float* w, int D, int M,
+                                float eps, bool add_unit_offset,
+                                float* y, int ldy,
+                                float* y_mapped = nullptr, int ldm = 0,
+                                __half* y_f16 = nullptr) {
+  if (M <= 0 || D <= 0) return;
+#if defined(CX_ARCH_PACK_HOPPER)
+  if (axd_hopper_pdl_active(stream)) {
+    (void)vx::arch::hopper::launch_kernel_pdl(
+        k_rmsnorm_rows, dim3(static_cast<unsigned>(M)), dim3(256u), 0u, stream, true,
+        x, ldx, w, D, eps, add_unit_offset, y, ldy, y_mapped, ldm, y_f16);
+    return;
+  }
+#endif
+  k_rmsnorm_rows<<<M, 256, 0, stream>>>(
+      x, ldx, w, D, eps, add_unit_offset, y, ldy, y_mapped, ldm, y_f16);
 }
 
 // ---- 1b. LayerNorm (`(x - mean) * rsqrt(var + eps) * w + b`, for GPT-2 / Falcon / OPT / Phi-2) ----
@@ -4232,7 +4268,9 @@ inline void get_flash_spec_caps(size_t& out_elems, size_t& out_ml) {
   if (cached_big[dev] == 0) {
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
-      if (prop.totalGlobalMem >= (40ull << 30)) {
+      if (prop.totalGlobalMem >= (70ull << 30)) {
+        cached_big[dev] = 16;
+      } else if (prop.totalGlobalMem >= (40ull << 30)) {
         cached_big[dev] = 4;
       } else if (prop.totalGlobalMem >= (20ull << 30)) {
         cached_big[dev] = 2;
@@ -4253,7 +4291,9 @@ inline int flash_spec_cap_splits(int total_q_rows, int head_dim, size_t max_elem
   if (total_q_rows <= 0 || head_dim <= 0) return 1;
   const size_t by_ml = max_ml / static_cast<size_t>(total_q_rows);
   const size_t by_el = max_elems / (static_cast<size_t>(total_q_rows) * static_cast<size_t>(head_dim));
-  const size_t dev_cap = (max_ml >= static_cast<size_t>(FlashSpecScratch::kMaxQ) * 64ull) ? 64ull : 16ull;
+  const size_t dev_cap = (max_ml >= static_cast<size_t>(FlashSpecScratch::kMaxQ) * 64ull)
+                             ? static_cast<size_t>(FlashSpecScratch::kMaxSplits)
+                             : 16ull;
   const size_t cap = std::min<size_t>({dev_cap, by_ml, by_el});
   return static_cast<int>(std::max<size_t>(1ull, cap));
 }
@@ -7209,9 +7249,13 @@ inline void launch_flash_attention(
     const char* s = std::getenv("VXD_SM70_M1_TREE");
     return (s && s[0]) ? std::atoi(s) : 2;
   }();
+  const bool sm70_m1_bypass =
+      ((sm70_m1_tree == 1 && !KV_INT8) || sm70_m1_tree >= 2) &&
+      !is_sliding && softcap == 0.0f && M == 1 && (n_head / n_head_kv) <= 8 &&
+      d_tree_mask == nullptr && d_prefix_len_ptr == nullptr && prefix_len < 256;
   if (d_vision_block_id == nullptr && cached_cc_full == 70 && head_dim == 128 &&
       M >= 1 && M <= 32 && d_positions != nullptr && n_head_kv > 0 && (n_head % n_head_kv == 0) &&
-      !(((sm70_m1_tree == 1 && !KV_INT8) || sm70_m1_tree >= 2) && !is_sliding && softcap == 0.0f && M == 1 && (n_head / n_head_kv) <= 8 && d_tree_mask == nullptr)) {
+      !sm70_m1_bypass) {
     const int gqa = n_head / n_head_kv;
     const int total_q = M * gqa;
     constexpr int kBQ = 64;
@@ -7238,7 +7282,12 @@ inline void launch_flash_attention(
             // Target ~3 CTAs/SM wave saturation on Volta (`base_ctas * n_splits ~= 3 * SMs`), capped by tile count.
             want_s = (3 * cached_sms + base_ctas - 1) / std::max(1, base_ctas);
             if (is_sliding && sliding_window > 0) {
+              static const int swa_max_splits = []() {
+                const char* s = std::getenv("VXD_SM70_SWA_MAX_SPLITS");
+                return (s && s[0]) ? std::max(0, std::atoi(s)) : 0;
+              }();
               want_s = std::min(want_s, std::max(1, (sliding_window + 31) / 32));
+              if (swa_max_splits > 0) want_s = std::min(want_s, swa_max_splits);
             }
           }
           if (d_prefix_len_ptr == nullptr) {
@@ -7273,7 +7322,21 @@ inline void launch_flash_attention(
     return;
   }
 
-  // 4) Unified Ampere sm_80/sm_86 Tensor-Core GQA Decode/SpecDecode/Tree FlashAttention (`1 <= M <= 32`, `D=128/256/512`):
+  // 4) Native Hopper sm_90a Warp-Cooperative GQA-Shared Paged Decode Attention (`M == 1`, `D == 128`, `GQA in {1,2,4,8}`):
+#if defined(CX_ARCH_PACK_HOPPER)
+  if (d_vision_block_id == nullptr && d_tree_mask == nullptr && defer_combine == nullptr &&
+      cached_cc_full == 90 && head_dim == 128 && M == 1 && n_head_kv > 0 && (n_head % n_head_kv == 0)) {
+    if (vx::arch::hopper::hopper_launch_paged_decode_gqa_d128(
+            KV_INT8, d_q, d_k_cache, d_v_cache,
+            /*d_seqs_raw=*/nullptr, /*n_seqs=*/1, /*total_M=*/1, prefix_len, d_prefix_len_ptr,
+            n_head, n_head_kv, attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+            d_positions, d_kv_slots, d_attn_out, d_k_scale, d_v_scale, d_block_table, 0, stream)) {
+      return;
+    }
+  }
+#endif
+
+  // 4b) Unified Ampere sm_80/sm_86 Tensor-Core GQA Decode/SpecDecode/Tree FlashAttention (`1 <= M <= 32`, `D=128/256/512`):
   // Exact M=1 vs M=16 parity + 4x-32x GQA KV reuse + Split-KV (up to 16 splits) + Paged KV + 100% CUDA-Graph safe!
   if (d_vision_block_id == nullptr && cached_cc_full >= 75 && (head_dim == 128 || head_dim == 256 || head_dim == 512) &&
       M >= 1 && M <= 32 && d_positions != nullptr && n_head_kv > 0 && (n_head % n_head_kv == 0)) {
@@ -8553,11 +8616,24 @@ static __global__ void __launch_bounds__(256, 2) k_flash_batch_prefill_m16n8k16_
 
 inline int compute_flash_batch_splits(int total_M, int n_seqs, int max_seq_toks, int max_prefix_len,
                                       int n_head, int n_head_kv, int head_dim,
-                                      bool is_sliding, int sliding_window) {
+                                      bool is_sliding, int sliding_window,
+                                      bool has_tree_mask = false) {
   const AxdGpuDevInfo ginfo = axd_current_gpu_info();
   const int cached_cc_full = ginfo.cc_major * 10 + ginfo.cc_minor;
   const int cached_sms = ginfo.sms;
   const int cached_max_smem = ginfo.max_smem;
+#if defined(CX_ARCH_PACK_HOPPER)
+  if (!has_tree_mask && cached_cc_full == 90 && head_dim == 128 &&
+      n_seqs >= 1 && max_seq_toks == 1 && n_head_kv > 0 && (n_head % n_head_kv == 0)) {
+    const int dev = vx::gpu::current_device_ordinal();
+    const int hs = vx::arch::hopper::hopper_compute_paged_decode_gqa_splits(
+        dev, /*is_batched=*/true, /*has_device_prefix_len=*/false,
+        n_seqs, max_prefix_len, n_head, n_head_kv, is_sliding, sliding_window);
+    if (hs > 0) return hs;
+  }
+#else
+  (void)has_tree_mask;
+#endif
   const bool d_ok = (head_dim == 128) ||
                     (head_dim == 256 && cached_max_smem >= static_cast<int>(sizeof(FlashSpecSm86D256Smem))) ||
                     (head_dim == 512 && cached_max_smem >= static_cast<int>(sizeof(FlashSpecSm75D512Smem)));
@@ -8616,18 +8692,119 @@ inline void launch_flash_attention_batch(
     const __half* d_v_scale = nullptr,
     FlashSpecDeferCombine* defer_combine = nullptr,
     const int32_t* d_block_tables = nullptr,
-    int block_table_stride = 0) {
+    int block_table_stride = 0,
+    const BatchSeqDesc* h_seqs = nullptr) {
   if (defer_combine) *defer_combine = FlashSpecDeferCombine{};
   const AxdGpuDevInfo ginfo = axd_current_gpu_info(nullptr, stream);
   const int cached_cc = ginfo.cc_major;
   const int cached_cc_full = ginfo.cc_major * 10 + ginfo.cc_minor;
   const int cached_max_smem = ginfo.max_smem;
   const bool fast_f16 = ginfo.acc_f32_halved;
+  // 0-sm70) Volta sm_70 Batched Multi-Sequence Causal Prefill (`max_seq_toks >= 16`, `tree_mask == nullptr`):
+  // Dispatch each sequence in `h_seqs` through Volta native `HMMA.884` `k_flash_prefill_m8n8k4_d128_sm70` /
+  // `k_flash_prefill_wmma_gqa` instead of falling through to 1-token-per-block scalar `k_flash_tree_attention`.
+  if (cached_cc_full == 70 && d_tree_mask == nullptr && n_seqs >= 1 && max_seq_toks >= 16 &&
+      h_seqs != nullptr && n_head_kv > 0 && (n_head % n_head_kv == 0) && (head_dim % 16 == 0)) {
+    bool all_ok = true;
+    for (int s = 0; s < n_seqs; ++s) {
+      const BatchSeqDesc& sd = h_seqs[s];
+      if (sd.tok_count <= 0 || sd.tok_offset < 0 || sd.tok_offset + sd.tok_count > total_M ||
+          sd.prefix_len < 0 || sd.kv_base < 0) {
+        all_ok = false;
+        break;
+      }
+    }
+    if (all_ok) {
+      const bool paged_kv = (d_block_tables != nullptr && block_table_stride > 0);
+      for (int s = 0; s < n_seqs; ++s) {
+        const BatchSeqDesc& sd = h_seqs[s];
+        const size_t q_off = static_cast<size_t>(sd.tok_offset) * static_cast<size_t>(n_head) *
+                             static_cast<size_t>(head_dim);
+        const void* seq_k = d_k_cache;
+        const void* seq_v = d_v_cache;
+        const __half* seq_ks = KV_INT8 ? d_k_scale : nullptr;
+        const __half* seq_vs = KV_INT8 ? d_v_scale : nullptr;
+        const int32_t* seq_bt = nullptr;
+        if (paged_kv) {
+          seq_bt = d_block_tables + static_cast<size_t>(sd.kv_base) * static_cast<size_t>(block_table_stride);
+        } else {
+          const size_t kv_head_off = static_cast<size_t>(sd.kv_base) * static_cast<size_t>(n_head_kv);
+          if constexpr (KV_INT8) {
+            seq_k = static_cast<const int8_t*>(d_k_cache) + kv_head_off * static_cast<size_t>(head_dim);
+            seq_v = static_cast<const int8_t*>(d_v_cache) + kv_head_off * static_cast<size_t>(head_dim);
+            seq_ks = d_k_scale + kv_head_off;
+            seq_vs = d_v_scale + kv_head_off;
+          } else {
+            seq_k = static_cast<const __half*>(d_k_cache) + kv_head_off * static_cast<size_t>(head_dim);
+            seq_v = static_cast<const __half*>(d_v_cache) + kv_head_off * static_cast<size_t>(head_dim);
+          }
+        }
+        launch_flash_attention<KV_INT8>(
+            stream, d_q + q_off, seq_k, seq_v,
+            sd.tok_count, sd.prefix_len, n_head, n_head_kv, head_dim,
+            attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+            d_positions ? (d_positions + sd.tok_offset) : nullptr,
+            /*d_kv_slots=*/nullptr, /*d_tree_mask=*/nullptr,
+            d_attn_out + q_off, seq_ks, seq_vs, /*d_prefix_len_ptr=*/nullptr,
+            /*defer_combine=*/nullptr, seq_bt, /*d_vision_block_id=*/nullptr);
+      }
+      return;
+    }
+  }
   // 1) Batched Multi-Sequence Causal Prefill fast paths (`max_seq_toks > 32`, `tree_mask == nullptr`, D=128/256/512)!
   if (cached_cc_full >= 75 && d_tree_mask == nullptr && n_seqs >= 1 && max_seq_toks > 32 &&
       n_head_kv > 0 && (n_head % n_head_kv == 0)) {
     const int gqa = n_head / n_head_kv;
     if (head_dim == 128) {
+#if defined(CX_ARCH_PACK_HOPPER)
+      if (cached_cc_full == 90 && !is_sliding && max_seq_toks >= 256 && h_seqs != nullptr) {
+        bool all_eligible = true;
+        for (int s = 0; s < n_seqs; ++s) {
+          const BatchSeqDesc& sd = h_seqs[s];
+          if (sd.tok_count < 64 || sd.tok_offset < 0 || sd.tok_offset + sd.tok_count > total_M ||
+              sd.prefix_len < 0 || sd.kv_base < 0) {
+            all_eligible = false;
+            break;
+          }
+        }
+        if (all_eligible) {
+          const bool paged_kv = (d_block_tables != nullptr && block_table_stride > 0);
+          bool fa3_ok = true;
+          for (int s = 0; s < n_seqs; ++s) {
+            const BatchSeqDesc& sd = h_seqs[s];
+            const size_t q_off = static_cast<size_t>(sd.tok_offset) * static_cast<size_t>(n_head) * 128u;
+            const void* seq_k = d_k_cache;
+            const void* seq_v = d_v_cache;
+            const void* seq_ks = KV_INT8 ? static_cast<const void*>(d_k_scale) : nullptr;
+            const void* seq_vs = KV_INT8 ? static_cast<const void*>(d_v_scale) : nullptr;
+            const int32_t* seq_bt = nullptr;
+            if (paged_kv) {
+              seq_bt = d_block_tables + static_cast<size_t>(sd.kv_base) * static_cast<size_t>(block_table_stride);
+            } else {
+              const size_t kv_head_off = static_cast<size_t>(sd.kv_base) * static_cast<size_t>(n_head_kv);
+              if constexpr (KV_INT8) {
+                seq_k = static_cast<const int8_t*>(d_k_cache) + kv_head_off * 128u;
+                seq_v = static_cast<const int8_t*>(d_v_cache) + kv_head_off * 128u;
+                seq_ks = d_k_scale + kv_head_off;
+                seq_vs = d_v_scale + kv_head_off;
+              } else {
+                seq_k = static_cast<const __half*>(d_k_cache) + kv_head_off * 128u;
+                seq_v = static_cast<const __half*>(d_v_cache) + kv_head_off * 128u;
+              }
+            }
+            if (!vx::arch::hopper::hopper_launch_fa3_d128_prefill(
+                    KV_INT8, d_q + q_off, seq_k, seq_v,
+                    sd.tok_count, sd.prefix_len, n_head, n_head_kv,
+                    attn_scale, softcap, false, sliding_window, kv_ring_cap,
+                    d_attn_out + q_off, seq_ks, seq_vs, seq_bt, stream)) {
+              fa3_ok = false;
+              break;
+            }
+          }
+          if (fa3_ok) return;
+        }
+      }
+#endif
       const int tiles_per_seq = (max_seq_toks * gqa + 127) / 128;
       const dim3 grid(static_cast<unsigned>(n_head_kv), static_cast<unsigned>(n_seqs * tiles_per_seq));
       auto run_bpf_d128 = [&]<bool FAST_F16>() {
@@ -8694,14 +8871,30 @@ inline void launch_flash_attention_batch(
       if (fast_f16 ? run_bpf_d512_sm75.template operator()<true>() : run_bpf_d512_sm75.template operator()<false>()) return;
     }
   }
-  // 2) Batched Multi-Sequence Tensor-Core Decode & SpecDecode (`1 <= max_seq_toks <= 32`, D=128/256/512)!
+  // 2) Native Hopper sm_90a Batched Multi-Sequence Pure-AR Paged Decode Attention (`max_seq_toks == 1`, `D == 128`):
+#if defined(CX_ARCH_PACK_HOPPER)
+  if (d_tree_mask == nullptr && defer_combine == nullptr && cached_cc_full == 90 &&
+      head_dim == 128 && n_seqs >= 1 && max_seq_toks == 1 && n_head_kv > 0 && (n_head % n_head_kv == 0)) {
+    static_assert(sizeof(BatchSeqDesc) == 16, "BatchSeqDesc must match HopperDecodeSeqDesc");
+    if (vx::arch::hopper::hopper_launch_paged_decode_gqa_d128(
+            KV_INT8, d_q, d_k_cache, d_v_cache,
+            d_seqs, n_seqs, total_M, max_prefix_len, /*d_prefix_len_ptr=*/nullptr,
+            n_head, n_head_kv, attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+            d_positions, d_kv_slots, d_attn_out, d_k_scale, d_v_scale, d_block_tables, block_table_stride, stream)) {
+      return;
+    }
+  }
+#endif
+
+  // 2b) Batched Multi-Sequence Tensor-Core Decode & SpecDecode (`1 <= max_seq_toks <= 32`, D=128/256/512)!
   if (cached_cc_full >= 75 && (head_dim == 128 || head_dim == 256 || head_dim == 512) &&
       n_seqs >= 1 && max_seq_toks >= 1 && max_seq_toks <= 32 && n_head_kv > 0 && (n_head % n_head_kv == 0)) {
     const int gqa = n_head / n_head_kv;
     const int kBQ = (head_dim == 512) ? 32 : 64;
     const int tiles_per_seq = (max_seq_toks * gqa + kBQ - 1) / kBQ;
     const int want_splits = compute_flash_batch_splits(
-        total_M, n_seqs, max_seq_toks, max_prefix_len, n_head, n_head_kv, head_dim, is_sliding, sliding_window);
+        total_M, n_seqs, max_seq_toks, max_prefix_len, n_head, n_head_kv, head_dim, is_sliding, sliding_window,
+        /*has_tree_mask=*/(d_tree_mask != nullptr || defer_combine != nullptr));
     int n_splits = 1;
     FlashSpecScratch sc{};
     if (want_splits > 1) {

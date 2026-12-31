@@ -9,8 +9,8 @@
   computes its SHA-256 digest, and optionally uploads both files to a GitHub Release via `gh`.
 
 .EXAMPLE
-  .\scripts\package_windows_release.ps1 -Tag v1.1.1 -BuildDir build-cuda
-  .\scripts\package_windows_release.ps1 -Tag v1.1.1 -BuildDir build-cuda -ArchLabel allarch -Upload
+  .\scripts\package_windows_release.ps1 -Tag v1.2.0 -BuildDir build-cuda
+  .\scripts\package_windows_release.ps1 -Tag v1.2.0 -BuildDir build-cuda -ArchLabel allarch -Upload
 #>
 [CmdletBinding()]
 param(

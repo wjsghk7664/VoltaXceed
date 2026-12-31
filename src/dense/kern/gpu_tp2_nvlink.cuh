@@ -4175,10 +4175,47 @@ static __global__ void __launch_bounds__(256) k_tp4_bulk_unpack_4q_fused_norm_ro
   }
 }
 
+// Group-128 Symmetric INT8 Pack (`1.03125 B/elem` vs `2.0 B/elem` FP16) for PCIe-bound Bulk Prefill AllReduce.
+// Layout: `[n_rows * D int8_t, n_rows * (D/128) float scales]` (ZERO shared memory, warp-only reduction!).
+static __global__ void __launch_bounds__(256) k_tp2_pack_row_i8_g128(
+    const float* __restrict__ src_f32,
+    int n_rows, int D,
+    int8_t* __restrict__ dst_i8,
+    float* __restrict__ dst_scales) {
+  const int r = static_cast<int>(blockIdx.x);
+  if (r >= n_rows) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int D4 = D >> 2;
+  const int n_grp = D >> 7;
+  const float4* src4 = reinterpret_cast<const float4*>(src_f32 + static_cast<size_t>(r) * D);
+  uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(dst_i8 + static_cast<size_t>(r) * D);
+  float* sc_row = dst_scales + static_cast<size_t>(r) * n_grp;
+
+  for (int g = warp; g < n_grp; g += 8) {
+    const int i = (g << 5) + lane;
+    const float4 v = (i < D4) ? __ldg(src4 + i) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, mask));
+    const float sc = amax * (1.0f / 127.0f);
+    const float inv_sc = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    if (lane == 0) sc_row[g] = sc;
+    auto q8 = [&](float x) -> uint32_t {
+      int q = __float2int_rn(x * inv_sc);
+      q = max(-127, min(127, q));
+      return static_cast<uint32_t>(static_cast<int8_t>(q)) & 0xFFu;
+    };
+    const uint32_t pk = q8(v.x) | (q8(v.y) << 8) | (q8(v.z) << 16) | (q8(v.w) << 24);
+    if (i < D4) dst_u32[i] = pk;
+  }
+}
+
 // FUSED Multi-Peer Bulk Prefill Tile Consumer (`W in {2, 4}`, `N_PEERS in {1, 3}`):
 //   Unpack Local & all `N_PEERS` peers in canonical global rank order `0..N_PEERS` -> PostNorm ->
 //   Residual Update `d_res` -> Optional BF16 Target Tap -> NextRMSNorm + FWHT-128/2x64!
-template <bool PEER_FP16, int N_PEERS>
+template <bool PEER_FP16, int N_PEERS, bool I8_G128 = false>
 static __global__ void __launch_bounds__(256) k_tpn_bulk_add_fused_norm_rot128(
     const void* __restrict__ d_local_tile,
     const float* __restrict__ d_local_scales,
@@ -4216,7 +4253,58 @@ static __global__ void __launch_bounds__(256) k_tpn_bulk_add_fused_norm_rot128(
   float4* s4 = reinterpret_cast<float4*>(s_buf);
 
   float sq_p = 0.0f;
-  if constexpr (PEER_FP16) {
+  if constexpr (I8_G128) {
+    const int n_grp = D >> 7;
+    const float* l_sc_row = d_local_scales + static_cast<size_t>(m_loc) * n_grp;
+    const float* p_sc_row[N_PEERS];
+    const char4* p4[N_PEERS];
+#pragma unroll
+    for (int peer = 0; peer < N_PEERS; ++peer) {
+      p_sc_row[peer] = peers.peer_bulk_scales[peer] + static_cast<size_t>(m_loc) * n_grp;
+      p4[peer] = reinterpret_cast<const char4*>(
+          static_cast<const int8_t*>(peers.peer_bulk[peer]) + static_cast<size_t>(m_loc) * D);
+    }
+    const char4* l4 = reinterpret_cast<const char4*>(
+        static_cast<const int8_t*>(d_local_tile) + static_cast<size_t>(m_loc) * D);
+    for (int i = tid; i < D4; i += 256) {
+      const int g = i >> 5;
+      const float lsc = __ldg(l_sc_row + g);
+      const char4 lv = __ldg(l4 + i);
+      const float l0 = static_cast<float>(lv.x) * lsc;
+      const float l1 = static_cast<float>(lv.y) * lsc;
+      const float l2v = static_cast<float>(lv.z) * lsc;
+      const float l3 = static_cast<float>(lv.w) * lsc;
+      float a0 = (r_me == 0) ? l0 : 0.0f;
+      float a1 = (r_me == 0) ? l1 : 0.0f;
+      float a2 = (r_me == 0) ? l2v : 0.0f;
+      float a3 = (r_me == 0) ? l3 : 0.0f;
+#pragma unroll
+      for (int peer = 0; peer < N_PEERS; ++peer) {
+        const float psc = __ldg(p_sc_row[peer] + g);
+        const char4 pv = __ldg(p4[peer] + i);
+        const float px = static_cast<float>(pv.x) * psc;
+        const float py = static_cast<float>(pv.y) * psc;
+        const float pz = static_cast<float>(pv.z) * psc;
+        const float pw = static_cast<float>(pv.w) * psc;
+        if (peer == 0 && r_me > 0) {
+          a0 = px; a1 = py; a2 = pz; a3 = pw;
+        } else {
+          a0 = __fadd_rn(a0, px);
+          a1 = __fadd_rn(a1, py);
+          a2 = __fadd_rn(a2, pz);
+          a3 = __fadd_rn(a3, pw);
+        }
+        if (peer + 1 == r_me) {
+          a0 = __fadd_rn(a0, l0);
+          a1 = __fadd_rn(a1, l1);
+          a2 = __fadd_rn(a2, l2v);
+          a3 = __fadd_rn(a3, l3);
+        }
+      }
+      s4[i] = make_float4(a0, a1, a2, a3);
+      if (post_w) sq_p += a0 * a0 + a1 * a1 + a2 * a2 + a3 * a3;
+    }
+  } else if constexpr (PEER_FP16) {
     const float lsc = d_local_scales[m_loc];
     float psc[N_PEERS];
     const uint2* p2[N_PEERS];
@@ -5660,6 +5748,7 @@ inline void ensure_tp2_fused_smem_attr(size_t smem_bytes) {
     reg(k_tpn_ll8_fused_norm_rot128<true, 3, false>);
     reg(k_tpn_ll8_fused_norm_rot128<false, 3, false>);
     reg(k_tpn_bulk_add_fused_norm_rot128<true, 1>);
+    reg(k_tpn_bulk_add_fused_norm_rot128<true, 1, true>);
     reg(k_tpn_bulk_add_fused_norm_rot128<false, 1>);
     reg(k_tpn_bulk_add_fused_norm_rot128<true, 3>);
     reg(k_tpn_bulk_add_fused_norm_rot128<false, 3>);
@@ -6122,6 +6211,12 @@ inline void launch_tp2_pack_row_fp16(cudaStream_t stream, const float* d_src, in
   k_tp2_pack_row_fp16<<<static_cast<unsigned>(n_rows), 256, 0, stream>>>(d_src, n_rows, D, d_dst_h16, d_dst_scales);
 }
 
+inline void launch_tp2_pack_row_i8_g128(cudaStream_t stream, const float* d_src, int n_rows, int D,
+                                        int8_t* d_dst_i8, float* d_dst_scales) {
+  if (n_rows <= 0 || D <= 0) return;
+  k_tp2_pack_row_i8_g128<<<static_cast<unsigned>(n_rows), 256, 0, stream>>>(d_src, n_rows, D, d_dst_i8, d_dst_scales);
+}
+
 inline void launch_tp4_pack_row_fp16_4q(cudaStream_t stream, const float* d_src, int n_rows, int D,
                                         void* d_dst_base, size_t q_stride_bytes) {
   if (n_rows <= 0 || D <= 0) return;
@@ -6176,31 +6271,37 @@ inline void launch_tpn_bulk_add_fused_norm_rot128(
     const float* post_w, float post_eps, const float* layer_scalar,
     bool do_next_rot, const float* next_w, float next_eps, bool add_unit_offset,
     gpu::FitqAct128* xq, float* x_rot_fp32, float* x_sum_fp32, __half* x_rot_f16, bool vtq_r64,
-    uint16_t* d_tap_bf16_opt = nullptr, int tap_slot = -1, int num_taps = 0) {
+    uint16_t* d_tap_bf16_opt = nullptr, int tap_slot = -1, int num_taps = 0,
+    bool peer_i8_g128 = false) {
   if (n_rows <= 0 || D <= 0) return;
   const size_t smem_bytes = static_cast<size_t>(D) * sizeof(float);
   ensure_tp2_fused_smem_attr(smem_bytes);
   const int n_peers = world - 1;
   if (n_peers == 3) {
     if (peer_fp16) {
-      k_tpn_bulk_add_fused_norm_rot128<true, 3><<<static_cast<unsigned>(n_rows), 256, smem_bytes, stream>>>(
+      k_tpn_bulk_add_fused_norm_rot128<true, 3, false><<<static_cast<unsigned>(n_rows), 256, smem_bytes, stream>>>(
           d_local_tile, d_local_scales, peers_bulk, my_rank, d_res_tile, row0_global, D,
           post_w, post_eps, layer_scalar, do_next_rot, next_w, next_eps, add_unit_offset,
           xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64, d_tap_bf16_opt, tap_slot, num_taps);
     } else {
-      k_tpn_bulk_add_fused_norm_rot128<false, 3><<<static_cast<unsigned>(n_rows), 256, smem_bytes, stream>>>(
+      k_tpn_bulk_add_fused_norm_rot128<false, 3, false><<<static_cast<unsigned>(n_rows), 256, smem_bytes, stream>>>(
           d_local_tile, nullptr, peers_bulk, my_rank, d_res_tile, row0_global, D,
           post_w, post_eps, layer_scalar, do_next_rot, next_w, next_eps, add_unit_offset,
           xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64, d_tap_bf16_opt, tap_slot, num_taps);
     }
   } else {
-    if (peer_fp16) {
-      k_tpn_bulk_add_fused_norm_rot128<true, 1><<<static_cast<unsigned>(n_rows), 256, smem_bytes, stream>>>(
+    if (peer_i8_g128) {
+      k_tpn_bulk_add_fused_norm_rot128<true, 1, true><<<static_cast<unsigned>(n_rows), 256, smem_bytes, stream>>>(
+          d_local_tile, d_local_scales, peers_bulk, my_rank, d_res_tile, row0_global, D,
+          post_w, post_eps, layer_scalar, do_next_rot, next_w, next_eps, add_unit_offset,
+          xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64, d_tap_bf16_opt, tap_slot, num_taps);
+    } else if (peer_fp16) {
+      k_tpn_bulk_add_fused_norm_rot128<true, 1, false><<<static_cast<unsigned>(n_rows), 256, smem_bytes, stream>>>(
           d_local_tile, d_local_scales, peers_bulk, my_rank, d_res_tile, row0_global, D,
           post_w, post_eps, layer_scalar, do_next_rot, next_w, next_eps, add_unit_offset,
           xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64, d_tap_bf16_opt, tap_slot, num_taps);
     } else {
-      k_tpn_bulk_add_fused_norm_rot128<false, 1><<<static_cast<unsigned>(n_rows), 256, smem_bytes, stream>>>(
+      k_tpn_bulk_add_fused_norm_rot128<false, 1, false><<<static_cast<unsigned>(n_rows), 256, smem_bytes, stream>>>(
           d_local_tile, nullptr, peers_bulk, my_rank, d_res_tile, row0_global, D,
           post_w, post_eps, layer_scalar, do_next_rot, next_w, next_eps, add_unit_offset,
           xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64, d_tap_bf16_opt, tap_slot, num_taps);

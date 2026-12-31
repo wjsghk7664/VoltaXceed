@@ -427,6 +427,14 @@ struct HttpServer::Impl {
           bool timed_out = false;
           if (q->pop(ev, 200, timed_out)) {
             if (ev == "[DONE]") {
+              const std::string l = conv(ev);
+              if (!l.empty()) {
+                const std::string line = l + "\n";
+                if (!sink.write(line.data(), line.size())) {
+                  q->client_gone();
+                  return false;
+                }
+              }
               sink.done();
               return true;
             }
@@ -441,6 +449,14 @@ struct HttpServer::Impl {
             return true;
           }
           if (!timed_out) {
+            const std::string l = conv("[DONE]");
+            if (!l.empty()) {
+              const std::string line = l + "\n";
+              if (!sink.write(line.data(), line.size())) {
+                q->client_gone();
+                return false;
+              }
+            }
             sink.done();
             return true;
           }

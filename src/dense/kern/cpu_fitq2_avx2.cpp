@@ -1096,8 +1096,6 @@ void inv_rot_out_cpu(const float* y_tilde, const uint32_t* out_signs,
   }
 #if VX_FQ2_X86
   const bool use_avx2 = (select_cpu_isa() == CpuIsa::Avx2) && (rot_out >= 8);
-#else
-  const bool use_avx2 = false;
 #endif
   if (y_tilde == y_out && !add_to_y) {
     for (int m = 0; m < M; ++m) {

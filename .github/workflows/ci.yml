@@ -26,7 +26,7 @@ jobs:
       - name: Install build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ninja-build
+          sudo apt-get install -y --no-install-recommends ninja-build python3-pytest python3-numpy
 
       - name: Configure (Host-Only, WERROR)
         run: |
@@ -46,6 +46,9 @@ jobs:
 
       - name: Run full CTest suite
         run: ctest --test-dir build-host --output-on-failure
+
+      - name: Run CPU Mock E2E real-world wire & resilience suite (Lane A)
+        run: VX_BIN="$(pwd)/build-host/vx" bash tests/e2e_realworld/run_ci_mock.sh
 
       - name: Run deterministic policy simulator (vx sim)
         run: ./build-host/vx sim

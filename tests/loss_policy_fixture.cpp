@@ -79,8 +79,23 @@ int main() {
   {
     const auto it_r6 = std::find_if(reg.entries().begin(), reg.entries().end(),
                                     [](const kern::Entry& e) { return e.op == "s3_tail_depth_r6"; });
-    check(it_r6 != reg.entries().end(), "S3 registry contains verified 16 GB s3_tail_depth_r6");
-    check(it_r6->lossy == kern::Lossy::DefaultOn, "s3_tail_depth_r6 is verified DefaultOn");
+    check(it_r6 != reg.entries().end(), "S3 registry contains s3_tail_depth_r6");
+    check(it_r6->lossy == kern::Lossy::OptIn, "s3_tail_depth_r6 is OptIn to preserve draft-vs-root parity");
+    const auto it_ts = std::find_if(reg.entries().begin(), reg.entries().end(),
+                                    [](const kern::Entry& e) { return e.op == "s3_tail_skip"; });
+    check(it_ts != reg.entries().end(), "S3 registry contains s3_tail_skip");
+    check(it_ts->lossy == kern::Lossy::OptIn, "s3_tail_skip is OptIn so default mode drops 0 routed experts");
+    // Plain Default keeps s3_tail_skip off; S5 tier-window-tail / tail-skip-aggr auto-bundles tail-skip-r7 unless disabled.
+    kern::Selection s_def;
+    kern::apply_mode_preset(s_def, kern::parse_mode_preset("default"));
+    check(!it_ts->allowed(s_def, 4), "plain default keeps s3_tail_skip off");
+    kern::Selection s_wt;
+    s_wt.opt_in.push_back("tier-window-tail");
+    kern::apply_mode_preset(s_wt, kern::parse_mode_preset("default"));
+    check(it_ts->allowed(s_wt, 4), "tier-window-tail opt-in automatically satisfies s3_tail_skip prerequisite");
+    kern::Selection s_wt_dis = s_wt;
+    s_wt_dis.disable.push_back("tail-skip-r7");
+    check(!it_ts->allowed(s_wt_dis, 4), "explicit --disable tail-skip-r7 overrides tier-window-tail prerequisite");
   }
   for (const char* op : {"s3_tail_depth","s3_union_cap","s3_mass_k"}) {
     const auto it = std::find_if(reg.entries().begin(), reg.entries().end(),

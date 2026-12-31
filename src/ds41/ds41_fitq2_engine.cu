@@ -611,6 +611,8 @@ struct Ds41Fitq2Engine::Impl {
       L.moe_meta.a8_block_size = f2->a8_block_size().value_or(0);
       L.moe_meta.shared_gu_rot_in = true;
       L.moe_meta.gu_rot_in = -1;
+      L.moe_meta.all_down_rot_in_1_or_128 = true;
+      L.moe_meta.max_down_rot_in = 1;
       const std::string ep = "layers." + std::to_string(l) + ".ffn.experts.";
       for (int e = 0; e < Config::kNumRoutedExperts; ++e) {
         const std::string eb = ep + std::to_string(e) + ".";
@@ -711,6 +713,8 @@ struct Ds41Fitq2Engine::Impl {
         }
         if (gmd.rot_out > 1) L.moe_meta.any_gu_rot_out = true;
         if (dmd.rot_out > 1) L.moe_meta.any_down_rot_out = true;
+        if (dmd.rot_in > 1 && dmd.rot_in != 128) L.moe_meta.all_down_rot_in_1_or_128 = false;
+        L.moe_meta.max_down_rot_in = std::max(L.moe_meta.max_down_rot_in, dmd.rot_in);
 
         used_exp_bytes += need;
         ++vram_experts;
@@ -747,8 +751,41 @@ struct Ds41Fitq2Engine::Impl {
     if (stream) cudaStreamDestroy(stream);
   }
 
+  static bool can_share_a8(const Fitq2MatDesc& a, const Fitq2MatDesc& b, bool use_a8) {
+    return use_a8 &&
+           a.kind != StorageKind::Exact && b.kind != StorageKind::Exact &&
+           a.rot_in > 1 && a.rot_in == b.rot_in &&
+           a.d_sig_in == b.d_sig_in &&
+           a.a8_block_size == b.a8_block_size &&
+           a.K == b.K;
+  }
+
+  void run_linear_pair_shared_a8(const Fitq2MatDesc& m0, float* y0, const char* tag0,
+                                 const Fitq2MatDesc& m1, float* y1, const char* tag1,
+                                 const float* d_x, int M, bool use_a8) {
+    if (can_share_a8(m0, m1, use_a8)) {
+      const int b_a8 = static_cast<int>(effective_a8_block_size(m0.K, m0.a8_block_size));
+      const int max_dim = std::max(m0.K, std::max(m0.N, m1.N));
+      check_cuda(scratch.ensure_linear(M, max_dim, b_a8), "ds41_shared_a8.ensure");
+      check_cuda(launch_fitq2_rot_quant_a8_f32(
+                     d_x, M, m0.K, m0.d_sig_in, m0.rot_in, b_a8,
+                     scratch.d_a8, scratch.d_scale, scratch.d_sum_a, scratch.d_rot_tmp, stream),
+                 "ds41_shared_a8.quant");
+      check_cuda(launch_fitq2_linear_prequant_a8(
+                     m0, scratch.d_a8, scratch.d_scale, scratch.d_sum_a, M, b_a8, y0, scratch, false, stream),
+                 tag0);
+      check_cuda(launch_fitq2_linear_prequant_a8(
+                     m1, scratch.d_a8, scratch.d_scale, scratch.d_sum_a, M, b_a8, y1, scratch, false, stream),
+                 tag1);
+      return;
+    }
+    check_cuda(launch_fitq2_linear_f32(m0, d_x, M, y0, scratch, use_a8, false, false, stream), tag0);
+    check_cuda(launch_fitq2_linear_f32(m1, d_x, M, y1, scratch, use_a8, false, false, stream), tag1);
+  }
+
   void step_one_token(int slot_id, Slot& sl, int32_t tok, bool want_logits,
                       std::vector<float>* logits_out, int32_t* argmax_out) {
+    check_cuda(cudaSetDevice(cfg.device), "ds41_fitq2.set_device");
     if (sl.pos >= cfg.max_context) fail("ds41_fitq2: slot exceeded max_context {}", cfg.max_context);
     const bool use_a8 = !cfg.exact_mode;
 
@@ -795,13 +832,13 @@ struct Ds41Fitq2Engine::Impl {
           d_h_streams, d_hc_mix, L.d_hc_attn_base, L.d_hc_attn_scale, d_x_in, d_hc_post, d_hc_comb, Config::kDim);
       k_ds41f2_rms_norm<<<1, 256, 0, stream>>>(d_x_in, L.d_attn_norm, d_x_norm, Config::kDim, Config::kRmsNormEps);
 
-      check_cuda(launch_fitq2_linear_f32(L.wq_a, d_x_norm, 1, d_qr, scratch, use_a8, false, false, stream), "mla.wq_a");
+      // Share single rot_in + A8 quantization across wq_a and wkv when input rotation signatures match.
+      run_linear_pair_shared_a8(L.wq_a, d_qr, "mla.wq_a", L.wkv, d_kv, "mla.wkv", d_x_norm, 1, use_a8);
       k_ds41f2_rms_norm<<<1, 256, 0, stream>>>(d_qr, L.d_q_norm, d_qr, Config::kQLoraRank, Config::kRmsNormEps);
       check_cuda(launch_fitq2_linear_f32(L.wq_b, d_qr, 1, d_q, scratch, use_a8, false, false, stream), "mla.wq_b");
       k_ds41f2_rope_tail<<<Config::kNumHeads, 64, 0, stream>>>(
           d_q, d_inv_freq, Config::kNumHeads, Config::kHeadDim, Config::kRopeHeadDim, sl.pos, 0);
 
-      check_cuda(launch_fitq2_linear_f32(L.wkv, d_x_norm, 1, d_kv, scratch, use_a8, false, false, stream), "mla.wkv");
       float* kv_slot = sl.d_kv_cache[static_cast<size_t>(l)] + static_cast<size_t>(sl.pos) * Config::kHeadDim;
       k_ds41f2_rms_norm<<<1, 256, 0, stream>>>(d_kv, L.d_kv_norm, kv_slot, Config::kHeadDim, Config::kRmsNormEps);
       k_ds41f2_rope_tail<<<1, 64, 0, stream>>>(kv_slot, d_inv_freq, 1, Config::kHeadDim, Config::kRopeHeadDim, sl.pos, 0);
@@ -849,9 +886,8 @@ struct Ds41Fitq2Engine::Impl {
           d_router_logits, L.d_router_bias, Config::kNumRoutedExperts, Config::kNumExpertsPerTok,
           Config::kRoutedScalingFactor, d_topk_ids, d_topk_weights);
 
-      // Shared expert (clamped SwiGLU limit=10.0)
-      check_cuda(launch_fitq2_linear_f32(L.sh_w1, d_x_norm, 1, d_sh_g, scratch, use_a8, false, false, stream), "sh.w1");
-      check_cuda(launch_fitq2_linear_f32(L.sh_w3, d_x_norm, 1, d_sh_u, scratch, use_a8, false, false, stream), "sh.w3");
+      // Shared expert (clamped SwiGLU limit=10.0; reuses single rot_in + A8 quantization across sh_w1 & sh_w3)
+      run_linear_pair_shared_a8(L.sh_w1, d_sh_g, "sh.w1", L.sh_w3, d_sh_u, "sh.w3", d_x_norm, 1, use_a8);
       k_ds41f2_clamped_swiglu<<<(Config::kMoeInterDim + 255) / 256, 256, 0, stream>>>(
           d_sh_g, d_sh_u, d_sh_mid, Config::kMoeInterDim, Config::kSwigluLimit);
       check_cuda(launch_fitq2_linear_f32(L.sh_w2, d_sh_mid, 1, d_sh_out, scratch, use_a8, false, false, stream), "sh.w2");
@@ -956,6 +992,7 @@ int Ds41Fitq2Engine::position(int slot) const {
 void Ds41Fitq2Engine::forward_tokens(int slot, const std::vector<int32_t>& tokens,
                                      bool want_last_logits, std::vector<float>* logits_out,
                                      int32_t* argmax_out) {
+  check_cuda(cudaSetDevice(impl_->cfg.device), "ds41_fitq2.set_device");
   if (slot < 0 || slot >= static_cast<int>(impl_->slots.size()) || !impl_->slots[static_cast<size_t>(slot)].in_use) {
     fail("ds41_fitq2: invalid slot {}", slot);
   }

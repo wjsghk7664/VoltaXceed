@@ -82,7 +82,7 @@ template <int TIER_IDX>
 __global__ void __launch_bounds__(256, 4) k_unpack_vxq2_strip_ada_fp8_sm89(
     const uint8_t* __restrict__ W_qp, int N_total, int r_start, int n_strip, int K,
     uint8_t* __restrict__ w_codes_out, float* __restrict__ w_scales_out) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890)
   constexpr int PB = 32 * xq::trellis_tier_spec(TIER_IDX).qtr_bytes;
   const int nb = K >> 7;
   const int m_tiles_total = N_total >> 3;
@@ -153,7 +153,7 @@ template <int TIER_IDX>
 __global__ void __launch_bounds__(256, 4) k_unpack_atxq_strip_ada_fp8_sm89(
     const uint8_t* __restrict__ W_aligned, int N_total, int r_start, int n_strip, int K,
     uint8_t* __restrict__ w_codes_out, float* __restrict__ w_scales_out) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890)
   constexpr int PB = 32 * xq::trellis_tier_spec(TIER_IDX).qtr_bytes;
   __shared__ uint32_t sm_out[8][8][32];  // 8 warps x 8 rows x 128 B = 8.0 KiB
   const int tid = static_cast<int>(threadIdx.x);
@@ -234,7 +234,7 @@ __global__ void __launch_bounds__(256, 4) k_unpack_txq_strip_ada_fp8_sm89(
     const float* __restrict__ row_scales,
     int r_start, int n_strip, int K,
     uint8_t* __restrict__ w_codes_out, float* __restrict__ w_scales_out) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890)
   constexpr int N_WORDS = 4 * KS;
   constexpr int BLK_WORDS = 8 * N_WORDS;
   constexpr int BLK_U4 = 8 * KS;

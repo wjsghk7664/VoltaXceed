@@ -69,6 +69,38 @@ inline int compute_paged_decode_new_blocks(int cur_len, int step_adv, int kv_blo
   return std::max(0, next_blks - cur_blks);
 }
 
+// Pure host-testable Paged KV admission-control policy (`admit_pending_jobs`).
+// Keeps excess long-context requests safely queued instead of over-admitting slots past physical
+// Paged KV capacity and triggering mid-flight HTTP 503 KV preemptions.
+inline int paged_kv_unallocated_blocks(int target_len,
+                                       int allocated_blocks,
+                                       int kv_block_size = 16) noexcept {
+  if (target_len <= 0 || kv_block_size <= 0) return 0;
+  const int need_blks = (target_len + kv_block_size - 1) / kv_block_size;
+  return std::max(0, need_blks - std::max(0, allocated_blocks));
+}
+
+inline int paged_kv_decode_reserve_blocks(int rem_gen_tokens,
+                                          int pool_total_blocks,
+                                          int kv_block_size = 16) noexcept {
+  if (rem_gen_tokens <= 0 || kv_block_size <= 0) return 0;
+  const int rem_blks = (rem_gen_tokens + kv_block_size - 1) / kv_block_size;
+  const int cap_blks = (pool_total_blocks >= 4096) ? 192 : 32;
+  return std::min(rem_blks, cap_blks);
+}
+
+inline bool paged_kv_admission_allows(int active_slots,
+                                      int avail_blocks,
+                                      int active_pending_blocks,
+                                      int cand_prompt_blocks,
+                                      int cand_decode_reserve_blocks) noexcept {
+  if (active_slots <= 0) return true;  // Never starve the head request when the GPU is idle.
+  const int64_t needed = static_cast<int64_t>(std::max(0, active_pending_blocks)) +
+                         static_cast<int64_t>(std::max(1, cand_prompt_blocks)) +
+                         static_cast<int64_t>(std::max(0, cand_decode_reserve_blocks));
+  return needed <= static_cast<int64_t>(avail_blocks);
+}
+
 }  // namespace axd::spec
 
 #if defined(AXD_HAVE_CUDA)
@@ -220,7 +252,7 @@ class ContinuousBatchScheduler {
   ContinuousBatchScheduler(engine::HybridDenseEngine& target,
                            engine::HybridDenseEngine* companion_drafter,
                            DFlashDrafter* dflash_drafter,
-                           int prefill_chunk_size = engine::kPrefillChunkSize,
+                           int prefill_chunk_size = 0,
                            size_t max_pending_jobs = 0,
                            int auto_verify_rows = 0);
   ~ContinuousBatchScheduler();
@@ -314,6 +346,8 @@ class ContinuousBatchScheduler {
   void publish_snapshots();
 
   bool is_stop_token(const BatchRequest& req, int32_t tok) const;
+  bool slot_has_stop_tokens(const BatchRequest& req) const;
+  bool slot_needs_min_tokens_mask(const ActiveSlot& slot, int pending_extra_toks = 0) const;
   bool req_has_logit_modifiers(const SpecConfig& cfg) const;
   int32_t sample_from_gpu_row(int row, ActiveSlot& slot, TokenLogprobInfo* lp_out);
   int32_t sample_from_host_logits(float* logits, ActiveSlot& slot,
@@ -325,7 +359,7 @@ class ContinuousBatchScheduler {
   DFlashDrafter* dflash_drafter_ = nullptr;
   int prefill_chunk_size_ = engine::kPrefillChunkSize;
   int max_slots_ = 1;
-  size_t max_pending_jobs_ = 64;
+  size_t max_pending_jobs_ = 1024;
   bool use_dflash_batched_ = false;
   dflash2::AdaptiveDraftKController adaptive_k_{};
   bool mixed_k_cohorts_enabled_ = true;
@@ -333,11 +367,19 @@ class ContinuousBatchScheduler {
   std::vector<int> vram_graph_buckets_;
 
   // Worker-owned per-slot state & persistent prefix history
+  struct MmSpanSig {
+    int token_offset = 0;
+    int num_tokens = 0;
+    uint64_t content_hash = 0;
+    bool operator==(const MmSpanSig&) const = default;
+  };
   std::vector<ActiveSlot> slots_;
   std::vector<std::vector<int32_t>> slot_last_tokens_;
   std::vector<bool> slot_last_had_mm_;
+  std::vector<std::vector<MmSpanSig>> slot_last_mm_sigs_;
   int active_tap_slot_ = 0;
   int prefill_rr_cursor_ = 0;
+  int decode_rr_cursor_ = 0;
   bool dflash_ingest_pending_ = false;
   bool last_decode_was_multi_slot_ = false;
   bool c1_ewma_init_ = false;

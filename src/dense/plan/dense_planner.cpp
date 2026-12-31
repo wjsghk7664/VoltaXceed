@@ -18,6 +18,9 @@
 
 #include "core/error.h"
 #include "core/version.h"
+#if defined(AXD_HAVE_CUDA)
+#include <cuda_runtime.h>
+#endif
 
 namespace axd::plan {
 
@@ -116,6 +119,22 @@ void record_probed_sm_count(int device, const std::string& gpu_name,
   vec.push_back({device, gpu_name, cc_major, cc_minor, vram_total_bytes, sm_count});
 }
 
+int resolve_live_gpu_sm_count(int dev_idx, int probed_sm) {
+  if (probed_sm > 0) return probed_sm;
+#if defined(AXD_HAVE_CUDA)
+  if (dev_idx >= 0) {
+    int sm = 0;
+    if (cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev_idx) == cudaSuccess && sm > 0) {
+      return sm;
+    }
+    (void)cudaGetLastError();
+  }
+#else
+  (void)dev_idx;
+#endif
+  return 0;
+}
+
 int lookup_probed_sm_count(int device, const std::string& gpu_name,
                            int cc_major, int cc_minor, uint64_t vram_total_bytes) {
   std::lock_guard<std::mutex> lk(probed_sm_mutex());
@@ -133,9 +152,22 @@ int lookup_probed_sm_count(int device, const std::string& gpu_name,
     }
   }
   for (const auto& e : vec) {
+    if (e.cc_major == cc_major && e.cc_minor == cc_minor &&
+        !gpu_name.empty() && e.gpu_name == gpu_name) {
+      return e.sm_count;
+    }
+  }
+  for (const auto& e : vec) {
     if (e.device == device && e.cc_major == cc_major && e.cc_minor == cc_minor &&
         e.vram_total_bytes == vram_total_bytes) {
       return e.sm_count;
+    }
+  }
+  if (device >= 0) {
+    for (const auto& e : vec) {
+      if (e.device == device && e.cc_major == cc_major && e.cc_minor == cc_minor) {
+        return e.sm_count;
+      }
     }
   }
   return 0;
@@ -236,6 +268,17 @@ HardwareEnvelope envelope_from_probe(const vx::probe::Result& pr, int gpu_idx) {
   // `vpmaddubsw` INT8 AVX2 read rate is ~66% of unloaded raw DRAM stream BW (~35 GB/s on 2970WX {0,2}).
   env.cpu_avx2_bw_gbs = std::max(18.0, (raw_ram_bw > 5.0 ? raw_ram_bw : 50.0) * 0.66);
 
+  for (const auto& pg : pr.gpus) {
+    const int pg_sm = resolve_live_gpu_sm_count(pg.index, pg.sm_count);
+    if (pg_sm > 0) {
+      const std::string pg_fmt = std::format("{} (sm_{}{})", pg.name, pg.cc_major, pg.cc_minor);
+      record_probed_sm_count(pg.index, pg_fmt, pg.cc_major, pg.cc_minor, pg.vram_total, pg_sm);
+      if (!pg.name.empty()) {
+        record_probed_sm_count(pg.index, pg.name, pg.cc_major, pg.cc_minor, pg.vram_total, pg_sm);
+      }
+    }
+  }
+
   const vx::probe::GpuInfo* found_gpu = nullptr;
   for (const auto& g : pr.gpus) {
     if (g.index == gpu_idx) { found_gpu = &g; break; }
@@ -257,8 +300,9 @@ HardwareEnvelope envelope_from_probe(const vx::probe::Result& pr, int gpu_idx) {
     env.is_unified = g.integrated || (g.cc_major == 12 && g.cc_minor == 1);
     env.vram_total_bytes = g.vram_total;
     env.vram_free_bytes = g.vram_free > 0 ? g.vram_free : static_cast<uint64_t>(g.vram_total * 0.94);
+    const int resolved_sm = resolve_live_gpu_sm_count(resolved_gpu_idx, g.sm_count);
     record_probed_sm_count(resolved_gpu_idx, env.gpu_name, env.cc_major, env.cc_minor,
-                           env.vram_total_bytes, g.sm_count);
+                           env.vram_total_bytes, resolved_sm);
     const uint64_t nvml_free = query_nvml_physical_free_vram(g.pci_bus_id, g.index);
     if (nvml_free > 0 && nvml_free < env.vram_free_bytes) {
       env.vram_free_bytes = nvml_free;
@@ -270,6 +314,8 @@ HardwareEnvelope envelope_from_probe(const vx::probe::Result& pr, int gpu_idx) {
         const uint64_t sim_bytes = static_cast<uint64_t>(sim_gb * 1024.0 * 1024.0 * 1024.0);
         if (sim_bytes < env.vram_total_bytes) env.vram_total_bytes = sim_bytes;
         if (sim_bytes < env.vram_free_bytes) env.vram_free_bytes = sim_bytes;
+        record_probed_sm_count(resolved_gpu_idx, env.gpu_name, env.cc_major, env.cc_minor,
+                               env.vram_total_bytes, resolved_sm);
       }
     }
     // Note: Do NOT subtract a second WDDM margin here — `build_split_plan` applies the single physical
@@ -287,10 +333,12 @@ HardwareEnvelope envelope_from_probe(const vx::probe::Result& pr, int gpu_idx) {
 
 HardwareEnvelope make_preset_card(std::string_view slug) {
   HardwareEnvelope e;
+  int preset_sm = 0;
   if (slug == "v100-16g" || slug == "v100") {
     e.gpu_name = "NVIDIA Tesla V100-SXM2-16GB (sm_70, HBM2 900 GB/s)";
     e.cc_major = 7;
     e.cc_minor = 0;
+    preset_sm = 80;
     e.is_wddm = false;
     e.vram_total_bytes = 16ull * 1024 * 1024 * 1024;
     e.vram_free_bytes = 15950ull * 1024 * 1024;
@@ -302,6 +350,7 @@ HardwareEnvelope make_preset_card(std::string_view slug) {
     e.gpu_name = "NVIDIA Tesla V100-PCIE-16GB (sm_70, HBM2 900 GB/s)";
     e.cc_major = 7;
     e.cc_minor = 0;
+    preset_sm = 80;
     e.is_wddm = false;
     e.vram_total_bytes = 16ull * 1024 * 1024 * 1024;
     e.vram_free_bytes = 15950ull * 1024 * 1024;
@@ -313,6 +362,7 @@ HardwareEnvelope make_preset_card(std::string_view slug) {
     e.gpu_name = "NVIDIA Tesla V100-SXM2-32GB (sm_70, HBM2 900 GB/s)";
     e.cc_major = 7;
     e.cc_minor = 0;
+    preset_sm = 80;
     e.is_wddm = false;
     e.vram_total_bytes = 32ull * 1024 * 1024 * 1024;
     e.vram_free_bytes = 31800ull * 1024 * 1024;
@@ -324,6 +374,7 @@ HardwareEnvelope make_preset_card(std::string_view slug) {
     e.gpu_name = "NVIDIA Tesla T4 16GB (sm_75, GDDR6 320 GB/s)";
     e.cc_major = 7;
     e.cc_minor = 5;
+    preset_sm = 40;
     e.is_wddm = false;
     e.vram_total_bytes = 16ull * 1024 * 1024 * 1024;
     e.vram_free_bytes = 15700ull * 1024 * 1024;
@@ -333,6 +384,7 @@ HardwareEnvelope make_preset_card(std::string_view slug) {
     e.cpu_workers = 12;
   } else if (slug == "rtx3060-12g") {
     e.gpu_name = "NVIDIA GeForce RTX 3060 12GB (sm_86, PCIe 3.0/4.0)";
+    preset_sm = 28;
     e.vram_total_bytes = 12ull * 1024 * 1024 * 1024;
     e.vram_free_bytes = 11500ull * 1024 * 1024;
     e.gddr_bw_gbs = 328.0;
@@ -342,6 +394,7 @@ HardwareEnvelope make_preset_card(std::string_view slug) {
     e.active_numa_nodes = {0, 2};
   } else if (slug == "rtx3070-8g" || slug == "rtx3060ti-8g") {
     e.gpu_name = "NVIDIA GeForce RTX 3070 8GB (sm_86, PCIe 4.0)";
+    preset_sm = 46;
     e.vram_total_bytes = 8ull * 1024 * 1024 * 1024;
     e.vram_free_bytes = 7550ull * 1024 * 1024;
     e.gddr_bw_gbs = 415.0;
@@ -350,6 +403,7 @@ HardwareEnvelope make_preset_card(std::string_view slug) {
     e.cpu_workers = 12;
   } else if (slug == "rtx3080-10g") {
     e.gpu_name = "NVIDIA GeForce RTX 3080 10GB (sm_86, GDDR6X)";
+    preset_sm = 68;
     e.vram_total_bytes = 10ull * 1024 * 1024 * 1024;
     e.vram_free_bytes = 9450ull * 1024 * 1024;
     e.gddr_bw_gbs = 690.0;
@@ -358,6 +412,7 @@ HardwareEnvelope make_preset_card(std::string_view slug) {
     e.cpu_workers = 12;
   } else if (slug == "rtx3090-24g") {
     e.gpu_name = "NVIDIA GeForce RTX 3090 24GB (sm_86, GDDR6X)";
+    preset_sm = 82;
     e.vram_total_bytes = 24ull * 1024 * 1024 * 1024;
     e.vram_free_bytes = 23000ull * 1024 * 1024;
     e.gddr_bw_gbs = 850.0;
@@ -368,6 +423,7 @@ HardwareEnvelope make_preset_card(std::string_view slug) {
     e.gpu_name = "NVIDIA A100-SXM4-80GB (sm_80, HBM2e)";
     e.cc_major = 8;
     e.cc_minor = 0;
+    preset_sm = 108;
     e.is_wddm = false;
     e.vram_total_bytes = 80ull * 1024 * 1024 * 1024;
     e.vram_free_bytes = 79200ull * 1024 * 1024;
@@ -379,6 +435,7 @@ HardwareEnvelope make_preset_card(std::string_view slug) {
     e.gpu_name = "NVIDIA GeForce RTX 4060 8GB (sm_89, GDDR6, 24MB L2)";
     e.cc_major = 8;
     e.cc_minor = 9;
+    preset_sm = 24;
     e.vram_total_bytes = 8ull * 1024 * 1024 * 1024;
     e.vram_free_bytes = 7550ull * 1024 * 1024;
     e.gddr_bw_gbs = 250.0;
@@ -389,6 +446,7 @@ HardwareEnvelope make_preset_card(std::string_view slug) {
     e.gpu_name = "NVIDIA GeForce RTX 4060 Ti 16GB (sm_89, GDDR6, 32MB L2)";
     e.cc_major = 8;
     e.cc_minor = 9;
+    preset_sm = 34;
     e.vram_total_bytes = 16ull * 1024 * 1024 * 1024;
     e.vram_free_bytes = 15200ull * 1024 * 1024;
     e.gddr_bw_gbs = 268.0;
@@ -399,6 +457,7 @@ HardwareEnvelope make_preset_card(std::string_view slug) {
     e.gpu_name = "NVIDIA GeForce RTX 4070 12GB (sm_89, GDDR6X, 36MB L2)";
     e.cc_major = 8;
     e.cc_minor = 9;
+    preset_sm = 46;
     e.vram_total_bytes = 12ull * 1024 * 1024 * 1024;
     e.vram_free_bytes = 11400ull * 1024 * 1024;
     e.gddr_bw_gbs = 465.0;
@@ -409,6 +468,7 @@ HardwareEnvelope make_preset_card(std::string_view slug) {
     e.gpu_name = "NVIDIA GeForce RTX 4070 Super 12GB (sm_89, GDDR6X, 48MB L2)";
     e.cc_major = 8;
     e.cc_minor = 9;
+    preset_sm = 56;
     e.vram_total_bytes = 12ull * 1024 * 1024 * 1024;
     e.vram_free_bytes = 11400ull * 1024 * 1024;
     e.gddr_bw_gbs = 470.0;
@@ -419,6 +479,7 @@ HardwareEnvelope make_preset_card(std::string_view slug) {
     e.gpu_name = "NVIDIA GeForce RTX 4070 Ti Super 16GB (sm_89, GDDR6X, 48MB L2)";
     e.cc_major = 8;
     e.cc_minor = 9;
+    preset_sm = 66;
     e.vram_total_bytes = 16ull * 1024 * 1024 * 1024;
     e.vram_free_bytes = 15200ull * 1024 * 1024;
     e.gddr_bw_gbs = 620.0;
@@ -429,6 +490,7 @@ HardwareEnvelope make_preset_card(std::string_view slug) {
     e.gpu_name = "NVIDIA GeForce RTX 4080 Super 16GB (sm_89, GDDR6X, 64MB L2)";
     e.cc_major = 8;
     e.cc_minor = 9;
+    preset_sm = 80;
     e.vram_total_bytes = 16ull * 1024 * 1024 * 1024;
     e.vram_free_bytes = 15200ull * 1024 * 1024;
     e.gddr_bw_gbs = 685.0;
@@ -439,6 +501,7 @@ HardwareEnvelope make_preset_card(std::string_view slug) {
     e.gpu_name = "NVIDIA GeForce RTX 4090 24GB (sm_89, GDDR6X, 72MB L2)";
     e.cc_major = 8;
     e.cc_minor = 9;
+    preset_sm = 128;
     e.vram_total_bytes = 24ull * 1024 * 1024 * 1024;
     e.vram_free_bytes = 23000ull * 1024 * 1024;
     e.gddr_bw_gbs = 960.0;
@@ -449,6 +512,7 @@ HardwareEnvelope make_preset_card(std::string_view slug) {
     e.gpu_name = "NVIDIA L40S 48GB (sm_89, GDDR6, 96MB L2)";
     e.cc_major = 8;
     e.cc_minor = 9;
+    preset_sm = 142;
     e.is_wddm = false;
     e.vram_total_bytes = 48ull * 1024 * 1024 * 1024;
     e.vram_free_bytes = 47200ull * 1024 * 1024;
@@ -460,6 +524,7 @@ HardwareEnvelope make_preset_card(std::string_view slug) {
     e.gpu_name = "NVIDIA RTX 6000 Ada 48GB (sm_89, GDDR6 ECC, 96MB L2)";
     e.cc_major = 8;
     e.cc_minor = 9;
+    preset_sm = 142;
     e.is_wddm = false;
     e.vram_total_bytes = 48ull * 1024 * 1024 * 1024;
     e.vram_free_bytes = 47200ull * 1024 * 1024;
@@ -471,6 +536,7 @@ HardwareEnvelope make_preset_card(std::string_view slug) {
     e.gpu_name = "NVIDIA GeForce RTX 5070 12GB (sm_120a, GDDR7)";
     e.cc_major = 12;
     e.cc_minor = 0;
+    preset_sm = 48;
     e.vram_total_bytes = 12ull * 1024 * 1024 * 1024;
     e.vram_free_bytes = 11400ull * 1024 * 1024;
     e.gddr_bw_gbs = 672.0;
@@ -481,6 +547,7 @@ HardwareEnvelope make_preset_card(std::string_view slug) {
     e.gpu_name = "NVIDIA GeForce RTX 5080 16GB (sm_120a, GDDR7)";
     e.cc_major = 12;
     e.cc_minor = 0;
+    preset_sm = 84;
     e.vram_total_bytes = 16ull * 1024 * 1024 * 1024;
     e.vram_free_bytes = 15200ull * 1024 * 1024;
     e.gddr_bw_gbs = 960.0;
@@ -491,6 +558,7 @@ HardwareEnvelope make_preset_card(std::string_view slug) {
     e.gpu_name = "NVIDIA GeForce RTX 5090 32GB (sm_120a, GDDR7)";
     e.cc_major = 12;
     e.cc_minor = 0;
+    preset_sm = 170;
     e.vram_total_bytes = 32ull * 1024 * 1024 * 1024;
     e.vram_free_bytes = 31000ull * 1024 * 1024;
     e.gddr_bw_gbs = 1792.0;
@@ -499,6 +567,9 @@ HardwareEnvelope make_preset_card(std::string_view slug) {
     e.cpu_workers = 16;
   } else {
     vx::fail("make_preset_card: unknown card '{}' (expected v100-16g, v100-32g, t4-16g, rtx3060-12g, rtx3070-8g, rtx3080-10g, rtx3090-24g, a100-80g, rtx4090-24g, rtx5070-12g, rtx5080-16g, rtx5090-32g)", slug);
+  }
+  if (preset_sm > 0) {
+    record_probed_sm_count(-1, e.gpu_name, e.cc_major, e.cc_minor, e.vram_total_bytes, preset_sm);
   }
   return e;
 }
@@ -572,7 +643,7 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
     vx::fail("dense_planner: TP={} requires compatible n_head / n_head_kv across all layers", req_tp_world);
   }
   const int ctx = std::max(64, opts.max_context);
-  const int slots = std::clamp(opts.max_slots, 1, 32);
+  const int slots = std::clamp(opts.max_slots, 1, 128);
   const int spec_pad = std::max(32, opts.spec_window_m) + 8;  // matches kMaxSpecWindow (32) + 8
   const double elem_bytes =
       (opts.kv_xq_bits == 2) ? (86.0 / 256.0)
@@ -629,6 +700,15 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   if (opts.kv_xq_bits != 0 && active_tp > 1) {
     validate_xq_kv_options(m, opts, /*is_tp=*/true, "dense_planner");
   }
+  // GGUF TP=2/4 (`tp2_engine.cu`) supports FP16 and INT8 KV only (FP4/Q4 KV is supported on single-GPU,
+  // Pipeline Parallelism `--pp`, and FITQ TP=2). Reject explicit FP4/Q4 requests fail-closed so the
+  // planner, `--ctx auto`, paged KV pool sizing, and `tp2_engine.cu` runtime allocation never disagree.
+  if (!m.is_fitq_container() && active_tp > 1 && (p.opts.kv_fp4 || p.opts.kv_q4_fwht)) {
+    vx::fail("dense_planner: --kv-fp4/--kv-q4 is not supported on GGUF TP={} "
+             "(supported on single-GPU, --pp, and FITQ TP=2); use --kv-q8 or --kv-f16 instead",
+             active_tp);
+  }
+  const double eff_elem_bytes = elem_bytes;
   if (active_tp > 1) {
     if (opts.tp_link_mode == TpLinkMode::Host) {
       p.tp_nvlink = false;
@@ -659,10 +739,11 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   // 2. Exact per-layer KV Cache sizing matching HybridDenseEngine / Fitq1EngineBackend / Tp2Engine allocations.
   uint64_t kv_opt = 0;
   uint64_t kv_naive = 0;
+  const bool gguf_tp = (!m.is_fitq_container() && active_tp > 1);
   if (slots > 1 && eff_pool_tokens > 0) {
     const int pool_toks = std::max(ctx, eff_pool_tokens);
     p.paged_kv_global_blocks = (pool_toks + 15) / 16;
-    p.paged_kv_swa_blocks = (pool_toks + 15) / 16;
+    p.paged_kv_swa_blocks = gguf_tp ? 0 : ((pool_toks + 15) / 16);
     p.kv_pool_tokens = pool_toks;
   } else {
     p.kv_pool_tokens = ctx * slots;
@@ -673,7 +754,14 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
     kv_naive += static_cast<uint64_t>(ctx) * 2ull * ls.kv_dim() * 2ull * static_cast<uint64_t>(slots);
 
     uint64_t layer_tok_rows = 0;
-    if (slots > 1 && eff_pool_tokens > 0) {
+    // GGUF TP (`tp2_engine.cu`) uses the dynamic paged pool for global layers only; sliding-window layers
+    // allocate per-slot ring buffers matching `compute_swa_kv_alloc_tokens(sliding_window, ctx, 512, spec)`.
+    if (gguf_tp && ls.is_sliding) {
+      const int eff_win = std::min(std::max(1, ls.sliding_window), ctx);
+      const int eff_chunk = std::min(512, ctx);
+      const int swa_rows_per_slot = std::max(1, eff_win + eff_chunk) + spec_pad;
+      layer_tok_rows = static_cast<uint64_t>(swa_rows_per_slot) * static_cast<uint64_t>(slots);
+    } else if (slots > 1 && eff_pool_tokens > 0) {
       const int pool_blks = ls.is_sliding ? p.paged_kv_swa_blocks : p.paged_kv_global_blocks;
       layer_tok_rows = static_cast<uint64_t>(pool_blks) * 16ull + static_cast<uint64_t>(slots) * static_cast<uint64_t>(spec_pad);
     } else {
@@ -684,7 +772,7 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
     }
     const bool tp_kv_sharded = (active_tp > 1) && (ls.n_head_kv >= active_tp) && ((ls.n_head_kv % active_tp) == 0);
     const int eff_kv_dim = tp_kv_sharded ? (ls.kv_dim() / active_tp) : ls.kv_dim();
-    const uint64_t lkv = static_cast<uint64_t>(std::ceil(static_cast<double>(layer_tok_rows) * 2.0 * eff_kv_dim * elem_bytes));
+    const uint64_t lkv = static_cast<uint64_t>(std::ceil(static_cast<double>(layer_tok_rows) * 2.0 * eff_kv_dim * eff_elem_bytes));
     layer_kv_bytes[static_cast<size_t>(l)] = lkv;
     kv_opt += lkv;
   }
@@ -710,7 +798,9 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   rank_routes.reserve(ng);
 
   if (!multi_gpu) {
-    devs[0].device = opts.devices.empty() ? 0 : opts.devices[0];
+    devs[0].device = opts.devices.empty()
+                         ? (!opts.device_hints.empty() ? opts.device_hints[0].device : 0)
+                         : opts.devices[0];
     devs[0].name = hw.gpu_name;
     devs[0].cc_major = hw.cc_major;
     devs[0].cc_minor = hw.cc_minor;
@@ -766,6 +856,10 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
           const double v_ratio = static_cast<double>(dh.vram_free_bytes) / static_cast<double>(max_listed_vram);
           dh.gddr_bw_gbs = std::max(64.0, std::max(10.0, hw.gddr_bw_gbs) * std::pow(v_ratio, 0.65));
         }
+      }
+      if (dh.sm_count <= 0) {
+        dh.sm_count = lookup_probed_sm_count(
+            dh.device, dh.name, dh.cc_major, dh.cc_minor, dh.vram_total_bytes);
       }
       const uint64_t mg = (dh.is_wddm || opts.vram_margin_explicit) ? opts.wddm_margin_bytes : (256ull * 1024 * 1024);
       const uint64_t ct = (dh.vram_total_bytes > mg) ? (dh.vram_total_bytes - mg) : 0;
@@ -1530,7 +1624,7 @@ std::string format_split_plan(const model::DenseModelSpec& m, const SplitPlan& p
       : (p.opts.kv_xq_bits == 3) ? "XQ-KV3"
       : (p.opts.kv_xq_bits == 4) ? "XQ-KV4"
       : (p.opts.kv_fp4 ? "FP4" : (p.opts.kv_fp8_or_q8 ? "INT8" : "FP16"));
-  const int disp_slots = std::clamp(p.opts.max_slots, 1, 32);
+  const int disp_slots = std::clamp(p.opts.max_slots, 1, 128);
   if (p.paged_kv_global_blocks > 0) {
     out += std::format("   - {} Paged KV ({}x, pool={} tok) : {:6.1f} MiB  [Saved {:.2f} GiB vs naive {:.2f} GiB FP16 KV!]\n",
                        kv_lbl, disp_slots, p.paged_kv_global_blocks * 16, mib(p.kv_cache_vram_bytes),
@@ -1607,6 +1701,19 @@ AutoContextRecommendation recommend_auto_context_length(
     const std::function<bool(int)>& extra_fit_check,
     const std::function<void(int, PlanOptions&)>& customize_opts) {
   validate_xq_kv_options(model, base_opts, /*is_tp=*/false, "dense_planner");
+  {
+    const int req_tp = (base_opts.tp_world == 2 || base_opts.tp_world == 4)
+                           ? base_opts.tp_world
+                           : ((base_opts.parallel_pref == ParallelPref::TensorParallel &&
+                               (base_opts.devices.size() == 2 || base_opts.devices.size() == 4))
+                                  ? static_cast<int>(base_opts.devices.size())
+                                  : 1);
+    if (!model.is_fitq_container() && req_tp > 1 && (base_opts.kv_fp4 || base_opts.kv_q4_fwht)) {
+      vx::fail("dense_planner: --kv-fp4/--kv-q4 is not supported on GGUF TP={} "
+               "(supported on single-GPU, --pp, and FITQ TP=2); use --kv-q8 or --kv-f16 instead",
+               req_tp);
+    }
+  }
   AutoContextRecommendation rec;
   const int model_cap = (model.ctx_train > 0) ? model.ctx_train : 131072;
   rec.max_model_context = model_cap;
@@ -2155,7 +2262,7 @@ ServingTopologyPlan build_serving_topology_plan(const model::DenseModelSpec& mod
 
   // 1) Resolve `max_slots` (preserving baseline `ffn_vram_ratio`):
   if (requested_max_slots > 0) {
-    tp_plan.max_slots = std::clamp(requested_max_slots, 1, 32);
+    tp_plan.max_slots = std::clamp(requested_max_slots, 1, 128);
   } else {
     const std::vector<int> cands = base_opts.kv_q4_fwht ? std::vector<int>{32, 16, 8, 4, 2, 1}
                                                         : std::vector<int>{16, 8, 4, 2, 1};

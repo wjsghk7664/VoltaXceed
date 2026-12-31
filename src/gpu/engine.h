@@ -19,6 +19,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -73,6 +74,7 @@ struct Config {
   // PLE rows by direct I/O (no page cache) through a row cache of this size; false = from the mapped file
   bool ple_direct = true;
   int ple_direct_mode = -1;      // -1 = auto by available host RAM, 0 = force mapped file, 1 = force direct I/O
+  std::optional<bool> ple_lock;  // opt-in mlock() of mapped PLE table pages in RAM (--ple-lock overrides VX_PLE_LOCK)
   bool ple_cache_explicit = false;
   double ple_cache_gb = 0.5;
   int ple_io_threads = 16;  // legacy option name; PleTier uses this as SSD queue depth (minimum 16)

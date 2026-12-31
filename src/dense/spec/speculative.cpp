@@ -2035,7 +2035,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
   if (max_new_tokens <= 0) return res;
 
   int cand_reuse = cfg.reuse_prefix_len;
-  if (cand_reuse > 0 && target.spec().family == model::Family::Gemma4) {
+  if (cand_reuse > 0 && !cfg.mm_spans.empty()) {
     for (const auto& sp : cfg.mm_spans) {
       if (sp.num_tokens > 0 && sp.token_offset < cand_reuse && cand_reuse < sp.token_offset + sp.num_tokens) {
         cand_reuse = sp.token_offset;

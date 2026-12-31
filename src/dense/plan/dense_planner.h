@@ -39,8 +39,8 @@ enum class TpLinkMode : uint8_t {
 inline ParallelPref parse_parallel_pref(std::string_view s) {
   if (s == "auto" || s.empty()) return ParallelPref::Auto;
   if (s == "tp" || s == "tp2" || s == "tp4" || s == "tensor") return ParallelPref::TensorParallel;
-  if (s == "pp" || s == "pipeline") return ParallelPref::Pipeline;
-  vx::fail("Unknown --parallel '{}' (expected auto, tp, or pp)", s);
+  if (s == "pp" || s == "pipeline" || s == "split") return ParallelPref::Pipeline;
+  vx::fail("Unknown --parallel '{}' (expected auto, tp, pp, or split)", s);
 }
 
 inline TpLinkMode parse_tp_link_mode(std::string_view s) {

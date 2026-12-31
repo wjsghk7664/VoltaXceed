@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <map>
 #include <optional>
@@ -14,12 +15,14 @@
 
 #include "core/error.h"
 #include "core/kv_mode.h"
+#include "gguf/gguf.h"
 #include "gpu/engine.h"
 #include "kern/registry.h"
 #include "plan/ledger.h"
 #include "plan/vram_budget.h"
 #include "platform/platform.h"
 #include "probe/probe.h"
+#include "quant/vtq.h"
 #include "spec/dmtp_policy.h"
 #include "spec/lang_guard.h"
 
@@ -431,11 +434,122 @@ inline ModelVramPlanResult evaluate_cli_vram_plan(const gguf::ModelFiles& mf,
   return evaluate_model_vram_plan(mf, mb, sel, opts);
 }
 
+// Host-only, CUDA-independent mirror of `mistral5::should_use_vtq_mod_engine` so `vx serve` and
+// `/v1/models/swap` can tell whether a Mistral 5 target routes to `vx::mistral5::vtq_mod`
+// (which natively implements --lang-guard, --lang-profile, --ban-mask, --ko-en-penalty, and --lora)
+// without linking against CUDA-only `vxcuda` targets.
+inline bool is_mistral5_vtq_mod_target(const gguf::ModelFiles& mf,
+                                       const std::map<std::string, std::string>& opts,
+                                       bool has_embedded_vision,
+                                       int primary_cc_major) {
+  auto trim_sv = [](std::string_view raw) -> std::string_view {
+    size_t b = 0, e = raw.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
+    return raw.substr(b, e - b);
+  };
+  auto to_lower_trim = [&](std::string_view raw) -> std::string {
+    std::string s(trim_sv(raw));
+    for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return s;
+  };
+  auto is_disabled_tok = [&](std::string_view raw) -> bool {
+    const std::string l = to_lower_trim(raw);
+    return l.empty() || l == "0" || l == "off" || l == "none" || l == "false";
+  };
+  auto find_opt = [&](const char* k) -> const std::string* {
+    auto it = opts.find(k);
+    return (it == opts.end() || it->second.empty()) ? nullptr : &it->second;
+  };
+  auto flag_on = [&](const char* k) -> bool {
+    const auto* v = find_opt(k);
+    if (!v) return false;
+    const std::string l = to_lower_trim(*v);
+    return !(l.empty() || l == "0" || l == "false" || l == "off" || l == "no");
+  };
+
+  bool has_up_exps = false;
+  bool has_dn_exps = false;
+  bool all_routed_vtq = true;
+  bool has_ragged_exp_ff = false;
+  if (!mf.is_fitq()) {
+    for (const auto* t : mf.tensors()) {
+      if (!t) continue;
+      const std::string_view nm = t->name;
+      if (nm.find("ffn_up_exps") != std::string_view::npos) {
+        has_up_exps = true;
+        if (!quant::vtq::is_vtq(static_cast<int>(t->type))) all_routed_vtq = false;
+      } else if (nm.find("ffn_down_exps") != std::string_view::npos) {
+        has_dn_exps = true;
+        if (!quant::vtq::is_vtq(static_cast<int>(t->type))) all_routed_vtq = false;
+      } else if (nm.find("ffn_exp_ff") != std::string_view::npos) {
+        has_ragged_exp_ff = true;
+      }
+    }
+  }
+  const bool has_vtq_routed_experts = !mf.is_fitq() && has_up_exps && has_dn_exps && all_routed_vtq;
+  if (!has_vtq_routed_experts) return false;
+
+  bool explicit_mm = false;
+  bool want_ext_mm = false;
+  if (!flag_on("no-vision")) {
+    const bool is_auto = flag_on("mmproj-auto");
+    const auto* opt_mm = find_opt("mmproj");
+    if (opt_mm && !is_auto) {
+      if (!is_disabled_tok(*opt_mm)) {
+        explicit_mm = true;
+        want_ext_mm = true;
+      }
+    } else if (const auto env_mm = platform::env_utf8("VX_MMPROJ"); env_mm && !env_mm->empty()) {
+      if (!is_disabled_tok(*env_mm)) {
+        explicit_mm = true;
+        want_ext_mm = true;
+      }
+    } else if (opt_mm && is_auto && !flag_on("no-external-mmproj")) {
+      want_ext_mm = !is_disabled_tok(*opt_mm);
+    }
+  }
+
+  if (const auto env = platform::env_utf8("VX_M5_ENGINE"); env && !trim_sv(*env).empty()) {
+    const std::string low = to_lower_trim(*env);
+    if (low == "vtq" || low == "volta" || low == "vtq_mod" || low == "mod") return !explicit_mm;
+    if (low == "ampere" || low == "fitq" || low == "primary" || low == "blackwell" || low == "ada") return false;
+  }
+
+  const bool want_lora = find_opt("lora") != nullptr && !is_disabled_tok(*find_opt("lora"));
+  const auto env_ra = platform::env_utf8("VX_M5_REMOTE_AUX");
+  const bool want_remote_aux = find_opt("remote-aux") != nullptr || (env_ra && !env_ra->empty());
+  const std::string par_low = find_opt("parallel") ? to_lower_trim(*find_opt("parallel")) : std::string();
+  const auto env_pp = platform::env_utf8("VX_M5_PP");
+  const std::string pp_env_low = (env_pp && !env_pp->empty()) ? to_lower_trim(*env_pp) : std::string();
+  const auto env_pp_peer = platform::env_utf8("VX_M5_PP_PEER");
+  const bool want_pp = find_opt("pp-peer") != nullptr || (env_pp_peer && !env_pp_peer->empty()) ||
+                       par_low == "pp" || par_low == "pp-pure" ||
+                       pp_env_low == "1" || pp_env_low == "true" || pp_env_low == "on" || pp_env_low == "pure";
+  const auto env_d2 = platform::env_utf8("VX_DFLASH2_MODEL");
+  const auto env_d2_tap = platform::env_utf8("VX_DFLASH2_TAP_DIR");
+  const bool want_dflash2 = (env_d2 && !env_d2->empty()) || (env_d2_tap && !env_d2_tap->empty());
+
+  if (want_lora || want_remote_aux || want_pp || want_dflash2) {
+    return !explicit_mm;
+  }
+  if (primary_cc_major > 0 && primary_cc_major < 12) {
+    if (want_ext_mm) {
+      return has_ragged_exp_ff && !explicit_mm;
+    }
+    if (!has_embedded_vision) return true;
+  }
+  return false;
+}
+
 // Host-only, CUDA-independent Mistral 5 CLI/env option validator shared across `parse_mistral5_config`,
 // `vx serve` startup, and `/v1/models/swap` Phase 2 pre-validation (returning HTTP 400 before tearing down
 // an active runtime when inherited or requested options are unsupported on Mistral 5).
+// When `is_vtq_mod == true`, routes to `vx::mistral5::vtq_mod`, which natively supports --lora,
+// --lang-guard, --lang-profile, --ban-mask, and --ko-en-penalty.
 inline void validate_mistral5_cli_opts(const std::map<std::string, std::string>& opts,
-                                       const kern::Selection& sel) {
+                                       const kern::Selection& sel,
+                                       bool is_vtq_mod = false) {
   auto trim_sv = [](std::string_view raw) -> std::string_view {
     size_t b = 0, e = raw.size();
     while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) ++b;
@@ -456,49 +570,88 @@ inline void validate_mistral5_cli_opts(const std::map<std::string, std::string>&
     return it == opts.end() ? nullptr : &it->second;
   };
 
-  if (const auto* lr = find_opt("lora")) {
-    if (!is_disabled_tok(*lr)) {
-      fail("mistral5: --lora '{}' is not yet supported by the mistral5 backend", *lr);
+  if (is_vtq_mod) {
+    // vtq_mod natively supports --lora, --lang-guard, --lang-profile, --ban-mask, and --ko-en-penalty;
+    // still validate flag syntax here so invalid values fail fast before swap teardown.
+    const auto* lg = find_opt("lang-guard");
+    const auto env_lg = lg ? std::optional<std::string>{} : platform::env_utf8("VX_LANG_GUARD");
+    const std::string_view lg_sv = lg ? trim_sv(*lg) : (env_lg ? trim_sv(*env_lg) : std::string_view{});
+    const auto* lp = find_opt("lang-profile");
+    const auto env_lp = lp ? std::optional<std::string>{} : platform::env_utf8("VX_LANG_PROFILE");
+    const std::string_view lp_sv = lp ? trim_sv(*lp) : (env_lp ? trim_sv(*env_lp) : std::string_view{});
+    if (!lg_sv.empty() || !lp_sv.empty()) {
+      spec::LangGuardMode m = spec::LangGuardMode::Off;
+      spec::LangGuardProfile p = spec::LangGuardProfile::KoEn;
+      spec::parse_lang_guard_spec(lg_sv.empty() ? std::string_view("off") : lg_sv, lp_sv, m, p);
     }
-  }
-  if (const auto* lg = find_opt("lang-guard")) {
-    spec::LangGuardMode m = spec::LangGuardMode::Off;
-    spec::LangGuardProfile p = spec::LangGuardProfile::KoEn;
-    spec::parse_lang_guard_spec(trim_sv(*lg), {}, m, p);
-    if (m != spec::LangGuardMode::Off) {
-      fail("mistral5: --lang-guard '{}' is not yet supported by the mistral5 backend", *lg);
+    if (const auto* kp = find_opt("ko-en-penalty")) {
+      (void)spec::parse_ko_en_penalty_opt(trim_sv(*kp), /*auto_default_on=*/false);
+    } else if (const auto env_kp = platform::env_utf8("VX_KO_EN_PENALTY"); env_kp && !trim_sv(*env_kp).empty()) {
+      (void)spec::parse_ko_en_penalty_opt(trim_sv(*env_kp), /*auto_default_on=*/false);
     }
-  } else if (const auto env_lg = platform::env_utf8("VX_LANG_GUARD"); env_lg && !trim_sv(*env_lg).empty()) {
-    spec::LangGuardMode m = spec::LangGuardMode::Off;
-    spec::LangGuardProfile p = spec::LangGuardProfile::KoEn;
-    spec::parse_lang_guard_spec(trim_sv(*env_lg), {}, m, p);
-    if (m != spec::LangGuardMode::Off) {
-      fail("mistral5: VX_LANG_GUARD='{}' is not yet supported by the mistral5 backend", *env_lg);
+  } else {
+    if (const auto* lr = find_opt("lora")) {
+      if (!is_disabled_tok(*lr)) {
+        fail("mistral5: --lora '{}' is not yet supported by the mistral5 backend", *lr);
+      }
     }
-  }
-  if (const auto* lp = find_opt("lang-profile")) {
-    if (!is_disabled_tok(*lp)) {
-      fail("mistral5: --lang-profile '{}' is not yet supported by the mistral5 backend", *lp);
+    if (const auto* lg = find_opt("lang-guard")) {
+      spec::LangGuardMode m = spec::LangGuardMode::Off;
+      spec::LangGuardProfile p = spec::LangGuardProfile::KoEn;
+      spec::parse_lang_guard_spec(trim_sv(*lg), {}, m, p);
+      if (m == spec::LangGuardMode::Force) {
+        fail("mistral5: --lang-guard '{}' is not yet supported by the mistral5 backend", *lg);
+      } else if (m == spec::LangGuardMode::Auto) {
+        std::fprintf(stderr,
+                     "mistral5: warning: --lang-guard '%s' is not supported by the primary mistral5 backend; "
+                     "disabling language guard\n",
+                     lg->c_str());
+      }
+    } else if (const auto env_lg = platform::env_utf8("VX_LANG_GUARD"); env_lg && !trim_sv(*env_lg).empty()) {
+      spec::LangGuardMode m = spec::LangGuardMode::Off;
+      spec::LangGuardProfile p = spec::LangGuardProfile::KoEn;
+      spec::parse_lang_guard_spec(trim_sv(*env_lg), {}, m, p);
+      if (m == spec::LangGuardMode::Force) {
+        fail("mistral5: VX_LANG_GUARD='{}' is not yet supported by the mistral5 backend", *env_lg);
+      } else if (m == spec::LangGuardMode::Auto) {
+        std::fprintf(stderr,
+                     "mistral5: warning: VX_LANG_GUARD='%s' is not supported by the primary mistral5 backend; "
+                     "disabling language guard\n",
+                     env_lg->c_str());
+      }
     }
-  } else if (const auto env_lp = platform::env_utf8("VX_LANG_PROFILE"); env_lp && !is_disabled_tok(*env_lp)) {
-    fail("mistral5: VX_LANG_PROFILE='{}' is not yet supported by the mistral5 backend", *env_lp);
-  }
-  if (const auto* bm = find_opt("ban-mask")) {
-    if (!is_disabled_tok(*bm)) {
-      fail("mistral5: --ban-mask '{}' is not yet supported by the mistral5 backend", *bm);
+    if (const auto* lp = find_opt("lang-profile")) {
+      if (!is_disabled_tok(*lp)) {
+        (void)spec::parse_lang_guard_profile(trim_sv(*lp));
+        std::fprintf(stderr,
+                     "mistral5: warning: --lang-profile '%s' is not supported by the primary mistral5 backend; "
+                     "ignoring\n",
+                     lp->c_str());
+      }
+    } else if (const auto env_lp = platform::env_utf8("VX_LANG_PROFILE"); env_lp && !is_disabled_tok(*env_lp)) {
+      (void)spec::parse_lang_guard_profile(trim_sv(*env_lp));
+      std::fprintf(stderr,
+                   "mistral5: warning: VX_LANG_PROFILE='%s' is not supported by the primary mistral5 backend; "
+                   "ignoring\n",
+                   env_lp->c_str());
     }
-  } else if (const auto env_bm = platform::env_utf8("VX_BAN_MASK"); env_bm && !is_disabled_tok(*env_bm)) {
-    fail("mistral5: VX_BAN_MASK='{}' is not yet supported by the mistral5 backend", *env_bm);
-  }
-  if (const auto* kp = find_opt("ko-en-penalty")) {
-    const spec::KoEnPenaltyConfig parsed = spec::parse_ko_en_penalty_opt(trim_sv(*kp), /*auto_default_on=*/false);
-    if (parsed.enabled) {
-      fail("mistral5: --ko-en-penalty '{}' is not yet supported by the mistral5 backend", *kp);
+    if (const auto* bm = find_opt("ban-mask")) {
+      if (!is_disabled_tok(*bm)) {
+        fail("mistral5: --ban-mask '{}' is not yet supported by the mistral5 backend", *bm);
+      }
+    } else if (const auto env_bm = platform::env_utf8("VX_BAN_MASK"); env_bm && !is_disabled_tok(*env_bm)) {
+      fail("mistral5: VX_BAN_MASK='{}' is not yet supported by the mistral5 backend", *env_bm);
     }
-  } else if (const auto env_kp = platform::env_utf8("VX_KO_EN_PENALTY"); env_kp && !trim_sv(*env_kp).empty()) {
-    const spec::KoEnPenaltyConfig parsed = spec::parse_ko_en_penalty_opt(trim_sv(*env_kp), /*auto_default_on=*/false);
-    if (parsed.enabled) {
-      fail("mistral5: VX_KO_EN_PENALTY='{}' is not yet supported by the mistral5 backend", *env_kp);
+    if (const auto* kp = find_opt("ko-en-penalty")) {
+      const spec::KoEnPenaltyConfig parsed = spec::parse_ko_en_penalty_opt(trim_sv(*kp), /*auto_default_on=*/false);
+      if (parsed.enabled) {
+        fail("mistral5: --ko-en-penalty '{}' is not yet supported by the mistral5 backend", *kp);
+      }
+    } else if (const auto env_kp = platform::env_utf8("VX_KO_EN_PENALTY"); env_kp && !trim_sv(*env_kp).empty()) {
+      const spec::KoEnPenaltyConfig parsed = spec::parse_ko_en_penalty_opt(trim_sv(*env_kp), /*auto_default_on=*/false);
+      if (parsed.enabled) {
+        fail("mistral5: VX_KO_EN_PENALTY='{}' is not yet supported by the mistral5 backend", *env_kp);
+      }
     }
   }
 
@@ -554,23 +707,39 @@ inline void validate_gemma4_cli_opts(const std::map<std::string, std::string>& o
     spec::LangGuardMode m = spec::LangGuardMode::Off;
     spec::LangGuardProfile p = spec::LangGuardProfile::KoEn;
     spec::parse_lang_guard_spec(trim_sv(*lg), {}, m, p);
-    if (m != spec::LangGuardMode::Off) {
+    if (m == spec::LangGuardMode::Force) {
       fail("gemma4: --lang-guard '{}' is not yet supported by the gemma4 backend", *lg);
+    } else if (m == spec::LangGuardMode::Auto) {
+      std::fprintf(stderr,
+                   "gemma4: warning: --lang-guard '%s' is not supported by the gemma4 backend; "
+                   "disabling language guard\n",
+                   lg->c_str());
     }
   } else if (const auto env_lg = platform::env_utf8("VX_LANG_GUARD"); env_lg && !trim_sv(*env_lg).empty()) {
     spec::LangGuardMode m = spec::LangGuardMode::Off;
     spec::LangGuardProfile p = spec::LangGuardProfile::KoEn;
     spec::parse_lang_guard_spec(trim_sv(*env_lg), {}, m, p);
-    if (m != spec::LangGuardMode::Off) {
+    if (m == spec::LangGuardMode::Force) {
       fail("gemma4: VX_LANG_GUARD='{}' is not yet supported by the gemma4 backend", *env_lg);
+    } else if (m == spec::LangGuardMode::Auto) {
+      std::fprintf(stderr,
+                   "gemma4: warning: VX_LANG_GUARD='%s' is not supported by the gemma4 backend; "
+                   "disabling language guard\n",
+                   env_lg->c_str());
     }
   }
   if (const auto* lp = find_opt("lang-profile")) {
     if (!is_disabled_tok(*lp)) {
-      fail("gemma4: --lang-profile '{}' is not yet supported by the gemma4 backend", *lp);
+      (void)spec::parse_lang_guard_profile(trim_sv(*lp));
+      std::fprintf(stderr,
+                   "gemma4: warning: --lang-profile '%s' is not supported by the gemma4 backend; ignoring\n",
+                   lp->c_str());
     }
   } else if (const auto env_lp = platform::env_utf8("VX_LANG_PROFILE"); env_lp && !is_disabled_tok(*env_lp)) {
-    fail("gemma4: VX_LANG_PROFILE='{}' is not yet supported by the gemma4 backend", *env_lp);
+    (void)spec::parse_lang_guard_profile(trim_sv(*env_lp));
+    std::fprintf(stderr,
+                 "gemma4: warning: VX_LANG_PROFILE='%s' is not supported by the gemma4 backend; ignoring\n",
+                 env_lp->c_str());
   }
   if (const auto* bm = find_opt("ban-mask")) {
     if (!is_disabled_tok(*bm)) {

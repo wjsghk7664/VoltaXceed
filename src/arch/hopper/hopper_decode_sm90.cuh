@@ -346,7 +346,11 @@ __device__ __forceinline__ void hop_nvfp4_blk32_dot_f32(
 //    - SPLIT_MODE: 0 = no Split-K, 1 = deterministic L2 Split-K, 2 = 1D TMA Reduce-Add Split-K.
 // =================================================================================================
 template <typename OutSegT, int SPLIT_MODE = 1, bool ALIGNED = true>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 __global__ void __launch_bounds__(128, 10) k_hopper_nvfp4_sp_m1_sm90(
+#else
+__global__ void __launch_bounds__(128, 8) k_hopper_nvfp4_sp_m1_sm90(
+#endif
     const uint8_t* __restrict__ weight_sp, int N, int K,
     const __half* CX_PDL_RESTRICT x_f16,
     OutSegT out_segs, bool accumulate,

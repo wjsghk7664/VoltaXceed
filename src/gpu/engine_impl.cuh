@@ -1671,7 +1671,7 @@ struct Engine::Impl {
 
   // PLE table by direct I/O through a row cache of Config::ple_cache_gb; checked against the mapped file
   // on 64 rows spread over the table (the only reads of the map's PLE pages)
-  void open_ple_reader() {
+  void open_ple_reader(const std::string& mode_label = "direct(explicit)", double avail_gb = -1.0) {
     const auto& sh = mf.shards().at(static_cast<size_t>(ple_tensor->shard));
     const char* allow_hdd = std::getenv("VX_ALLOW_HDD");
     const bool hdd_ok = cfg.allow_hdd || (allow_hdd && *allow_hdd && std::atoi(allow_hdd) != 0);
@@ -1695,8 +1695,12 @@ struct Engine::Impl {
     for (size_t k = 0; k < ids.size(); ++k)
       same += std::memcmp(dst[k], ple_tab + static_cast<uint64_t>(ids[k]) * ple_row_bytes, static_cast<size_t>(ple_row_bytes)) == 0;
     if (same != static_cast<int>(ids.size())) fail("gpu: PLE direct reads differ from the mapped file ({} of {} rows equal)", same, ids.size());
-    ple_note = std::format("PLE rows by direct I/O: row cache {:.0f} MB ({} rows), SSD queue depth {}, self-check {}/{} rows equal to the map",
-                           ple_reader->cache_bytes() / 1e6, ple_reader->cache_rows(), std::max(16, cfg.ple_io_threads), same, ids.size());
+    const double eff_avail_gb = (avail_gb >= 0.0) ? avail_gb : (static_cast<double>(platform::ram_probe().avail) / 1e9);
+    ple_note = std::format(
+        "PLE mode={} mlock=off table={:.2f} GB row_cache={:.0f} MB ({} rows) avail_ram={:.1f} GB (SSD qd={}, self-check {}/{})",
+        mode_label, static_cast<double>(ple_tensor->nbytes) / 1e9, ple_reader->cache_bytes() / 1e6,
+        ple_reader->cache_rows(), eff_avail_gb, std::max(16, cfg.ple_io_threads), same, ids.size());
+    std::fprintf(stderr, "gpu: %s\n", ple_note.c_str());
   }
   std::string io_report() const {
     if (!ple_reader) return ple_layer >= 0 ? "PLE rows from the mapped file (page cache)" : "";
@@ -1857,6 +1861,34 @@ struct Engine::Impl {
           if (rp.avail > 0 && usable_gb * stage_frac < non_vram_exp_gb) s3_tier_ssd = true;
         }
       }
+      int mmap_env_mode = -1;  // -1 = auto, 0 = off, 1 = force on
+      if (const char* env_mm = std::getenv("VX_MMAP_OFFLOAD"); env_mm && *env_mm) {
+        std::string mv(env_mm);
+        for (char& ch : mv) {
+          if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        }
+        if (mv == "0" || mv == "off" || mv == "false" || mv == "no") mmap_env_mode = 0;
+        else if (mv == "1" || mv == "on" || mv == "true" || mv == "yes") mmap_env_mode = 1;
+      }
+      bool mmap_likely_needed = (mmap_env_mode == 1);
+      if (mmap_env_mode < 0 && !s3_tier_ssd && non_vram_exp_gb > 0.5) {
+        const auto rp_mm = platform::ram_probe();
+        const double avail_mm_gb = static_cast<double>(rp_mm.avail) / 1e9;
+        const double usable_mm_gb = std::max(0.0, avail_mm_gb - platform::ram_margin_gb(avail_mm_gb));
+#if defined(_WIN32)
+        const uint64_t phys_ram_total = platform::memory_info().total;
+        const double wddm_pin_cap_gb =
+            phys_ram_total > 0 ? (static_cast<double>((phys_ram_total * 45ULL) / 100ULL) / 1e9) : 0.0;
+        if ((rp_mm.avail > 0 && usable_mm_gb < non_vram_exp_gb + 4.0) ||
+            (wddm_pin_cap_gb > 0.0 && non_vram_exp_gb > wddm_pin_cap_gb)) {
+          mmap_likely_needed = true;
+        }
+#else
+        if (rp_mm.avail > 0 && usable_mm_gb < non_vram_exp_gb + 4.0) {
+          mmap_likely_needed = true;
+        }
+#endif
+      }
       const double fv_est_init = stage_exp_gb > 0.5 ? std::clamp(est_vram_exp_gb / stage_exp_gb, 0.0, 1.0) : 1.0;
       const int lane_mode = kern::lane::lane_layout_mode();
       const bool mode_ok = (cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance);
@@ -1864,8 +1896,9 @@ struct Engine::Impl {
         allow_lane_stage = false;
       } else if (lane_mode < 0) {
         // Auto: enable on VRAM-dominant stages (fv >= 0.45, +1.75% on 32 GB VRAM);
-        // keep canonical on 16 GB MissServer/MissDesktop (-0.45%) and S5 Tier (-24.4%).
-        allow_lane_stage = mode_ok && !s3_tier_ssd && fv_est_init >= 0.45;
+        // keep canonical on 16 GB MissServer/MissDesktop (-0.45%), S5 Tier (-24.4%),
+        // and when VX_MMAP_OFFLOAD=1 or auto headroom requires zero-copy mmap slabs.
+        allow_lane_stage = mode_ok && !s3_tier_ssd && !mmap_likely_needed && fv_est_init >= 0.45;
       } else if (lane_mode == 1) {
         allow_lane_stage = mode_ok && !s3_tier_ssd;
       } else {
@@ -2478,19 +2511,53 @@ struct Engine::Impl {
         cfg.ple_direct_mode = 1;
       }
     }
+    bool want_ple_lock = false;
+    if (cfg.ple_lock.has_value()) {
+      want_ple_lock = *cfg.ple_lock;
+    } else if (const char* env_pl = std::getenv("VX_PLE_LOCK"); env_pl && *env_pl) {
+      std::string lv(env_pl);
+      for (char& ch : lv) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+      }
+      if (lv == "1" || lv == "true" || lv == "on" || lv == "yes") want_ple_lock = true;
+      else if (lv == "0" || lv == "false" || lv == "off" || lv == "no") want_ple_lock = false;
+    }
     const platform::RamProbe rp = platform::ram_probe();
     const double avail_gb = static_cast<double>(rp.avail) / 1e9;
     const double margin_gb = platform::ram_margin_gb(avail_gb);
     const uint64_t margin_b = static_cast<uint64_t>(margin_gb * 1e9);
+    const double ple_table_gb = static_cast<double>(ple_tensor->nbytes) / 1e9;
+
+    std::string ple_mode_label;
+    bool auto_fell_back_direct = false;
+    std::string fallback_reason;
     if (cfg.drop_file_cache || cfg.ple_direct_mode == 1) {
       cfg.ple_direct = true;
+      ple_mode_label = cfg.drop_file_cache ? "direct(explicit: --drop-file-cache)" : "direct(explicit)";
     } else if (!cfg.ple_direct || cfg.ple_direct_mode == 0) {
       cfg.ple_direct = false;
+      ple_mode_label = "mapped(explicit)";
     } else if (!s3_tier_ssd && !s3_ram_capped && rp.avail >= margin_b + ple_tensor->nbytes) {
       cfg.ple_direct = false;
+      ple_mode_label = "mapped(auto)";
+    } else {
+      cfg.ple_direct = true;
+      auto_fell_back_direct = true;
+      auto append_reason = [&](const std::string& r) {
+        if (!fallback_reason.empty()) fallback_reason += ", ";
+        fallback_reason += r;
+      };
+      if (s3_tier_ssd) append_reason("S5 SSD tier active");
+      if (s3_ram_capped) append_reason("expert RAM pool capped");
+      if (rp.avail < margin_b + ple_tensor->nbytes) {
+        append_reason(std::format("avail RAM {:.1f} GB < PLE table {:.2f} GB + margin {:.1f} GB",
+                                  avail_gb, ple_table_gb, margin_gb));
+      }
+      if (fallback_reason.empty()) fallback_reason = "RAM headroom constraint";
+      ple_mode_label = std::format("direct(auto-fallback: {})", fallback_reason);
     }
+
     if (cfg.ple_direct) {
-      const double ple_table_gb = static_cast<double>(ple_tensor->nbytes) / 1e9;
       const double headroom_gb = std::max(0.0, avail_gb - margin_gb);
       if (!cfg.ple_cache_explicit) {
         if (!s3_tier_ssd && !s3_ram_capped && headroom_gb > 2.0) {
@@ -2501,13 +2568,24 @@ struct Engine::Impl {
           cfg.ple_cache_gb = std::clamp(headroom_gb * 0.65, std::max(0.5, cfg.ple_cache_gb), std::min(ple_table_gb, 24.0));
         }
       }
+      if (auto_fell_back_direct) {
+        std::fprintf(stderr,
+                     "gpu: warning: PLE auto residency fell back to direct I/O (%s); "
+                     "table=%.2f GB, row_cache=%.0f MB, avail_ram=%.1f GB%s\n",
+                     fallback_reason.c_str(), ple_table_gb, cfg.ple_cache_gb * 1e3, avail_gb,
+                     want_ple_lock ? " (--ple-lock skipped in direct mode; pass --ple-map --ple-lock to force)" : "");
+      } else if (want_ple_lock) {
+        std::fprintf(stderr,
+                     "gpu: warning: --ple-lock ignored because PLE is configured as %s; pass --ple-map --ple-lock to lock in RAM\n",
+                     ple_mode_label.c_str());
+      }
       if (headroom_gb < 2.0 && ple_table_gb > 4.0 && cfg.ple_cache_gb < 2.0) {
         std::fprintf(stderr,
                      "gpu: warning: low remaining host RAM (%.1f GB free, PLE table %.1f GB); direct PLE row cache "
                      "limited to %.2f GB — reduce --expert-ram-gb or pass --ple-cache-gb <GB|auto> to raise hot-row hit rate\n",
                      avail_gb, ple_table_gb, cfg.ple_cache_gb);
       }
-      open_ple_reader();
+      open_ple_reader(ple_mode_label, avail_gb);
       return;
     }
     // Lossless VRAM residency for PLE table on high-VRAM GPUs (e.g., 80GB A100/H100):
@@ -2530,8 +2608,10 @@ struct Engine::Impl {
               ple_vram_bytes = static_cast<size_t>(ple_tensor->nbytes);
               dev_allocs.push_back(dp);
               dev_bytes += ple_vram_bytes;
-              ple_note = std::format("PLE rows in VRAM (lossless HBM-resident: {:.2f} GB, free {:.1f} GB left)",
-                                     ple_tensor->nbytes / 1e9, (free_b - ple_vram_bytes) / 1e9);
+              ple_note = std::format(
+                  "PLE mode=vram(HBM-resident) mlock=off table={:.2f} GB row_cache=0 MB free_vram={:.1f} GB avail_ram={:.1f} GB",
+                  ple_table_gb, (free_b - ple_vram_bytes) / 1e9, avail_gb);
+              std::fprintf(stderr, "gpu: %s\n", ple_note.c_str());
               return;
             }
             (void)cudaGetLastError();
@@ -2562,8 +2642,24 @@ struct Engine::Impl {
       }
       for (auto& th : ths) th.join();
     }
-    ple_note = std::format("PLE rows from the mapped file (auto RAM-resident: {:.2f} GB table in page cache, {:.1f} GB available RAM)",
-                           ple_tensor->nbytes / 1e9, avail_gb);
+    const char* mlock_state = "off";
+    if (want_ple_lock) {
+      std::string lock_err;
+      if (sh.map.lock_range(ple_tensor->abs_offset, ple_tensor->nbytes, &lock_err)) {
+        mlock_state = "locked";
+      } else {
+        mlock_state = "failed";
+        std::fprintf(stderr,
+                     "gpu: warning: --ple-lock failed for %.2f GB PLE table (%s); "
+                     "degrading gracefully to page-cache residency "
+                     "(Linux hint: set `ulimit -l unlimited` or systemd `LimitMEMLOCK=infinity`)\n",
+                     ple_table_gb, lock_err.empty() ? "unknown error" : lock_err.c_str());
+      }
+    }
+    ple_note = std::format(
+        "PLE mode={} mlock={} table={:.2f} GB row_cache=0 MB avail_ram={:.1f} GB",
+        ple_mode_label, mlock_state, ple_table_gb, avail_gb);
+    std::fprintf(stderr, "gpu: %s\n", ple_note.c_str());
   }
 
   // Only called after the stage's common plan is sealed (or on the complete legacy constructor path).
@@ -5299,7 +5395,8 @@ struct Engine::Impl {
   }
   int fused_route_prep_gum(const LayerW& w, int l, int R, const uint64_t* vram_ptr) {
     if (!vram_ptr || !kern::dense::p15::fused_rp_on() || cfg.sel.mode != Mode::Default || cfg.sel.require_batch_invariance ||
-        w.exp_tp || w.fitq_sp_dn || n_ram != 0 || D.n_expert <= 0 || D.n_expert > 512 || R < 1 || R > 16 || !hc3_sc[0].groups ||
+        (quant::vtq::is_vtq(static_cast<int>(w.t_gu)) && cfg.sel.verify) ||
+        w.exp_tp || w.fitq_sp_gu || w.fitq_sp_dn || n_ram != 0 || D.n_expert <= 0 || D.n_expert > 512 || R < 1 || R > 16 || !hc3_sc[0].groups ||
         !pick("hc3_expert", kAnyFormat, sel_rows(R)))
       return 0;
     const int C_s1 = R * D.n_used;
@@ -5354,11 +5451,13 @@ struct Engine::Impl {
                             const uint8_t* shg_w = nullptr, int shg_type = T_F32) {
     const int rp_gum = fused_route_prep_gum(w, l, R, vram_ptr);
     if (rp_gum <= 0) return false;
+    const bool use_r128_x = kern::hc3::fused_rp_uses_r128_act(static_cast<int>(w.t_gu));
+    const bool use_two_limb_or_vtq = kern::hc3::fused_rp_uses_two_limb_or_vtq(static_cast<int>(w.t_gu), rp_gum);
     kern::hc3::launch_fused_route_prep(
         R, d_hdr, rlog, shl, l, vram_ptr, 0, D.n_expert,
         chosen, wts, sg, cell_ptr, stats, hc3_sc[0], mixed, D, s,
-        kern::hc3::needs_r128_act(static_cast<int>(w.t_gu)),
-        true, rp_gum == 2, shg_w, shg_type);
+        use_r128_x,
+        true, use_two_limb_or_vtq, shg_w, shg_type);
     ck();
     return true;
   }
@@ -5455,11 +5554,13 @@ struct Engine::Impl {
     }
     bool fused_rp = false;
     if (rp_gum > 0) {
+      const bool use_r128_x = kern::hc3::fused_rp_uses_r128_act(static_cast<int>(w.t_gu));
+      const bool use_two_limb_or_vtq = kern::hc3::fused_rp_uses_two_limb_or_vtq(static_cast<int>(w.t_gu), rp_gum);
       kern::hc3::launch_fused_route_prep(
           R, d_hdr, rlog, shl, l, d_vram_ptr, 0, D.n_expert,
           chosen, wts, sg, cell_ptr, stats, hc3_sc[0], mixed, D, st,
-          kern::hc3::needs_r128_act(static_cast<int>(w.t_gu)),
-          true, rp_gum == 2,
+          use_r128_x,
+          true, use_two_limb_or_vtq,
           fuse_shg ? w.shg.d : nullptr, fuse_shg ? static_cast<int>(w.shg.type) : T_F32);
       ck();
       fused_rp = true;
@@ -5536,11 +5637,13 @@ struct Engine::Impl {
     }
 #endif
     const bool nl3 = kern::lane::is_nl3(static_cast<int>(w.t_gu)) || kern::lane::is_nl4(static_cast<int>(w.t_gu));
-    if (hc3_sc[0].groups && pick("hc3_expert", kAnyFormat, R) &&
+    const bool vtq_verify_block = quant::vtq::is_vtq(static_cast<int>(w.t_gu)) && cfg.card.cc_major == 7 &&
+                                  cfg.card.cc_minor == 0 && cfg.sel.verify;
+    if (!vtq_verify_block && hc3_sc[0].groups && pick("hc3_expert", kAnyFormat, R) &&
         (nl3 || need("expert_gate_up", static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.t_gu))), R)->impl == "dense2") &&
         kern::hc3::serves(static_cast<int>(w.t_gu), de, C, layer)) {
       const Entry* dn_e = need("expert_down", w.t_down, R);
-      if (!w.fitq_sp_dn && dense::expert_down2_supported(static_cast<int>(w.t_down), de, w.down_row) && dn_e->impl == "dense2") {
+      if (!w.fitq_sp_gu && !w.fitq_sp_dn && dense::expert_down2_supported(static_cast<int>(w.t_down), de, w.down_row) && dn_e->impl == "dense2") {
         hc3_active = true;
         const void* xq_ov = (xq_ready && cells != nullptr) ? static_cast<const void*>(hc3_sc[0].xq) : nullptr;
         const bool allow_fused_gu_swiglu =
@@ -5563,7 +5666,8 @@ struct Engine::Impl {
         ck();
         return;
       }
-      if (launch_hc3_gu_to_hbuf(static_cast<int>(w.t_gu), d_hdr, cp, w.slab_gu, w.down_row, mixed, de, hbuf, C,
+      if (!w.fitq_sp_gu &&
+          launch_hc3_gu_to_hbuf(static_cast<int>(w.t_gu), d_hdr, cp, w.slab_gu, w.down_row, mixed, de, hbuf, C,
                                 hc3_sc[cells ? 1 : 0], s, layer, n_ram == 0)) {
         hc3_active = true;
         ck();

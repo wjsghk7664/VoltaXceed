@@ -4,7 +4,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/wjsghk7664/VoltaXceed/main/scripts/install.sh | sh
 #   curl -fsSL https://raw.githubusercontent.com/wjsghk7664/VoltaXceed/main/scripts/install.sh | sh -s -- --host
 #   curl -fsSL https://raw.githubusercontent.com/wjsghk7664/VoltaXceed/main/scripts/install.sh | sh -s -- --arch sm80-sm86
-#   VX_VERSION=v1.1.1 VX_INSTALL_DIR=$HOME/.local/bin sh install.sh
+#   VX_VERSION=v1.2.0 VX_INSTALL_DIR=$HOME/.local/bin sh install.sh
 set -eu
 
 REPO="${VX_REPO:-wjsghk7664/VoltaXceed}"

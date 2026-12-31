@@ -80,6 +80,32 @@ bool flag_on(const Opt& o, const std::string& k) {
   return it != o.end() && it->second != "0";
 }
 
+bool is_auto_kw(std::string_view raw) {
+  std::string s(cli::trim_ascii(raw));
+  for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  return s == "auto";
+}
+
+int choose_mistral5_auto_ctx(uint64_t avail_vram_b, uint64_t phys_vram_b, size_t n_devs, int slots, int ctx_train) {
+  const uint64_t eff = (avail_vram_b > 0) ? avail_vram_b : phys_vram_b;
+  int cap = 8192;
+  if (eff == 0) {
+    cap = 8192;
+  } else if (eff < 7'000'000'000ULL) {
+    cap = 4096;
+  } else if (eff < 11'000'000'000ULL) {
+    cap = 8192;
+  } else if (eff < 19'000'000'000ULL) {
+    cap = (slots <= 1) ? 16384 : 8192;
+  } else if (eff < 36'000'000'000ULL) {
+    cap = (slots <= 2 || n_devs >= 2) ? 16384 : 8192;
+  } else {
+    cap = (slots <= 4 || n_devs >= 2) ? 32768 : 16384;
+  }
+  if (ctx_train > 0) cap = std::min(cap, ctx_train);
+  return std::max(512, cap);
+}
+
 std::vector<std::string> split_str(const std::string& s, char c) {
   std::vector<std::string> out;
   size_t p = 0;
@@ -525,12 +551,61 @@ class Mistral5GpuBackend final : public serve::Backend {
   Mistral5GpuBackend(const gguf::ModelFiles& mf, const model::ModelBinding& mb, const Opt& o, std::string& notes)
       : mf_(&mf), mb_(mb) {
     std::string mode_label = "default";
-    cfg_ = config_from_opts(o, 4, 8192, mb.hp.mtp_depth > 0 ? mb.hp.mtp_depth : 3, &mode_label);
+    const bool has_num_ctx =
+        (has_opt(o, "ctx") && !is_auto_kw(get_opt(o, "ctx"))) ||
+        (has_opt(o, "max-context") && !is_auto_kw(get_opt(o, "max-context")));
+    const bool ctx_is_auto =
+        !has_num_ctx &&
+        (flag_on(o, "ctx-auto") ||
+         (has_opt(o, "ctx") && is_auto_kw(get_opt(o, "ctx"))) ||
+         (has_opt(o, "max-context") && is_auto_kw(get_opt(o, "max-context"))));
+
+    const std::vector<int> probed_devs = parse_device_list(o, true);
+    uint64_t min_avail = 0;
+    uint64_t min_phys = 0;
+    int cc_maj = 8, cc_min = 0;
+    {
+      probe::Result pr;
+      probe::Options po;
+      po.measure_memory = false;
+      po.measure_links = false;
+      probe::probe_gpus(pr, po);
+      for (int dev : probed_devs) {
+        for (const auto& g : pr.gpus) {
+          if (g.index == dev && g.error.empty()) {
+            const uint64_t b = plan::effective_card_vram_budget(g.vram_total, g.vram_free, g.driver_model, dev);
+            if (b > 0) min_avail = (min_avail == 0) ? b : std::min(min_avail, b);
+            if (g.vram_total > 0) min_phys = (min_phys == 0) ? g.vram_total : std::min(min_phys, g.vram_total);
+            if (g.cc_major > 0) { cc_maj = g.cc_major; cc_min = g.cc_minor; }
+            break;
+          }
+        }
+      }
+    }
+
+    int default_ctx = 8192;
+    Opt eff_o = o;
+    if (ctx_is_auto) {
+      int eff_slots = 4;
+      if (has_opt(o, "max-requests")) eff_slots = cli::parse_strict_int(get_opt(o, "max-requests"), "--max-requests");
+      else if (has_opt(o, "slots")) eff_slots = cli::parse_strict_int(get_opt(o, "slots"), "--slots");
+      default_ctx = choose_mistral5_auto_ctx(min_avail, min_phys, std::max<size_t>(1, probed_devs.size()), eff_slots, mb.hp.ctx_train);
+      eff_o.erase("ctx-auto");
+      if (has_opt(eff_o, "ctx") && is_auto_kw(get_opt(eff_o, "ctx"))) eff_o.erase("ctx");
+      if (has_opt(eff_o, "max-context") && is_auto_kw(get_opt(eff_o, "max-context"))) eff_o.erase("max-context");
+      notes += std::format("mistral5: --ctx auto selected max_context={} (usable_vram={:.2f} GB/GPU, slots={}, devs={})\n",
+                           default_ctx, static_cast<double>(min_avail) / 1e9, eff_slots, probed_devs.size());
+      std::fprintf(stderr,
+                   "[vx serve mistral5] --ctx auto selected max_context=%d (usable_vram=%.2f GB/GPU, slots=%d, devs=%zu)\n",
+                   default_ctx, static_cast<double>(min_avail) / 1e9, eff_slots, probed_devs.size());
+    }
+
+    cfg_ = config_from_opts(eff_o, 4, default_ctx, mb.hp.mtp_depth > 0 ? mb.hp.mtp_depth : 3, &mode_label);
 
     // Honor dynamic VRAM budget planner KV compression (Int8 / Q4) when --kv / VX_KV_DTYPE / --opt-in kv_* is unpinned,
     // keeping `vx serve` and `vx plan` 100% consistent across low-VRAM and large-VRAM cards.
     if (!cfg_.exact_mode && !cfg_.reproducible) {
-      Opt norm = o;
+      Opt norm = eff_o;
       plan::normalize_cli_gpu_selection_opts(norm);
       const kern::Selection sel = serve::build_serve_selection(norm);
       std::optional<KvMode> cli_kv;
@@ -544,47 +619,28 @@ class Mistral5GpuBackend final : public serve::Backend {
         }
       }
       const plan::ResolvedCliKv rkv = plan::resolve_cli_kv_policy(sel, cli_kv, cli_kv_was_set);
-      if (!rkv.is_explicit && !cfg_.devices.empty()) {
-        probe::Result pr;
-        probe::Options po;
-        po.measure_memory = false;
-        po.measure_links = false;
-        probe::probe_gpus(pr, po);
-        uint64_t min_avail = 0;
-        int cc_maj = 8, cc_min = 0;
-        for (int dev : cfg_.devices) {
-          for (const auto& g : pr.gpus) {
-            if (g.index == dev && g.error.empty()) {
-              const uint64_t b = plan::effective_card_vram_budget(g.vram_total, g.vram_free, g.driver_model, dev);
-              if (b > 0) min_avail = (min_avail == 0) ? b : std::min(min_avail, b);
-              if (g.cc_major > 0) { cc_maj = g.cc_major; cc_min = g.cc_minor; }
-              break;
-            }
-          }
-        }
-        if (min_avail > 0) {
-          plan::ModelVramPlanOptions vp_opts{};
-          vp_opts.avail_vram_bytes = min_avail;
-          vp_opts.n_stages = cfg_.devices.size();
-          vp_opts.min_stage_share = 1.0 / static_cast<double>(cfg_.devices.size());
-          vp_opts.tp_ep = cfg_.devices.size() > 1;
-          vp_opts.slots = cfg_.max_requests;
-          vp_opts.ctx = cfg_.max_context;
-          vp_opts.prefill_allowed = true;
-          vp_opts.cc_major = cc_maj;
-          vp_opts.cc_minor = cc_min;
-          vp_opts.explicit_kv_mode = cfg_.kv_mode;
-          vp_opts.kv_explicit = false;
-          vp_opts.allow_dflash2 = false;
-          vp_opts.mistral5_mtp_active = plan::resolve_mistral5_mtp_active(
-              mf, mb, cfg_.draft_depth > 0, !cfg_.drafter_path.empty(), cfg_.drafter_path, true);
-          vp_opts.planned_stage_devs = cfg_.devices;
-          const plan::ModelVramPlanResult mvp = plan::evaluate_model_vram_plan(mf, mb, sel, vp_opts);
-          if (mvp.active && mvp.plan.max_rung_applied > 0 && !mvp.kv_explicit && mvp.plan.kv_mode != cfg_.kv_mode) {
-            cfg_.kv_mode = mvp.plan.kv_mode;
-            notes += std::format("mistral5: [VRAM-PLAN] {} (avail={:.2f} GB, kv={})\n",
-                                 mvp.plan.summary, static_cast<double>(min_avail) / 1e9, kv_mode_name(cfg_.kv_mode));
-          }
+      if (!rkv.is_explicit && !cfg_.devices.empty() && min_avail > 0) {
+        plan::ModelVramPlanOptions vp_opts{};
+        vp_opts.avail_vram_bytes = min_avail;
+        vp_opts.n_stages = cfg_.devices.size();
+        vp_opts.min_stage_share = 1.0 / static_cast<double>(cfg_.devices.size());
+        vp_opts.tp_ep = cfg_.devices.size() > 1;
+        vp_opts.slots = cfg_.max_requests;
+        vp_opts.ctx = cfg_.max_context;
+        vp_opts.prefill_allowed = true;
+        vp_opts.cc_major = cc_maj;
+        vp_opts.cc_minor = cc_min;
+        vp_opts.explicit_kv_mode = cfg_.kv_mode;
+        vp_opts.kv_explicit = false;
+        vp_opts.allow_dflash2 = false;
+        vp_opts.mistral5_mtp_active = plan::resolve_mistral5_mtp_active(
+            mf, mb, cfg_.draft_depth > 0, !cfg_.drafter_path.empty(), cfg_.drafter_path, true);
+        vp_opts.planned_stage_devs = cfg_.devices;
+        const plan::ModelVramPlanResult mvp = plan::evaluate_model_vram_plan(mf, mb, sel, vp_opts);
+        if (mvp.active && mvp.plan.max_rung_applied > 0 && !mvp.kv_explicit && mvp.plan.kv_mode != cfg_.kv_mode) {
+          cfg_.kv_mode = mvp.plan.kv_mode;
+          notes += std::format("mistral5: [VRAM-PLAN] {} (avail={:.2f} GB, kv={})\n",
+                               mvp.plan.summary, static_cast<double>(min_avail) / 1e9, kv_mode_name(cfg_.kv_mode));
         }
       }
     }
@@ -676,6 +732,7 @@ class Mistral5GpuBackend final : public serve::Backend {
     info_.expert_residency = ei.expert_residency;
     info_.logprobs = true;
     info_.supports_ko_en_penalty = false;
+    info_.supports_lang_guard = false;
     switch (ei.kv_mode) {
       case KvMode::F16: info_.lossy.push_back("kv_fp16"); break;
       case KvMode::K32V16: info_.lossy.push_back("kv_k32"); break;
@@ -840,6 +897,7 @@ class Mistral5GpuBackend final : public serve::Backend {
       }
       notes += std::format("mistral5: vision encoder auto-discovery skipped ({})\n", e.what());
     }
+    publish_engine_state_locked();
   }
 
   const serve::BackendInfo& info() const override { return info_; }
@@ -909,6 +967,8 @@ class Mistral5GpuBackend final : public serve::Backend {
 
   void prefill(std::vector<serve::PrefillItem>& items) override {
     std::lock_guard<std::mutex> lk(mu_);
+    bool st_dirty = false;
+    StatsSyncGuard stats_sync{*this, st_dirty};
     if (!eng_) fail("mistral5: backend is sleeping");
     const double t0 = now_sec();
     for (auto& it : items) {
@@ -920,6 +980,7 @@ class Mistral5GpuBackend final : public serve::Backend {
           slot_spec_pol_[static_cast<size_t>(it.slot)].reset_request();
         }
       }
+      st_dirty = true;
       try {
         eng_->prefill(it.slot, it.tokens, it.want_logits, it.want_logits ? &it.logits : nullptr,
                       nullptr, false, nullptr, it.cancel_fn,
@@ -938,11 +999,16 @@ class Mistral5GpuBackend final : public serve::Backend {
       append_slot_hist(it.slot, it.tokens.data(), it.tokens.size());
       st_.prefill_tokens += it.tokens.size();
     }
+    st_dirty = true;
     st_.prefill_ms += (now_sec() - t0) * 1e3;
+    sync_cached_stats_locked();
+    st_dirty = false;
   }
 
   void decode(std::vector<serve::DecodeItem>& items) override {
     std::lock_guard<std::mutex> lk(mu_);
+    bool st_dirty = false;
+    StatsSyncGuard stats_sync{*this, st_dirty};
     if (items.empty()) return;
     if (!eng_) fail("mistral5: backend is sleeping");
     const double t0 = now_sec();
@@ -1126,6 +1192,7 @@ class Mistral5GpuBackend final : public serve::Backend {
         }
         StepOut so;
         const double t_ar0 = now_sec();
+        st_dirty = true;
         try {
           eng_->decode_batch(rows, so);
         } catch (const DeviceFaultError&) {
@@ -1200,6 +1267,7 @@ class Mistral5GpuBackend final : public serve::Backend {
           }
         }
       }
+      st_dirty = true;
       st_.decode_rows += plain_idx.size();
     }
 
@@ -1440,6 +1508,7 @@ class Mistral5GpuBackend final : public serve::Backend {
               std::vector<int32_t> d_argmax;
               std::vector<float> d_conf;
               const double td0 = now_sec();
+              st_dirty = true;
               try {
                 eng_->mtp_draft_batch_shaped(d_slots, d_toks, step == 0, batch_topk, d_shapes, d_tk, d_argmax,
                                              any_want_conf ? &d_conf : nullptr);
@@ -1479,6 +1548,7 @@ class Mistral5GpuBackend final : public serve::Backend {
           std::vector<int32_t> d_argmax;
           std::vector<float> d_conf;
           const double td0 = now_sec();
+          st_dirty = true;
           try {
             eng_->mtp_draft_batch(d_slots, d_toks, step == 0, any_want_lg, d_logits, d_argmax,
                                   any_want_conf ? &d_conf : nullptr);
@@ -1604,6 +1674,7 @@ class Mistral5GpuBackend final : public serve::Backend {
           const bool want_lp = (it.want_top_logprobs >= 0);
           vin[k].tokens.reserve(trees[k].nodes.size());
           for (const auto& nd : trees[k].nodes) vin[k].tokens.push_back(nd.token);
+          st_dirty = true;
           st_.decode_rows += vin[k].tokens.size();
 
           int vtk = 0;
@@ -1681,6 +1752,7 @@ class Mistral5GpuBackend final : public serve::Backend {
 
         std::vector<ChainVerifyOut> vout;
         const double t_ver0 = now_sec();
+        st_dirty = true;
         try {
           eng_->verify_chains(vin, vout);
         } catch (const DeviceFaultError&) {
@@ -1950,6 +2022,7 @@ class Mistral5GpuBackend final : public serve::Backend {
             commits[k].n_accept_total = 1;
           }
         }
+        st_dirty = true;
         try {
           eng_->commit_chains(commits);
         } catch (const DeviceFaultError&) {
@@ -1967,11 +2040,14 @@ class Mistral5GpuBackend final : public serve::Backend {
       }
     }
 
+    st_dirty = true;
     st_.windows += 1;
     st_.decode_ms += (now_sec() - t0) * 1e3;
     const EngineStats es = eng_->stats();
     st_.misses = es.expert_misses;
     st_.miss_bytes = es.expert_miss_bytes;
+    sync_cached_stats_locked(&es);
+    st_dirty = false;
   }
 
   serve::SnapshotId snapshot(int slot) override {
@@ -1985,6 +2061,7 @@ class Mistral5GpuBackend final : public serve::Backend {
       }
       st_.snapshots += 1;
       st_.snapshot_ms += (now_sec() - t0) * 1e3;
+      sync_cached_stats_locked();
     }
     return id;
   }
@@ -2007,6 +2084,7 @@ class Mistral5GpuBackend final : public serve::Backend {
       }
       st_.restores += 1;
       st_.restore_ms += (now_sec() - t0) * 1e3;
+      sync_cached_stats_locked();
     }
     return ok;
   }
@@ -2023,13 +2101,17 @@ class Mistral5GpuBackend final : public serve::Backend {
   }
 
   serve::BackendStats stats() const override {
-    std::lock_guard<std::mutex> lk(mu_);
-    return st_;
+    std::lock_guard<std::mutex> lk(stat_mu_);
+    return cached_st_;
   }
 
   bool embed(const std::vector<int32_t>& tokens, std::vector<float>& out) override {
     std::lock_guard<std::mutex> lk(mu_);
+    bool st_dirty = false;
+    StatsSyncGuard stats_sync{*this, st_dirty};
     if (!eng_) fail("mistral5: backend is sleeping");
+    // The engine publishes prefill stats before copying the embedding output.
+    st_dirty = true;
     try {
       eng_->embed(tokens, out);
     } catch (const DeviceFaultError&) {
@@ -2043,6 +2125,8 @@ class Mistral5GpuBackend final : public serve::Backend {
     } catch (const std::runtime_error& e) {
       rethrow_m5_classified_error(-1, "embed", e);
     }
+    sync_cached_stats_locked();
+    st_dirty = false;
     return true;
   }
 
@@ -2053,6 +2137,10 @@ class Mistral5GpuBackend final : public serve::Backend {
     eng_.reset();
     snap_hist_.clear();
     for (auto& h : slot_hist_) h.clear();
+    {
+      std::lock_guard<std::mutex> stat_lk(stat_mu_);
+      sleeping_.store(true, std::memory_order_release);
+    }
     return true;
   }
 
@@ -2060,38 +2148,80 @@ class Mistral5GpuBackend final : public serve::Backend {
     std::lock_guard<std::mutex> lk(mu_);
     if (eng_) return true;
     eng_ = std::make_unique<Mistral5Engine>(*mf_, mb_, cfg_);
+    publish_engine_state_locked();
     return true;
   }
 
   bool sleeping() const override {
-    std::lock_guard<std::mutex> lk(mu_);
-    return eng_ == nullptr;
+    return sleeping_.load(std::memory_order_acquire);
   }
 
   std::string status_json() const override {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (!eng_) {
+    if (sleeping_.load(std::memory_order_acquire)) {
       return "{\"arch\":\"mistral5\",\"sleeping\":true}";
     }
-    const EngineStats es = eng_->stats();
+    EngineStats es{};
+    CachedEngineInfo ei{};
+    {
+      std::lock_guard<std::mutex> lk(stat_mu_);
+      if (sleeping_.load(std::memory_order_relaxed)) {
+        return "{\"arch\":\"mistral5\",\"sleeping\":true}";
+      }
+      es = cached_es_;
+      ei = cached_ei_;
+    }
     const double etau = es.mtp_windows > 0
                             ? 1.0 + static_cast<double>(es.mtp_accepted) / static_cast<double>(es.mtp_windows)
                             : 1.0;
     return std::format(
         "{{\"arch\":\"mistral5\",\"world\":{},\"p2p\":{},\"offloading\":{},\"expert_residency\":{:.4f},"
         "\"mtp\":{},\"mtp_depth\":{},\"mtp_etau\":{:.3f},\"prefill_tokens\":{},\"decode_tokens\":{}}}",
-        info_.tp_ep ? eng_->info().world_size : 1,
-        eng_->info().p2p_nvlink ? "true" : "false",
+        info_.tp_ep ? ei.world_size : 1,
+        ei.p2p_nvlink ? "true" : "false",
         info_.offloading ? "true" : "false",
         info_.expert_residency,
         info_.drafter ? "true" : "false",
-        eng_->info().mtp_depth,
+        ei.mtp_depth,
         etau,
         es.prefill_tokens,
         es.decode_tokens);
   }
 
  private:
+  void sync_cached_stats_locked(const EngineStats* pre_fetched_es = nullptr) noexcept {
+    const EngineStats es = pre_fetched_es ? *pre_fetched_es : (eng_ ? eng_->stats() : EngineStats{});
+    std::lock_guard<std::mutex> lk(stat_mu_);
+    cached_st_ = st_;
+    if (pre_fetched_es || eng_) cached_es_ = es;
+  }
+
+  // Caller holds mu_ (or is the constructor). Publishes one complete awake generation.
+  void publish_engine_state_locked() noexcept {
+    if (!eng_) return;
+    const EngineInfo& engine_info = eng_->info();
+    CachedEngineInfo new_ei{};
+    new_ei.world_size = engine_info.world_size;
+    new_ei.p2p_nvlink = engine_info.p2p_nvlink;
+    new_ei.mtp_depth = engine_info.mtp_depth;
+    const EngineStats new_es = eng_->stats();
+    std::lock_guard<std::mutex> lk(stat_mu_);
+    cached_ei_ = new_ei;
+    cached_st_ = st_;
+    cached_es_ = new_es;
+    sleeping_.store(false, std::memory_order_release);
+  }
+
+  struct StatsSyncGuard {
+    Mistral5GpuBackend& self;
+    bool& dirty;
+    StatsSyncGuard(Mistral5GpuBackend& s, bool& d) noexcept : self(s), dirty(d) {}
+    StatsSyncGuard(const StatsSyncGuard&) = delete;
+    StatsSyncGuard& operator=(const StatsSyncGuard&) = delete;
+    ~StatsSyncGuard() {
+      if (dirty) self.sync_cached_stats_locked();
+    }
+  };
+
   void append_slot_hist(int slot, const int32_t* toks, size_t n) {
     if (slot < 0 || static_cast<size_t>(slot) >= slot_hist_.size() || !toks || n == 0) return;
     auto& h = slot_hist_[static_cast<size_t>(slot)];
@@ -2202,7 +2332,16 @@ class Mistral5GpuBackend final : public serve::Backend {
   std::vector<std::vector<int32_t>> slot_hist_;
   std::map<int64_t, std::vector<int32_t>> snap_hist_;
   mutable std::mutex mu_;
+  mutable std::mutex stat_mu_;
   serve::BackendStats st_{};
+  serve::BackendStats cached_st_{};
+  EngineStats cached_es_{};
+  struct CachedEngineInfo {
+    int world_size = 1;
+    bool p2p_nvlink = false;
+    int mtp_depth = 0;
+  } cached_ei_{};
+  std::atomic<bool> sleeping_{false};
 };
 
 struct DecodeSeqResult {
@@ -2561,8 +2700,41 @@ Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o
   if (c.max_requests < 1 || c.max_requests > 4096) {
     fail("mistral5: --max-requests {}: expected in [1, 4096]", c.max_requests);
   }
-  c.max_context = has_opt(norm, "max-context") ? cli::parse_strict_int(get_opt(norm, "max-context"), "--max-context")
-                  : (has_opt(norm, "ctx") ? cli::parse_strict_int(get_opt(norm, "ctx"), "--ctx") : default_ctx);
+  const bool has_num_mctx = has_opt(norm, "max-context") && !is_auto_kw(get_opt(norm, "max-context"));
+  const bool has_num_ctx = has_opt(norm, "ctx") && !is_auto_kw(get_opt(norm, "ctx"));
+  const bool ctx_auto_req =
+      !has_num_mctx && !has_num_ctx &&
+      (flag_on(norm, "ctx-auto") ||
+       (has_opt(norm, "max-context") && is_auto_kw(get_opt(norm, "max-context"))) ||
+       (has_opt(norm, "ctx") && is_auto_kw(get_opt(norm, "ctx"))));
+  if (has_num_mctx) {
+    c.max_context = cli::parse_strict_int(get_opt(norm, "max-context"), "--max-context");
+  } else if (has_num_ctx) {
+    c.max_context = cli::parse_strict_int(get_opt(norm, "ctx"), "--ctx");
+  } else if (ctx_auto_req && probe_devices) {
+    uint64_t min_avail = 0, min_phys = 0;
+    probe::Result pr;
+    probe::Options po;
+    po.measure_memory = false;
+    po.measure_links = false;
+    probe::probe_gpus(pr, po);
+    for (int dev : c.devices) {
+      for (const auto& g : pr.gpus) {
+        if (g.index == dev && g.error.empty()) {
+          const uint64_t b = plan::effective_card_vram_budget(g.vram_total, g.vram_free, g.driver_model, dev);
+          if (b > 0) min_avail = (min_avail == 0) ? b : std::min(min_avail, b);
+          if (g.vram_total > 0) min_phys = (min_phys == 0) ? g.vram_total : std::min(min_phys, g.vram_total);
+          break;
+        }
+      }
+    }
+    c.max_context = choose_mistral5_auto_ctx(min_avail, min_phys, std::max<size_t>(1, c.devices.size()), c.max_requests, 0);
+    std::fprintf(stderr,
+                 "[mistral5] --ctx auto selected max_context=%d (usable_vram=%.2f GB/GPU, slots=%d, devs=%zu)\n",
+                 c.max_context, static_cast<double>(min_avail) / 1e9, c.max_requests, c.devices.size());
+  } else {
+    c.max_context = default_ctx;
+  }
   if (c.max_context < 2) fail("mistral5: --max-context {}: expected >= 2", c.max_context);
   if (has_opt(norm, "max-rows")) {
     c.max_rows = cli::parse_strict_int(get_opt(norm, "max-rows"), "--max-rows");

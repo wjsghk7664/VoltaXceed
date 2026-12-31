@@ -110,6 +110,10 @@ bool resolve_dense_serve_cli_for_test(const std::vector<std::string>& raw_args,
                                       bool& out_kv_fp4,
                                       int& out_port,
                                       std::string& out_error);
+bool resolve_dense_serve_cli_paged_and_chunk_for_test(const std::vector<std::string>& raw_args,
+                                                      int& out_paged_kv_state,
+                                                      int& out_prefill_chunk,
+                                                      std::string& out_error);
 }  // namespace axd::cli
 #if defined(AXD_HAVE_CUDA)
 namespace axd::spec {
@@ -4808,6 +4812,66 @@ void test_v101_codex_r3_lane2_fixes() {
         {"vx", "serve", "m.gguf", "--mode", "exact", "--kv", "q4"}, au, nv, nd, ef, q8, fp4, p, err2);
     AXD_EXPECT(!direct1 && !direct2 && err1 == err2 && !err1.empty(),
                "R3 P1-3: direct axd_main rejects --mode exact + --kv q4 identically in either order");
+
+    // Codex R1 P1-5 & P1-6: config `"paged-kv": false` disables auto paged KV, and `--prefill-chunk` defaults to 0 / honors 2048.
+    const auto cfg_paged_false = std::filesystem::temp_directory_path() / "axd_r1_paged_false_cfg.json";
+    {
+      std::ofstream ofs(cfg_paged_false);
+      ofs << "{\n  \"model\": \"m.gguf\",\n  \"max-slots\": 4,\n  \"paged-kv\": false,\n  \"prefill-chunk\": 2048\n}\n";
+    }
+    int pk_state = -99, pf_chunk = -1;
+    std::string perr;
+    const bool ok_pf_cfg = axd::cli::resolve_dense_serve_cli_paged_and_chunk_for_test(
+        {"vx", "serve", "--config", cfg_paged_false.string()}, pk_state, pf_chunk, perr);
+    std::error_code rm_ec;
+    std::filesystem::remove(cfg_paged_false, rm_ec);
+    AXD_EXPECT(ok_pf_cfg && pk_state == 0 && pf_chunk == 2048,
+               "Codex R1 P1-5/6: config paged-kv=false disables auto paged KV and prefill-chunk=2048 is honored");
+
+    int pk_def = -99, pf_def = -1;
+    const bool ok_pf_def = axd::cli::resolve_dense_serve_cli_paged_and_chunk_for_test(
+        {"vx", "serve", "m.gguf", "--max-slots", "4"}, pk_def, pf_def, perr);
+    AXD_EXPECT(ok_pf_def && pk_def == -1 && pf_def == 0,
+               "Codex R1 P1-5/6: unspecified paged-kv is unset (-1) and prefill-chunk defaults to 0 (auto)");
+
+    // Codex R1 P1-3 & P1-4: GGUF TP=2 SWA layers use per-slot ring buffers (not global paged pool) AND
+    // explicit `--kv-fp4` fails closed on GGUF TP=2.
+    {
+      const auto g12 = axd::model::make_preset_spec("gemma4-12b");
+      const auto rtx3090 = axd::plan::make_preset_card("rtx3090-24g");
+      axd::plan::PlanOptions po_tp;
+      po_tp.max_context = 196608;
+      po_tp.max_slots = 2;
+      po_tp.paged_kv_pool_tokens = 196608;
+      po_tp.kv_fp8_or_q8 = false;
+      po_tp.kv_fp4 = false;
+      po_tp.tp_world = 2;
+      po_tp.parallel_pref = axd::plan::ParallelPref::TensorParallel;
+      po_tp.devices = {0, 1};
+      po_tp.device_vram_free_bytes = {rtx3090.vram_free_bytes, rtx3090.vram_free_bytes};
+      const auto sp_tp = axd::plan::build_split_plan(g12, rtx3090, po_tp);
+      AXD_EXPECT(sp_tp.tp_world == 2 && sp_tp.paged_kv_swa_blocks == 0 && sp_tp.paged_kv_global_blocks > 0 &&
+                     sp_tp.kv_cache_vram_bytes < (12ull << 30),
+                 "Codex R1 P1-3: GGUF TP=2 Gemma4-12B SWA KV uses ring buffers (~0.48 GiB), not global paged pool (30 GiB)");
+
+      po_tp.kv_fp4 = true;
+      bool fp4_rejected = false;
+      try {
+        (void)axd::plan::build_split_plan(g12, rtx3090, po_tp);
+      } catch (const std::exception&) {
+        fp4_rejected = true;
+      }
+      AXD_EXPECT(fp4_rejected, "Codex R1 P1-4: build_split_plan rejects explicit --kv-fp4 on GGUF TP=2 fail-closed");
+
+      bool auto_ctx_fp4_rejected = false;
+      try {
+        (void)axd::plan::recommend_auto_context_length(g12, rtx3090, po_tp);
+      } catch (const std::exception&) {
+        auto_ctx_fp4_rejected = true;
+      }
+      AXD_EXPECT(auto_ctx_fp4_rejected,
+                 "Codex R1 P1-4: recommend_auto_context_length rejects explicit --kv-fp4 on GGUF TP=2 fail-closed");
+    }
   }
 
   // 4. P1-4: Single-slot sampler `min_p = 1.0f` parity with batch sampler.
@@ -5713,6 +5777,60 @@ static void test_xq_kv2_planner_and_cli_validation() {
   std::printf(" [PASS] XQ-KV v2 Planner Validation (head_dim/FITQ/TP/PP/auto-ctx) & CLI Flag Order\n");
 }
 
+void test_paged_kv_admission_control() {
+  std::printf("Test: v1.1.2 Paged KV Admission Control Policy...\n");
+  // 1) Idle GPU always admits head request so a huge prompt can never starve/deadlock
+  AXD_EXPECT(axd::spec::paged_kv_admission_allows(/*active_slots=*/0, /*avail_blocks=*/100,
+                                                  /*active_pending=*/0, /*cand_prompt=*/2000, /*cand_dec=*/192),
+             "Idle scheduler always admits head job regardless of pool size");
+
+  // 2) Large H100 pool (460K tokens = 28,750 blocks):
+  //    Long-context rewrite_essay (12K in = 750 blks, 3K out = 188 blks):
+  //    With 24 active slots using 18,000 pinned blocks (avail = 10,750) and 24*188 = 4,512 decode reserve,
+  //    admitting slot 25 needs 4,512 + 750 + 188 = 5,450 <= 10,750 (ALLOW),
+  //    while once 30 slots are active (avail = 6,250, pending = 30*188 = 5,640),
+  //    admitting slot 31 needs 5,640 + 750 + 188 = 6,578 > 6,250 (BACKPRESSURE -> stays queued, 0 503s!)
+  const int r_large = axd::spec::paged_kv_decode_reserve_blocks(3000, 28750, 16);
+  AXD_EXPECT(r_large == 188, "Large pool reserves exact ceil(3000/16)=188 decode blocks");
+  AXD_EXPECT(axd::spec::paged_kv_decode_reserve_blocks(16384, 28750, 16) == 192,
+             "Large pool caps per-slot decode reserve at 192 blocks (3,072 tok)");
+  AXD_EXPECT(axd::spec::paged_kv_admission_allows(24, 10750, 24 * 188, 750, 188),
+             "H100 460K pool admits 25th 12K+3K slot cleanly");
+  AXD_EXPECT(!axd::spec::paged_kv_admission_allows(30, 6250, 30 * 188, 750, 188),
+             "H100 460K pool queues 31st 12K+3K slot instead of triggering 503 KV preemption");
+
+  // 3) Short-context burst (write_essay: 100 in = 7 blks, 3K out = 188 blks):
+  //    Even with 127 active slots, 127*188 + 7 + 188 = 24,071 <= 27,861 -> all 128 slots admit!
+  AXD_EXPECT(axd::spec::paged_kv_admission_allows(127, 27861, 127 * 188, 7, 188),
+             "H100 460K pool admits all 128 short-prompt write_essay slots without throttling");
+
+  // 4) Small-VRAM pool (< 4096 blocks, e.g., 16GB V100 with 2,048 blocks) caps decode reserve at 32 blocks (512 tok)
+  AXD_EXPECT(axd::spec::paged_kv_decode_reserve_blocks(4096, 2048, 16) == 32,
+             "Small-VRAM pool caps decode reserve at 32 blocks (512 tok)");
+
+  // 5) Eager preallocation (`prepare_slot_for_prompt`) vs lazy TP allocation:
+  //    512-block pool; Slot A (5,632 in = 352 blks, 128 out = 8 blks) preallocates all 352 prompt blocks
+  //    so `avail = 160`, `unallocated_pf(A) = 0`, `active_pending = 8`.
+  //    Slot B (2,048 in = 128 blks, 1 out = 1 blk) needs `8 + 128 + 1 = 137 <= 160` -> ADMIT cleanly!
+  const int a_unalloc_eager = axd::spec::paged_kv_unallocated_blocks(5632, /*allocated_blocks=*/352, 16);
+  const int a_dec_res = axd::spec::paged_kv_decode_reserve_blocks(128, 512, 16);
+  AXD_EXPECT(a_unalloc_eager == 0 && a_dec_res == 8,
+             "Eager-preallocated prompt reports 0 unallocated prompt blocks (no double-counting)");
+  AXD_EXPECT(axd::spec::paged_kv_admission_allows(/*active_slots=*/1, /*avail_blocks=*/160,
+                                                  a_unalloc_eager + a_dec_res, 128, 1),
+             "512-block pool admits 2048-tok B alongside eager-preallocated 5632-tok A");
+  //    Preallocated Slot B prefill chunk (0 -> 512 tok = 32 blks) needs 0 additional blocks (no false 503!):
+  AXD_EXPECT(axd::spec::paged_kv_unallocated_blocks(512, /*allocated_blocks=*/128, 16) == 0,
+             "Preallocated prompt chunk needs 0 additional KV blocks");
+  //    Lazy TP2 backend (Slot A has only 32 blocks allocated of 352 prompt blocks -> 320 unallocated):
+  const int a_unalloc_lazy = axd::spec::paged_kv_unallocated_blocks(5632, /*allocated_blocks=*/32, 16);
+  AXD_EXPECT(a_unalloc_lazy == 320, "Lazy backend counts exact remaining unallocated prompt blocks");
+  AXD_EXPECT(!axd::spec::paged_kv_admission_allows(/*active_slots=*/1, /*avail_blocks=*/480,
+                                                   a_unalloc_lazy + a_dec_res, 200, 1),
+             "Lazy backend holds back candidate whose prompt would exceed pool after A finishes allocating");
+  std::printf(" [PASS] v1.1.2 Paged KV Admission Control Policy\n");
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("Running AmpereXceed-Dense Host Unit Tests...\n");
@@ -5744,6 +5862,7 @@ int main() {
     test_xq_v22_cpu_avx2_and_dflash_state();
     test_xq_kv2_planner_and_cli_validation();
     test_fitq2_dense_avx2_and_discovery();
+    test_paged_kv_admission_control();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();

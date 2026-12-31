@@ -73,6 +73,7 @@ struct SpecConfig {
   int mtp_resident = -1;        // MTP routed experts kept in VRAM slots (LRU over passes, misses pulled from mapped host memory
                                 // inside the pass, same bytes: bits unchanged); the freed VRAM goes to S3's cells; >= n_expert = all;
                                 // < 0 = the registry decides (entry mtp_resident/lru: <= 24 GB class cards, 448 slots)
+  bool mtp_resident_auto_hint = false;  // true when an auto policy (e.g. DMTP diet) sets mtp_resident >= 0 so load_drafter still runs #80 auto RAM/VRAM guards
   int ple_ahead = 0;            // PLE rows read ahead on the SSD queue (one-step read-ahead): 0 = a main window gathers
                                 // its rows in fill, as before; 1 = fill queues them and they are gathered at the graph launch,
                                 // after S3's before_launch; 2 = 1 + the next root's rows at commit and every drafted node's rows

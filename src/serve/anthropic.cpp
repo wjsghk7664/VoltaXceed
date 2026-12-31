@@ -494,6 +494,7 @@ AnthropicResult anthropic_messages(Api& api, const std::string& body, const std:
     int64_t cached_tok = 0;
     std::shared_ptr<const std::atomic<int64_t>> reused_tok_ptr;
     std::shared_ptr<std::string> matched_stop_ptr;
+    std::shared_ptr<EventQueue> stream_q;
 
     void ensure_started(std::string& out) {
       if (started) return;
@@ -560,10 +561,19 @@ AnthropicResult anthropic_messages(Api& api, const std::string& body, const std:
   st->in_tok = r.prompt_tokens;
   st->reused_tok_ptr = r.reused_tokens;
   st->matched_stop_ptr = r.matched_stop;
+  st->stream_q = r.stream;
 
   auto mapper = [st](const std::string& ev) -> std::string {
     std::string out;
     if (ev == "[DONE]") {
+      if (st->stream_q && st->stream_q->cancelled()) {
+        if (!st->finished) {
+          st->finished = true;
+          st->close_current_block(out);
+          out += sse_event("error", {{"type", "error"}, {"error", {{"type", "api_error"}, {"message", "request cancelled"}}}});
+        }
+        return out;
+      }
       st->finish_stream(out);
       return out;
     }

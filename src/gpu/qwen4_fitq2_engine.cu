@@ -3,14 +3,17 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <format>
 #include <fstream>
 #include <numeric>
 #include <set>
+#include <string_view>
 #include <unordered_map>
 
 #include "core/error.h"
@@ -820,6 +823,8 @@ struct Qwen4Fitq2Engine::Impl {
       L.moe_meta.a8_block_size = f2.a8_block_size().value_or(0);
       L.moe_meta.shared_gu_rot_in = true;
       L.moe_meta.gu_rot_in = -1;
+      L.moe_meta.all_down_rot_in_1_or_128 = true;
+      L.moe_meta.max_down_rot_in = 1;
       const std::string ep = "layers." + std::to_string(l) + ".mlp.experts.";
       for (int e = 0; e < hp.n_expert; ++e) {
         const std::string eb = ep + std::to_string(e) + ".";
@@ -884,6 +889,8 @@ struct Qwen4Fitq2Engine::Impl {
         }
         if (gmd.rot_out > 1) L.moe_meta.any_gu_rot_out = true;
         if (dmd.rot_out > 1) L.moe_meta.any_down_rot_out = true;
+        if (dmd.rot_in > 1 && dmd.rot_in != 128) L.moe_meta.all_down_rot_in_1_or_128 = false;
+        L.moe_meta.max_down_rot_in = std::max(L.moe_meta.max_down_rot_in, dmd.rot_in);
 
         used_exp_bytes += need;
         ++vram_experts;
@@ -918,6 +925,75 @@ struct Qwen4Fitq2Engine::Impl {
     scratch.release();
     for (void* p : dev_allocs) cudaFree(p);
     if (stream) cudaStreamDestroy(stream);
+  }
+
+  static bool can_share_a8(const Fitq2MatDesc& a, const Fitq2MatDesc& b, bool use_a8) {
+    return use_a8 &&
+           a.kind != StorageKind::Exact && b.kind != StorageKind::Exact &&
+           a.rot_in > 1 && a.rot_in == b.rot_in &&
+           a.d_sig_in == b.d_sig_in &&
+           a.a8_block_size == b.a8_block_size &&
+           a.K == b.K;
+  }
+
+  void run_linear_pair_shared_a8(const Fitq2MatDesc& m0, float* y0, const char* tag0,
+                                 const Fitq2MatDesc& m1, float* y1, const char* tag1,
+                                 const float* d_x, int M, bool use_a8) {
+    if (can_share_a8(m0, m1, use_a8)) {
+      const int b_a8 = static_cast<int>(effective_a8_block_size(m0.K, m0.a8_block_size));
+      const int max_dim = std::max(m0.K, std::max(m0.N, m1.N));
+      check_cuda(scratch.ensure_linear(M, max_dim, b_a8), "shared_a8.ensure");
+      check_cuda(launch_fitq2_rot_quant_a8_f32(
+                     d_x, M, m0.K, m0.d_sig_in, m0.rot_in, b_a8,
+                     scratch.d_a8, scratch.d_scale, scratch.d_sum_a, scratch.d_rot_tmp, stream),
+                 "shared_a8.quant");
+      check_cuda(launch_fitq2_linear_prequant_a8(
+                     m0, scratch.d_a8, scratch.d_scale, scratch.d_sum_a, M, b_a8, y0, scratch, false, stream),
+                 tag0);
+      check_cuda(launch_fitq2_linear_prequant_a8(
+                     m1, scratch.d_a8, scratch.d_scale, scratch.d_sum_a, M, b_a8, y1, scratch, false, stream),
+                 tag1);
+      return;
+    }
+    check_cuda(launch_fitq2_linear_f32(m0, d_x, M, y0, scratch, use_a8, false, false, stream), tag0);
+    check_cuda(launch_fitq2_linear_f32(m1, d_x, M, y1, scratch, use_a8, false, false, stream), tag1);
+  }
+
+  void run_linear_triple_shared_a8(const Fitq2MatDesc& m0, float* y0, const char* tag0,
+                                   const Fitq2MatDesc& m1, float* y1, const char* tag1,
+                                   const Fitq2MatDesc& m2, float* y2, const char* tag2,
+                                   const float* d_x, int M, bool use_a8) {
+    const bool m01 = can_share_a8(m0, m1, use_a8);
+    const bool m02 = can_share_a8(m0, m2, use_a8);
+    if (m01 || m02) {
+      const int b_a8 = static_cast<int>(effective_a8_block_size(m0.K, m0.a8_block_size));
+      int max_dim = std::max(m0.K, m0.N);
+      if (m01) max_dim = std::max(max_dim, m1.N);
+      if (m02) max_dim = std::max(max_dim, m2.N);
+      check_cuda(scratch.ensure_linear(M, max_dim, b_a8), "shared_a8_3.ensure");
+      check_cuda(launch_fitq2_rot_quant_a8_f32(
+                     d_x, M, m0.K, m0.d_sig_in, m0.rot_in, b_a8,
+                     scratch.d_a8, scratch.d_scale, scratch.d_sum_a, scratch.d_rot_tmp, stream),
+                 "shared_a8_3.quant");
+      check_cuda(launch_fitq2_linear_prequant_a8(
+                     m0, scratch.d_a8, scratch.d_scale, scratch.d_sum_a, M, b_a8, y0, scratch, false, stream),
+                 tag0);
+      if (m01) {
+        check_cuda(launch_fitq2_linear_prequant_a8(
+                       m1, scratch.d_a8, scratch.d_scale, scratch.d_sum_a, M, b_a8, y1, scratch, false, stream),
+                   tag1);
+      }
+      if (m02) {
+        check_cuda(launch_fitq2_linear_prequant_a8(
+                       m2, scratch.d_a8, scratch.d_scale, scratch.d_sum_a, M, b_a8, y2, scratch, false, stream),
+                   tag2);
+      }
+      if (!m01) check_cuda(launch_fitq2_linear_f32(m1, d_x, M, y1, scratch, use_a8, false, false, stream), tag1);
+      if (!m02) check_cuda(launch_fitq2_linear_f32(m2, d_x, M, y2, scratch, use_a8, false, false, stream), tag2);
+      return;
+    }
+    check_cuda(launch_fitq2_linear_f32(m0, d_x, M, y0, scratch, use_a8, false, false, stream), tag0);
+    run_linear_pair_shared_a8(m1, y1, tag1, m2, y2, tag2, d_x, M, use_a8);
   }
 
   void run_hc_mix(const HcDev& hc) {
@@ -995,8 +1071,7 @@ struct Qwen4Fitq2Engine::Impl {
         check_cuda(cudaMalloc(&d_ple_in, h_ple_emb.size() * sizeof(float)), "ple.malloc");
         check_cuda(cudaMemcpyAsync(d_ple_in, h_ple_emb.data(), h_ple_emb.size() * sizeof(float),
                                    cudaMemcpyHostToDevice, stream), "ple.h2d");
-        check_cuda(launch_fitq2_linear_f32(L.ple_key, d_ple_in, 1, d_hc_mw, scratch, use_a8, false, false, stream), "ple.key");
-        check_cuda(launch_fitq2_linear_f32(L.ple_value, d_ple_in, 1, d_mixed, scratch, use_a8, false, false, stream), "ple.val");
+        run_linear_pair_shared_a8(L.ple_key, d_hc_mw, "ple.key", L.ple_value, d_mixed, "ple.val", d_ple_in, 1, use_a8);
         std::vector<float> h_key(static_cast<size_t>(HCH)), h_val(static_cast<size_t>(H)), h_hyp(static_cast<size_t>(HCH));
         check_cuda(cudaMemcpyAsync(h_key.data(), d_hc_mw, h_key.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "ple.d2h_k");
         check_cuda(cudaMemcpyAsync(h_val.data(), d_mixed, h_val.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "ple.d2h_v");
@@ -1059,8 +1134,7 @@ struct Qwen4Fitq2Engine::Impl {
       // ---- Mixer block (GDN or QSA) ----
       run_hc_mix(L.hc_attn);
       if (L.kind == model::LayerKind::GDN) {
-        check_cuda(launch_fitq2_linear_f32(L.gdn_qkv, d_mixed, 1, d_qkv, scratch, use_a8, false, false, stream), "gdn.qkv");
-        check_cuda(launch_fitq2_linear_f32(L.gdn_z, d_mixed, 1, d_z, scratch, use_a8, false, false, stream), "gdn.z");
+        run_linear_pair_shared_a8(L.gdn_qkv, d_qkv, "gdn.qkv", L.gdn_z, d_z, "gdn.z", d_mixed, 1, use_a8);
         check_cuda(launch_fitq2_linear_f32(L.gdn_a, d_mixed, 1, d_a, scratch, false, false, false, stream), "gdn.a");
         check_cuda(launch_fitq2_linear_f32(L.gdn_b, d_mixed, 1, d_b, scratch, false, false, false, stream), "gdn.b");
         k_q4f2_gdn_conv_step<<<(conv_dim + 255) / 256, 256, 0, stream>>>(
@@ -1070,9 +1144,8 @@ struct Qwen4Fitq2Engine::Impl {
             sl.d_gdn_S[static_cast<size_t>(l)], d_o, k_heads, v_heads, kd, vd, eps);
         check_cuda(launch_fitq2_linear_f32(L.gdn_out, d_o, 1, d_y, scratch, use_a8, false, false, stream), "gdn.out");
       } else {
-        check_cuda(launch_fitq2_linear_f32(L.q_proj, d_mixed, 1, d_qg, scratch, use_a8, false, false, stream), "qsa.q");
-        check_cuda(launch_fitq2_linear_f32(L.k_proj, d_mixed, 1, d_k, scratch, use_a8, false, false, stream), "qsa.k");
-        check_cuda(launch_fitq2_linear_f32(L.v_proj, d_mixed, 1, d_v, scratch, use_a8, false, false, stream), "qsa.v");
+        run_linear_triple_shared_a8(
+            L.q_proj, d_qg, "qsa.q", L.k_proj, d_k, "qsa.k", L.v_proj, d_v, "qsa.v", d_mixed, 1, use_a8);
         k_q4f2_qsa_prep_q<<<q_heads, 256, 0, stream>>>(
             d_qg, L.d_q_norm, d_inv_freq, d_q, d_gate, q_heads, hd, rot_dim, sl.pos, eps);
         float* k_pos = sl.d_k_cache[static_cast<size_t>(l)] + static_cast<size_t>(sl.pos) * kv_heads * hd;
@@ -1093,9 +1166,8 @@ struct Qwen4Fitq2Engine::Impl {
       k_q4f2_router_topk<<<1, 256, 0, stream>>>(
           d_router_logits, 1, hp.n_expert, hp.n_expert_used, d_topk_ids, d_topk_weights);
 
-      // Shared expert
-      check_cuda(launch_fitq2_linear_f32(L.sh_gate, d_mixed, 1, d_sh_g, scratch, use_a8, false, false, stream), "sh.gate");
-      check_cuda(launch_fitq2_linear_f32(L.sh_up, d_mixed, 1, d_sh_u, scratch, use_a8, false, false, stream), "sh.up");
+      // Shared expert (reuses single rot_in + A8 quantization across sh_gate & sh_up when signatures match)
+      run_linear_pair_shared_a8(L.sh_gate, d_sh_g, "sh.gate", L.sh_up, d_sh_u, "sh.up", d_mixed, 1, use_a8);
       k_q4f2_swiglu_mul<<<(hp.shared_ff + 255) / 256, 256, 0, stream>>>(d_sh_g, d_sh_u, d_sh_mid, static_cast<size_t>(hp.shared_ff));
       check_cuda(launch_fitq2_linear_f32(L.sh_down, d_sh_mid, 1, d_sh_out, scratch, use_a8, false, false, stream), "sh.down");
       check_cuda(launch_fitq2_linear_f32(L.sh_expert_gate, d_mixed, 1, d_sh_gate_logit, scratch, false, false, false, stream), "sh.egate");
@@ -1172,23 +1244,26 @@ Qwen4Fitq2Engine::Qwen4Fitq2Engine(const gguf::ModelFiles& mf, const model::Mode
 Qwen4Fitq2Engine::~Qwen4Fitq2Engine() = default;
 
 int Qwen4Fitq2Engine::open_slot() {
+  check_cuda(cudaSetDevice(impl_->cfg.device), "qwen4_fitq2.open_slot.cudaSetDevice");
   for (int i = 0; i < static_cast<int>(impl_->slots.size()); ++i) {
     auto& sl = impl_->slots[static_cast<size_t>(i)];
     if (!sl.in_use) {
-      sl.in_use = true;
       sl.pos = 0;
       sl.history.clear();
       sl.ple_conv_hist.clear();
       for (int l = 0; l < impl_->hp.n_layer; ++l) {
         if (impl_->kinds[static_cast<size_t>(l)] == model::LayerKind::GDN) {
-          cudaMemsetAsync(sl.d_conv_state[static_cast<size_t>(l)], 0,
-                          static_cast<size_t>(std::max(1, impl_->conv_k - 1)) * impl_->conv_dim * sizeof(float),
-                          impl_->stream);
-          cudaMemsetAsync(sl.d_gdn_S[static_cast<size_t>(l)], 0,
-                          static_cast<size_t>(impl_->v_heads) * impl_->kd * impl_->vd * sizeof(float),
-                          impl_->stream);
+          check_cuda(cudaMemsetAsync(sl.d_conv_state[static_cast<size_t>(l)], 0,
+                                     static_cast<size_t>(std::max(1, impl_->conv_k - 1)) * impl_->conv_dim * sizeof(float),
+                                     impl_->stream),
+                     "qwen4_fitq2.open_slot.conv_zero");
+          check_cuda(cudaMemsetAsync(sl.d_gdn_S[static_cast<size_t>(l)], 0,
+                                     static_cast<size_t>(impl_->v_heads) * impl_->kd * impl_->vd * sizeof(float),
+                                     impl_->stream),
+                     "qwen4_fitq2.open_slot.gdn_zero");
         }
       }
+      sl.in_use = true;
       return i;
     }
   }
@@ -1214,6 +1289,7 @@ void Qwen4Fitq2Engine::forward_tokens(int slot, const std::vector<int32_t>& toke
   if (slot < 0 || slot >= static_cast<int>(impl_->slots.size()) || !impl_->slots[static_cast<size_t>(slot)].in_use) {
     fail("qwen4_fitq2: invalid slot {}", slot);
   }
+  check_cuda(cudaSetDevice(impl_->cfg.device), "qwen4_fitq2.forward_tokens.cudaSetDevice");
   auto& sl = impl_->slots[static_cast<size_t>(slot)];
   for (size_t i = 0; i < tokens.size(); ++i) {
     const bool is_last = (i + 1 == tokens.size());
@@ -1236,19 +1312,106 @@ std::string Qwen4Fitq2Engine::load_report() const { return impl_->report; }
 
 namespace {
 
+int parse_q4f2_device(std::string_view raw_spec) {
+  auto trim_sv = [](std::string_view sv) -> std::string {
+    size_t b = 0, e = sv.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(sv[b]))) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(sv[e - 1]))) --e;
+    return std::string(sv.substr(b, e - b));
+  };
+  auto lower_str = [](std::string s) {
+    for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return s;
+  };
+  std::string tok = trim_sv(raw_spec);
+  // Take first entry if a comma/semicolon list was passed via `--stages`.
+  const size_t sep = tok.find_first_of(",;");
+  if (sep != std::string::npos) tok = trim_sv(std::string_view(tok).substr(0, sep));
+  // Strip optional `:layers` suffix while preserving PCI bus IDs (`0000:01:00.0`).
+  const size_t c1 = tok.find(':');
+  if (c1 != std::string::npos && tok.find(':', c1 + 1) == std::string::npos &&
+      tok.find('.', c1 + 1) == std::string::npos) {
+    tok = tok.substr(0, c1);
+  }
+  const std::string tl = lower_str(tok);
+  if (tl.empty() || tl == "auto" || tl == "all") return 0;
+
+  int n_devs = 0;
+  if (cudaGetDeviceCount(&n_devs) != cudaSuccess) {
+    (void)cudaGetLastError();
+    n_devs = 0;
+  }
+
+  bool all_digits = true;
+  for (char ch : tok) {
+    if (ch < '0' || ch > '9') {
+      all_digits = false;
+      break;
+    }
+  }
+  if (all_digits) {
+    char* endp = nullptr;
+    const long long idx = std::strtoll(tok.c_str(), &endp, 10);
+    if (!endp || *endp != '\0' || idx < 0 || idx > 1024 || (n_devs > 0 && idx >= n_devs)) {
+      fail("qwen4_fitq2: invalid CUDA device index '{}' ({} visible device(s))", tok, n_devs);
+    }
+    return static_cast<int>(idx);
+  }
+
+  int pci_dev = -1;
+  if (cudaDeviceGetByPCIBusId(&pci_dev, tok.c_str()) == cudaSuccess && pci_dev >= 0) {
+    return pci_dev;
+  }
+  (void)cudaGetLastError();
+
+  for (int i = 0; i < n_devs; ++i) {
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, i) == cudaSuccess) {
+      char uuid_buf[64];
+      const auto* b = reinterpret_cast<const unsigned char*>(prop.uuid.bytes);
+      std::snprintf(uuid_buf, sizeof(uuid_buf),
+                    "gpu-%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                    b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                    b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+      const std::string ul(uuid_buf);
+      if (ul == tl || (tl.size() >= 6 && ul.rfind(tl, 0) == 0)) return i;
+    }
+    char bus_buf[64] = {};
+    if (cudaDeviceGetPCIBusId(bus_buf, static_cast<int>(sizeof(bus_buf)), i) == cudaSuccess) {
+      const std::string bl = lower_str(bus_buf);
+      if (bl == tl || (tl.size() >= 2 && bl.find(tl) != std::string::npos)) return i;
+    }
+  }
+  (void)cudaGetLastError();
+  fail("qwen4_fitq2: unknown or unavailable GPU specifier '{}'", tok);
+}
+
 Config parse_cfg(const std::map<std::string, std::string>& opt) {
   Config c;
   auto get = [&](const char* k, const char* d) -> std::string {
     auto it = opt.find(k);
     return it == opt.end() ? std::string(d) : it->second;
   };
-  if (opt.count("device")) c.device = std::stoi(get("device", "0"));
-  if (opt.count("max-requests")) c.max_requests = std::max(1, std::stoi(get("max-requests", "4")));
-  if (opt.count("max-context")) c.max_context = std::max(64, std::stoi(get("max-context", "8192")));
-  else if (opt.count("ctx")) c.max_context = std::max(64, std::stoi(get("ctx", "8192")));
+  if (opt.count("device") && !get("device", "").empty()) {
+    c.device = parse_q4f2_device(get("device", "0"));
+  } else if (opt.count("stages") && !get("stages", "").empty()) {
+    c.device = parse_q4f2_device(get("stages", "0"));
+  } else if (opt.count("devices") && !get("devices", "").empty()) {
+    c.device = parse_q4f2_device(get("devices", "0"));
+  }
+  if (!get("max-requests", "").empty()) c.max_requests = std::max(1, std::stoi(get("max-requests", "4")));
+  else if (!get("slots", "").empty()) c.max_requests = std::max(1, std::stoi(get("slots", "4")));
+  else if (!get("max-slots", "").empty()) c.max_requests = std::max(1, std::stoi(get("max-slots", "4")));
+  if (!get("max-context", "").empty()) c.max_context = std::max(64, std::stoi(get("max-context", "8192")));
+  else if (!get("ctx", "").empty()) c.max_context = std::max(64, std::stoi(get("ctx", "8192")));
   if (opt.count("expert-vram-gb")) c.expert_vram_gb = std::stod(get("expert-vram-gb", "-1"));
   if (opt.count("vram-margin-gb")) c.vram_margin_gb = std::stod(get("vram-margin-gb", "0.5"));
-  if (opt.count("mode") && get("mode", "") == "exact") c.exact_mode = true;
+  std::string mode_val = get("mode", "");
+  if (mode_val.empty()) {
+    if (const char* em = std::getenv("VX_MODE"); em && *em) mode_val = em;
+  }
+  for (char& ch : mode_val) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  if (mode_val == "exact" || mode_val == "reproducible") c.exact_mode = true;
   return c;
 }
 
@@ -1267,6 +1430,8 @@ class Qwen4Fitq2ServeBackend final : public serve::Backend {
     info_.expert_residency = eng_.expert_residency();
     info_.n_embd = eng_.n_embd();
     info_.logprobs = true;
+    info_.supports_lang_guard = false;
+    info_.supports_ko_en_penalty = false;
     notes += eng_.load_report();
   }
 
@@ -1296,14 +1461,22 @@ class Qwen4Fitq2ServeBackend final : public serve::Backend {
         spec::SamplerState st_next = spec::advance(*it.st, *it.cfg, it.root).committed();
         spec::apply_mask_and_penalties(logits, *it.cfg, st_next);
         const auto dist = spec::truncate_softmax(logits, *it.cfg);
-        if (!dist.empty()) {
-          if (it.cfg->greedy()) {
-            next_tok = dist.argmax();
-          } else {
-            const double u = spec::uniform(it.seed, eng_.position(it.slot), 0, 0, spec::Draw::Plain);
-            const int32_t idx = spec::sample_index(dist, u);
-            next_tok = dist.tok[static_cast<size_t>(std::clamp<int32_t>(idx, 0, static_cast<int32_t>(dist.size()) - 1))];
+        if (dist.empty()) {
+          if (items.size() == 1) {
+            fail_request(it.slot, "grammar masked all tokens");
           }
+          it.out.clear();
+          it.logprobs.clear();
+          it.error_status = 400;
+          it.error_msg = "grammar masked all tokens";
+          continue;
+        }
+        if (it.cfg->greedy()) {
+          next_tok = dist.argmax();
+        } else {
+          const double u = spec::uniform(it.seed, eng_.position(it.slot), 0, 0, spec::Draw::Plain);
+          const int32_t idx = spec::sample_index(dist, u);
+          next_tok = dist.tok[static_cast<size_t>(std::clamp<int32_t>(idx, 0, static_cast<int32_t>(dist.size()) - 1))];
         }
         *it.st = std::move(st_next);
       }
@@ -1387,7 +1560,7 @@ int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
 
 int run_cli_kcheck(const gguf::ModelFiles& /*mf*/, const model::ModelBinding& /*mb*/,
                    const std::map<std::string, std::string>& opt) {
-  const int dev = opt.count("device") ? std::stoi(opt.at("device")) : 0;
+  const int dev = opt.count("device") ? parse_q4f2_device(opt.at("device")) : 0;
   return fitq2::gpu::run_fitq2_moe_synthetic_kcheck(dev) == 0 ? 0 : 2;
 }
 

@@ -32,6 +32,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -1100,11 +1101,32 @@ __global__ void __launch_bounds__(128, 4) k_turingq_tq4_gemv_smalln_sm75(
 // =================================================================================================
 // 5. Smart Cycle 3 TuringQ (TQ4) Dispatcher (GEMV + Split-K + 64x64 + 128x64 DB + 0-Spill 128x128)
 // =================================================================================================
+inline int turingq_device_sm_count() {
+  static std::atomic<int> cached[64]{};
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+    (void)cudaGetLastError();
+    return 72;
+  }
+  int sms = cached[dev].load(std::memory_order_acquire);
+  if (sms > 0) return sms;
+  if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms <= 0) {
+    (void)cudaGetLastError();
+    sms = 72;
+  }
+  cached[dev].store(sms, std::memory_order_release);
+  return sms;
+}
+
 inline void launch_turingq_tq4_gemm_prequant(
     const Tq4Block16x128* w_blk, const Tq4Act128BS* x_act,
     int M, int N, int K, float* y, int64_t ldy, cudaStream_t s, bool w4a4) {
   if (M <= 0 || N <= 0 || K <= 0 || (K & 127) != 0) return;
   const int nb128 = K >> 7;
+  const uint64_t sms = static_cast<uint64_t>(turingq_device_sm_count());
+  const uint64_t thr_128x128 = 2ULL * sms;
+  const uint64_t thr_128x64 = (4ULL * sms) / 3ULL;
+  const uint64_t thr_64x64_sk = sms;
   const unsigned gm16 = static_cast<unsigned>((M + 15) / 16);
   const unsigned gm64 = static_cast<unsigned>((M + 63) / 64);
   const unsigned gn64 = static_cast<unsigned>((N + 63) / 64);
@@ -1118,19 +1140,19 @@ inline void launch_turingq_tq4_gemm_prequant(
     return;
   }
 
-  // 2. Large-grid high-AI 128x128: require >= 128 CTAs (>= 1.78 CTAs/SM on 72-SM RTX 6000 -> no 64-CTA cliff!)
-  const bool use_128x128 = (N >= 128) && (static_cast<uint64_t>(gm128) * gn128 >= 128ULL);
+  // 2. Large-grid high-AI 128x128: require >= 2*sms CTAs (80 on 40-SM T4, 144 on 72-SM RTX 6000 -> no SM cliff!)
+  const bool use_128x128 = (N >= 128) && (static_cast<uint64_t>(gm128) * gn128 >= thr_128x128);
   if (use_128x128) {
     if (w4a4) k_turingq_tq4_imma4_128x128_sm75<true><<<dim3(gm128, gn128), 256, 0, s>>>(w_blk, x_act, M, N, K, y, ldy);
     else      k_turingq_tq4_imma4_128x128_sm75<false><<<dim3(gm128, gn128), 256, 0, s>>>(w_blk, x_act, M, N, K, y, ldy);
     return;
   }
 
-  // 3. Small-grid 64x64 + Split-K (e.g. N=17..64, M=4096 -> 64 CTAs < 72 SMs!): split K x 4 -> 256 CTAs!
+  // 3. Small-grid 64x64 + Split-K (scaled dynamically to SM count: 40-SM T4 vs 72-SM RTX 6000!)
   const uint64_t grid128x64 = static_cast<uint64_t>(gm128) * gn64;
   const uint64_t grid64x64 = static_cast<uint64_t>(gm64) * gn64;
-  if (grid128x64 < 96ULL) {
-    if (grid64x64 <= 72ULL && nb128 >= 32 && ldy == static_cast<int64_t>(M)) {
+  if (grid128x64 < thr_128x64) {
+    if (grid64x64 <= thr_64x64_sk && nb128 >= 32 && ldy == static_cast<int64_t>(M)) {
       const unsigned k_split = (nb128 >= 64) ? 4u : 2u;
       (void)cudaMemsetAsync(y, 0, static_cast<size_t>(N) * static_cast<size_t>(M) * sizeof(float), s);
       if (w4a4) k_turingq_tq4_imma4_64x64_sm75<true, true><<<dim3(gm64, gn64, k_split), 128, 0, s>>>(w_blk, x_act, M, N, K, y, ldy);

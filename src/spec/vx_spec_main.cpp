@@ -85,7 +85,7 @@ void apply_spec_flag_token(const std::vector<std::string>& args, size_t& i,
       "no-drafter", "no-profile-cache", "re-find-profile", "use-profile-cache",
       "prefill", "help"};
   static const std::set<std::string> kBool01Flags = {
-      "verify", "reproducible", "no-relax", "allow-hdd", "allow-lossy-search", "ple-direct",
+      "verify", "reproducible", "no-relax", "allow-hdd", "allow-lossy-search", "ple-direct", "ple-lock",
       "qsa-short", "qsa-long", "topk-mapped", "mtp-attn-c16", "mtp-in-fuse",
       "mtp-miss-skip", "stage-ts", "gap-ts", "after-late", "commit-sync", "s3-prune",
       "commit-pass0", "pf-lastdead"};
