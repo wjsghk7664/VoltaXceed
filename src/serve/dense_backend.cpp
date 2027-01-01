@@ -634,6 +634,29 @@ class DenseBackend final : public Backend {
     return lora_states_;
   }
 
+  std::string lora_json() const override {
+    std::string out = "{\"adapters\":[";
+    auto append_escaped = [&](const std::string& s) {
+      for (unsigned char ch : s) {
+        if (ch == '"' || ch == '\\') {
+          out.push_back('\\');
+          out.push_back(static_cast<char>(ch));
+        } else if (ch >= 0x20) {
+          out.push_back(static_cast<char>(ch));
+        }
+      }
+    };
+    for (size_t i = 0; i < lora_states_.size(); ++i) {
+      if (i > 0) out += ",";
+      out += std::format("{{\"index\":{},\"name\":\"", i);
+      append_escaped(lora_states_[i].name);
+      out += std::format("\",\"scale\":{:.6g},\"alpha\":{:.6g},\"tensors\":{}}}",
+                         lora_states_[i].scale, lora_states_[i].alpha, lora_states_[i].n_pairs);
+    }
+    out += "]}";
+    return out;
+  }
+
   int kv_free_pages() const override {
     if (!engine_->uses_paged_kv()) return -1;
     const auto pst = engine_->paged_kv_stats();

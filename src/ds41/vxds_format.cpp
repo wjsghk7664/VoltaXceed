@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -41,6 +42,16 @@ namespace {
 
 inline std::string path_u8(const std::filesystem::path& p) {
   return vx::platform::path_to_utf8(p);
+}
+
+inline bool u64_add_in_bounds(uint64_t off, uint64_t len, uint64_t size) noexcept {
+  return off <= size && len <= size - off;
+}
+
+inline bool u64_mul_checked(uint64_t a, uint64_t b, uint64_t* out) noexcept {
+  if (a != 0ULL && b > std::numeric_limits<uint64_t>::max() / a) return false;
+  *out = a * b;
+  return true;
 }
 
 inline std::filesystem::path utf8_p(std::string_view s) {
@@ -1388,9 +1399,11 @@ bool VxdsShard::parse_vxds_mapping(const ExtraMapping& em, const std::filesystem
     if (err) *err = "invalid VXDS header magic/version in " + path_u8(p);
     return false;
   }
+  uint64_t toc_bytes = 0;
   if (hdr.total_file_bytes > em.size ||
-      sizeof(FileHeader) + hdr.json_len > em.size ||
-      hdr.toc_offset + hdr.n_tensors * sizeof(TensorDesc) > em.size) {
+      !u64_add_in_bounds(sizeof(FileHeader), hdr.json_len, em.size) ||
+      !u64_mul_checked(hdr.n_tensors, sizeof(TensorDesc), &toc_bytes) ||
+      !u64_add_in_bounds(hdr.toc_offset, toc_bytes, em.size)) {
     if (err) *err = "corrupt VXDS offsets in " + path_u8(p);
     return false;
   }
@@ -1410,7 +1423,7 @@ bool VxdsShard::parse_vxds_mapping(const ExtraMapping& em, const std::filesystem
   const auto* descs = reinterpret_cast<const TensorDesc*>(em.base + hdr.toc_offset);
   for (uint64_t i = 0; i < hdr.n_tensors; ++i) {
     const TensorDesc& d = descs[i];
-    if (d.data_offset + d.nbytes > em.size) {
+    if (!u64_add_in_bounds(d.data_offset, d.nbytes, em.size)) {
       rollback();
       if (err) *err = "tensor out of bounds: " + std::string(d.name);
       return false;
@@ -1456,7 +1469,7 @@ bool VxdsShard::parse_gguf_mapping(const ExtraMapping& em, const std::filesystem
   }
 
   uint64_t cur = 24;
-  auto need = [&](uint64_t b) -> bool { return cur + b <= em.size; };
+  auto need = [&](uint64_t b) -> bool { return u64_add_in_bounds(cur, b, em.size); };
   auto r_u8 = [&](uint8_t* out) -> bool {
     if (!need(1)) return false;
     *out = em.base[cur++];
@@ -1540,9 +1553,24 @@ bool VxdsShard::parse_gguf_mapping(const ExtraMapping& em, const std::filesystem
         uint64_t cnt = 0;
         if (!r_u32(&et) || !r_u64(&cnt)) return false;
         if (et == 0 || et == 1 || et == 7) { if (!need(cnt)) return false; cur += cnt; return true; }
-        if (et == 2 || et == 3) { if (!need(cnt * 2)) return false; cur += cnt * 2; return true; }
-        if (et == 4 || et == 5 || et == 6) { if (!need(cnt * 4)) return false; cur += cnt * 4; return true; }
-        if (et >= 10 && et <= 12) { if (!need(cnt * 8)) return false; cur += cnt * 8; return true; }
+        if (et == 2 || et == 3) {
+          uint64_t bytes = 0;
+          if (!u64_mul_checked(cnt, 2ULL, &bytes) || !need(bytes)) return false;
+          cur += bytes;
+          return true;
+        }
+        if (et == 4 || et == 5 || et == 6) {
+          uint64_t bytes = 0;
+          if (!u64_mul_checked(cnt, 4ULL, &bytes) || !need(bytes)) return false;
+          cur += bytes;
+          return true;
+        }
+        if (et >= 10 && et <= 12) {
+          uint64_t bytes = 0;
+          if (!u64_mul_checked(cnt, 8ULL, &bytes) || !need(bytes)) return false;
+          cur += bytes;
+          return true;
+        }
         for (uint64_t i = 0; i < cnt; ++i) {
           if (!self(self, et)) return false;
         }
@@ -1683,7 +1711,11 @@ bool VxdsShard::parse_gguf_mapping(const ExtraMapping& em, const std::filesystem
     if (!r_u32(&rt.gtype) || !r_u64(&rt.rel_off)) return false;
   }
 
-  const uint64_t data_base = (cur + alignment - 1) & ~(alignment - 1);
+  if (alignment == 0 || cur > std::numeric_limits<uint64_t>::max() - (alignment - 1)) {
+    if (err) *err = "GGUF data_base overflow in " + path_u8(p);
+    return false;
+  }
+  const uint64_t data_base = (cur + (alignment - 1)) & ~(alignment - 1);
   if (data_base > em.size) {
     if (err) *err = "GGUF data_base exceeds file size in " + path_u8(p);
     return false;
@@ -1714,10 +1746,18 @@ bool VxdsShard::parse_gguf_mapping(const ExtraMapping& em, const std::filesystem
       if (err) *err = "GGUF ne[0] not divisible by block size on " + rt.name;
       return false;
     }
-    const uint64_t row_bytes = (rt.ne[0] / blk) * bbytes;
-    const uint64_t total_bytes = row_bytes * rt.ne[1] * rt.ne[2] * rt.ne[3];
+    uint64_t row_bytes = 0, prod1 = 0, prod2 = 0, total_bytes = 0;
+    if (!u64_mul_checked(rt.ne[0] / blk, bbytes, &row_bytes) ||
+        !u64_mul_checked(row_bytes, rt.ne[1], &prod1) ||
+        !u64_mul_checked(prod1, rt.ne[2], &prod2) ||
+        !u64_mul_checked(prod2, rt.ne[3], &total_bytes) ||
+        !u64_add_in_bounds(data_base, rt.rel_off, em.size)) {
+      rollback();
+      if (err) *err = "GGUF tensor payload out of bounds on " + rt.name;
+      return false;
+    }
     const uint64_t abs_off = data_base + rt.rel_off;
-    if (abs_off + total_bytes > em.size) {
+    if (!u64_add_in_bounds(abs_off, total_bytes, em.size)) {
       rollback();
       if (err) *err = "GGUF tensor payload out of bounds on " + rt.name;
       return false;
@@ -1733,9 +1773,17 @@ bool VxdsShard::parse_gguf_mapping(const ExtraMapping& em, const std::filesystem
         return false;
       }
       const uint64_t n_exp = rt.ne[2];
-      const uint64_t per_exp_bytes = row_bytes * rt.ne[1];
+      const uint64_t per_exp_bytes = prod1;
       tensors_.reserve(tensors_.size() + static_cast<size_t>(n_exp));
       for (uint64_t e = 0; e < n_exp; ++e) {
+        uint64_t exp_off = 0;
+        if (!u64_mul_checked(e, per_exp_bytes, &exp_off) ||
+            !u64_add_in_bounds(abs_off, exp_off, em.size) ||
+            !u64_add_in_bounds(abs_off + exp_off, per_exp_bytes, em.size)) {
+          rollback();
+          if (err) *err = "GGUF expert slice out of bounds on " + rt.name;
+          return false;
+        }
         TensorView v{};
         v.name = exp_prefix + std::to_string(e) + "." + exp_wtag + ".weight";
         v.dtype = dt;
@@ -1744,7 +1792,7 @@ bool VxdsShard::parse_gguf_mapping(const ExtraMapping& em, const std::filesystem
         v.shape[1] = static_cast<int64_t>(rt.ne[0]);  // K (cols)
         v.shape[2] = 1;
         v.shape[3] = 1;
-        v.file_offset = abs_off + e * per_exp_bytes;
+        v.file_offset = abs_off + exp_off;
         v.nbytes = per_exp_bytes;
         v.ptr = em.base + v.file_offset;
         v.fd = em.fd;
@@ -1980,9 +2028,14 @@ bool VxdsShard::open_safetensors_dir(const std::filesystem::path& dir_or_entry_p
       extras_.push_back(em);
     }
 
+    if (em.size < 8) {
+      if (err) *err = "corrupt safetensors file too small in " + path_u8(st_files[fi]);
+      close();
+      return false;
+    }
     uint64_t hdr_len = 0;
     std::memcpy(&hdr_len, em.base, 8);
-    if (8 + hdr_len > em.size || hdr_len > (128ULL << 20)) {
+    if (hdr_len > (128ULL << 20) || !u64_add_in_bounds(8ULL, hdr_len, em.size)) {
       if (err) *err = "corrupt safetensors header length in " + path_u8(st_files[fi]);
       close();
       return false;
@@ -2023,7 +2076,11 @@ bool VxdsShard::open_safetensors_dir(const std::filesystem::path& dir_or_entry_p
           if (!cur.consume(']')) {
             while (true) {
               uint64_t dim_v = 0;
-              if (!cur.parse_u64(&dim_v)) { close(); return false; }
+              if (!cur.parse_u64(&dim_v) ||
+                  dim_v > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                close();
+                return false;
+              }
               if (ndim < 4) shape[ndim] = static_cast<int64_t>(dim_v);
               ++ndim;
               if (cur.consume(']')) break;
@@ -2049,14 +2106,23 @@ bool VxdsShard::open_safetensors_dir(const std::filesystem::path& dir_or_entry_p
         close();
         return false;
       }
-      if (off_end < off_beg || data_base + off_end > em.size) {
+      if (off_end < off_beg || !u64_add_in_bounds(data_base, off_end, em.size)) {
         if (err) *err = "safetensors data_offsets out of bounds on " + tname;
         close();
         return false;
       }
       // Collapse 4D ViT conv2d patch_embed [1024, 3, 14, 14] -> 2D [1024, 588] (contiguous in C order)
       if (ndim == 4 && tname == "vision.patch_embed.proj.weight") {
-        shape[1] = shape[1] * shape[2] * shape[3];
+        uint64_t p12 = 0, p123 = 0;
+        if (shape[1] < 0 || shape[2] < 0 || shape[3] < 0 ||
+            !u64_mul_checked(static_cast<uint64_t>(shape[1]), static_cast<uint64_t>(shape[2]), &p12) ||
+            !u64_mul_checked(p12, static_cast<uint64_t>(shape[3]), &p123) ||
+            p123 > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+          if (err) *err = "safetensors shape overflow on " + tname;
+          close();
+          return false;
+        }
+        shape[1] = static_cast<int64_t>(p123);
         shape[2] = 1;
         shape[3] = 1;
         ndim = 2;

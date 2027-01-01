@@ -1144,13 +1144,21 @@ struct Prefiller::Impl {
     PA.s = alloc<float>(s);
     PA.sum = alloc<float>(pa_sum_elems);
     // rows by expert-run position: the cells plus at most 7 pad positions per local expert
-    const bool ep_local_ok = (I.tp_dense_active || I.cfg.ep_world > 1) && I.tp_ep_hi > I.tp_ep_lo && (I.L.empty() || !I.L[0].exp_tp);
+    bool any_exp_tp = false;
+    for (const auto& lw : I.L) {
+      if (lw.exp_tp) {
+        any_exp_tp = true;
+        break;
+      }
+    }
+    const bool ep_local_ok = (I.tp_dense_active || I.cfg.ep_world > 1) && I.tp_ep_hi > I.tp_ep_lo && !any_exp_tp;
     n_ep_local = ep_local_ok ? (I.tp_ep_hi - I.tp_ep_lo) : D.n_expert;
     const size_t cpos = cells + 8 * static_cast<size_t>(n_ep_local);
     cpos_cap = cpos;
     auto all_layers_fitq = [&]() -> bool {
       if (I.L.empty() || (D.H & 127) != 0 || (D.ff & 127) != 0 || D.n_expert <= 0 || D.n_expert > 512) return false;
       for (const auto& lw : I.L) {
+        if (lw.exp_tp) return false;
         if (!quant::fitq::is_fitq(static_cast<int>(lw.t_gu)) || !quant::fitq::is_fitq(static_cast<int>(lw.t_down))) return false;
         if (lw.slab_gu != static_cast<int64_t>(D.ff) * (lw.slab_gu / D.ff)) return false;
       }
@@ -2917,6 +2925,7 @@ struct Prefiller::Impl {
         }
         Dims D_qsa = D;
         if (sb.far && far_ix_blocks > 0 && far_ix_blocks < D.ix_top_blocks) D_qsa.ix_top_blocks = far_ix_blocks;
+        const bool has_q4_qjl = (I.P.kv_mode == KvMode::Q4) && (I.P.k_qjl != nullptr || I.P.k_qjl_ram != nullptr);
         for (size_t bi = 0; bi < R.selb.size(); ++bi) {
           const SelBlock& bk = R.selb[bi];
           if (bk.r0 < sb.r0 || bk.r0 >= sb.r0 + n) continue;  // the indexer blocks of this sub-chunk
@@ -2925,7 +2934,7 @@ struct Prefiller::Impl {
           const exec::Row* rb = R.drows_d + bk.r0;
           // Ampere v4: Merge contiguous dense causal SelBlocks of the same request into ONE full-SM FA2 launch
           // and skip all redundant launch_qsa_select calls (FA2 dense causal does not read sel / n_sel!).
-          if (bk.nb <= D_qsa.ix_top_blocks && D.hd == kPfAttnHd && attn_tc_ok && cfg.attn_tc && !pf_repro_or_exact()) {
+          if (!has_q4_qjl && bk.nb <= D_qsa.ix_top_blocks && D.hd == kPfAttnHd && attn_tc_ok && cfg.attn_tc && !pf_repro_or_exact()) {
             int merged_n = bk.n;
             size_t bi_end = bi;
             while (bi_end + 1 < R.selb.size()) {
@@ -2969,23 +2978,23 @@ struct Prefiller::Impl {
             launch_qsa_select(hs_, rb, bk.n, bk.nb, scores, D_qsa, sel, n_sel, I.sel_stride, cs);
           }
           if (cfg.timing) VX_CK(cudaEventRecord(idx_e1, cs));
-          if (D.hd == kPfAttnHd && attn_tc_ok && cfg.attn_tc && !pf_repro_or_exact() &&
+          if (!has_q4_qjl && D.hd == kPfAttnHd && attn_tc_ok && cfg.attn_tc && !pf_repro_or_exact() &&
               pf_tpep_try_launch_qsa_attn_ampere(
                   I.cfg.card.cc_major, optin_smem, false, bk.n, cs,
                   hs_, R.drows_d + bk.r0, I.d_slots, I.P, w.ql,
                   q_out + static_cast<size_t>(lr) * qq, qg + static_cast<size_t>(lr) * qq * 2,
                   sel, n_sel, I.sel_stride, D, att + static_cast<size_t>(lr) * qq, eff_hilo())) {
             // Native Ampere FA2 (dense causal) or coalesced double-buffered sparse QSA launched.
-          } else if (D.hd == kPfAttnHd && D.q_heads == D.kv_heads * 4 && attn_tc_ok && cfg.attn_tc &&
+          } else if (!has_q4_qjl && D.hd == kPfAttnHd && D.q_heads == D.kv_heads * 4 && attn_tc_ok && cfg.attn_tc &&
               pf_tpep_qsa_attn_tc_g4_supported(I.P.kv_mode, I.cfg.card.cc_major, optin_smem))
             pf_launch_qsa_attn_tc_g4(dim3(bk.n, D.kv_heads), cs,
                                      hs_, R.drows_d + bk.r0, I.d_slots, I.P, w.ql, q_out + static_cast<size_t>(lr) * qq, qg + static_cast<size_t>(lr) * qq * 2, sel,
                                      n_sel, I.sel_stride, D, att + static_cast<size_t>(lr) * qq, eff_hilo());
-          else if (attn_tc())
+          else if (!has_q4_qjl && attn_tc())
             launch_pf_qsa_attn_tc(dim3(bk.n, D.kv_heads), sizeof(PfAttnSmem), cs,
                                   hs_, R.drows_d + bk.r0, I.d_slots, I.P, w.ql, q_out + static_cast<size_t>(lr) * qq, qg + static_cast<size_t>(lr) * qq * 2, sel,
                                   n_sel, I.sel_stride, D, att + static_cast<size_t>(lr) * qq);
-          else if (D.hd == kPfAttnHd && D.q_heads == D.kv_heads * 6 && attn_tc_ok && cfg.attn_tc &&
+          else if (!has_q4_qjl && D.hd == kPfAttnHd && D.q_heads == D.kv_heads * 6 && attn_tc_ok && cfg.attn_tc &&
                    pf_tpep_qsa_attn_tc_g6_supported(I.P.kv_mode, I.cfg.card.cc_major, optin_smem))
             pf_launch_qsa_attn_tc_g6(dim3(bk.n, D.kv_heads), cs,
                                      hs_, R.drows_d + bk.r0, I.d_slots, I.P, w.ql, q_out + static_cast<size_t>(lr) * qq, qg + static_cast<size_t>(lr) * qq * 2, sel,
@@ -3177,8 +3186,12 @@ struct Prefiller::Impl {
                                      (!dev_shared && pf_fast_sm70() && env_pf_t64_moe != 0 && D.n_expert <= 512);
       const bool allow_t64_tiles = !pf_repro_or_exact() && !dev_shared &&
                                    ((tpep != nullptr) || (pf_fast_sm70() && env_pf_t64_moe != 0 && D.n_expert <= 512));
+      const int moe_ep_lo = tpep ? ep_slice_lo(l) : 0;
+      const int moe_ep_hi = tpep ? ep_slice_hi(l) : D.n_expert;
+      const int moe_n_local = moe_ep_hi - moe_ep_lo;
+      const int eff_ff = (w.exp_ff > 0) ? w.exp_ff : D.ff;
       if (use_tpep_moe_plan) {
-        pf_tpep_moe_plan(chosen, cells, tpep ? I.tp_ep_lo : 0, tpep ? I.tp_ep_hi : D.n_expert, eptr, cnt, off, fill, tiles, n_tiles,
+        pf_tpep_moe_plan(chosen, cells, moe_ep_lo, moe_ep_hi, eptr, cnt, off, fill, tiles, n_tiles,
                          d_route + static_cast<size_t>(l) * D.n_expert, d_flags, order, cs, allow_t64_tiles);
       } else {
         pf_tpep_clear_moe_ntiles(I.cfg.device);
@@ -3190,13 +3203,11 @@ struct Prefiller::Impl {
       }
       // the tokens' prepared rows in expert order (before the wait for the streamed experts): a tile's cells become
       // consecutive rows, so a fragment load touches one or two 128-byte lines instead of 8; the same values
-      const size_t npos_need = static_cast<size_t>(cells) + 8 * static_cast<size_t>(tpep ? n_ep_local : D.n_expert);
+      const size_t npos_need = static_cast<size_t>(cells) + 8 * static_cast<size_t>(moe_n_local);
       if (npos_need > cpos_cap)
         fail("prefill: MoE gather positions {} exceed workspace capacity {}", npos_need, cpos_cap);
       const int npos = static_cast<int>(npos_need);
       const int use_hilo = eff_hilo() ? 1 : 0;
-      const int moe_n_local = tpep ? n_ep_local : D.n_expert;
-      const int moe_ep_lo = tpep ? I.tp_ep_lo : 0;
       const bool fitq_t64_ok = allow_t64_tiles && use_tpep_moe_plan && !dev_shared &&
                                pf_fitq_t64_available(I.cfg.card.cc_major) && pf_tpep_is_t64_ntiles(n_tiles);
       static const int env_pf_moe_zerosync_raw = [] {
@@ -3216,13 +3227,13 @@ struct Prefiller::Impl {
           vx::prefill::pf_moe_prefer_zerosync_t64(
               n_f, D.H, D.ff, has_t64_moe,
               false, dev_shared, use_hilo != 0, pf_repro_or_exact(), env_pf_moe_zerosync);
-      const bool vtq_direct_ok = gu_is_vtq && dn_is_vtq && ((D.H % 128) == 0) && ((D.ff % 128) == 0);
+      const bool vtq_direct_ok = gu_is_vtq && dn_is_vtq && ((D.H % 128) == 0) && ((eff_ff % 128) == 0);
       const bool skip_sparse_vtq = pf_skip_sparse_vtq(
           cells, D.n_expert, tpep != nullptr, fitq_t64_ok, vtq_direct_ok,
           pf_vtq_min_cells(I.n_model_layers, D));
 #if defined(CX_ARCH_PACK_BLACKWELL)
       const bool bw_vtq_moe =
-          !use_hilo && !pf_repro_or_exact() && !dev_shared &&
+          !use_hilo && !pf_repro_or_exact() && !dev_shared && !w.exp_tp &&
           I.cfg.card.cc_major >= 12 &&
           allow_t64_tiles && use_tpep_moe_plan && pf_tpep_is_t64_ntiles(n_tiles) &&
           gu_is_vtq && dn_is_vtq &&
@@ -3239,12 +3250,12 @@ struct Prefiller::Impl {
                                                                        w.t_gu, w.t_down, n_f, moe_n_local, D.H, D.ff, k_keep, npos,
                                                                        w.fitq_sp_gu, w.fitq_sp_dn);
       const bool fitq_gu_prerot = fitq_t64_ok && quant::fitq::is_fitq(static_cast<int>(w.t_gu)) && ((D.H % 128) == 0);
-      const bool fitq_dn_prerot = fitq_t64_ok && quant::fitq::is_fitq(static_cast<int>(w.t_down)) && ((D.ff % 128) == 0);
+      const bool fitq_dn_prerot = fitq_t64_ok && quant::fitq::is_fitq(static_cast<int>(w.t_down)) && ((eff_ff % 128) == 0);
       const bool vtq_gu_prerot = fitq_t64_ok && is_volta_sm70 &&
                                  gu_is_vtq && ((D.H % 128) == 0) &&
-                                 (((w.slab_gu / D.ff) & 1) == 0) && ((w.slab_gu & 1) == 0);
+                                 (((w.slab_gu / eff_ff) & 1) == 0) && ((w.slab_gu & 1) == 0);
       const bool vtq_dn_prerot = fitq_t64_ok && is_volta_sm70 &&
-                                 dn_is_vtq && ((D.ff % 128) == 0) &&
+                                 dn_is_vtq && ((eff_ff % 128) == 0) &&
                                  ((w.down_row & 1) == 0) && (((2 * w.slab_gu) & 1) == 0);
       if (!fitq_cublas_moe && ((w.fitq_sp_gu && !vtq_gu_prerot) || (w.fitq_sp_dn && !vtq_dn_prerot)))
         fail("prefill: layer {} holds VTQ quadpair experts but the T64 VTQ path is unavailable (run with --disable fitq_sp)", l);
@@ -3369,10 +3380,10 @@ struct Prefiller::Impl {
       if (!used_fitq_cublas_moe && !used_bw_vtq_moe) {
         if (fitq_imma_ws_on || !PB.h || !PG.h || !yfx || !gbuf || !ubuf || !hbuf)
           fail("prefill: FITQ IMMA unified workspace fallback unavailable (fitq_imma_ws_on={})", fitq_imma_ws_on ? 1 : 0);
-        const unsigned gy = static_cast<unsigned>(std::min(max_tiles, (cells + kPfTok - 1) / kPfTok + (tpep ? n_ep_local : D.n_expert)));
+        const unsigned gy = static_cast<unsigned>(std::min(max_tiles, (cells + kPfTok - 1) / kPfTok + moe_n_local));
         PfGemmArgs a{};
-        a.row_bytes = w.slab_gu / D.ff;
-        a.M = D.ff;
+        a.row_bytes = w.slab_gu / eff_ff;
+        a.M = eff_ff;
         a.K = D.H;
         a.xh = PG.h, a.xl = PG.l, a.xs = PG.s, a.xsum = PG.sum;
         a.tiles = tiles, a.n_tiles = n_tiles, a.order = order;
@@ -3384,15 +3395,15 @@ struct Prefiller::Impl {
           a.raw_x = PA.raw_x, a.raw_ldx = PA.raw_ldx;
           a.pos_x = 0, a.x_div = k_keep;
         }
-        a.ldy = D.ff;
+        a.ldy = eff_ff;
         a.hilo = use_hilo;
         a.sm61_dp4a = pf_repro_or_exact() ? 0 : -1;
         a.flags = d_flags;
-        const dim3 gu_grid((D.ff + kPfRows - 1) / kPfRows, gy);
+        const dim3 gu_grid((eff_ff + kPfRows - 1) / kPfRows, gy);
         if (tpep && !fitq_gu_prerot && !vtq_gu_prerot && pf_tpep_launch_moe_gu_silu(w.t_gu, a, w.slab_gu, hbuf, gu_grid, cs)) {
           PB.raw_x = hbuf;
-          PB.raw_ldx = D.ff;
-          pf_tpep_prep_x_dyn(hbuf, D.ff, npos, n_tiles, order, PB.h, use_hilo ? PB.l : nullptr, PB.s, PB.sum, cs);
+          PB.raw_ldx = eff_ff;
+          pf_tpep_prep_x_dyn(hbuf, eff_ff, npos, n_tiles, order, PB.h, use_hilo ? PB.l : nullptr, PB.s, PB.sum, cs);
         } else {
           a.w_off = 0;
           a.y = gbuf;
@@ -3404,29 +3415,29 @@ struct Prefiller::Impl {
             PB.raw_x = nullptr;
             PB.raw_ldx = 0;
             pf_fitq_silu_mul_prep_kernel<<<(npos + 7) / 8, 256, 0, cs>>>(
-                gbuf, ubuf, D.ff, npos, n_tiles, order, PB.h, use_hilo ? PB.l : nullptr, PB.s, PB.sum);
+                gbuf, ubuf, eff_ff, npos, n_tiles, order, PB.h, use_hilo ? PB.l : nullptr, PB.s, PB.sum);
             VX_CK(cudaGetLastError());
           } else if (vtq_dn_prerot) {
             PB.raw_x = nullptr;
             PB.raw_ldx = 0;
             pf_vtq_silu_mul_prep_kernel<<<(npos + 7) / 8, 256, 0, cs>>>(
-                gbuf, ubuf, D.ff, npos, n_tiles, order, PB.h, use_hilo ? PB.l : nullptr, PB.s, PB.sum);
+                gbuf, ubuf, eff_ff, npos, n_tiles, order, PB.h, use_hilo ? PB.l : nullptr, PB.s, PB.sum);
             VX_CK(cudaGetLastError());
           } else if (use_tpep_moe_plan) {
-            pf_tpep_silu_mul_dyn(gbuf, ubuf, D.ff, hbuf, npos, n_tiles, order, cs);
+            pf_tpep_silu_mul_dyn(gbuf, ubuf, eff_ff, hbuf, npos, n_tiles, order, cs);
             PB.raw_x = hbuf;
-            PB.raw_ldx = D.ff;
-            pf_tpep_prep_x_dyn(hbuf, D.ff, npos, n_tiles, order, PB.h, use_hilo ? PB.l : nullptr, PB.s, PB.sum, cs);
+            PB.raw_ldx = eff_ff;
+            pf_tpep_prep_x_dyn(hbuf, eff_ff, npos, n_tiles, order, PB.h, use_hilo ? PB.l : nullptr, PB.s, PB.sum, cs);
           } else {
-            silu_mul_kernel<<<dim3((D.ff + 255) / 256, std::min(npos, 65535)), 256, 0, cs>>>(hc_f, gbuf, ubuf, D.ff, hbuf, npos);
+            silu_mul_kernel<<<dim3((eff_ff + 255) / 256, std::min(npos, 65535)), 256, 0, cs>>>(hc_f, gbuf, ubuf, eff_ff, hbuf, npos);
             VX_CK(cudaGetLastError());
-            prep(hbuf, D.ff, D.ff, npos, PB);
+            prep(hbuf, eff_ff, eff_ff, npos, PB);
           }
         }
         PfGemmArgs dn{};
         dn.row_bytes = w.down_row;
         dn.M = D.H;
-        dn.K = D.ff;
+        dn.K = eff_ff;
         dn.raw_x = PB.raw_x, dn.raw_ldx = PB.raw_ldx;
         dn.xh = PB.h, dn.xl = PB.l, dn.xs = PB.s, dn.xsum = PB.sum;
         dn.tiles = tiles, dn.n_tiles = n_tiles, dn.order = order;
@@ -4412,12 +4423,13 @@ struct Prefiller::Impl {
     }
     for (size_t l = 0; l < I.L.size(); ++l) {
       const LayerW& w = I.L[l];
+      const int eff_ff = (w.exp_ff > 0) ? w.exp_ff : D.ff;
       bool need = true;
       for (const auto& m : mats)
         if (m.expert && m.w.type == w.t_gu) need = false;
       bool need_d = true;
       for (const auto& m : mats)
-        if (m.expert && m.w.type == w.t_down && m.w.ncols == D.ff) need_d = false;
+        if (m.expert && m.w.type == w.t_down && m.w.ncols == eff_ff) need_d = false;
       if (!need && !need_d) continue;
       void* dv = nullptr;
       VX_CK(cudaMalloc(&dv, static_cast<size_t>(w.blob) + 256));
@@ -4426,9 +4438,9 @@ struct Prefiller::Impl {
       if (w.lane_from_canon) {
         std::vector<uint8_t> tmp(static_cast<size_t>(w.slab_gu));
         const int bt = lane::base(static_cast<int>(w.t_gu));
-        lane::to_lane_matrix(bt, w.gate_host + e * w.slab_gu, tmp.data(), D.ff, w.slab_gu / D.ff);
+        lane::to_lane_matrix(bt, w.gate_host + e * w.slab_gu, tmp.data(), eff_ff, w.slab_gu / eff_ff);
         VX_CK(cudaMemcpy(dv, tmp.data(), w.slab_gu, cudaMemcpyHostToDevice));
-        lane::to_lane_matrix(bt, w.up_host + e * w.slab_gu, tmp.data(), D.ff, w.slab_gu / D.ff);
+        lane::to_lane_matrix(bt, w.up_host + e * w.slab_gu, tmp.data(), eff_ff, w.slab_gu / eff_ff);
         VX_CK(cudaMemcpy(static_cast<uint8_t*>(dv) + w.slab_gu, tmp.data(), w.slab_gu, cudaMemcpyHostToDevice));
       } else {
         VX_CK(cudaMemcpy(dv, w.gate_host + e * w.slab_gu, w.slab_gu, cudaMemcpyHostToDevice));
@@ -4436,11 +4448,11 @@ struct Prefiller::Impl {
       }
       VX_CK(cudaMemcpy(static_cast<uint8_t*>(dv) + 2 * w.slab_gu, w.down_host + e * w.slab_down, w.slab_down, cudaMemcpyHostToDevice));
       if (need) {
-        W g{static_cast<const uint8_t*>(dv), w.t_gu, D.H, D.ff, w.slab_gu / D.ff};
+        W g{static_cast<const uint8_t*>(dv), w.t_gu, D.H, eff_ff, w.slab_gu / eff_ff};
         mats.push_back({std::format("blk.{}.ffn_gate_exps[{}]", l, e), g, true});
       }
       if (need_d) {
-        W dn{static_cast<const uint8_t*>(dv) + 2 * w.slab_gu, w.t_down, D.ff, D.H, w.down_row};
+        W dn{static_cast<const uint8_t*>(dv) + 2 * w.slab_gu, w.t_down, eff_ff, D.H, w.down_row};
         mats.push_back({std::format("blk.{}.ffn_down_exps[{}]", l, e), dn, true});
       }
     }
@@ -4616,7 +4628,7 @@ struct Prefiller::Impl {
     }
     // expert mode: 7 tokens x 10 cells all on one down matrix, tiles of 32 cells; fixed-point sum vs double
     for (const auto& tm : mats) {
-      if (!tm.expert || tm.w.ncols != D.ff) continue;
+      if (!tm.expert || tm.w.nrows != D.H) continue;
       const W& w = tm.w;
       const int ntk = 7, nc = ntk * D.n_used, K = w.ncols, M = w.nrows;
       std::vector<float> x(static_cast<size_t>(nc) * K), wt(nc);
@@ -5692,7 +5704,14 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
       const size_t avail_b = free_b - (144ULL << 20);
       const auto& D = e.D;
       const int tw = std::max(1, e.cfg.ep_world);
-      const bool ep_loc = (e.tp_dense_active || e.cfg.ep_world > 1) && e.tp_ep_hi > e.tp_ep_lo && (e.L.empty() || !e.L[0].exp_tp);
+      bool any_exp_tp = false;
+      for (const auto& lw : e.L) {
+        if (lw.exp_tp) {
+          any_exp_tp = true;
+          break;
+        }
+      }
+      const bool ep_loc = (e.tp_dense_active || e.cfg.ep_world > 1) && e.tp_ep_hi > e.tp_ep_lo && !any_exp_tp;
       const size_t n_ep = static_cast<size_t>(ep_loc ? (e.tp_ep_hi - e.tp_ep_lo) : D.n_expert);
       const int low = e.L.empty() ? 0 : e.L[0].hc_attn.down.nrows;
       const int fs = e.L.empty() ? D.ff : e.L[0].gate_sh.nrows;

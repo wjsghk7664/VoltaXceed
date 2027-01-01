@@ -153,6 +153,8 @@ class Scheduler {
   // split_model: the coming window's rows; rebuilds the tables when its R bucket differs from the one they were built for
   void set_rows(int rows);
   bool would_change_rows(int rows) const { return rbucket(rows) != rb_; }
+  int row_bucket() const noexcept { return rb_; }
+  static int rbucket(int rows) noexcept { return rows <= 1 ? 0 : rows == 2 ? 1 : rows == 3 ? 2 : rows == 4 ? 3 : 4; }
   int g2_budget() const { return g2_; }
   // the moving market's rent (us of critical path per VRAM byte and window): what a prefetched blob's slot costs
   void set_rent(double us_per_byte) {
@@ -218,7 +220,6 @@ class Scheduler {
   std::vector<std::array<double, 5>> ov_r_;
   std::array<double, 5> link_a_{3.0, 3.0, 3.0, 3.0, 3.0};
   int rb_ = 0;
-  static int rbucket(int rows) { return rows <= 1 ? 0 : rows == 2 ? 1 : rows == 3 ? 2 : rows == 4 ? 3 : 4; }
   bool single_ = true, g2_link_bound_ = false;
   double refill_margin_ = 0;
   double cpu_sum_us_ = 0;  // updated via set_cpu_sum_us

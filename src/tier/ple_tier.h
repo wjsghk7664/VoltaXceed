@@ -71,8 +71,8 @@ class PleTier {
   void ht_insert(int64_t row, uint32_t slot) noexcept;
   void ht_erase(int64_t row) noexcept;
 
-  void issue(int64_t row, bool demand);
-  void collect(bool wait);           // under mu_
+  void issue(int64_t row, bool demand, std::unique_lock<std::mutex>* lk = nullptr, bool allow_bg_submit = true);
+  void collect(bool wait, bool allow_bg_submit = true);  // under mu_
   void insert(int64_t row, const uint8_t* src);
   void loop();
 
@@ -104,9 +104,11 @@ class PleTier {
   std::atomic<uint64_t> fast_rows_{0};          // rows served lock-free from pinned_arena_
   uint64_t reuse_hits_ = 0, reuse_rows_ = 0;    // hits on rows read more than a window ago (the cache's reuse)
   std::unordered_map<int64_t, std::vector<uint8_t*>> direct_dst_;
+  mutable std::mutex gather_mu_;  // serializes concurrent gather() calls while allowing mu_ release during IOCP waits
   mutable std::mutex mu_;
   std::condition_variable cv_;
   std::thread th_;
+  uint32_t bg_waiters_ = 0;
   bool stop_ = false;
   bool fault_ = false;
 };

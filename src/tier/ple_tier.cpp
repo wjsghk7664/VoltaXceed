@@ -23,15 +23,15 @@ uint64_t PleTier::hash_row(int64_t row) noexcept {
 }
 
 bool PleTier::ht_find(int64_t row, uint32_t& out_slot) const noexcept {
-  if (ht_key_.empty()) return false;
+  if (row < 0 || ht_key_.empty()) return false;
   size_t i = static_cast<size_t>(hash_row(row) & ht_mask_);
   for (;;) {
     const int64_t k = ht_key_[i];
+    if (k < 0) return false;
     if (k == row) {
       out_slot = ht_val_[i];
       return true;
     }
-    if (k < 0) return false;
     i = (i + 1) & static_cast<size_t>(ht_mask_);
   }
 }
@@ -51,7 +51,7 @@ void PleTier::ht_insert(int64_t row, uint32_t slot) noexcept {
 }
 
 void PleTier::ht_erase(int64_t row) noexcept {
-  if (ht_key_.empty()) return;
+  if (row < 0 || ht_key_.empty()) return;
   const size_t mask = static_cast<size_t>(ht_mask_);
   size_t i = static_cast<size_t>(hash_row(row) & ht_mask_);
   for (;;) {
@@ -344,7 +344,7 @@ double PleTier::ssd_gbs() const {
   return q_->meter().service_gbs();
 }
 
-void PleTier::issue(int64_t row, bool demand) {
+void PleTier::issue(int64_t row, bool demand, std::unique_lock<std::mutex>* lk, bool allow_bg_submit) {
   if (row < 0 || static_cast<uint64_t>(row) >= n_rows_) fail("PLE tier: row {} outside the table ({} rows)", row, n_rows_);
   if (pinned_ptr(row) != nullptr) return;
   uint32_t existing_slot = 0;
@@ -354,7 +354,19 @@ void PleTier::issue(int64_t row, bool demand) {
       wanted_.push_back(row);
       return;
     }
-    while (bfree_.empty()) collect(true);
+    while (bfree_.empty()) {
+      if (fault_) fail("PLE tier: background IO fault");
+      if (!allow_bg_submit && q_->in_flight() == 0 && (q_->has_bg_queued() || !wanted_.empty()) && lk != nullptr) {
+        ++bg_waiters_;
+        cv_.notify_all();
+        cv_.wait(*lk, [&] {
+          return stop_ || fault_ || q_->in_flight() > 0 || (!q_->has_bg_queued() && wanted_.empty());
+        });
+        --bg_waiters_;
+        continue;
+      }
+      collect(true, allow_bg_submit);
+    }
     if (ht_find(row, existing_slot) || inflight_.count(row)) return;
   }
   const int b = bfree_.back();
@@ -400,9 +412,9 @@ void PleTier::insert(int64_t row, const uint8_t* src) {
   std::memcpy(arena_.data() + s * row_bytes_, src, row_bytes_);
 }
 
-void PleTier::collect(bool wait) {
+void PleTier::collect(bool wait, bool allow_bg_submit) {
   std::vector<SsdDone> done;
-  q_->poll(done, wait && !inflight_.empty());
+  q_->poll(done, wait && !inflight_.empty(), allow_bg_submit);
   bool saw_err = false;
   int64_t err_row = -1;
   int64_t err_res = 0;
@@ -439,22 +451,26 @@ void PleTier::collect(bool wait) {
     bfree_.push_back(b);
   }
   if (saw_err) fail("PLE tier: short read of row {} ({} bytes)", err_row, err_res);
-  // prefetch rows waiting for a bounce
-  while (!wanted_.empty() && !bfree_.empty()) {
-    const int64_t r = wanted_.back();
-    wanted_.pop_back();
-    issue(r, false);
+  // prefetch rows waiting for a bounce (only on threads allowed to submit background OS reads)
+  if (allow_bg_submit) {
+    while (!wanted_.empty() && !bfree_.empty()) {
+      const int64_t r = wanted_.back();
+      wanted_.pop_back();
+      issue(r, false, nullptr, true);
+    }
   }
 }
 
 void PleTier::prefetch(const int64_t* ids, int n) {
   if (n <= 0) return;
+  for (int i = 0; i < n; ++i) {
+    if (ids[i] < 0 || static_cast<uint64_t>(ids[i]) >= n_rows_)
+      fail("PLE tier: row {} outside the table ({} rows)", ids[i], n_rows_);
+  }
   if (!pinned_segs_.empty()) {
     // Fast lock-free filter so pinned rows never contend on mu_ or touch SsdQueue.
     bool any_unpinned = false;
     for (int i = 0; i < n; ++i) {
-      if (ids[i] < 0 || static_cast<uint64_t>(ids[i]) >= n_rows_)
-        fail("PLE tier: row {} outside the table ({} rows)", ids[i], n_rows_);
       if (pinned_ptr(ids[i]) == nullptr) {
         any_unpinned = true;
         break;
@@ -465,14 +481,20 @@ void PleTier::prefetch(const int64_t* ids, int n) {
   {
     std::lock_guard<std::mutex> g(mu_);
     if (fault_) fail("PLE tier: background IO fault");
-    for (int i = 0; i < n; ++i) issue(ids[i], false);
-    collect(false);  // pushes the submissions to the device
+    const bool allow_bg = !q_->bg_submit_requires_owner_thread();
+    for (int i = 0; i < n; ++i) issue(ids[i], false, nullptr, allow_bg);
+    collect(false, allow_bg);  // pushes submissions to the device (or defers bg submit to loop() on Win IOCP)
   }
   cv_.notify_one();
 }
 
 void PleTier::gather(const int64_t* ids, uint8_t* const* dst, int n) {
   if (n <= 0) return;
+  for (int i = 0; i < n; ++i) {
+    const int64_t id = ids[i];
+    if (id < 0 || static_cast<uint64_t>(id) >= n_rows_)
+      fail("PLE tier: row {} outside the table ({} rows)", id, n_rows_);
+  }
   // Lock-free fast path for pinned contiguous head/range partitions.
   std::vector<int> unpinned;
   uint64_t pinned_now = 0;
@@ -480,8 +502,6 @@ void PleTier::gather(const int64_t* ids, uint8_t* const* dst, int n) {
     unpinned.reserve(static_cast<size_t>(n));
     for (int i = 0; i < n; ++i) {
       const int64_t id = ids[i];
-      if (id < 0 || static_cast<uint64_t>(id) >= n_rows_)
-        fail("PLE tier: row {} outside the table ({} rows)", id, n_rows_);
       if (const uint8_t* p = pinned_ptr(id)) {
         std::memcpy(dst[i], p, row_bytes_);
         ++pinned_now;
@@ -496,6 +516,9 @@ void PleTier::gather(const int64_t* ids, uint8_t* const* dst, int n) {
     }
   }
 
+  // Serialize concurrent unpinned gather() callers across TP+EP shared ranks so releasing mu_
+  // during Windows IOCP bg_waiters_ waits never interleaves another rank's direct_dst_/collect().
+  std::lock_guard<std::mutex> gather_lk(gather_mu_);
   std::unique_lock<std::mutex> lk(mu_);
   if (fault_) fail("PLE tier: background IO fault");
   ++st_.calls;
@@ -503,8 +526,10 @@ void PleTier::gather(const int64_t* ids, uint8_t* const* dst, int n) {
   st_.hits += pinned_now;
   st_.pinned_hits += pinned_now;
   const uint64_t unpinned_cnt = pinned_segs_.empty() ? static_cast<uint64_t>(n) : static_cast<uint64_t>(unpinned.size());
+  const bool allow_bg = !q_->bg_submit_requires_owner_thread();
+  bool notify_bg = false;
   try {
-    collect(false);
+    collect(false, allow_bg);
     auto handle_idx = [&](int i) {
       const int64_t row = ids[i];
       uint32_t slot = 0;
@@ -521,7 +546,7 @@ void PleTier::gather(const int64_t* ids, uint8_t* const* dst, int n) {
       waiters.push_back(dst[i]);
       if (!already_waiting) {
         if (inflight_.count(row)) ++st_.waited;
-        else ++st_.cold, issue(row, true);
+        else ++st_.cold, issue(row, true, &lk, allow_bg);
       }
     };
     if (pinned_segs_.empty()) {
@@ -533,34 +558,53 @@ void PleTier::gather(const int64_t* ids, uint8_t* const* dst, int n) {
       const uint64_t t0 = platform::now_ns();
       while (!direct_dst_.empty()) {
         if (fault_) fail("PLE tier: background IO fault");
-        collect(true);
+        if (!allow_bg && q_->in_flight() == 0 && (q_->has_bg_queued() || !wanted_.empty())) {
+          ++bg_waiters_;
+          cv_.notify_all();
+          cv_.wait(lk, [&] {
+            return stop_ || fault_ || q_->in_flight() > 0 || (!q_->has_bg_queued() && wanted_.empty());
+          });
+          --bg_waiters_;
+          continue;
+        }
+        collect(true, allow_bg);
       }
       st_.read_us += static_cast<double>(platform::now_ns() - t0) * 1e-3;
     }
+    notify_bg = !allow_bg && (!wanted_.empty() || q_->has_bg_queued());
   } catch (...) {
     direct_dst_.clear();
     fault_ = true;
     throw;
   }
   reuse_rows_ += unpinned_cnt;
+  lk.unlock();
+  if (notify_bg) cv_.notify_one();
 }
 
 void PleTier::loop() {
   std::unique_lock<std::mutex> lk(mu_);
   while (!stop_) {
-    if (inflight_.empty() && wanted_.empty()) {
+    if (inflight_.empty() && wanted_.empty() && !q_->has_bg_queued()) {
       cv_.wait_for(lk, std::chrono::milliseconds(20));
       continue;
     }
     try {
-      collect(false);
+      collect(false, true);
     } catch (...) {
       fault_ = true;
       cv_.notify_all();
       break;
     }
+    const bool wake_waiters = (bg_waiters_ > 0);
+    if (wake_waiters) cv_.notify_all();
+    const bool more_work = q_->has_bg_queued() || !wanted_.empty();
     lk.unlock();
-    std::this_thread::sleep_for(std::chrono::microseconds(20));
+    if (!wake_waiters && !more_work) {
+      std::this_thread::sleep_for(std::chrono::microseconds(20));
+    } else {
+      std::this_thread::yield();
+    }
     lk.lock();
   }
 }

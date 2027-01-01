@@ -932,9 +932,12 @@ Tokenizer::~Tokenizer() = default;
 Tokenizer::Tokenizer(Tokenizer&&) noexcept = default;
 Tokenizer& Tokenizer::operator=(Tokenizer&&) noexcept = default;
 
-std::vector<int32_t> Tokenizer::encode(std::string_view text, bool add_bos_override, bool parse_special) const {
+std::vector<int32_t> Tokenizer::encode(std::string_view text,
+                                       std::optional<bool> add_bos_override,
+                                       bool parse_special) const {
   std::vector<int32_t> ids;
-  if ((impl_->cfg.add_bos || add_bos_override) && impl_->cfg.bos_id >= 0) {
+  const bool emit_bos = add_bos_override.value_or(impl_->cfg.add_bos);
+  if (emit_bos && impl_->cfg.bos_id >= 0) {
     ids.push_back(impl_->cfg.bos_id);
   }
   if (text.empty()) return ids;

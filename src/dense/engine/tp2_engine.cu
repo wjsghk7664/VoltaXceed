@@ -1173,7 +1173,8 @@ inline bool tp2_launch_flash_attention(
     int page_table_stride = 0,
     int kv_slot_id = 0,
     __half* /*d_vtq_rot_f16_out*/ = nullptr,
-    bool /*write_attn_out*/ = true) {
+    bool /*write_attn_out*/ = true,
+    const int32_t* d_vision_block_id = nullptr) {
   const int32_t* bt_single =
       (d_page_tables && page_table_stride > 0)
           ? (d_page_tables + static_cast<size_t>(kv_slot_id) * static_cast<size_t>(page_table_stride))
@@ -1184,7 +1185,7 @@ inline bool tp2_launch_flash_attention(
       attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
       d_positions, d_kv_slots, d_tree_mask,
       d_attn_out, d_k_scale, d_v_scale, d_prefix_len_ptr,
-      /*defer_combine=*/nullptr, bt_single, /*d_vision_block_id=*/nullptr);
+      /*defer_combine=*/nullptr, bt_single, d_vision_block_id);
   return false;
 }
 
@@ -2037,6 +2038,8 @@ struct GgufTpState {
     uint32_t* d_tree_mask = nullptr;
     int32_t* d_batch_slot_ids = nullptr;
     int32_t* d_page_tables = nullptr;
+    int32_t* d_vision_block_id = nullptr;
+    std::vector<int32_t> h_vision_block_id;
 
     // Gemma-4 PLE per-rank workspace (zero VRAM when unused):
     float* d_ple_model_proj = nullptr;
@@ -3265,6 +3268,10 @@ struct GgufTpState {
       AXD_TP2_CK(cudaMalloc(&rs.d_slots_glob, mb * sizeof(int32_t)));
       AXD_TP2_CK(cudaMalloc(&rs.d_tree_mask, static_cast<size_t>(kMaxSpecWindow) * sizeof(uint32_t)));
       AXD_TP2_CK(cudaMalloc(&rs.d_batch_slot_ids, static_cast<size_t>(kMaxBatchSlots) * sizeof(int32_t)));
+      if (spec.family == model::Family::Gemma4) {
+        AXD_TP2_CK(cudaMalloc(&rs.d_vision_block_id, mb * sizeof(int32_t)));
+        rs.h_vision_block_id.assign(mb, -1);
+      }
       {
         const size_t pt_bytes = static_cast<size_t>(num_slots) * static_cast<size_t>(page_table_stride) * sizeof(int32_t);
         AXD_TP2_CK(cudaMalloc(&rs.d_page_tables, pt_bytes));
@@ -3492,6 +3499,7 @@ struct GgufTpState {
         cf(rs.d_argmax); cf(rs.d_argmax_val); cf(rs.d_argmax_pval); cf(rs.d_argmax_pidx);
         cf(rs.d_top20_s1_val); cf(rs.d_top20_s1_idx); cf(rs.d_top20_val); cf(rs.d_top20_idx);
         cf(rs.d_positions); cf(rs.d_slots_glob); cf(rs.d_tree_mask); cf(rs.d_batch_slot_ids); cf(rs.d_page_tables);
+        cf(rs.d_vision_block_id); rs.h_vision_block_id.clear();
         cf(rs.d_ple_model_proj); cf(rs.d_ple_proj_norm); cf(rs.d_ple_tok); cf(rs.d_ple_all); cf(rs.d_ple_gate);
         chf(rs.h_ple_tok_pin);
         cf(rs.d_lora_tmp);
@@ -4623,6 +4631,22 @@ struct GgufTpState {
       page_table_dirty = false;
     }
 
+    // Build Gemma 4 bidirectional intra-image SWA block IDs when multimodal spans are present.
+    bool has_vision_blocks = false;
+    if (M >= 1 && spec.family == model::Family::Gemma4 && !chunk_mm_spans.empty() &&
+        M <= static_cast<int>(rk[0].h_vision_block_id.size())) {
+      auto& h_bid = rk[0].h_vision_block_id;
+      std::fill_n(h_bid.data(), M, -1);
+      int next_bid = 0;
+      for (const auto& sp : chunk_mm_spans) {
+        if (sp.num_tokens > 0 && sp.embeds_f32 != nullptr &&
+            sp.token_offset >= 0 && sp.token_offset + sp.num_tokens <= M) {
+          std::fill_n(h_bid.data() + sp.token_offset, sp.num_tokens, next_bid++);
+        }
+      }
+      has_vision_blocks = (next_bid > 0);
+    }
+
     exec->run_both([&](int r) {
       auto& rs = rk[r];
       bool gpu_vtq_deq = false;
@@ -4638,6 +4662,13 @@ struct GgufTpState {
       if (need_pt_sync && rs.d_page_tables != nullptr) {
         AXD_TP2_CK(cudaMemcpyAsync(rs.d_page_tables, h_page_tables_pin, pt_bytes,
                                    cudaMemcpyHostToDevice, rs.compute_stream));
+      }
+      const int32_t* eff_d_vision_block_id = nullptr;
+      if (has_vision_blocks && rs.d_vision_block_id != nullptr) {
+        AXD_TP2_CK(cudaMemcpyAsync(rs.d_vision_block_id, rk[0].h_vision_block_id.data(),
+                                   static_cast<size_t>(M) * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, rs.compute_stream));
+        eff_d_vision_block_id = rs.d_vision_block_id;
       }
 
       const int32_t* eff_d_positions = rs.d_positions;
@@ -4926,7 +4957,8 @@ struct GgufTpState {
                     eff_d_positions, d_layer_slots, eff_d_tree_mask,
                     rs.d_attn_out, layer_k_scale, layer_v_scale, eff_d_prefix_ptr,
                     layer_pt, layer_pt_stride, layer_kv_slot_id,
-                    attn_vtq_rot_dst, /*write_attn_out=*/!can_fuse_attn_vtq);
+                    attn_vtq_rot_dst, /*write_attn_out=*/!can_fuse_attn_vtq,
+                    ls.is_sliding ? eff_d_vision_block_id : nullptr);
               }
             }
             pt1(ls.is_sliding ? 4 : 5);
@@ -5009,7 +5041,7 @@ struct GgufTpState {
                   eff_d_positions, nullptr, nullptr, rs.d_attn_out,
                   layer_pt, layer_pt_stride, nullptr, nullptr, layer_slot_stride,
                   /*force_scalar=*/false, ls.head_dim, xq_scratch, xq_scratch_bytes, eff_d_batch_slots, 0);
-            } else if (M == 1 && ls.head_dim == 128) {
+            } else if (M == 1 && ls.head_dim == 128 && (!ls.is_sliding || eff_d_vision_block_id == nullptr)) {
               const bool fuse_m1_rot =
                   can_fuse_attn_vtq && (rt.q_local % 128 == 0);
               kern::gpu::launch_flash_attention_xq_kv2_rot128_m1(
@@ -5038,7 +5070,8 @@ struct GgufTpState {
                   rt.n_head_local, rt.n_head_kv_local,
                   ls.attn_scale, ls.attn_softcap, ls.is_sliding, ls.sliding_window, ring_or_cap,
                   eff_d_positions, d_xq_attn_slots, eff_d_tree_mask, rs.d_attn_out,
-                  bt_slot, bt_slot ? 1 : 0, eff_d_prefix_ptr, nullptr, 0,
+                  bt_slot, bt_slot ? 1 : 0, eff_d_prefix_ptr,
+                  ls.is_sliding ? eff_d_vision_block_id : nullptr, 0,
                   /*force_scalar=*/false, ls.head_dim, xq_scratch, xq_scratch_bytes,
                   nullptr, /*single_slot_id=*/0);
             }
@@ -5745,9 +5778,10 @@ class GgufTpEngineBackend final : public EngineBackend {
   void commit_slot_kv_tokens(int slot_id, int start_pos,
                              std::span<const int32_t> toks,
                              std::span<const uint64_t> mm_tags = {}) {
-    if (st_->kv_xq_bits > 0) {
-      // XQ-KV v2 stores per-request mean-centered keys/values; never seal or deduplicate physical pages
-      // across requests with different mean vectors `mu_k / mu_v`.
+    if (st_->kv_xq_bits > 0 || st_->slot_had_mm[static_cast<size_t>(slot_id)] != 0u) {
+      // XQ-KV v2 stores per-request mean-centered keys/values, and multimodal requests inject
+      // image embeddings over identical `<image_pad>` token IDs (`mm_tag = 0`); never seal or
+      // deduplicate physical pages across requests.
       st_->kv_pool.advance_seq_len_unhashed(slot_id, start_pos + static_cast<int>(toks.size()));
     } else {
       st_->kv_pool.commit_tokens(slot_id, start_pos, toks, mm_tags);
@@ -5806,6 +5840,7 @@ class GgufTpEngineBackend final : public EngineBackend {
   bool can_reuse_slot_kv_prefix(int slot_id, int prefix_len) const override {
     st_->validate_slot_id(slot_id, "can_reuse_slot_kv_prefix");
     const size_t sid = static_cast<size_t>(slot_id);
+    if (st_->slot_had_mm[sid] != 0u) return false;
     return st_->swa_window_intact(st_->slot_seq_len[sid], st_->slot_max_seq_since_reset[sid],
                                   st_->slot_swa_valid_from[sid], prefix_len);
   }
@@ -5843,7 +5878,8 @@ class GgufTpEngineBackend final : public EngineBackend {
 
   int prepare_slot_prefix(int slot_id, std::span<const int32_t> prompt_tokens, bool allow_prefix_share) override {
     st_->validate_slot_id(slot_id, "prepare_slot_prefix");
-    if (st_->kv_xq_bits > 0) allow_prefix_share = false;
+    const size_t sid = static_cast<size_t>(slot_id);
+    if (st_->kv_xq_bits > 0 || st_->slot_had_mm[sid] != 0u) allow_prefix_share = false;
     if (!allow_prefix_share || prompt_tokens.size() <= static_cast<size_t>(kKvPageSize)) {
       reset_slot_kv(slot_id);
       return 0;
@@ -5854,7 +5890,6 @@ class GgufTpEngineBackend final : public EngineBackend {
       reset_slot_kv(slot_id);
       return 0;
     }
-    const size_t sid = static_cast<size_t>(slot_id);
     int reused_valid_from = 0;
     int reused_max_seq = matched_toks;
     if (st_->any_sliding_layers) {
@@ -5949,9 +5984,13 @@ class GgufTpEngineBackend final : public EngineBackend {
     return matched_toks;
   }
 
-  void commit_slot_prefix_tokens(int slot_id, std::span<const int32_t> /*tokens*/, bool /*cacheable*/) override {
+  void commit_slot_prefix_tokens(int slot_id, std::span<const int32_t> /*tokens*/, bool cacheable) override {
     st_->validate_slot_id(slot_id, "commit_slot_prefix_tokens");
-    // Full 16-token pages are already committed and sealed during prefill_slot / decode.
+    if (!cacheable) {
+      st_->slot_had_mm[static_cast<size_t>(slot_id)] = 1u;
+    }
+    // Full 16-token pages are already committed and sealed during prefill_slot / decode
+    // unless XQ-KV v2 or multimodal/uncacheable slots (`slot_had_mm`) disabled prefix hashing.
   }
 
   void release_slot_kv(int slot_id) override {
@@ -6233,11 +6272,14 @@ class GgufTpEngineBackend final : public EngineBackend {
     st_->check_kv_capacity(cur_seq + static_cast<int>(total), "prefill_slot");
 
     const size_t pf_chunk_cap = static_cast<size_t>(st_->max_batch);
+    validate_prefill_mm_spans(st_->spec.family, st_->spec.n_embd, total, pf_chunk_cap, mm_spans);
     std::vector<MultimodalEmbedSpan> chunk_spans;
-    for (size_t off = 0; off < total; off += pf_chunk_cap) {
-      const int chunk = static_cast<int>(std::min<size_t>(pf_chunk_cap, total - off));
+    for (size_t off = 0; off < total;) {
+      const size_t chunk_sz = plan_prefill_chunk_size(
+          st_->spec.family, off, total, cur_seq, pf_chunk_cap, /*l2_adaptive_pf_chunk=*/false, mm_spans);
+      const int chunk = static_cast<int>(chunk_sz);
       st_->check_kv_capacity(cur_seq + chunk, "prefill_slot");
-      const bool is_last = (off + chunk == total);
+      const bool is_last = (off + chunk_sz == total);
       std::vector<int32_t> pos(static_cast<size_t>(chunk));
       for (int i = 0; i < chunk; ++i) pos[static_cast<size_t>(i)] = cur_seq + i;
 
@@ -6258,6 +6300,8 @@ class GgufTpEngineBackend final : public EngineBackend {
               s_lo - c_lo,
               s_hi - s_lo,
               sp.embeds_f32 + row_skip * static_cast<size_t>(st_->spec.n_embd),
+              st_->spec.n_embd,
+              static_cast<size_t>(s_hi - s_lo) * static_cast<size_t>(st_->spec.n_embd),
           });
         }
       }
@@ -6329,6 +6373,7 @@ class GgufTpEngineBackend final : public EngineBackend {
           }
         }
       }
+      off += chunk_sz;
     }
 
     int32_t next_tok = 0;

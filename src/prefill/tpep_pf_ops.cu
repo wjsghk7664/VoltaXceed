@@ -6349,6 +6349,9 @@ static bool pf_moe_zerosync_env_on() {
 }  // namespace
 
 bool pf_ampere_fitq_imma_env_enabled(int dev) {
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_TURING)
+  if (!pf_moe_zerosync_env_on()) return false;
+#endif
 #if defined(CX_ARCH_PACK_TURING)
   if (pf_tpep_dev_cc(dev) == 75) return vx::arch::turing_pf_imma::env_enabled(dev);
 #endif

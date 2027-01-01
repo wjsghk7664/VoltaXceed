@@ -414,10 +414,16 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
   c.vram_margin_gb = parse_strict_double(get(o, "vram-margin-gb", "0.5"), "--vram-margin-gb");
   if (c.vram_margin_gb < 0.0 || c.vram_margin_gb > 1e6)
     fail("--vram-margin-gb {}: expected value in [0, 1e6]", c.vram_margin_gb);
-  if (has(o, "ple-map")) { c.ple_direct = false; c.ple_direct_mode = 0; }
-  else if (has(o, "ple-direct")) {
-    c.ple_direct_mode = get(o, "ple-direct", "1") != "0" ? 1 : 0;
-    c.ple_direct = c.ple_direct_mode != 0;
+  const bool ple_map_on = has(o, "ple-map") && get(o, "ple-map", "1") != "0";
+  const bool has_ple_direct = has(o, "ple-direct");
+  const bool ple_direct_on = has_ple_direct && get(o, "ple-direct", "1") != "0";
+  if (ple_map_on && ple_direct_on) fail("conflicting --ple-map and --ple-direct=1");
+  if (ple_map_on) {
+    c.ple_direct = false;
+    c.ple_direct_mode = 0;
+  } else if (has_ple_direct) {
+    c.ple_direct = ple_direct_on;
+    c.ple_direct_mode = ple_direct_on ? 1 : 0;
   }
   if (has(o, "ple-lock")) c.ple_lock = (get(o, "ple-lock", "1") != "0");
   const std::string ple_cache_raw = get(o, "ple-cache-gb", "auto");
@@ -431,15 +437,14 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
       fail("--ple-cache-gb {}: expected value in [0, 1e6] or 'auto'", c.ple_cache_gb);
   }
   if (has(o, "ple-ram-gb")) {
-    const std::string pr_raw = get(o, "ple-ram-gb", "auto");
-    if (pr_raw == "auto" || pr_raw == "AUTO") {
+    if (auto parsed = tier::parse_optional_gb_or_auto(get(o, "ple-ram-gb", "auto"), "--ple-ram-gb")) {
+      c.ple_ram_gb = *parsed;
+      c.ple_ram_explicit = true;
+      c.ple_ram_auto_explicit = false;
+    } else {
       c.ple_ram_gb = -1.0;
       c.ple_ram_explicit = false;
-    } else {
-      c.ple_ram_gb = parse_strict_double(pr_raw, "--ple-ram-gb");
-      if (c.ple_ram_gb < 0.0 || c.ple_ram_gb > 1e6)
-        fail("--ple-ram-gb {}: expected value in [0, 1e6] or 'auto'", c.ple_ram_gb);
-      c.ple_ram_explicit = true;
+      c.ple_ram_auto_explicit = true;
     }
   }
   if (has(o, "ple-pin-heads")) {
@@ -449,11 +454,9 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
   }
   c.kv_ram_policy = plan::resolve_cli_kv_ram(o);
   if (has(o, "kv-ram-gb")) {
-    const std::string kr_raw = get(o, "kv-ram-gb", "auto");
-    if (kr_raw != "auto" && kr_raw != "AUTO") {
-      c.kv_ram_gb = parse_strict_double(kr_raw, "--kv-ram-gb");
-      if (c.kv_ram_gb < 0.0 || c.kv_ram_gb > 1e6)
-        fail("--kv-ram-gb {}: expected value in [0, 1e6] or 'auto'", c.kv_ram_gb);
+    c.kv_ram_gb_explicit = true;
+    if (auto parsed = tier::parse_optional_gb_or_auto(get(o, "kv-ram-gb", "auto"), "--kv-ram-gb")) {
+      c.kv_ram_gb = *parsed;
       if (c.kv_ram_gb == 0.0) {
         if (has(o, "kv-ram") && c.kv_ram_policy == KvRamPolicy::ForceOn)
           fail("conflicting --kv-ram=1 and --kv-ram-gb 0");
@@ -463,6 +466,8 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
           fail("conflicting --kv-ram=0 and --kv-ram-gb {}", c.kv_ram_gb);
         c.kv_ram_policy = KvRamPolicy::ForceOn;
       }
+    } else {
+      c.kv_ram_gb = -1.0;
     }
   }
   if (c.kv_ram_policy == KvRamPolicy::ForceOn) c.kv_ram_overflow = true;

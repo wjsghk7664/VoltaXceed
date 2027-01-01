@@ -39,6 +39,7 @@
 #include "probe/probe.h"
 #include "spec/stage_attachment.h"
 #include "tier/ple_budget.h"
+#include "tier/ple_tier.h"
 
 #define VX_S7CK(x)                                                                                                      \
   do {                                                                                                                  \
@@ -469,7 +470,7 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
   if (mb.bytes.ple_table > 0) {
     double ple_gb = cfg_.base.ple_ram_gb;
     bool ple_exp = cfg_.base.ple_ram_explicit;
-    if (!ple_exp) {
+    if (!ple_exp && !cfg_.base.ple_ram_auto_explicit) {
       if (const char* env_pr = std::getenv("VX_PLE_RAM_GB"); env_pr && *env_pr) {
         if (auto parsed = tier::parse_optional_gb_or_auto(env_pr, "VX_PLE_RAM_GB")) {
           ple_gb = *parsed;
@@ -518,7 +519,7 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
     group_qsa_layers[gi] = gq;
   }
   double total_kv_ram_gb = cfg_.base.kv_ram_gb;
-  if (total_kv_ram_gb < 0.0 && cfg_.base.kv_ram_policy != KvRamPolicy::ForceOff) {
+  if (!cfg_.base.kv_ram_gb_explicit && total_kv_ram_gb < 0.0 && cfg_.base.kv_ram_policy != KvRamPolicy::ForceOff) {
     if (const char* ekg = std::getenv("VX_KV_RAM_GB"); ekg && *ekg) {
       if (auto parsed = tier::parse_optional_gb_or_auto(ekg, "VX_KV_RAM_GB")) total_kv_ram_gb = *parsed;
     }
@@ -743,6 +744,10 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
         grp_k.stage_begin < st_.size() && st_[grp_k.stage_begin]) {
       if (auto shared_ple = st_[grp_k.stage_begin]->shared_ple_reader()) {
         sc.shared_ple_reader = std::move(shared_ple);
+      } else if (st_[grp_k.stage_begin]->ple_mapped_active()) {
+        sc.ple_direct = false;
+        sc.ple_direct_mode = 0;
+        sc.ple_lock = false;
       }
     }
     const double ts = now_s();
@@ -823,6 +828,8 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
           grp_k.stage_begin < st_.size() && st_[grp_k.stage_begin]) {
         if (auto shared_ple = st_[grp_k.stage_begin]->shared_ple_reader()) {
           st_[static_cast<size_t>(k)]->set_shared_ple_reader(std::move(shared_ple));
+        } else if (st_[grp_k.stage_begin]->ple_mapped_active()) {
+          st_[static_cast<size_t>(k)]->set_ple_mapped_from_rank0();
         }
       }
       if (parent) st_[static_cast<size_t>(k)]->finalize_load(*parent);
@@ -1799,6 +1806,40 @@ std::string MultiEngine::load_report() const {
   return s;
 }
 std::string MultiEngine::io_report() const {
+  for (const auto& e : st_) {
+    if (auto pr = e->shared_ple_reader()) {
+      int shared_ranks = 0;
+      uint64_t tot_windows = 0;
+      double tot_us = 0.0;
+      for (const auto& r : st_) {
+        if (r && r->shared_ple_reader().get() == pr.get()) {
+          ++shared_ranks;
+          tot_windows += r->ple_windows();
+          tot_us += r->ple_us();
+        }
+      }
+      if (shared_ranks <= 1) return e->io_report();
+      const auto s = pr->stats();
+      const double hit_pct = s.rows ? 100.0 * static_cast<double>(s.hits) / static_cast<double>(s.rows) : 0.0;
+      const double us_per_win = tot_windows ? tot_us / static_cast<double>(tot_windows) : 0.0;
+      const double us_per_call = s.calls ? s.read_us / static_cast<double>(s.calls) : 0.0;
+      if (pr->pinned_bytes() > 0) {
+        return std::format(
+            "PLE rows (shared across {} ranks): {} rank-windows, {} rows, total hits {:.1f} % (pinned {:.1f} % / {} rows, 0 SSD), "
+            "{} direct reads, {:.1f} us per rank-window gathering ({:.1f} us of reads per read call); direct bytes {}, "
+            "prefetched rows {}, prefetch hits {}, waited rows {}, cold rows {}",
+            shared_ranks, tot_windows, s.rows, hit_pct,
+            s.rows ? 100.0 * static_cast<double>(s.pinned_hits) / static_cast<double>(s.rows) : 0.0, s.pinned_hits,
+            s.reads, us_per_win, us_per_call, s.bytes_read, s.prefetched, s.prefetch_hits, s.waited, s.cold);
+      }
+      return std::format(
+          "PLE rows (shared across {} ranks): {} rank-windows, {} rows, cache hits {:.1f} %, {} direct reads, "
+          "{:.1f} us per rank-window gathering ({:.1f} us of reads per read call); direct bytes {}, "
+          "prefetched rows {}, prefetch hits {}, waited rows {}, cold rows {}",
+          shared_ranks, tot_windows, s.rows, hit_pct, s.reads, us_per_win, us_per_call,
+          s.bytes_read, s.prefetched, s.prefetch_hits, s.waited, s.cold);
+    }
+  }
   for (const auto& e : st_)
     if (std::string r = e->io_report(); !r.empty()) return r;
   return "";

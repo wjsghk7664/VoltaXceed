@@ -75,11 +75,30 @@ __global__ __launch_bounds__(256, 2) void k_ds41f2_rms_norm(
   }
 }
 
+// Single-CTA RMS rsqrt over all `4 * dim` elements of `h_streams` matching canonical `ds41_kernels.cu`.
+__global__ __launch_bounds__(256, 2) void k_ds41f2_mhc_rsqrt(
+    const float* __restrict__ h_streams,
+    float* __restrict__ rsqrt_out,
+    int hc_dim,
+    float eps) {
+  __shared__ float sm[256];
+  float ss = 0.0f;
+  for (int i = threadIdx.x; i < hc_dim; i += blockDim.x) {
+    const float v = h_streams[i];
+    ss += v * v;
+  }
+  ss = d_block_sum(ss, sm);
+  if (threadIdx.x == 0) {
+    *rsqrt_out = rsqrtf(ss / static_cast<float>(hc_dim) + eps);
+  }
+}
+
 // 4-stream Sinkhorn mHC pre-mix: computes `pre[4], post[4], comb[4,4]` on thread 0 (tiny 24-elem Sinkhorn!),
 // then produces `x_in[dim] = sum_s pre[s] * h[s, :]` and stores `post[4], comb[16]` for post-combine.
 __global__ __launch_bounds__(256, 2) void k_ds41f2_mhc_pre(
     const float* __restrict__ h_streams,  // [4, dim]
     const float* __restrict__ hc_mix,     // [24] = hc_fn @ h_flat
+    const float* __restrict__ hc_rsqrt,   // [1] = rsqrt(mean(h_streams^2) + kRmsNormEps)
     const float* __restrict__ hc_base,    // [24]
     const float* __restrict__ hc_scale,   // [3]
     float* __restrict__ x_in,             // [dim]
@@ -90,40 +109,50 @@ __global__ __launch_bounds__(256, 2) void k_ds41f2_mhc_pre(
   if (threadIdx.x == 0) {
     constexpr int HC = Config::kHcMult;
     constexpr float eps = Config::kHcEps;
-    const float sc0 = hc_scale[0], sc1 = hc_scale[1], sc2 = hc_scale[2];
+    const float rsqrt_val = *hc_rsqrt;
+    const float sc0 = hc_scale[0];
     for (int i = 0; i < HC; ++i) {
-      sm_pre[i] = d_sigmoid(hc_mix[i] * sc0 + hc_base[i]) + eps;
-      post_out[i] = 2.0f * d_sigmoid(hc_mix[HC + i] * sc1 + hc_base[HC + i]);
+      sm_pre[i] = d_sigmoid(hc_mix[i] * rsqrt_val * sc0 + hc_base[i]) + eps;
     }
-    // 4x4 Sinkhorn doubly-stochastic projection (20 iters) in registers via SMEM-backed comb_out.
-    for (int r = 0; r < HC; ++r) {
-      float mx = -1e30f;
-      for (int c = 0; c < HC; ++c) {
-        const float v = hc_mix[2 * HC + r * HC + c] * sc2 + hc_base[2 * HC + r * HC + c];
-        comb_out[r * HC + c] = v;
-        mx = fmaxf(mx, v);
+    if (blockIdx.x == 0) {
+      const float sc1 = hc_scale[1], sc2 = hc_scale[2];
+      float post[HC];
+      float comb[HC * HC];
+      for (int i = 0; i < HC; ++i) {
+        post[i] = 2.0f * d_sigmoid(hc_mix[HC + i] * rsqrt_val * sc1 + hc_base[HC + i]);
       }
-      float s = 0.0f;
-      for (int c = 0; c < HC; ++c) {
-        const float e = __expf(comb_out[r * HC + c] - mx);
-        comb_out[r * HC + c] = e;
-        s += e;
+      // 4x4 Sinkhorn doubly-stochastic projection (20 iters) purely in thread-local registers.
+      for (int r = 0; r < HC; ++r) {
+        float mx = -1e30f;
+        for (int c = 0; c < HC; ++c) {
+          const float v = hc_mix[2 * HC + r * HC + c] * rsqrt_val * sc2 + hc_base[2 * HC + r * HC + c];
+          comb[r * HC + c] = v;
+          mx = fmaxf(mx, v);
+        }
+        float s = 0.0f;
+        for (int c = 0; c < HC; ++c) {
+          const float e = expf(comb[r * HC + c] - mx);
+          comb[r * HC + c] = e;
+          s += e;
+        }
+        for (int c = 0; c < HC; ++c) comb[r * HC + c] = comb[r * HC + c] / s + eps;
       }
-      for (int c = 0; c < HC; ++c) comb_out[r * HC + c] = comb_out[r * HC + c] / s + eps;
-    }
-    for (int it = 0; it < Config::kHcSinkhornIters; ++it) {
-      if (it > 0) {
-        for (int r = 0; r < HC; ++r) {
-          float rs = eps;
-          for (int c = 0; c < HC; ++c) rs += comb_out[r * HC + c];
-          for (int c = 0; c < HC; ++c) comb_out[r * HC + c] /= rs;
+      for (int it = 0; it < Config::kHcSinkhornIters; ++it) {
+        if (it > 0) {
+          for (int r = 0; r < HC; ++r) {
+            float rs = eps;
+            for (int c = 0; c < HC; ++c) rs += comb[r * HC + c];
+            for (int c = 0; c < HC; ++c) comb[r * HC + c] /= rs;
+          }
+        }
+        for (int c = 0; c < HC; ++c) {
+          float cs = eps;
+          for (int r = 0; r < HC; ++r) cs += comb[r * HC + c];
+          for (int r = 0; r < HC; ++r) comb[r * HC + c] /= cs;
         }
       }
-      for (int c = 0; c < HC; ++c) {
-        float cs = eps;
-        for (int r = 0; r < HC; ++r) cs += comb_out[r * HC + c];
-        for (int r = 0; r < HC; ++r) comb_out[r * HC + c] /= cs;
-      }
+      for (int i = 0; i < HC; ++i) post_out[i] = post[i];
+      for (int i = 0; i < HC * HC; ++i) comb_out[i] = comb[i];
     }
   }
   __syncthreads();
@@ -456,7 +485,7 @@ struct Ds41Fitq2Engine::Impl {
   std::vector<Slot> slots;
 
   // Activation workspace
-  float *d_h_streams = nullptr, *d_hc_mix = nullptr, *d_hc_post = nullptr, *d_hc_comb = nullptr;
+  float *d_h_streams = nullptr, *d_hc_mix = nullptr, *d_hc_rsqrt = nullptr, *d_hc_post = nullptr, *d_hc_comb = nullptr;
   float *d_x_in = nullptr, *d_x_norm = nullptr, *d_y = nullptr;
   float *d_qr = nullptr, *d_q = nullptr, *d_kv = nullptr, *d_o = nullptr, *d_oa = nullptr, *d_oa_tmp = nullptr;
   float *d_eng_in = nullptr, *d_eng_kv = nullptr;
@@ -562,6 +591,7 @@ struct Ds41Fitq2Engine::Impl {
 
     d_h_streams = static_cast<float*>(alloc_dev(static_cast<size_t>(Config::kHcMult) * Config::kDim * sizeof(float)));
     d_hc_mix = static_cast<float*>(alloc_dev(static_cast<size_t>(Config::kHcMixDim) * sizeof(float)));
+    d_hc_rsqrt = static_cast<float*>(alloc_dev(sizeof(float)));
     d_hc_post = static_cast<float*>(alloc_dev(static_cast<size_t>(Config::kHcMult) * sizeof(float)));
     d_hc_comb = static_cast<float*>(alloc_dev(static_cast<size_t>(Config::kHcMult * Config::kHcMult) * sizeof(float)));
     d_x_in = static_cast<float*>(alloc_dev(static_cast<size_t>(Config::kDim) * sizeof(float)));
@@ -828,8 +858,10 @@ struct Ds41Fitq2Engine::Impl {
       // ---- Attention block (Sinkhorn mHC + MLA) ----
       check_cuda(launch_fitq2_linear_f32(L.hc_attn_fn, d_h_streams, 1, d_hc_mix, scratch, false, false, false, stream),
                  "ds41_fitq2.hc_attn_fn");
+      k_ds41f2_mhc_rsqrt<<<1, 256, 0, stream>>>(
+          d_h_streams, d_hc_rsqrt, Config::kHcMult * Config::kDim, Config::kRmsNormEps);
       k_ds41f2_mhc_pre<<<(Config::kDim + 255) / 256, 256, 0, stream>>>(
-          d_h_streams, d_hc_mix, L.d_hc_attn_base, L.d_hc_attn_scale, d_x_in, d_hc_post, d_hc_comb, Config::kDim);
+          d_h_streams, d_hc_mix, d_hc_rsqrt, L.d_hc_attn_base, L.d_hc_attn_scale, d_x_in, d_hc_post, d_hc_comb, Config::kDim);
       k_ds41f2_rms_norm<<<1, 256, 0, stream>>>(d_x_in, L.d_attn_norm, d_x_norm, Config::kDim, Config::kRmsNormEps);
 
       // Share single rot_in + A8 quantization across wq_a and wkv when input rotation signatures match.
@@ -876,8 +908,10 @@ struct Ds41Fitq2Engine::Impl {
       // ---- MoE block (Sinkhorn mHC + sqrtsoftplus top-6 + 384 mixed-code 1..3 experts + shared expert) ----
       check_cuda(launch_fitq2_linear_f32(L.hc_ffn_fn, d_h_streams, 1, d_hc_mix, scratch, false, false, false, stream),
                  "ds41_fitq2.hc_ffn_fn");
+      k_ds41f2_mhc_rsqrt<<<1, 256, 0, stream>>>(
+          d_h_streams, d_hc_rsqrt, Config::kHcMult * Config::kDim, Config::kRmsNormEps);
       k_ds41f2_mhc_pre<<<(Config::kDim + 255) / 256, 256, 0, stream>>>(
-          d_h_streams, d_hc_mix, L.d_hc_ffn_base, L.d_hc_ffn_scale, d_x_in, d_hc_post, d_hc_comb, Config::kDim);
+          d_h_streams, d_hc_mix, d_hc_rsqrt, L.d_hc_ffn_base, L.d_hc_ffn_scale, d_x_in, d_hc_post, d_hc_comb, Config::kDim);
       k_ds41f2_rms_norm<<<1, 256, 0, stream>>>(d_x_in, L.d_ffn_norm, d_x_norm, Config::kDim, Config::kRmsNormEps);
 
       check_cuda(launch_fitq2_linear_f32(L.router, d_x_norm, 1, d_router_logits, scratch, false, false, false, stream),

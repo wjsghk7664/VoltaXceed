@@ -631,6 +631,43 @@ inline AutoRamKvRebalance rebalance_auto_ram_kv(int64_t max_pages, int64_t usabl
                                auto_capped_single_vram, true, actual_ram_pages);
 }
 
+struct KvRamOverflowPlan {
+  int64_t target_total_pages = 0;
+  int64_t want_ram_pages = 0;
+  int64_t required_ram_pages = 0;
+};
+
+// Pure-math planner for active KvTier::Ram overflow / --kv-ram ForceOn page targets.
+// - target_total_pages: desired total (VRAM + RAM) page pool capacity:
+//     R == 1              -> max_pages
+//     R >= 2 && force_on  -> R * max_pages (full static capacity)
+//     R >= 2 && !force_on -> min(R * max_pages, max_pages + (R - 1) * 64)
+// - want_ram_pages: max(0, target_total_pages - usable_pages) when auto_ram_allowed.
+// - required_ram_pages: minimum overflow RAM pages required to satisfy a single full pinned --ctx slot
+//   (max(0, max_pages - usable_pages)) when VRAM is explicitly capped for pinned --ctx overflow.
+inline KvRamOverflowPlan plan_kv_ram_overflow(int64_t max_requests, int64_t max_pages,
+                                              int64_t usable_pages, bool auto_ram_allowed,
+                                              bool kv_ram_force_on, bool kv_ram_overflow,
+                                              bool planned_ram_pages,
+                                              bool explicit_vram_pool_cap) noexcept {
+  KvRamOverflowPlan out{};
+  if (max_requests <= 0 || max_pages <= 0) return out;
+  const int64_t full_static = max_requests * max_pages;
+  out.target_total_pages =
+      (max_requests == 1)
+          ? max_pages
+          : (kv_ram_force_on
+                 ? full_static
+                 : std::min<int64_t>(full_static, max_pages + (max_requests - 1) * 64));
+  if (auto_ram_allowed && usable_pages < out.target_total_pages) {
+    out.want_ram_pages = out.target_total_pages - usable_pages;
+  }
+  if (kv_ram_overflow && !planned_ram_pages && explicit_vram_pool_cap && usable_pages < max_pages) {
+    out.required_ram_pages = max_pages - usable_pages;
+  }
+  return out;
+}
+
 // Returns true when an explicit VRAM-capped KvTier::Ram overflow pool (e.g., pinned --ctx in vx serve)
 // failed to allocate the full required overflow RAM pages and cannot rebalance back into VRAM.
 inline bool kv_ram_overflow_shortfall(bool kv_ram_overflow, bool planned_ram_pages,

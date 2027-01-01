@@ -1054,10 +1054,10 @@ std::string compute_weights_sha256_v2(std::string_view tensor_sha256_json,
   return core::sha256_hex(pre.data(), pre.size());
 }
 
-bool is_fitq2_dir(const fs::path& path) {
+namespace {
+
+bool is_fitq2_manifest_file(const fs::path& man) {
   std::error_code ec;
-  if (!fs::is_directory(path, ec)) return false;
-  const fs::path man = path / kFitq2ManifestName;
   if (!fs::is_regular_file(man, ec)) return false;
   try {
     std::ifstream in(man, std::ios::binary);
@@ -1074,8 +1074,31 @@ bool is_fitq2_dir(const fs::path& path) {
   }
 }
 
+}  // namespace
+
+bool is_fitq2_dir(const fs::path& path) {
+  std::error_code ec;
+  if (!fs::is_directory(path, ec)) return false;
+  return is_fitq2_manifest_file(path / kFitq2ManifestName);
+}
+
+bool is_fitq2_path(const fs::path& path) {
+  std::error_code ec;
+  if (fs::is_directory(path, ec)) {
+    return is_fitq2_manifest_file(path / kFitq2ManifestName);
+  }
+  if (fs::is_regular_file(path, ec) && platform::path_to_utf8(path.filename()) == kFitq2ManifestName) {
+    return is_fitq2_manifest_file(path);
+  }
+  return false;
+}
+
 bool Fitq2Model::is_fitq2_dir(const fs::path& path) {
   return vx::fitq2::is_fitq2_dir(path);
+}
+
+bool Fitq2Model::is_fitq2_path(const fs::path& path) {
+  return vx::fitq2::is_fitq2_path(path);
 }
 
 Fitq2Model Fitq2Model::open(const fs::path& input_path, const OpenOptions& opt) {

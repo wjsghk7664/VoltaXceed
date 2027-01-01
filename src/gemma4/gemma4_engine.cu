@@ -1815,6 +1815,7 @@ struct Gemma4Engine::Impl {
       G4_CK(cudaEventCreateWithFlags(&rc.ar_h2d_done[1], cudaEventDisableTiming));
       G4_CK(cudaEventCreateWithFlags(&rc.p2p_bcast_done, cudaEventDisableTiming));
       G4_CK(cudaEventCreateWithFlags(&rc.h2d_img_done, cudaEventDisableTiming));
+      G4_CK(cudaEventCreateWithFlags(&rc.fitq1_meta_h2d_done, cudaEventDisableTiming));
       kern::cublas_init(rc.cublas, rc.dev, rc.stream);
 
       // 1) Upload Embeddings, Output Norm & LM Head (vocab-sharded across ranks)
@@ -1861,7 +1862,6 @@ struct Gemma4Engine::Impl {
         G4_CK(cudaMalloc(&rc.fitq1_scratch.x_sum, static_cast<size_t>(max_batch) * sizeof(int32_t)));
         G4_CK(cudaMalloc(&rc.fitq1_scratch.x_rot_f32, static_cast<size_t>(max_batch) * max_k_f1 * sizeof(float)));
         G4_CK(cudaMalloc(&rc.fitq1_scratch.y_tmp, static_cast<size_t>(std::min(max_batch, 64)) * max_k_f1 * sizeof(float)));
-        G4_CK(cudaEventCreateWithFlags(&rc.fitq1_meta_h2d_done, cudaEventDisableTiming));
       } else {
         const auto* emb_t = find_opt_t("token_embd");
         const auto* out_t = find_opt_t("output");
@@ -2972,9 +2972,13 @@ struct Gemma4Engine::Impl {
     // Optional per-row bidirectional image end positions (preserving SWA window in k_g4_attn_splitkv!)
     bool has_bidir_img = false;
     if (vision_spans && !vision_spans->empty()) {
-      if (ranks[0].h2d_img_pending) {
-        G4_CK(cudaEventSynchronize(ranks[0].h2d_img_done));
-        ranks[0].h2d_img_pending = false;
+      for (int rk = 0; rk < world; ++rk) {
+        auto& rc = ranks[static_cast<size_t>(rk)];
+        if (rc.h2d_img_pending) {
+          G4_CK(cudaSetDevice(rc.dev));
+          G4_CK(cudaEventSynchronize(rc.h2d_img_done));
+          rc.h2d_img_pending = false;
+        }
       }
       for (int r = 0; r < R; ++r) ranks[0].h_img_bidir_pin[r] = -1;
       for (const auto& sp : *vision_spans) {
@@ -3003,10 +3007,8 @@ struct Gemma4Engine::Impl {
       if (has_bidir_img) {
         G4_CK(cudaMemcpyAsync(rc.d_img_bidir_end, ranks[0].h_img_bidir_pin,
                               static_cast<size_t>(R) * sizeof(int32_t), cudaMemcpyHostToDevice, rc.stream));
-        if (rk == world - 1) {
-          G4_CK(cudaEventRecord(ranks[0].h2d_img_done, rc.stream));
-          ranks[0].h2d_img_pending = true;
-        }
+        G4_CK(cudaEventRecord(rc.h2d_img_done, rc.stream));
+        rc.h2d_img_pending = true;
       }
     }
     {
@@ -3579,6 +3581,10 @@ struct Gemma4Engine::Impl {
           const int ng = static_cast<int>(pg.size());
           const int nc = static_cast<int>(cell_row.size());
           if (ng > 0 && nc > 0) {
+            if (rc.fitq1_meta_h2d_pending && rc.fitq1_meta_h2d_done) {
+              G4_CK(cudaEventSynchronize(rc.fitq1_meta_h2d_done));
+              rc.fitq1_meta_h2d_pending = false;
+            }
             std::memcpy(rc.h_ptrs_gate_pin, pg.data(), static_cast<size_t>(ng) * sizeof(uint64_t));
             std::memcpy(rc.h_ptrs_up_pin, pu.data(), static_cast<size_t>(ng) * sizeof(uint64_t));
             std::memcpy(rc.h_ptrs_down_pin, pd.data(), static_cast<size_t>(ng) * sizeof(uint64_t));
@@ -3591,6 +3597,10 @@ struct Gemma4Engine::Impl {
             G4_CK(cudaMemcpyAsync(rc.d_starts, rc.h_starts_pin, static_cast<size_t>(ng + 1) * sizeof(int32_t), cudaMemcpyHostToDevice, rc.stream));
             G4_CK(cudaMemcpyAsync(rc.d_cell_row, rc.h_cell_row_pin, static_cast<size_t>(nc) * sizeof(int32_t), cudaMemcpyHostToDevice, rc.stream));
             G4_CK(cudaMemcpyAsync(rc.d_cell_w, rc.h_cell_w_pin, static_cast<size_t>(nc) * sizeof(float), cudaMemcpyHostToDevice, rc.stream));
+            if (rc.fitq1_meta_h2d_done) {
+              G4_CK(cudaEventRecord(rc.fitq1_meta_h2d_done, rc.stream));
+              rc.fitq1_meta_h2d_pending = true;
+            }
 
             kern::launch_g4_moe_gate_up_geglu(
                 lg.gate_type, lg.gate_rb, lg.up_type, lg.up_rb,
@@ -3609,9 +3619,19 @@ struct Gemma4Engine::Impl {
           }
         }
         if (det_mode && det_cell_base > 0) {
-          G4_CK(cudaMemcpyAsync(rc.d_cell_row, det_all_cell_row.data(),
+          if (rc.fitq1_meta_h2d_pending && rc.fitq1_meta_h2d_done) {
+            G4_CK(cudaEventSynchronize(rc.fitq1_meta_h2d_done));
+            rc.fitq1_meta_h2d_pending = false;
+          }
+          std::memcpy(rc.h_cell_row_pin, det_all_cell_row.data(),
+                      static_cast<size_t>(det_cell_base) * sizeof(int32_t));
+          G4_CK(cudaMemcpyAsync(rc.d_cell_row, rc.h_cell_row_pin,
                                 static_cast<size_t>(det_cell_base) * sizeof(int32_t),
                                 cudaMemcpyHostToDevice, rc.stream));
+          if (rc.fitq1_meta_h2d_done) {
+            G4_CK(cudaEventRecord(rc.fitq1_meta_h2d_done, rc.stream));
+            rc.fitq1_meta_h2d_pending = true;
+          }
           kern::launch_g4_moe_reduce_cells(rc.d_moe_cell_out, rc.d_cell_row, det_cell_base, R, H, rc.d_moe_out, rc.stream);
         }
         }  // !lg.is_fitq1_moe

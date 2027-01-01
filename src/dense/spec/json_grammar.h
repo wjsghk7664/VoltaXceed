@@ -111,6 +111,7 @@ class JsonSchemaGrammar {
   int32_t mask_logits(const JsonGrammarState& st, float* logits, int V) const;
 
   // Cached per-state allowed token bitset (`ceil(vocab_size / 64)` uint64 words, includes `end_tokens` when `can_end`).
+  std::shared_ptr<const std::vector<uint64_t>> allowed_bitset_shared(const JsonGrammarState& st) const;
   const std::vector<uint64_t>& allowed_bitset(const JsonGrammarState& st) const;
   int32_t vocab_size() const { return trie_ ? trie_->vocab_size() : 0; }
   const std::vector<int32_t>& end_tokens() const { return end_tokens_; }
@@ -167,7 +168,7 @@ class JsonSchemaGrammar {
   int any_arr_idx_ = 0;
   int any_obj_idx_ = 0;
 
-  mutable std::unordered_map<std::string, std::vector<uint64_t>> mask_cache_;
+  mutable std::unordered_map<std::string, std::shared_ptr<const std::vector<uint64_t>>> mask_cache_;
 };
 
 // Extracts `"json_schema": { ... }` raw JSON substring from a sparkDash prompt file if present, or returns `""`.

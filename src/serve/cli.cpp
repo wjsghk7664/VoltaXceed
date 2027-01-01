@@ -190,32 +190,33 @@ const std::set<std::string> kFlags = {
     "no-vision", "no-external-mmproj", "drafter-auto", "mmproj-auto", "help"};
 
 const std::set<std::string> kBooleanOr01Flags = {
-    "verify", "reproducible", "no-prefill", "no-drafter", "allow-hdd", "snapshots-off", "ple-map", "ple-direct", "ple-lock",
+    "verify", "reproducible", "no-prefill", "no-drafter", "no-draft", "no-engram", "allow-hdd", "snapshots-off", "ple-map", "ple-direct", "ple-lock",
     "main-head", "mtp-attn-c16", "mtp-in-fuse", "mtp-miss-skip", "topk-mapped", "qsa-short",
     "qsa-long", "after-late", "commit-sync", "s3-prune", "commit-pass0", "dsampler", "no-relax",
-    "no-hf-token", "allow-custom-manifest-hashes", "pf-lastdead"};
+    "no-hf-token", "allow-custom-manifest-hashes", "pf-lastdead",
+    "vision", "ced-min", "tail-skip-renorm", "w2-q8"};
 
 const std::set<std::string> kTriAuto01Flags = {"kv-ram"};
 
 const std::set<std::string> kValueOpts = {
     "model", "mmproj", "image", "tok-dir", "template", "backend", "slots", "requests", "ctx", "max-context", "rows", "engine-rows",
     "max-rows", "mtp-rows", "max-save", "s3-staging", "staging-slots", "mock-window-ms", "mock-row-ms",
-    "mock-prefill-ms", "mock-eos-after", "mock-lanes", "mock-miss-ms", "mock-kv-pages", "stages", "device",
+    "mock-prefill-ms", "mock-eos-after", "mock-lanes", "mock-miss-ms", "mock-kv-pages", "stages", "device", "gpus",
     "replicas", "parallel", "gpu-mode", "gpu-share", "n", "concurrency", "max-active", "max-queue", "queue-timeout-s", "ram-guard-gb",
     "repeat-stop", "max-think-tokens", "reasoning-budget-tokens", "reasoning-replay", "mix", "decode-gap-ms", "chunk", "chunk-min", "chunk-max", "debug-prefill-path",
     "min-reuse", "snapshots", "park", "idle-sleep", "prefix-cache-dir", "prefix-cache-ram", "prefix-cache-max-gb",
-    "lora", "draft", "draft-conf", "depth-rule", "debug-stagger",
+    "lora", "draft", "draft-depth", "draft-conf", "depth-rule", "debug-stagger",
     "model-id", "default-max-tokens", "temperature", "top-p", "top-k", "min-p", "top-nsigma", "xtc-probability", "xtc-threshold",
     "repeat-penalty", "presence-penalty", "frequency-penalty", "penalty-last-n", "dry-multiplier", "kv", "mode", "disable",
     "opt-in", "track-off", "track-opt", "prefill-ws-mb", "expert-vram-gb", "expert-ram-gb", "vram-margin-gb",
-    "ple-cache-gb", "ple-ram-gb", "ple-pin-heads", "ple-qd", "kv-ram-gb", "popularity", "pull-ctas", "load-threads", "load-cpus", "cpus", "link-bw-gbs",
+    "ple-cache-gb", "ple-ram-gb", "ple-pin-heads", "ple-qd", "kv-ram-gb", "paged-kv-tokens", "popularity", "pull-ctas", "load-threads", "load-cpus", "cpus", "cpu-threads", "link-bw-gbs",
     "host-bw-gbs", "hbm-bw-gbs", "stage-load-gap", "stage-stop-gap", "stage-link", "stage-cpus",
-    "stage-load-cpus", "stage-expert-vram-gb", "stage-expert-ram-gb", "split", "drafter", "dflash", "draft-vocab",
+    "stage-load-cpus", "stage-expert-vram-gb", "stage-expert-ram-gb", "split", "drafter", "dfly", "engram", "dflash", "draft-vocab",
     "draft-pph", "mtp-norm", "draft-topk", "prune", "gdn-fork", "qsa-fork", "shared-fork", "qsa-fold",
     "mtp-resident", "ple-ahead", "batch-adapt", "fuse-chain", "lang-guard", "lang-profile", "ban-mask", "ko-en-penalty", "arm", "host", "port", "api-key",
     "cors-allow-origin", "threads", "http-read-timeout-s", "http-header-timeout-ms", "http-write-timeout-s",
     "keep-alive-timeout-s", "keep-alive-max-count", "http-max-body-mib", "access-log", "port-file", "url", "system", "max-tokens", "set", "relax",
-    "relax-prose", "route-tau", "pf-far-topk", "pf-far-near", "seed", "item-idx", "reps", "cancel-after", "turns", "turns-items", "out", "python", "swap-dir",
+    "relax-prose", "route-tau", "pf-far-topk", "pf-far-near", "tail-skip", "seed", "item-idx", "reps", "cancel-after", "turns", "turns-items", "out", "python", "swap-dir",
     "conns", "tool", "dir", "rev", "ram", "mtp-gb", "bw-cpu", "cards", "what-if", "storage", "plan-margin-gb",
     "plan-hit-threshold", "vision-max-tokens", "vision-quant", "dflash2-dir",
     "config", "models-dir", "cors-origin", "alias", "cache-dir", "tensor-split",
@@ -282,7 +283,7 @@ std::string canonicalize_serve_option_key(std::string_view k) {
   if (k == "gpu-mode") return "parallel";
   if (k == "reasoning-budget-tokens") return "max-think-tokens";
   if (k == "kv-mode") return "kv";
-  if (k == "devices") return "stages";
+  if (k == "devices" || k == "gpus") return "stages";
   if (k == "max-slots") return "slots";
   if (k == "temp") return "temperature";
   if (k == "chat-template") return "template";
@@ -317,6 +318,7 @@ void canonicalize_serve_option_map(std::map<std::string, std::string>& opts,
   merge_alias("reasoning-budget-tokens", "max-think-tokens", true);
   merge_alias("kv-mode", "kv", true, /*is_kv_mode=*/true);
   merge_alias("devices", "stages", true);
+  merge_alias("gpus", "stages", true);
   merge_alias("max-slots", "slots", true);
   merge_alias("temp", "temperature", true);
   merge_alias("chat-template", "template", true);
@@ -2262,7 +2264,6 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
     Args next_a = cur_args;
     next_a.opt.erase("model");
     next_a.opt.erase("model-id");
-    bool swapped_to_mock_tok_dir = false;
     if (auto cat_it = catalog_map.find(new_model); cat_it != catalog_map.end()) {
       // Trusted `--models-dir` catalog lookup by model ID
       const auto& b = cat_it->second;
@@ -2272,7 +2273,6 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
         next_a.opt["tok-dir"] = path_to_utf8(b.model_path);
         next_a.opt["model-id"] = b.model_id;
         next_a.pos.clear();
-        swapped_to_mock_tok_dir = true;
       } else {
         new_model = path_to_utf8(b.model_path);
         next_a.opt["model-id"] = b.model_id;
@@ -2290,6 +2290,8 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
           next_a.opt.erase("dflash2-dir");
         }
         apply_discovered_vision_opts(next_a, b, no_vision_cli, /*reset_existing=*/true);
+        if (next_a.pos.empty()) next_a.pos.push_back(new_model);
+        else next_a.pos[0] = new_model;
       }
     } else {
       if (next_a.has("mmproj-auto")) {
@@ -2300,14 +2302,35 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       next_a.opt.erase("drafter");
       next_a.opt.erase("drafter-auto");
       next_a.opt.erase("dflash2-dir");
+      if (!no_drafter_cli) next_a.opt.erase("no-drafter");
       std::string perr;
       if (!validate_swap_file(new_model, "model", perr, /*allow_fitq_dir=*/true)) {
         return swap_err(400, perr, "invalid_request_error");
       }
-    }
-    if (!swapped_to_mock_tok_dir) {
       if (next_a.pos.empty()) next_a.pos.push_back(new_model);
       else next_a.pos[0] = new_model;
+      try {
+        apply_serve_bundle_discovery(next_a);
+      } catch (const std::exception& e) {
+        return swap_err(400, e.what(), "invalid_request_error");
+      }
+      if (!swap_root.empty()) {
+        if (!next_a.pos.empty() && !validate_swap_file(next_a.pos[0], "model", perr, /*allow_fitq_dir=*/true)) {
+          return swap_err(400, perr, "invalid_request_error");
+        }
+        if (next_a.has("drafter") &&
+            !validate_swap_file(next_a.get("drafter"), "drafter", perr, /*allow_fitq_dir=*/false, /*allow_dflash_dir=*/true)) {
+          return swap_err(400, perr, "invalid_request_error");
+        }
+        if (next_a.has("dflash2-dir") &&
+            !validate_swap_file(next_a.get("dflash2-dir"), "drafter", perr, /*allow_fitq_dir=*/false, /*allow_dflash_dir=*/true)) {
+          return swap_err(400, perr, "invalid_request_error");
+        }
+        if (next_a.has("mmproj") && next_a.has("mmproj-auto") &&
+            !validate_swap_file(next_a.get("mmproj"), "mmproj", perr)) {
+          return swap_err(400, perr, "invalid_request_error");
+        }
+      }
     }
     if (j.contains("model_id") && !j["model_id"].is_null()) {
       if (!j["model_id"].is_string() || j["model_id"].get<std::string>().empty()) {
@@ -2338,6 +2361,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       if (d.empty() || d == "none" || d == "off") {
         next_a.opt.erase("drafter");
         next_a.opt.erase("drafter-auto");
+        next_a.opt.erase("dflash2-dir");
         next_a.opt["no-drafter"] = "1";
       } else {
         if ((want_gpu || !swap_root.empty()) && !spec::is_embedded_drafter_spec(d)) {
@@ -2348,6 +2372,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
         }
         next_a.opt.erase("no-drafter");
         next_a.opt.erase("drafter-auto");
+        next_a.opt.erase("dflash2-dir");
         next_a.opt["drafter"] = d;
       }
     }
@@ -2427,14 +2452,20 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       next_a.opt.erase("requests");
     }
     if (j.contains("ctx") && !j["ctx"].is_null()) {
-      int64_t cv = 0;
-      std::string err;
-      if (!parse_swap_int(j["ctx"], "ctx", 2, std::numeric_limits<int>::max(), cv, err)) {
-        return swap_err(400, err, "invalid_request_error");
+      if (j["ctx"].is_string() && to_lower_copy(j["ctx"].get<std::string>()) == "auto") {
+        next_a.opt.erase("ctx");
+        next_a.opt.erase("max-context");
+        next_a.opt["ctx-auto"] = "1";
+      } else {
+        int64_t cv = 0;
+        std::string err;
+        if (!parse_swap_int(j["ctx"], "ctx", 2, std::numeric_limits<int>::max(), cv, err)) {
+          return swap_err(400, err, "invalid_request_error");
+        }
+        next_a.opt["ctx"] = std::to_string(cv);
+        next_a.opt.erase("max-context");
+        next_a.opt.erase("ctx-auto");
       }
-      next_a.opt["ctx"] = std::to_string(cv);
-      next_a.opt.erase("max-context");
-      next_a.opt.erase("ctx-auto");
     }
 
     auto next_rt = std::make_unique<ServeRuntime>();
@@ -2489,18 +2520,17 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       std::string rollback_note;
       if (had_prev) {
         try {
-          rt = build_runtime(cur_args, nullptr, /*model_loaded=*/false);
-          if (!prev_lora.empty()) {
-            std::vector<std::pair<std::string, float>> restore_updates;
-            restore_updates.reserve(prev_lora.size());
-            for (size_t i = 0; i < prev_lora.size(); ++i) {
-              restore_updates.emplace_back(std::to_string(i), prev_lora[i].scale);
-            }
-            const LoraScaleStatus rst = rt->sched->set_lora_scales_batch(restore_updates);
-            if (rst != LoraScaleStatus::Ok) {
-              fail("failed to restore previous LoRA scales across replicas during swap rollback");
-            }
+          Args rollback_args = cur_args;
+          std::string rollback_lora;
+          for (const auto& ad : prev_lora) {
+            if (ad.path.empty()) continue;
+            if (!rollback_lora.empty()) rollback_lora += ",";
+            const float sc = std::isfinite(ad.scale) ? ad.scale : 1.0f;
+            rollback_lora += std::format("{}:{}", ad.path, sc);
           }
+          if (rollback_lora.empty()) rollback_args.opt.erase("lora");
+          else rollback_args.opt["lora"] = std::move(rollback_lora);
+          rt = build_runtime(rollback_args, nullptr, /*model_loaded=*/false);
           publish(rt->api.get());
           rollback_note = " (previous model restored)";
         } catch (const std::exception& rb_ex) {
@@ -3065,7 +3095,14 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
   const std::optional<double> opt_xtc_prob = a.has("xtc-probability") ? std::optional<double>(a.getd("xtc-probability", 0.0)) : std::nullopt;
   const std::optional<double> opt_xtc_thr = a.has("xtc-threshold") ? std::optional<double>(a.getd("xtc-threshold", 0.1)) : std::nullopt;
   const std::optional<double> opt_rep_pen = a.has("repeat-penalty") ? std::optional<double>(a.getd("repeat-penalty", 1.0)) : std::nullopt;
+  const std::optional<double> opt_pres_pen = a.has("presence-penalty") ? std::optional<double>(a.getd("presence-penalty", 0.0)) : std::nullopt;
+  const std::optional<double> opt_freq_pen = a.has("frequency-penalty") ? std::optional<double>(a.getd("frequency-penalty", 0.0)) : std::nullopt;
+  const std::optional<int> opt_pen_last_n = a.has("penalty-last-n") ? std::optional<int>(a.geti("penalty-last-n", 64)) : std::nullopt;
   const std::optional<double> opt_dry_mult = a.has("dry-multiplier") ? std::optional<double>(a.getd("dry-multiplier", 0.0)) : std::nullopt;
+  const std::optional<int> opt_think_budget =
+      a.has("max-think-tokens")
+          ? std::optional<int>(a.geti("max-think-tokens", 0))
+          : (a.has("reasoning-budget-tokens") ? std::optional<int>(a.geti("reasoning-budget-tokens", 0)) : std::nullopt);
   std::optional<spec::KoEnPenaltyConfig> opt_ko_en_penalty;
   if (a.has("ko-en-penalty")) {
     const std::string raw = a.get("ko-en-penalty");
@@ -3086,7 +3123,11 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
   if (opt_xtc_prob && (*opt_xtc_prob < 0.0 || *opt_xtc_prob > 1.0)) fail("--xtc-probability {}: expected in [0, 1]", *opt_xtc_prob);
   if (opt_xtc_thr && (*opt_xtc_thr <= 0.0 || *opt_xtc_thr > 0.5)) fail("--xtc-threshold {}: expected in (0, 0.5]", *opt_xtc_thr);
   if (opt_rep_pen && (*opt_rep_pen <= 0.0 || *opt_rep_pen > 100.0)) fail("--repeat-penalty {}: expected in (0, 100]", *opt_rep_pen);
+  if (opt_pres_pen && (*opt_pres_pen < -2.0 || *opt_pres_pen > 2.0)) fail("--presence-penalty {}: expected in [-2, 2]", *opt_pres_pen);
+  if (opt_freq_pen && (*opt_freq_pen < -2.0 || *opt_freq_pen > 2.0)) fail("--frequency-penalty {}: expected in [-2, 2]", *opt_freq_pen);
+  if (opt_pen_last_n && *opt_pen_last_n < -1) fail("--penalty-last-n {}: expected >= -1", *opt_pen_last_n);
   if (opt_dry_mult && (*opt_dry_mult < 0.0 || *opt_dry_mult > 100.0)) fail("--dry-multiplier {}: expected in [0, 100]", *opt_dry_mult);
+  if (opt_think_budget && *opt_think_budget < 0) fail("--max-think-tokens {}: expected >= 0", *opt_think_budget);
   if (opt_max_tokens && *opt_max_tokens < 1) fail("--max-tokens {}: expected >= 1", *opt_max_tokens);
   if (opt_relax && (*opt_relax < 0.0 || *opt_relax > 1.0)) fail("--relax {}: expected in [0, 1]", *opt_relax);
   if (opt_relax_prose && (*opt_relax_prose < -1.0 || *opt_relax_prose > 1.0)) fail("--relax-prose {}: expected in [-1, 1]", *opt_relax_prose);
@@ -3259,7 +3300,11 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
     if (opt_xtc_prob.has_value()) body["xtc_probability"] = *opt_xtc_prob;
     if (opt_xtc_thr.has_value()) body["xtc_threshold"] = *opt_xtc_thr;
     if (opt_rep_pen.has_value()) body["repetition_penalty"] = *opt_rep_pen;
+    if (opt_pres_pen.has_value()) body["presence_penalty"] = *opt_pres_pen;
+    if (opt_freq_pen.has_value()) body["frequency_penalty"] = *opt_freq_pen;
+    if (opt_pen_last_n.has_value()) body["penalty_last_n"] = *opt_pen_last_n;
     if (opt_dry_mult.has_value()) body["dry_multiplier"] = *opt_dry_mult;
+    if (opt_think_budget.has_value()) body["reasoning_budget_tokens"] = *opt_think_budget;
     if (opt_ko_en_penalty.has_value()) {
       if (!opt_ko_en_penalty->enabled) {
         body["vx_ko_en_penalty"] = 0.0;
@@ -3417,7 +3462,8 @@ int cmd_ctl(const Args& a) {
     if (a.has("lora")) body["lora"] = a.get("lora");
     if (a.has("model-id")) body["model_id"] = a.get("model-id");
     if (a.has("slots")) body["slots"] = a.geti("slots", 8);
-    if (a.has("ctx")) body["ctx"] = a.geti("ctx", 8192);
+    if (a.has("ctx-auto")) body["ctx"] = "auto";
+    else if (a.has("ctx")) body["ctx"] = a.geti("ctx", 8192);
     res = cli.Post(base + "/models/swap", hd, body.dump(), "application/json");
   } else if (what == "lora") {
     if (a.pos.size() == 1) {
@@ -3913,7 +3959,9 @@ RunOut run_batch(Scheduler& s, const std::vector<BenchItem>& items, const std::v
   return o;
 }
 
-int cmd_bench(const Args& a, const GpuHooks* gpu) {
+int cmd_bench(const Args& a_in, const GpuHooks* gpu) {
+  Args a = a_in;
+  apply_serve_bundle_discovery(a);
   const kern::Selection sel = parse_selection(a);
   kern::validate_lossy_env_gates(sel, cli_prefill_allowed(a));
   float cli_rep_rr = 0.f, cli_rep_rp = -1.f;
@@ -5347,18 +5395,24 @@ bool validate_swap_path(const std::string& raw, const char* kind, const std::fil
   }
   if (fs::is_regular_file(target, ec)) return true;
   if (allow_fitq_dir && fs::is_directory(target, ec)) {
-    fs::path resolved;
-    try {
-      resolved = fitq::FitqFile::resolve_folder_file(target);
-    } catch (const std::exception&) {
+    size_t fitq_count = 0;
+    for (const auto& ent : fs::directory_iterator(target, ec)) {
+      if (ec) break;
+      const std::string fn = to_lower_copy(path_to_utf8(ent.path().filename()));
+      if (fn.size() > 5 && fn.ends_with(".fitq")) ++fitq_count;
+    }
+    ec.clear();
+    if (fitq_count > 1) {
       err_out = (!swap_root.empty() || !loopback_host)
                     ? std::format("invalid {} path", kind)
-                    : std::format("{} directory does not contain a unique .fitq file: {}", kind, raw);
+                    : std::format("{} directory contains multiple .fitq files: {}", kind, raw);
       return false;
     }
-    if (!swap_root.empty()) {
-      const fs::path rcanon = fs::weakly_canonical(resolved, ec);
-      if (ec) {
+    auto check_contained = [&](const fs::path& cand, bool require_regular) -> bool {
+      if (swap_root.empty()) return true;
+      std::error_code cec;
+      const fs::path rcanon = fs::weakly_canonical(cand, cec);
+      if (cec) {
         err_out = std::format("invalid {} path", kind);
         return false;
       }
@@ -5366,20 +5420,91 @@ bool validate_swap_path(const std::string& raw, const char* kind, const std::fil
         err_out = std::format("{} path escapes configured --swap-dir", kind);
         return false;
       }
-      if (!fs::is_regular_file(rcanon, ec)) {
+      if (require_regular && (!fs::is_regular_file(rcanon, cec) || cec)) {
         err_out = std::format("invalid {} path", kind);
         return false;
       }
-      for (const char* sidecar : {"config.json", "params.json", "tokenizer.json", "tekken.json", "tokenizer_config.json"}) {
+      return true;
+    };
+    auto check_sidecars = [&]() -> bool {
+      if (swap_root.empty()) return true;
+      for (const char* sidecar : {"config.json", "params.json", "tokenizer.json", "tekken.json",
+                                  "tokenizer_config.json", "manifest.json", "model.safetensors.index.json"}) {
         const fs::path sp = target / sidecar;
         std::error_code sec;
-        if (fs::exists(sp, sec)) {
-          const fs::path sc = fs::weakly_canonical(sp, sec);
-          if (sec || !is_within_root(sc)) {
-            err_out = std::format("{} path escapes configured --swap-dir", kind);
-            return false;
-          }
+        if (fs::exists(sp, sec) && !check_contained(sp, /*require_regular=*/false)) return false;
+      }
+      return true;
+    };
+    if (fitq_count == 1) {
+      fs::path resolved;
+      try {
+        resolved = fitq::FitqFile::resolve_folder_file(target);
+      } catch (const std::exception&) {
+        err_out = (!swap_root.empty() || !loopback_host)
+                      ? std::format("invalid {} path", kind)
+                      : std::format("{} directory does not contain a unique .fitq file: {}", kind, raw);
+        return false;
+      }
+      if (!check_contained(resolved, /*require_regular=*/true)) return false;
+      if (!check_sidecars()) return false;
+      return true;
+    }
+    const DiscoveredServeBundle b = discover_serve_bundle(target, /*no_drafter=*/false, /*no_vision=*/false);
+    if (b.model_path.empty()) {
+      err_out = (!swap_root.empty() || !loopback_host)
+                    ? std::format("invalid {} path", kind)
+                    : std::format("{} directory does not contain a runnable model: {}", kind, raw);
+      return false;
+    }
+    std::error_code mec;
+    const bool model_is_dir = b.is_ds41_dir || fs::is_directory(b.model_path, mec);
+    if (!check_contained(b.model_path, /*require_regular=*/!model_is_dir)) return false;
+    if (model_is_dir && !b.is_ds41_dir && !swap_root.empty()) {
+      const fs::path mf_file = b.model_path / "fitq_manifest.json";
+      std::error_code fec;
+      if (fs::exists(mf_file, fec) && !check_contained(mf_file, /*require_regular=*/true)) return false;
+      for (const auto& ent : fs::directory_iterator(b.model_path, fec)) {
+        if (fec) break;
+        const std::string fn = to_lower_copy(path_to_utf8(ent.path().filename()));
+        if (fn.ends_with(".safetensors") && !check_contained(ent.path(), /*require_regular=*/true)) return false;
+      }
+    }
+    for (const auto& sp : b.shard_paths) {
+      if (!check_contained(sp, /*require_regular=*/true)) return false;
+    }
+    if (!b.drafter_path.empty()) {
+      std::error_code dec;
+      const bool dr_is_dir = fs::is_directory(b.drafter_path, dec);
+      if (!check_contained(b.drafter_path, /*require_regular=*/!dr_is_dir)) return false;
+      if (dr_is_dir) {
+        for (const char* df : {"config.json", "model.safetensors"}) {
+          const fs::path fp = b.drafter_path / df;
+          std::error_code fec;
+          if (fs::exists(fp, fec) && !check_contained(fp, /*require_regular=*/true)) return false;
         }
+      }
+    }
+    if (!b.dflash_dir.empty()) {
+      if (!check_contained(b.dflash_dir, /*require_regular=*/false)) return false;
+      for (const char* df : {"config.json", "model.safetensors"}) {
+        const fs::path fp = b.dflash_dir / df;
+        std::error_code fec;
+        if (fs::exists(fp, fec) && !check_contained(fp, /*require_regular=*/true)) return false;
+      }
+    }
+    if (!b.vision_path.empty()) {
+      if (!check_contained(b.vision_path, /*require_regular=*/true)) return false;
+    }
+    if (!check_sidecars()) return false;
+    if (b.is_ds41_dir && !swap_root.empty()) {
+      std::error_code dec;
+      for (const auto& ent : fs::directory_iterator(target, dec)) {
+        if (dec) {
+          err_out = std::format("invalid {} path", kind);
+          return false;
+        }
+        if (!check_contained(ent.path(), /*require_regular=*/false)) return false;
       }
     }
     return true;

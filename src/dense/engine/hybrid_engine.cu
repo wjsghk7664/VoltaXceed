@@ -7451,12 +7451,23 @@ class GgufEngineBackend final : public EngineBackend {
                                bool apply_final_norm) override {
     AXD_CU_CK(cudaSetDevice(impl_->cfg.device));
     const int chunk = static_cast<int>(tokens.size());
+    if (chunk <= 0 || chunk > impl_->max_batch) {
+      vx::fail("GgufEngineBackend::pipeline_extract_hidden: chunk {} out of [1, {}]", chunk, impl_->max_batch);
+    }
     int& sl = impl_->slot_seq_len[0];
+    if (static_cast<int64_t>(sl) + static_cast<int64_t>(chunk) > static_cast<int64_t>(impl_->cfg.max_context)) {
+      vx::fail("GgufEngineBackend::pipeline_extract_hidden: seq_len {} + chunk {} > max_context {}",
+               sl, chunk, impl_->cfg.max_context);
+    }
     std::vector<int32_t> pos(static_cast<size_t>(chunk));
     std::vector<int32_t> sl_swa, sl_glob;
     if (impl_->use_paged_kv) {
-      (void)impl_->paged_glob.ensure_capacity(0, sl + chunk);
-      if (impl_->has_swa_layers) (void)impl_->paged_swa.ensure_capacity(0, sl + chunk);
+      if (!impl_->paged_glob.ensure_capacity(0, sl + chunk)) {
+        vx::fail("GgufEngineBackend::pipeline_extract_hidden: paged global KV pool exhausted");
+      }
+      if (impl_->has_swa_layers && !impl_->paged_swa.ensure_capacity(0, sl + chunk)) {
+        vx::fail("GgufEngineBackend::pipeline_extract_hidden: paged SWA KV pool exhausted");
+      }
       impl_->upload_slot_block_table(0);
       sl_glob.resize(static_cast<size_t>(chunk));
       if (impl_->has_swa_layers) sl_swa.resize(static_cast<size_t>(chunk));

@@ -80,6 +80,7 @@ struct Config {
   double ple_cache_gb = 0.5;
   double ple_ram_gb = -1.0;      // < 0 = auto, >= 0 = explicit total PLE RAM budget in GB (pinned heads + CLOCK cache)
   bool ple_ram_explicit = false;
+  bool ple_ram_auto_explicit = false;  // true when --ple-ram-gb auto was explicitly passed (suppresses VX_PLE_RAM_GB)
   std::string ple_pin_heads = "auto";  // auto | trigram | bigram | none | comma-separated head indices
   bool ple_pin_heads_explicit = false;
   int ple_io_threads = 32;  // legacy option name; PleTier uses this as SSD queue depth (default 32, minimum 16)
@@ -113,6 +114,7 @@ struct Config {
   int kv_pool_pages = 0;
   int kv_ram_pages = 0;          // explicit per-rank KvTier::Ram page count (e.g. lockstep TP+EP split; 0 = auto)
   double kv_ram_gb = -1.0;       // < 0 = auto, 0 = off, > 0 = explicit total host RAM budget in GB for KvTier::Ram
+  bool kv_ram_gb_explicit = false;  // true when --kv-ram-gb <GB|auto> was explicitly passed (suppresses VX_KV_RAM_GB)
   uint64_t kv_ram_peer_reserve_bytes = 0;  // peer ranks' upcoming KvTier::Ram bytes deducted before rank 0 auto-sizes PLE
   uint64_t kv_budget_bytes = 0;
   bool kv_ram_overflow = false;  // allow automatic active KvTier::Ram overflow even when kv_pool_pages caps VRAM pages
@@ -476,6 +478,10 @@ class Engine {
   std::string io_report() const;                // host I/O since load: PLE rows (cache hits, direct reads, time)
   std::shared_ptr<tier::PleTier> shared_ple_reader() const;  // active PleTier (shared across TP+EP ranks)
   void set_shared_ple_reader(std::shared_ptr<tier::PleTier> reader);  // attach before finalize_load() on prepared pipelines
+  bool ple_mapped_active() const;               // true when PLE is served via mapped file (not PleTier or VRAM)
+  void set_ple_mapped_from_rank0();             // propagate rank 0 mapped(auto) decision to TP+EP peer before finalize_load()
+  uint64_t ple_windows() const;                 // number of decode windows gathered by this engine's PLE reader
+  double ple_us() const;                        // total host time (us) gathering PLE rows on this engine
   std::vector<std::string> active_lossy_levers() const;  // actual runtime-active lossy levers on this engine instance
   std::vector<LayerTime> layer_times() const;   // mean over the timed steps so far
   std::vector<Counters> counters() const;       // misses per layer since load / reset_counters

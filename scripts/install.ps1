@@ -17,7 +17,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$UserAgent = "CUDAXceed-Installer/1.2.0"
+$UserAgent = "CUDAXceed-Installer/1.2.4"
 
 function Resolve-LatestTag([string]$RepoSlug) {
     # Prefer HTTP redirect on /releases/latest to avoid unauthenticated 60 req/hr GitHub API limits.

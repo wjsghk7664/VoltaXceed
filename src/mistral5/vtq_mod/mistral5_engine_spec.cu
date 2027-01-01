@@ -15,15 +15,25 @@ void Mistral5Engine::Impl::mtp_draft_batch_impl(const std::vector<int>& req_slot
   if (req_slots.empty()) return;
   if (remote_pp_active && remote_pp_has_mtp && pp_client) {
     for (int sl : req_slots) {
-      SlotMeta& sm = slots[static_cast<size_t>(sl)];
+      if (sl < 0 || sl >= cfg.max_requests || !slots[static_cast<size_t>(sl)].active) {
+        fail_request(sl, "mistral5: invalid slot {}", sl);
+      }
+      const SlotMeta& sm = slots[static_cast<size_t>(sl)];
       const int mp = use_trunk_h ? (sm.pos - 1) : sm.mtp_draft_pos;
-      sm.mtp_draft_pos = mp + 1;
-      if (use_trunk_h) sm.mtp_kv_pos = std::max(sm.mtp_kv_pos, sm.pos);
+      if (mp < 0) {
+        fail_request(sl, "mistral5: invalid MTP position {} (slot {})", mp, sl);
+      }
     }
     std::string err;
     if (!pp_client->mtp_draft_step(req_slots, tokens, use_trunk_h, want_logits, top_k, shapes, V,
                                    logits_out, topk_out, argmax_out, argmax_prob_out, &err)) {
       fail_device(-1, "mistral5: --pp-peer mtp_draft_step failed: {}", err);
+    }
+    for (int sl : req_slots) {
+      SlotMeta& sm = slots[static_cast<size_t>(sl)];
+      const int mp = use_trunk_h ? (sm.pos - 1) : sm.mtp_draft_pos;
+      sm.mtp_draft_pos = mp + 1;
+      if (use_trunk_h) sm.mtp_kv_pos = std::max(sm.mtp_kv_pos, sm.pos);
     }
     return;
   }
@@ -45,15 +55,28 @@ void Mistral5Engine::Impl::mtp_draft_batch_impl(const std::vector<int>& req_slot
   int max_kv_len = 1;
   for (int i = 0; i < B; ++i) {
     const int sl = req_slots[static_cast<size_t>(i)];
-    SlotMeta& sm = slots[static_cast<size_t>(sl)];
+    if (sl < 0 || sl >= cfg.max_requests || !slots[static_cast<size_t>(sl)].active) {
+      fail_request(sl, "mistral5: invalid slot {}", sl);
+    }
+    const SlotMeta& sm = slots[static_cast<size_t>(sl)];
     const int mp = use_trunk_h ? (sm.pos - 1) : sm.mtp_draft_pos;
-    sm.mtp_draft_pos = mp + 1;
-    if (use_trunk_h) sm.mtp_kv_pos = std::max(sm.mtp_kv_pos, sm.pos);
+    if (mp < 0) {
+      fail_request(sl, "mistral5: invalid MTP position {} (slot {})", mp, sl);
+    }
     sids[static_cast<size_t>(i)] = sl;
     pids[static_cast<size_t>(i)] = mp;
     max_kv_len = std::max(max_kv_len, mp + 1);
-    ensure_kv_pages(sl, mp + 1);
   }
+  for (int i = 0; i < B; ++i) {
+    ensure_kv_pages(sids[static_cast<size_t>(i)], pids[static_cast<size_t>(i)] + 1);
+  }
+  auto commit_mtp_meta = [&]() {
+    for (int i = 0; i < B; ++i) {
+      SlotMeta& sm = slots[static_cast<size_t>(sids[static_cast<size_t>(i)])];
+      sm.mtp_draft_pos = pids[static_cast<size_t>(i)] + 1;
+      if (use_trunk_h) sm.mtp_kv_pos = std::max(sm.mtp_kv_pos, sm.pos);
+    }
+  };
 
   const int r_s1 = head_beg();
   const int r_end = head_end();
@@ -66,6 +89,7 @@ void Mistral5Engine::Impl::mtp_draft_batch_impl(const std::vector<int>& req_slot
                         want_logits ? 0 : top_k, want_logits ? nullptr : shapes,
                         (!want_logits && top_k > 0) ? topk_out : nullptr,
                         (!want_logits && top_k == 0) ? argmax_prob_out : nullptr);
+    commit_mtp_meta();
     return;
   }
 
@@ -171,6 +195,7 @@ void Mistral5Engine::Impl::mtp_draft_batch_impl(const std::vector<int>& req_slot
               want_logits ? 0 : top_k, want_logits ? nullptr : shapes,
               (!want_logits && top_k > 0) ? topk_out : nullptr,
               (!want_logits && top_k == 0) ? argmax_prob_out : nullptr);
+  commit_mtp_meta();
 }
 
 

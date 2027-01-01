@@ -287,12 +287,13 @@ void launch_m5_kv_append(const float* k_in, const float* v_in, const float* k_id
                          int R, KvMode kv_mode, cudaStream_t s);
 
 // Computes DSA scores and selects exact top-k positions for rows with pos + 1 > topk.
-// `scores_scratch` holds R * kv_view.max_ctx floats; `idx_out` holds R * topk int32s.
+// `scores_scratch` holds R * (scores_stride > 0 ? scores_stride : kv_view.max_ctx) floats; `idx_out` holds R * topk int32s.
 void launch_m5_dsa_topk(const float* q_idx, const float* w_idx, const M5KvPoolView& kv_view,
                         const int32_t* slot_ids, const int32_t* pos_ids,
                         int R, int idx_H, int idx_D, int topk, bool idx_is_f32,
                         float* scores_scratch, int32_t* idx_out, cudaStream_t s,
-                        bool det_mode = false, bool single_slot_prefill = false, int max_kv_len = 0);
+                        bool det_mode = false, bool single_slot_prefill = false, int max_kv_len = 0,
+                        int scores_stride = 0);
 
 // Split-KV FlashDecoding for MQA (decode/verify, R <= 64).
 // `split_scratch` holds R * max_splits * Q_l * (256 + 2) floats.

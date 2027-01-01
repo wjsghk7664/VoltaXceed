@@ -280,7 +280,7 @@ Shard read_shard(const fs::path& p, int shard_index) {
 
 ModelFiles ModelFiles::open(const fs::path& path) {
   ModelFiles mf;
-  if (fitq2::Fitq2Model::is_fitq2_dir(path)) {
+  if (fitq2::Fitq2Model::is_fitq2_path(path)) {
     auto f2 = std::make_shared<fitq2::Fitq2Model>(fitq2::Fitq2Model::open(path));
     Shard sh;
     sh.path = f2->manifest_path();

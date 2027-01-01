@@ -305,7 +305,7 @@ void Hy4Engine::unload() {
   p2p_enabled_ = false;
   experts_.clear();
   cold_vtq_slabs_.clear();
-  last_h_t_dev_ = nullptr;
+  slot_last_h_t_dev_.clear();
   for (int i = 0; i < 5; ++i) verify_sel_groups_[i] = nullptr;
   loaded_ = false;
 }
@@ -995,7 +995,11 @@ bool Hy4Engine::load(const gguf::ModelFiles& mf,
       rk.sc_argmax_vals = static_cast<float*>(req_alloc(static_cast<size_t>(max_ver) * sizeof(float)));
       rk.sc_verify_pair = static_cast<int32_t*>(req_alloc(2 * sizeof(int32_t)));
       rk.sc_draft_toks = static_cast<int32_t*>(req_alloc(16 * sizeof(int32_t)));
-      last_h_t_dev_ = static_cast<__half*>(req_alloc(static_cast<size_t>(D) * sizeof(__half)));
+      slot_last_h_t_dev_.assign(static_cast<size_t>(max_slots_), nullptr);
+      for (int s = 0; s < max_slots_; ++s) {
+        slot_last_h_t_dev_[static_cast<size_t>(s)] =
+            static_cast<__half*>(req_alloc(static_cast<size_t>(D) * sizeof(__half)));
+      }
       for (int i = 0; i < 5; ++i) {
         verify_sel_groups_[i] = static_cast<int32_t*>(
             req_alloc(static_cast<size_t>(max_ver) * Hy4Constants::kIdxPriorGroupTopK * sizeof(int32_t)));
@@ -1563,10 +1567,15 @@ void Hy4Engine::fetch_token_emb_f16(int32_t tok_id, __half* dst_f16) const {
 }
 
 void Hy4Engine::select_verify_row(int slot, int row_idx, int row_pos) {
-  if (ranks_.empty() || slot < 0 || slot >= max_slots_ || row_idx < 0) return;
+  if (ranks_.empty() || slot < 0 || slot >= max_slots_ ||
+      slot >= static_cast<int>(slot_last_h_t_dev_.size()) || !slot_last_h_t_dev_[static_cast<size_t>(slot)] ||
+      row_idx < 0) {
+    return;
+  }
   auto& rk0 = *ranks_[0];
   cudaSetDevice(rk0.device);
-  cudaMemcpyAsync(last_h_t_dev_, rk0.sc_final_h + static_cast<size_t>(row_idx) * hidden_size_,
+  cudaMemcpyAsync(slot_last_h_t_dev_[static_cast<size_t>(slot)],
+                  rk0.sc_final_h + static_cast<size_t>(row_idx) * hidden_size_,
                   static_cast<size_t>(hidden_size_) * sizeof(__half), cudaMemcpyDeviceToDevice, rk0.stream);
   const auto& dc = dfly_.config();
   for (int i = 0; i < 5; ++i) {
@@ -2119,8 +2128,12 @@ bool Hy4Engine::forward_verify_temp(int slot,
   out_bonus = -1;
   out_need_host_fallback = false;
   if (!loaded_ || slot < 0 || slot >= max_slots_ || tokens.empty() || K < 0 || K > 15 ||
-      !ranks_[0]->sc_verify_pair || !ranks_[0]->sc_draft_toks) {
-    if (err_out) *err_out = "hy4: invalid forward_verify_temp arguments";
+      sharded_lm_head_ok_ || !ranks_[0]->sc_verify_pair || !ranks_[0]->sc_draft_toks) {
+    if (err_out) {
+      *err_out = sharded_lm_head_ok_
+                     ? "hy4: forward_verify_temp unsupported with sharded lm_head"
+                     : "hy4: invalid forward_verify_temp arguments";
+    }
     return false;
   }
   const int M = static_cast<int>(tokens.size());
@@ -2474,7 +2487,7 @@ void Hy4Engine::emit_model_body_gpu(int slot, int M, int idx_max_groups, bool us
     kern::launch_ihc_final_head(rk.sc_h4, rk.hc_head_fn, rk.hc_head_base, rk.hc_head_scale,
                                 rk.output_norm, rk.sc_final_h, rk.sc_pre, M, D, eps, rk.stream);
     if (only_rank == 0) {
-      cudaMemcpyAsync(last_h_t_dev_, rk.sc_final_h + static_cast<size_t>(M - 1) * D,
+      cudaMemcpyAsync(slot_last_h_t_dev_[static_cast<size_t>(slot)], rk.sc_final_h + static_cast<size_t>(M - 1) * D,
                       D * sizeof(__half), cudaMemcpyDeviceToDevice, rk.stream);
     }
     const int n_out = all_row_logits ? M : 1;
@@ -2489,7 +2502,7 @@ void Hy4Engine::emit_model_body_gpu(int slot, int M, int idx_max_groups, bool us
     cudaSetDevice(rk0.device);
     kern::launch_ihc_final_head(rk0.sc_h4, rk0.hc_head_fn, rk0.hc_head_base, rk0.hc_head_scale,
                                 rk0.output_norm, rk0.sc_final_h, rk0.sc_pre, M, D, eps, rk0.stream);
-    cudaMemcpyAsync(last_h_t_dev_, rk0.sc_final_h + static_cast<size_t>(M - 1) * D,
+    cudaMemcpyAsync(slot_last_h_t_dev_[static_cast<size_t>(slot)], rk0.sc_final_h + static_cast<size_t>(M - 1) * D,
                     D * sizeof(__half), cudaMemcpyDeviceToDevice, rk0.stream);
     const int n_out = all_row_logits ? M : 1;
     const __half* h_in = all_row_logits ? rk0.sc_final_h : (rk0.sc_final_h + static_cast<size_t>(M - 1) * D);
@@ -2683,7 +2696,7 @@ void Hy4Engine::enqueue_rank_forward_small_m(int r, int slot, int M, bool comput
     kern::launch_ihc_final_head(rk.sc_h4, rk.hc_head_fn, rk.hc_head_base, rk.hc_head_scale,
                                 rk.output_norm, rk.sc_final_h, rk.sc_pre, M, D, eps, rk.stream, rk.sc_ihc_part);
     if (r == 0) {
-      cudaMemcpyAsync(last_h_t_dev_, rk.sc_final_h + static_cast<size_t>(M - 1) * D,
+      cudaMemcpyAsync(slot_last_h_t_dev_[static_cast<size_t>(slot)], rk.sc_final_h + static_cast<size_t>(M - 1) * D,
                       D * sizeof(__half), cudaMemcpyDeviceToDevice, rk.stream);
     }
     const int n_out = all_row_logits ? M : 1;
@@ -3433,7 +3446,7 @@ bool Hy4Engine::forward_chunk(int slot, const int32_t* toks, int M, int start_po
     kern::launch_ihc_final_head(rk0.sc_h4, rk0.hc_head_fn, rk0.hc_head_base, rk0.hc_head_scale,
                                 rk0.output_norm, rk0.sc_final_h, rk0.sc_pre, M, D, eps, rk0.stream, rk0.sc_ihc_part);
     // Capture last token's post-output_norm hidden state for DFly2.1!
-    cudaMemcpyAsync(last_h_t_dev_, rk0.sc_final_h + static_cast<size_t>(M - 1) * D,
+    cudaMemcpyAsync(slot_last_h_t_dev_[static_cast<size_t>(slot)], rk0.sc_final_h + static_cast<size_t>(M - 1) * D,
                     D * sizeof(__half), cudaMemcpyDeviceToDevice, rk0.stream);
 
     const int n_out = all_row_logits ? M : 1;
@@ -4160,7 +4173,7 @@ bool Hy4Engine::forward_chunk(int slot, const int32_t* toks, int M, int start_po
     kern::launch_ihc_final_head(rk0.sc_h4, rk0.hc_head_fn, rk0.hc_head_base, rk0.hc_head_scale,
                                 rk0.output_norm, rk0.sc_final_h, rk0.sc_pre, M, D, eps, rk0.stream);
     // Capture last token's post-output_norm hidden state for DFly2.1!
-    cudaMemcpyAsync(last_h_t_dev_, rk0.sc_final_h + static_cast<size_t>(M - 1) * D,
+    cudaMemcpyAsync(slot_last_h_t_dev_[static_cast<size_t>(slot)], rk0.sc_final_h + static_cast<size_t>(M - 1) * D,
                     D * sizeof(__half), cudaMemcpyDeviceToDevice, rk0.stream);
 
     const int n_out = all_row_logits ? M : 1;

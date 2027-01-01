@@ -88,6 +88,7 @@ struct PlanIn {
   int kv_page_tokens = 64;            // tokens per paged KV block (for VRAM/RAM page split accounting)
   KvRamPolicy kv_ram_policy = KvRamPolicy::Unset;  // Unset = legacy all-VRAM test default; Auto/ForceOn/ForceOff from CLI/env
   double kv_ram_gb = -1.0;            // < 0 = auto, 0 = off, > 0 = explicit total host RAM budget in GB for KvTier::Ram
+  bool kv_ram_gb_explicit = false;    // true when --kv-ram-gb <GB|auto> was explicitly passed (suppresses VX_KV_RAM_GB)
   bool allow_tp_kv_ram_auto = false;  // true when real host RAM is known and Auto may spill excess TP+EP KV to KvTier::Ram
   uint64_t host_ram_avail_bytes = 0;  // probed/configured host RAM available for TP+EP KvTier::Ram feasibility checks
   uint64_t per_card_workspace = 0;  // explicit caller reservation, separate from the original fixed assumption

@@ -1358,11 +1358,21 @@ bool SsdQueue::push_one(const SsdRead& r) {
   return true;
 }
 
-int SsdQueue::poll(std::vector<SsdDone>& out, bool wait) {
+bool SsdQueue::bg_submit_requires_owner_thread() const noexcept {
+#if defined(_WIN32)
+  return ring_ != nullptr && !ring_->ioring_active;
+#else
+  return false;
+#endif
+}
+
+int SsdQueue::poll(std::vector<SsdDone>& out, bool wait, bool allow_bg_submit) {
   // fill the device queue: demand first; background reads only up to their share while demand is around
   while (!q0_.empty() && push_one(q0_.front())) q0_.pop_front();
-  const bool demand = !q0_.empty() || inflight_ > inflight_bg_;
-  while (!qbg_.empty() && (!demand || inflight_bg_ < bg_cap_) && push_one(qbg_.front())) qbg_.pop_front();
+  if (allow_bg_submit) {
+    const bool demand = !q0_.empty() || inflight_ > inflight_bg_;
+    while (!qbg_.empty() && (!demand || inflight_bg_ < bg_cap_) && push_one(qbg_.front())) qbg_.pop_front();
+  }
 #if defined(VX_S5_DRAIN_FIXTURE)
   if (fixture_hold_.load(std::memory_order_acquire)) return 0;
 #endif

@@ -1918,14 +1918,15 @@ std::string JsonSchemaGrammar::serialize_state(const JsonGrammarState& st) {
   return key;
 }
 
-const std::vector<uint64_t>& JsonSchemaGrammar::allowed_bitset(const JsonGrammarState& st) const {
+std::shared_ptr<const std::vector<uint64_t>> JsonSchemaGrammar::allowed_bitset_shared(const JsonGrammarState& st) const {
   const std::string key = serialize_state(st);
   if (auto it = mask_cache_.find(key); it != mask_cache_.end()) {
     return it->second;
   }
 
   const int32_t V = trie_->vocab_size();
-  std::vector<uint64_t> bits(static_cast<size_t>((V + 63) / 64), 0ull);
+  auto bits_mut = std::make_shared<std::vector<uint64_t>>(static_cast<size_t>((V + 63) / 64), 0ull);
+  auto& bits = *bits_mut;
 
   if (!st.dead) {
     const auto& nodes = trie_->nodes();
@@ -1962,12 +1963,18 @@ const std::vector<uint64_t>& JsonSchemaGrammar::allowed_bitset(const JsonGrammar
   if (mask_cache_.size() >= kMaxMaskCacheEntries) {
     mask_cache_.clear();
   }
-  auto [ins, _] = mask_cache_.emplace(key, std::move(bits));
+  std::shared_ptr<const std::vector<uint64_t>> entry = std::move(bits_mut);
+  auto [ins, _] = mask_cache_.emplace(key, std::move(entry));
   return ins->second;
 }
 
+const std::vector<uint64_t>& JsonSchemaGrammar::allowed_bitset(const JsonGrammarState& st) const {
+  return *allowed_bitset_shared(st);
+}
+
 int32_t JsonSchemaGrammar::mask_logits(const JsonGrammarState& st, float* logits, int V) const {
-  const auto& bits = allowed_bitset(st);
+  const auto bits_sp = allowed_bitset_shared(st);
+  const auto& bits = *bits_sp;
   const int lim = std::min(V, trie_->vocab_size());
   int32_t best_id = 0;
   float best_val = -1e38f;
@@ -1994,7 +2001,8 @@ int32_t JsonSchemaGrammar::mask_logits(const JsonGrammarState& st, float* logits
 
 int32_t JsonSchemaGrammar::single_allowed_token(const JsonGrammarState& st) const {
   if (st.dead) return -1;
-  const auto& bits = allowed_bitset(st);
+  const auto bits_sp = allowed_bitset_shared(st);
+  const auto& bits = *bits_sp;
   int32_t found = -1;
   for (size_t w = 0; w < bits.size(); ++w) {
     uint64_t m = bits[w];

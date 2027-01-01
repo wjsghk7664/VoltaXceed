@@ -857,7 +857,9 @@ class Ds41Backend final : public Backend {
     if (const char* egj = std::getenv("VX_GRAMMAR_JUMP"); egj && *egj) {
       grammar_jump_on_ = (std::atoi(egj) != 0);
     }
-    if (const char* egs = std::getenv("VXDS_GPU_SAMPLER"); egs && *egs) {
+    if (has_opt(eff_opt, "dsampler")) {
+      gpu_sampler_enabled_ = (get_opt(eff_opt, "dsampler", "1") != "0");
+    } else if (const char* egs = std::getenv("VXDS_GPU_SAMPLER"); egs && *egs) {
       gpu_sampler_enabled_ = (std::atoi(egs) != 0);
     }
     if (const char* edg = std::getenv("VXDS_DSPARK_GREEDY_DRAFT"); edg && *edg) {
@@ -1044,7 +1046,7 @@ class Ds41Backend final : public Backend {
     info_.max_context = max_ctx_;
     info_.max_rows = ds41::Config::kMaxSpecWindow;
     info_.prefill_rows = max_chunk_;
-    info_.device_sampler = true;
+    info_.device_sampler = gpu_sampler_enabled_;
     info_.snapshots = true;
     info_.radix_cache = true;
     info_.snapshot_bytes = 6ULL << 20;

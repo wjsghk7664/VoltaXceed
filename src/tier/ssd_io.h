@@ -122,10 +122,15 @@ class SsdQueue {
   // queue a read; grade-0 reads go before queued background reads. Never blocks.
   void submit(const SsdRead& r);
   // move queued reads into the device queue, then collect completions into `out` (appended). wait = block until at
-  // least one completes when something is in flight. Returns the number collected.
-  int poll(std::vector<SsdDone>& out, bool wait);
+  // least one completes when something is in flight. allow_bg_submit = false defers background (qbg_) OS submission
+  // so short-lived caller threads never issue Windows IOCP background reads that abort on thread exit.
+  int poll(std::vector<SsdDone>& out, bool wait, bool allow_bg_submit = true);
   int in_flight() const { return inflight_; }
   size_t queued() const { return q0_.size() + qbg_.size(); }
+  bool has_bg_queued() const noexcept { return !qbg_.empty(); }
+  // True on Windows IOCP (when IoRing is inactive), where pending overlapped ReadFile IRPs are cancelled by the OS
+  // if the submitting thread exits before completion.
+  bool bg_submit_requires_owner_thread() const noexcept;
   // background reads allowed in flight while demand reads are queued or in flight (WiSP: demand first, bounded prefetch)
   void set_background_share(int max_bg_inflight) { bg_cap_ = max_bg_inflight; }
   bool uring() const { return ring_ != nullptr; }

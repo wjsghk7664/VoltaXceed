@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic SSOT Fork Exporter for the CUDAXceed v1.2.3 Ecosystem.
+"""Deterministic SSOT Fork Exporter for the CUDAXceed v1.2.4 Ecosystem.
 
 Exports specialized repositories directly from the unified CUDAXceed source tree:
   - MoE + Dense specialized repos (`voltaxceed`, `turingxceed`, `amperexceed`, `adaxceed`, `hopperxceed`, `blackwellxceed`):
@@ -7,7 +7,7 @@ Exports specialized repositories directly from the unified CUDAXceed source tree
   - Lean standalone Dense/VLM repos (`voltaxceed-dense`, `turingxceed-dense`, `amperexceed-dense`,
     `adaxceed-dense`, `hopperxceed-dense`, `blackwellxceed-dense`):
       Lightweight ~175-file Dense-only tree (`src/dense/*` -> `src/*` + exact shared core
-      closure + standalone `CMakeLists.txt` v1.2.3 + unified CI/Release workflows + `ptxas` zero-spill gate),
+      closure + standalone `CMakeLists.txt` v1.2.4 + unified CI/Release workflows + `ptxas` zero-spill gate),
       completely free of MoE source bloat.
 
 Usage:
@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Iterable
 
 
-VERSION = "1.2.3"
+VERSION = "1.2.4"
 
 INCLUDE_DENSE_RE = re.compile(r'^(\s*#\s*include\s+")dense/([^"]+")', re.M)
 
@@ -597,6 +597,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \\
             -DCMAKE_CXX_COMPILER=g++-13 \\
             -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \\
+            -DCMAKE_SHARED_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \\
             {cuda_flag}=OFF \\
             {werror_flag}=ON \\
             -DVX_GIT_SHA="${{SHORT_SHA}}"
@@ -605,8 +606,8 @@ jobs:
 
       - name: Verify GLIBC <= 2.35 & Static libstdc++ Portability
         run: |
-          for bin in {host_verify_bins}; do
-            test -x "$bin" || continue
+          for bin in {host_verify_bins} build-host/lib*.so; do
+            test -f "$bin" || continue
             if ldd "$bin" | grep -q 'libstdc++\\.so'; then
               echo "ERROR: $bin dynamically links libstdc++.so" >&2
               exit 1
@@ -666,6 +667,7 @@ jobs:
             -DCMAKE_CXX_COMPILER=g++-13 \\
             -DCMAKE_CUDA_HOST_COMPILER=g++-13 \\
             -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \\
+            -DCMAKE_SHARED_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \\
             {cuda_flag}=ON \\
             {arch_flag}="{spec.default_cuda_arch}" \\
 {extra_nvcc_lin}            {werror_flag}=ON \\
@@ -675,8 +677,8 @@ jobs:
 
       - name: Verify GLIBC <= 2.35 & Static libstdc++ Portability
         run: |
-          for bin in {linux_verify_bins}; do
-            test -x "$bin" || continue
+          for bin in {linux_verify_bins} build-cuda/lib*.so; do
+            test -f "$bin" || continue
             if ldd "$bin" | grep -q 'libstdc++\\.so'; then
               echo "ERROR: $bin dynamically links libstdc++.so" >&2
               exit 1
@@ -1582,12 +1584,29 @@ _FORK_HUB_BANNER_RE = re.compile(
     r"<!-- XCEED-HUB-BANNER-V1 -->\r?\n>[^\r\n]*",
     re.M,
 )
+_FORK_BADGE_VER_URL_RE = re.compile(r"(img\.shields\.io/badge/Version-v)\d+\.\d+\.\d+(-)")
+_FORK_BADGE_VER_ALT_RE = re.compile(r'(alt="Version:\s*v)\d+\.\d+\.\d+(")')
+_FORK_BADGE_UPSTREAM_URL_RE = re.compile(r"(img\.shields\.io/badge/Upstream-CUDAXceed%20v)\d+\.\d+\.\d+(-)")
+_FORK_BADGE_UPSTREAM_ALT_RE = re.compile(r'(alt="Upstream CUDAXceed v)\d+\.\d+\.\d+(")')
+_FORK_INTRO_UPSTREAM_RE = re.compile(
+    r"(\*\*\[CUDAXceed v)\d+\.\d+\.\d+(\]\(https://github\.com/wjsghk7664/CUDAXceed\)\*\*)"
+)
+_FORK_TABLE_RELEASE_ROW_RE = re.compile(
+    r"^(\|\s*\*\*(?:Release Version|릴리즈 버전|发布版本|リリースバージョン)\*\*\s*\|\s*\*\*`v)\d+\.\d+\.\d+(`\*\*[^\r\n]*)$",
+    re.M,
+)
+_FORK_INLINE_UPSTREAM_VER_RE = re.compile(r"(`CUDAXceed v)\d+\.\d+\.\d+(`)")
+_FORK_TABLE_CODECS_VER_RE = re.compile(
+    r"^(\|\s*\*\*(?:Quantization Codecs|양자화 코덱|量化编解码器|量子化コーデック)[\s(（]+`v)\d+\.\d+\.\d+(`[)）]\*\*\s*\|)",
+    re.M,
+)
 
 
 def sync_fork_readme_hub_banners(dest: Path) -> int:
-    """Idempotently refresh existing 4-language XCEED-HUB-BANNER-V1 blocks to VERSION with Setup Hub & XceedSimulator links.
+    """Idempotently refresh 4-language hub banners and version badges/tables to VERSION.
 
-    Leaves READMEs without the banner marker untouched (preserving custom/sentinel READMEs).
+    Leaves custom/sentinel READMEs without matching banner/badge/table patterns untouched,
+    and preserves historical benchmark campaign versions (e.g. `v1.0.0`).
     """
     updated = 0
     for fname, replacement in FORK_HUB_BANNERS.items():
@@ -1595,10 +1614,20 @@ def sync_fork_readme_hub_banners(dest: Path) -> int:
         if not p.is_file():
             continue
         raw = p.read_text(encoding="utf-8", errors="surrogateescape")
-        if FORK_HUB_BANNER_MARKER not in raw:
-            continue
-        new_txt, count = _FORK_HUB_BANNER_RE.subn(lambda _m: replacement, raw, count=1)
-        if count and new_txt != raw:
+        new_txt = raw
+        if FORK_HUB_BANNER_MARKER in new_txt:
+            new_txt, _ = _FORK_HUB_BANNER_RE.subn(lambda _m: replacement, new_txt, count=1)
+        new_txt = _FORK_BADGE_VER_URL_RE.sub(rf"\g<1>{VERSION}\g<2>", new_txt)
+        new_txt = _FORK_BADGE_VER_ALT_RE.sub(rf"\g<1>{VERSION}\g<2>", new_txt)
+        new_txt = _FORK_BADGE_UPSTREAM_URL_RE.sub(rf"\g<1>{VERSION}\g<2>", new_txt)
+        new_txt = _FORK_BADGE_UPSTREAM_ALT_RE.sub(rf"\g<1>{VERSION}\g<2>", new_txt)
+        new_txt = _FORK_INTRO_UPSTREAM_RE.sub(rf"\g<1>{VERSION}\g<2>", new_txt)
+        new_txt = _FORK_TABLE_RELEASE_ROW_RE.sub(
+            lambda m: m.group(1) + VERSION + _FORK_INLINE_UPSTREAM_VER_RE.sub(rf"\g<1>{VERSION}\g<2>", m.group(2)),
+            new_txt,
+        )
+        new_txt = _FORK_TABLE_CODECS_VER_RE.sub(rf"\g<1>{VERSION}\g<2>", new_txt)
+        if new_txt != raw:
             write_text_lf(p, new_txt)
             updated += 1
     return updated
@@ -1798,6 +1827,18 @@ def export_moe_target(cx_root: Path, spec: TargetSpec, dest: Path, sync_existing
             copy_file_maybe_rewrite(af, dest / rel, rewrite_dense_inc=False)
             copied += 1
 
+    # Additive-sync shared upstream CLI/ENV docs and 4-language release notes without deleting fork-specific docs.
+    src_docs = cx_root / "docs"
+    if src_docs.is_dir():
+        cli_env_doc = src_docs / "CLI_AND_ENV.md"
+        if cli_env_doc.is_file():
+            copy_file_maybe_rewrite(cli_env_doc, dest / "docs" / cli_env_doc.name, rewrite_dense_inc=False)
+            copied += 1
+        for rn_doc in sorted(src_docs.glob("RELEASE_NOTES_v*.md")):
+            if rn_doc.is_file():
+                copy_file_maybe_rewrite(rn_doc, dest / "docs" / rn_doc.name, rewrite_dense_inc=False)
+                copied += 1
+
     # Copy top-level CMakeLists.txt, MIT license, third-party notices, and LF attributes.
     for root_meta in ("CMakeLists.txt", "LICENSE", "THIRD_PARTY_NOTICES.md", ".gitattributes"):
         mf = cx_root / root_meta
@@ -1854,7 +1895,7 @@ def export_moe_target(cx_root: Path, spec: TargetSpec, dest: Path, sync_existing
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Export specialized Xceed v1.2.3 repos from CUDAXceed SSOT")
+    ap = argparse.ArgumentParser(description="Export specialized Xceed v1.2.4 repos from CUDAXceed SSOT")
     ap.add_argument(
         "--target",
         required=True,

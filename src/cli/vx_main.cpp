@@ -121,20 +121,25 @@ struct Args {
   }
 };
 
+const std::set<std::string> kMainFlags = {
+    "no-mem", "no-link", "no-gpu", "no-prefill", "no-draft", "no-engram", "no-think", "probe", "remeasure", "tensors",
+    "lookahead", "skip-renorm", "batch", "check-invariance", "timing", "synthetic", "registry", "stage2",
+    "ple-map", "ple-direct", "ple-lock", "drop-file-cache", "allow-hdd", "notice", "raw", "think", "once", "live", "help"};
+
 const std::set<std::string> kMainBooleanOr01Flags = {
     "verify", "reproducible", "no-prefill", "no-drafter", "no-draft", "no-engram", "no-think", "main-head", "ple-map", "ple-direct", "ple-lock", "allow-hdd", "no-relax", "pf-lastdead"};
 
 const std::set<std::string> kMainTriAuto01Flags = {"kv-ram"};
 
 const std::set<std::string> kMainValueOpts = {
-    "json", "cpus", "model", "kv", "mode", "ctx", "max-context", "requests", "slots", "max-requests",
+    "json", "cpus", "cpu-threads", "model", "kv", "kv-mode", "mode", "ctx", "max-context", "requests", "slots", "max-slots", "max-requests",
     "max-rows", "rows", "mtp-rows", "mtp-gb", "cards", "what-if", "ram", "bw-cpu", "storage", "plan-margin-gb",
-    "plan-hit-threshold", "tokens", "tokens-file", "threads", "gen", "top", "hc-from", "skip-mask",
+    "plan-hit-threshold", "tokens", "max-tokens", "n", "tokens-file", "threads", "gen", "top", "hc-from", "skip-mask",
     "skip-w", "skip-rank", "defer-n", "defer-mask", "perturb-eps", "perturb-seed", "stage2-masks",
     "causal-out", "causal-every", "causal-layers", "tf-chunk", "logits-out", "dump-routing", "nll-out",
     "kl-ref", "opt-in", "disable", "track-off", "track-opt", "keep", "prompts", "prompts-list", "bench",
     "stage-cpus", "stage-load-cpus", "stage-expert-vram-gb", "stage-expert-ram-gb", "stage-load-gap",
-    "stage-stop-gap", "stage-link", "choice-out", "device", "expert-vram-gb", "expert-ram-gb",
+    "stage-stop-gap", "stage-link", "choice-out", "device", "devices", "expert-vram-gb", "expert-ram-gb",
     "vram-margin-gb", "popularity", "pull-ctas", "load-threads", "load-cpus", "ple-cache-gb",
     "ple-ram-gb", "ple-pin-heads", "ple-qd", "ple-io-threads", "kv-ram-gb", "stop-ids", "max-active", "registry-json", "kl-dump", "tokens-out", "dump-kv",
     "stages", "split", "parallel", "gpu-mode", "gpu-share", "draft", "draft-depth", "draft-conf", "drafter", "dfly", "engram", "dflash", "draft-vocab", "mtp-resident", "arm", "reps", "prefill-ws-mb", "route-tau", "pf-far-topk", "pf-far-near",
@@ -629,7 +634,42 @@ int parse_dense_xq_kv_bits(std::string_view raw) {
 }
 #endif
 
-int cmd_plan(const Args& a) {
+int cmd_plan(const Args& a_in) {
+  Args a = a_in;
+  for (const char* dk : {"devices", "gpus"}) {
+    if (a.has(dk)) {
+      if (a.has("stages") && a.opt["stages"] != a.opt[dk]) {
+        fail("conflicting options --stages and --{} (use only one)", dk);
+      }
+      a.opt["stages"] = a.opt[dk];
+      a.opt.erase(dk);
+    }
+  }
+  if (a.has("kv-mode")) {
+    std::string kvm = a.opt["kv-mode"];
+    for (char& ch : kvm) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (kvm == "int8" || kvm == "q8" || kvm == "fp8") kvm = "i8";
+    else if (kvm == "fp16") kvm = "f16";
+    else if (kvm == "fp4" || kvm == "nvfp4" || kvm == "nvfp4-raw" || kvm == "nvfp4_raw" ||
+             kvm == "nvfp4-fwht" || kvm == "nvfp4_fwht") {
+      kvm = "q4";
+    }
+    if (a.has("kv")) {
+      std::string kv_cur = a.opt["kv"];
+      for (char& ch : kv_cur) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      if (kv_cur != kvm) fail("conflicting options --kv and --kv-mode (use only one)");
+    } else {
+      a.opt["kv"] = std::move(kvm);
+    }
+    a.opt.erase("kv-mode");
+  }
+  if (a.has("max-slots")) {
+    if (a.has("slots") && a.opt["slots"] != a.opt["max-slots"]) {
+      fail("conflicting options --slots and --max-slots (use only one)");
+    }
+    a.opt["slots"] = a.opt["max-slots"];
+    a.opt.erase("max-slots");
+  }
   if (a.pos.empty())
     fail("usage: vx plan <model.gguf> [--cards 32,16 | 2x16] [--ram GB] [--ctx N] [--kv f16|k32|f32|i8|q4] [--mtp-gb X] [--bw-cpu GB/s] [--probe] [--notice]");
 #if defined(CX_ENABLE_DENSE_MODELS)
@@ -2842,13 +2882,11 @@ int main(int argc, char** argv) {
   }
   if (cmd == "run") {
     std::string candidate_model;
-    static const std::set<std::string_view> kRunBoolFlags = {
-        "no-drafter", "no-vision", "no-relax", "exact-fp32", "paged-kv", "pp",
+    static const std::set<std::string_view> kRunDenseBoolFlags = {
+        "no-vision", "exact-fp32", "paged-kv", "pp",
         "kv-q8", "kv-f16", "kv-fp4", "kv-q4", "kv-nvfp4", "kv-nvfp4-raw",
         "kv-xq2", "kv-xq3", "kv-xq4",
-        "chat", "no-chat", "allow-remote-images", "unlock-concurrency", "max-slots-unlock",
-        "batch", "check-invariance", "timing", "verify", "reproducible", "raw", "think",
-        "no-think", "ple-map", "ple-direct", "ple-lock", "drop-file-cache", "allow-hdd", "help"};
+        "chat", "no-chat", "allow-remote-images", "unlock-concurrency", "max-slots-unlock"};
     for (int i = 2; i < argc; ++i) {
       const std::string_view a = argv[i] ? std::string_view(argv[i]) : std::string_view();
       if (a.empty()) continue;
@@ -2867,9 +2905,16 @@ int main(int argc, char** argv) {
       if (a[0] == '-') {
         if (a.rfind("--", 0) == 0 && a.find('=') == std::string_view::npos) {
           const std::string_view key = a.substr(2);
+          const std::string key_str(key);
           if (key == "tp") {
             if (i + 1 < argc && argv[i + 1] && argv[i + 1][0] >= '0' && argv[i + 1][0] <= '9') ++i;
-          } else if (!kRunBoolFlags.count(key) && i + 1 < argc) {
+          } else if (kMainTriAuto01Flags.count(key_str)) {
+            if (i + 1 < argc && argv[i + 1] && vx::cli::norm_tri_auto01(argv[i + 1]).has_value()) ++i;
+          } else if (kMainBooleanOr01Flags.count(key_str)) {
+            if (i + 1 < argc && argv[i + 1] && vx::cli::norm_bool01(argv[i + 1]).has_value()) ++i;
+          } else if (kMainFlags.count(key_str) || kRunDenseBoolFlags.count(key)) {
+            // Pure boolean flag: never consumes the following argument.
+          } else if (i + 1 < argc && argv[i + 1] && std::string_view(argv[i + 1]).rfind("--", 0) != 0) {
             ++i;
           }
         }
@@ -3001,8 +3046,7 @@ int main(int argc, char** argv) {
       usage();
       return 1;
     }
-    const std::set<std::string> flags = {"no-mem", "no-link", "no-gpu", "no-prefill", "no-draft", "no-engram", "no-think", "probe", "remeasure", "tensors", "lookahead", "skip-renorm", "batch", "check-invariance", "timing", "synthetic", "registry", "stage2", "ple-map", "ple-direct", "ple-lock", "drop-file-cache", "allow-hdd", "notice", "raw", "think", "once", "live", "help"};
-    const Args a = parse(argc, argv, 2, flags);
+    const Args a = parse(argc, argv, 2, kMainFlags);
     if (a.has("help")) {
       usage();
       return 0;

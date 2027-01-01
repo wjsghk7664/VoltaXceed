@@ -26,6 +26,46 @@ int lcm_int(int a, int b) {
   return std::lcm(a, b);
 }
 
+template <typename T>
+T json_num_or(const nlohmann::json& j, const char* key, T def) {
+  if (!j.is_object()) return def;
+  auto it = j.find(key);
+  if (it == j.end() || it->is_null() || !it->is_number()) return def;
+  return it->get<T>();
+}
+
+std::string json_str_or(const nlohmann::json& j, const char* key, std::string_view def) {
+  if (!j.is_object()) return std::string(def);
+  auto it = j.find(key);
+  if (it == j.end() || it->is_null() || !it->is_string()) return std::string(def);
+  return it->get<std::string>();
+}
+
+bool json_bool_or(const nlohmann::json& j, const char* key, bool def) {
+  if (!j.is_object()) return def;
+  auto it = j.find(key);
+  if (it == j.end() || it->is_null() || !it->is_boolean()) return def;
+  return it->get<bool>();
+}
+
+bool json_obj_is_moe(const nlohmann::json& j) {
+  if (!j.is_object()) return false;
+  for (const char* bk : {"moe", "enable_moe_block"}) {
+    auto it = j.find(bk);
+    if (it != j.end() && !it->is_null()) {
+      if (it->is_boolean() && it->get<bool>()) return true;
+      if (it->is_number_integer() && it->get<int64_t>() != 0) return true;
+    }
+  }
+  for (const char* ek : {"num_local_experts", "num_experts", "n_routed_experts"}) {
+    auto it = j.find(ek);
+    if (it != j.end() && !it->is_null() && it->is_number_integer() && it->get<int64_t>() > 1) {
+      return true;
+    }
+  }
+  return false;
+}
+
 axd::model::Family detect_family_str(std::string_view s) {
   if (s.find("muse_glimmer") != std::string_view::npos || s.find("MuseGlimmer") != std::string_view::npos ||
       s.find("muse-glimmer") != std::string_view::npos) {
@@ -643,13 +683,11 @@ Fitq1DenseWeights bind_dense_fitq2(const std::filesystem::path& path,
                                  : root_cfg;
 
   // Reject MoE models cleanly so CUDAXceed routes them to the MoE engine.
-  if (tc.value("num_local_experts", 0) > 1 || tc.value("num_experts", 0) > 1 ||
-      tc.value("n_routed_experts", 0) > 1 || root_cfg.value("num_local_experts", 0) > 1 ||
-      root_cfg.value("num_experts", 0) > 1 || root_cfg.value("n_routed_experts", 0) > 1) {
+  if (json_obj_is_moe(tc) || json_obj_is_moe(root_cfg)) {
     vx::fail("bind_dense_fitq2: '{}' has multiple routed experts (MoE model)", vx::platform::path_to_utf8(path));
   }
   {
-    std::string mt = tc.value("model_type", root_cfg.value("model_type", fm.model_type()));
+    std::string mt = json_str_or(tc, "model_type", json_str_or(root_cfg, "model_type", fm.model_type()));
     for (char& ch : mt) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     if (mt.find("moe") != std::string::npos || mt.find("qwen4") != std::string::npos ||
         mt.find("deepseek_v4") != std::string::npos || mt.find("nemochonk") != std::string::npos ||
@@ -690,10 +728,11 @@ Fitq1DenseWeights bind_dense_fitq2(const std::filesystem::path& path,
   s.fitq1_force_a16 = false;
   s.name = vx::platform::path_to_utf8(fm.folder().filename());
   if (s.name.empty()) s.name = "fitq2-model";
-  s.arch_str = tc.value("model_type", root_cfg.value("model_type", fm.model_type()));
+  s.arch_str = json_str_or(tc, "model_type", json_str_or(root_cfg, "model_type", fm.model_type()));
   s.family = detect_family_str(s.arch_str);
   if (s.family == axd::model::Family::GenericDense && root_cfg.contains("architectures") &&
-      root_cfg["architectures"].is_array() && !root_cfg["architectures"].empty()) {
+      root_cfg["architectures"].is_array() && !root_cfg["architectures"].empty() &&
+      root_cfg["architectures"][0].is_string()) {
     s.family = detect_family_str(root_cfg["architectures"][0].get<std::string>());
   }
 
@@ -766,29 +805,32 @@ Fitq1DenseWeights bind_dense_fitq2(const std::filesystem::path& path,
                          s.family == axd::model::Family::Gemma2);
   const bool is_gemma_centered = (s.family == axd::model::Family::Gemma3 || s.family == axd::model::Family::Gemma2);
 
-  const std::string act_str = tc.value("hidden_activation", tc.value("hidden_act", is_gemma ? "gelu_pytorch_tanh" : "silu"));
+  const std::string act_str =
+      json_str_or(tc, "hidden_activation", json_str_or(tc, "hidden_act", is_gemma ? "gelu_pytorch_tanh" : "silu"));
   if (act_str.find("gelu") != std::string::npos) s.act = axd::model::ActKind::GeGLU;
   else if (act_str.find("relu") != std::string::npos) s.act = axd::model::ActKind::ReLU;
   else s.act = axd::model::ActKind::SwiGLU;
 
-  s.n_layer = tc.value("num_hidden_layers", tc.value("n_layer", 0));
-  s.n_embd = tc.value("hidden_size", tc.value("n_embd", 0));
-  s.n_vocab = tc.value("vocab_size", 0);
-  s.ctx_train = tc.value("max_position_embeddings", tc.value("n_positions", 32768));
-  const bool has_ln_eps_key = (tc.contains("layer_norm_eps") || tc.contains("layer_norm_epsilon")) &&
-                              !tc.contains("rms_norm_eps");
+  s.n_layer = json_num_or<int>(tc, "num_hidden_layers", json_num_or<int>(tc, "n_layer", 0));
+  s.n_embd = json_num_or<int>(tc, "hidden_size", json_num_or<int>(tc, "n_embd", 0));
+  s.n_vocab = json_num_or<int>(tc, "vocab_size", 0);
+  s.ctx_train = json_num_or<int>(tc, "max_position_embeddings", json_num_or<int>(tc, "n_positions", 32768));
+  const bool has_ln_eps_key =
+      ((tc.contains("layer_norm_eps") && tc["layer_norm_eps"].is_number()) ||
+       (tc.contains("layer_norm_epsilon") && tc["layer_norm_epsilon"].is_number())) &&
+      !(tc.contains("rms_norm_eps") && tc["rms_norm_eps"].is_number());
   s.norm_kind = has_ln_eps_key ? axd::model::NormKind::LayerNorm : axd::model::NormKind::RMSNorm;
   s.rms_eps = has_ln_eps_key
-                  ? tc.value("layer_norm_eps", tc.value("layer_norm_epsilon", 1e-5f))
-                  : tc.value("rms_norm_eps", is_muse ? 1e-5f : 1e-6f);
-  s.post_rms_eps = tc.value("post_norm_eps", is_muse ? 1e-8f : 0.0f);
+                  ? json_num_or<float>(tc, "layer_norm_eps", json_num_or<float>(tc, "layer_norm_epsilon", 1e-5f))
+                  : json_num_or<float>(tc, "rms_norm_eps", is_muse ? 1e-5f : 1e-6f);
+  s.post_rms_eps = json_num_or<float>(tc, "post_norm_eps", is_muse ? 1e-8f : 0.0f);
   s.has_embed_norm = is_muse;
   s.norm_add_unit_offset = false;
-  s.rope_neox = !tc.value("rope_interleaved", false);
+  s.rope_neox = !json_bool_or(tc, "rope_interleaved", false);
   s.embd_scale = is_gemma ? std::sqrt(static_cast<float>(s.n_embd)) : 1.0f;
-  s.output_multiplier = tc.value("output_multiplier", is_muse ? 0.19611613513818404f : 1.0f);
-  s.final_logit_softcap = tc.value("final_logit_softcapping", 0.0f);
-  s.tied_lm_head = tc.value("tie_word_embeddings", false);
+  s.output_multiplier = json_num_or<float>(tc, "output_multiplier", is_muse ? 0.19611613513818404f : 1.0f);
+  s.final_logit_softcap = json_num_or<float>(tc, "final_logit_softcapping", 0.0f);
+  s.tied_lm_head = json_bool_or(tc, "tie_word_embeddings", false);
 
   auto parse_tok_id = [&](const char* key) -> int32_t {
     if (tc.contains(key)) {
@@ -871,62 +913,67 @@ Fitq1DenseWeights bind_dense_fitq2(const std::filesystem::path& path,
   s.embd_type = static_cast<uint32_t>(vx::GgmlType::Q8_0);
   s.head_type = matrix_view_to_ggml(out.head);
 
-  const int default_n_head = tc.value("num_attention_heads", tc.value("n_head", 32));
-  const int default_n_kv = tc.value("num_key_value_heads", default_n_head);
-  const int default_head_dim = tc.value("head_dim", s.n_embd / std::max(1, default_n_head));
-  const int default_n_ff = tc.value("intermediate_size", tc.value("n_inner", 0));
+  const int default_n_head = json_num_or<int>(tc, "num_attention_heads", json_num_or<int>(tc, "n_head", 32));
+  const int default_n_kv = json_num_or<int>(tc, "num_key_value_heads", default_n_head);
+  const int default_head_dim = json_num_or<int>(tc, "head_dim", s.n_embd / std::max(1, default_n_head));
+  const int default_n_ff = json_num_or<int>(tc, "intermediate_size", json_num_or<int>(tc, "n_inner", 0));
   const int default_swa = (tc.contains("sliding_window") && tc["sliding_window"].is_number_integer())
                               ? tc["sliding_window"].get<int>()
                               : (is_muse ? 2048 : 0);
-  const int gemma3_swa_pattern = tc.value("sliding_window_pattern", 6);
-  const float query_pre_attn_scalar = tc.value("query_pre_attn_scalar", 0.0f);
-  const float default_qk_scale = tc.value("qk_scale_factor", is_muse ? 3.87f : 1.0f);
-  const float default_attn_softcap = tc.value("attn_logit_softcapping", 0.0f);
-  double default_rope_theta = tc.value("rope_theta", is_muse ? 500000.0 : 10000.0);
-  double local_rope_theta = tc.value("rope_local_base_freq", default_rope_theta);
-  double top_partial_rotary = tc.value("partial_rotary_factor", 1.0);
+  const int gemma3_swa_pattern = json_num_or<int>(tc, "sliding_window_pattern", 6);
+  const float query_pre_attn_scalar = json_num_or<float>(tc, "query_pre_attn_scalar", 0.0f);
+  const float default_qk_scale = json_num_or<float>(tc, "qk_scale_factor", is_muse ? 3.87f : 1.0f);
+  const float default_attn_softcap = json_num_or<float>(tc, "attn_logit_softcapping", 0.0f);
+  double default_rope_theta = json_num_or<double>(tc, "rope_theta", is_muse ? 500000.0 : 10000.0);
+  double local_rope_theta = json_num_or<double>(tc, "rope_local_base_freq", default_rope_theta);
+  double top_partial_rotary = json_num_or<double>(tc, "partial_rotary_factor", 1.0);
   double global_rope_prop = 1.0;
   bool global_rope_is_prop = false;
 
   axd::model::RopeScalingKind global_rope_kind = axd::model::RopeScalingKind::None;
   float rope_factor = 1.0f, llama3_rope_low = 1.0f, llama3_rope_high = 4.0f;
-  int rope_orig_ctx = tc.value("original_max_position_embeddings", 8192);
+  int rope_orig_ctx = json_num_or<int>(tc, "original_max_position_embeddings", 8192);
   float yarn_beta_fast = 32.0f, yarn_beta_slow = 1.0f, yarn_mscale = 1.0f, yarn_mscale_all_dim = 0.0f;
   float rope_attn_factor = 0.0f;
   std::vector<float> rope_short_factor, rope_long_factor;
 
   auto parse_rope_scaling_obj = [&](const nlohmann::json& rs) {
-    const std::string rtype = rs.value("rope_type", rs.value("type", ""));
+    const std::string rtype = json_str_or(rs, "rope_type", json_str_or(rs, "type", ""));
     if (rtype == "llama3") {
       global_rope_kind = axd::model::RopeScalingKind::Llama3;
-      rope_factor = rs.value("factor", 8.0f);
-      llama3_rope_low = rs.value("low_freq_factor", 1.0f);
-      llama3_rope_high = rs.value("high_freq_factor", 4.0f);
-      rope_orig_ctx = rs.value("original_max_position_embeddings", 8192);
+      rope_factor = json_num_or<float>(rs, "factor", 8.0f);
+      llama3_rope_low = json_num_or<float>(rs, "low_freq_factor", 1.0f);
+      llama3_rope_high = json_num_or<float>(rs, "high_freq_factor", 4.0f);
+      rope_orig_ctx = json_num_or<int>(rs, "original_max_position_embeddings", 8192);
     } else if (rtype == "linear") {
       global_rope_kind = axd::model::RopeScalingKind::Linear;
-      rope_factor = rs.value("factor", 1.0f);
+      rope_factor = json_num_or<float>(rs, "factor", 1.0f);
     } else if (rtype == "yarn") {
       global_rope_kind = axd::model::RopeScalingKind::YaRN;
-      rope_factor = rs.value("factor", 1.0f);
-      rope_orig_ctx = rs.value("original_max_position_embeddings", rope_orig_ctx);
-      yarn_beta_fast = rs.value("beta_fast", 32.0f);
-      yarn_beta_slow = rs.value("beta_slow", 1.0f);
-      yarn_mscale = rs.value("mscale", 1.0f);
-      yarn_mscale_all_dim = rs.value("mscale_all_dim", 0.0f);
-      rope_attn_factor = rs.value("attention_factor", 0.0f);
+      rope_factor = json_num_or<float>(rs, "factor", 1.0f);
+      rope_orig_ctx = json_num_or<int>(rs, "original_max_position_embeddings", rope_orig_ctx);
+      yarn_beta_fast = json_num_or<float>(rs, "beta_fast", 32.0f);
+      yarn_beta_slow = json_num_or<float>(rs, "beta_slow", 1.0f);
+      yarn_mscale = json_num_or<float>(rs, "mscale", 1.0f);
+      yarn_mscale_all_dim = json_num_or<float>(rs, "mscale_all_dim", 0.0f);
+      rope_attn_factor = json_num_or<float>(rs, "attention_factor", 0.0f);
     } else if (rtype == "longrope" || rtype == "su") {
       global_rope_kind = axd::model::RopeScalingKind::LongRoPE;
-      rope_factor = rs.value("factor", static_cast<float>(s.ctx_train) / static_cast<float>(std::max(1, rope_orig_ctx)));
-      rope_orig_ctx = rs.value("original_max_position_embeddings", rope_orig_ctx);
-      rope_attn_factor = rs.value("attention_factor", 0.0f);
+      rope_factor = json_num_or<float>(
+          rs, "factor", static_cast<float>(s.ctx_train) / static_cast<float>(std::max(1, rope_orig_ctx)));
+      rope_orig_ctx = json_num_or<int>(rs, "original_max_position_embeddings", rope_orig_ctx);
+      rope_attn_factor = json_num_or<float>(rs, "attention_factor", 0.0f);
       if (rs.contains("short_factor") && rs["short_factor"].is_array()) {
         rope_short_factor.clear();
-        for (const auto& v : rs["short_factor"]) rope_short_factor.push_back(v.get<float>());
+        for (const auto& v : rs["short_factor"]) {
+          if (v.is_number()) rope_short_factor.push_back(v.get<float>());
+        }
       }
       if (rs.contains("long_factor") && rs["long_factor"].is_array()) {
         rope_long_factor.clear();
-        for (const auto& v : rs["long_factor"]) rope_long_factor.push_back(v.get<float>());
+        for (const auto& v : rs["long_factor"]) {
+          if (v.is_number()) rope_long_factor.push_back(v.get<float>());
+        }
       }
     }
   };
@@ -934,15 +981,15 @@ Fitq1DenseWeights bind_dense_fitq2(const std::filesystem::path& path,
     const auto& rp = tc["rope_parameters"];
     if (rp.contains("full_attention") && rp["full_attention"].is_object()) {
       const auto& fa = rp["full_attention"];
-      default_rope_theta = fa.value("rope_theta", 1000000.0);
-      global_rope_prop = fa.value("partial_rotary_factor", 1.0);
-      global_rope_is_prop = (fa.value("rope_type", "") == "proportional") || (global_rope_prop < 1.0);
+      default_rope_theta = json_num_or<double>(fa, "rope_theta", 1000000.0);
+      global_rope_prop = json_num_or<double>(fa, "partial_rotary_factor", 1.0);
+      global_rope_is_prop = (json_str_or(fa, "rope_type", "") == "proportional") || (global_rope_prop < 1.0);
       if (rp.contains("sliding_attention") && rp["sliding_attention"].is_object()) {
-        local_rope_theta = rp["sliding_attention"].value("rope_theta", 10000.0);
+        local_rope_theta = json_num_or<double>(rp["sliding_attention"], "rope_theta", 10000.0);
       }
       parse_rope_scaling_obj(fa);
     } else {
-      default_rope_theta = rp.value("rope_theta", default_rope_theta);
+      default_rope_theta = json_num_or<double>(rp, "rope_theta", default_rope_theta);
       parse_rope_scaling_obj(rp);
     }
   }
@@ -1149,7 +1196,8 @@ Fitq1DenseWeights bind_dense_fitq2(const std::filesystem::path& path,
 
     bool is_sliding = false;
     if (tc.contains("layer_types") && tc["layer_types"].is_array() &&
-        static_cast<size_t>(l) < tc["layer_types"].size()) {
+        static_cast<size_t>(l) < tc["layer_types"].size() &&
+        tc["layer_types"][static_cast<size_t>(l)].is_string()) {
       const std::string lt_str = tc["layer_types"][static_cast<size_t>(l)].get<std::string>();
       is_sliding = (lt_str.find("sliding") != std::string::npos);
     } else if (default_swa > 0) {
@@ -1164,7 +1212,8 @@ Fitq1DenseWeights bind_dense_fitq2(const std::filesystem::path& path,
 
     double rope_theta_l = default_rope_theta;
     if (tc.contains("layer_rope_theta") && tc["layer_rope_theta"].is_array() &&
-        static_cast<size_t>(l) < tc["layer_rope_theta"].size()) {
+        static_cast<size_t>(l) < tc["layer_rope_theta"].size() &&
+        tc["layer_rope_theta"][static_cast<size_t>(l)].is_number()) {
       rope_theta_l = tc["layer_rope_theta"][static_cast<size_t>(l)].get<double>();
     } else if (is_muse && !is_sliding) {
       rope_theta_l = 0.0;
@@ -1320,21 +1369,6 @@ Fitq1DenseWeights bind_dense_fitq(const std::filesystem::path& path,
                                  : root_cfg;
 
   // Reject MoE models cleanly so CUDAXceed routes them to the MoE engine (matching bind_dense_fitq2).
-  auto json_obj_is_moe = [](const nlohmann::json& j) -> bool {
-    if (!j.is_object()) return false;
-    for (const char* bk : {"moe", "enable_moe_block"}) {
-      auto it = j.find(bk);
-      if (it != j.end()) {
-        if (it->is_boolean() && it->get<bool>()) return true;
-        if (it->is_number_integer() && it->get<int64_t>() != 0) return true;
-      }
-    }
-    for (const char* ek : {"num_local_experts", "num_experts", "n_routed_experts"}) {
-      auto it = j.find(ek);
-      if (it != j.end() && it->is_number_integer() && it->get<int64_t>() > 1) return true;
-    }
-    return false;
-  };
   const bool meta_is_moe =
       json_obj_is_moe(tc) || json_obj_is_moe(root_cfg) || json_obj_is_moe(raw_mm) ||
       (raw_mm.is_object() && raw_mm.contains("text_config") && json_obj_is_moe(raw_mm["text_config"])) ||
@@ -1346,7 +1380,7 @@ Fitq1DenseWeights bind_dense_fitq(const std::filesystem::path& path,
     vx::fail("bind_dense_fitq: '{}' has multiple routed experts (MoE model)", vx::platform::path_to_utf8(path));
   }
   {
-    std::string mt = tc.value("model_type", root_cfg.value("model_type", ff.model_type()));
+    std::string mt = json_str_or(tc, "model_type", json_str_or(root_cfg, "model_type", ff.model_type()));
     for (char& ch : mt) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     if (mt.find("moe") != std::string::npos || mt.find("qwen4") != std::string::npos ||
         mt.find("deepseek_v4") != std::string::npos || mt.find("nemochonk") != std::string::npos ||
@@ -1390,10 +1424,11 @@ Fitq1DenseWeights bind_dense_fitq(const std::filesystem::path& path,
   s.fitq1_force_a16 = force_a16;
   s.name = vx::platform::path_to_utf8(ff.folder().filename());
   if (s.name.empty()) s.name = vx::platform::path_to_utf8(ff.path().stem());
-  s.arch_str = tc.value("model_type", root_cfg.value("model_type", ff.model_type()));
+  s.arch_str = json_str_or(tc, "model_type", json_str_or(root_cfg, "model_type", ff.model_type()));
   s.family = detect_family_str(s.arch_str);
   if (s.family == axd::model::Family::GenericDense && root_cfg.contains("architectures") &&
-      root_cfg["architectures"].is_array() && !root_cfg["architectures"].empty()) {
+      root_cfg["architectures"].is_array() && !root_cfg["architectures"].empty() &&
+      root_cfg["architectures"][0].is_string()) {
     s.family = detect_family_str(root_cfg["architectures"][0].get<std::string>());
   }
 
@@ -1456,7 +1491,8 @@ Fitq1DenseWeights bind_dense_fitq(const std::filesystem::path& path,
   // Gemma 4 (`Gemma4RMSNorm`), Llama, Qwen, Mistral, Phi, DeepSeek store direct `w` weights (NO +1 offset!).
   const bool is_gemma_centered = (s.family == axd::model::Family::Gemma3 || s.family == axd::model::Family::Gemma2);
 
-  const std::string act_str = tc.value("hidden_activation", tc.value("hidden_act", is_gemma ? "gelu_pytorch_tanh" : "silu"));
+  const std::string act_str =
+      json_str_or(tc, "hidden_activation", json_str_or(tc, "hidden_act", is_gemma ? "gelu_pytorch_tanh" : "silu"));
   if (act_str.find("gelu") != std::string::npos) {
     s.act = axd::model::ActKind::GeGLU;
   } else if (act_str.find("relu") != std::string::npos) {
@@ -1465,26 +1501,28 @@ Fitq1DenseWeights bind_dense_fitq(const std::filesystem::path& path,
     s.act = axd::model::ActKind::SwiGLU;
   }
 
-  s.n_layer = tc.value("num_hidden_layers", tc.value("n_layer", 0));
-  s.n_embd = tc.value("hidden_size", tc.value("n_embd", 0));
+  s.n_layer = json_num_or<int>(tc, "num_hidden_layers", json_num_or<int>(tc, "n_layer", 0));
+  s.n_embd = json_num_or<int>(tc, "hidden_size", json_num_or<int>(tc, "n_embd", 0));
   s.n_vocab = static_cast<int>(ff.effective_vocab());
-  if (s.n_vocab <= 0) s.n_vocab = tc.value("vocab_size", 0);
-  s.ctx_train = tc.value("max_position_embeddings", tc.value("n_positions", 32768));
-  const bool has_ln_eps_key = (tc.contains("layer_norm_eps") || tc.contains("layer_norm_epsilon")) &&
-                              !tc.contains("rms_norm_eps");
+  if (s.n_vocab <= 0) s.n_vocab = json_num_or<int>(tc, "vocab_size", 0);
+  s.ctx_train = json_num_or<int>(tc, "max_position_embeddings", json_num_or<int>(tc, "n_positions", 32768));
+  const bool has_ln_eps_key =
+      ((tc.contains("layer_norm_eps") && tc["layer_norm_eps"].is_number()) ||
+       (tc.contains("layer_norm_epsilon") && tc["layer_norm_epsilon"].is_number())) &&
+      !(tc.contains("rms_norm_eps") && tc["rms_norm_eps"].is_number());
   s.norm_kind = has_ln_eps_key ? axd::model::NormKind::LayerNorm : axd::model::NormKind::RMSNorm;
   s.rms_eps = has_ln_eps_key
-                  ? tc.value("layer_norm_eps", tc.value("layer_norm_epsilon", 1e-5f))
-                  : tc.value("rms_norm_eps", is_muse ? 1e-5f : 1e-6f);
-  s.post_rms_eps = tc.value("post_norm_eps", is_muse ? 1e-8f : 0.0f);
+                  ? json_num_or<float>(tc, "layer_norm_eps", json_num_or<float>(tc, "layer_norm_epsilon", 1e-5f))
+                  : json_num_or<float>(tc, "rms_norm_eps", is_muse ? 1e-5f : 1e-6f);
+  s.post_rms_eps = json_num_or<float>(tc, "post_norm_eps", is_muse ? 1e-8f : 0.0f);
   s.has_embed_norm = is_muse;
   s.norm_add_unit_offset = false;  // Zero-centered norms are pre-baked (+1.0f) directly on load!
   // Official `.fitq` converts HF safetensors directly (without Meta interleaved Q/K row permutation) -> NeoX half-split RoPE!
-  s.rope_neox = !tc.value("rope_interleaved", false);
+  s.rope_neox = !json_bool_or(tc, "rope_interleaved", false);
   s.embd_scale = is_gemma ? std::sqrt(static_cast<float>(s.n_embd)) : 1.0f;
-  s.output_multiplier = tc.value("output_multiplier", is_muse ? 0.19611613513818404f : 1.0f);
-  s.final_logit_softcap = tc.value("final_logit_softcapping", 0.0f);
-  s.tied_lm_head = tc.value("tie_word_embeddings", false);
+  s.output_multiplier = json_num_or<float>(tc, "output_multiplier", is_muse ? 0.19611613513818404f : 1.0f);
+  s.final_logit_softcap = json_num_or<float>(tc, "final_logit_softcapping", 0.0f);
+  s.tied_lm_head = json_bool_or(tc, "tie_word_embeddings", false);
 
   auto parse_tok_id = [&](const char* key) -> int32_t {
     if (tc.contains(key)) {
@@ -1560,20 +1598,20 @@ Fitq1DenseWeights bind_dense_fitq(const std::filesystem::path& path,
   s.embd_type = static_cast<uint32_t>(vx::GgmlType::Q8_0);
   s.head_type = matrix_view_to_ggml(out.head);
 
-  const int default_n_head = tc.value("num_attention_heads", tc.value("n_head", 32));
-  const int default_n_kv = tc.value("num_key_value_heads", default_n_head);
-  const int default_head_dim = tc.value("head_dim", s.n_embd / std::max(1, default_n_head));
-  const int default_n_ff = tc.value("intermediate_size", tc.value("n_inner", 0));
+  const int default_n_head = json_num_or<int>(tc, "num_attention_heads", json_num_or<int>(tc, "n_head", 32));
+  const int default_n_kv = json_num_or<int>(tc, "num_key_value_heads", default_n_head);
+  const int default_head_dim = json_num_or<int>(tc, "head_dim", s.n_embd / std::max(1, default_n_head));
+  const int default_n_ff = json_num_or<int>(tc, "intermediate_size", json_num_or<int>(tc, "n_inner", 0));
   const int default_swa = (tc.contains("sliding_window") && tc["sliding_window"].is_number_integer())
                               ? tc["sliding_window"].get<int>()
                               : (is_muse ? 2048 : 0);
-  const int gemma3_swa_pattern = tc.value("sliding_window_pattern", 6);
-  const float query_pre_attn_scalar = tc.value("query_pre_attn_scalar", 0.0f);
-  const float default_qk_scale = tc.value("qk_scale_factor", is_muse ? 3.87f : 1.0f);
-  const float default_attn_softcap = tc.value("attn_logit_softcapping", 0.0f);
-  double default_rope_theta = tc.value("rope_theta", is_muse ? 500000.0 : 10000.0);
-  double local_rope_theta = tc.value("rope_local_base_freq", default_rope_theta);
-  double top_partial_rotary = tc.value("partial_rotary_factor", 1.0);
+  const int gemma3_swa_pattern = json_num_or<int>(tc, "sliding_window_pattern", 6);
+  const float query_pre_attn_scalar = json_num_or<float>(tc, "query_pre_attn_scalar", 0.0f);
+  const float default_qk_scale = json_num_or<float>(tc, "qk_scale_factor", is_muse ? 3.87f : 1.0f);
+  const float default_attn_softcap = json_num_or<float>(tc, "attn_logit_softcapping", 0.0f);
+  double default_rope_theta = json_num_or<double>(tc, "rope_theta", is_muse ? 500000.0 : 10000.0);
+  double local_rope_theta = json_num_or<double>(tc, "rope_local_base_freq", default_rope_theta);
+  double top_partial_rotary = json_num_or<double>(tc, "partial_rotary_factor", 1.0);
   double global_rope_prop = 1.0;
   bool global_rope_is_prop = false;
 
@@ -1581,7 +1619,7 @@ Fitq1DenseWeights bind_dense_fitq(const std::filesystem::path& path,
   float rope_factor = 1.0f;
   float llama3_rope_low = 1.0f;
   float llama3_rope_high = 4.0f;
-  int rope_orig_ctx = tc.value("original_max_position_embeddings", 8192);
+  int rope_orig_ctx = json_num_or<int>(tc, "original_max_position_embeddings", 8192);
   float yarn_beta_fast = 32.0f;
   float yarn_beta_slow = 1.0f;
   float yarn_mscale = 1.0f;
@@ -1591,37 +1629,42 @@ Fitq1DenseWeights bind_dense_fitq(const std::filesystem::path& path,
   std::vector<float> rope_long_factor;
 
   auto parse_rope_scaling_obj = [&](const nlohmann::json& rs) {
-    const std::string rtype = rs.value("rope_type", rs.value("type", ""));
+    const std::string rtype = json_str_or(rs, "rope_type", json_str_or(rs, "type", ""));
     if (rtype == "llama3") {
       global_rope_kind = axd::model::RopeScalingKind::Llama3;
-      rope_factor = rs.value("factor", 8.0f);
-      llama3_rope_low = rs.value("low_freq_factor", 1.0f);
-      llama3_rope_high = rs.value("high_freq_factor", 4.0f);
-      rope_orig_ctx = rs.value("original_max_position_embeddings", 8192);
+      rope_factor = json_num_or<float>(rs, "factor", 8.0f);
+      llama3_rope_low = json_num_or<float>(rs, "low_freq_factor", 1.0f);
+      llama3_rope_high = json_num_or<float>(rs, "high_freq_factor", 4.0f);
+      rope_orig_ctx = json_num_or<int>(rs, "original_max_position_embeddings", 8192);
     } else if (rtype == "linear") {
       global_rope_kind = axd::model::RopeScalingKind::Linear;
-      rope_factor = rs.value("factor", 1.0f);
+      rope_factor = json_num_or<float>(rs, "factor", 1.0f);
     } else if (rtype == "yarn") {
       global_rope_kind = axd::model::RopeScalingKind::YaRN;
-      rope_factor = rs.value("factor", 1.0f);
-      rope_orig_ctx = rs.value("original_max_position_embeddings", rope_orig_ctx);
-      yarn_beta_fast = rs.value("beta_fast", 32.0f);
-      yarn_beta_slow = rs.value("beta_slow", 1.0f);
-      yarn_mscale = rs.value("mscale", 1.0f);
-      yarn_mscale_all_dim = rs.value("mscale_all_dim", 0.0f);
-      rope_attn_factor = rs.value("attention_factor", 0.0f);
+      rope_factor = json_num_or<float>(rs, "factor", 1.0f);
+      rope_orig_ctx = json_num_or<int>(rs, "original_max_position_embeddings", rope_orig_ctx);
+      yarn_beta_fast = json_num_or<float>(rs, "beta_fast", 32.0f);
+      yarn_beta_slow = json_num_or<float>(rs, "beta_slow", 1.0f);
+      yarn_mscale = json_num_or<float>(rs, "mscale", 1.0f);
+      yarn_mscale_all_dim = json_num_or<float>(rs, "mscale_all_dim", 0.0f);
+      rope_attn_factor = json_num_or<float>(rs, "attention_factor", 0.0f);
     } else if (rtype == "longrope" || rtype == "su") {
       global_rope_kind = axd::model::RopeScalingKind::LongRoPE;
-      rope_factor = rs.value("factor", static_cast<float>(s.ctx_train) / static_cast<float>(std::max(1, rope_orig_ctx)));
-      rope_orig_ctx = rs.value("original_max_position_embeddings", rope_orig_ctx);
-      rope_attn_factor = rs.value("attention_factor", 0.0f);
+      rope_factor = json_num_or<float>(
+          rs, "factor", static_cast<float>(s.ctx_train) / static_cast<float>(std::max(1, rope_orig_ctx)));
+      rope_orig_ctx = json_num_or<int>(rs, "original_max_position_embeddings", rope_orig_ctx);
+      rope_attn_factor = json_num_or<float>(rs, "attention_factor", 0.0f);
       if (rs.contains("short_factor") && rs["short_factor"].is_array()) {
         rope_short_factor.clear();
-        for (const auto& v : rs["short_factor"]) rope_short_factor.push_back(v.get<float>());
+        for (const auto& v : rs["short_factor"]) {
+          if (v.is_number()) rope_short_factor.push_back(v.get<float>());
+        }
       }
       if (rs.contains("long_factor") && rs["long_factor"].is_array()) {
         rope_long_factor.clear();
-        for (const auto& v : rs["long_factor"]) rope_long_factor.push_back(v.get<float>());
+        for (const auto& v : rs["long_factor"]) {
+          if (v.is_number()) rope_long_factor.push_back(v.get<float>());
+        }
       }
     }
   };
@@ -1630,15 +1673,15 @@ Fitq1DenseWeights bind_dense_fitq(const std::filesystem::path& path,
     const auto& rp = tc["rope_parameters"];
     if (rp.contains("full_attention") && rp["full_attention"].is_object()) {
       const auto& fa = rp["full_attention"];
-      default_rope_theta = fa.value("rope_theta", 1000000.0);
-      global_rope_prop = fa.value("partial_rotary_factor", 1.0);
-      global_rope_is_prop = (fa.value("rope_type", "") == "proportional") || (global_rope_prop < 1.0);
+      default_rope_theta = json_num_or<double>(fa, "rope_theta", 1000000.0);
+      global_rope_prop = json_num_or<double>(fa, "partial_rotary_factor", 1.0);
+      global_rope_is_prop = (json_str_or(fa, "rope_type", "") == "proportional") || (global_rope_prop < 1.0);
       if (rp.contains("sliding_attention") && rp["sliding_attention"].is_object()) {
-        local_rope_theta = rp["sliding_attention"].value("rope_theta", 10000.0);
+        local_rope_theta = json_num_or<double>(rp["sliding_attention"], "rope_theta", 10000.0);
       }
       parse_rope_scaling_obj(fa);
     } else {
-      default_rope_theta = rp.value("rope_theta", default_rope_theta);
+      default_rope_theta = json_num_or<double>(rp, "rope_theta", default_rope_theta);
       parse_rope_scaling_obj(rp);
     }
   }
@@ -1861,7 +1904,8 @@ Fitq1DenseWeights bind_dense_fitq(const std::filesystem::path& path,
     // Sliding window & RoPE / NoPE per layer.
     bool is_sliding = false;
     if (tc.contains("layer_types") && tc["layer_types"].is_array() &&
-        static_cast<size_t>(l) < tc["layer_types"].size()) {
+        static_cast<size_t>(l) < tc["layer_types"].size() &&
+        tc["layer_types"][static_cast<size_t>(l)].is_string()) {
       const std::string lt_str = tc["layer_types"][static_cast<size_t>(l)].get<std::string>();
       is_sliding = (lt_str.find("sliding") != std::string::npos);
     } else if (default_swa > 0) {
@@ -1876,7 +1920,8 @@ Fitq1DenseWeights bind_dense_fitq(const std::filesystem::path& path,
 
     double rope_theta_l = default_rope_theta;
     if (tc.contains("layer_rope_theta") && tc["layer_rope_theta"].is_array() &&
-        static_cast<size_t>(l) < tc["layer_rope_theta"].size()) {
+        static_cast<size_t>(l) < tc["layer_rope_theta"].size() &&
+        tc["layer_rope_theta"][static_cast<size_t>(l)].is_number()) {
       rope_theta_l = tc["layer_rope_theta"][static_cast<size_t>(l)].get<double>();
     } else if (is_muse && !is_sliding) {
       rope_theta_l = 0.0;

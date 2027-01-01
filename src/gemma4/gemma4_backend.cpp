@@ -882,7 +882,7 @@ class Gemma4GpuBackend final : public serve::Backend {
       for (size_t p0 = 0; p0 < plain_idx.size(); p0 += static_cast<size_t>(max_wave_rows)) {
         const size_t pb = std::min(static_cast<size_t>(max_wave_rows), plain_idx.size() - p0);
         // Single-GPU lossless T>0 GPU dsampler fast path (avoids D2H logits + CPU make_dist!)
-        if (eng_->info().world_size == 1 && !cfg_.exact_mode && !cfg_.reproducible) {
+        if (gpu_topk_enabled_ && eng_->info().world_size == 1 && !cfg_.exact_mode && !cfg_.reproducible) {
           bool all_ds = true;
           bool any_sampled = false;
           std::vector<StepRowIn> ds_rows;
@@ -1063,7 +1063,7 @@ class Gemma4GpuBackend final : public serve::Backend {
         }
 
         // Single-item lossless T>0 GPU dsampler DFlash fast path (eliminates 32.5 MB/round D2H + 31x CPU make_dist!)
-        if (wb == 1 && eng_->info().world_size == 1 && !cfg_.exact_mode && !cfg_.reproducible) {
+        if (gpu_topk_enabled_ && wb == 1 && eng_->info().world_size == 1 && !cfg_.exact_mode && !cfg_.reproducible) {
           const auto& sp0 = spec_plans[w0];
           auto& it0 = items[sp0.item_idx];
           const spec::SamplerConfig cfg0 = it0.cfg ? *it0.cfg : spec::SamplerConfig{};

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -57,7 +58,9 @@ class Tokenizer {
   Tokenizer(const Tokenizer&) = delete;
   Tokenizer& operator=(const Tokenizer&) = delete;
 
-  std::vector<int32_t> encode(std::string_view text, bool add_bos_override = false, bool parse_special = true) const;
+  std::vector<int32_t> encode(std::string_view text,
+                              std::optional<bool> add_bos_override = std::nullopt,
+                              bool parse_special = true) const;
   std::string decode(const std::vector<int32_t>& ids, bool skip_special = false) const;
   std::string token_to_bytes(int32_t id) const;
 

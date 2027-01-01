@@ -167,6 +167,7 @@ struct Hy4LinuxBatchReader {
 
               bool all_ok = true;
               const int max_b = static_cast<int>(std::min<uint32_t>(p.sq_entries, 64u));
+              uint32_t batch_intra[64] = {};
               for (int base = 0; base < count && all_ok; base += max_b) {
                 const int n = std::min(max_b, count - base);
                 uint32_t tail = *sq_tail;
@@ -174,6 +175,7 @@ struct Hy4LinuxBatchReader {
                   const uint64_t raw_off = base_off + row_offs[base + i];
                   const uint64_t al_off = raw_off & ~(kAlign - 1ULL);
                   const uint32_t intra = static_cast<uint32_t>(raw_off - al_off);
+                  batch_intra[i] = intra;
                   const uint32_t al_len = static_cast<uint32_t>(((intra + kRowB + kAlign - 1ULL) / kAlign) * kAlign);
                   const uint32_t idx = tail & *sq_mask;
                   std::memset(&sqes[idx], 0, sizeof(struct io_uring_sqe));
@@ -205,11 +207,11 @@ struct Hy4LinuxBatchReader {
                   }
                   const auto& cqe = cqes[head & *cq_mask];
                   const int idx_i = static_cast<int>(cqe.user_data);
-                  if (cqe.res < static_cast<int32_t>(kRowB) || idx_i < 0 || idx_i >= n) {
+                  if (idx_i < 0 || idx_i >= n ||
+                      cqe.res < static_cast<int32_t>(batch_intra[idx_i] + kRowB)) {
                     all_ok = false;
                   } else {
-                    const uint64_t raw_off = base_off + row_offs[base + idx_i];
-                    const uint32_t intra = static_cast<uint32_t>(raw_off & (kAlign - 1ULL));
+                    const uint32_t intra = batch_intra[idx_i];
                     std::memcpy(out_rows + static_cast<size_t>(base + idx_i) * kRowB,
                                 bounce + static_cast<size_t>(idx_i) * 8192u + intra, kRowB);
                   }

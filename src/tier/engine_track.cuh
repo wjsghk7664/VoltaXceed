@@ -491,6 +491,21 @@ StateImage state_out(gpu::Engine& eng, int req, bool to_ssd, const std::filesyst
       if (armed) (void)cudaStreamSynchronize(st);
     }
   } sync_guard{e.st};
+#if defined(VX_HAVE_CUDA)
+  if (e.P.gdn_state_f16 != nullptr && e.P.gdn_state != nullptr && e.P.n_gdn > 0) {
+    const size_t slot_elems = static_cast<size_t>(e.P.n_gdn) * static_cast<size_t>(e.D.v_heads) *
+                              static_cast<size_t>(e.D.kd) * static_cast<size_t>(e.D.vd);
+    const size_t n4 = slot_elems >> 2;
+    if (n4 > 0) {
+      const unsigned gsync = static_cast<unsigned>(std::clamp<size_t>((n4 + 255) / 256, 1, 1024));
+      vx::kern::gdn_state_sync_f16_to_f32_kernel<<<gsync, 256, 0, e.st>>>(
+          e.P.gdn_state_f16 + static_cast<size_t>(req) * slot_elems,
+          e.P.gdn_state + static_cast<size_t>(req) * slot_elems, n4);
+      VX_CK(cudaGetLastError());
+      sync_guard.armed = true;
+    }
+  }
+#endif
   uint64_t at = 0;
   for (const Seg& s : segs) {
     VX_CK(cudaMemcpyAsync(h + at, s.dev, s.bytes, cudaMemcpyDefault, e.st));
@@ -553,6 +568,21 @@ int state_in(gpu::Engine& eng, const StateImage& img, double* in_s) {
     sync_guard.armed = true;
     at += g.bytes;
   }
+#if defined(VX_HAVE_CUDA)
+  if (e.P.gdn_state_f16 != nullptr && e.P.gdn_state != nullptr && e.P.n_gdn > 0) {
+    const size_t slot_elems = static_cast<size_t>(e.P.n_gdn) * static_cast<size_t>(e.D.v_heads) *
+                              static_cast<size_t>(e.D.kd) * static_cast<size_t>(e.D.vd);
+    const size_t n4 = slot_elems >> 2;
+    if (n4 > 0) {
+      const unsigned gsync = static_cast<unsigned>(std::clamp<size_t>((n4 + 255) / 256, 1, 1024));
+      vx::kern::gdn_state_sync_f32_to_f16_kernel<<<gsync, 256, 0, e.st>>>(
+          e.P.gdn_state + static_cast<size_t>(s) * slot_elems,
+          e.P.gdn_state_f16 + static_cast<size_t>(s) * slot_elems, n4);
+      VX_CK(cudaGetLastError());
+      sync_guard.armed = true;
+    }
+  }
+#endif
   sync_guard.armed = false;
   VX_CK(cudaStreamSynchronize(e.st));
   auto& q = e.reqs[static_cast<size_t>(s)];

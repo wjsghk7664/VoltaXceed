@@ -269,6 +269,7 @@
                                static_cast<uint32_t>(cfg.cpu.seed * 2654435761u), cfg.in_place ? 1 : 0,
                                eff_tail_rank, shadow_upg};
     ctl->params = sc->params();
+    pre.baked_rb = sc->row_bucket();
     std::fill(want_given.begin(), want_given.end(), 0);
     for (const Victim& v : vic) {
       const int c = v.cls;
@@ -606,6 +607,7 @@
     uint32_t epoch = 0;
     uint32_t after_epoch = 0;
     double after_us = 0;
+    int baked_rb = -1;        // Scheduler::row_bucket() baked into ctl->params before pre.done release
     std::atomic<bool> need{false}, done{false}, after_done{true}, ready{false};
     std::exception_ptr before_err;
     std::exception_ptr after_err;
@@ -798,6 +800,7 @@
       wait_async_after();
       const double t0 = st_now_s();
       pre.epoch = epoch;
+      pre.baked_rb = -1;
       pre.before_err = nullptr;
       flush_deferred_body();
       before_launch_body(epoch, false);
@@ -808,6 +811,7 @@
     }
     wait_async_after();
     if (!pre.thr.joinable()) pre.thr = std::thread([this] { pre_loop(); });
+    pre.baked_rb = -1;
     pre.need.store(false, std::memory_order_relaxed);
     pre.done.store(false, std::memory_order_relaxed);
     if (has_after) pre.after_done.store(false, std::memory_order_relaxed);
@@ -1967,10 +1971,13 @@ void MoeStage::window_end(cudaStream_t st) { impl_->window_end(st); }
 void MoeStage::before_launch(uint32_t epoch, int rows) {
   if (impl_->pre.live && Impl::vx_s7_opt_on()) {
     impl_->pre_join(epoch);
-    if (impl_->sc && rows > 0 && impl_->sc->would_change_rows(rows)) {
+    if (impl_->sc && rows > 0 && Scheduler::rbucket(rows) != impl_->pre.baked_rb) {
       impl_->wait_async_after();
       impl_->sc->set_rows(rows);
-      if (impl_->ctl) impl_->ctl->params = impl_->sc->params();
+      if (impl_->ctl) {
+        impl_->ctl->params = impl_->sc->params();
+        impl_->pre.baked_rb = impl_->sc->row_bucket();
+      }
     }
     return;
   }

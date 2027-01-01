@@ -14,6 +14,7 @@
 #include <mutex>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 #include <httplib/httplib.h>
 #include <nlohmann/json.hpp>
@@ -222,6 +223,111 @@ bool is_same_origin(std::string_view origin_hdr, std::string_view raw_host) {
     return lo;
   };
   return normalize_authority(auth) == normalize_authority(raw_host);
+}
+
+// Bounded SAX extractor for Router Mode: reads only top-level string `"model"` without allocating a DOM,
+// enforcing strict depth/key/node bounds and stopping immediately after top-level `"model"` is read.
+struct BoundedModelSax final : nlohmann::json::json_sax_t {
+  static constexpr int kMaxDepth = 64;
+  static constexpr size_t kMaxObjectKeys = 2048;
+  static constexpr size_t kMaxTotalObjectKeys = 65536;
+  static constexpr size_t kMaxTotalNodes = 524288;
+
+  int depth = 0;
+  bool root_seen = false;
+  bool want_model_val = false;
+  size_t total_nodes = 0;
+  size_t total_keys = 0;
+  std::vector<size_t> obj_key_counts;
+  std::string model;
+
+  bool bump_node() { return ++total_nodes <= kMaxTotalNodes; }
+
+  bool consume_scalar() {
+    if (!root_seen) return false;
+    if (want_model_val && depth == 1) model.clear();
+    want_model_val = false;
+    return bump_node();
+  }
+
+  bool null() override { return consume_scalar(); }
+  bool boolean(bool) override { return consume_scalar(); }
+  bool number_integer(number_integer_t) override { return consume_scalar(); }
+  bool number_unsigned(number_unsigned_t) override { return consume_scalar(); }
+  bool number_float(number_float_t, const string_t&) override { return consume_scalar(); }
+  bool binary(binary_t&) override { return consume_scalar(); }
+
+  bool string(string_t& val) override {
+    if (!root_seen) return false;
+    if (!bump_node()) return false;
+    if (want_model_val && depth == 1) {
+      model = std::move(val);
+    }
+    want_model_val = false;
+    return true;
+  }
+
+  bool start_object(std::size_t) override {
+    if (!root_seen) {
+      root_seen = true;
+    } else {
+      if (want_model_val && depth == 1) model.clear();
+      want_model_val = false;
+    }
+    if (++depth > kMaxDepth || !bump_node()) return false;
+    obj_key_counts.push_back(0);
+    return true;
+  }
+
+  bool key(string_t& val) override {
+    if (obj_key_counts.empty()) return false;
+    if (++obj_key_counts.back() > kMaxObjectKeys) return false;
+    if (++total_keys > kMaxTotalObjectKeys) return false;
+    if (!bump_node()) return false;
+    want_model_val = (depth == 1 && val == "model");
+    return true;
+  }
+
+  bool end_object() override {
+    want_model_val = false;
+    if (depth <= 0 || obj_key_counts.empty()) return false;
+    obj_key_counts.pop_back();
+    --depth;
+    return true;
+  }
+
+  bool start_array(std::size_t) override {
+    if (!root_seen) return false;
+    if (want_model_val && depth == 1) model.clear();
+    want_model_val = false;
+    return ++depth <= kMaxDepth && bump_node();
+  }
+
+  bool end_array() override {
+    want_model_val = false;
+    if (depth <= 0) return false;
+    --depth;
+    return true;
+  }
+
+  bool parse_error(std::size_t, const std::string&, const nlohmann::json::exception&) override {
+    model.clear();
+    return false;
+  }
+};
+
+std::string extract_top_level_model_bounded(std::string_view body) {
+  if (body.empty()) return {};
+  BoundedModelSax sax;
+  sax.obj_key_counts.reserve(16);
+  bool ok = false;
+  try {
+    ok = nlohmann::json::sax_parse(body.begin(), body.end(), &sax);
+  } catch (...) {
+    return {};
+  }
+  if (!ok || !sax.root_seen || sax.depth != 0) return {};
+  return sax.model;
 }
 }  // namespace
 
@@ -800,15 +906,6 @@ struct HttpServer::Impl {
     auto acquire_api_for_request = [this, wait_for_initial_load_and_lock_swap, execute_swap_locked](
                                        const httplib::Request& req, httplib::Response& res,
                                        bool is_anthropic = false) -> ApiLease {
-      std::string want_model;
-      try {
-        const auto j = nlohmann::json::parse(req.body);
-        if (j.is_object() && j.contains("model") && j["model"].is_string()) {
-          want_model = j["model"].get<std::string>();
-        }
-      } catch (...) {
-      }
-
       auto try_lease_locked = [&](bool* out_busy) -> ApiLease {
         if (out_busy) *out_busy = false;
         if (!active_api) return {};
@@ -824,6 +921,40 @@ struct HttpServer::Impl {
         if (busy) res.set_header("Retry-After", "1");
         reply(res, unavailable_reply(busy));
       };
+
+      // Single-model mode fast path: skip JSON body parsing completely.
+      {
+        bool single_mode = false;
+        bool single_busy = false;
+        {
+          std::lock_guard lk(state_mu);
+          if (catalog.empty()) {
+            single_mode = true;
+            if (auto lease = try_lease_locked(&single_busy)) return lease;
+          }
+        }
+        if (single_mode) {
+          reply_unavailable(single_busy);
+          return {};
+        }
+      }
+
+      try {
+        check_json_nesting_depth(req.body);
+      } catch (const std::exception& e) {
+        if (is_anthropic) {
+          nlohmann::ordered_json err = {
+              {"type", "error"},
+              {"error", {{"type", "invalid_request_error"}, {"message", sanitize_log_field(e.what())}}},
+          };
+          reply(res, HttpReply{400, "application/json",
+                               err.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)});
+        } else {
+          reply(res, HttpReply{400, "application/json", json_error(e.what(), "invalid_request_error")});
+        }
+        return {};
+      }
+      const std::string want_model = extract_top_level_model_bounded(req.body);
 
       bool need_router_swap = false;
       bool unknown_in_router = false;

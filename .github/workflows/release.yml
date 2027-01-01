@@ -1,4 +1,4 @@
-# Auto-generated from CUDAXceed v1.2.3 SSOT via scripts/export_fork.py (voltaxceed)
+# Auto-generated from CUDAXceed v1.2.4 SSOT via scripts/export_fork.py (voltaxceed)
 name: Release (VoltaXceed)
 
 on:
@@ -45,6 +45,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_COMPILER=g++-13 \
             -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \
             -DVX_CUDA=OFF \
             -DVX_WERROR=ON \
             -DVX_GIT_SHA="${SHORT_SHA}"
@@ -53,8 +54,8 @@ jobs:
 
       - name: Verify GLIBC <= 2.35 & Static libstdc++ Portability
         run: |
-          for bin in build-host/vx build-host/vx-serve build-host/vx-spec; do
-            test -x "$bin" || continue
+          for bin in build-host/vx build-host/vx-serve build-host/vx-spec build-host/lib*.so; do
+            test -f "$bin" || continue
             if ldd "$bin" | grep -q 'libstdc++\.so'; then
               echo "ERROR: $bin dynamically links libstdc++.so" >&2
               exit 1
@@ -114,6 +115,7 @@ jobs:
             -DCMAKE_CXX_COMPILER=g++-13 \
             -DCMAKE_CUDA_HOST_COMPILER=g++-13 \
             -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \
             -DVX_CUDA=ON \
             -DVX_CUDA_ARCH="70-real" \
             -DVX_NVCC_THREADS=1 \
@@ -124,8 +126,8 @@ jobs:
 
       - name: Verify GLIBC <= 2.35 & Static libstdc++ Portability
         run: |
-          for bin in build-cuda/vx build-cuda/vx-serve build-cuda/vx-spec build-cuda/vx-prefill build-cuda/vx-tier; do
-            test -x "$bin" || continue
+          for bin in build-cuda/vx build-cuda/vx-serve build-cuda/vx-spec build-cuda/vx-prefill build-cuda/vx-tier build-cuda/lib*.so; do
+            test -f "$bin" || continue
             if ldd "$bin" | grep -q 'libstdc++\.so'; then
               echo "ERROR: $bin dynamically links libstdc++.so" >&2
               exit 1

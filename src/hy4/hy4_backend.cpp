@@ -24,6 +24,7 @@
 #include "serve/tokenizer.h"
 #include "spec/philox.h"
 #include "spec/sampler.h"
+#include "spec/tree.h"
 
 namespace vx::hy4 {
 namespace {
@@ -140,8 +141,8 @@ int resolve_cuda_device_token(std::string_view raw_tok) {
 }
 
 std::vector<int> parse_devices(const Opt& o) {
-  std::string raw = opt_nonempty(o, "gpus",
-                                 opt_nonempty(o, "stages",
+  std::string raw = opt_nonempty(o, "stages",
+                                 opt_nonempty(o, "gpus",
                                               opt_nonempty(o, "devices",
                                                            opt_nonempty(o, "device", ""))));
   raw = trim_ws(raw);
@@ -449,14 +450,20 @@ class Hy4ServeBackend final : public serve::Backend {
 
         // 1) Optional DFly2.1 draft proposal (lossless!)
         DflyProposal prop;
-        const int want_k = (eng_->has_dfly() && it.policy.max_nodes > 0)
-                               ? std::min<int>(it.policy.max_nodes, eng_->config().dfly_draft_depth)
-                               : 0;
+        int want_k = (eng_->has_dfly() && it.policy.max_nodes > 0)
+                         ? std::min<int>(it.policy.max_nodes, eng_->config().dfly_draft_depth)
+                         : 0;
+        want_k = spec::clamp_draft_cap(want_k, it.policy);
+        if (it.max_tokens_rem >= 0) {
+          want_k = std::min(want_k, std::max(0, it.max_tokens_rem - 1));
+        }
+        want_k = std::min(want_k, std::max(0, info_.max_context - start_pos - 1));
+        want_k = std::max(0, want_k);
         std::vector<float> draft_logits_host;
         if (want_k > 0) {
           const auto handles = eng_->make_dfly_handles(it.slot);
           uint64_t rng = it.seed;
-          if (eng_->dfly().propose(it.root, start_pos, eng_->last_h_t_dev(), handles,
+          if (eng_->dfly().propose(it.root, start_pos, eng_->last_h_t_dev(it.slot), handles,
                                    want_k, cfg.temperature, cfg.top_p, eng_->config().dfly_conf_thresh,
                                    rng, prop, eng_->primary_stream())) {
             it.drafted = static_cast<int>(prop.tokens.size());
@@ -774,19 +781,27 @@ int run_cli_run(const gguf::ModelFiles& mf,
   const int draft_nodes = backend->info().drafter ? backend->info().auto_draft_nodes : 0;
 
   std::vector<int32_t> prompt_ids;
+  const bool raw_prompt = opt_flag_on(opt, "raw");
+  const bool no_think = opt_flag_on(opt, "no-think");
   const std::string pfile = opt_get(opt, "prompt-file", opt_get(opt, "prompts", ""));
   if (!pfile.empty()) {
     const auto seqs = serve::load_cli_prompt_file(
-        pfile, &mf, /*raw=*/false, /*think=*/!opt_has(opt, "no-think"),
+        pfile, &mf, /*raw=*/raw_prompt, /*think=*/!no_think,
         /*max_vocab=*/backend->info().n_vocab, /*is_mistral5=*/false, /*is_gemma4=*/false, /*is_hy4=*/true);
     if (seqs.empty() || seqs[0].tokens.empty()) fail("hy4 run: prompt file '{}' produced 0 tokens", pfile);
     prompt_ids = seqs[0].tokens;
   } else {
     const std::string prompt = opt_get(opt, "prompt", "Write a binary search function in Python.");
-    const std::string formatted = "<｜hy_start:opensource｜>user<｜hy_middle:opensource｜>" + prompt +
-                                  "<｜hy_end:opensource｜><｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜>"
-                                  "<think:opensource></think:opensource>";
-    prompt_ids = tok.encode(formatted, /*parse_special=*/true);
+    if (raw_prompt) {
+      prompt_ids = tok.encode(prompt, /*parse_special=*/true);
+    } else {
+      std::string formatted = "<｜hy_start:opensource｜>user<｜hy_middle:opensource｜>" + prompt +
+                              "<｜hy_end:opensource｜><｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜>";
+      if (no_think) {
+        formatted += "<think:opensource></think:opensource>";
+      }
+      prompt_ids = tok.encode(formatted, /*parse_special=*/true);
+    }
   }
 
   spec::SamplerConfig scfg;

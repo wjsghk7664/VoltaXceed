@@ -27654,7 +27654,10 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
       }
     }
   } else {
-    StageGpu& term = !post_stages_.empty() ? *post_stages_.back() : (pre_tpep_enabled_ ? *pre_tpep_stages_[0] : *stages_.back());
+    StageGpu& term = (pp_sharded_head_ && !stages_.empty())
+                         ? *stages_.back()
+                         : (!post_stages_.empty() ? *post_stages_.back()
+                                                  : (pre_tpep_enabled_ ? *pre_tpep_stages_[0] : *stages_.back()));
     cudaSetDevice(term.dev);
     if (h4_gpu_resident) {
       const auto& sl = find_gpu_slot(&term);
@@ -27677,6 +27680,7 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
       }
     }
     kern::launch_mhc_pre_rmsnorm_f16(term.d_h4, term.d_pre_mix, term.d_final_norm, term.d_x, 1, Config::kDim, Config::kRmsNormEps, term.stream);
+    if (!check_ce(cudaGetLastError(), "super final norm launch")) return false;
     if (capture_final_hidden_) {
       last_final_hidden_f16_.resize(Config::kDim);
       if (!check_ce(cudaMemcpyAsync(last_final_hidden_f16_.data(), term.d_x,
@@ -27685,41 +27689,17 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
         return false;
       }
     }
-    if (term.d_lm_head_fp8_w != nullptr) {
-      kern::launch_linear_fp8_to_f32_sm70(term.d_x, term.d_lm_head_fp8_w, term.d_lm_head_fp8_s, term.d_logits, 1, Config::kVocabSize, Config::kDim, term.stream);
-    } else {
-      kern::launch_linear_f16_to_f32_sm70(term.d_x, term.d_lm_head, term.d_logits, 1, Config::kVocabSize, Config::kDim, term.stream);
-    }
-    if (samp.temperature <= 0.0f && out_last_logits == nullptr) {
-      kern::launch_argmax_f32(term.d_logits, term.d_router_idx, Config::kVocabSize, term.stream);
-      if (!check_ce(cudaMemcpyAsync(&next_tok, term.d_router_idx, sizeof(int32_t), cudaMemcpyDeviceToHost, term.stream), "super argmax D2H") ||
-          !check_ce(cudaStreamSynchronize(term.stream), "super argmax sync")) {
-        return false;
+    if (pp_sharded_head_ && !stages_.empty()) {
+      const bool need_full = (samp.temperature > 0.0f) || (out_last_logits != nullptr);
+      std::vector<float> logits;
+      if (need_full) logits.resize(Config::kVocabSize);
+      std::string sh_err;
+      if (!run_pp_sharded_lm_head_eval(term.d_x, 1, need_full,
+                                       need_full ? logits.data() : nullptr,
+                                       need_full ? nullptr : &next_tok, &sh_err)) {
+        return fail_super(sh_err.empty() ? "run_super_chunk_prefill: sharded PP lm_head failed" : sh_err);
       }
-    } else {
-      bool sup_sampled_gpu = false;
-      if (samp.temperature > 0.0f && out_last_logits == nullptr) {
-        if (!gpu_sampler_) gpu_sampler_ = std::make_unique<kern::GpuSamplerWorkspace>();
-        kern::GpuSampleParams gp{};
-        gp.temperature = samp.temperature;
-        gp.top_p = (samp.top_p > 0.0f && samp.top_p <= 1.0f) ? samp.top_p : 1.0f;
-        gp.base_seed = samp.seed;
-        gp.start_pos = chunk_end - 1;
-        gp.is_tree = false;
-        bool any_fb = true;
-        uint32_t fb_mask = 1u;
-        const bool ok = gpu_sampler_->sample_single(term.dev, term.stream, term.d_logits, 1, Config::kVocabSize,
-                                                    gp, &next_tok, &any_fb, &fb_mask);
-        cudaSetDevice(term.dev);
-        if (!check_ce(cudaGetLastError(), "super single gpu_sampler CUDA check")) return false;
-        if (ok && !any_fb && fb_mask == 0u) sup_sampled_gpu = true;
-      }
-      if (!sup_sampled_gpu) {
-        std::vector<float> logits(Config::kVocabSize);
-        if (!check_ce(cudaMemcpyAsync(logits.data(), term.d_logits, Config::kVocabSize * sizeof(float), cudaMemcpyDeviceToHost, term.stream), "super logits D2H") ||
-            !check_ce(cudaStreamSynchronize(term.stream), "super logits sync")) {
-          return false;
-        }
+      if (need_full) {
         if (samp.temperature <= 0.0f) {
           next_tok = static_cast<int32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
         } else {
@@ -27727,6 +27707,51 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
                                                samp.seed, chunk_end - 1, 0);
         }
         if (out_last_logits) *out_last_logits = std::move(logits);
+      }
+    } else {
+      if (term.d_lm_head_fp8_w != nullptr) {
+        kern::launch_linear_fp8_to_f32_sm70(term.d_x, term.d_lm_head_fp8_w, term.d_lm_head_fp8_s, term.d_logits, 1, Config::kVocabSize, Config::kDim, term.stream);
+      } else {
+        kern::launch_linear_f16_to_f32_sm70(term.d_x, term.d_lm_head, term.d_logits, 1, Config::kVocabSize, Config::kDim, term.stream);
+      }
+      if (samp.temperature <= 0.0f && out_last_logits == nullptr) {
+        kern::launch_argmax_f32(term.d_logits, term.d_router_idx, Config::kVocabSize, term.stream);
+        if (!check_ce(cudaMemcpyAsync(&next_tok, term.d_router_idx, sizeof(int32_t), cudaMemcpyDeviceToHost, term.stream), "super argmax D2H") ||
+            !check_ce(cudaStreamSynchronize(term.stream), "super argmax sync")) {
+          return false;
+        }
+      } else {
+        bool sup_sampled_gpu = false;
+        if (samp.temperature > 0.0f && out_last_logits == nullptr) {
+          if (!gpu_sampler_) gpu_sampler_ = std::make_unique<kern::GpuSamplerWorkspace>();
+          kern::GpuSampleParams gp{};
+          gp.temperature = samp.temperature;
+          gp.top_p = (samp.top_p > 0.0f && samp.top_p <= 1.0f) ? samp.top_p : 1.0f;
+          gp.base_seed = samp.seed;
+          gp.start_pos = chunk_end - 1;
+          gp.is_tree = false;
+          bool any_fb = true;
+          uint32_t fb_mask = 1u;
+          const bool ok = gpu_sampler_->sample_single(term.dev, term.stream, term.d_logits, 1, Config::kVocabSize,
+                                                      gp, &next_tok, &any_fb, &fb_mask);
+          cudaSetDevice(term.dev);
+          if (!check_ce(cudaGetLastError(), "super single gpu_sampler CUDA check")) return false;
+          if (ok && !any_fb && fb_mask == 0u) sup_sampled_gpu = true;
+        }
+        if (!sup_sampled_gpu) {
+          std::vector<float> logits(Config::kVocabSize);
+          if (!check_ce(cudaMemcpyAsync(logits.data(), term.d_logits, Config::kVocabSize * sizeof(float), cudaMemcpyDeviceToHost, term.stream), "super logits D2H") ||
+              !check_ce(cudaStreamSynchronize(term.stream), "super logits sync")) {
+            return false;
+          }
+          if (samp.temperature <= 0.0f) {
+            next_tok = static_cast<int32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+          } else {
+            next_tok = sample_row_spec_exact_f32(logits.data(), Config::kVocabSize, samp.temperature, samp.top_p,
+                                                 samp.seed, chunk_end - 1, 0);
+          }
+          if (out_last_logits) *out_last_logits = std::move(logits);
+        }
       }
     }
   }
@@ -28853,7 +28878,8 @@ bool Ds41StagePipeline::forward_single_node(const int32_t* token_ids, int seqlen
   const int n_eval = is_prefill ? 1 : std::min(seqlen, Config::kMaxSpecWindow);
   int32_t target_toks[Config::kMaxSpecWindow] = {};
   const bool need_host_eval_logits = (host_verify_cb != nullptr) || (samp.temperature > 0.0f);
-  const bool try_gpu_verify_cb = (gpu_verify_cb != nullptr) && !is_prefill && (out_last_logits == nullptr);
+  const bool try_gpu_verify_cb =
+      !pp_sharded_head_ && (gpu_verify_cb != nullptr) && !is_prefill && (out_last_logits == nullptr);
   bool gpu_verified_by_cb = false;
   int gpu_cb_n_acc = 0;
   int8_t gpu_cb_acc_nodes[Config::kMaxSpecWindow] = {};
@@ -29144,6 +29170,105 @@ bool Ds41StagePipeline::forward_single_node(const int32_t* token_ids, int seqlen
                                                          samp.seed, pos_i, i);
             }
           }
+        }
+      }
+    }
+  } else if (pp_sharded_head_ && !stages_.empty()) {
+    StageGpu& term = *stages_.back();
+    cudaSetDevice(term.dev);
+    if ((step_prof && out_prof) || dec_prof_active_step_) {
+      if (!check_ce(cudaStreamSynchronize(term.stream), "step_prof term sync")) return false;
+    }
+    t_post_done = std::chrono::steady_clock::now();
+
+    kern::launch_mhc_pre_rmsnorm_f16(term.d_h4, term.d_pre_mix, term.d_final_norm, term.d_x,
+                                     cur_len, Config::kDim, Config::kRmsNormEps, term.stream);
+    if (!check_ce(cudaGetLastError(), "PP sharded final norm")) return false;
+    const __half* eval_x = is_prefill ? (term.d_x + static_cast<size_t>(cur_len - 1) * Config::kDim) : term.d_x;
+    if (capture_final_hidden_) {
+      last_final_hidden_f16_.resize(Config::kDim);
+      const __half* hid_src = term.d_x + static_cast<size_t>(cur_len - 1) * Config::kDim;
+      if (!check_ce(cudaMemcpyAsync(last_final_hidden_f16_.data(), hid_src,
+                                    Config::kDim * sizeof(uint16_t), cudaMemcpyDeviceToHost, term.stream),
+                    "final hidden D2H")) {
+        return false;
+      }
+    }
+
+    const bool need_full_sh_logits =
+        need_host_eval_logits ||
+        (out_last_logits != nullptr) ||
+        (!is_prefill && samp.relax_r > 0.0f && (is_tree || n_eval > 1));
+    if (need_full_sh_logits) {
+      h_eval_logits_ptr = alloc_eval_logits_buf(term);
+    }
+    std::string sh_err;
+    if (!run_pp_sharded_lm_head_eval(eval_x, n_eval, need_full_sh_logits, h_eval_logits_ptr,
+                                     need_full_sh_logits ? nullptr : target_toks, &sh_err)) {
+      return fail_step(sh_err.empty() ? "forward_single_node: sharded PP lm_head failed" : sh_err);
+    }
+    if (need_full_sh_logits && host_verify_cb == nullptr) {
+      if (samp.temperature > 0.0f) {
+        for (int i = 0; i < n_eval; ++i) {
+          const int pos_i = is_prefill ? (start_pos + seqlen - 1)
+                                       : (start_pos + (is_tree ? static_cast<int>(in_tree->depth[i]) : i));
+          target_toks[i] = sample_row_spec_exact_f32(h_eval_logits_ptr + static_cast<size_t>(i) * Config::kVocabSize,
+                                                     Config::kVocabSize, samp.temperature, samp.top_p,
+                                                     samp.seed, pos_i, i);
+        }
+      } else {
+        kern::TreeChildrenMeta chm{};
+        if (is_tree) {
+          for (int u = 0; u < n_eval; ++u) chm.n_child[u] = 0;
+          for (int u = 1; u < n_eval; ++u) {
+            const int p = static_cast<int>(in_tree->parent[u]);
+            if (p >= 0 && p < n_eval && chm.n_child[p] < Config::kMaxSpecWindow) {
+              chm.child[p][chm.n_child[p]++] = in_tree->tok[u];
+            }
+          }
+        } else if (!is_prefill && n_eval > 1) {
+          for (int i = 0; i < n_eval; ++i) {
+            if (i + 1 < n_eval) {
+              chm.n_child[i] = 1;
+              chm.child[i][0] = ids[i + 1];
+            } else {
+              chm.n_child[i] = 0;
+            }
+          }
+        }
+        for (int i = 0; i < n_eval; ++i) {
+          const float* row = h_eval_logits_ptr + static_cast<size_t>(i) * Config::kVocabSize;
+          float best_v = -1e38f;
+          int32_t am = 0;
+          for (int v = 0; v < Config::kVocabSize; ++v) {
+            if (row[v] > best_v) { best_v = row[v]; am = v; }
+          }
+          int32_t chosen = am;
+          const int n_ch = std::min<int>(chm.n_child[i], Config::kMaxSpecWindow);
+          bool am_is_child = false;
+          for (int k = 0; k < n_ch; ++k) {
+            if (chm.child[i][k] == am) { am_is_child = true; break; }
+          }
+          if (!am_is_child && samp.relax_r > 0.0f && am > Config::kPadTokenId && am < 128000 && std::isfinite(best_v)) {
+            int32_t best_tk = -1;
+            float best_zt = -1e38f;
+            for (int k = 0; k < n_ch; ++k) {
+              const int32_t tk = chm.child[i][k];
+              if (tk <= Config::kPadTokenId || tk >= 128000 || tk >= Config::kVocabSize) continue;
+              const float zt = row[tk];
+              if (!std::isfinite(zt) || std::exp(zt - best_v) < samp.relax_r) continue;
+              int32_t ct = 0;
+              for (int v = 0; v < Config::kVocabSize && ct < 20; ++v) {
+                if (row[v] > zt) ++ct;
+              }
+              if (ct < 20) {
+                if (k == 0) { best_tk = tk; break; }
+                if (zt > best_zt) { best_zt = zt; best_tk = tk; }
+              }
+            }
+            if (best_tk >= 0) chosen = best_tk;
+          }
+          target_toks[i] = chosen;
         }
       }
     }

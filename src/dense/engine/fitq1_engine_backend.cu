@@ -3390,12 +3390,23 @@ class Fitq1EngineBackend final : public EngineBackend {
                                bool apply_final_norm) override {
     AXD_F1_CK(cudaSetDevice(cfg_.device));
     const int chunk = static_cast<int>(tokens.size());
+    if (chunk <= 0 || chunk > max_batch_) {
+      vx::fail("Fitq1EngineBackend::pipeline_extract_hidden: chunk {} out of [1, {}]", chunk, max_batch_);
+    }
     int& cur_seq = slot_seq_len_[0];
+    if (static_cast<int64_t>(cur_seq) + static_cast<int64_t>(chunk) > static_cast<int64_t>(cfg_.max_context)) {
+      vx::fail("Fitq1EngineBackend::pipeline_extract_hidden: seq_len {} + chunk {} > max_context {}",
+               cur_seq, chunk, cfg_.max_context);
+    }
     std::vector<int32_t> pos(static_cast<size_t>(chunk));
     std::vector<int32_t> sl_swa, sl_glob;
     if (use_paged_kv_) {
-      (void)paged_glob_.ensure_capacity(0, cur_seq + chunk);
-      if (has_swa_layers_) (void)paged_swa_.ensure_capacity(0, cur_seq + chunk);
+      if (!paged_glob_.ensure_capacity(0, cur_seq + chunk)) {
+        vx::fail("Fitq1EngineBackend::pipeline_extract_hidden: paged global KV pool exhausted");
+      }
+      if (has_swa_layers_ && !paged_swa_.ensure_capacity(0, cur_seq + chunk)) {
+        vx::fail("Fitq1EngineBackend::pipeline_extract_hidden: paged SWA KV pool exhausted");
+      }
       upload_slot_block_table(0);
       sl_glob.resize(static_cast<size_t>(chunk));
       if (has_swa_layers_) sl_swa.resize(static_cast<size_t>(chunk));

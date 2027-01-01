@@ -89,6 +89,10 @@ std::string compute_weights_sha256_v2(std::string_view tensor_sha256_json,
 // Never throws.
 bool is_fitq2_dir(const std::filesystem::path& path);
 
+// Returns true iff `path` is either a FITQ 2.0 directory (`is_fitq2_dir`) or a regular file named
+// `fitq_manifest.json` containing `"format":"FITQ"` and `"version":2`. Never throws.
+bool is_fitq2_path(const std::filesystem::path& path);
+
 struct ShardDescriptor {
   std::string file;
   uint64_t bytes = 0;
@@ -178,6 +182,7 @@ struct OpenOptions {
 class Fitq2Model {
  public:
   static bool is_fitq2_dir(const std::filesystem::path& path);
+  static bool is_fitq2_path(const std::filesystem::path& path);
 
   // Opens a FITQ 2.0 model folder, `fitq_manifest.json`, or shard `.safetensors` beside `fitq_manifest.json`.
   // Refuses legacy `.fitq` binaries, ambiguous folders, and any FORMAT.md violation by throwing vx::Error.

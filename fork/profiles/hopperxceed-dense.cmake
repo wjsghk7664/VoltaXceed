@@ -1,7 +1,7 @@
 # HopperXceed-Dense fork profile (NVIDIA Hopper sm_90a: H100 SXM5 / H100 PCIe / H100 NVL / H200 / GH200 · Lightweight Dense/VLM only)
 set(CX_BRAND_NAME "HopperXceed-Dense")
 set(CX_BRAND_SLUG "hopperxceed-dense")
-set(CX_FORK_VERSION "1.2.3")
+set(CX_FORK_VERSION "1.2.4")
 set(CX_COMPAT_BIN_ALIAS "hxd")
 set(CX_ARCH_PACKS "hopper;ampere;portable" CACHE STRING "Active architecture packs")
 set(CX_MODEL_SCOPE "dense" CACHE STRING "Model scope")

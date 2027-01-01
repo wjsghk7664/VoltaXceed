@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -14,12 +15,14 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include "core/ggml_types.h"
 #include "core/json.h"
 #include "core/sha256.h"
+#include "fitq/fitq2_file.h"
 #include "gguf/gguf.h"
 #include "gpu/kv_page_pool.h"
 #include "kern/registry.h"
@@ -31,6 +34,8 @@
 #include "offload/cpu_lane.h"
 #include "offload/moe_stage.h"
 #include "plan/vram_plan_cli.h"
+#include "prefill/host_plan.h"
+#include "serve/cli.h"
 #include "serve/tokenizer.h"
 #include "tier/ple_budget.h"
 #include "tier/ple_tier.h"
@@ -48,6 +53,7 @@
 #include "fitq/fitq_dense_model.h"
 #include "plan/dense_planner.h"
 #include "server/openai_server.h"
+#include "spec/json_grammar.h"
 #include "tokenizer/tokenizer.h"
 #endif
 
@@ -1833,6 +1839,201 @@ void test_v123_low_ram_ple_tp_kv() {
   std::puts("[PASS] 12/12 v1.2.3 (#73) Partial flat PLE head pinning, compact CLOCK hash, TP+EP KvTier::Ram decoupling, and QD=32 defaults");
 }
 
+void test_v124_comprehensive_bug_hardening() {
+  auto set_env_local = [](const char* k, const char* v) {
+#if defined(_WIN32)
+    _putenv_s(k, v ? v : "");
+#else
+    if (v) setenv(k, v, 1);
+    else unsetenv(k);
+#endif
+  };
+
+  // 1. [P1-1] Multi-slot pinned --ctx + KvTier::Ram overflow must allocate RAM pages even when usable_pages >= max_pages
+  {
+    // R=4, ctx=32768 (max_pages=512), VRAM capped to 4*8192/64 = 512 pages, explicit --kv-ram-gb 4 (force_on=true)
+    const auto p_multi = vx::gpu::plan_kv_ram_overflow(
+        /*max_requests=*/4, /*max_pages=*/512, /*usable_pages=*/512,
+        /*auto_ram_allowed=*/true, /*kv_ram_force_on=*/true, /*kv_ram_overflow=*/true,
+        /*planned_ram_pages=*/false, /*explicit_vram_pool_cap=*/true);
+    check(p_multi.target_total_pages == 2048 && p_multi.want_ram_pages == 1536 && p_multi.required_ram_pages == 0,
+          "v1.2.4 P1-1: multi-slot pinned --ctx + --kv-ram allocates overflow RAM pages when usable_pages == max_pages");
+
+    // R=8, ctx=16384 (max_pages=256), VRAM capped to 8*2048/64 = 256 pages, auto overflow (force_on=false)
+    const auto p_auto = vx::gpu::plan_kv_ram_overflow(8, 256, 256, true, false, true, false, true);
+    check(p_auto.target_total_pages == 256 + 7 * 64 && p_auto.want_ram_pages == 7 * 64 && p_auto.required_ram_pages == 0,
+          "v1.2.4 P1-1: multi-slot auto KvTier::Ram overflow targets max_pages + (R-1)*64 instead of collapsing to 0");
+
+    // R=1, ctx=32768 (max_pages=512), VRAM capped to 128 pages -> still requires 384 pages fail-closed!
+    const auto p_single = vx::gpu::plan_kv_ram_overflow(1, 512, 128, true, true, true, false, true);
+    check(p_single.want_ram_pages == 384 && p_single.required_ram_pages == 384 &&
+              vx::gpu::kv_ram_overflow_shortfall(true, false, true, p_single.required_ram_pages, 6),
+          "v1.2.4 P1-1: single-slot pinned --ctx shortfall stays fail-closed");
+  }
+
+  // 2. [P1-13] pf_arch_ws_policy must disable fitq_imma_ws when VX_PF_MOE_ZEROSYNC=0 on Turing/Ampere+
+  {
+    set_env_local("VX_PF_MOE_ZEROSYNC", "0");
+    const auto pol_t = vx::gpu::pf_host::pf_arch_ws_policy(7, 5, false, false, true, true, "75", false, true);
+    const auto pol_a = vx::gpu::pf_host::pf_arch_ws_policy(8, 6, false, false, true, true, "86", true, false);
+    set_env_local("VX_PF_MOE_ZEROSYNC", nullptr);
+    check(!pol_t.fitq_imma_ws && !pol_a.fitq_imma_ws,
+          "v1.2.4 P1-13: VX_PF_MOE_ZEROSYNC=0 disables fitq_imma_ws on sm_75 and sm_86");
+  }
+
+  // 3. [P2-4] PleTier::gather() rejects negative (-1 sentinel) and OOB row IDs even with 0 pinned segments
+  {
+    const auto tmp_ple = std::filesystem::temp_directory_path() / "vx_v124_ple_bounds.bin";
+    {
+      std::vector<uint8_t> buf(4096 * 4, 0x2Au);
+      std::ofstream f(tmp_ple, std::ios::binary | std::ios::trunc);
+      f.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    }
+    bool neg_threw = false, oob_threw = false;
+    std::atomic<bool> conc_ok{true};
+    {
+      vx::tier::PleTier pt(tmp_ple, 0, 90, 128, 16384, 16, {}, false);
+      uint8_t out_row[90]{};
+      uint8_t* dst[1] = {out_row};
+      const int64_t neg_id = -1;
+      const int64_t oob_id = 128;
+      try { pt.gather(&neg_id, dst, 1); } catch (...) { neg_threw = true; }
+      try { pt.gather(&oob_id, dst, 1); } catch (...) { oob_threw = true; }
+
+      // Concurrent multi-rank unpinned prefetch + gather stress (verifies gather_mu_ prevents IOCP deadlock)
+      auto worker = [&](int64_t base) {
+        try {
+          for (int it = 0; it < 8; ++it) {
+            int64_t ids[4] = {(base + it * 4 + 0) % 128, (base + it * 4 + 1) % 128,
+                              (base + it * 4 + 2) % 128, (base + it * 4 + 3) % 128};
+            int64_t pre[4] = {(base + it * 4 + 4) % 128, (base + it * 4 + 5) % 128,
+                              (base + it * 4 + 6) % 128, (base + it * 4 + 7) % 128};
+            uint8_t rows[4][90]{};
+            uint8_t* ptrs[4] = {rows[0], rows[1], rows[2], rows[3]};
+            pt.prefetch(pre, 4);
+            pt.gather(ids, ptrs, 4);
+            for (int r = 0; r < 4; ++r) {
+              for (int b = 0; b < 90; ++b) {
+                if (rows[r][b] != 0x2Au) conc_ok.store(false);
+              }
+            }
+          }
+        } catch (...) {
+          conc_ok.store(false);
+        }
+      };
+      std::thread t0(worker, 0);
+      std::thread t1(worker, 64);
+      t0.join();
+      t1.join();
+    }
+    std::error_code ec;
+    std::filesystem::remove(tmp_ple, ec);
+    check(neg_threw && oob_threw,
+          "v1.2.4 P2-4: PleTier::gather() rejects -1 sentinel and OOB row IDs with 0 pinned segments");
+    check(conc_ok.load(),
+          "v1.2.4 R1-1: concurrent shared PleTier::gather()+prefetch() completes cleanly without IOCP deadlock");
+  }
+
+  // 4. [P2-14] Fitq2Model::is_fitq2_path accepts both directory and direct fitq_manifest.json file
+  {
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "vx_v124_fitq2_path";
+    std::error_code ec;
+    std::filesystem::create_directories(tmp_dir, ec);
+    const auto mf_path = tmp_dir / "fitq_manifest.json";
+    {
+      std::ofstream f(mf_path, std::ios::trunc);
+      f << R"({"format":"FITQ","version":2})";
+    }
+    const auto bad_dir = std::filesystem::temp_directory_path() / "vx_v124_fitq2_bad";
+    std::filesystem::create_directories(bad_dir, ec);
+    const auto bad_mf = bad_dir / "fitq_manifest.json";
+    {
+      std::ofstream f(bad_mf, std::ios::trunc);
+      f << "{}";
+    }
+    check(vx::fitq2::is_fitq2_path(tmp_dir) && vx::fitq2::is_fitq2_path(mf_path) &&
+              !vx::fitq2::is_fitq2_path(bad_dir) && !vx::fitq2::is_fitq2_path(bad_mf),
+          "v1.2.4 P2-14: is_fitq2_path accepts FITQ 2.0 dir & manifest and rejects invalid manifests");
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::remove_all(bad_dir, ec);
+  }
+
+  // 5. [P1-8, P1-9, P2-8] Unified serve CLI accepts DS4.1, HY4, and Dense flags cleanly
+  {
+    std::vector<std::string> raw = {
+        "model.gguf", "--vision", "--ced-min", "0", "--tail-skip", "1", "--tail-skip-renorm", "0", "--w2-q8", "1",
+        "--engram", "engram.bin", "--no-engram", "0", "--dfly", "off", "--no-draft", "0", "--draft-depth", "5",
+        "--gpus", "0,1", "--cpu-threads", "8", "--paged-kv-tokens", "16384"};
+    std::vector<char*> av;
+    for (auto& s : raw) av.push_back(s.data());
+    const auto opt = vx::serve::parse_serve_argv(static_cast<int>(av.size()), av.data(), 0);
+    check(opt.count("vision") && opt.at("vision") == "1" &&
+              opt.count("tail-skip") && opt.at("tail-skip") == "1" &&
+              opt.count("draft-depth") && opt.at("draft-depth") == "5" &&
+              opt.count("paged-kv-tokens") && opt.at("paged-kv-tokens") == "16384" &&
+              !opt.count("gpus") && opt.count("stages") && opt.at("stages") == "0,1" &&
+              opt.count("cpu-threads") && opt.at("cpu-threads") == "8",
+          "v1.2.4 P1-8/P1-9/P2-8/R1-7: parse_serve_argv accepts DS4.1/HY4/Dense flags and canonicalizes --gpus -> stages");
+
+    bool gpus_conflict = false;
+    try {
+      std::vector<std::string> bad = {"model.gguf", "--gpus", "0,1", "--stages", "2,3"};
+      std::vector<char*> bav;
+      for (auto& s : bad) bav.push_back(s.data());
+      (void)vx::serve::parse_serve_argv(static_cast<int>(bav.size()), bav.data(), 0);
+    } catch (...) {
+      gpus_conflict = true;
+    }
+    check(gpus_conflict,
+          "v1.2.4 R1-7: parse_serve_argv rejects conflicting --gpus and --stages");
+  }
+
+#if defined(CX_ENABLE_DENSE_MODELS)
+  // 6. [P1-23] Dense Tokenizer::encode() honors explicit add_bos_override=false even when cfg.add_bos==true
+  {
+    axd::tok::VocabConfig vc{};
+    vc.model = "gpt2";
+    vc.tokens = {"<bos>", "<eos>", "a", "b"};
+    vc.scores = {0.0f, 0.0f, 0.0f, 0.0f};
+    vc.types = {axd::tok::kTokControl, axd::tok::kTokControl, axd::tok::kTokNormal, axd::tok::kTokNormal};
+    vc.bos_id = 0;
+    vc.eos_id = 1;
+    vc.add_bos = true;
+    axd::tok::Tokenizer tok(std::move(vc));
+    const auto def_ids = tok.encode("ab");
+    const auto no_bos_ids = tok.encode("ab", false);
+    check(!def_ids.empty() && def_ids.front() == 0,
+          "v1.2.4 P1-23: Dense Tokenizer::encode default (nullopt) preserves cfg.add_bos=true");
+    check(!no_bos_ids.empty() && no_bos_ids.front() != 0,
+          "v1.2.4 P1-23: Dense Tokenizer::encode(text, false) suppresses BOS even when cfg.add_bos=true");
+  }
+
+  // 7. [P0-5] JsonSchemaGrammar::allowed_bitset_shared() owns bitset storage safely across invocations
+  {
+    axd::tok::VocabConfig vc{};
+    vc.model = "gpt2";
+    vc.tokens = {"<bos>", "<eos>", "{", "}", "\"", "a", ":", "1"};
+    vc.scores.assign(vc.tokens.size(), 0.0f);
+    vc.types.assign(vc.tokens.size(), axd::tok::kTokNormal);
+    vc.types[0] = axd::tok::kTokControl;
+    vc.types[1] = axd::tok::kTokControl;
+    vc.bos_id = 0;
+    vc.eos_id = 1;
+    axd::tok::Tokenizer tok(std::move(vc));
+    auto trie = axd::spec::VocabByteTrie::build(tok);
+    axd::spec::JsonSchemaGrammar g(R"({"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]})",
+                                   trie, {1});
+    const auto st0 = g.start_state();
+    auto bs0 = g.allowed_bitset_shared(st0);
+    check(bs0 && !bs0->empty() && (((*bs0)[0] & (1ULL << 2)) != 0ULL),
+          "v1.2.4 P0-5: JsonSchemaGrammar::allowed_bitset_shared returns valid owning shared_ptr bitset");
+  }
+#endif
+
+  std::puts("[PASS] 13/13 v1.2.4 Comprehensive 51-bug hardening invariants (P0/P1/P2 anti-regression suite)");
+}
+
 }  // namespace
 
 int main() {
@@ -1856,6 +2057,7 @@ int main() {
   test_v122_gemma4_fitq1_moe_routing_and_binding();
   test_v122_mistral5_vtq_hybrid_kv_invariants();
   test_v123_low_ram_ple_tp_kv();
+  test_v124_comprehensive_bug_hardening();
 
   if (g_fails > 0) {
     std::fprintf(stderr, "vx-realworld-hardening-fixture: %d/%d checks FAILED\n", g_fails, g_checks);

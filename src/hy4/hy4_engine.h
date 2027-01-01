@@ -338,7 +338,10 @@ class Hy4Engine {
 
   // DFly2.1 target handles for proposing after a forward pass on `slot`!
   DflyTargetHandles make_dfly_handles(int slot) const;
-  const __half* last_h_t_dev() const { return ranks_.empty() ? nullptr : last_h_t_dev_; }
+  const __half* last_h_t_dev(int slot) const {
+    if (ranks_.empty() || slot < 0 || slot >= static_cast<int>(slot_last_h_t_dev_.size())) return nullptr;
+    return slot_last_h_t_dev_[static_cast<size_t>(slot)];
+  }
   const float* last_logits_dev() const { return ranks_.empty() ? nullptr : ranks_[0]->sc_logits; }
   cudaStream_t primary_stream() const { return ranks_.empty() ? nullptr : ranks_[0]->stream; }
 
@@ -421,7 +424,7 @@ class Hy4Engine {
   std::vector<float> h_eng_valid_;
   std::vector<int32_t> h_flat_exp_toks_;
   std::vector<float> h_flat_exp_wts_;
-  __half* last_h_t_dev_ = nullptr;          // [D] on rank 0
+  std::vector<__half*> slot_last_h_t_dev_;  // [max_slots_], each [D] on rank 0 (owned by ranks_[0]->owned_allocs)
   int32_t* verify_sel_groups_[5] = {};      // [max_verify_rows, 511] on rank 0 for DFly target layers
 
   // P2P Lamport AllReduce + Zero-Sync MoE + Pinned Host Staging state

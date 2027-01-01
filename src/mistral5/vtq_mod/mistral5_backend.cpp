@@ -58,6 +58,7 @@
 #include "spec/philox.h"
 #include "spec/sampler.h"
 #include "spec/tree.h"
+#include "tier/ple_budget.h"
 
 namespace vx::mistral5::vtq_mod {
 
@@ -1668,7 +1669,7 @@ class Mistral5GpuBackend final : public serve::Backend {
             const char* s = std::getenv("VX_M5_SAMPLED_MTP_GRAPH");
             return !s || !*s || std::atoi(s) != 0;
           }();
-          if (!fused_mv_done && !fused_draft_done && sampled_mtp_graph_on &&
+          if (gpu_topk_enabled_ && !fused_mv_done && !fused_draft_done && sampled_mtp_graph_on &&
               cur_wb == 1 && eng_->info().has_mtp && eng_->info().mtp_depth > 0 && !eng_->has_dflash2() &&
               !use_dmtp_single && !use_mtp_adapt && !d2_done[0] && forced_jumps[0].empty() && suffix_jumps[0].empty() &&
               !cfgs[0].greedy() && cfgs[0].grammar == nullptr && wave_lg_code[0] == 0 &&
@@ -3204,6 +3205,39 @@ Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o
 
   Mistral5Config c;
   c.kv_ram_policy = plan::resolve_cli_kv_ram(norm);
+  if (has_opt(norm, "kv-ram-gb")) {
+    c.kv_ram_gb_explicit = true;
+    if (auto parsed = tier::parse_optional_gb_or_auto(get_opt(norm, "kv-ram-gb"), "--kv-ram-gb")) {
+      c.kv_ram_gb = *parsed;
+      if (c.kv_ram_gb == 0.0) {
+        if (has_opt(norm, "kv-ram") && c.kv_ram_policy == KvRamPolicy::ForceOn) {
+          fail("mistral5: conflicting --kv-ram=1 and --kv-ram-gb 0");
+        }
+        c.kv_ram_policy = KvRamPolicy::ForceOff;
+      } else {
+        if (has_opt(norm, "kv-ram") && c.kv_ram_policy == KvRamPolicy::ForceOff) {
+          fail("mistral5: conflicting --kv-ram=0 and --kv-ram-gb {}", c.kv_ram_gb);
+        }
+        c.kv_ram_policy = KvRamPolicy::ForceOn;
+      }
+    } else {
+      c.kv_ram_gb = -1.0;
+    }
+  } else if (const auto ekg = platform::env_utf8("VX_KV_RAM_GB"); ekg && !cli::trim_ascii(*ekg).empty()) {
+    if (auto parsed = tier::parse_optional_gb_or_auto(*ekg, "VX_KV_RAM_GB")) {
+      if (*parsed == 0.0) {
+        if (!(has_opt(norm, "kv-ram") && c.kv_ram_policy == KvRamPolicy::ForceOn)) {
+          c.kv_ram_gb = 0.0;
+          c.kv_ram_policy = KvRamPolicy::ForceOff;
+        }
+      } else {
+        if (c.kv_ram_policy != KvRamPolicy::ForceOff) {
+          c.kv_ram_gb = *parsed;
+          c.kv_ram_policy = KvRamPolicy::ForceOn;
+        }
+      }
+    }
+  }
   c.kv_ram = (c.kv_ram_policy == KvRamPolicy::ForceOn);
   if (const auto ep = platform::env_utf8("VX_KV_POOL_PAGES"); ep && !cli::trim_ascii(*ep).empty()) {
     const int64_t v = cli::parse_strict_i64(*ep, "VX_KV_POOL_PAGES");
@@ -3218,8 +3252,10 @@ Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o
     if (v < 0 || v > std::numeric_limits<int32_t>::max()) {
       fail("mistral5: VX_KV_RAM_PAGES {}: expected >= 0", v);
     }
-    c.kv_ram_pages = static_cast<int32_t>(v);
-    c.kv_ram_pages_set = true;
+    if (v > 0) {
+      c.kv_ram_pages = static_cast<int32_t>(v);
+      c.kv_ram_pages_set = true;
+    }
   }
   if (const auto eb = platform::env_utf8("VX_KV_BUDGET_MB"); eb && !cli::trim_ascii(*eb).empty()) {
     const double mb = cli::parse_strict_double(*eb, "VX_KV_BUDGET_MB");

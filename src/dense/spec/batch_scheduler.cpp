@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <memory>
 #include <utility>
 
 #include "core/error.h"
@@ -777,12 +778,13 @@ int32_t ContinuousBatchScheduler::sample_from_gpu_row(int row, ActiveSlot& slot,
     return chosen;
   }
 
+  std::shared_ptr<const std::vector<uint64_t>> mask_owner;
   const uint64_t* mask_ptr = nullptr;
   int mask_words = 0;
   if (slot.has_grammar && cfg.grammar) {
-    const auto& bits = cfg.grammar->allowed_bitset(slot.grammar_state);
-    mask_ptr = bits.data();
-    mask_words = static_cast<int>(bits.size());
+    mask_owner = cfg.grammar->allowed_bitset_shared(slot.grammar_state);
+    mask_ptr = mask_owner->data();
+    mask_words = static_cast<int>(mask_owner->size());
   }
   engine::GpuLogitQuery q{};
   engine::GpuRowProbStats stats{};
@@ -2235,6 +2237,7 @@ bool ContinuousBatchScheduler::step_batched_decode() {
           q.tok[step] = w.tokens[static_cast<size_t>(step + 1)];
         }
 
+        std::array<std::shared_ptr<const std::vector<uint64_t>>, engine::kMaxSpecWindow> mask_owners{};
         std::array<const uint64_t*, engine::kMaxSpecWindow> mask_ptrs{};
         std::vector<JsonGrammarState> node_gstates;
         int mask_words = 0;
@@ -2246,9 +2249,10 @@ bool ContinuousBatchScheduler::step_batched_decode() {
                                                                         w.tokens[static_cast<size_t>(m)]);
           }
           for (int m = 0; m < B; ++m) {
-            const auto& bits = cfg.grammar->allowed_bitset(node_gstates[static_cast<size_t>(m)]);
-            mask_ptrs[static_cast<size_t>(m)] = bits.data();
-            mask_words = static_cast<int>(bits.size());
+            mask_owners[static_cast<size_t>(m)] =
+                cfg.grammar->allowed_bitset_shared(node_gstates[static_cast<size_t>(m)]);
+            mask_ptrs[static_cast<size_t>(m)] = mask_owners[static_cast<size_t>(m)]->data();
+            mask_words = static_cast<int>(mask_owners[static_cast<size_t>(m)]->size());
           }
         }
 

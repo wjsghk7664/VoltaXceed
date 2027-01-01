@@ -1,7 +1,7 @@
 # VoltaXceed
 
 <!-- XCEED-HUB-BANNER-V1 -->
-> 🚀 **Unified Hub `v1.2.3` is Live:** Built from **[CUDAXceed](https://github.com/wjsghk7664/CUDAXceed)** (all 6 NVIDIA architectures `sm_70..sm_121a` + `sm_61`, MoE + Dense + Mixed-GPU). Star & Watch **[CUDAXceed](https://github.com/wjsghk7664/CUDAXceed)** · [Interactive Setup Hub](https://wjsghk7664.github.io/CUDAXceed/) · [XceedSimulator](https://karwin7664-xceed-simulator.static.hf.space) · [Discussions](https://github.com/wjsghk7664/CUDAXceed/discussions) · [Sponsor](https://github.com/sponsors/wjsghk7664)
+> 🚀 **Unified Hub `v1.2.4` is Live:** Built from **[CUDAXceed](https://github.com/wjsghk7664/CUDAXceed)** (all 6 NVIDIA architectures `sm_70..sm_121a` + `sm_61`, MoE + Dense + Mixed-GPU). Star & Watch **[CUDAXceed](https://github.com/wjsghk7664/CUDAXceed)** · [Interactive Setup Hub](https://wjsghk7664.github.io/CUDAXceed/) · [XceedSimulator](https://karwin7664-xceed-simulator.static.hf.space) · [Discussions](https://github.com/wjsghk7664/CUDAXceed/discussions) · [Sponsor](https://github.com/sponsors/wjsghk7664)
 
 
 <p align="center">
@@ -9,14 +9,14 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v1.1.0-10B981.svg" alt="Version: v1.1.0" />
+  <img src="https://img.shields.io/badge/Version-v1.2.4-10B981.svg" alt="Version: v1.2.4" />
   <img src="https://img.shields.io/badge/Arch-Volta%20(sm_70)-76B900.svg" alt="Volta sm_70" />
   <img src="https://img.shields.io/badge/Scope-MoE%20%2B%20Dense-0D9488.svg" alt="Scope" />
-  <img src="https://img.shields.io/badge/Upstream-CUDAXceed%20v1.1.0-2563EB.svg" alt="Upstream CUDAXceed v1.1.0" />
+  <img src="https://img.shields.io/badge/Upstream-CUDAXceed%20v1.2.4-2563EB.svg" alt="Upstream CUDAXceed v1.2.4" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-F59E0B.svg" alt="License: MIT" /></a>
 </p>
 
-Specialized derivative repository deterministically exported from upstream **[CUDAXceed v1.1.0](https://github.com/wjsghk7664/CUDAXceed)** (`CX_ARCH_PACKS=volta;portable`, `CX_MODEL_SCOPE=all`).
+Specialized derivative repository deterministically exported from upstream **[CUDAXceed v1.2.4](https://github.com/wjsghk7664/CUDAXceed)** (`CX_ARCH_PACKS=volta;portable`, `CX_MODEL_SCOPE=all`).
 
 > [!NOTE]
 > **`v1.1.0` + `XQ v2.2` Now Shipped**: Native **`FITQ 2.0`** (`Container v2`, 15 trellis codes, Plain8, Block-128 A8, 8-way AVX2 CPU offload) and **`XQ v2.2`** (`VXQ v2.1`/`ATXQ v2`/`TXQ v1`), **40-GPU Silicon Atlas Waves 1–4**, **Hopper `sm_90a`** 12-fork ecosystem, and community PRs (`#16`, `#17`, `#18`, `#19`, `VoltaXceed#76`) are now live across `CUDAXceed` and all 12 architecture forks.
@@ -35,14 +35,14 @@ Specialized derivative repository deterministically exported from upstream **[CU
 
 | Property | Value |
 | :--- | :--- |
-| **Release Version** | **`v1.1.0`** (synced from `CUDAXceed` main incl. `FITQ 2.0`, `XQ v2.2` & PR #18/#19) |
+| **Release Version** | **`v1.2.4`** (synced from `CUDAXceed` main incl. `FITQ 2.0`, `XQ v2.2` & PR #18/#19) |
 | **Target Architecture** | **Volta (`sm_70`)** — Tesla V100 SXM2/PCIe (16GB / 32GB), Titan V |
 | **Model Scope** | **Full MoE/Hybrid + Universal Dense/VLM** (`Hy4.1-flash`, `Qwen4`, `Mistral 5`, `Gemma 4`, `DeepSeek-V4.1`, `Muse-Glimmer`, `Llama 3.3`, `Qwen 3`) |
 | **CMake Axes** | `CX_ARCH_PACKS=volta;portable` · `CX_MODEL_SCOPE=all` |
 | **Emitted Binaries** | `vx`, `vx-serve`, `vx-prefill`, `vx-spec`, `vx-tier` |
 | **CUDA Toolkit** | CUDA 12.8 / 12.9 |
 | **Companion Sibling Fork** | **VoltaXceed-Dense** |
-| **Quantization Codecs (`v1.1.0`)** | VTQ 1.0 (`HMMA.884` DirectRegBook), FITQ 1.0 / FITQ-128, 30+ GGUF + **`FITQ 2.0`**, **`XQ v2.2`** |
+| **Quantization Codecs (`v1.2.4`)** | VTQ 1.0 (`HMMA.884` DirectRegBook), FITQ 1.0 / FITQ-128, 30+ GGUF + **`FITQ 2.0`**, **`XQ v2.2`** |
 
 ---
 

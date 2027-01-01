@@ -1210,20 +1210,47 @@ void configure_startup_budget(PlanIn& in, const gguf::ModelFiles& mf, const mode
       if (auto parsed = tier::parse_optional_gb_or_auto(get("ple-ram-gb", "auto"), "--ple-ram-gb")) {
         cfg.ple_ram_gb = *parsed;
         cfg.ple_ram_explicit = true;
+        cfg.ple_ram_auto_explicit = false;
       } else {
         cfg.ple_ram_gb = -1.0;
         cfg.ple_ram_explicit = false;
+        cfg.ple_ram_auto_explicit = true;
       }
     }
+    if (options.count("ple-pin-heads")) {
+      cfg.ple_pin_heads = get("ple-pin-heads", "auto");
+      cfg.ple_pin_heads_explicit = true;
+      (void)tier::parse_ple_pin_heads(cfg.ple_pin_heads, -1, "--ple-pin-heads");
+    }
+    cfg.kv_ram_policy = plan::resolve_cli_kv_ram(options);
     if (options.count("kv-ram-gb")) {
+      cfg.kv_ram_gb_explicit = true;
       if (auto parsed = tier::parse_optional_gb_or_auto(get("kv-ram-gb", "auto"), "--kv-ram-gb")) {
         cfg.kv_ram_gb = *parsed;
+        if (cfg.kv_ram_gb == 0.0) {
+          if (options.count("kv-ram") && cfg.kv_ram_policy == KvRamPolicy::ForceOn)
+            fail("conflicting --kv-ram=1 and --kv-ram-gb 0");
+          cfg.kv_ram_policy = KvRamPolicy::ForceOff;
+        } else {
+          if (options.count("kv-ram") && cfg.kv_ram_policy == KvRamPolicy::ForceOff)
+            fail("conflicting --kv-ram=0 and --kv-ram-gb {}", cfg.kv_ram_gb);
+          cfg.kv_ram_policy = KvRamPolicy::ForceOn;
+        }
       } else {
         cfg.kv_ram_gb = -1.0;
       }
     }
-    cfg.kv_ram_policy = plan::resolve_cli_kv_ram(options);
-    cfg.ple_direct = get("ple-direct", cfg.ple_direct ? "1" : "0") != "0";
+    const bool ple_map_on = options.count("ple-map") && get("ple-map", "1") != "0";
+    const bool has_ple_direct = options.count("ple-direct") > 0;
+    const bool ple_direct_on = has_ple_direct && get("ple-direct", "1") != "0";
+    if (ple_map_on && ple_direct_on) fail("conflicting --ple-map and --ple-direct=1");
+    if (ple_map_on) {
+      cfg.ple_direct = false;
+      cfg.ple_direct_mode = 0;
+    } else if (has_ple_direct) {
+      cfg.ple_direct = ple_direct_on;
+      cfg.ple_direct_mode = ple_direct_on ? 1 : 0;
+    }
     if (options.count("ple-lock")) cfg.ple_lock = get("ple-lock", "1") != "0";
     if (options.count("mode")) {
       const kern::ModePreset mp = kern::parse_mode_preset(get("mode", "default"), "--mode");
@@ -1342,15 +1369,77 @@ void configure_startup_budget(PlanIn& in, const gguf::ModelFiles& mf, const mode
     fail("s7: startup hit threshold must be in [0,1]");
   budget.expert_ram_gb = ram_gb;
   budget.expert_vram_track_override = s3.count("vram_gb") != 0;
-  budget.ple_row_cache = cfg.ple_direct || (cfg.ple_ram_explicit && cfg.ple_ram_gb >= 0.0 &&
-                                            static_cast<uint64_t>(cfg.ple_ram_gb * 1e9) < budget.ledger.ple_table);
-  const double eff_ple_budget_gb = (cfg.ple_ram_explicit && cfg.ple_ram_gb >= 0.0) ? cfg.ple_ram_gb : cfg.ple_cache_gb;
-  budget.ple_ram = budget.ple_row_cache
-                       ? std::min(budget.ledger.ple_table, static_cast<uint64_t>(std::max(0.0, eff_ple_budget_gb) * 1e9))
-                       : 0;
+  bool eff_ple_direct = cfg.ple_direct;
+  if (cfg.ple_direct_mode < 0) {
+    if (const char* env_pd = std::getenv("VX_PLE_DIRECT"); env_pd && *env_pd) {
+      if (env_pd[0] == '0') eff_ple_direct = false;
+      else if (env_pd[0] == '1') eff_ple_direct = true;
+    }
+  }
+  double eff_ple_ram_gb = cfg.ple_ram_gb;
+  bool eff_ple_ram_explicit = cfg.ple_ram_explicit;
+  if (!eff_ple_ram_explicit && !cfg.ple_ram_auto_explicit) {
+    if (const char* env_pr = std::getenv("VX_PLE_RAM_GB"); env_pr && *env_pr) {
+      if (auto parsed = tier::parse_optional_gb_or_auto(env_pr, "VX_PLE_RAM_GB")) {
+        eff_ple_ram_gb = *parsed;
+        eff_ple_ram_explicit = true;
+      }
+    }
+  }
+  std::string eff_pin_heads = cfg.ple_pin_heads;
+  bool eff_pin_heads_explicit = cfg.ple_pin_heads_explicit;
+  if (!eff_pin_heads_explicit) {
+    if (const char* env_ph = std::getenv("VX_PLE_PIN_HEADS"); env_ph && *env_ph) {
+      eff_pin_heads = env_ph;
+      eff_pin_heads_explicit = true;
+    }
+  }
+  uint64_t explicit_pin_bytes = 0;
+  if (eff_pin_heads_explicit && budget.ledger.ple_table > 0) {
+    const int n_ple_heads = (mb.hp.ple_ngram >= 2 && mb.hp.ple_heads_per_ngram > 0)
+                                ? (mb.hp.ple_ngram - 1) * mb.hp.ple_heads_per_ngram
+                                : -1;
+    const auto spec = tier::parse_ple_pin_heads(eff_pin_heads, n_ple_heads, "--ple-pin-heads");
+    if (spec.policy == tier::PlePinPolicy::Explicit) {
+      const auto* tp = mf.tensor("per_layer_token_embd");
+      const auto* vsz = mf.kv(mb.hp.arch + ".ple.head_vocab_sizes");
+      if (tp && tp->shape.size() >= 2 && vsz && !vsz->ints.empty()) {
+        if (const auto pb = ggml_tensor_bytes(tp->type, tp->shape.at(0)); pb && *pb > 0) {
+          for (int h : spec.explicit_heads) {
+            if (h >= 0 && static_cast<size_t>(h) < vsz->ints.size()) {
+              explicit_pin_bytes += static_cast<uint64_t>(std::max<int64_t>(0, vsz->ints[static_cast<size_t>(h)])) *
+                                    static_cast<uint64_t>(*pb);
+            }
+          }
+        }
+      } else if (n_ple_heads > 0) {
+        explicit_pin_bytes = (budget.ledger.ple_table * static_cast<uint64_t>(spec.explicit_heads.size())) /
+                             static_cast<uint64_t>(n_ple_heads);
+      }
+      explicit_pin_bytes = std::min(budget.ledger.ple_table, explicit_pin_bytes);
+    }
+  }
+  const bool explicit_mapped = (cfg.ple_direct_mode == 0) || !eff_ple_direct;
+  budget.ple_row_cache = !explicit_mapped &&
+                         (eff_ple_direct || (eff_ple_ram_explicit && eff_ple_ram_gb >= 0.0 &&
+                                             static_cast<uint64_t>(eff_ple_ram_gb * 1e9) < budget.ledger.ple_table));
+  if (budget.ple_row_cache) {
+    uint64_t ple_ram_need = 0;
+    if (eff_ple_ram_explicit && eff_ple_ram_gb >= 0.0) {
+      ple_ram_need = static_cast<uint64_t>(eff_ple_ram_gb * 1e9);
+    } else if (explicit_pin_bytes > 0) {
+      ple_ram_need = explicit_pin_bytes + static_cast<uint64_t>(std::max(0.0, cfg.ple_cache_gb) * 1e9);
+    } else {
+      ple_ram_need = static_cast<uint64_t>(std::max(0.0, cfg.ple_cache_gb) * 1e9);
+    }
+    budget.ple_ram = std::min(budget.ledger.ple_table, ple_ram_need);
+  } else {
+    budget.ple_ram = 0;
+  }
   in.kv_ram_policy = (cfg.kv_ram_policy != KvRamPolicy::Unset) ? cfg.kv_ram_policy : plan::resolve_cli_kv_ram(options);
   in.kv_ram_gb = cfg.kv_ram_gb;
-  if (in.kv_ram_gb < 0.0 && in.kv_ram_policy != KvRamPolicy::ForceOff) {
+  in.kv_ram_gb_explicit = cfg.kv_ram_gb_explicit;
+  if (!in.kv_ram_gb_explicit && in.kv_ram_gb < 0.0 && in.kv_ram_policy != KvRamPolicy::ForceOff) {
     if (const char* ekg = std::getenv("VX_KV_RAM_GB"); ekg && *ekg) {
       if (auto parsed = tier::parse_optional_gb_or_auto(ekg, "VX_KV_RAM_GB")) in.kv_ram_gb = *parsed;
     }

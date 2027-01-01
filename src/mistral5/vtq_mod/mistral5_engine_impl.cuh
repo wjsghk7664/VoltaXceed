@@ -61,6 +61,7 @@
 #include "quant/dequant.h"
 #include "quant/vtq.h"
 #include "spec/dflash2_bridge.h"
+#include "tier/ple_budget.h"
 
 namespace vx::mistral5::vtq_mod {
 namespace detail {
@@ -725,6 +726,8 @@ struct MtpWeights {
 
 inline KvRamPolicy resolve_m5_kv_ram_policy(const Mistral5Config& cfg) noexcept {
   if (cfg.kv_ram_policy != KvRamPolicy::Unset) return cfg.kv_ram_policy;
+  if (cfg.kv_ram_gb == 0.0) return KvRamPolicy::ForceOff;
+  if (cfg.kv_ram_gb > 0.0) return KvRamPolicy::ForceOn;
   if (cfg.kv_ram) return KvRamPolicy::ForceOn;
   return KvRamPolicy::Auto;
 }

@@ -2527,7 +2527,7 @@ struct Engine::Impl {
     if (cfg.shared_ple_reader || ple_layer < 0 || !ple_tensor || ple_tensor->nbytes == 0) return 0ULL;
     double eff_gb = cfg.ple_ram_gb;
     bool is_explicit = cfg.ple_ram_explicit;
-    if (!is_explicit) {
+    if (!is_explicit && !cfg.ple_ram_auto_explicit) {
       if (const char* env_pr = std::getenv("VX_PLE_RAM_GB"); env_pr && *env_pr) {
         if (auto parsed = tier::parse_optional_gb_or_auto(env_pr, "VX_PLE_RAM_GB")) {
           eff_gb = *parsed;
@@ -2580,18 +2580,20 @@ struct Engine::Impl {
       std::fprintf(stderr, "gpu: %s\n", ple_note.c_str());
       return;
     }
-    if (const char* env_ple = std::getenv("VX_PLE_DIRECT"); env_ple && *env_ple) {
-      if (env_ple[0] == '0') {
-        cfg.ple_direct = false;
-        cfg.ple_direct_mode = 0;
-      } else if (env_ple[0] == '1') {
-        cfg.ple_direct = true;
-        cfg.ple_direct_mode = 1;
+    if (cfg.ple_direct_mode < 0) {
+      if (const char* env_ple = std::getenv("VX_PLE_DIRECT"); env_ple && *env_ple) {
+        if (env_ple[0] == '0') {
+          cfg.ple_direct = false;
+          cfg.ple_direct_mode = 0;
+        } else if (env_ple[0] == '1') {
+          cfg.ple_direct = true;
+          cfg.ple_direct_mode = 1;
+        }
       }
     }
     double eff_ple_ram_gb = cfg.ple_ram_gb;
     bool eff_ple_ram_explicit = cfg.ple_ram_explicit;
-    if (!eff_ple_ram_explicit) {
+    if (!eff_ple_ram_explicit && !cfg.ple_ram_auto_explicit) {
       if (const char* env_pr = std::getenv("VX_PLE_RAM_GB"); env_pr && *env_pr) {
         if (auto parsed = tier::parse_optional_gb_or_auto(env_pr, "VX_PLE_RAM_GB")) {
           eff_ple_ram_gb = *parsed;
@@ -2918,7 +2920,7 @@ struct Engine::Impl {
     bool kv_ram_env_on = (kv_ram_pol != KvRamPolicy::ForceOff);
     bool kv_ram_force_on = (kv_ram_pol == KvRamPolicy::ForceOn);
     double eff_kv_ram_gb = cfg.kv_ram_gb;
-    if (eff_kv_ram_gb < 0.0 && kv_ram_env_on) {
+    if (!cfg.kv_ram_gb_explicit && eff_kv_ram_gb < 0.0 && kv_ram_env_on) {
       if (const char* ekg = std::getenv("VX_KV_RAM_GB"); ekg && *ekg) {
         if (auto parsed = tier::parse_optional_gb_or_auto(ekg, "VX_KV_RAM_GB")) eff_kv_ram_gb = *parsed;
       }
@@ -3009,12 +3011,10 @@ struct Engine::Impl {
       // when serve/backend pinned long-ctx overflow (cfg.kv_ram_overflow), or when auto-sizing capped VRAM < D.max_pages.
       // Never override an explicit caller cap (cfg.kv_pool_pages / VX_KV_POOL_PAGES / VX_KV_BUDGET_MB) unless opted in.
       const bool auto_ram_allowed = (env_pool_pages <= 0 && env_budget_b == 0) || cfg.kv_ram_overflow || kv_ram_force_on;
-      if (cfg.kv_ram_overflow && !planned_ram_pages && explicit_vram_pool_cap && usable_pages < D.max_pages) {
-        const int64_t target_tot =
-            (R == 1) ? D.max_pages
-                     : std::min<int64_t>(full_static, D.max_pages + static_cast<int64_t>(R - 1) * 64);
-        overflow_required_ram = std::max<int64_t>(0, target_tot - usable_pages);
-      }
+      const KvRamOverflowPlan ov_plan = plan_kv_ram_overflow(
+          R, D.max_pages, usable_pages, auto_ram_allowed, kv_ram_force_on,
+          cfg.kv_ram_overflow, planned_ram_pages, explicit_vram_pool_cap);
+      overflow_required_ram = ov_plan.required_ram_pages;
       if (kv_ram_env_on && kv_only_page_bytes > 0) {
         int64_t want_ram = 0;
         if (env_ram_pages > 0) {
@@ -3025,11 +3025,8 @@ struct Engine::Impl {
           }
         } else if (vram_cap_required_total > usable_pages) {
           want_ram = vram_cap_required_total - usable_pages;
-        } else if (auto_ram_allowed && usable_pages < D.max_pages) {
-          const int64_t target_tot =
-              (R == 1) ? D.max_pages
-                       : std::min<int64_t>(full_static, D.max_pages + static_cast<int64_t>(R - 1) * 64);
-          want_ram = std::max<int64_t>(0, target_tot - usable_pages);
+        } else if (ov_plan.want_ram_pages > 0) {
+          want_ram = ov_plan.want_ram_pages;
         }
         if (want_ram > 0) {
           int can_map = 0;
@@ -3189,6 +3186,7 @@ struct Engine::Impl {
                            (std::string_view(env_gf16) == "0" || std::string_view(env_gf16) == "off" ||
                             std::string_view(env_gf16) == "false");
       if (default_non_repro && opt_gdn_fp16 && !env_off && n_gdn > 0 && D.kd == 128 && D.vd == 128 &&
+          D.v_heads > 0 && D.v_heads <= 64 && cfg.max_rows <= 16 && vx::kern::gdn_fuse_norm_mode() > 0 &&
           !cfg.track_opts.count("s2")) {
         P.gdn_state_f16 = dalloc<__half>(static_cast<size_t>(R) * n_gdn * D.v_heads * D.kd * D.vd, &pool_bytes);
       }
@@ -5157,6 +5155,7 @@ struct Engine::Impl {
       return !(e && e[0] == '0');
     }();
     if (hc_q4k_up_mix && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance &&
+        h.up.lora_slot < 0 &&
         h.up.type == T_Q4_K && h.up.ncols == 256 && h.up.nrows == D.HCH && D.HC == 4 &&
         h.up.row_bytes == 144 && (reinterpret_cast<uintptr_t>(h.up.d) & 15u) == 0u) {
       dense::p15::launch_hc_up_mix_q4k(d_hdr, R, h.up.d, t320, h.down.nrows, normed, D.H, mixed, st);
@@ -5644,6 +5643,7 @@ struct Engine::Impl {
     }();
     const int max_comb_r = (fuse_comb_mode >= 3) ? 16 : 4;
     if (fuse_comb_mode > 0 && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance &&
+        w.down_sh.lora_slot < 0 &&
         D.HC == dense::kEpHC && D.n_used <= dense::kEpMaxUsed && R >= 1 && R <= max_comb_r &&
         w.down_sh.nrows == D.H && w.down_sh.ncols == fs) {
       GemvArgs ac{};

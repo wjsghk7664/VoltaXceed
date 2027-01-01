@@ -999,7 +999,7 @@ struct BufferedReader {
   }
 
   bool read_exact(size_t n, std::vector<uint8_t>& out, size_t max_total, std::string& err, bool& timed_out) {
-    if (out.size() + n > max_total) {
+    if (n > max_total || out.size() > max_total - n) {
       err = std::format("remote image exceeds max size ({} bytes)", max_total);
       return false;
     }
@@ -1381,8 +1381,11 @@ bool fetch_remote_image_ssrf_safe(std::string_view url,
           chunk_sz = (chunk_sz << 4) | d;
         }
         if (chunk_sz == 0) break;
+        if (chunk_sz > max_bytes || out_bytes.size() > max_bytes - chunk_sz) {
+          return fail_with(400, std::format("remote image exceeds max size ({} bytes)", max_bytes));
+        }
         if (!reader.read_exact(chunk_sz, out_bytes, max_bytes, err, io_to)) {
-          const int code = (out_bytes.size() + chunk_sz > max_bytes) ? 400 : (io_to ? 504 : 502);
+          const int code = (chunk_sz > max_bytes || out_bytes.size() > max_bytes - chunk_sz) ? 400 : (io_to ? 504 : 502);
           return fail_with(code, err);
         }
         std::string crlf;
@@ -1399,7 +1402,7 @@ bool fetch_remote_image_ssrf_safe(std::string_view url,
       for (;;) {
         const size_t avail = reader.buf.size() - reader.pos;
         if (avail > 0) {
-          if (out_bytes.size() + avail > max_bytes) {
+          if (avail > max_bytes || out_bytes.size() > max_bytes - avail) {
             return fail_with(400, std::format("remote image exceeds max size ({} bytes)", max_bytes));
           }
           out_bytes.insert(out_bytes.end(), reader.buf.data() + reader.pos, reader.buf.data() + reader.buf.size());

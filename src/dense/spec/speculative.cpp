@@ -530,15 +530,16 @@ void verify_specinfer_tree_sample_gpu_impl(engine::HybridDenseEngine& target,
     q.tok[c - 1] = tree.tokens[static_cast<size_t>(c)];
   }
 
+  std::array<std::shared_ptr<const std::vector<uint64_t>>, engine::kMaxSpecWindow> mask_owners{};
   std::array<const uint64_t*, engine::kMaxSpecWindow> mask_ptrs{};
   int mask_words = 0;
   const bool use_mask = (grammar != nullptr && node_states != nullptr &&
                          static_cast<int>(node_states->size()) >= M);
   if (use_mask) {
     for (int m = 0; m < M; ++m) {
-      const auto& bits = grammar->allowed_bitset((*node_states)[static_cast<size_t>(m)]);
-      mask_ptrs[static_cast<size_t>(m)] = bits.data();
-      mask_words = static_cast<int>(bits.size());
+      mask_owners[static_cast<size_t>(m)] = grammar->allowed_bitset_shared((*node_states)[static_cast<size_t>(m)]);
+      mask_ptrs[static_cast<size_t>(m)] = mask_owners[static_cast<size_t>(m)]->data();
+      mask_words = static_cast<int>(mask_owners[static_cast<size_t>(m)]->size());
     }
   }
 
@@ -2246,12 +2247,13 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
                                    pf_mm_spans,
                                    /*keep_device_logits=*/use_gpu_spec_sample);
   if (use_gpu_spec_sample) {
+    std::shared_ptr<const std::vector<uint64_t>> gmask_owner;
     const uint64_t* gmask_ptr = nullptr;
     int gmask_words = 0;
     if (has_grammar) {
-      const auto& bits = cfg.grammar->allowed_bitset(g_state);
-      gmask_ptr = bits.data();
-      gmask_words = static_cast<int>(bits.size());
+      gmask_owner = cfg.grammar->allowed_bitset_shared(g_state);
+      gmask_ptr = gmask_owner->data();
+      gmask_words = static_cast<int>(gmask_owner->size());
     }
     engine::GpuLogitQuery q_empty{};
     engine::GpuRowProbStats st0{};
@@ -2578,9 +2580,9 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
           } else {
             JsonGrammarState d_gstate = g_state;
             for (int step = 0; step < K; ++step) {
-              const auto& bits = cfg.grammar->allowed_bitset(d_gstate);
-              const uint64_t* mptr = bits.data();
-              const int mwords = static_cast<int>(bits.size());
+              const auto bits = cfg.grammar->allowed_bitset_shared(d_gstate);
+              const uint64_t* mptr = bits->data();
+              const int mwords = static_cast<int>(bits->size());
               const double u_step = u01_df(rng);
               int32_t d_out = 0;
               dflash_drafter->sample_draft_rows_gpu(
@@ -2609,9 +2611,9 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
                                     ? cfg.grammar->can_end(d_gstate)
                                     : cfg.grammar->is_token_allowed(d_gstate, d_out);
             if (!unc_ok) {
-              const auto& bits = cfg.grammar->allowed_bitset(d_gstate);
-              const uint64_t* mptr = bits.data();
-              const int mwords = static_cast<int>(bits.size());
+              const auto bits = cfg.grammar->allowed_bitset_shared(d_gstate);
+              const uint64_t* mptr = bits->data();
+              const int mwords = static_cast<int>(bits->size());
               const double u0 = 0.0;
               float rmax = -1e38f;
               double rZ = 0.0;
@@ -2773,12 +2775,13 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
                                       need_host_logits ? target_logits.data() : nullptr,
                                       /*keep_device_logits=*/(use_gpu_spec_sample || use_gpu_grammar_greedy));
       if (use_gpu_spec_sample) {
+        std::shared_ptr<const std::vector<uint64_t>> gmask_owner;
         const uint64_t* gmask_ptr = nullptr;
         int gmask_words = 0;
         if (has_grammar) {
-          const auto& bits = cfg.grammar->allowed_bitset(g_state);
-          gmask_ptr = bits.data();
-          gmask_words = static_cast<int>(bits.size());
+          gmask_owner = cfg.grammar->allowed_bitset_shared(g_state);
+          gmask_ptr = gmask_owner->data();
+          gmask_words = static_cast<int>(gmask_owner->size());
         }
         engine::GpuLogitQuery q_empty{};
         engine::GpuRowProbStats st1{};

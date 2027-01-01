@@ -191,7 +191,7 @@ void Mistral5Engine::Impl::run_mqa_dsa(int R, int max_kv_len, bool is_prefill_si
                                  Rk.d_slot_ids + r0, Rk.d_pos_ids + r0, rb,
                                  idx_H, idx_D, idx_topk, kv_is_f32(),
                                  Rk.d_idx_scores, Rk.d_idx_topk + static_cast<size_t>(r0) * idx_topk, Rk.stream,
-                                 det, is_prefill_single, max_kv_len);
+                                 det, is_prefill_single, max_kv_len, cfg.max_context);
         r0 += rb;
       }
       sparse_ptr = Rk.d_idx_topk;

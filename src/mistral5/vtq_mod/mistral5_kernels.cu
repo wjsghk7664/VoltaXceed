@@ -6362,13 +6362,12 @@ __global__ void __launch_bounds__(256) m5_dsa_score_prefill_hmma_kernel(
     const float* __restrict__ q_idx, const float* __restrict__ w_idx,
     M5KvPoolView kv_view,
     const int32_t* __restrict__ slot_ids, const int32_t* __restrict__ pos_ids,
-    int R, int topk, int k_splits,
+    int R, int topk, int k_splits, int scores_stride,
     float* __restrict__ scores_scratch) {
   static_assert((IDX_H == 4 && Q_TILE == 16) || (IDX_H == 8 && Q_TILE == 8),
                 "Supported instantiations: <4,16> and <8,8>");
   constexpr int kHeadShift = (IDX_H == 4) ? 2 : 3;
   constexpr int kHeadMask = IDX_H - 1;
-  const int max_ctx = kv_view.max_ctx;
   __shared__ alignas(16) __half q_h[IDX_H * Q_TILE][128];                            // 16 KB for BOTH <4,16> & <8,8>!
   __shared__ alignas(16) __half k_h[32][128];                                        //  8 KB: [kt][128]
   __shared__ volatile float score_sm[(Q_TILE == 8) ? 8 : 1][(Q_TILE == 8) ? 32 : 1]; //  1 KB for <8,8>, 4 B for <4,16>
@@ -6482,7 +6481,7 @@ __global__ void __launch_bounds__(256) m5_dsa_score_prefill_hmma_kernel(
           if (r_loc < nr && c_loc < klen) {
             const int pos_r = pos_sm[r_loc];
             if (pos_r + 1 > topk && s_glob <= pos_r) {
-              uint32_t* keys_r = reinterpret_cast<uint32_t*>(scores_scratch + static_cast<int64_t>(r0 + r_loc) * max_ctx);
+              uint32_t* keys_r = reinterpret_cast<uint32_t*>(scores_scratch + static_cast<int64_t>(r0 + r_loc) * scores_stride);
               keys_r[s_glob] = float_to_ordered_u32(tot[i]);
             }
           }
@@ -6526,7 +6525,7 @@ __global__ void __launch_bounds__(256) m5_dsa_score_prefill_hmma_kernel(
             const int pos_r = pos_sm[r_loc];
             if (pos_r + 1 > topk && s_glob <= pos_r) {
               const float full_sc = tot[i] + score_sm[r_loc][c_loc];
-              uint32_t* keys_r = reinterpret_cast<uint32_t*>(scores_scratch + static_cast<int64_t>(r0 + r_loc) * max_ctx);
+              uint32_t* keys_r = reinterpret_cast<uint32_t*>(scores_scratch + static_cast<int64_t>(r0 + r_loc) * scores_stride);
               keys_r[s_glob] = float_to_ordered_u32(full_sc);
             }
           }
@@ -6548,13 +6547,12 @@ __global__ void __launch_bounds__(256, 2) m5_dsa_score_prefill_trans_kernel(
     const float* __restrict__ q_idx, const float* __restrict__ w_idx,
     M5KvPoolView kv_view,
     const int32_t* __restrict__ slot_ids, const int32_t* __restrict__ pos_ids,
-    int R, int topk, int k_splits,
+    int R, int topk, int k_splits, int scores_stride,
     float* __restrict__ scores_scratch) {
   static_assert((IDX_H == 4 || IDX_H == 8) && (Q_PAIRS == 16), "Supported: <4,16> (Q=32) and <8,16> (Q=16)");
   constexpr int Q_TILE = (IDX_H == 4) ? (Q_PAIRS * 2) : Q_PAIRS;
   constexpr int kHeadShift = (IDX_H == 4) ? 2 : 3;
   constexpr int kHeadMask = IDX_H - 1;
-  const int max_ctx = kv_view.max_ctx;
   __shared__ alignas(16) uint2 q_sm[Q_PAIRS][32][8];   // 32,768 B: [qp][k4][rc] (4-way broadcast, 0 bank conflicts!)
   __shared__ alignas(16) uint2 k_sm[32][33];           //  8,448 B: [k_loc][k4] (stride 33 -> 0 bank conflicts!)
   __shared__ volatile float w_sm[Q_TILE][IDX_H];       //    512 B
@@ -6659,8 +6657,8 @@ __global__ void __launch_bounds__(256, 2) m5_dsa_score_prefill_trans_kernel(
       w1_reg[i] = (r_q1 < nr) ? w_sm[r_q1][ih_off + i] : 0.0f;
     }
   }
-  uint32_t* keys_q0 = (r_q0 < nr) ? reinterpret_cast<uint32_t*>(scores_scratch + static_cast<int64_t>(r0 + r_q0) * max_ctx) : nullptr;
-  uint32_t* keys_q1 = (r_q1 < nr) ? reinterpret_cast<uint32_t*>(scores_scratch + static_cast<int64_t>(r0 + r_q1) * max_ctx) : nullptr;
+  uint32_t* keys_q0 = (r_q0 < nr) ? reinterpret_cast<uint32_t*>(scores_scratch + static_cast<int64_t>(r0 + r_q0) * scores_stride) : nullptr;
+  uint32_t* keys_q1 = (r_q1 < nr) ? reinterpret_cast<uint32_t*>(scores_scratch + static_cast<int64_t>(r0 + r_q1) * scores_stride) : nullptr;
 
   for (int kt = kt_beg; kt < kt_end; ++kt) {
     const int s0 = kt << 5;
@@ -7020,7 +7018,7 @@ __global__ void __launch_bounds__(256) m5_dsa_score_split_kernel(
     const float* __restrict__ q_idx, const float* __restrict__ w_idx,
     M5KvPoolView kv_view,
     const int32_t* __restrict__ slot_ids, const int32_t* __restrict__ pos_ids,
-    int R, int idx_H, int idx_D, int topk, int n_splits,
+    int R, int idx_H, int idx_D, int topk, int n_splits, int scores_stride,
     bool kv_is_f32, float* __restrict__ scores_scratch) {
   const int r = static_cast<int>(blockIdx.y);
   if (r >= R) return;
@@ -7043,7 +7041,7 @@ __global__ void __launch_bounds__(256) m5_dsa_score_split_kernel(
   const float4 q3 = make_float4(qr[384], qr[385], qr[386], qr[387]);
   const float* wr = w_idx + static_cast<int64_t>(r) * kH;
   const float w0 = wr[0] * w_scale, w1 = wr[1] * w_scale, w2 = wr[2] * w_scale, w3 = wr[3] * w_scale;
-  uint32_t* keys = reinterpret_cast<uint32_t*>(scores_scratch + static_cast<int64_t>(r) * kv_view.max_ctx);
+  uint32_t* keys = reinterpret_cast<uint32_t*>(scores_scratch + static_cast<int64_t>(r) * scores_stride);
   const int slot = slot_ids[r];
   for (int s = s0 + warp; s < s1; s += 8) {
     float k0, k1, k2, k3;
@@ -7077,7 +7075,7 @@ __global__ void __launch_bounds__(256) m5_dsa_topk_kernel(
     const float* __restrict__ q_idx, const float* __restrict__ w_idx,
     M5KvPoolView kv_view,
     const int32_t* __restrict__ slot_ids, const int32_t* __restrict__ pos_ids,
-    int R, int idx_H, int idx_D, int topk,
+    int R, int idx_H, int idx_D, int topk, int scores_stride,
     bool kv_is_f32, float* __restrict__ scores_scratch, int32_t* __restrict__ idx_out) {
   __shared__ uint32_t hist[2048];
   __shared__ alignas(16) float q_sm[8][128];
@@ -7108,7 +7106,7 @@ __global__ void __launch_bounds__(256) m5_dsa_topk_kernel(
   __syncthreads();
 
   // Compute ordered-uint32 score[s] directly into scores_scratch (eliminates 4x float_to_ordered_u32!).
-  uint32_t* keys = reinterpret_cast<uint32_t*>(scores_scratch + static_cast<int64_t>(r) * kv_view.max_ctx);
+  uint32_t* keys = reinterpret_cast<uint32_t*>(scores_scratch + static_cast<int64_t>(r) * scores_stride);
 
   if (idx_H == 4) {
     const float4 q0 = *reinterpret_cast<const float4*>(q_sm[0] + lane * 4);
@@ -14320,13 +14318,14 @@ void launch_m5_dsa_topk(const float* q_idx, const float* w_idx, const M5KvPoolVi
                         const int32_t* slot_ids, const int32_t* pos_ids,
                         int R, int idx_H, int idx_D, int topk, bool idx_is_f32,
                         float* scores_scratch, int32_t* idx_out, cudaStream_t s,
-                        bool det_mode, bool single_slot_prefill, int max_kv_len) {
+                        bool det_mode, bool single_slot_prefill, int max_kv_len,
+                        int scores_stride) {
   if (idx_H < 1 || idx_H > 8 || idx_D != 128) {
     fail("mistral5: unsupported DSA indexer shape idx_H={} idx_D={} (supported: idx_H in [1..8], idx_D == 128)",
          idx_H, idx_D);
   }
   if (R <= 0) return;
-  const int max_ctx = kv_view.max_ctx;
+  const int eff_scores_stride = (scores_stride > 0) ? scores_stride : kv_view.max_ctx;
   static const bool kDsaHmmaEnabled = []() -> bool {
     const char* e = std::getenv("VX_M5_DSA_HMMA");
     return !(e && *e == '0' && e[1] == '\0');
@@ -14346,29 +14345,29 @@ void launch_m5_dsa_topk(const float* q_idx, const float* w_idx, const M5KvPoolVi
         else if (max_kv_len >= 4096) k_splits = std::clamp((240 + q_blks - 1) / q_blks, 2, std::max(2, max_kv_len / 512));
         const dim3 sgrid(static_cast<unsigned>(q_blks), static_cast<unsigned>(k_splits));
         m5_dsa_score_prefill_trans_kernel<4, 16><<<sgrid, 256, 0, s>>>(
-            q_idx, w_idx, kv_view, slot_ids, pos_ids, R, topk, k_splits, scores_scratch);
+            q_idx, w_idx, kv_view, slot_ids, pos_ids, R, topk, k_splits, eff_scores_stride, scores_scratch);
       } else {
         const int q_blks = (R + 15) >> 4;
         if (max_kv_len >= 12288) k_splits = std::clamp((240 + q_blks - 1) / q_blks, 4, 64);
         else if (max_kv_len >= 4096) k_splits = std::clamp((240 + q_blks - 1) / q_blks, 2, std::max(2, max_kv_len / 512));
         const dim3 sgrid(static_cast<unsigned>(q_blks), static_cast<unsigned>(k_splits));
         m5_dsa_score_prefill_trans_kernel<8, 16><<<sgrid, 256, 0, s>>>(
-            q_idx, w_idx, kv_view, slot_ids, pos_ids, R, topk, k_splits, scores_scratch);
+            q_idx, w_idx, kv_view, slot_ids, pos_ids, R, topk, k_splits, eff_scores_stride, scores_scratch);
       }
     } else if (idx_H == 4) {
       const int q_blks = (R + 15) >> 4;
       if (max_kv_len >= 12288) k_splits = std::clamp((240 + q_blks - 1) / q_blks, 4, 64);
       const dim3 sgrid(static_cast<unsigned>(q_blks), static_cast<unsigned>(k_splits));
       m5_dsa_score_prefill_hmma_kernel<4, 16><<<sgrid, 256, 0, s>>>(
-          q_idx, w_idx, kv_view, slot_ids, pos_ids, R, topk, k_splits, scores_scratch);
+          q_idx, w_idx, kv_view, slot_ids, pos_ids, R, topk, k_splits, eff_scores_stride, scores_scratch);
     } else {
       const int q_blks = (R + 7) >> 3;
       if (max_kv_len >= 12288) k_splits = std::clamp((240 + q_blks - 1) / q_blks, 4, 64);
       const dim3 sgrid(static_cast<unsigned>(q_blks), static_cast<unsigned>(k_splits));
       m5_dsa_score_prefill_hmma_kernel<8, 8><<<sgrid, 256, 0, s>>>(
-          q_idx, w_idx, kv_view, slot_ids, pos_ids, R, topk, k_splits, scores_scratch);
+          q_idx, w_idx, kv_view, slot_ids, pos_ids, R, topk, k_splits, eff_scores_stride, scores_scratch);
     }
-    m5_dsa_radix_select_kernel<<<R, 256, 0, s>>>(pos_ids, R, max_ctx, topk, scores_scratch, idx_out);
+    m5_dsa_radix_select_kernel<<<R, 256, 0, s>>>(pos_ids, R, eff_scores_stride, topk, scores_scratch, idx_out);
     return;
   }
   // Spread long contexts over many blocks (VX_M5_DSA_SPLIT=0 restores the single-block scan)
@@ -14376,18 +14375,18 @@ void launch_m5_dsa_topk(const float* q_idx, const float* w_idx, const M5KvPoolVi
     const char* e = std::getenv("VX_M5_DSA_SPLIT");
     return !(e && *e == '0' && e[1] == '\0');
   }();
-  if (kDsaSplitEnabled && idx_H == 4 && idx_D == 128 && max_ctx > 8192) {
-    const int n_splits = std::clamp(max_ctx / 2048, 4, 64);
+  if (kDsaSplitEnabled && idx_H == 4 && idx_D == 128 && eff_scores_stride > 8192) {
+    const int n_splits = std::clamp(eff_scores_stride / 2048, 4, 64);
     const dim3 grid(static_cast<unsigned>(n_splits), static_cast<unsigned>(R));
     m5_dsa_score_split_kernel<<<grid, 256, 0, s>>>(
-        q_idx, w_idx, kv_view, slot_ids, pos_ids, R, idx_H, idx_D, topk, n_splits,
+        q_idx, w_idx, kv_view, slot_ids, pos_ids, R, idx_H, idx_D, topk, n_splits, eff_scores_stride,
         idx_is_f32, scores_scratch);
-    m5_dsa_radix_select_kernel<<<R, 256, 0, s>>>(pos_ids, R, max_ctx, topk, scores_scratch, idx_out);
+    m5_dsa_radix_select_kernel<<<R, 256, 0, s>>>(pos_ids, R, eff_scores_stride, topk, scores_scratch, idx_out);
     return;
   }
   m5_dsa_topk_kernel<<<R, 256, 0, s>>>(
       q_idx, w_idx, kv_view, slot_ids, pos_ids, R,
-      idx_H, idx_D, topk, idx_is_f32, scores_scratch, idx_out);
+      idx_H, idx_D, topk, eff_scores_stride, idx_is_f32, scores_scratch, idx_out);
 }
 
 void launch_m5_mqa_decode(const float* q_in, const M5KvPoolView& kv_view,

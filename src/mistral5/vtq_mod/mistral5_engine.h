@@ -39,6 +39,8 @@ struct Mistral5Config {
   KvMode kv_mode = KvMode::F16;     // F16 (default), F32 (exact), Int8, or K16V8
   bool kv_ram = false;              // legacy bool alias for KvRamPolicy::ForceOn (--kv-ram)
   KvRamPolicy kv_ram_policy = KvRamPolicy::Unset;  // --kv-ram[=auto|0|1] / VX_KV_RAM
+  double kv_ram_gb = -1.0;          // < 0: auto host RAM KV budget; 0: disable RAM KV; > 0: cap total host RAM KV in GB
+  bool kv_ram_gb_explicit = false;  // true when user explicitly passed --kv-ram-gb
   int64_t kv_vram_mb = 0;           // >0: explicit VRAM KV budget in MiB (VX_KV_BUDGET_MB)
   int32_t kv_pool_pages = 0;        // explicit VRAM KV page count (VX_KV_POOL_PAGES; honored when kv_pool_pages_set)
   int32_t kv_ram_pages = 0;         // explicit RAM KV page count (VX_KV_RAM_PAGES; honored when kv_ram_pages_set)

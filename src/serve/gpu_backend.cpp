@@ -349,15 +349,14 @@ class GpuBackend final : public Backend {
       c.ple_cache_explicit = eff_opts.count("ple-cache-gb") > 0;
     }
     if (eff_opts.count("ple-ram-gb")) {
-      const std::string pr_raw = get(eff_opts, "ple-ram-gb", "auto");
-      if (pr_raw == "auto" || pr_raw == "AUTO") {
+      if (auto parsed = tier::parse_optional_gb_or_auto(get(eff_opts, "ple-ram-gb", "auto"), "--ple-ram-gb")) {
+        c.ple_ram_gb = *parsed;
+        c.ple_ram_explicit = true;
+        c.ple_ram_auto_explicit = false;
+      } else {
         c.ple_ram_gb = -1.0;
         c.ple_ram_explicit = false;
-      } else {
-        c.ple_ram_gb = parse_strict_double(pr_raw, "--ple-ram-gb");
-        if (c.ple_ram_gb < 0.0 || c.ple_ram_gb > 1e6)
-          fail("--ple-ram-gb {}: expected in [0, 1000000] or 'auto'", c.ple_ram_gb);
-        c.ple_ram_explicit = true;
+        c.ple_ram_auto_explicit = true;
       }
     }
     if (eff_opts.count("ple-pin-heads")) {
@@ -365,14 +364,16 @@ class GpuBackend final : public Backend {
       c.ple_pin_heads_explicit = true;
       (void)tier::parse_ple_pin_heads(c.ple_pin_heads, -1, "--ple-pin-heads");
     }
-    if (eff_opts.count("ple-map") && get(eff_opts, "ple-map", "0") != "0") {
+    const bool ple_map_on = eff_opts.count("ple-map") && get(eff_opts, "ple-map", "0") != "0";
+    const bool has_ple_direct = eff_opts.count("ple-direct") > 0;
+    const bool ple_direct_on = has_ple_direct && get(eff_opts, "ple-direct", "1") != "0";
+    if (ple_map_on && ple_direct_on) fail("conflicting --ple-map and --ple-direct=1");
+    if (ple_map_on) {
       c.ple_direct = false;
       c.ple_direct_mode = 0;
-    }
-    if (eff_opts.count("ple-direct")) {
-      const bool on = get(eff_opts, "ple-direct", "1") != "0";
-      c.ple_direct = on;
-      c.ple_direct_mode = on ? 1 : 0;
+    } else if (has_ple_direct) {
+      c.ple_direct = ple_direct_on;
+      c.ple_direct_mode = ple_direct_on ? 1 : 0;
     }
     if (eff_opts.count("ple-lock")) {
       c.ple_lock = get(eff_opts, "ple-lock", "1") != "0";
@@ -423,11 +424,9 @@ class GpuBackend final : public Backend {
     }
     c.kv_ram_policy = plan::resolve_cli_kv_ram(eff_opts);
     if (eff_opts.count("kv-ram-gb")) {
-      const std::string kr_raw = get(eff_opts, "kv-ram-gb", "auto");
-      if (kr_raw != "auto" && kr_raw != "AUTO") {
-        c.kv_ram_gb = parse_strict_double(kr_raw, "--kv-ram-gb");
-        if (c.kv_ram_gb < 0.0 || c.kv_ram_gb > 1e6)
-          fail("--kv-ram-gb {}: expected in [0, 1000000] or 'auto'", c.kv_ram_gb);
+      c.kv_ram_gb_explicit = true;
+      if (auto parsed = tier::parse_optional_gb_or_auto(get(eff_opts, "kv-ram-gb", "auto"), "--kv-ram-gb")) {
+        c.kv_ram_gb = *parsed;
         if (c.kv_ram_gb == 0.0) {
           if (eff_opts.count("kv-ram") && c.kv_ram_policy == KvRamPolicy::ForceOn)
             fail("conflicting --kv-ram=1 and --kv-ram-gb 0");
@@ -437,6 +436,8 @@ class GpuBackend final : public Backend {
             fail("conflicting --kv-ram=0 and --kv-ram-gb {}", c.kv_ram_gb);
           c.kv_ram_policy = KvRamPolicy::ForceOn;
         }
+      } else {
+        c.kv_ram_gb = -1.0;
       }
     }
     if (c.kv_ram_policy == KvRamPolicy::ForceOn) c.kv_ram_overflow = true;

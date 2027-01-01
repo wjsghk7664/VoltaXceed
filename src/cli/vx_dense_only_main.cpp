@@ -37,10 +37,11 @@ int cmd_arch_matrix_dense(int argc, char** argv) {
   struct ArchCol { int maj; int min; const char* id; const char* label; };
   static constexpr ArchCol kArchs[] = {
       {7, 0, "sm_70", "Volta (sm_70)"},
+      {7, 5, "sm_75", "Turing (sm_75)"},
       {8, 6, "sm_80_86", "Ampere (sm_80/86)"},
       {8, 9, "sm_89", "Ada (sm_89)"},
+      {9, 0, "sm_90a", "Hopper (sm_90a)"},
       {12, 0, "sm_120a", "Blackwell (sm_100a/120a/121a)"},
-      {9, 0, "sm_75_90a", "Turing/Hopper"},
   };
   if (!json_out.empty()) {
     vx::JsonWriter j;
@@ -74,16 +75,18 @@ int cmd_arch_matrix_dense(int argc, char** argv) {
   }
   std::printf("%s %s — model_scope=dense | active_arch_packs=%s\n\n",
               CX_BRAND_NAME, VX_VERSION_STR, vx::arch::active_packs_csv());
-  std::printf("%-28s %-18s %-18s %-18s %-20s %-18s\n",
-              "MODEL FAMILY", "Volta (sm_70)", "Ampere (sm_80/86)", "Ada (sm_89)",
-              "Blackwell (sm_120a+)", "Turing/Hopper");
+  std::printf("%-28s %-18s %-18s %-18s %-18s %-18s %-20s\n",
+              "MODEL FAMILY", "Volta (sm_70)", "Turing (sm_75)", "Ampere (sm_80/86)", "Ada (sm_89)",
+              "Hopper (sm_90a)", "Blackwell (sm_120a+)");
   const auto s0 = vx::arch::query_model_support(vx::arch::ModelFamily::Dense, 7, 0);
-  const auto s1 = vx::arch::query_model_support(vx::arch::ModelFamily::Dense, 8, 6);
-  const auto s2 = vx::arch::query_model_support(vx::arch::ModelFamily::Dense, 8, 9);
-  const auto s3 = vx::arch::query_model_support(vx::arch::ModelFamily::Dense, 12, 0);
+  const auto s1 = vx::arch::query_model_support(vx::arch::ModelFamily::Dense, 7, 5);
+  const auto s2 = vx::arch::query_model_support(vx::arch::ModelFamily::Dense, 8, 6);
+  const auto s3 = vx::arch::query_model_support(vx::arch::ModelFamily::Dense, 8, 9);
   const auto s4 = vx::arch::query_model_support(vx::arch::ModelFamily::Dense, 9, 0);
-  std::printf("%-28s %-18s %-18s %-18s %-20s %-18s\n",
-              "Universal Dense / VLM", s0.tier_slug, s1.tier_slug, s2.tier_slug, s3.tier_slug, s4.tier_slug);
+  const auto s5 = vx::arch::query_model_support(vx::arch::ModelFamily::Dense, 12, 0);
+  std::printf("%-28s %-18s %-18s %-18s %-18s %-18s %-20s\n",
+              "Universal Dense / VLM",
+              s0.tier_slug, s1.tier_slug, s2.tier_slug, s3.tier_slug, s4.tier_slug, s5.tier_slug);
   return 0;
 }
 

@@ -665,6 +665,7 @@ class Router {
       cur_strip_leading_nl_ = false;
       cur_param_saw_open_tc_ = false;
       g4_raw_body_.clear();
+      qwen_raw_body_.clear();
       return;
     }
     if (strict_tools_) {
@@ -699,6 +700,14 @@ class Router {
         emit(Part::Content, "<|tool_call>" + g4_raw_body_ + "<tool_call|>");
       } else if (hy4_dialect_) {
         emit(Part::Content, "<tool_call:opensource>" + g4_raw_body_ + "</tool_call:opensource>");
+      } else {
+        if (!qwen_raw_body_.empty()) {
+          emit(Part::Content, qwen_raw_body_);
+        } else {
+          emit(Part::Content, "<tool_call>{\"name\":" +
+                                  json(cur_tc_.name).dump(-1, ' ', false, json::error_handler_t::replace) +
+                                  ",\"arguments\":" + cur_tc_.args + "}</tool_call>");
+        }
       }
     } else {
       ++n_tools_;
@@ -714,6 +723,7 @@ class Router {
     cur_strip_leading_nl_ = false;
     cur_param_saw_open_tc_ = false;
     g4_raw_body_.clear();
+    qwen_raw_body_.clear();
   }
 
   void reset_tool_state() {
@@ -735,6 +745,7 @@ class Router {
     m_json_esc_ = false;
     m_raw_hdr_.clear();
     g4_raw_body_.clear();
+    qwen_raw_body_.clear();
   }
 
   void emit_non_string_value(std::string v) {
@@ -1311,6 +1322,7 @@ class Router {
     if (tool_phase_ == ToolPhase::Json) {
       ToolCall tc;
       if (parse_json_call(rb_, tc)) {
+        if (strict_tools_) qwen_raw_body_ = "<tool_call>" + rb_;
         start_tool_call(tc.name);
         emit_tool_arg_delta(tc.args);
         finish_tool_call();
@@ -1485,6 +1497,9 @@ class Router {
             emit(Part::Content, before);
             rb_.erase(0, p + open.size());
             reset_tool_state();
+            if (strict_tools_ && !mistral_dialect_ && !gemma4_dialect_ && !hy4_dialect_) {
+              qwen_raw_body_ = open;
+            }
             state_ = State::Tool;
             continue;
           }
@@ -1542,6 +1557,7 @@ class Router {
                   }
                   return;
                 }
+                if (strict_tools_) qwen_raw_body_.append(rb_, 0, fe + 1);
                 rb_.erase(0, fe + 1);
                 start_tool_call(name);
                 emit_tool_arg_delta("{");
@@ -1573,11 +1589,13 @@ class Router {
                                       cand_name.find_first_of("\n\r<>") != std::string::npos;
                 if (bad_name) {
                   if (p_fend != std::string::npos && (p_close == std::string::npos || p_fend < p_close)) {
+                    if (strict_tools_) qwen_raw_body_.append(rb_, 0, p_fend + 11);
                     rb_.erase(0, p_fend + 11);
                     tool_phase_ = ToolPhase::AfterFunc;
                     continue;
                   }
                   if (p_close != std::string::npos) {
+                    if (strict_tools_) qwen_raw_body_.append(rb_, 0, p_close + close_tc.size());
                     rb_.erase(0, p_close + close_tc.size());
                     emit_tool_arg_delta("}");
                     finish_tool_call();
@@ -1588,12 +1606,21 @@ class Router {
                   return;
                 }
                 cur_param_name_ = cand_name;
+                if (strict_tools_) qwen_raw_body_.append(rb_, 0, pe + 1);
                 rb_.erase(0, pe + 1);
                 cur_param_type_.clear();
-                if (cur_props_ && cur_props_->contains(cur_param_name_) &&
-                    (*cur_props_)[cur_param_name_].contains("type") &&
-                    (*cur_props_)[cur_param_name_]["type"].is_string()) {
-                  cur_param_type_ = (*cur_props_)[cur_param_name_]["type"].get<std::string>();
+                if (cur_props_ && cur_props_->contains(cur_param_name_)) {
+                  const json& prop = (*cur_props_)[cur_param_name_];
+                  if (prop.is_object()) {
+                    if (prop.contains("type") && prop["type"].is_string()) {
+                      cur_param_type_ = prop["type"].get<std::string>();
+                    } else if (prop.contains("const") && !prop["const"].is_string()) {
+                      cur_param_type_ = "json";
+                    } else if (prop.contains("enum") && prop["enum"].is_array() && !prop["enum"].empty() &&
+                               !prop["enum"][0].is_string()) {
+                      cur_param_type_ = "json";
+                    }
+                  }
                 }
                 std::string key_pfx = cur_param_idx_ > 0 ? "," : "";
                 key_pfx += json(cur_param_name_).dump(-1, ' ', false, json::error_handler_t::replace);
@@ -1612,11 +1639,13 @@ class Router {
                 continue;
               }
               if (p_fend != std::string::npos && (p_close == std::string::npos || p_fend < p_close)) {
+                if (strict_tools_) qwen_raw_body_.append(rb_, 0, p_fend + 11);
                 rb_.erase(0, p_fend + 11);
                 tool_phase_ = ToolPhase::AfterFunc;
                 continue;
               }
               if (p_close != std::string::npos) {
+                if (strict_tools_) qwen_raw_body_.append(rb_, 0, p_close + close_tc.size());
                 rb_.erase(0, p_close + close_tc.size());
                 emit_tool_arg_delta("}");
                 finish_tool_call();
@@ -1628,7 +1657,10 @@ class Router {
             }
             case ToolPhase::ParamStringStream: {
               if (cur_strip_leading_nl_ && !rb_.empty()) {
-                if (rb_[0] == '\n') rb_.erase(0, 1);
+                if (rb_[0] == '\n') {
+                  if (strict_tools_) qwen_raw_body_.push_back('\n');
+                  rb_.erase(0, 1);
+                }
                 cur_strip_leading_nl_ = false;
               }
               if (rb_.empty()) return;
@@ -1644,6 +1676,7 @@ class Router {
                 if (!chunk.empty() && chunk.back() == '\n') chunk.pop_back();
                 emit_tool_arg_delta(json_escape_inner(chunk));
                 emit_tool_arg_delta("\"");
+                if (strict_tools_) qwen_raw_body_.append(rb_, 0, m.consume_end);
                 rb_.erase(0, m.consume_end);
                 cur_param_saw_open_tc_ = false;
                 tool_phase_ = ToolPhase::ParamWait;
@@ -1654,6 +1687,7 @@ class Router {
                 if (!chunk.empty() && chunk.back() == '\n') chunk.pop_back();
                 emit_tool_arg_delta(json_escape_inner(chunk));
                 emit_tool_arg_delta("\"");
+                if (strict_tools_) qwen_raw_body_.append(rb_, 0, m.consume_end);
                 rb_.erase(0, m.consume_end);
                 emit_tool_arg_delta("}");
                 finish_tool_call();
@@ -1677,6 +1711,7 @@ class Router {
                   cur_param_saw_open_tc_ = true;
                 }
                 emit_tool_arg_delta(json_escape_inner(chunk));
+                if (strict_tools_) qwen_raw_body_.append(rb_, 0, safe);
                 rb_.erase(0, safe);
               }
               return;
@@ -1685,6 +1720,7 @@ class Router {
               const ParamCloseMatch m = scan_param_close(/*eof=*/false);
               if (m.kind == ParamCloseKind::ParamTag) {
                 std::string v = rb_.substr(0, m.value_end);
+                if (strict_tools_) qwen_raw_body_.append(rb_, 0, m.consume_end);
                 rb_.erase(0, m.consume_end);
                 emit_non_string_value(std::move(v));
                 cur_param_saw_open_tc_ = false;
@@ -1693,6 +1729,7 @@ class Router {
               }
               if (m.kind == ParamCloseKind::OuterClose) {
                 std::string v = rb_.substr(0, m.value_end);
+                if (strict_tools_) qwen_raw_body_.append(rb_, 0, m.consume_end);
                 rb_.erase(0, m.consume_end);
                 emit_non_string_value(std::move(v));
                 emit_tool_arg_delta("}");
@@ -1706,9 +1743,13 @@ class Router {
             case ToolPhase::AfterFunc: {
               size_t k = 0;
               while (k < rb_.size() && (rb_[k] == ' ' || rb_[k] == '\t' || rb_[k] == '\n' || rb_[k] == '\r')) ++k;
-              if (k > 0) rb_.erase(0, k);
+              if (k > 0) {
+                if (strict_tools_) qwen_raw_body_.append(rb_, 0, k);
+                rb_.erase(0, k);
+              }
               if (rb_.empty()) return;
               if (rb_.size() >= close_tc.size() && rb_.compare(0, close_tc.size(), close_tc) == 0) {
+                if (strict_tools_) qwen_raw_body_ += close_tc;
                 rb_.erase(0, close_tc.size());
                 emit_tool_arg_delta("}");
                 finish_tool_call();
@@ -1732,6 +1773,7 @@ class Router {
               rb_.erase(0, p_close + close_tc.size());
               ToolCall tc;
               if (parse_json_call(body, tc)) {
+                if (strict_tools_) qwen_raw_body_ = "<tool_call>" + body + close_tc;
                 start_tool_call(tc.name);
                 emit_tool_arg_delta(tc.args);
                 finish_tool_call();
@@ -2040,6 +2082,7 @@ class Router {
   bool m_json_esc_ = false;
   std::string m_raw_hdr_;
   std::string g4_raw_body_;
+  std::string qwen_raw_body_;
   std::string dsml_open_raw_;
   int n_tools_ = 0;
   bool stopped_ = false;
@@ -3795,7 +3838,11 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
         std::string val = "vxtext";
         if (ps && ps->is_object()) {
           const std::string type = ps->contains("type") && (*ps)["type"].is_string() ? (*ps)["type"].get<std::string>() : "";
-          if (ps->contains("enum") && (*ps)["enum"].is_array() && !(*ps)["enum"].empty()) {
+          if (ps->contains("const")) {
+            const json& cv = (*ps)["const"];
+            val = gbnf_literal(cv.is_string() ? cv.get<std::string>()
+                                              : cv.dump(-1, ' ', false, json::error_handler_t::replace));
+          } else if (ps->contains("enum") && (*ps)["enum"].is_array() && !(*ps)["enum"].empty()) {
             val.clear();
             for (const auto& e : (*ps)["enum"])
               val += (val.empty() ? "(" : " | ") + gbnf_literal(e.is_string() ? e.get<std::string>() : e.dump());

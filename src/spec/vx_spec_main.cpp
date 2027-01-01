@@ -15,6 +15,7 @@
 
 #include "cli/multicall.h"
 #include "core/error.h"
+#include "core/parse_util.h"
 #include "gguf/gguf.h"
 #include "kern/registry.h"
 #include "platform/platform.h"
@@ -115,6 +116,21 @@ void apply_spec_flag_token(const std::vector<std::string>& args, size_t& i,
     } else if (i + 1 < args.size()) {
       if (auto nd = norm_dsampler(args[i + 1])) {
         opt[key] = *nd;
+        ++i;
+      } else {
+        opt[key] = "1";
+      }
+    } else {
+      opt[key] = "1";
+    }
+  } else if (key == "kv-ram") {
+    if (eq != std::string::npos) {
+      const std::string val = rest.substr(eq + 1);
+      if (auto nt = vx::cli::norm_tri_auto01(val)) opt[key] = *nt;
+      else vx::fail("{}--kv-ram: invalid value '{}' (expected auto|1|0|true|false|on|off)", ctx_prefix, val);
+    } else if (i + 1 < args.size()) {
+      if (auto nt = vx::cli::norm_tri_auto01(args[i + 1])) {
+        opt[key] = *nt;
         ++i;
       } else {
         opt[key] = "1";

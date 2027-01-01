@@ -97,7 +97,9 @@ inline PfArchWsPolicy pf_arch_ws_policy(int cc_major, int cc_minor, bool hilo, b
 
   const char* env_fitq = std::getenv("VX_PF_FITQ_IMMA");
   const bool fitq_env_on = (!env_fitq || !*env_fitq) ? true : (std::atoi(env_fitq) != 0);
-  out.fitq_imma_ws = !hilo && fitq_env_on && fitq_model_ok;
+  const char* env_zs = std::getenv("VX_PF_MOE_ZEROSYNC");
+  const bool moe_zs_on = (!env_zs || !*env_zs) ? true : (std::atoi(env_zs) != 0);
+  out.fitq_imma_ws = !hilo && fitq_env_on && moe_zs_on && fitq_model_ok;
 
   const char* env_gdn = std::getenv("VX_PF_AMPERE_GDN");
   const bool gdn_env_on = (!env_gdn || !*env_gdn) ? true : (std::atoi(env_gdn) != 0);

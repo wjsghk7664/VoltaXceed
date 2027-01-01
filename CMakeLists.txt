@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(CUDAXceed VERSION 1.2.3 LANGUAGES CXX)
+project(CUDAXceed VERSION 1.2.4 LANGUAGES CXX)
 
 # Portable CUDA upstream base for Qwen3.8-Flash-Next (qwen4exp).
 # Architecture forks (VoltaXceed / TuringXceed / AmpereXceed / AdaXceed / HopperXceed / BlackwellXceed) set -DCX_ARCH_PACK=<pack>.

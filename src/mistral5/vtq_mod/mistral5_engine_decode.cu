@@ -1955,7 +1955,7 @@ void Mistral5Engine::Impl::run_trunk_chunk(RunMode mode, const std::vector<int32
       VX_CK(cudaMemcpyAsync(Rk.d_chain_lens, chain_lens.data(), static_cast<size_t>(n_chains) * sizeof(int32_t),
                             cudaMemcpyHostToDevice, Rk.stream));
     }
-    if (!pp_hybrid || r == 0) {
+    if ((pp_multi ? (Rk.stage == 0) : (!pp_hybrid || r == 0)) && Rk.d_emb != nullptr) {
       kern::launch_m5_init_streams(Rk.d_emb, Rk.d_streams, R, D, Rk.stream);
     }
   }
@@ -2223,7 +2223,8 @@ void Mistral5Engine::Impl::enqueue_mqa_dsa_rank(int r, int R, bool need_sparse, 
     launch_linear(Rk, m.idx_proj, Rk.d_x_mix, Rk.d_idx_w, R, D, idx_H, false, det);
     kern::launch_m5_dsa_topk(Rk.d_idx_q, Rk.d_idx_w, kv_view,
                              sids, pids, R, idx_H, idx_D, idx_topk, kv_is_f32(),
-                             Rk.d_idx_scores_graph, Rk.d_idx_topk_graph, Rk.stream);
+                             Rk.d_idx_scores_graph, Rk.d_idx_topk_graph, Rk.stream,
+                             false, false, 0, cfg.max_context);
     sparse_ptr = Rk.d_idx_topk_graph;
   }
 

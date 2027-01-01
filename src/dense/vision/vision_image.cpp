@@ -1159,9 +1159,21 @@ RgbImage decode_image_bytes(std::span<const uint8_t> bytes) {
   if (bytes.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
     vx::fail("vision: image buffer too large ({} bytes)", bytes.size());
   }
+  constexpr int kMaxImageDim = 16384;
+  constexpr int64_t kMaxImagePixels = 64'000'000LL;
   int w = 0, h = 0, ch = 0;
+  if (!stbi_info_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, &ch)) {
+    const char* reason = stbi_failure_reason();
+    vx::fail("vision: unsupported or corrupt image ({})", reason ? reason : "unknown format");
+  }
+  if (w <= 0 || h <= 0 || w > kMaxImageDim || h > kMaxImageDim ||
+      static_cast<int64_t>(w) * static_cast<int64_t>(h) > kMaxImagePixels) {
+    vx::fail("vision: image dimensions {}x{} exceed safety limits (max {}x{}, {} pixels)",
+             w, h, kMaxImageDim, kMaxImageDim, kMaxImagePixels);
+  }
   unsigned char* pixels = stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, &ch, 3);
-  if (!pixels || w <= 0 || h <= 0) {
+  if (!pixels || w <= 0 || h <= 0 || w > kMaxImageDim || h > kMaxImageDim ||
+      static_cast<int64_t>(w) * static_cast<int64_t>(h) > kMaxImagePixels) {
     const char* reason = stbi_failure_reason();
     if (pixels) stbi_image_free(pixels);
     vx::fail("vision: failed to decode image ({})", reason ? reason : "unknown format");

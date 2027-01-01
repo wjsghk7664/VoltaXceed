@@ -83,6 +83,16 @@ std::string Engine::load_report() const { return impl_->report(); }
 std::string Engine::io_report() const { return impl_->io_report(); }
 std::shared_ptr<tier::PleTier> Engine::shared_ple_reader() const { return impl_->ple_reader; }
 void Engine::set_shared_ple_reader(std::shared_ptr<tier::PleTier> reader) { impl_->cfg.shared_ple_reader = std::move(reader); }
+bool Engine::ple_mapped_active() const {
+  return impl_->ple_layer >= 0 && !impl_->ple_reader && !impl_->d_ple_tab && !impl_->cfg.ple_direct;
+}
+void Engine::set_ple_mapped_from_rank0() {
+  impl_->cfg.ple_direct = false;
+  impl_->cfg.ple_direct_mode = 0;
+  impl_->cfg.ple_lock = false;
+}
+uint64_t Engine::ple_windows() const { return impl_->ple_windows; }
+double Engine::ple_us() const { return impl_->ple_us; }
 std::vector<std::string> Engine::active_lossy_levers() const { return impl_->active_lossy; }
 std::vector<LayerTime> Engine::layer_times() const {
   std::vector<LayerTime> v = impl_->t_sum;

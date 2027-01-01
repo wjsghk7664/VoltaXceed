@@ -140,29 +140,39 @@ class PipelineEngineBackend final : public EngineBackend {
                          bool mean_pool,
                          bool l2_normalize) override {
     if (tokens.empty() || !out_embd) vx::fail("PipelineEngineBackend::extract_embedding: invalid args");
+    const int max_ctx = full_plan_.opts.max_context;
+    if (max_ctx > 0 && static_cast<int64_t>(tokens.size()) > static_cast<int64_t>(max_ctx)) {
+      vx::fail("PipelineEngineBackend::extract_embedding: tokens {} > max_context {}", tokens.size(), max_ctx);
+    }
     reset_slot_kv(0);
     if (uses_paged_kv()) (void)prepare_slot_prefix(0, tokens, false);
     const int d = spec().n_embd;
+    const size_t chunk_cap = static_cast<size_t>(std::max(1, stats_.max_batch));
     std::vector<double> acc(static_cast<size_t>(d), 0.0);
-    for (size_t off = 0; off < tokens.size(); off += static_cast<size_t>(kPrefillChunkSize)) {
-      const size_t chunk = std::min<size_t>(static_cast<size_t>(kPrefillChunkSize), tokens.size() - off);
-      const bool is_last = (off + chunk == tokens.size());
-      ensure_pinned_bounce(chunk * static_cast<size_t>(d));
-      for (size_t i = 0; i < stages_.size(); ++i) {
-        const bool is_first = (i == 0);
-        const bool is_final = (i + 1 == stages_.size());
-        const float* in_p = is_first ? nullptr : ((i & 1u) ? bounce_a_ptr() : bounce_b_ptr());
-        float* out_p = (i & 1u) ? bounce_b_ptr() : bounce_a_ptr();
-        stages_[i]->pipeline_extract_hidden(tokens.subspan(off, chunk), in_p, out_p, is_final);
-      }
-      const float* final_h = ((stages_.size() - 1) & 1u) ? bounce_b_ptr() : bounce_a_ptr();
-      if (mean_pool) {
-        for (size_t m = 0; m < chunk; ++m) {
-          for (int k = 0; k < d; ++k) acc[static_cast<size_t>(k)] += final_h[m * static_cast<size_t>(d) + k];
+    try {
+      for (size_t off = 0; off < tokens.size(); off += chunk_cap) {
+        const size_t chunk = std::min<size_t>(chunk_cap, tokens.size() - off);
+        const bool is_last = (off + chunk == tokens.size());
+        ensure_pinned_bounce(chunk * static_cast<size_t>(d));
+        for (size_t i = 0; i < stages_.size(); ++i) {
+          const bool is_first = (i == 0);
+          const bool is_final = (i + 1 == stages_.size());
+          const float* in_p = is_first ? nullptr : ((i & 1u) ? bounce_a_ptr() : bounce_b_ptr());
+          float* out_p = (i & 1u) ? bounce_b_ptr() : bounce_a_ptr();
+          stages_[i]->pipeline_extract_hidden(tokens.subspan(off, chunk), in_p, out_p, is_final);
         }
-      } else if (is_last) {
-        for (int k = 0; k < d; ++k) acc[static_cast<size_t>(k)] = final_h[(chunk - 1) * static_cast<size_t>(d) + k];
+        const float* final_h = ((stages_.size() - 1) & 1u) ? bounce_b_ptr() : bounce_a_ptr();
+        if (mean_pool) {
+          for (size_t m = 0; m < chunk; ++m) {
+            for (int k = 0; k < d; ++k) acc[static_cast<size_t>(k)] += final_h[m * static_cast<size_t>(d) + k];
+          }
+        } else if (is_last) {
+          for (int k = 0; k < d; ++k) acc[static_cast<size_t>(k)] = final_h[(chunk - 1) * static_cast<size_t>(d) + k];
+        }
       }
+    } catch (...) {
+      reset_all_stages_nothrow();
+      throw;
     }
     reset_slot_kv(0);
     const double scale = mean_pool ? (1.0 / static_cast<double>(tokens.size())) : 1.0;
