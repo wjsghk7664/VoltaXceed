@@ -723,6 +723,193 @@ struct MtpWeights {
   float* final_norm = nullptr;
 };
 
+inline KvRamPolicy resolve_m5_kv_ram_policy(const Mistral5Config& cfg) noexcept {
+  if (cfg.kv_ram_policy != KvRamPolicy::Unset) return cfg.kv_ram_policy;
+  if (cfg.kv_ram) return KvRamPolicy::ForceOn;
+  return KvRamPolicy::Auto;
+}
+
+// Per-rank Paged Hybrid VRAM + Zero-Copy Mapped Pinned RAM KV Page Pool (page = 64 tokens).
+// Shared by trunk MQA layers (n_mqa_local) and optional MTP MQA layer (1) on the same rank so both
+// share one compact [max_requests, max_pages] block table with CUDA-Graph-safe fixed device address `d_bt`.
+// Physical page ID layout:
+//   - If n_vram_pages > 0:
+//       [0 .. n_vram_pages - 2]                        : usable VRAM pages
+//       n_vram_pages - 1                               : reserved VRAM sink_page (unmapped entries point here)
+//       [n_vram_pages .. n_vram_pages + n_ram_pages-1] : usable mapped pinned host RAM pages
+//   - If n_vram_pages == 0 (pure all-RAM mode, 0 B VRAM KV):
+//       0                                              : reserved RAM sink_page
+//       [1 .. n_ram_pages - 1]                         : usable mapped pinned host RAM pages
+struct M5KvPagePool {
+  struct DirtyRange {
+    int32_t lo = std::numeric_limits<int32_t>::max();
+    int32_t hi = 0;
+  };
+
+  bool enabled = false;
+  int32_t max_requests = 0;
+  int32_t max_pages = 0;
+  int32_t n_vram_pages = 0;
+  int32_t n_ram_pages = 0;
+  int32_t usable_vram_pages = 0;
+  int32_t usable_ram_pages = 0;
+  int32_t ram_page_base = 0;
+  int32_t sink_page = 0;
+  bool idx_in_vram = true;
+  int32_t n_idx_vram_pages = 0;
+
+  std::vector<int32_t> free_vram_pages;
+  std::vector<int32_t> free_ram_pages;
+  std::vector<std::vector<int32_t>> slot_pages;  // [max_requests][max_pages], -1 = unmapped
+  std::vector<DirtyRange> slot_dirty;            // [max_requests] pending [lo, hi) H2D block-table sync
+  int32_t* h_bt = nullptr;                       // pinned [max_requests * max_pages]
+  int32_t* d_bt = nullptr;                       // device [max_requests * max_pages]
+
+  void init(int32_t max_req, int32_t max_ctx, int32_t alloc_vram_pg, int32_t alloc_ram_pg,
+            bool idx_vram, int32_t* pinned_bt, int32_t* dev_bt) {
+    enabled = true;
+    max_requests = max_req;
+    max_pages = (max_ctx + kern::kM5KvPage - 1) >> kern::kM5KvPageShift;
+    n_vram_pages = alloc_vram_pg;
+    n_ram_pages = alloc_ram_pg;
+    ram_page_base = alloc_vram_pg;
+    free_vram_pages.clear();
+    free_ram_pages.clear();
+    if (alloc_vram_pg > 0) {
+      sink_page = alloc_vram_pg - 1;
+      usable_vram_pages = alloc_vram_pg - 1;
+      usable_ram_pages = alloc_ram_pg;
+      free_vram_pages.reserve(static_cast<size_t>(usable_vram_pages));
+      for (int32_t p = usable_vram_pages - 1; p >= 0; --p) free_vram_pages.push_back(p);
+      free_ram_pages.reserve(static_cast<size_t>(usable_ram_pages));
+      for (int32_t p = alloc_vram_pg + alloc_ram_pg - 1; p >= alloc_vram_pg; --p) free_ram_pages.push_back(p);
+    } else {
+      sink_page = 0;
+      usable_vram_pages = 0;
+      usable_ram_pages = std::max<int32_t>(0, alloc_ram_pg - 1);
+      free_ram_pages.reserve(static_cast<size_t>(usable_ram_pages));
+      for (int32_t p = alloc_ram_pg - 1; p >= 1; --p) free_ram_pages.push_back(p);
+    }
+    idx_in_vram = idx_vram && (alloc_vram_pg > 0);
+    n_idx_vram_pages = idx_in_vram ? (alloc_vram_pg + alloc_ram_pg) : alloc_vram_pg;
+    slot_pages.assign(static_cast<size_t>(max_req),
+                      std::vector<int32_t>(static_cast<size_t>(max_pages), -1));
+    slot_dirty.assign(static_cast<size_t>(max_req), DirtyRange{});
+    h_bt = pinned_bt;
+    d_bt = dev_bt;
+    const size_t total_entries = static_cast<size_t>(max_req) * static_cast<size_t>(max_pages);
+    if (h_bt) {
+      for (size_t i = 0; i < total_entries; ++i) h_bt[i] = sink_page;
+    }
+  }
+
+  int32_t total_usable_pages() const noexcept { return usable_vram_pages + usable_ram_pages; }
+  int32_t free_page_count() const noexcept {
+    return static_cast<int32_t>(free_vram_pages.size() + free_ram_pages.size());
+  }
+
+  int32_t pages_needed(int32_t slot, int32_t end_pos) const noexcept {
+    if (!enabled || end_pos <= 0 || slot < 0 || slot >= max_requests) return 0;
+    const int32_t need_pg = std::min(max_pages, (end_pos + kern::kM5KvPage - 1) >> kern::kM5KvPageShift);
+    const auto& sp = slot_pages[static_cast<size_t>(slot)];
+    int32_t missing = 0;
+    for (int32_t lp = 0; lp < need_pg; ++lp) {
+      if (sp[static_cast<size_t>(lp)] < 0) ++missing;
+    }
+    return missing;
+  }
+
+  bool has_mapped_pages(int32_t slot, int32_t from_page = 0) const noexcept {
+    if (!enabled || slot < 0 || slot >= max_requests) return false;
+    const auto& sp = slot_pages[static_cast<size_t>(slot)];
+    const int32_t start = std::max<int32_t>(0, from_page);
+    for (int32_t lp = start; lp < max_pages; ++lp) {
+      if (sp[static_cast<size_t>(lp)] >= 0) return true;
+    }
+    return false;
+  }
+
+  bool has_dirty(int32_t slot) const noexcept {
+    if (!enabled || slot < 0 || slot >= max_requests) return false;
+    const auto& dr = slot_dirty[static_cast<size_t>(slot)];
+    return dr.lo < dr.hi;
+  }
+
+  int32_t alloc_page() noexcept {
+    if (!free_vram_pages.empty()) {
+      const int32_t p = free_vram_pages.back();
+      free_vram_pages.pop_back();
+      return p;
+    }
+    if (!free_ram_pages.empty()) {
+      const int32_t p = free_ram_pages.back();
+      free_ram_pages.pop_back();
+      return p;
+    }
+    return -1;
+  }
+
+  void free_page(int32_t phys) {
+    if (phys < 0 || phys == sink_page) return;
+    if (phys < ram_page_base) {
+      free_vram_pages.push_back(phys);
+    } else {
+      free_ram_pages.push_back(phys);
+    }
+  }
+
+  // Ensures pages [0 .. ceil(end_pos/64)) are mapped for `slot`. Atomic on pool exhaustion (returns false).
+  bool ensure_pages(int32_t slot, int32_t end_pos) {
+    if (!enabled || end_pos <= 0 || slot < 0 || slot >= max_requests) return true;
+    const int32_t need_pg = std::min(max_pages, (end_pos + kern::kM5KvPage - 1) >> kern::kM5KvPageShift);
+    const int32_t missing = pages_needed(slot, end_pos);
+    if (missing <= 0) return true;
+    if (missing > free_page_count()) return false;
+    auto& sp = slot_pages[static_cast<size_t>(slot)];
+    auto& dr = slot_dirty[static_cast<size_t>(slot)];
+    int32_t* bt_row = h_bt + static_cast<size_t>(slot) * static_cast<size_t>(max_pages);
+    for (int32_t lp = 0; lp < need_pg; ++lp) {
+      if (sp[static_cast<size_t>(lp)] >= 0) continue;
+      const int32_t phys = alloc_page();
+      sp[static_cast<size_t>(lp)] = phys;
+      bt_row[lp] = phys;
+      if (lp < dr.lo) dr.lo = lp;
+      if (lp + 1 > dr.hi) dr.hi = lp + 1;
+    }
+    return true;
+  }
+
+  // Releases pages [from_page .. max_pages) for `slot`. Caller MUST sync GPU stream first if mapped!
+  void release_slot(int32_t slot, int32_t from_page = 0) {
+    if (!enabled || slot < 0 || slot >= max_requests) return;
+    auto& sp = slot_pages[static_cast<size_t>(slot)];
+    auto& dr = slot_dirty[static_cast<size_t>(slot)];
+    int32_t* bt_row = h_bt + static_cast<size_t>(slot) * static_cast<size_t>(max_pages);
+    const int32_t start = std::max<int32_t>(0, from_page);
+    for (int32_t lp = start; lp < max_pages; ++lp) {
+      const int32_t phys = sp[static_cast<size_t>(lp)];
+      if (phys >= 0) {
+        free_page(phys);
+        sp[static_cast<size_t>(lp)] = -1;
+        bt_row[lp] = sink_page;
+        if (lp < dr.lo) dr.lo = lp;
+        if (lp + 1 > dr.hi) dr.hi = lp + 1;
+      }
+    }
+  }
+
+  void sync_dirty_h2d(int32_t slot, cudaStream_t stream) {
+    if (!enabled || !d_bt || !h_bt || slot < 0 || slot >= max_requests) return;
+    auto& dr = slot_dirty[static_cast<size_t>(slot)];
+    if (dr.lo >= dr.hi) return;
+    const size_t off = static_cast<size_t>(slot) * static_cast<size_t>(max_pages) + static_cast<size_t>(dr.lo);
+    const size_t cnt = static_cast<size_t>(dr.hi - dr.lo);
+    VX_CK(cudaMemcpyAsync(d_bt + off, h_bt + off, cnt * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    dr.lo = std::numeric_limits<int32_t>::max();
+    dr.hi = 0;
+  }
+};
+
 struct RankCtx {
   int rank = 0;
   int dev = 0;
@@ -853,18 +1040,75 @@ struct RankCtx {
   // Per-slot state pools
   float* d_gdp_S = nullptr;         // [max_req, n_gdp, H_l, 64, 128]
   float* d_gdp_conv = nullptr;      // [max_req, n_gdp, 3, H_l * 704]
-  void* d_kv_k = nullptr;           // [max_req, n_mqa, max_ctx, 256] (FP16, FP32, or INT8)
-  void* d_kv_v = nullptr;           // [max_req, n_mqa, max_ctx, 256] (FP16, FP32, or INT8)
-  __half* d_kv_k_scale = nullptr;   // [max_req, n_mqa, max_ctx, 4] (FP16 per-64-elem scales when K is INT8)
-  __half* d_kv_v_scale = nullptr;   // [max_req, n_mqa, max_ctx, 4] (FP16 per-64-elem scales when V is INT8)
-  void* d_idx_k = nullptr;          // [max_req, n_mqa, max_ctx, 128] (FP16 or FP32)
+  M5KvPagePool kv_pool{};           // Paged Hybrid VRAM + mapped pinned RAM KV page pool (disabled => legacy flat)
+  void* d_kv_k = nullptr;           // Flat: [max_req, n_mqa, max_ctx, 256] | Paged: [n_vram_pg, n_mqa, 64, 256]
+  void* d_kv_v = nullptr;           // Flat: [max_req, n_mqa, max_ctx, 256] | Paged: [n_vram_pg, n_mqa, 64, 256]
+  __half* d_kv_k_scale = nullptr;   // Flat: [max_req, n_mqa, max_ctx, 4]   | Paged: [n_vram_pg, n_mqa, 64, 4]
+  __half* d_kv_v_scale = nullptr;   // Flat: [max_req, n_mqa, max_ctx, 4]   | Paged: [n_vram_pg, n_mqa, 64, 4]
+  void* d_idx_k = nullptr;          // Flat: [max_req, n_mqa, max_ctx, 128] | Paged: [n_idx_vram_pg, n_mqa, 64, 128]
+  void* h_kv_k_ram = nullptr;       // Mapped pinned host RAM [n_ram_pg, n_mqa, 64, 256] (freed via cudaFreeHost)
+  void* h_kv_v_ram = nullptr;
+  __half* h_kv_k_scale_ram = nullptr;
+  __half* h_kv_v_scale_ram = nullptr;
+  void* h_idx_k_ram = nullptr;      // Mapped pinned host RAM [n_ram_pg, n_mqa, 64, 128] (only when !kv_pool.idx_in_vram)
+  void* d_kv_k_ram = nullptr;       // Zero-copy device pointer alias for h_kv_k_ram (do NOT cudaFree!)
+  void* d_kv_v_ram = nullptr;
+  __half* d_kv_k_scale_ram = nullptr;
+  __half* d_kv_v_scale_ram = nullptr;
+  void* d_idx_k_ram = nullptr;
   float* d_slot_h_final = nullptr;  // [max_req, D]
   float* d_slot_h_mtp = nullptr;    // [max_req, D]
-  void* d_mtp_kv_k = nullptr;       // [max_req, 1, max_ctx, 256]
-  void* d_mtp_kv_v = nullptr;       // [max_req, 1, max_ctx, 256]
-  __half* d_mtp_kv_k_scale = nullptr;  // [max_req, 1, max_ctx, 4]
-  __half* d_mtp_kv_v_scale = nullptr;  // [max_req, 1, max_ctx, 4]
-  void* d_mtp_idx_k = nullptr;      // [max_req, 1, max_ctx, 128]
+  void* d_mtp_kv_k = nullptr;       // Flat: [max_req, 1, max_ctx, 256] | Paged: [n_vram_pg, 1, 64, 256]
+  void* d_mtp_kv_v = nullptr;       // Flat: [max_req, 1, max_ctx, 256] | Paged: [n_vram_pg, 1, 64, 256]
+  __half* d_mtp_kv_k_scale = nullptr;  // Flat: [max_req, 1, max_ctx, 4] | Paged: [n_vram_pg, 1, 64, 4]
+  __half* d_mtp_kv_v_scale = nullptr;  // Flat: [max_req, 1, max_ctx, 4] | Paged: [n_vram_pg, 1, 64, 4]
+  void* d_mtp_idx_k = nullptr;      // Flat: [max_req, 1, max_ctx, 128] | Paged: [n_idx_vram_pg, 1, 64, 128]
+  void* h_mtp_kv_k_ram = nullptr;   // Mapped pinned host RAM [n_ram_pg, 1, 64, 256] (freed via cudaFreeHost)
+  void* h_mtp_kv_v_ram = nullptr;
+  __half* h_mtp_kv_k_scale_ram = nullptr;
+  __half* h_mtp_kv_v_scale_ram = nullptr;
+  void* h_mtp_idx_k_ram = nullptr;
+  void* d_mtp_kv_k_ram = nullptr;   // Zero-copy device pointer alias for h_mtp_kv_k_ram (do NOT cudaFree!)
+  void* d_mtp_kv_v_ram = nullptr;
+  __half* d_mtp_kv_k_scale_ram = nullptr;
+  __half* d_mtp_kv_v_scale_ram = nullptr;
+  void* d_mtp_idx_k_ram = nullptr;
+  uint64_t kv_vram_bytes = 0;       // Actual VRAM KV + block-table bytes allocated on this rank
+  uint64_t kv_ram_bytes = 0;        // Actual mapped pinned RAM KV bytes allocated on this rank
+  int32_t flat_kv_ctx_stride = 0;   // Contiguous flat KV token stride when !kv_pool.enabled
+
+  kern::M5KvPoolView make_kv_view(bool is_mtp, int32_t kv_l, int32_t max_ctx) const noexcept {
+    const int32_t n_kv_l = is_mtp ? 1 : n_mqa_local;
+    void* kv_k_v = is_mtp ? d_mtp_kv_k : d_kv_k;
+    void* kv_v_v = is_mtp ? d_mtp_kv_v : d_kv_v;
+    __half* kv_ks_v = is_mtp ? d_mtp_kv_k_scale : d_kv_k_scale;
+    __half* kv_vs_v = is_mtp ? d_mtp_kv_v_scale : d_kv_v_scale;
+    void* idx_v = is_mtp ? d_mtp_idx_k : d_idx_k;
+    if (!kv_pool.enabled) {
+      const int32_t eff_stride = (flat_kv_ctx_stride > 0) ? flat_kv_ctx_stride : max_ctx;
+      return kern::M5KvPoolView::make_flat(kv_k_v, kv_v_v, kv_ks_v, kv_vs_v, idx_v, n_kv_l, kv_l, eff_stride);
+    }
+    kern::M5KvPoolView v{};
+    v.k_vram = kv_k_v;
+    v.v_vram = kv_v_v;
+    v.ks_vram = kv_ks_v;
+    v.vs_vram = kv_vs_v;
+    v.idx_vram = idx_v;
+    v.k_ram = is_mtp ? d_mtp_kv_k_ram : d_kv_k_ram;
+    v.v_ram = is_mtp ? d_mtp_kv_v_ram : d_kv_v_ram;
+    v.ks_ram = is_mtp ? d_mtp_kv_k_scale_ram : d_kv_k_scale_ram;
+    v.vs_ram = is_mtp ? d_mtp_kv_v_scale_ram : d_kv_v_scale_ram;
+    v.idx_ram = kv_pool.idx_in_vram ? nullptr : (is_mtp ? d_mtp_idx_k_ram : d_idx_k_ram);
+    v.block_table = kv_pool.d_bt;
+    v.n_vram_pages = kv_pool.n_vram_pages;
+    v.n_ram_pages = kv_pool.n_ram_pages;
+    v.n_idx_vram_pages = kv_pool.n_idx_vram_pages;
+    v.max_pages = kv_pool.max_pages;
+    v.n_kv_layers = n_kv_l;
+    v.kv_l = kv_l;
+    v.max_ctx = max_ctx;
+    return v;
+  }
 
   // Runtime LoRA GPU state on this rank (only allocated when --lora adapters are loaded)
   std::vector<std::vector<kern::M5LoraBinding>> lora_slots;
@@ -1363,6 +1607,7 @@ struct Mistral5Engine::Impl {
   bool tail_rx_free[2] = {true, true};
   int tail_wave_slot = -1;
   int tail_wave_mb_count = 0;
+  std::mutex kv_pool_mu;
   std::mutex pp_wave_mu;
   std::condition_variable pp_wave_cv;
   bool pp_wave_done = false;
@@ -1588,18 +1833,40 @@ struct Mistral5Engine::Impl {
   bool prof_s3_on = false;
   int prefill_cpu_pct = 74;  // auto default overwritten per topology & CPU core count unless VX_M5_PREFILL_CPU_PCT is set
   bool prefill_cpu_pct_explicit = false;
-  // Rows per DSA score slice (VX_M5_DSA_SLICE, default 512; 0 = score the whole chunk in one table).
+  // Rows per DSA score slice (VX_M5_DSA_SLICE overrides; otherwise dynamically capped so
+  // dsa_score_rows(R) * max_context * 4 <= 64 MiB, min 32, aligned to 32-row tiles).
   int dsa_slice_rows() const {
-    static const int v = []() {
+    static const int env_v = []() {
       const char* e = std::getenv("VX_M5_DSA_SLICE");
-      const int x = (e && *e) ? std::atoi(e) : 512;
-      return x <= 0 ? (1 << 28) : std::max(64, x & ~31);
+      if (!e || !*e) return -1;
+      const int x = std::atoi(e);
+      return x <= 0 ? (1 << 28) : std::max(32, x & ~31);
     }();
-    return v;
+    if (env_v > 0) return env_v;
+    const uint64_t row_bytes = static_cast<uint64_t>(std::max(1, cfg.max_context)) * sizeof(float);
+    const uint64_t cap_rows = (64ULL << 20) / row_bytes;
+    const int capped = static_cast<int>(std::min<uint64_t>(512ULL, cap_rows));
+    return std::max(32, capped & ~31);
   }
-  // Score-table rows needed for a chunk of R rows (the last slice absorbs a tail of < 32 rows).
+  // Extra tail rows (0..31) absorbed by the final slice without exceeding the 64 MiB cap (unless VX_M5_DSA_SLICE is set).
+  int dsa_slice_absorb() const {
+    static const bool has_env = []() {
+      const char* e = std::getenv("VX_M5_DSA_SLICE");
+      return e && *e;
+    }();
+    if (has_env) return 31;
+    const uint64_t row_bytes = static_cast<uint64_t>(std::max(1, cfg.max_context)) * sizeof(float);
+    const uint64_t cap_rows = (64ULL << 20) / row_bytes;
+    const int step = dsa_slice_rows();
+    const int spare = (cap_rows > static_cast<uint64_t>(step))
+                          ? static_cast<int>(std::min<uint64_t>(31ULL, cap_rows - static_cast<uint64_t>(step)))
+                          : 0;
+    return std::clamp(spare, 0, 31);
+  }
+  // Score-table rows needed for a chunk of R rows.
   size_t dsa_score_rows(int R) const {
-    return static_cast<size_t>(std::min<int64_t>(R, static_cast<int64_t>(dsa_slice_rows()) + 31));
+    return static_cast<size_t>(std::min<int64_t>(
+        std::max(0, R), static_cast<int64_t>(dsa_slice_rows()) + static_cast<int64_t>(dsa_slice_absorb())));
   }
   int prefill_cpu_max_cells = 10500;  // auto cell-count budget per layer (tuned for T=32 decode-once AVX2 CPU MoE!)
   bool prefill_cpu_max_cells_explicit = false;
@@ -2119,6 +2386,9 @@ struct Mistral5Engine::Impl {
                            RankCtx& Rk, MoeLayerWeights& m, std::vector<uint8_t>& lora_matched,
                            bool is_mtp = false, int layer_idx = -1);
   void load_rank_dense_and_scratch(RankCtx& Rk, std::vector<uint8_t>& lora_matched);
+  void allocate_all_ranks_kv_cache();
+  void ensure_kv_pages(int slot, int end_pos);
+  void release_kv_pages(int slot, int32_t from_page = 0);
   bool set_lora_scale(const std::string& name_or_idx, float scale);
   std::vector<lora::AdapterInfo> lora_adapters() const;
   void swizzle_experts_parallel(const gguf::ModelFiles& src_mf, const std::string& pfx,

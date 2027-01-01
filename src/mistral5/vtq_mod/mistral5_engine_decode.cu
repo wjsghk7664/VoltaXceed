@@ -127,6 +127,9 @@ void Mistral5Engine::Impl::mtp_warmup_kv_pairs_graph(FastPassKind gkind, const s
                                const std::vector<int32_t>* ver_row_ids) {
   const int R = static_cast<int>(tokens.size());
   if (!mtp_mf || R <= 0) return;
+  for (int i = 0; i < R; ++i) {
+    ensure_kv_pages(slot_ids[static_cast<size_t>(i)], mtp_pos_ids[static_cast<size_t>(i)] + 1);
+  }
   const int r_beg = head_beg();
   const int r_end = head_end();
   if (warmup_h2d_inflight) {
@@ -181,9 +184,8 @@ void Mistral5Engine::Impl::mtp_warmup_kv_pairs_graph(FastPassKind gkind, const s
     kern::launch_m5_layernorm(Rk.d_k_idx_raw, Rk.mtp.mqa.idx_k_norm_w, Rk.mtp.mqa.idx_k_norm_b, ln_eps,
                               Rk.d_k_idx, R, idx_D, Rk.stream);
     kern::launch_m5_kv_append(Rk.d_k_mqa, Rk.d_v_mqa, Rk.d_k_idx,
-                              Rk.d_mtp_kv_k, Rk.d_mtp_kv_v, Rk.d_mtp_idx_k,
-                              Rk.d_mtp_kv_k_scale, Rk.d_mtp_kv_v_scale,
-                              Rk.d_slot_ids, Rk.d_pos_ids, R, cfg.max_context, 1, 0, kv_mode, Rk.stream);
+                              Rk.make_kv_view(true, 0, cfg.max_context),
+                              Rk.d_slot_ids, Rk.d_pos_ids, R, kv_mode, Rk.stream);
   });
 
   for (int i = 0; i < R; ++i) {
@@ -233,6 +235,9 @@ void Mistral5Engine::Impl::mtp_warmup_kv_pairs(const std::vector<int32_t>& token
                          const float* const* h_prev_per_rank) {
   if (!mtp_mf || tokens.empty()) return;
   const int R = static_cast<int>(tokens.size());
+  for (int i = 0; i < R; ++i) {
+    ensure_kv_pages(slot_ids[static_cast<size_t>(i)], mtp_pos_ids[static_cast<size_t>(i)] + 1);
+  }
   const int r_beg = head_beg();
   const int r_end = head_end();
   const int st_id = pp_multi ? ranks[static_cast<size_t>(r_beg)].stage : 1;
@@ -275,9 +280,8 @@ void Mistral5Engine::Impl::mtp_warmup_kv_pairs(const std::vector<int32_t>& token
     kern::launch_m5_layernorm(Rk.d_k_idx_raw, Rk.mtp.mqa.idx_k_norm_w, Rk.mtp.mqa.idx_k_norm_b, ln_eps,
                               Rk.d_k_idx, R, idx_D, Rk.stream);
     kern::launch_m5_kv_append(Rk.d_k_mqa, Rk.d_v_mqa, Rk.d_k_idx,
-                              Rk.d_mtp_kv_k, Rk.d_mtp_kv_v, Rk.d_mtp_idx_k,
-                              Rk.d_mtp_kv_k_scale, Rk.d_mtp_kv_v_scale,
-                              Rk.d_slot_ids, Rk.d_pos_ids, R, cfg.max_context, 1, 0, kv_mode, Rk.stream);
+                              Rk.make_kv_view(true, 0, cfg.max_context),
+                              Rk.d_slot_ids, Rk.d_pos_ids, R, kv_mode, Rk.stream);
   }
 }
 
@@ -1990,6 +1994,7 @@ void Mistral5Engine::Impl::prefill(int slot, const std::vector<int32_t>& tokens,
   if (sm.pos + static_cast<int>(tokens.size()) > cfg.max_context) {
     fail_request(slot, "mistral5: prompt exceeds max_context ({} + {} > {})", sm.pos, tokens.size(), cfg.max_context);
   }
+  ensure_kv_pages(slot, sm.pos + static_cast<int>(tokens.size()));
   if (sm.pos == 0) sm.d2_invalid = false;
 
   const auto t0 = std::chrono::steady_clock::now();
@@ -2195,25 +2200,20 @@ void Mistral5Engine::Impl::prefill(int slot, const std::vector<int32_t>& tokens,
 // ---- Per-Rank Full Fast Forward Pass (ZERO Host Syncs, 100% CUDA-Graph Capturable!) ----
 void Mistral5Engine::Impl::enqueue_mqa_dsa_rank(int r, int R, bool need_sparse, int n_kv_layers, int kv_l, bool is_mtp,
                           const int32_t* pos_ids_override, const int32_t* slot_ids_override) {
+  (void)n_kv_layers;
   RankCtx& Rk = ranks[static_cast<size_t>(r)];
   const int32_t* sids = slot_ids_override ? slot_ids_override : Rk.d_slot_ids;
   const int32_t* pids = pos_ids_override ? pos_ids_override : Rk.d_pos_ids;
   const MqaLayerWeights& m = is_mtp ? Rk.mtp.mqa : Rk.layers[static_cast<size_t>(kv_l)].mqa;
   const int eff_kv_l = is_mtp ? 0 : Rk.layers[static_cast<size_t>(kv_l)].mixer_idx;
-  void* kv_k_pool = is_mtp ? Rk.d_mtp_kv_k : Rk.d_kv_k;
-  void* kv_v_pool = is_mtp ? Rk.d_mtp_kv_v : Rk.d_kv_v;
-  __half* kv_k_sc = is_mtp ? Rk.d_mtp_kv_k_scale : Rk.d_kv_k_scale;
-  __half* kv_v_sc = is_mtp ? Rk.d_mtp_kv_v_scale : Rk.d_kv_v_scale;
-  void* idx_k_pool = is_mtp ? Rk.d_mtp_idx_k : Rk.d_idx_k;
+  const kern::M5KvPoolView kv_view = Rk.make_kv_view(is_mtp, eff_kv_l, cfg.max_context);
 
   const bool det = det_mode();
   enqueue_mqa_qkv_idx(Rk, m, R, det, /*kv_only=*/false);
   kern::launch_m5_layernorm(Rk.d_k_idx_raw, m.idx_k_norm_w, m.idx_k_norm_b, ln_eps,
                             Rk.d_k_idx, R, idx_D, Rk.stream);
-  kern::launch_m5_kv_append(Rk.d_k_mqa, Rk.d_v_mqa, Rk.d_k_idx,
-                            kv_k_pool, kv_v_pool, idx_k_pool, kv_k_sc, kv_v_sc,
-                            sids, pids, R, cfg.max_context, n_kv_layers, eff_kv_l,
-                            kv_mode, Rk.stream);
+  kern::launch_m5_kv_append(Rk.d_k_mqa, Rk.d_v_mqa, Rk.d_k_idx, kv_view,
+                            sids, pids, R, kv_mode, Rk.stream);
 
   const int32_t* sparse_ptr = nullptr;
   if (need_sparse) {
@@ -2221,19 +2221,17 @@ void Mistral5Engine::Impl::enqueue_mqa_dsa_rank(int r, int R, bool need_sparse, 
                               Rk.d_q_ln, R, D, Rk.stream);
     launch_linear(Rk, m.idx_q_b, Rk.d_q_ln, Rk.d_idx_q, R, D, idx_H * idx_D, false, det);
     launch_linear(Rk, m.idx_proj, Rk.d_x_mix, Rk.d_idx_w, R, D, idx_H, false, det);
-    kern::launch_m5_dsa_topk(Rk.d_idx_q, Rk.d_idx_w, idx_k_pool,
-                             sids, pids, R, cfg.max_context, n_kv_layers, eff_kv_l,
-                             idx_H, idx_D, idx_topk, kv_is_f32(),
+    kern::launch_m5_dsa_topk(Rk.d_idx_q, Rk.d_idx_w, kv_view,
+                             sids, pids, R, idx_H, idx_D, idx_topk, kv_is_f32(),
                              Rk.d_idx_scores_graph, Rk.d_idx_topk_graph, Rk.stream);
     sparse_ptr = Rk.d_idx_topk_graph;
   }
 
   // Fixed split count (1 in reproducible/exact mode; 8 when sparse or >= 1024, 4 otherwise -> graph-invariant!)
   const int fixed_sp = det ? 1 : (need_sparse ? 8 : 4);
-  kern::launch_m5_mqa_decode(Rk.d_q_mqa, kv_k_pool, kv_v_pool, kv_k_sc, kv_v_sc,
+  kern::launch_m5_mqa_decode(Rk.d_q_mqa, kv_view,
                              sids, pids, sparse_ptr, idx_topk,
-                             R, Rk.Q_l, cfg.max_context, n_kv_layers, eff_kv_l,
-                             idx_topk, kv_mode, Rk.d_split_attn, Rk.d_attn_out, Rk.stream, fixed_sp);
+                             R, Rk.Q_l, idx_topk, kv_mode, Rk.d_split_attn, Rk.d_attn_out, Rk.stream, fixed_sp);
   launch_linear(Rk, m.attn_output, Rk.d_attn_out, Rk.d_ar_buf, R, Rk.Q_l * 256, D, false, det);
 }
 
@@ -3145,6 +3143,7 @@ void Mistral5Engine::Impl::decode_batch(const std::vector<StepRowIn>& rows, Step
     if (slots[static_cast<size_t>(sl)].pos >= cfg.max_context) {
       fail_request(sl, "mistral5: slot {} reached max_context {}", sl, cfg.max_context);
     }
+    ensure_kv_pages(sl, slots[static_cast<size_t>(sl)].pos + 1);
     tokens[static_cast<size_t>(i)] = rows[static_cast<size_t>(i)].token;
     sids[static_cast<size_t>(i)] = sl;
     pids[static_cast<size_t>(i)] = slots[static_cast<size_t>(sl)].pos;
@@ -3322,6 +3321,7 @@ bool Mistral5Engine::Impl::compute_embedding(const std::vector<int32_t>& tokens,
 
   try {
     const int n_tot = static_cast<int>(tokens.size());
+    ensure_kv_pages(sl, n_tot);
     const int chunk = (pp_hybrid || pp_multi) ? std::min(cfg.prefill_chunk, pp_buf_rows) : cfg.prefill_chunk;
     const int r_s1 = head_beg();
     const int r_end = tp_end();
@@ -4033,6 +4033,7 @@ void Mistral5Engine::Impl::prefill_multistage_pp(int slot, const std::vector<int
   if (sm.pos + static_cast<int>(tokens.size()) > cfg.max_context) {
     fail_request(slot, "mistral5: prompt exceeds max_context ({} + {} > {})", sm.pos, tokens.size(), cfg.max_context);
   }
+  ensure_kv_pages(slot, sm.pos + static_cast<int>(tokens.size()));
 
   const auto t0 = std::chrono::steady_clock::now();
   const int n_tot = static_cast<int>(tokens.size());
@@ -4245,6 +4246,7 @@ void Mistral5Engine::Impl::decode_batch_multistage_pp(const std::vector<StepRowI
     if (slots[static_cast<size_t>(sl)].pos >= cfg.max_context) {
       fail_request(sl, "mistral5: slot {} reached max_context {}", sl, cfg.max_context);
     }
+    ensure_kv_pages(sl, slots[static_cast<size_t>(sl)].pos + 1);
     tokens[static_cast<size_t>(i)] = rows[static_cast<size_t>(i)].token;
     sids[static_cast<size_t>(i)] = sl;
     pids[static_cast<size_t>(i)] = slots[static_cast<size_t>(sl)].pos;
@@ -4488,6 +4490,7 @@ void Mistral5Engine::Impl::pp_tail_submit_mb(int slot, int pos0, int cb, const v
                                              bool want_all_logits, const int32_t* tokens) {
   if (!is_remote_tail) fail("mistral5: pp_tail_submit_mb called on non-tail engine");
   if (cb <= 0 || cb > pp_buf_rows) fail("mistral5: pp_tail_submit_mb cb={} out of range [1..{}]", cb, pp_buf_rows);
+  ensure_kv_pages(slot, pos0 + cb);
   const int mb_idx = tail_wave_mb_count++;
   const int b = mb_idx & 1;
   {
@@ -4822,6 +4825,7 @@ void Mistral5Engine::Impl::pp_tail_decode_batch(const std::vector<StepRowIn>& ro
     if (sl < 0 || sl >= cfg.max_requests || !slots[static_cast<size_t>(sl)].active) {
       fail_request(sl, "mistral5: pp_tail_decode_batch invalid slot {}", sl);
     }
+    ensure_kv_pages(sl, pos_ids[static_cast<size_t>(i)] + 1);
     sids[static_cast<size_t>(i)] = sl;
     offs[static_cast<size_t>(i)] = i;
     max_kv_len = std::max(max_kv_len, pos_ids[static_cast<size_t>(i)] + 1);
@@ -4997,9 +5001,11 @@ void Mistral5Engine::Impl::pp_tail_verify_chains(const std::vector<ChainVerifyIn
     }
     if (ch.want_logits) any_logits = true;
     if (ch.top_k > 0) max_topk = std::max(max_topk, ch.top_k);
+    int chain_end_pos = 0;
     for (int t = 0; t < cl; ++t) {
       const size_t ri = static_cast<size_t>(o0 + t);
       sids[ri] = ch.slot;
+      chain_end_pos = std::max(chain_end_pos, pos_ids[ri] + 1);
       max_kv_len = std::max(max_kv_len, pos_ids[ri] + 1);
       if (static_cast<int>(ch.shapes.size()) == cl) {
         const auto& sh = ch.shapes[static_cast<size_t>(t)];
@@ -5007,6 +5013,7 @@ void Mistral5Engine::Impl::pp_tail_verify_chains(const std::vector<ChainVerifyIn
         all_shapes[ri] = sh;
       }
     }
+    ensure_kv_pages(ch.slot, chain_end_pos);
   }
   last_ver_slots = ch_slots;
   last_ver_offs = ch_offs;
@@ -5163,6 +5170,7 @@ void Mistral5Engine::Impl::pp_head_prefill_wave(int slot, int pos0, const int32_
     fail_request(slot, "mistral5: pp_head_prefill_wave invalid slot {}", slot);
   }
   if (n_tokens <= 0 || !tokens) return;
+  ensure_kv_pages(slot, pos0 + n_tokens);
   const int eff_mb = std::clamp(mb_rows, 64, pp_buf_rows);
   {
     std::lock_guard<std::mutex> lk(pp_wave_mu);
@@ -5248,6 +5256,7 @@ void Mistral5Engine::Impl::pp_head_decode_batch(const std::vector<int32_t>& req_
     if (sl < 0 || sl >= cfg.max_requests || !slots[static_cast<size_t>(sl)].active) {
       fail_request(sl, "mistral5: pp_head_decode_batch invalid slot {}", sl);
     }
+    ensure_kv_pages(sl, pos_ids[static_cast<size_t>(i)] + 1);
     offs[static_cast<size_t>(i)] = i;
     max_kv_len = std::max(max_kv_len, pos_ids[static_cast<size_t>(i)] + 1);
   }
@@ -5323,11 +5332,14 @@ void Mistral5Engine::Impl::pp_head_verify_chains(const std::vector<int32_t>& tok
     if (sl < 0 || sl >= cfg.max_requests || !slots[static_cast<size_t>(sl)].active) {
       fail_request(sl, "mistral5: pp_head_verify_chains invalid slot {}", sl);
     }
+    int chain_end_pos = 0;
     for (int t = 0; t < cl; ++t) {
       const size_t ri = static_cast<size_t>(o0 + t);
       sids[ri] = sl;
+      chain_end_pos = std::max(chain_end_pos, pos_ids[ri] + 1);
       max_kv_len = std::max(max_kv_len, pos_ids[ri] + 1);
     }
+    ensure_kv_pages(sl, chain_end_pos);
   }
   last_ver_slots = ch_slots;
   last_ver_offs = ch_offs;
@@ -5436,6 +5448,9 @@ void Mistral5Engine::Impl::pp_head_commit_chains(const std::vector<ChainCommitIn
       }
     }
     slots[static_cast<size_t>(sl)].pos += cm.n_accept_total;
+    const int32_t new_pos = slots[static_cast<size_t>(sl)].pos;
+    const int32_t keep_pg = (new_pos > 0) ? ((new_pos + kern::kM5KvPage - 1) >> kern::kM5KvPageShift) : 0;
+    release_kv_pages(sl, keep_pg);
   }
 }
 

@@ -3,6 +3,7 @@
 
 #include "gpu/engine.h"
 #include "plan/super_chunk_policy.h"
+#include "platform/ram_probe.h"
 
 namespace vx::mistral5::vtq_mod {
 
@@ -565,6 +566,7 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
       ppar.det_mode = det_mode();
       ppar.has_remote_peer = remote_pp_active;
       ppar.is_vtq_nm = is_gguf_vtq_w_dn_neuron_major(*mf);
+      ppar.kv_ram_policy = static_cast<uint8_t>(detail::resolve_m5_kv_ram_policy(cfg));
 
       std::vector<int> exp_cuts;
       if (!cuts_env.empty()) {
@@ -718,10 +720,13 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
         areq.max_rows = cfg.max_rows;
         areq.mb_rows = pp_mb_cap;
         areq.kv_mode = static_cast<uint32_t>(kv_mode);
+        const KvRamPolicy pp_kvr = detail::resolve_m5_kv_ram_policy(cfg);
         areq.flags = (cfg.exact_mode ? kM5PpFlagExact : 0u) | (cfg.reproducible ? kM5PpFlagDet : 0u) |
                      (remote_pp_is_head ? kM5PpFlagRemoteHead : 0u) |
                      (rem_needs_ver ? kM5PpFlagWantMtp : 0u) |
-                     ((rem_needs_ver && adaptive_mtp_on) ? kM5PpFlagAdaptiveMtp : 0u);
+                     ((rem_needs_ver && adaptive_mtp_on) ? kM5PpFlagAdaptiveMtp : 0u) |
+                     ((pp_kvr == KvRamPolicy::ForceOn) ? kM5PpFlagKvRamForceOn : 0u) |
+                     ((pp_kvr == KvRamPolicy::ForceOff) ? kM5PpFlagKvRamForceOff : 0u);
         areq.load_threads = cfg.load_threads;
         areq.vram_margin_gb = cfg.vram_margin_gb;
         areq.expert_vram_gb = cfg.expert_vram_gb;
@@ -885,11 +890,20 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
         : (256ULL * 2ULL + 256ULL + 8ULL);  // K16V8
     const uint64_t est_h_l =
         static_cast<uint64_t>(std::max(1, (H_gdp + std::max(1, n_nv_probe) - 1) / std::max(1, n_nv_probe)));
-    const uint64_t est_kv_per_nv =
+    const KvRamPolicy pre_kvr = detail::resolve_m5_kv_ram_policy(cfg);
+    uint64_t est_mqa_kv_per_nv =
         static_cast<uint64_t>(cfg.max_requests) *
-        (static_cast<uint64_t>(n_mqa) * static_cast<uint64_t>(cfg.max_context) *
-             (kv_bytes_per_tok_layer + static_cast<uint64_t>(idx_D) * 2ULL) +
-         static_cast<uint64_t>(n_gdp) * est_h_l * (64ULL * 64ULL * 4ULL + 704ULL * 4ULL * 4ULL));
+        static_cast<uint64_t>(n_mqa) * static_cast<uint64_t>(cfg.max_context) *
+        (kv_bytes_per_tok_layer + static_cast<uint64_t>(idx_D) * 2ULL);
+    if (pre_kvr == KvRamPolicy::ForceOn && min_nv_free > 0ULL) {
+      est_mqa_kv_per_nv = std::min<uint64_t>(est_mqa_kv_per_nv, min_nv_free / static_cast<uint64_t>(50));
+    } else if (pre_kvr == KvRamPolicy::Auto && est_nv_slack == 0ULL && min_nv_free > 0ULL) {
+      est_mqa_kv_per_nv = std::min<uint64_t>(est_mqa_kv_per_nv, (min_nv_free * static_cast<uint64_t>(6)) / static_cast<uint64_t>(100));
+    }
+    const uint64_t est_kv_per_nv =
+        est_mqa_kv_per_nv +
+        static_cast<uint64_t>(cfg.max_requests) *
+            static_cast<uint64_t>(n_gdp) * est_h_l * (64ULL * 64ULL * 4ULL + 704ULL * 4ULL * 4ULL);
     const uint64_t avail_after_dense_kv =
         (min_nv_free > est_dense_per_nv + est_kv_per_nv)
             ? (min_nv_free - est_dense_per_nv - est_kv_per_nv)
@@ -1632,6 +1646,11 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
     }
   }
 
+  // Allocate per-rank MQA/MTP KV caches (Flat VRAM or Paged Hybrid VRAM + Zero-Copy Mapped Pinned RAM)
+  // AFTER dense weights, scratch, LL8 rings, and DFlash2 are allocated and BEFORE ep_aux balancing and
+  // expert residency packing so expert loaders see exact post-KV VRAM headroom.
+  allocate_all_ranks_kv_cache();
+
   // Dynamic VRAM-aware ep_aux_exps balancing + auto-fallback verification:
   // If NVLink ranks are tighter than default (e.g. --mode exact, long --ctx, or high --max-requests)
   // while PCIe aux has spare VRAM, shift trunk experts onto PCIe aux. When any trunk MoE layer is
@@ -2161,6 +2180,7 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
   info.offloading = any_offload;
   info.tp_ep = (W > 1);
   info.p2p_nvlink = p2p_nvlink;
+  info.has_remote_pp = remote_pp_active;
   const uint64_t total_vram_res_all = total_res_bytes_all + remote_res_bytes_all;
   info.expert_residency = total_exp_bytes_all > 0
                               ? static_cast<double>(total_vram_res_all) / static_cast<double>(total_exp_bytes_all)
@@ -2176,6 +2196,34 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
       kv_v_span_bytes(kv_mode, 256ULL) + kv_v_scale_span_bytes(kv_mode, 256ULL) +
       128ULL * idx_eb;
   info.kv_bytes_per_token = mqa_layers_tot * per_layer_kv_tok;
+  info.kv_vram_bytes = 0ULL;
+  info.kv_ram_bytes = 0ULL;
+  info.kv_vram_pages = 0;
+  info.kv_ram_pages = 0;
+  info.kv_paged = false;
+  info.kv_idx_in_vram = true;
+  uint64_t rep_kv_vram_b = 0ULL;
+  uint64_t rep_kv_ram_b = 0ULL;
+  int n_paged_kv_ranks = 0;
+  for (int r = 0; r < W; ++r) {
+    const RankCtx& Rk = ranks[static_cast<size_t>(r)];
+    info.kv_vram_bytes += Rk.kv_vram_bytes;
+    info.kv_ram_bytes += Rk.kv_ram_bytes;
+    if (Rk.kv_pool.enabled) {
+      info.kv_paged = true;
+      if (!Rk.kv_pool.idx_in_vram) info.kv_idx_in_vram = false;
+      if (n_paged_kv_ranks == 0) {
+        info.kv_vram_pages = Rk.kv_pool.usable_vram_pages;
+        info.kv_ram_pages = Rk.kv_pool.usable_ram_pages;
+        rep_kv_vram_b = Rk.kv_vram_bytes;
+        rep_kv_ram_b = Rk.kv_ram_bytes;
+      } else {
+        info.kv_vram_pages = std::min(info.kv_vram_pages, Rk.kv_pool.usable_vram_pages);
+        info.kv_ram_pages = std::min(info.kv_ram_pages, Rk.kv_pool.usable_ram_pages);
+      }
+      ++n_paged_kv_ranks;
+    }
+  }
   info.snapshot_bytes = static_cast<uint64_t>(n_gdp) *
                         (static_cast<uint64_t>(H_gdp) * 64ULL * 128ULL + 3ULL * static_cast<uint64_t>(H_gdp) * 704ULL) *
                         sizeof(float);
@@ -2335,6 +2383,27 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
       s3_tag,
       lora_tag,
       st.load_s);
+  if (info.kv_paged) {
+    const char* kv_tag = (info.kv_vram_pages == 0 && info.kv_ram_pages > 0)
+                             ? "[KV-RAM]"
+                             : ((info.kv_ram_pages > 0) ? "[KV-HYBRID]" : "[KV-PAGED]");
+    const char* idx_tier_s = info.kv_idx_in_vram
+                                 ? "VRAM"
+                                 : ((info.kv_vram_pages == 0) ? "RAM" : "hybrid");
+    const double dsa_cap_mib =
+        static_cast<double>(dsa_score_rows(std::max(cfg.max_rows, cfg.prefill_chunk)) *
+                            static_cast<size_t>(cfg.max_context) * sizeof(float)) /
+        (1024.0 * 1024.0);
+    info.load_report += std::format(
+        "mistral5: {} vram_pages={} ({} tok, {:.1f} MiB/rank), ram_pages={} ({} tok, {:.1f} MiB/rank), "
+        "idx_tier={}, d_idx_scores_cap={:.1f} MiB (slice={})\n",
+        kv_tag,
+        info.kv_vram_pages, static_cast<int64_t>(info.kv_vram_pages) * kern::kM5KvPage,
+        static_cast<double>(rep_kv_vram_b) / (1024.0 * 1024.0),
+        info.kv_ram_pages, static_cast<int64_t>(info.kv_ram_pages) * kern::kM5KvPage,
+        static_cast<double>(rep_kv_ram_b) / (1024.0 * 1024.0),
+        idx_tier_s, dsa_cap_mib, dsa_slice_rows());
+  }
 }
 
 
@@ -2661,6 +2730,40 @@ void Mistral5Engine::Impl::destroy_rank(RankCtx& Rk) {
   free_dev(reinterpret_cast<void*&>(Rk.d_mtp_kv_k_scale));
   free_dev(reinterpret_cast<void*&>(Rk.d_mtp_kv_v_scale));
   free_dev(Rk.d_mtp_idx_k);
+  auto free_host_mapped = [](void*& hp) {
+    if (hp) {
+      (void)cudaFreeHost(hp);
+      hp = nullptr;
+    }
+  };
+  free_host_mapped(Rk.h_kv_k_ram);
+  free_host_mapped(Rk.h_kv_v_ram);
+  free_host_mapped(reinterpret_cast<void*&>(Rk.h_kv_k_scale_ram));
+  free_host_mapped(reinterpret_cast<void*&>(Rk.h_kv_v_scale_ram));
+  free_host_mapped(Rk.h_idx_k_ram);
+  Rk.d_kv_k_ram = nullptr;
+  Rk.d_kv_v_ram = nullptr;
+  Rk.d_kv_k_scale_ram = nullptr;
+  Rk.d_kv_v_scale_ram = nullptr;
+  Rk.d_idx_k_ram = nullptr;
+  free_host_mapped(Rk.h_mtp_kv_k_ram);
+  free_host_mapped(Rk.h_mtp_kv_v_ram);
+  free_host_mapped(reinterpret_cast<void*&>(Rk.h_mtp_kv_k_scale_ram));
+  free_host_mapped(reinterpret_cast<void*&>(Rk.h_mtp_kv_v_scale_ram));
+  free_host_mapped(Rk.h_mtp_idx_k_ram);
+  Rk.d_mtp_kv_k_ram = nullptr;
+  Rk.d_mtp_kv_v_ram = nullptr;
+  Rk.d_mtp_kv_k_scale_ram = nullptr;
+  Rk.d_mtp_kv_v_scale_ram = nullptr;
+  Rk.d_mtp_idx_k_ram = nullptr;
+  free_dev(reinterpret_cast<void*&>(Rk.kv_pool.d_bt));
+  if (Rk.kv_pool.h_bt) {
+    (void)cudaFreeHost(Rk.kv_pool.h_bt);
+    Rk.kv_pool.h_bt = nullptr;
+  }
+  Rk.kv_pool.enabled = false;
+  Rk.kv_vram_bytes = 0ULL;
+  Rk.kv_ram_bytes = 0ULL;
   for (auto& slot_binds : Rk.lora_slots) {
     for (auto& b : slot_binds) {
       void* pa = const_cast<float*>(b.a);
@@ -3626,35 +3729,14 @@ void Mistral5Engine::Impl::load_rank_dense_and_scratch(RankCtx& Rk, std::vector<
     }
   }
 
-  // Allocate per-slot state pools (sized to this stage's local GDP/MQA layers!)
-  const size_t k_row_b = static_cast<size_t>(kv_k_span_bytes(kv_mode, 256ULL));
-  const size_t v_row_b = static_cast<size_t>(kv_v_span_bytes(kv_mode, 256ULL));
-  const size_t ks_row_b = static_cast<size_t>(kv_k_scale_span_bytes(kv_mode, 256ULL));
-  const size_t vs_row_b = static_cast<size_t>(kv_v_scale_span_bytes(kv_mode, 256ULL));
-  const size_t idx_eb = kv_is_f32() ? sizeof(float) : sizeof(__half);
+  // Allocate per-slot non-KV state pools (MQA/MTP KV caches are allocated in allocate_all_ranks_kv_cache()).
   if (Rk.n_gdp_local > 0) {
     VX_CK_ALLOC(cudaMalloc(&Rk.d_gdp_S, static_cast<size_t>(cfg.max_requests) * Rk.n_gdp_local * Rk.H_l * 64 * 128 * sizeof(float)));
     VX_CK_ALLOC(cudaMalloc(&Rk.d_gdp_conv, static_cast<size_t>(cfg.max_requests) * Rk.n_gdp_local * 3 * Rk.H_l * 704 * sizeof(float)));
   }
-  if (Rk.n_mqa_local > 0) {
-    const size_t n_toks = static_cast<size_t>(cfg.max_requests) * Rk.n_mqa_local * cfg.max_context;
-    VX_CK_ALLOC(cudaMalloc(&Rk.d_kv_k, n_toks * k_row_b));
-    VX_CK_ALLOC(cudaMalloc(&Rk.d_kv_v, n_toks * v_row_b));
-    if (ks_row_b > 0) VX_CK_ALLOC(cudaMalloc(&Rk.d_kv_k_scale, n_toks * ks_row_b));
-    if (vs_row_b > 0) VX_CK_ALLOC(cudaMalloc(&Rk.d_kv_v_scale, n_toks * vs_row_b));
-    VX_CK_ALLOC(cudaMalloc(&Rk.d_idx_k, n_toks * 128 * idx_eb));
-  }
   if (Rk.owns_head_and_mtp) {
     VX_CK_ALLOC(cudaMalloc(&Rk.d_slot_h_final, static_cast<size_t>(cfg.max_requests) * D * sizeof(float)));
     VX_CK_ALLOC(cudaMalloc(&Rk.d_slot_h_mtp, static_cast<size_t>(cfg.max_requests) * D * sizeof(float)));
-    if (mtp_mf) {
-      const size_t n_mtoks = static_cast<size_t>(cfg.max_requests) * cfg.max_context;
-      VX_CK_ALLOC(cudaMalloc(&Rk.d_mtp_kv_k, n_mtoks * k_row_b));
-      VX_CK_ALLOC(cudaMalloc(&Rk.d_mtp_kv_v, n_mtoks * v_row_b));
-      if (ks_row_b > 0) VX_CK_ALLOC(cudaMalloc(&Rk.d_mtp_kv_k_scale, n_mtoks * ks_row_b));
-      if (vs_row_b > 0) VX_CK_ALLOC(cudaMalloc(&Rk.d_mtp_kv_v_scale, n_mtoks * vs_row_b));
-      VX_CK_ALLOC(cudaMalloc(&Rk.d_mtp_idx_k, n_mtoks * 128 * idx_eb));
-    }
   }
   if (mtp_mf || remote_pp_has_mtp || d2_want_live || (is_remote_head && cfg.draft_depth > 0)) {
     // Speculative verify temporary state snapshots use flat row index `chain_offs[ci] + t` (0..max_ver_rows-1).
@@ -3752,13 +3834,16 @@ void Mistral5Engine::Impl::load_rank_dense_and_scratch(RankCtx& Rk, std::vector<
   VX_CK_ALLOC(cudaMalloc(&Rk.d_q_ln, static_cast<size_t>(br) * D * sizeof(float)));
   VX_CK_ALLOC(cudaMalloc(&Rk.d_idx_q, static_cast<size_t>(br) * idx_H * idx_D * sizeof(float)));
   VX_CK_ALLOC(cudaMalloc(&Rk.d_idx_w, static_cast<size_t>(br) * idx_H * sizeof(float)));
-  // Pre-allocate fixed-address graph-only DSA scratch for kLl8MaxRows when sparse attention can trigger (P1-01).
+  // Pre-allocate fixed-address graph-only DSA scratch for kLl8MaxRows when sparse attention can trigger
+  // and table stays within the 64 MiB cap (larger contexts allocate lazily in ensure_dsa_graph_scratch).
   if (!pp_multi && (Rk.n_mqa_local > 0 || (Rk.owns_head_and_mtp && mtp_mf)) && cfg.max_context > idx_topk) {
     const size_t sc_b = static_cast<size_t>(kLl8MaxRows) * static_cast<size_t>(cfg.max_context) * sizeof(float);
     const size_t tk_b = static_cast<size_t>(kLl8MaxRows) * static_cast<size_t>(idx_topk) * sizeof(int32_t);
-    VX_CK_ALLOC(cudaMalloc(&Rk.d_idx_scores_graph, sc_b));
-    VX_CK_ALLOC(cudaMalloc(&Rk.d_idx_topk_graph, tk_b));
-    VX_CK(cudaMemset(Rk.d_idx_topk_graph, 0, tk_b));
+    if (sc_b <= (64ULL << 20)) {
+      VX_CK_ALLOC(cudaMalloc(&Rk.d_idx_scores_graph, sc_b));
+      VX_CK_ALLOC(cudaMalloc(&Rk.d_idx_topk_graph, tk_b));
+      VX_CK(cudaMemset(Rk.d_idx_topk_graph, 0, tk_b));
+    }
   }
   const size_t split_attn_slots = std::max<size_t>(static_cast<size_t>(std::max(cfg.max_rows, 64)) * 16ULL,
                                                    static_cast<size_t>(br));
@@ -5684,11 +5769,12 @@ size_t Mistral5Engine::Impl::lazy_prefill_scratch_reserve_bytes(const RankCtx& R
       reserve += (max_topk - Rk.idx_topk_cap) * sizeof(int32_t);
     }
     if (!pp_multi) {
-      if (!Rk.d_idx_scores_graph) {
-        reserve += static_cast<size_t>(kLl8MaxRows) * static_cast<size_t>(cfg.max_context) * sizeof(float);
-      }
-      if (!Rk.d_idx_topk_graph) {
-        reserve += static_cast<size_t>(kLl8MaxRows) * static_cast<size_t>(idx_topk) * sizeof(int32_t);
+      const size_t g_sc_b = static_cast<size_t>(kLl8MaxRows) * static_cast<size_t>(cfg.max_context) * sizeof(float);
+      if (g_sc_b <= (64ULL << 20)) {
+        if (!Rk.d_idx_scores_graph) reserve += g_sc_b;
+        if (!Rk.d_idx_topk_graph) {
+          reserve += static_cast<size_t>(kLl8MaxRows) * static_cast<size_t>(idx_topk) * sizeof(int32_t);
+        }
       }
     }
   }
@@ -6078,6 +6164,633 @@ void Mistral5Engine::Impl::free_pp_multi_resources() noexcept {
   }
 }
 
+// ---- Paged Hybrid VRAM + Mapped Pinned RAM KV Cache Allocation & Page Lifecycle ----
+
+void Mistral5Engine::Impl::allocate_all_ranks_kv_cache() {
+  const size_t k_row_b = static_cast<size_t>(kv_k_span_bytes(kv_mode, 256ULL));
+  const size_t v_row_b = static_cast<size_t>(kv_v_span_bytes(kv_mode, 256ULL));
+  const size_t ks_row_b = static_cast<size_t>(kv_k_scale_span_bytes(kv_mode, 256ULL));
+  const size_t vs_row_b = static_cast<size_t>(kv_v_scale_span_bytes(kv_mode, 256ULL));
+  const size_t idx_eb = kv_is_f32() ? sizeof(float) : sizeof(__half);
+  const size_t idx_row_b = 128ULL * idx_eb;
+  const uint64_t kv_tok_b = static_cast<uint64_t>(k_row_b + v_row_b + ks_row_b + vs_row_b);
+  const int32_t max_pages = (cfg.max_context + kern::kM5KvPage - 1) >> kern::kM5KvPageShift;
+  const int32_t full_static_pages = cfg.max_requests * max_pages;
+  const KvRamPolicy eff_policy = detail::resolve_m5_kv_ram_policy(cfg);
+
+  // Honor explicit tuning fields AND environment vars (VX_KV_POOL_PAGES / VX_KV_RAM_PAGES / VX_KV_BUDGET_MB)
+  // even when Mistral5Config is constructed programmatically outside parse_mistral5_config().
+  bool eff_pool_pages_set = cfg.kv_pool_pages_set;
+  int32_t eff_pool_pages = cfg.kv_pool_pages;
+  if (!eff_pool_pages_set) {
+    if (const char* e = std::getenv("VX_KV_POOL_PAGES"); e && *e) {
+      eff_pool_pages_set = true;
+      eff_pool_pages = std::max(0, std::atoi(e));
+    }
+  }
+  bool eff_ram_pages_set = cfg.kv_ram_pages_set;
+  int32_t eff_ram_pages = cfg.kv_ram_pages;
+  if (!eff_ram_pages_set) {
+    if (const char* e = std::getenv("VX_KV_RAM_PAGES"); e && *e) {
+      eff_ram_pages_set = true;
+      eff_ram_pages = std::max(0, std::atoi(e));
+    }
+  }
+  int64_t eff_vram_mb = cfg.kv_vram_mb;
+  if (eff_vram_mb <= 0) {
+    if (const char* e = std::getenv("VX_KV_BUDGET_MB"); e && *e) {
+      eff_vram_mb = std::max<int64_t>(0, std::atoll(e));
+    }
+  }
+  const bool has_explicit_vram_override = eff_pool_pages_set || (eff_vram_mb > 0);
+
+  // Step 1: Probe per-rank free VRAM, total VRAM, host-mapping capability, and exact expert weight bytes.
+  std::vector<uint64_t> rank_usable_vram(static_cast<size_t>(W), 0ULL);
+  std::vector<uint64_t> rank_total_vram(static_cast<size_t>(W), 0ULL);
+  std::vector<uint64_t> rank_exp_bytes(static_cast<size_t>(W), 0ULL);
+  std::vector<uint8_t> rank_can_map(static_cast<size_t>(W), 0u);
+  std::vector<uint8_t> rank_has_kv(static_cast<size_t>(W), 0u);
+  int n_kv_ranks = 0;
+  uint64_t sum_usable_vram = 0ULL;
+  uint64_t sum_exp_bytes = 0ULL;
+  for (int r = 0; r < W; ++r) {
+    const RankCtx& Rk = ranks[static_cast<size_t>(r)];
+    VX_CK(cudaSetDevice(Rk.dev));
+    size_t vf = 0, vt = 0;
+    if (cudaMemGetInfo(&vf, &vt) != cudaSuccess) {
+      (void)cudaGetLastError();
+      vf = 0;
+      vt = 0;
+    }
+    const uint64_t lazy_res = static_cast<uint64_t>(lazy_prefill_scratch_reserve_bytes(Rk));
+    rank_usable_vram[static_cast<size_t>(r)] =
+        compute_m5_usable_vram_after_wddm(Rk.dev, vf, vt, cfg.vram_margin_gb, lazy_res);
+    rank_total_vram[static_cast<size_t>(r)] = static_cast<uint64_t>(vt);
+    int can_map = 0;
+    if (cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, Rk.dev) == cudaSuccess && can_map != 0) {
+      rank_can_map[static_cast<size_t>(r)] = 1u;
+    } else {
+      (void)cudaGetLastError();
+    }
+    uint64_t eb = 0ULL;
+    for (int l = Rk.layer_beg; l < Rk.layer_end; ++l) {
+      if (ffn_kinds[static_cast<size_t>(l)] != model::FfnKind::MoE) continue;
+      const MoeLayerWeights& m = Rk.layers[static_cast<size_t>(l)].moe;
+      if (m.E_l > 0 && static_cast<size_t>(m.e0 + m.E_l) < m.gguf_up_off.size() &&
+          static_cast<size_t>(m.e0 + m.E_l) < m.gguf_dn_off.size()) {
+        eb += (m.gguf_up_off[static_cast<size_t>(m.e0 + m.E_l)] - m.gguf_up_off[static_cast<size_t>(m.e0)]) +
+              (m.gguf_dn_off[static_cast<size_t>(m.e0 + m.E_l)] - m.gguf_dn_off[static_cast<size_t>(m.e0)]);
+      }
+    }
+    if (Rk.mtp.loaded) {
+      const MoeLayerWeights& mm = Rk.mtp.moe;
+      if (mm.E_l > 0 && static_cast<size_t>(mm.e0 + mm.E_l) < mm.gguf_up_off.size() &&
+          static_cast<size_t>(mm.e0 + mm.E_l) < mm.gguf_dn_off.size()) {
+        eb += (mm.gguf_up_off[static_cast<size_t>(mm.e0 + mm.E_l)] - mm.gguf_up_off[static_cast<size_t>(mm.e0)]) +
+              (mm.gguf_dn_off[static_cast<size_t>(mm.e0 + mm.E_l)] - mm.gguf_dn_off[static_cast<size_t>(mm.e0)]);
+      }
+    }
+    rank_exp_bytes[static_cast<size_t>(r)] = eb;
+    sum_usable_vram += rank_usable_vram[static_cast<size_t>(r)];
+    sum_exp_bytes += eb;
+    const bool has_kv = !Rk.is_ep_aux && (Rk.n_mqa_local > 0 || (Rk.owns_head_and_mtp && mtp_mf));
+    if (has_kv) {
+      rank_has_kv[static_cast<size_t>(r)] = 1u;
+      ++n_kv_ranks;
+    }
+  }
+  if (n_kv_ranks == 0) return;
+
+  // Step 2: Estimate S3 host-offload expert bytes so mapped pinned KV never starves host RAM or OOM-kills.
+  uint64_t est_s3_host_exp_bytes = 0ULL;
+  if (cfg.remote_aux.empty()) {
+    if (!ep_aux || sum_exp_bytes > sum_usable_vram) {
+      for (int r = 0; r < W; ++r) {
+        if (rank_exp_bytes[static_cast<size_t>(r)] > rank_usable_vram[static_cast<size_t>(r)]) {
+          est_s3_host_exp_bytes += rank_exp_bytes[static_cast<size_t>(r)];
+        }
+      }
+    }
+  }
+  const uint64_t avail_ram = platform::ram_probe().avail;
+  const uint64_t ram_reserve = std::max<uint64_t>(3ULL << 30, avail_ram / 4ULL);
+  const uint64_t host_kv_budget_total =
+      (avail_ram > est_s3_host_exp_bytes + ram_reserve) ? (avail_ram - est_s3_host_exp_bytes - ram_reserve) : 0ULL;
+  const uint64_t host_kv_budget_per_rank =
+      host_kv_budget_total / static_cast<uint64_t>(std::max(1, n_kv_ranks));
+
+  // Helper to cleanly free partially allocated mapped pinned RAM KV buffers on OOM backoff.
+  auto free_rank_kv_ram = [](RankCtx& Rk) noexcept {
+    auto fh = [](void*& hp) noexcept {
+      if (hp) {
+        (void)cudaFreeHost(hp);
+        hp = nullptr;
+      }
+    };
+    fh(Rk.h_kv_k_ram);
+    fh(Rk.h_kv_v_ram);
+    fh(reinterpret_cast<void*&>(Rk.h_kv_k_scale_ram));
+    fh(reinterpret_cast<void*&>(Rk.h_kv_v_scale_ram));
+    fh(Rk.h_idx_k_ram);
+    Rk.d_kv_k_ram = nullptr;
+    Rk.d_kv_v_ram = nullptr;
+    Rk.d_kv_k_scale_ram = nullptr;
+    Rk.d_kv_v_scale_ram = nullptr;
+    Rk.d_idx_k_ram = nullptr;
+    fh(Rk.h_mtp_kv_k_ram);
+    fh(Rk.h_mtp_kv_v_ram);
+    fh(reinterpret_cast<void*&>(Rk.h_mtp_kv_k_scale_ram));
+    fh(reinterpret_cast<void*&>(Rk.h_mtp_kv_v_scale_ram));
+    fh(Rk.h_mtp_idx_k_ram);
+    Rk.d_mtp_kv_k_ram = nullptr;
+    Rk.d_mtp_kv_v_ram = nullptr;
+    Rk.d_mtp_kv_k_scale_ram = nullptr;
+    Rk.d_mtp_kv_v_scale_ram = nullptr;
+    Rk.d_mtp_idx_k_ram = nullptr;
+  };
+
+  auto alloc_mapped_slab = [](void*& h_ptr, void*& d_ptr, size_t bytes) noexcept -> bool {
+    h_ptr = nullptr;
+    d_ptr = nullptr;
+    if (bytes == 0) return true;
+    if (cudaHostAlloc(&h_ptr, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+      (void)cudaGetLastError();
+      h_ptr = nullptr;
+      return false;
+    }
+    if (cudaHostGetDevicePointer(&d_ptr, h_ptr, 0) != cudaSuccess) {
+      (void)cudaGetLastError();
+      (void)cudaFreeHost(h_ptr);
+      h_ptr = nullptr;
+      d_ptr = nullptr;
+      return false;
+    }
+    return true;
+  };
+
+  // Step 3: Decide per-rank KV tiering (Flat VRAM vs Paged Hybrid VRAM+RAM vs Pure RAM) and allocate.
+  for (int r = 0; r < W; ++r) {
+    if (!rank_has_kv[static_cast<size_t>(r)]) continue;
+    RankCtx& Rk = ranks[static_cast<size_t>(r)];
+    VX_CK(cudaSetDevice(Rk.dev));
+
+    const uint64_t n_trunk_l = static_cast<uint64_t>(std::max(0, Rk.n_mqa_local));
+    const uint64_t n_mtp_l = (Rk.owns_head_and_mtp && mtp_mf) ? 1ULL : 0ULL;
+    const uint64_t n_tot_l = n_trunk_l + n_mtp_l;
+    if (n_tot_l == 0ULL) continue;
+
+    const uint64_t kv_page_b = n_tot_l * static_cast<uint64_t>(kern::kM5KvPage) * kv_tok_b;
+    const uint64_t idx_page_b = n_tot_l * static_cast<uint64_t>(kern::kM5KvPage) * static_cast<uint64_t>(idx_row_b);
+    const uint64_t full_page_b = kv_page_b + idx_page_b;
+    const uint64_t full_static_flat_b =
+        static_cast<uint64_t>(cfg.max_requests) * static_cast<uint64_t>(cfg.max_context) * n_tot_l *
+        (kv_tok_b + static_cast<uint64_t>(idx_row_b));
+    const uint64_t bt_bytes =
+        static_cast<uint64_t>(cfg.max_requests) * static_cast<uint64_t>(max_pages) * sizeof(int32_t);
+    const uint64_t usable_vram = rank_usable_vram[static_cast<size_t>(r)];
+    const uint64_t total_vram = rank_total_vram[static_cast<size_t>(r)];
+    const uint64_t exp_b = rank_exp_bytes[static_cast<size_t>(r)];
+    const bool can_map = (rank_can_map[static_cast<size_t>(r)] != 0u);
+    const bool can_ram_kv = can_map && (host_kv_budget_per_rank >= full_page_b * 2ULL);
+
+    bool use_paged = false;
+    int32_t usable_vram_pg = 0;
+    int32_t usable_ram_pg = 0;
+    bool idx_in_vram = true;
+
+    if (eff_policy == KvRamPolicy::ForceOff) {
+      if (!has_explicit_vram_override) {
+        use_paged = false;
+      } else {
+        use_paged = true;
+        if (eff_pool_pages_set) {
+          usable_vram_pg = std::clamp<int32_t>(eff_pool_pages, 1, full_static_pages);
+        } else {
+          const uint64_t bud_b = static_cast<uint64_t>(eff_vram_mb) << 20;
+          const uint64_t fit = (bud_b > bt_bytes + full_page_b) ? ((bud_b - bt_bytes) / full_page_b - 1ULL) : 1ULL;
+          usable_vram_pg = static_cast<int32_t>(std::clamp<uint64_t>(fit, 1ULL, static_cast<uint64_t>(full_static_pages)));
+        }
+        usable_ram_pg = 0;
+        idx_in_vram = true;
+      }
+    } else if (eff_policy == KvRamPolicy::ForceOn) {
+      if (!can_map) {
+        std::fprintf(stderr,
+                     "mistral5: warning: --kv-ram requested on GPU %d without cudaDevAttrCanMapHostMemory; "
+                     "falling back to VRAM KV\n",
+                     Rk.dev);
+        use_paged = false;
+      } else {
+        use_paged = true;
+        if (eff_pool_pages_set) {
+          usable_vram_pg = std::clamp<int32_t>(eff_pool_pages, 0, full_static_pages);
+        } else if (eff_vram_mb > 0) {
+          const uint64_t bud_b = static_cast<uint64_t>(eff_vram_mb) << 20;
+          const uint64_t fit = (bud_b > bt_bytes + full_page_b) ? ((bud_b - bt_bytes) / full_page_b - 1ULL) : 0ULL;
+          usable_vram_pg = static_cast<int32_t>(std::min<uint64_t>(fit, static_cast<uint64_t>(full_static_pages)));
+        } else {
+          // Default --kv-ram: keep a lean hot VRAM ring (<= 2% VRAM, 64..128 pages = 4K..8K tok) so
+          // short/medium prompts run at full HBM speed while 95%+ of long-ctx KV lives in mapped RAM!
+          // Drop to pure 0 B VRAM KV when VRAM is too tight for even 16 hot pages + sink.
+          if (usable_vram < bt_bytes + 17ULL * full_page_b) {
+            usable_vram_pg = 0;
+          } else {
+            const uint64_t cap_2pct = std::max<uint64_t>(total_vram / 50ULL, usable_vram / 50ULL);
+            const uint64_t fit_2pct = (cap_2pct > full_page_b) ? (cap_2pct / full_page_b - 1ULL) : 0ULL;
+            int32_t hot_pg = static_cast<int32_t>(std::clamp<uint64_t>(fit_2pct, 64ULL, 128ULL));
+            if (full_static_pages <= 64) {
+              hot_pg = std::min<int32_t>(hot_pg, std::max<int32_t>(0, full_static_pages / 2));
+            } else {
+              hot_pg = std::min<int32_t>(hot_pg, full_static_pages - 1);
+            }
+            usable_vram_pg = hot_pg;
+          }
+        }
+        // Never exceed usable_vram with hot VRAM pages.
+        if (usable_vram_pg > 0) {
+          const uint64_t max_vram_fit =
+              (usable_vram > bt_bytes + full_page_b) ? ((usable_vram - bt_bytes) / full_page_b - 1ULL) : 0ULL;
+          usable_vram_pg = static_cast<int32_t>(std::min<uint64_t>(static_cast<uint64_t>(usable_vram_pg), max_vram_fit));
+        }
+        const int32_t alloc_vram_try = (usable_vram_pg > 0) ? (usable_vram_pg + 1) : 0;
+        const int32_t want_ram_pg = eff_ram_pages_set
+                                        ? std::max<int32_t>(0, eff_ram_pages)
+                                        : std::max<int32_t>(0, full_static_pages - usable_vram_pg);
+        if (alloc_vram_try == 0) {
+          idx_in_vram = false;
+        } else {
+          const uint64_t tot_idx_b = static_cast<uint64_t>(alloc_vram_try + want_ram_pg) * idx_page_b;
+          const uint64_t vram_kv_only_b = static_cast<uint64_t>(alloc_vram_try) * kv_page_b;
+          const uint64_t idx_cap_b = (usable_vram * 2ULL) / 100ULL;
+          idx_in_vram = (tot_idx_b <= idx_cap_b) &&
+                        (vram_kv_only_b + tot_idx_b + bt_bytes + exp_b <= usable_vram);
+        }
+        const uint64_t ram_page_b = idx_in_vram ? kv_page_b : full_page_b;
+        const uint64_t sink_ram_extra = (alloc_vram_try == 0) ? 1ULL : 0ULL;
+        const uint64_t max_fit_ram_pg =
+            (host_kv_budget_per_rank > sink_ram_extra * ram_page_b)
+                ? (host_kv_budget_per_rank / ram_page_b - sink_ram_extra)
+                : 0ULL;
+        if (eff_ram_pages_set) {
+          usable_ram_pg = want_ram_pg;
+        } else {
+          usable_ram_pg = static_cast<int32_t>(std::min<uint64_t>(static_cast<uint64_t>(want_ram_pg), max_fit_ram_pg));
+        }
+      }
+    } else {
+      // Auto policy (default):
+      // Stay 100% Legacy Flat VRAM when full static KV + 100% of rank experts + lazy scratch + margin all fit!
+      const bool fits_all_flat = (usable_vram >= full_static_flat_b + exp_b);
+      if (fits_all_flat && !has_explicit_vram_override && !(eff_ram_pages_set && eff_ram_pages > 0)) {
+        use_paged = false;
+      } else if (!can_ram_kv && !has_explicit_vram_override) {
+        if (usable_vram >= full_static_flat_b) {
+          use_paged = false;
+        } else {
+          use_paged = true;
+          const uint64_t fit_v =
+              (usable_vram > bt_bytes + full_page_b) ? ((usable_vram - bt_bytes) / full_page_b - 1ULL) : 1ULL;
+          usable_vram_pg = static_cast<int32_t>(std::clamp<uint64_t>(fit_v, 1ULL, static_cast<uint64_t>(full_static_pages)));
+          usable_ram_pg = 0;
+          idx_in_vram = true;
+        }
+      } else {
+        // Expert offload active OR full KV would starve experts / OOM: auto-enable Paged Hybrid VRAM+RAM KV!
+        use_paged = true;
+        const int32_t min_hot_pg = std::min<int32_t>(64, max_pages);
+        const uint64_t vram_share_cap = (usable_vram * 6ULL) / 100ULL;
+        if (eff_pool_pages_set) {
+          usable_vram_pg = std::clamp<int32_t>(eff_pool_pages, 0, full_static_pages);
+        } else if (eff_vram_mb > 0) {
+          const uint64_t bud_b = static_cast<uint64_t>(eff_vram_mb) << 20;
+          const uint64_t fit = (bud_b > bt_bytes + full_page_b) ? ((bud_b - bt_bytes) / full_page_b - 1ULL) : 0ULL;
+          usable_vram_pg = static_cast<int32_t>(std::min<uint64_t>(fit, static_cast<uint64_t>(full_static_pages)));
+        } else {
+          uint64_t hot_budget_b = vram_share_cap;
+          if (usable_vram > exp_b) {
+            // Experts can fit 100% in VRAM if we keep KV hot ring within spare headroom above experts!
+            const uint64_t spare_above_exp = usable_vram - exp_b;
+            hot_budget_b = std::min(vram_share_cap, spare_above_exp);
+          } else {
+            // True S3 expert offload: keep a lean hot VRAM ring (min_hot_pg..128 pages <= 6% VRAM)
+            // so short/medium prompts run at full HBM speed while freeing max VRAM for routed experts.
+            const uint64_t lean_cap_b =
+                static_cast<uint64_t>(std::min<int32_t>(128, max_pages) + 1) * full_page_b + bt_bytes;
+            hot_budget_b = std::min(vram_share_cap, lean_cap_b);
+          }
+          const uint64_t min_hot_b = static_cast<uint64_t>(min_hot_pg + 1) * full_page_b + bt_bytes;
+          if (hot_budget_b < min_hot_b && usable_vram >= min_hot_b) {
+            hot_budget_b = min_hot_b;
+          }
+          const uint64_t fit_v =
+              (hot_budget_b > bt_bytes + full_page_b) ? ((hot_budget_b - bt_bytes) / full_page_b - 1ULL) : 0ULL;
+          usable_vram_pg = static_cast<int32_t>(std::min<uint64_t>(fit_v, static_cast<uint64_t>(full_static_pages)));
+        }
+        if (usable_vram_pg > 0) {
+          const uint64_t max_vram_fit =
+              (usable_vram > bt_bytes + full_page_b) ? ((usable_vram - bt_bytes) / full_page_b - 1ULL) : 0ULL;
+          usable_vram_pg = static_cast<int32_t>(std::min<uint64_t>(static_cast<uint64_t>(usable_vram_pg), max_vram_fit));
+        }
+        // If auto hot VRAM already covers 100% of static pages without overrides, stay legacy flat (zero overhead).
+        if (usable_vram_pg >= full_static_pages && !has_explicit_vram_override &&
+            !(eff_ram_pages_set && eff_ram_pages > 0)) {
+          use_paged = false;
+        } else {
+          const int32_t alloc_vram_try = (usable_vram_pg > 0) ? (usable_vram_pg + 1) : 0;
+          const int32_t want_ram_pg = eff_ram_pages_set
+                                          ? std::max<int32_t>(0, eff_ram_pages)
+                                          : std::max<int32_t>(0, full_static_pages - usable_vram_pg);
+          if (alloc_vram_try == 0) {
+            idx_in_vram = false;
+          } else {
+            const uint64_t tot_idx_b = static_cast<uint64_t>(alloc_vram_try + want_ram_pg) * idx_page_b;
+            const uint64_t vram_kv_only_b = static_cast<uint64_t>(alloc_vram_try) * kv_page_b;
+            idx_in_vram = (tot_idx_b <= vram_share_cap) &&
+                          (vram_kv_only_b + tot_idx_b + bt_bytes + exp_b <= usable_vram);
+          }
+          const uint64_t ram_page_b = idx_in_vram ? kv_page_b : full_page_b;
+          const uint64_t sink_ram_extra = (alloc_vram_try == 0) ? 1ULL : 0ULL;
+          const uint64_t max_fit_ram_pg =
+              (host_kv_budget_per_rank > sink_ram_extra * ram_page_b)
+                  ? (host_kv_budget_per_rank / ram_page_b - sink_ram_extra)
+                  : 0ULL;
+          usable_ram_pg = eff_ram_pages_set
+                              ? want_ram_pg
+                              : static_cast<int32_t>(std::min<uint64_t>(static_cast<uint64_t>(want_ram_pg), max_fit_ram_pg));
+          if (usable_ram_pg == 0 && !has_explicit_vram_override && usable_vram >= full_static_flat_b) {
+            use_paged = false;
+          }
+        }
+      }
+    }
+
+    if (!use_paged) {
+      // Legacy contiguous flat VRAM allocation: [max_requests, n_kv_layers, max_context, ...]
+      uint64_t flat_b = 0ULL;
+      if (Rk.n_mqa_local > 0) {
+        const size_t n_toks = static_cast<size_t>(cfg.max_requests) * static_cast<size_t>(Rk.n_mqa_local) *
+                              static_cast<size_t>(cfg.max_context);
+        VX_CK_ALLOC(cudaMalloc(&Rk.d_kv_k, n_toks * k_row_b));
+        VX_CK_ALLOC(cudaMalloc(&Rk.d_kv_v, n_toks * v_row_b));
+        if (ks_row_b > 0) VX_CK_ALLOC(cudaMalloc(&Rk.d_kv_k_scale, n_toks * ks_row_b));
+        if (vs_row_b > 0) VX_CK_ALLOC(cudaMalloc(&Rk.d_kv_v_scale, n_toks * vs_row_b));
+        VX_CK_ALLOC(cudaMalloc(&Rk.d_idx_k, n_toks * idx_row_b));
+        flat_b += static_cast<uint64_t>(n_toks) * (kv_tok_b + static_cast<uint64_t>(idx_row_b));
+      }
+      if (Rk.owns_head_and_mtp && mtp_mf) {
+        const size_t n_mtoks = static_cast<size_t>(cfg.max_requests) * static_cast<size_t>(cfg.max_context);
+        VX_CK_ALLOC(cudaMalloc(&Rk.d_mtp_kv_k, n_mtoks * k_row_b));
+        VX_CK_ALLOC(cudaMalloc(&Rk.d_mtp_kv_v, n_mtoks * v_row_b));
+        if (ks_row_b > 0) VX_CK_ALLOC(cudaMalloc(&Rk.d_mtp_kv_k_scale, n_mtoks * ks_row_b));
+        if (vs_row_b > 0) VX_CK_ALLOC(cudaMalloc(&Rk.d_mtp_kv_v_scale, n_mtoks * vs_row_b));
+        VX_CK_ALLOC(cudaMalloc(&Rk.d_mtp_idx_k, n_mtoks * idx_row_b));
+        flat_b += static_cast<uint64_t>(n_mtoks) * (kv_tok_b + static_cast<uint64_t>(idx_row_b));
+      }
+      Rk.kv_vram_bytes = flat_b;
+      Rk.kv_ram_bytes = 0ULL;
+      Rk.flat_kv_ctx_stride = cfg.max_context;
+      continue;
+    }
+
+    // Paged / Hybrid allocation with graceful cudaHostAlloc partial-backoff if pinned RAM is tight.
+    int32_t alloc_vram_pg = (usable_vram_pg > 0) ? (usable_vram_pg + 1) : 0;
+    int32_t sink_ram_extra = (alloc_vram_pg == 0) ? 1 : 0;
+    int32_t alloc_ram_pg = (usable_ram_pg > 0) ? (usable_ram_pg + sink_ram_extra) : 0;
+
+    if (alloc_ram_pg > 0) {
+      bool ram_ok = false;
+      for (int attempt = 0; attempt < 4 && usable_ram_pg > 0; ++attempt) {
+        alloc_ram_pg = usable_ram_pg + sink_ram_extra;
+        const size_t r_tok_trunk =
+            static_cast<size_t>(alloc_ram_pg) * static_cast<size_t>(n_trunk_l) * static_cast<size_t>(kern::kM5KvPage);
+        const size_t r_tok_mtp =
+            static_cast<size_t>(alloc_ram_pg) * static_cast<size_t>(n_mtp_l) * static_cast<size_t>(kern::kM5KvPage);
+        void* ks_h = nullptr;
+        void* ks_d = nullptr;
+        void* vs_h = nullptr;
+        void* vs_d = nullptr;
+        void* mks_h = nullptr;
+        void* mks_d = nullptr;
+        void* mvs_h = nullptr;
+        void* mvs_d = nullptr;
+        bool ok = true;
+        if (r_tok_trunk > 0) {
+          ok = ok && alloc_mapped_slab(Rk.h_kv_k_ram, Rk.d_kv_k_ram, r_tok_trunk * k_row_b);
+          ok = ok && alloc_mapped_slab(Rk.h_kv_v_ram, Rk.d_kv_v_ram, r_tok_trunk * v_row_b);
+          if (ks_row_b > 0) ok = ok && alloc_mapped_slab(ks_h, ks_d, r_tok_trunk * ks_row_b);
+          if (vs_row_b > 0) ok = ok && alloc_mapped_slab(vs_h, vs_d, r_tok_trunk * vs_row_b);
+          Rk.h_kv_k_scale_ram = static_cast<__half*>(ks_h);
+          Rk.d_kv_k_scale_ram = static_cast<__half*>(ks_d);
+          Rk.h_kv_v_scale_ram = static_cast<__half*>(vs_h);
+          Rk.d_kv_v_scale_ram = static_cast<__half*>(vs_d);
+          if (!idx_in_vram) ok = ok && alloc_mapped_slab(Rk.h_idx_k_ram, Rk.d_idx_k_ram, r_tok_trunk * idx_row_b);
+        }
+        if (r_tok_mtp > 0) {
+          ok = ok && alloc_mapped_slab(Rk.h_mtp_kv_k_ram, Rk.d_mtp_kv_k_ram, r_tok_mtp * k_row_b);
+          ok = ok && alloc_mapped_slab(Rk.h_mtp_kv_v_ram, Rk.d_mtp_kv_v_ram, r_tok_mtp * v_row_b);
+          if (ks_row_b > 0) ok = ok && alloc_mapped_slab(mks_h, mks_d, r_tok_mtp * ks_row_b);
+          if (vs_row_b > 0) ok = ok && alloc_mapped_slab(mvs_h, mvs_d, r_tok_mtp * vs_row_b);
+          Rk.h_mtp_kv_k_scale_ram = static_cast<__half*>(mks_h);
+          Rk.d_mtp_kv_k_scale_ram = static_cast<__half*>(mks_d);
+          Rk.h_mtp_kv_v_scale_ram = static_cast<__half*>(mvs_h);
+          Rk.d_mtp_kv_v_scale_ram = static_cast<__half*>(mvs_d);
+          if (!idx_in_vram) ok = ok && alloc_mapped_slab(Rk.h_mtp_idx_k_ram, Rk.d_mtp_idx_k_ram, r_tok_mtp * idx_row_b);
+        }
+        if (ok) {
+          ram_ok = true;
+          break;
+        }
+        free_rank_kv_ram(Rk);
+        usable_ram_pg /= 2;
+      }
+      if (!ram_ok) {
+        free_rank_kv_ram(Rk);
+        usable_ram_pg = 0;
+        alloc_ram_pg = 0;
+        if (alloc_vram_pg == 0) {
+          fail("mistral5: failed to allocate mapped pinned host RAM for KV cache on rank {} (GPU {})", r, Rk.dev);
+        }
+      }
+    }
+
+    if (alloc_vram_pg == 0 && alloc_ram_pg == 0) {
+      fail("mistral5: insufficient VRAM and host RAM for KV cache on rank {} (GPU {})", r, Rk.dev);
+    }
+
+    const int32_t idx_vram_pg = idx_in_vram ? (alloc_vram_pg + alloc_ram_pg) : alloc_vram_pg;
+    uint64_t vram_alloc_b = 0ULL;
+    uint64_t ram_alloc_b = 0ULL;
+
+    if (Rk.n_mqa_local > 0) {
+      if (alloc_vram_pg > 0) {
+        const size_t vt_tr =
+            static_cast<size_t>(alloc_vram_pg) * static_cast<size_t>(n_trunk_l) * static_cast<size_t>(kern::kM5KvPage);
+        VX_CK_ALLOC(cudaMalloc(&Rk.d_kv_k, vt_tr * k_row_b));
+        VX_CK_ALLOC(cudaMalloc(&Rk.d_kv_v, vt_tr * v_row_b));
+        if (ks_row_b > 0) VX_CK_ALLOC(cudaMalloc(&Rk.d_kv_k_scale, vt_tr * ks_row_b));
+        if (vs_row_b > 0) VX_CK_ALLOC(cudaMalloc(&Rk.d_kv_v_scale, vt_tr * vs_row_b));
+        vram_alloc_b += static_cast<uint64_t>(vt_tr) * kv_tok_b;
+      }
+      if (idx_vram_pg > 0) {
+        const size_t it_tr =
+            static_cast<size_t>(idx_vram_pg) * static_cast<size_t>(n_trunk_l) * static_cast<size_t>(kern::kM5KvPage);
+        VX_CK_ALLOC(cudaMalloc(&Rk.d_idx_k, it_tr * idx_row_b));
+        vram_alloc_b += static_cast<uint64_t>(it_tr) * static_cast<uint64_t>(idx_row_b);
+      }
+      if (alloc_ram_pg > 0) {
+        const size_t rt_tr =
+            static_cast<size_t>(alloc_ram_pg) * static_cast<size_t>(n_trunk_l) * static_cast<size_t>(kern::kM5KvPage);
+        ram_alloc_b += static_cast<uint64_t>(rt_tr) * (kv_tok_b + (idx_in_vram ? 0ULL : static_cast<uint64_t>(idx_row_b)));
+      }
+    }
+    if (Rk.owns_head_and_mtp && mtp_mf) {
+      if (alloc_vram_pg > 0) {
+        const size_t vt_m = static_cast<size_t>(alloc_vram_pg) * static_cast<size_t>(kern::kM5KvPage);
+        VX_CK_ALLOC(cudaMalloc(&Rk.d_mtp_kv_k, vt_m * k_row_b));
+        VX_CK_ALLOC(cudaMalloc(&Rk.d_mtp_kv_v, vt_m * v_row_b));
+        if (ks_row_b > 0) VX_CK_ALLOC(cudaMalloc(&Rk.d_mtp_kv_k_scale, vt_m * ks_row_b));
+        if (vs_row_b > 0) VX_CK_ALLOC(cudaMalloc(&Rk.d_mtp_kv_v_scale, vt_m * vs_row_b));
+        vram_alloc_b += static_cast<uint64_t>(vt_m) * kv_tok_b;
+      }
+      if (idx_vram_pg > 0) {
+        const size_t it_m = static_cast<size_t>(idx_vram_pg) * static_cast<size_t>(kern::kM5KvPage);
+        VX_CK_ALLOC(cudaMalloc(&Rk.d_mtp_idx_k, it_m * idx_row_b));
+        vram_alloc_b += static_cast<uint64_t>(it_m) * static_cast<uint64_t>(idx_row_b);
+      }
+      if (alloc_ram_pg > 0) {
+        const size_t rt_m = static_cast<size_t>(alloc_ram_pg) * static_cast<size_t>(kern::kM5KvPage);
+        ram_alloc_b += static_cast<uint64_t>(rt_m) * (kv_tok_b + (idx_in_vram ? 0ULL : static_cast<uint64_t>(idx_row_b)));
+      }
+    }
+
+    const size_t bt_cnt = static_cast<size_t>(cfg.max_requests) * static_cast<size_t>(max_pages);
+    // Register pointers directly on Rk.kv_pool so cleanup_rank() frees them on any exception.
+    VX_CK_ALLOC(cudaHostAlloc(&Rk.kv_pool.h_bt, bt_cnt * sizeof(int32_t), cudaHostAllocPortable));
+    VX_CK_ALLOC(cudaMalloc(&Rk.kv_pool.d_bt, bt_cnt * sizeof(int32_t)));
+    Rk.kv_pool.init(cfg.max_requests, cfg.max_context, alloc_vram_pg, alloc_ram_pg, idx_in_vram,
+                    Rk.kv_pool.h_bt, Rk.kv_pool.d_bt);
+    VX_CK(cudaMemcpy(Rk.kv_pool.d_bt, Rk.kv_pool.h_bt, bt_cnt * sizeof(int32_t), cudaMemcpyHostToDevice));
+    vram_alloc_b += bt_cnt * sizeof(int32_t);
+
+    // Zero the single reserved sink page so unmapped slots never contain garbage/NaNs.
+    const int32_t spg = Rk.kv_pool.sink_page;
+    if (alloc_vram_pg > 0) {
+      if (Rk.n_mqa_local > 0) {
+        const size_t p_toks = static_cast<size_t>(n_trunk_l) * static_cast<size_t>(kern::kM5KvPage);
+        const size_t p_off = static_cast<size_t>(spg) * p_toks;
+        VX_CK(cudaMemset(static_cast<uint8_t*>(Rk.d_kv_k) + p_off * k_row_b, 0, p_toks * k_row_b));
+        VX_CK(cudaMemset(static_cast<uint8_t*>(Rk.d_kv_v) + p_off * v_row_b, 0, p_toks * v_row_b));
+        if (Rk.d_kv_k_scale) VX_CK(cudaMemset(reinterpret_cast<uint8_t*>(Rk.d_kv_k_scale) + p_off * ks_row_b, 0, p_toks * ks_row_b));
+        if (Rk.d_kv_v_scale) VX_CK(cudaMemset(reinterpret_cast<uint8_t*>(Rk.d_kv_v_scale) + p_off * vs_row_b, 0, p_toks * vs_row_b));
+        VX_CK(cudaMemset(static_cast<uint8_t*>(Rk.d_idx_k) + p_off * idx_row_b, 0, p_toks * idx_row_b));
+      }
+      if (Rk.owns_head_and_mtp && mtp_mf) {
+        const size_t p_toks = static_cast<size_t>(kern::kM5KvPage);
+        const size_t p_off = static_cast<size_t>(spg) * p_toks;
+        VX_CK(cudaMemset(static_cast<uint8_t*>(Rk.d_mtp_kv_k) + p_off * k_row_b, 0, p_toks * k_row_b));
+        VX_CK(cudaMemset(static_cast<uint8_t*>(Rk.d_mtp_kv_v) + p_off * v_row_b, 0, p_toks * v_row_b));
+        if (Rk.d_mtp_kv_k_scale) VX_CK(cudaMemset(reinterpret_cast<uint8_t*>(Rk.d_mtp_kv_k_scale) + p_off * ks_row_b, 0, p_toks * ks_row_b));
+        if (Rk.d_mtp_kv_v_scale) VX_CK(cudaMemset(reinterpret_cast<uint8_t*>(Rk.d_mtp_kv_v_scale) + p_off * vs_row_b, 0, p_toks * vs_row_b));
+        VX_CK(cudaMemset(static_cast<uint8_t*>(Rk.d_mtp_idx_k) + p_off * idx_row_b, 0, p_toks * idx_row_b));
+      }
+    } else if (alloc_ram_pg > 0) {
+      // Pure all-RAM mode: sink_page == 0 lives at offset 0 of the mapped host buffers.
+      if (Rk.n_mqa_local > 0) {
+        const size_t p_toks = static_cast<size_t>(n_trunk_l) * static_cast<size_t>(kern::kM5KvPage);
+        std::memset(Rk.h_kv_k_ram, 0, p_toks * k_row_b);
+        std::memset(Rk.h_kv_v_ram, 0, p_toks * v_row_b);
+        if (Rk.h_kv_k_scale_ram) std::memset(Rk.h_kv_k_scale_ram, 0, p_toks * ks_row_b);
+        if (Rk.h_kv_v_scale_ram) std::memset(Rk.h_kv_v_scale_ram, 0, p_toks * vs_row_b);
+        if (Rk.h_idx_k_ram) std::memset(Rk.h_idx_k_ram, 0, p_toks * idx_row_b);
+      }
+      if (Rk.owns_head_and_mtp && mtp_mf) {
+        const size_t p_toks = static_cast<size_t>(kern::kM5KvPage);
+        std::memset(Rk.h_mtp_kv_k_ram, 0, p_toks * k_row_b);
+        std::memset(Rk.h_mtp_kv_v_ram, 0, p_toks * v_row_b);
+        if (Rk.h_mtp_kv_k_scale_ram) std::memset(Rk.h_mtp_kv_k_scale_ram, 0, p_toks * ks_row_b);
+        if (Rk.h_mtp_kv_v_scale_ram) std::memset(Rk.h_mtp_kv_v_scale_ram, 0, p_toks * vs_row_b);
+        if (Rk.h_mtp_idx_k_ram) std::memset(Rk.h_mtp_idx_k_ram, 0, p_toks * idx_row_b);
+      }
+    }
+
+    Rk.kv_vram_bytes = vram_alloc_b;
+    Rk.kv_ram_bytes = ram_alloc_b;
+  }
+
+  // Reconcile effective single-request context capacity when RAM backoff or tight host budgets
+  // shrank the allocated paged pool below max_pages (never advertise unreachable max_context).
+  int32_t min_paged_usable = std::numeric_limits<int32_t>::max();
+  for (int r = 0; r < W; ++r) {
+    const RankCtx& Rk = ranks[static_cast<size_t>(r)];
+    if (!Rk.kv_pool.enabled) continue;
+    min_paged_usable = std::min(min_paged_usable, Rk.kv_pool.total_usable_pages());
+  }
+  if (min_paged_usable != std::numeric_limits<int32_t>::max() && min_paged_usable < max_pages) {
+    const int32_t cap_tokens = min_paged_usable * kern::kM5KvPage;
+    if (!cfg.max_context_explicit && !cfg.pp_tail.active && !remote_pp_active && cap_tokens >= kern::kM5KvPage) {
+      std::fprintf(stderr,
+                   "mistral5: warning: paged KV pool yielded %d usable page(s) (%d tok) < auto --ctx %d; "
+                   "clamping max_context to %d\n",
+                   min_paged_usable, cap_tokens, cfg.max_context, cap_tokens);
+      cfg.max_context = cap_tokens;
+    } else {
+      fail("mistral5: allocated paged KV pool capacity ({} tokens = {} pages across VRAM+RAM) cannot fit "
+           "requested --ctx {}; lower --ctx, reduce --slots, adjust VX_KV_POOL_PAGES/VX_KV_RAM_PAGES, or free host RAM",
+           cap_tokens, min_paged_usable, cfg.max_context);
+    }
+  }
+}
+
+void Mistral5Engine::Impl::ensure_kv_pages(int slot, int end_pos) {
+  if (slot < 0 || slot >= cfg.max_requests || end_pos <= 0) return;
+  if (end_pos > cfg.max_context) {
+    fail_request(slot,
+                 "mistral5: KV request end_pos {} exceeds engine max_context {} (slot {})",
+                 end_pos, cfg.max_context, slot);
+  }
+  std::lock_guard<std::mutex> lk(kv_pool_mu);
+  const int32_t clamped_end = static_cast<int32_t>(end_pos);
+  bool any_work = false;
+  for (int r = 0; r < W; ++r) {
+    const RankCtx& Rk = ranks[static_cast<size_t>(r)];
+    if (!Rk.kv_pool.enabled) continue;
+    const int32_t miss = Rk.kv_pool.pages_needed(slot, clamped_end);
+    if (miss > Rk.kv_pool.free_page_count()) {
+      fail_request(slot,
+                   "mistral5: KV page pool exhausted on rank {} (slot {}, end_pos {}, need {} page(s), free {}/{})",
+                   r, slot, clamped_end, miss, Rk.kv_pool.free_page_count(), Rk.kv_pool.total_usable_pages());
+    }
+    if (miss > 0 || Rk.kv_pool.has_dirty(slot)) any_work = true;
+  }
+  if (!any_work) return;
+  for (int r = 0; r < W; ++r) {
+    RankCtx& Rk = ranks[static_cast<size_t>(r)];
+    if (!Rk.kv_pool.enabled) continue;
+    if (!Rk.kv_pool.ensure_pages(slot, clamped_end)) {
+      fail_request(slot, "mistral5: KV page pool allocation failed on rank {} (slot {}, end_pos {})",
+                   r, slot, clamped_end);
+    }
+    if (Rk.kv_pool.has_dirty(slot)) {
+      VX_CK(cudaSetDevice(Rk.dev));
+      Rk.kv_pool.sync_dirty_h2d(slot, Rk.stream);
+    }
+  }
+}
+
+void Mistral5Engine::Impl::release_kv_pages(int slot, int32_t from_page) {
+  if (slot < 0 || slot >= cfg.max_requests) return;
+  std::lock_guard<std::mutex> lk(kv_pool_mu);
+  for (int r = 0; r < W; ++r) {
+    RankCtx& Rk = ranks[static_cast<size_t>(r)];
+    if (!Rk.kv_pool.enabled) continue;
+    if (!Rk.kv_pool.has_mapped_pages(slot, from_page)) continue;
+    VX_CK(cudaSetDevice(Rk.dev));
+    VX_CK(cudaStreamSynchronize(Rk.stream));
+    Rk.kv_pool.release_slot(slot, from_page);
+    Rk.kv_pool.sync_dirty_h2d(slot, Rk.stream);
+  }
+}
+
 // ---- Slot Lifecycle ----
 int Mistral5Engine::Impl::open_slot() {
   flush_pending_head_commits();
@@ -6089,6 +6802,7 @@ int Mistral5Engine::Impl::open_slot() {
           fail_device(-1, "mistral5: --pp-peer open_slot({}) failed: {}", s, err);
         }
       }
+      release_kv_pages(s, 0);
       slots[static_cast<size_t>(s)] = {true, 0, 0, 0, false, false};
       for (int r = 0; r < W; ++r) {
         RankCtx& Rk = ranks[static_cast<size_t>(r)];
@@ -6114,6 +6828,7 @@ void Mistral5Engine::Impl::close_slot(int slot) {
       std::string err;
       (void)pp_client->close_slot(slot, &err);
     }
+    release_kv_pages(slot, 0);
     slots[static_cast<size_t>(slot)] = {false, 0, 0, 0, false, false};
     if (dflash2_sess) spec::dflash2::reset_req(dflash2_sess, slot);
   }
@@ -6123,6 +6838,7 @@ void Mistral5Engine::Impl::pp_tail_open_slot(int slot) {
   if (slot < 0 || slot >= cfg.max_requests) {
     fail_request(slot, "mistral5: pp_tail_open_slot invalid slot {}", slot);
   }
+  release_kv_pages(slot, 0);
   slots[static_cast<size_t>(slot)] = {true, 0, 0, 0, false, false};
   for (int r = 0; r < W; ++r) {
     RankCtx& Rk = ranks[static_cast<size_t>(r)];
@@ -6137,6 +6853,7 @@ void Mistral5Engine::Impl::pp_tail_open_slot(int slot) {
 
 void Mistral5Engine::Impl::pp_tail_close_slot(int slot) {
   if (slot >= 0 && slot < cfg.max_requests) {
+    release_kv_pages(slot, 0);
     slots[static_cast<size_t>(slot)] = {false, 0, 0, 0, false, false};
   }
 }

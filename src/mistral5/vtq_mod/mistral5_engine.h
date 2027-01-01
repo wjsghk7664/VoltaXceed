@@ -31,11 +31,19 @@ struct Mistral5Config {
   std::vector<int> devices = {0};   // CUDA device ordinals for TP+EP (1, 2, 3, 4, 6, ...)
   int max_requests = 4;             // concurrent request slots
   int max_context = 8192;           // max tokens per slot
+  bool max_context_explicit = false; // true when user passed explicit numeric --ctx / --max-context
   int max_rows = 64;                // max rows per batched decode/verify window
   int prefill_chunk = 512;          // chunk size for chunked prefill
   bool prefill_chunk_explicit = false; // true when user passed explicit --chunk
   bool prefill_only = false;        // true in `vx-prefill` CLI (enables auto 2048/4096 chunk without stealing decode VRAM)
   KvMode kv_mode = KvMode::F16;     // F16 (default), F32 (exact), Int8, or K16V8
+  bool kv_ram = false;              // legacy bool alias for KvRamPolicy::ForceOn (--kv-ram)
+  KvRamPolicy kv_ram_policy = KvRamPolicy::Unset;  // --kv-ram[=auto|0|1] / VX_KV_RAM
+  int64_t kv_vram_mb = 0;           // >0: explicit VRAM KV budget in MiB (VX_KV_BUDGET_MB)
+  int32_t kv_pool_pages = 0;        // explicit VRAM KV page count (VX_KV_POOL_PAGES; honored when kv_pool_pages_set)
+  int32_t kv_ram_pages = 0;         // explicit RAM KV page count (VX_KV_RAM_PAGES; honored when kv_ram_pages_set)
+  bool kv_pool_pages_set = false;   // distinguishes explicit VX_KV_POOL_PAGES=0 (pure RAM) from unset
+  bool kv_ram_pages_set = false;    // distinguishes explicit VX_KV_RAM_PAGES from unset
   double expert_vram_gb = -1.0;     // < 0: auto-size per GPU from free VRAM minus margin
   double vram_margin_gb = 0.35;     // VRAM safety margin left free per GPU (lazy prefill scratch needs ~0.1 GB)
   std::string drafter_path;         // "" = auto-discover via mistral5.mtp.file; "none"/"off" = disable
@@ -154,8 +162,15 @@ struct EngineInfo {
   bool offloading = false;
   bool tp_ep = false;
   bool p2p_nvlink = false;
+  bool has_remote_pp = false;
   double expert_residency = 1.0;
   uint64_t kv_bytes_per_token = 0;
+  uint64_t kv_vram_bytes = 0;
+  uint64_t kv_ram_bytes = 0;
+  int32_t kv_vram_pages = 0;
+  int32_t kv_ram_pages = 0;
+  bool kv_paged = false;
+  bool kv_idx_in_vram = true;
   uint64_t snapshot_bytes = 0;
   KvMode kv_mode = KvMode::F16;
   std::string drafter_path;

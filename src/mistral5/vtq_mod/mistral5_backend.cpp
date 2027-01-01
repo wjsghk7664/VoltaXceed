@@ -6,6 +6,7 @@
 #include "mistral5/mistral5_spec_plan.h"
 #include "mistral5/mistral5_topk_sampler.h"
 #include "mistral5/mistral5_wave6_helpers.h"
+#include "platform/ram_probe.h"
 
 #include <cuda_runtime.h>
 
@@ -92,7 +93,8 @@ bool is_auto_kw(std::string_view raw) {
   return s == "auto";
 }
 
-int choose_mistral5_vtq_auto_ctx(uint64_t avail_vram_b, uint64_t phys_vram_b, size_t n_devs, int slots, int ctx_train) {
+int choose_mistral5_vtq_auto_ctx(uint64_t avail_vram_b, uint64_t phys_vram_b, size_t n_devs, int slots, int ctx_train,
+                                 KvRamPolicy kv_ram_policy = KvRamPolicy::Auto) {
   const uint64_t eff = (avail_vram_b > 0) ? avail_vram_b : phys_vram_b;
   int cap = 8192;
   if (eff == 0) {
@@ -107,6 +109,20 @@ int choose_mistral5_vtq_auto_ctx(uint64_t avail_vram_b, uint64_t phys_vram_b, si
     cap = (slots <= 2 || n_devs >= 2) ? 16384 : 8192;
   } else {
     cap = (slots <= 4 || n_devs >= 2) ? 32768 : 16384;
+  }
+  if (kv_ram_policy != KvRamPolicy::ForceOff) {
+    const uint64_t host_avail = platform::ram_probe().avail;
+    if (kv_ram_policy == KvRamPolicy::ForceOn) {
+      if (host_avail >= (96ULL << 30)) {
+        cap = std::max(cap, (slots <= 2) ? 131072 : 65536);
+      } else if (host_avail >= (32ULL << 30)) {
+        cap = std::max(cap, (slots <= 2) ? 65536 : 32768);
+      } else if (host_avail >= (16ULL << 30)) {
+        cap = std::max(cap, (slots <= 2) ? 32768 : 16384);
+      }
+    } else if (eff >= 11'000'000'000ULL && host_avail >= (48ULL << 30)) {
+      cap = std::max(cap, (slots <= 2) ? 32768 : 16384);
+    }
   }
   if (ctx_train > 0) cap = std::min(cap, ctx_train);
   return std::max(512, cap);
@@ -545,11 +561,13 @@ class Mistral5GpuBackend final : public serve::Backend {
          (has_opt(o, "max-context") && is_auto_kw(get_opt(o, "max-context"))));
     int default_ctx = 8192;
     Opt eff_o = o;
+    const KvRamPolicy pre_kv_ram = plan::resolve_cli_kv_ram(o);
     if (ctx_is_auto) {
       int eff_slots = default_slots;
       if (has_opt(o, "max-requests")) eff_slots = cli::parse_strict_int(get_opt(o, "max-requests"), "--max-requests");
       else if (has_opt(o, "slots")) eff_slots = cli::parse_strict_int(get_opt(o, "slots"), "--slots");
-      default_ctx = choose_mistral5_vtq_auto_ctx(min_eff_vram, min_phys_vram, std::max<size_t>(1, probed_devs.size()), eff_slots, mb.hp.ctx_train);
+      default_ctx = choose_mistral5_vtq_auto_ctx(min_eff_vram, min_phys_vram, std::max<size_t>(1, probed_devs.size()),
+                                                 eff_slots, mb.hp.ctx_train, pre_kv_ram);
       eff_o.erase("ctx-auto");
       if (has_opt(eff_o, "ctx") && is_auto_kw(get_opt(eff_o, "ctx"))) eff_o.erase("ctx");
       if (has_opt(eff_o, "max-context") && is_auto_kw(get_opt(eff_o, "max-context"))) eff_o.erase("max-context");
@@ -563,13 +581,15 @@ class Mistral5GpuBackend final : public serve::Backend {
     cfg_ = config_from_opts(eff_o, default_slots, default_ctx, dflt_m5_draft, &mode_label, &kv_explicit);
     const kern::Selection m5_sel = serve::build_serve_selection(o);
     if (!kv_explicit && !cfg_.exact_mode && !cfg_.reproducible && cfg_.kv_mode == KvMode::F16 && min_eff_vram > 0) {
+      const uint64_t host_avail = platform::ram_probe().avail;
+      const bool ram_kv_force = (cfg_.kv_ram_policy == KvRamPolicy::ForceOn) && (host_avail >= (4ULL << 30));
       plan::ModelVramPlanOptions vopts{};
       vopts.avail_vram_bytes = min_eff_vram;
       vopts.n_stages = std::max<size_t>(1, cfg_.devices.size());
       vopts.min_stage_share = 1.0 / static_cast<double>(vopts.n_stages);
       vopts.tp_ep = (cfg_.devices.size() > 1);
       vopts.slots = cfg_.max_requests;
-      vopts.ctx = cfg_.max_context;
+      vopts.ctx = ram_kv_force ? std::min(cfg_.max_context, 4096) : cfg_.max_context;
       vopts.prefill_allowed = false;
       vopts.cc_major = min_cc_major;
       vopts.cc_minor = min_cc_minor;
@@ -578,9 +598,11 @@ class Mistral5GpuBackend final : public serve::Backend {
       vopts.allow_dflash2 = false;
       const plan::ModelVramPlanResult vp = plan::evaluate_model_vram_plan(mf, mb, m5_sel, vopts);
       if (vp.active && (vp.plan.kv_mode == KvMode::Int8 || vp.plan.kv_mode == KvMode::K16V8)) {
-        cfg_.kv_mode = vp.plan.kv_mode;
-        notes += std::format("mistral5: auto-selected --kv {} to fit VRAM budget (ctx={}, slots={})\n",
-                             kv_mode_name(cfg_.kv_mode), cfg_.max_context, cfg_.max_requests);
+        if (!ram_kv_force || min_eff_vram < (6ULL << 30)) {
+          cfg_.kv_mode = vp.plan.kv_mode;
+          notes += std::format("mistral5: auto-selected --kv {} to fit VRAM budget (ctx={}, slots={})\n",
+                               kv_mode_name(cfg_.kv_mode), cfg_.max_context, cfg_.max_requests);
+        }
       }
     }
     eng_ = std::make_unique<Mistral5Engine>(mf, mb, cfg_);
@@ -603,7 +625,7 @@ class Mistral5GpuBackend final : public serve::Backend {
                                  ? std::min(base_draft_nodes, cfg_.draft_depth)
                                  : base_draft_nodes;
     info_.auto_draft_conf = 0.0f;
-    info_.snapshots = m5_backend_snapshots_allowed(ei.has_dflash2_tap_dump);
+    info_.snapshots = m5_backend_snapshots_allowed(ei.has_dflash2_tap_dump) && !ei.has_remote_pp;
     info_.radix_cache = info_.snapshots;
     info_.radix_prefixes_in_ram = true;
     // info_.embeddings = true;
@@ -3181,6 +3203,29 @@ Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o
   plan::normalize_cli_gpu_selection_opts(norm);
 
   Mistral5Config c;
+  c.kv_ram_policy = plan::resolve_cli_kv_ram(norm);
+  c.kv_ram = (c.kv_ram_policy == KvRamPolicy::ForceOn);
+  if (const auto ep = platform::env_utf8("VX_KV_POOL_PAGES"); ep && !cli::trim_ascii(*ep).empty()) {
+    const int64_t v = cli::parse_strict_i64(*ep, "VX_KV_POOL_PAGES");
+    if (v < 0 || v > std::numeric_limits<int32_t>::max()) {
+      fail("mistral5: VX_KV_POOL_PAGES {}: expected >= 0", v);
+    }
+    c.kv_pool_pages = static_cast<int32_t>(v);
+    c.kv_pool_pages_set = true;
+  }
+  if (const auto erp = platform::env_utf8("VX_KV_RAM_PAGES"); erp && !cli::trim_ascii(*erp).empty()) {
+    const int64_t v = cli::parse_strict_i64(*erp, "VX_KV_RAM_PAGES");
+    if (v < 0 || v > std::numeric_limits<int32_t>::max()) {
+      fail("mistral5: VX_KV_RAM_PAGES {}: expected >= 0", v);
+    }
+    c.kv_ram_pages = static_cast<int32_t>(v);
+    c.kv_ram_pages_set = true;
+  }
+  if (const auto eb = platform::env_utf8("VX_KV_BUDGET_MB"); eb && !cli::trim_ascii(*eb).empty()) {
+    const double mb = cli::parse_strict_double(*eb, "VX_KV_BUDGET_MB");
+    if (mb < 0.0 || mb > 1e9) fail("mistral5: VX_KV_BUDGET_MB {}: expected >= 0", mb);
+    c.kv_vram_mb = static_cast<int64_t>(std::llround(mb));
+  }
   c.devices = parse_device_list(norm, probe_devices);
   c.max_requests = has_opt(norm, "max-requests") ? cli::parse_strict_int(get_opt(norm, "max-requests"), "--max-requests")
                    : (has_opt(norm, "slots") ? cli::parse_strict_int(get_opt(norm, "slots"), "--slots") : default_slots);
@@ -3189,6 +3234,7 @@ Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o
   }
   const bool has_num_mctx = has_opt(norm, "max-context") && !is_auto_kw(get_opt(norm, "max-context"));
   const bool has_num_ctx = has_opt(norm, "ctx") && !is_auto_kw(get_opt(norm, "ctx"));
+  c.max_context_explicit = (has_num_mctx || has_num_ctx);
   const bool ctx_auto_req =
       !has_num_mctx && !has_num_ctx &&
       (flag_on(norm, "ctx-auto") ||
@@ -3215,7 +3261,8 @@ Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o
         }
       }
     }
-    c.max_context = choose_mistral5_vtq_auto_ctx(min_avail, min_phys, std::max<size_t>(1, c.devices.size()), c.max_requests, 0);
+    c.max_context = choose_mistral5_vtq_auto_ctx(min_avail, min_phys, std::max<size_t>(1, c.devices.size()),
+                                                 c.max_requests, 0, c.kv_ram_policy);
     std::fprintf(stderr,
                  "[mistral5] --ctx auto selected max_context=%d (usable_vram=%.2f GB/GPU, slots=%d, devs=%zu)\n",
                  c.max_context, static_cast<double>(min_avail) / 1e9, c.max_requests, c.devices.size());

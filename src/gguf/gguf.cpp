@@ -407,6 +407,26 @@ ModelFiles ModelFiles::open(const fs::path& path) {
     };
 
     std::string model_type = ff->model_type();
+    if (model_type.empty() && !ff->meta_model_json().empty()) {
+      try {
+        const auto mm = nlohmann::json::parse(ff->meta_model_json());
+        auto extract_mt = [](const nlohmann::json& j) -> std::string {
+          if (!j.is_object()) return {};
+          if (j.contains("model_type") && j["model_type"].is_string()) {
+            return j["model_type"].get<std::string>();
+          }
+          if (j.contains("text_config") && j["text_config"].is_object() &&
+              j["text_config"].contains("model_type") && j["text_config"]["model_type"].is_string()) {
+            return j["text_config"]["model_type"].get<std::string>();
+          }
+          return {};
+        };
+        model_type = extract_mt(mm);
+        if (model_type.empty() && mm.contains("config") && mm["config"].is_object()) {
+          model_type = extract_mt(mm["config"]);
+        }
+      } catch (...) {}
+    }
     if (model_type.empty()) {
       const fs::path cfg_p = ff->folder() / "config.json";
       std::error_code ec;
@@ -416,8 +436,13 @@ ModelFiles ModelFiles::open(const fs::path& path) {
         if (cf) {
           try {
             const auto j = nlohmann::json::parse(cf);
-            if (j.is_object() && j.contains("model_type") && j["model_type"].is_string()) {
-              model_type = j["model_type"].get<std::string>();
+            if (j.is_object()) {
+              if (j.contains("model_type") && j["model_type"].is_string()) {
+                model_type = j["model_type"].get<std::string>();
+              } else if (j.contains("text_config") && j["text_config"].is_object() &&
+                         j["text_config"].contains("model_type") && j["text_config"]["model_type"].is_string()) {
+                model_type = j["text_config"]["model_type"].get<std::string>();
+              }
             }
           } catch (...) {}
         }

@@ -5623,6 +5623,115 @@ int cmd_bench_serve(int argc, char** argv) {
 
 namespace axd::cli {
 
+namespace {
+
+bool json_text_has_moe_indicators(const std::string& js) {
+  if (js.empty()) return false;
+  auto skip_colon_ws = [&](size_t pos) -> size_t {
+    while (pos < js.size() && std::isspace(static_cast<unsigned char>(js[pos]))) ++pos;
+    if (pos >= js.size() || js[pos] != ':') return std::string::npos;
+    ++pos;
+    while (pos < js.size() && std::isspace(static_cast<unsigned char>(js[pos]))) ++pos;
+    return (pos < js.size()) ? pos : std::string::npos;
+  };
+  for (const char* bk : {"\"moe\"", "\"enable_moe_block\""}) {
+    const size_t klen = std::strlen(bk);
+    size_t pos = 0;
+    while ((pos = js.find(bk, pos)) != std::string::npos) {
+      const size_t vp = skip_colon_ws(pos + klen);
+      if (vp != std::string::npos) {
+        if (js.compare(vp, 4, "true") == 0) return true;
+        if (std::isdigit(static_cast<unsigned char>(js[vp])) && std::strtol(js.c_str() + vp, nullptr, 10) != 0) {
+          return true;
+        }
+      }
+      pos += klen;
+    }
+  }
+  for (const char* ek : {"\"num_local_experts\"", "\"num_experts\"", "\"n_routed_experts\""}) {
+    const size_t klen = std::strlen(ek);
+    size_t pos = 0;
+    while ((pos = js.find(ek, pos)) != std::string::npos) {
+      const size_t vp = skip_colon_ws(pos + klen);
+      if (vp != std::string::npos && std::isdigit(static_cast<unsigned char>(js[vp]))) {
+        if (std::strtol(js.c_str() + vp, nullptr, 10) > 1) return true;
+      }
+      pos += klen;
+    }
+  }
+  {
+    const char* mk = "\"model_type\"";
+    const size_t klen = std::strlen(mk);
+    size_t pos = 0;
+    while ((pos = js.find(mk, pos)) != std::string::npos) {
+      const size_t vp = skip_colon_ws(pos + klen);
+      if (vp != std::string::npos && js[vp] == '"') {
+        const size_t eq = js.find('"', vp + 1);
+        if (eq != std::string::npos) {
+          std::string mt = js.substr(vp + 1, eq - (vp + 1));
+          for (char& ch : mt) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+          if (mt.find("moe") != std::string::npos || mt.find("deepseek") != std::string::npos ||
+              mt.find("qwen4") != std::string::npos || mt.find("nemochonk") != std::string::npos ||
+              mt.find("mistral5") != std::string::npos || mt.find("hy_v4") != std::string::npos ||
+              mt.find("hy4") != std::string::npos) {
+            return true;
+          }
+        }
+      }
+      pos += klen;
+    }
+  }
+  return false;
+}
+
+bool fitq1_is_moe(const vx::fitq::FitqFile& ff) {
+  std::string mt = ff.model_type();
+  for (char& ch : mt) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  if (mt.find("moe") != std::string::npos || mt.find("deepseek") != std::string::npos ||
+      mt.find("qwen4") != std::string::npos || mt.find("nemochonk") != std::string::npos ||
+      mt.find("mistral5") != std::string::npos || mt.find("hy_v4") != std::string::npos ||
+      mt.find("hy4") != std::string::npos) {
+    return true;
+  }
+  if (json_text_has_moe_indicators(ff.meta_model_json())) return true;
+  {
+    const auto cfg_p = ff.folder() / "config.json";
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(cfg_p, ec)) {
+      std::ifstream fin(cfg_p, std::ios::binary);
+      if (fin) {
+        std::ostringstream ss;
+        ss << fin.rdbuf();
+        if (json_text_has_moe_indicators(ss.str())) return true;
+      }
+    }
+  }
+  const std::string& exp_key = ff.names().experts;
+  for (const auto& rec : ff.records()) {
+    if (rec.role == "experts") return true;
+    const bool matches_named_experts =
+        !exp_key.empty() &&
+        (rec.name.find("." + exp_key + ".") != std::string::npos ||
+         rec.name.find("." + exp_key + "_") != std::string::npos ||
+         rec.name.rfind(exp_key + ".", 0) == 0);
+    if (matches_named_experts ||
+        rec.name.find(".experts.") != std::string::npos ||
+        rec.name.find("experts.") != std::string::npos ||
+        rec.name.find(".router.") != std::string::npos ||
+        rec.name.find("ffn_gate_exps") != std::string::npos ||
+        rec.name.find("ffn_up_exps") != std::string::npos ||
+        rec.name.find("ffn_down_exps") != std::string::npos ||
+        rec.name.find("ffn_gate_up_exps") != std::string::npos ||
+        rec.name.find(".moe.") != std::string::npos ||
+        rec.name.find("block_sparse_moe") != std::string::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
 bool is_dense_gguf(const vx::gguf::ModelFiles& mf) {
   const auto* arch_kv = mf.kv("general.architecture");
   if (arch_kv) {
@@ -5644,21 +5753,7 @@ bool is_dense_gguf(const vx::gguf::ModelFiles& mf) {
     return false;
   }
   if (mf.is_fitq() && mf.fitq() != nullptr) {
-    const std::string& mjson = mf.fitq()->meta_model_json();
-    for (const char* ek : {"\"num_local_experts\"", "\"num_experts\"", "\"n_routed_experts\""}) {
-      const size_t kp = mjson.find(ek);
-      if (kp != std::string::npos) {
-        size_t p = mjson.find(':', kp);
-        if (p != std::string::npos) {
-          ++p;
-          while (p < mjson.size() && std::isspace(static_cast<unsigned char>(mjson[p]))) ++p;
-          if (p < mjson.size() && std::isdigit(static_cast<unsigned char>(mjson[p]))) {
-            const long v = std::strtol(mjson.c_str() + p, nullptr, 10);
-            if (v > 1) return false;
-          }
-        }
-      }
-    }
+    if (fitq1_is_moe(*mf.fitq())) return false;
   }
   for (const auto& sh : mf.shards()) {
     for (const auto& t : sh.tensors) {
@@ -5666,6 +5761,7 @@ bool is_dense_gguf(const vx::gguf::ModelFiles& mf) {
           t.name.find("ffn_gate_exps") != std::string::npos ||
           t.name.find("ffn_up_exps") != std::string::npos ||
           t.name.find("ffn_down_exps") != std::string::npos ||
+          t.name.find("ffn_gate_up_exps") != std::string::npos ||
           t.name.find(".experts.") != std::string::npos ||
           t.name.find("experts.") != std::string::npos ||
           t.name.find(".moe.") != std::string::npos ||
@@ -5698,13 +5794,7 @@ bool is_dense_model_path(const std::filesystem::path& path) {
   if (vx::fitq::FitqFile::is_fitq_path(path)) {
     try {
       const auto ff = vx::fitq::FitqFile::open(path);
-      std::string mt = ff.model_type();
-      for (char& ch : mt) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-      if (mt.find("moe") != std::string::npos || mt.find("deepseek") != std::string::npos ||
-          mt.find("qwen4") != std::string::npos || mt.find("nemochonk") != std::string::npos ||
-          mt.find("hy4") != std::string::npos) {
-        return false;
-      }
+      if (fitq1_is_moe(ff)) return false;
       const auto fw = axd::fitq::bind_dense_fitq(path);
       return fw.spec.n_layer > 0;
     } catch (...) {

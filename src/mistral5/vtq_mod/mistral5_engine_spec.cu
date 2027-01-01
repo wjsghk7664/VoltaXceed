@@ -52,6 +52,7 @@ void Mistral5Engine::Impl::mtp_draft_batch_impl(const std::vector<int>& req_slot
     sids[static_cast<size_t>(i)] = sl;
     pids[static_cast<size_t>(i)] = mp;
     max_kv_len = std::max(max_kv_len, mp + 1);
+    ensure_kv_pages(sl, mp + 1);
   }
 
   const int r_s1 = head_beg();
@@ -232,6 +233,7 @@ bool Mistral5Engine::Impl::mtp_draft_chain_greedy(int sl, int32_t root_token, in
   SlotMeta& sm = slots[static_cast<size_t>(sl)];
   const int mp0 = sm.pos - 1;
   if (mp0 < 0 || mp0 + depth >= cfg.max_context) return fail_fused();
+  ensure_kv_pages(sl, mp0 + depth);
   const bool need_sparse = (mp0 + depth > idx_topk);
   if (need_sparse && mp0 < idx_topk) return fail_fused();  // Single boundary step falls back to host loop.
 
@@ -363,6 +365,7 @@ bool Mistral5Engine::Impl::mtp_draft_chain_sampled(int sl, int32_t root_token, i
   SlotMeta& sm = slots[static_cast<size_t>(sl)];
   const int mp0 = sm.pos - 1;
   if (mp0 < 0 || mp0 + depth >= cfg.max_context) return fail_fused();
+  ensure_kv_pages(sl, mp0 + depth);
   const bool need_sparse = (mp0 + depth > idx_topk);
   if (need_sparse && mp0 < idx_topk) return fail_fused();
 
@@ -479,6 +482,11 @@ bool Mistral5Engine::Impl::mtp_chain_and_verify_greedy_batch(const std::vector<i
   const int R_ver = plan.total_rows;
   const bool need_sparse = plan.need_sparse;
   const auto t0 = std::chrono::steady_clock::now();
+
+  for (int b = 0; b < B; ++b) {
+    const int sl = req_slots[static_cast<size_t>(b)];
+    ensure_kv_pages(sl, slots[static_cast<size_t>(sl)].pos + chain_len);
+  }
 
   if (need_sparse) {
     for (int r = 0; r < r_tp_end; ++r) {
@@ -727,6 +735,7 @@ void Mistral5Engine::Impl::verify_chains(const std::vector<ChainVerifyIn>& chain
     if (slots[static_cast<size_t>(sl)].pos + cl > cfg.max_context) {
       fail_request(sl, "mistral5: verify chain exceeds max_context");
     }
+    ensure_kv_pages(sl, slots[static_cast<size_t>(sl)].pos + cl);
     ch_slots.push_back(sl);
     ch_offs.push_back(static_cast<int32_t>(tokens.size()));
     ch_lens.push_back(cl);
@@ -1046,6 +1055,7 @@ void Mistral5Engine::Impl::commit_chains(const std::vector<ChainCommitIn>& commi
     if (cm.n_accept_total < 1 || cm.n_accept_total > max_acc) {
       fail_request(cm.slot, "mistral5: commit_chains invalid n_accept_total={} (allowed [1..{}])", cm.n_accept_total, max_acc);
     }
+    ensure_kv_pages(cm.slot, slots[static_cast<size_t>(cm.slot)].pos + cm.n_accept_total);
   }
   if (dflash2_sess && d_dflash2_tap_buf && !commits.empty()) {
     std::vector<size_t> d2_ci;
@@ -1253,6 +1263,9 @@ void Mistral5Engine::Impl::commit_chains(const std::vector<ChainCommitIn>& commi
     sm.pos += n_acc;
     sm.mtp_kv_pos = std::max(0, sm.pos - 1);
     sm.has_h_final = true;
+    // Release any extra KV pages allocated for rejected speculative tail tokens past sm.pos.
+    const int32_t keep_pg = (sm.pos > 0) ? ((sm.pos + kern::kM5KvPage - 1) >> kern::kM5KvPageShift) : 0;
+    release_kv_pages(sl, keep_pg);
     st.decode_tokens += static_cast<uint64_t>(n_acc);
     st.mtp_drafted += static_cast<uint64_t>(std::max<int>(0, static_cast<int>(cm.tokens.size()) - 1));
     st.mtp_accepted += static_cast<uint64_t>(std::max<int>(0, n_acc - 1));
@@ -1263,6 +1276,7 @@ void Mistral5Engine::Impl::commit_chains(const std::vector<ChainCommitIn>& commi
 
 // ---- Host-RAM Slot Snapshots / Restore ----
 int64_t Mistral5Engine::Impl::snapshot_slot(int slot) {
+  if (remote_pp_active || is_remote_head || is_remote_tail) return -1;
   if (slot < 0 || slot >= cfg.max_requests || !slots[static_cast<size_t>(slot)].active) return -1;
   const SlotMeta& sm = slots[static_cast<size_t>(slot)];
   HostSnapshot hs;
@@ -1290,13 +1304,107 @@ int64_t Mistral5Engine::Impl::snapshot_slot(int slot) {
     VX_CK(cudaMemcpy(hs.gdp_conv[static_cast<size_t>(r)].data(),
                      Rk.d_gdp_conv + static_cast<size_t>(slot) * Rk.n_gdp_local * 3 * Rk.H_l * 704, cb, cudaMemcpyDeviceToHost));
   }
-  // KV / Indexer (stage-aware for PP-Hybrid!) & h_final / MTP KV (Stage 1 lead)
+  // KV / Indexer (stage-aware for PP-Hybrid & PP-Multi, flat or paged VRAM+RAM!) & h_final / MTP KV (head lead)
   {
-    RankCtx& RS1 = ranks[static_cast<size_t>(s1_beg())];
-    VX_CK(cudaSetDevice(RS1.dev));
+    const RankCtx& Rhead = ranks[static_cast<size_t>(head_beg())];
+    if (!Rhead.owns_head_and_mtp || !Rhead.d_slot_h_final) return -1;
+    VX_CK(cudaSetDevice(Rhead.dev));
     hs.h_final.resize(static_cast<size_t>(D) * sizeof(float));
-    VX_CK(cudaMemcpy(hs.h_final.data(), RS1.d_slot_h_final + static_cast<size_t>(slot) * D,
+    VX_CK(cudaMemcpy(hs.h_final.data(), Rhead.d_slot_h_final + static_cast<size_t>(slot) * D,
                      hs.h_final.size(), cudaMemcpyDeviceToHost));
+    auto copy_layer_d2h = [&](const RankCtx& Rsrc, int lql, int n_kv_l, int n_toks, bool is_mtp,
+                              uint8_t* dst_k, uint8_t* dst_v, uint8_t* dst_ks, uint8_t* dst_vs, uint8_t* dst_ix) {
+      const void* k_vram = is_mtp ? Rsrc.d_mtp_kv_k : Rsrc.d_kv_k;
+      const void* v_vram = is_mtp ? Rsrc.d_mtp_kv_v : Rsrc.d_kv_v;
+      const __half* ks_vram = is_mtp ? Rsrc.d_mtp_kv_k_scale : Rsrc.d_kv_k_scale;
+      const __half* vs_vram = is_mtp ? Rsrc.d_mtp_kv_v_scale : Rsrc.d_kv_v_scale;
+      const void* ix_vram = is_mtp ? Rsrc.d_mtp_idx_k : Rsrc.d_idx_k;
+      VX_CK(cudaSetDevice(Rsrc.dev));
+      if (!Rsrc.kv_pool.enabled) {
+        const size_t flat_stride = static_cast<size_t>(
+            (Rsrc.flat_kv_ctx_stride > 0) ? Rsrc.flat_kv_ctx_stride : cfg.max_context);
+        const size_t tok_off = (static_cast<size_t>(slot) * static_cast<size_t>(n_kv_l) + static_cast<size_t>(lql)) *
+                               flat_stride;
+        const size_t nt = static_cast<size_t>(n_toks);
+        VX_CK(cudaMemcpy(dst_k, static_cast<const uint8_t*>(k_vram) + tok_off * k_row_b, nt * k_row_b,
+                         cudaMemcpyDeviceToHost));
+        VX_CK(cudaMemcpy(dst_v, static_cast<const uint8_t*>(v_vram) + tok_off * v_row_b, nt * v_row_b,
+                         cudaMemcpyDeviceToHost));
+        if (ks_row_b > 0 && ks_vram && dst_ks) {
+          VX_CK(cudaMemcpy(dst_ks, reinterpret_cast<const uint8_t*>(ks_vram) + tok_off * ks_row_b, nt * ks_row_b,
+                           cudaMemcpyDeviceToHost));
+        }
+        if (vs_row_b > 0 && vs_vram && dst_vs) {
+          VX_CK(cudaMemcpy(dst_vs, reinterpret_cast<const uint8_t*>(vs_vram) + tok_off * vs_row_b, nt * vs_row_b,
+                           cudaMemcpyDeviceToHost));
+        }
+        VX_CK(cudaMemcpy(dst_ix, static_cast<const uint8_t*>(ix_vram) + tok_off * ix_row_b, nt * ix_row_b,
+                         cudaMemcpyDeviceToHost));
+        return;
+      }
+      const void* k_ram_h = is_mtp ? Rsrc.h_mtp_kv_k_ram : Rsrc.h_kv_k_ram;
+      const void* v_ram_h = is_mtp ? Rsrc.h_mtp_kv_v_ram : Rsrc.h_kv_v_ram;
+      const __half* ks_ram_h = is_mtp ? Rsrc.h_mtp_kv_k_scale_ram : Rsrc.h_kv_k_scale_ram;
+      const __half* vs_ram_h = is_mtp ? Rsrc.h_mtp_kv_v_scale_ram : Rsrc.h_kv_v_scale_ram;
+      const void* ix_ram_h = is_mtp ? Rsrc.h_mtp_idx_k_ram : Rsrc.h_idx_k_ram;
+      const int32_t n_pg = (n_toks + kern::kM5KvPage - 1) >> kern::kM5KvPageShift;
+      const auto& sp = Rsrc.kv_pool.slot_pages[static_cast<size_t>(slot)];
+      for (int32_t lp = 0; lp < n_pg; ++lp) {
+        const size_t t0 = static_cast<size_t>(lp << kern::kM5KvPageShift);
+        const size_t cnt = static_cast<size_t>(std::min<int32_t>(kern::kM5KvPage, n_toks - static_cast<int32_t>(t0)));
+        const int32_t phys = (lp < Rsrc.kv_pool.max_pages) ? sp[static_cast<size_t>(lp)] : -1;
+        if (phys < 0) {
+          std::memset(dst_k + t0 * k_row_b, 0, cnt * k_row_b);
+          std::memset(dst_v + t0 * v_row_b, 0, cnt * v_row_b);
+          if (ks_row_b > 0 && dst_ks) std::memset(dst_ks + t0 * ks_row_b, 0, cnt * ks_row_b);
+          if (vs_row_b > 0 && dst_vs) std::memset(dst_vs + t0 * vs_row_b, 0, cnt * vs_row_b);
+          std::memset(dst_ix + t0 * ix_row_b, 0, cnt * ix_row_b);
+          continue;
+        }
+        const bool kv_is_vram = (phys < Rsrc.kv_pool.n_vram_pages);
+        const int32_t kv_pg = kv_is_vram ? phys : (phys - Rsrc.kv_pool.n_vram_pages);
+        const size_t kv_tok_base =
+            (static_cast<size_t>(kv_pg) * static_cast<size_t>(n_kv_l) + static_cast<size_t>(lql)) *
+            static_cast<size_t>(kern::kM5KvPage);
+        if (kv_is_vram) {
+          VX_CK(cudaMemcpy(dst_k + t0 * k_row_b, static_cast<const uint8_t*>(k_vram) + kv_tok_base * k_row_b,
+                           cnt * k_row_b, cudaMemcpyDeviceToHost));
+          VX_CK(cudaMemcpy(dst_v + t0 * v_row_b, static_cast<const uint8_t*>(v_vram) + kv_tok_base * v_row_b,
+                           cnt * v_row_b, cudaMemcpyDeviceToHost));
+          if (ks_row_b > 0 && ks_vram && dst_ks) {
+            VX_CK(cudaMemcpy(dst_ks + t0 * ks_row_b, reinterpret_cast<const uint8_t*>(ks_vram) + kv_tok_base * ks_row_b,
+                             cnt * ks_row_b, cudaMemcpyDeviceToHost));
+          }
+          if (vs_row_b > 0 && vs_vram && dst_vs) {
+            VX_CK(cudaMemcpy(dst_vs + t0 * vs_row_b, reinterpret_cast<const uint8_t*>(vs_vram) + kv_tok_base * vs_row_b,
+                             cnt * vs_row_b, cudaMemcpyDeviceToHost));
+          }
+        } else {
+          std::memcpy(dst_k + t0 * k_row_b, static_cast<const uint8_t*>(k_ram_h) + kv_tok_base * k_row_b, cnt * k_row_b);
+          std::memcpy(dst_v + t0 * v_row_b, static_cast<const uint8_t*>(v_ram_h) + kv_tok_base * v_row_b, cnt * v_row_b);
+          if (ks_row_b > 0 && ks_ram_h && dst_ks) {
+            std::memcpy(dst_ks + t0 * ks_row_b, reinterpret_cast<const uint8_t*>(ks_ram_h) + kv_tok_base * ks_row_b,
+                        cnt * ks_row_b);
+          }
+          if (vs_row_b > 0 && vs_ram_h && dst_vs) {
+            std::memcpy(dst_vs + t0 * vs_row_b, reinterpret_cast<const uint8_t*>(vs_ram_h) + kv_tok_base * vs_row_b,
+                        cnt * vs_row_b);
+          }
+        }
+        const bool ix_is_vram = Rsrc.kv_pool.idx_in_vram || (phys < Rsrc.kv_pool.n_idx_vram_pages);
+        const int32_t ix_pg = ix_is_vram ? phys : (phys - Rsrc.kv_pool.n_idx_vram_pages);
+        const size_t ix_tok_base =
+            (static_cast<size_t>(ix_pg) * static_cast<size_t>(n_kv_l) + static_cast<size_t>(lql)) *
+            static_cast<size_t>(kern::kM5KvPage);
+        if (ix_is_vram) {
+          VX_CK(cudaMemcpy(dst_ix + t0 * ix_row_b, static_cast<const uint8_t*>(ix_vram) + ix_tok_base * ix_row_b,
+                           cnt * ix_row_b, cudaMemcpyDeviceToHost));
+        } else {
+          std::memcpy(dst_ix + t0 * ix_row_b, static_cast<const uint8_t*>(ix_ram_h) + ix_tok_base * ix_row_b,
+                      cnt * ix_row_b);
+        }
+      }
+    };
     if (sm.pos > 0) {
       const size_t per_l_k = static_cast<size_t>(sm.pos) * k_row_b;
       const size_t per_l_v = static_cast<size_t>(sm.pos) * v_row_b;
@@ -1309,55 +1417,41 @@ int64_t Mistral5Engine::Impl::snapshot_slot(int slot) {
       if (vs_row_b > 0) hs.kv_v_scale.resize(static_cast<size_t>(n_mqa) * per_l_vs);
       hs.idx_k.resize(static_cast<size_t>(n_mqa) * per_l_ix);
       for (int ql = 0; ql < n_mqa; ++ql) {
-        const bool in_s0 = pp_hybrid && (ql < ranks[0].n_mqa_local);
-        const RankCtx& Rsrc = in_s0 ? ranks[0] : RS1;
+        const RankCtx* psrc = nullptr;
+        for (int r = 0; r < W; ++r) {
+          const RankCtx& Rk = ranks[static_cast<size_t>(r)];
+          if (!Rk.is_ep_aux && Rk.n_mqa_local > 0 && ql >= Rk.mqa_beg && ql < Rk.mqa_beg + Rk.n_mqa_local) {
+            psrc = &Rk;
+            break;
+          }
+        }
+        if (!psrc) return -1;
+        const RankCtx& Rsrc = *psrc;
         const int lql = ql - Rsrc.mqa_beg;
-        VX_CK(cudaSetDevice(Rsrc.dev));
-        const size_t tok_off = (static_cast<size_t>(slot) * Rsrc.n_mqa_local + lql) * cfg.max_context;
-        VX_CK(cudaMemcpy(hs.kv_k.data() + static_cast<size_t>(ql) * per_l_k,
-                         static_cast<const uint8_t*>(Rsrc.d_kv_k) + tok_off * k_row_b, per_l_k, cudaMemcpyDeviceToHost));
-        VX_CK(cudaMemcpy(hs.kv_v.data() + static_cast<size_t>(ql) * per_l_v,
-                         static_cast<const uint8_t*>(Rsrc.d_kv_v) + tok_off * v_row_b, per_l_v, cudaMemcpyDeviceToHost));
-        if (ks_row_b > 0 && Rsrc.d_kv_k_scale) {
-          VX_CK(cudaMemcpy(hs.kv_k_scale.data() + static_cast<size_t>(ql) * per_l_ks,
-                           reinterpret_cast<const uint8_t*>(Rsrc.d_kv_k_scale) + tok_off * ks_row_b,
-                           per_l_ks, cudaMemcpyDeviceToHost));
-        }
-        if (vs_row_b > 0 && Rsrc.d_kv_v_scale) {
-          VX_CK(cudaMemcpy(hs.kv_v_scale.data() + static_cast<size_t>(ql) * per_l_vs,
-                           reinterpret_cast<const uint8_t*>(Rsrc.d_kv_v_scale) + tok_off * vs_row_b,
-                           per_l_vs, cudaMemcpyDeviceToHost));
-        }
-        VX_CK(cudaMemcpy(hs.idx_k.data() + static_cast<size_t>(ql) * per_l_ix,
-                         static_cast<const uint8_t*>(Rsrc.d_idx_k) + tok_off * ix_row_b, per_l_ix, cudaMemcpyDeviceToHost));
+        copy_layer_d2h(Rsrc, lql, Rsrc.n_mqa_local, sm.pos, false,
+                       hs.kv_k.data() + static_cast<size_t>(ql) * per_l_k,
+                       hs.kv_v.data() + static_cast<size_t>(ql) * per_l_v,
+                       ks_row_b > 0 ? (hs.kv_k_scale.data() + static_cast<size_t>(ql) * per_l_ks) : nullptr,
+                       vs_row_b > 0 ? (hs.kv_v_scale.data() + static_cast<size_t>(ql) * per_l_vs) : nullptr,
+                       hs.idx_k.data() + static_cast<size_t>(ql) * per_l_ix);
       }
       if (mtp_mf && sm.pos > 1) {
-        VX_CK(cudaSetDevice(RS1.dev));
-        const size_t mpos = static_cast<size_t>(sm.pos - 1);
-        const size_t mk = mpos * k_row_b;
-        const size_t mv = mpos * v_row_b;
-        const size_t mks = mpos * ks_row_b;
-        const size_t mvs = mpos * vs_row_b;
-        const size_t mix = mpos * ix_row_b;
+        const int mpos = sm.pos - 1;
+        const size_t mk = static_cast<size_t>(mpos) * k_row_b;
+        const size_t mv = static_cast<size_t>(mpos) * v_row_b;
+        const size_t mks = static_cast<size_t>(mpos) * ks_row_b;
+        const size_t mvs = static_cast<size_t>(mpos) * vs_row_b;
+        const size_t mix = static_cast<size_t>(mpos) * ix_row_b;
         hs.mtp_kv_k.resize(mk);
         hs.mtp_kv_v.resize(mv);
         if (ks_row_b > 0) hs.mtp_kv_k_scale.resize(mks);
         if (vs_row_b > 0) hs.mtp_kv_v_scale.resize(mvs);
         hs.mtp_idx_k.resize(mix);
-        const size_t tok_off = static_cast<size_t>(slot) * cfg.max_context;
-        VX_CK(cudaMemcpy(hs.mtp_kv_k.data(), static_cast<const uint8_t*>(RS1.d_mtp_kv_k) + tok_off * k_row_b, mk, cudaMemcpyDeviceToHost));
-        VX_CK(cudaMemcpy(hs.mtp_kv_v.data(), static_cast<const uint8_t*>(RS1.d_mtp_kv_v) + tok_off * v_row_b, mv, cudaMemcpyDeviceToHost));
-        if (ks_row_b > 0 && RS1.d_mtp_kv_k_scale) {
-          VX_CK(cudaMemcpy(hs.mtp_kv_k_scale.data(),
-                           reinterpret_cast<const uint8_t*>(RS1.d_mtp_kv_k_scale) + tok_off * ks_row_b,
-                           mks, cudaMemcpyDeviceToHost));
-        }
-        if (vs_row_b > 0 && RS1.d_mtp_kv_v_scale) {
-          VX_CK(cudaMemcpy(hs.mtp_kv_v_scale.data(),
-                           reinterpret_cast<const uint8_t*>(RS1.d_mtp_kv_v_scale) + tok_off * vs_row_b,
-                           mvs, cudaMemcpyDeviceToHost));
-        }
-        VX_CK(cudaMemcpy(hs.mtp_idx_k.data(), static_cast<const uint8_t*>(RS1.d_mtp_idx_k) + tok_off * ix_row_b, mix, cudaMemcpyDeviceToHost));
+        copy_layer_d2h(Rhead, 0, 1, mpos, true,
+                       hs.mtp_kv_k.data(), hs.mtp_kv_v.data(),
+                       ks_row_b > 0 ? hs.mtp_kv_k_scale.data() : nullptr,
+                       vs_row_b > 0 ? hs.mtp_kv_v_scale.data() : nullptr,
+                       hs.mtp_idx_k.data());
       }
     }
   }
@@ -1371,16 +1465,107 @@ int64_t Mistral5Engine::Impl::snapshot_slot(int slot) {
 
 
 bool Mistral5Engine::Impl::restore_slot(int64_t snap_id, int slot) {
+  if (remote_pp_active || is_remote_head || is_remote_tail) return false;
   auto it = snaps.find(snap_id);
   if (it == snaps.end() || slot < 0 || slot >= cfg.max_requests || !slots[static_cast<size_t>(slot)].active) {
     return false;
   }
   const HostSnapshot& hs = it->second;
+  const int32_t keep_pg = (hs.pos > 0) ? ((hs.pos + kern::kM5KvPage - 1) >> kern::kM5KvPageShift) : 0;
+  release_kv_pages(slot, keep_pg);
+  if (hs.pos > 0) ensure_kv_pages(slot, hs.pos);
   const size_t k_row_b = kv_k_span_bytes(kv_mode, 256ULL);
   const size_t v_row_b = kv_v_span_bytes(kv_mode, 256ULL);
   const size_t ks_row_b = kv_k_scale_span_bytes(kv_mode, 256ULL);
   const size_t vs_row_b = kv_v_scale_span_bytes(kv_mode, 256ULL);
   const size_t ix_row_b = 128ULL * (kv_is_f32() ? sizeof(float) : sizeof(__half));
+
+  auto copy_layer_h2d = [&](RankCtx& Rk, int lql, int n_kv_l, int n_toks, bool is_mtp,
+                            const uint8_t* src_k, const uint8_t* src_v,
+                            const uint8_t* src_ks, const uint8_t* src_vs, const uint8_t* src_ix) {
+    void* k_vram = is_mtp ? Rk.d_mtp_kv_k : Rk.d_kv_k;
+    void* v_vram = is_mtp ? Rk.d_mtp_kv_v : Rk.d_kv_v;
+    __half* ks_vram = is_mtp ? Rk.d_mtp_kv_k_scale : Rk.d_kv_k_scale;
+    __half* vs_vram = is_mtp ? Rk.d_mtp_kv_v_scale : Rk.d_kv_v_scale;
+    void* ix_vram = is_mtp ? Rk.d_mtp_idx_k : Rk.d_idx_k;
+    if (!Rk.kv_pool.enabled) {
+      const size_t flat_stride = static_cast<size_t>(
+          (Rk.flat_kv_ctx_stride > 0) ? Rk.flat_kv_ctx_stride : cfg.max_context);
+      const size_t tok_off = (static_cast<size_t>(slot) * static_cast<size_t>(n_kv_l) + static_cast<size_t>(lql)) *
+                             flat_stride;
+      const size_t nt = static_cast<size_t>(n_toks);
+      VX_CK(cudaMemcpyAsync(static_cast<uint8_t*>(k_vram) + tok_off * k_row_b, src_k, nt * k_row_b,
+                            cudaMemcpyHostToDevice, Rk.stream));
+      VX_CK(cudaMemcpyAsync(static_cast<uint8_t*>(v_vram) + tok_off * v_row_b, src_v, nt * v_row_b,
+                            cudaMemcpyHostToDevice, Rk.stream));
+      if (ks_row_b > 0 && ks_vram && src_ks) {
+        VX_CK(cudaMemcpyAsync(reinterpret_cast<uint8_t*>(ks_vram) + tok_off * ks_row_b, src_ks, nt * ks_row_b,
+                              cudaMemcpyHostToDevice, Rk.stream));
+      }
+      if (vs_row_b > 0 && vs_vram && src_vs) {
+        VX_CK(cudaMemcpyAsync(reinterpret_cast<uint8_t*>(vs_vram) + tok_off * vs_row_b, src_vs, nt * vs_row_b,
+                              cudaMemcpyHostToDevice, Rk.stream));
+      }
+      VX_CK(cudaMemcpyAsync(static_cast<uint8_t*>(ix_vram) + tok_off * ix_row_b, src_ix, nt * ix_row_b,
+                            cudaMemcpyHostToDevice, Rk.stream));
+      return;
+    }
+    void* k_ram_h = is_mtp ? Rk.h_mtp_kv_k_ram : Rk.h_kv_k_ram;
+    void* v_ram_h = is_mtp ? Rk.h_mtp_kv_v_ram : Rk.h_kv_v_ram;
+    __half* ks_ram_h = is_mtp ? Rk.h_mtp_kv_k_scale_ram : Rk.h_kv_k_scale_ram;
+    __half* vs_ram_h = is_mtp ? Rk.h_mtp_kv_v_scale_ram : Rk.h_kv_v_scale_ram;
+    void* ix_ram_h = is_mtp ? Rk.h_mtp_idx_k_ram : Rk.h_idx_k_ram;
+    const int32_t n_pg = (n_toks + kern::kM5KvPage - 1) >> kern::kM5KvPageShift;
+    const auto& sp = Rk.kv_pool.slot_pages[static_cast<size_t>(slot)];
+    for (int32_t lp = 0; lp < n_pg; ++lp) {
+      const size_t t0 = static_cast<size_t>(lp << kern::kM5KvPageShift);
+      const size_t cnt = static_cast<size_t>(std::min<int32_t>(kern::kM5KvPage, n_toks - static_cast<int32_t>(t0)));
+      const int32_t phys = (lp < Rk.kv_pool.max_pages) ? sp[static_cast<size_t>(lp)] : -1;
+      if (phys < 0) continue;
+      const bool kv_is_vram = (phys < Rk.kv_pool.n_vram_pages);
+      const int32_t kv_pg = kv_is_vram ? phys : (phys - Rk.kv_pool.n_vram_pages);
+      const size_t kv_tok_base =
+          (static_cast<size_t>(kv_pg) * static_cast<size_t>(n_kv_l) + static_cast<size_t>(lql)) *
+          static_cast<size_t>(kern::kM5KvPage);
+      if (kv_is_vram) {
+        VX_CK(cudaMemcpyAsync(static_cast<uint8_t*>(k_vram) + kv_tok_base * k_row_b, src_k + t0 * k_row_b,
+                              cnt * k_row_b, cudaMemcpyHostToDevice, Rk.stream));
+        VX_CK(cudaMemcpyAsync(static_cast<uint8_t*>(v_vram) + kv_tok_base * v_row_b, src_v + t0 * v_row_b,
+                              cnt * v_row_b, cudaMemcpyHostToDevice, Rk.stream));
+        if (ks_row_b > 0 && ks_vram && src_ks) {
+          VX_CK(cudaMemcpyAsync(reinterpret_cast<uint8_t*>(ks_vram) + kv_tok_base * ks_row_b, src_ks + t0 * ks_row_b,
+                                cnt * ks_row_b, cudaMemcpyHostToDevice, Rk.stream));
+        }
+        if (vs_row_b > 0 && vs_vram && src_vs) {
+          VX_CK(cudaMemcpyAsync(reinterpret_cast<uint8_t*>(vs_vram) + kv_tok_base * vs_row_b, src_vs + t0 * vs_row_b,
+                                cnt * vs_row_b, cudaMemcpyHostToDevice, Rk.stream));
+        }
+      } else {
+        std::memcpy(static_cast<uint8_t*>(k_ram_h) + kv_tok_base * k_row_b, src_k + t0 * k_row_b, cnt * k_row_b);
+        std::memcpy(static_cast<uint8_t*>(v_ram_h) + kv_tok_base * v_row_b, src_v + t0 * v_row_b, cnt * v_row_b);
+        if (ks_row_b > 0 && ks_ram_h && src_ks) {
+          std::memcpy(reinterpret_cast<uint8_t*>(ks_ram_h) + kv_tok_base * ks_row_b, src_ks + t0 * ks_row_b,
+                      cnt * ks_row_b);
+        }
+        if (vs_row_b > 0 && vs_ram_h && src_vs) {
+          std::memcpy(reinterpret_cast<uint8_t*>(vs_ram_h) + kv_tok_base * vs_row_b, src_vs + t0 * vs_row_b,
+                      cnt * vs_row_b);
+        }
+      }
+      const bool ix_is_vram = Rk.kv_pool.idx_in_vram || (phys < Rk.kv_pool.n_idx_vram_pages);
+      const int32_t ix_pg = ix_is_vram ? phys : (phys - Rk.kv_pool.n_idx_vram_pages);
+      const size_t ix_tok_base =
+          (static_cast<size_t>(ix_pg) * static_cast<size_t>(n_kv_l) + static_cast<size_t>(lql)) *
+          static_cast<size_t>(kern::kM5KvPage);
+      if (ix_is_vram) {
+        VX_CK(cudaMemcpyAsync(static_cast<uint8_t*>(ix_vram) + ix_tok_base * ix_row_b, src_ix + t0 * ix_row_b,
+                              cnt * ix_row_b, cudaMemcpyHostToDevice, Rk.stream));
+      } else {
+        std::memcpy(static_cast<uint8_t*>(ix_ram_h) + ix_tok_base * ix_row_b, src_ix + t0 * ix_row_b, cnt * ix_row_b);
+      }
+    }
+  };
+
   for (int r = 0; r < W; ++r) {
     RankCtx& Rk = ranks[static_cast<size_t>(r)];
     VX_CK(cudaSetDevice(Rk.dev));
@@ -1397,6 +1582,10 @@ bool Mistral5Engine::Impl::restore_slot(int64_t snap_id, int slot) {
                             hs.h_final.data(), hs.h_final.size(), cudaMemcpyHostToDevice, Rk.stream));
     }
     if (hs.pos > 0) {
+      // Sync prior GPU kernels BEFORE host memcpy writes into mapped pinned RAM KV pages (zero GPU-CPU race!).
+      if (Rk.kv_pool.enabled && Rk.kv_pool.n_ram_pages > 0) {
+        VX_CK(cudaStreamSynchronize(Rk.stream));
+      }
       const size_t per_l_k = static_cast<size_t>(hs.pos) * k_row_b;
       const size_t per_l_v = static_cast<size_t>(hs.pos) * v_row_b;
       const size_t per_l_ks = static_cast<size_t>(hs.pos) * ks_row_b;
@@ -1404,45 +1593,22 @@ bool Mistral5Engine::Impl::restore_slot(int64_t snap_id, int slot) {
       const size_t per_l_ix = static_cast<size_t>(hs.pos) * ix_row_b;
       for (int lql = 0; lql < Rk.n_mqa_local; ++lql) {
         const int ql = Rk.mqa_beg + lql;
-        const size_t tok_off = (static_cast<size_t>(slot) * Rk.n_mqa_local + lql) * cfg.max_context;
-        VX_CK(cudaMemcpyAsync(static_cast<uint8_t*>(Rk.d_kv_k) + tok_off * k_row_b,
-                              hs.kv_k.data() + static_cast<size_t>(ql) * per_l_k, per_l_k,
-                              cudaMemcpyHostToDevice, Rk.stream));
-        VX_CK(cudaMemcpyAsync(static_cast<uint8_t*>(Rk.d_kv_v) + tok_off * v_row_b,
-                              hs.kv_v.data() + static_cast<size_t>(ql) * per_l_v, per_l_v,
-                              cudaMemcpyHostToDevice, Rk.stream));
-        if (ks_row_b > 0 && Rk.d_kv_k_scale && !hs.kv_k_scale.empty()) {
-          VX_CK(cudaMemcpyAsync(reinterpret_cast<uint8_t*>(Rk.d_kv_k_scale) + tok_off * ks_row_b,
-                                hs.kv_k_scale.data() + static_cast<size_t>(ql) * per_l_ks, per_l_ks,
-                                cudaMemcpyHostToDevice, Rk.stream));
-        }
-        if (vs_row_b > 0 && Rk.d_kv_v_scale && !hs.kv_v_scale.empty()) {
-          VX_CK(cudaMemcpyAsync(reinterpret_cast<uint8_t*>(Rk.d_kv_v_scale) + tok_off * vs_row_b,
-                                hs.kv_v_scale.data() + static_cast<size_t>(ql) * per_l_vs, per_l_vs,
-                                cudaMemcpyHostToDevice, Rk.stream));
-        }
-        VX_CK(cudaMemcpyAsync(static_cast<uint8_t*>(Rk.d_idx_k) + tok_off * ix_row_b,
-                              hs.idx_k.data() + static_cast<size_t>(ql) * per_l_ix, per_l_ix,
-                              cudaMemcpyHostToDevice, Rk.stream));
+        copy_layer_h2d(Rk, lql, Rk.n_mqa_local, hs.pos, false,
+                       hs.kv_k.data() + static_cast<size_t>(ql) * per_l_k,
+                       hs.kv_v.data() + static_cast<size_t>(ql) * per_l_v,
+                       (ks_row_b > 0 && !hs.kv_k_scale.empty()) ? (hs.kv_k_scale.data() + static_cast<size_t>(ql) * per_l_ks) : nullptr,
+                       (vs_row_b > 0 && !hs.kv_v_scale.empty()) ? (hs.kv_v_scale.data() + static_cast<size_t>(ql) * per_l_vs) : nullptr,
+                       hs.idx_k.data() + static_cast<size_t>(ql) * per_l_ix);
       }
       if (Rk.owns_head_and_mtp && mtp_mf && !hs.mtp_kv_k.empty()) {
-        const size_t tok_off = static_cast<size_t>(slot) * cfg.max_context;
-        VX_CK(cudaMemcpyAsync(static_cast<uint8_t*>(Rk.d_mtp_kv_k) + tok_off * k_row_b, hs.mtp_kv_k.data(), hs.mtp_kv_k.size(),
-                              cudaMemcpyHostToDevice, Rk.stream));
-        VX_CK(cudaMemcpyAsync(static_cast<uint8_t*>(Rk.d_mtp_kv_v) + tok_off * v_row_b, hs.mtp_kv_v.data(), hs.mtp_kv_v.size(),
-                              cudaMemcpyHostToDevice, Rk.stream));
-        if (ks_row_b > 0 && Rk.d_mtp_kv_k_scale && !hs.mtp_kv_k_scale.empty()) {
-          VX_CK(cudaMemcpyAsync(reinterpret_cast<uint8_t*>(Rk.d_mtp_kv_k_scale) + tok_off * ks_row_b,
-                                hs.mtp_kv_k_scale.data(), hs.mtp_kv_k_scale.size(),
-                                cudaMemcpyHostToDevice, Rk.stream));
+        const int mpos = static_cast<int>(hs.mtp_kv_k.size() / k_row_b);
+        if (mpos > 0) {
+          copy_layer_h2d(Rk, 0, 1, mpos, true,
+                         hs.mtp_kv_k.data(), hs.mtp_kv_v.data(),
+                         (ks_row_b > 0 && !hs.mtp_kv_k_scale.empty()) ? hs.mtp_kv_k_scale.data() : nullptr,
+                         (vs_row_b > 0 && !hs.mtp_kv_v_scale.empty()) ? hs.mtp_kv_v_scale.data() : nullptr,
+                         hs.mtp_idx_k.data());
         }
-        if (vs_row_b > 0 && Rk.d_mtp_kv_v_scale && !hs.mtp_kv_v_scale.empty()) {
-          VX_CK(cudaMemcpyAsync(reinterpret_cast<uint8_t*>(Rk.d_mtp_kv_v_scale) + tok_off * vs_row_b,
-                                hs.mtp_kv_v_scale.data(), hs.mtp_kv_v_scale.size(),
-                                cudaMemcpyHostToDevice, Rk.stream));
-        }
-        VX_CK(cudaMemcpyAsync(static_cast<uint8_t*>(Rk.d_mtp_idx_k) + tok_off * ix_row_b, hs.mtp_idx_k.data(), hs.mtp_idx_k.size(),
-                              cudaMemcpyHostToDevice, Rk.stream));
       }
     }
   }

@@ -237,41 +237,132 @@ void launch_m5_gdp_prefill_wy(const float* qkv_conv, const float* z_in,
                               float* S_live_slot, float* workspace, float* u_out, cudaStream_t s);
 
 // ---- Sparse MQA (16Q / 1KV, D=256, NoPE) + DSA Indexer (4H x 128D, topk=2048) ----
-// Supports KvMode::F16, KvMode::F32, KvMode::Int8 (per-64-elem FP16 scale), and KvMode::K16V8.
+// Supports KvMode::F16, KvMode::F32, KvMode::Int8 (per-64-elem FP16 scale), and KvMode::K16V8
+// across legacy flat VRAM and Paged Hybrid VRAM + Zero-Copy Mapped Pinned RAM pools.
+constexpr int kM5KvPage = 64;
+constexpr int kM5KvPageShift = 6;
+constexpr int kM5KvPageMask = 63;
+
+struct M5KvPoolView {
+  void* k_vram = nullptr;
+  void* v_vram = nullptr;
+  __half* ks_vram = nullptr;
+  __half* vs_vram = nullptr;
+  void* idx_vram = nullptr;
+
+  void* k_ram = nullptr;
+  void* v_ram = nullptr;
+  __half* ks_ram = nullptr;
+  __half* vs_ram = nullptr;
+  void* idx_ram = nullptr;  // nullptr => idx_vram holds all n_vram_pages + n_ram_pages pages (or flat mode)
+
+  const int32_t* block_table = nullptr;  // [max_req, max_pages], nullptr => legacy flat [slot, kv_l, pos]
+  int32_t n_vram_pages = 0;
+  int32_t n_ram_pages = 0;
+  int32_t n_idx_vram_pages = 0;
+  int32_t max_pages = 0;
+  int32_t n_kv_layers = 0;
+  int32_t kv_l = 0;
+  int32_t max_ctx = 0;
+
+  static inline M5KvPoolView make_flat(void* k, void* v, __half* ks, __half* vs, void* idx,
+                                       int32_t n_kv_layers_in, int32_t kv_l_in, int32_t max_ctx_in) noexcept {
+    M5KvPoolView vw{};
+    vw.k_vram = k;
+    vw.v_vram = v;
+    vw.ks_vram = ks;
+    vw.vs_vram = vs;
+    vw.idx_vram = idx;
+    vw.block_table = nullptr;
+    vw.n_kv_layers = n_kv_layers_in;
+    vw.kv_l = kv_l_in;
+    vw.max_ctx = max_ctx_in;
+    return vw;
+  }
+};
+
 void launch_m5_kv_append(const float* k_in, const float* v_in, const float* k_idx_in,
-                         void* kv_k_pool, void* kv_v_pool, void* idx_k_pool,
-                         __half* kv_k_scale_pool, __half* kv_v_scale_pool,
+                         const M5KvPoolView& kv_view,
                          const int32_t* slot_ids, const int32_t* pos_ids,
-                         int R, int max_ctx, int n_kv_layers, int kv_l,
-                         KvMode kv_mode, cudaStream_t s);
+                         int R, KvMode kv_mode, cudaStream_t s);
 
 // Computes DSA scores and selects exact top-k positions for rows with pos + 1 > topk.
-// `scores_scratch` holds R * max_ctx floats; `idx_out` holds R * topk int32s.
-void launch_m5_dsa_topk(const float* q_idx, const float* w_idx, const void* idx_k_pool,
+// `scores_scratch` holds R * kv_view.max_ctx floats; `idx_out` holds R * topk int32s.
+void launch_m5_dsa_topk(const float* q_idx, const float* w_idx, const M5KvPoolView& kv_view,
                         const int32_t* slot_ids, const int32_t* pos_ids,
-                        int R, int max_ctx, int n_kv_layers, int kv_l,
-                        int idx_H, int idx_D, int topk, bool idx_is_f32,
+                        int R, int idx_H, int idx_D, int topk, bool idx_is_f32,
                         float* scores_scratch, int32_t* idx_out, cudaStream_t s,
                         bool det_mode = false, bool single_slot_prefill = false, int max_kv_len = 0);
 
 // Split-KV FlashDecoding for MQA (decode/verify, R <= 64).
 // `split_scratch` holds R * max_splits * Q_l * (256 + 2) floats.
 // `fixed_splits > 0` forces a fixed split count (for CUDA-Graph capture!).
-void launch_m5_mqa_decode(const float* q_in, const void* kv_k_pool, const void* kv_v_pool,
-                          const __half* kv_k_scale_pool, const __half* kv_v_scale_pool,
+void launch_m5_mqa_decode(const float* q_in, const M5KvPoolView& kv_view,
                           const int32_t* slot_ids, const int32_t* pos_ids,
                           const int32_t* sparse_idx, int topk,
-                          int R, int Q_l, int max_ctx, int n_kv_layers, int kv_l,
-                          int max_kv_len, KvMode kv_mode,
+                          int R, int Q_l, int max_kv_len, KvMode kv_mode,
                           float* split_scratch, float* attn_out, cudaStream_t s,
                           int fixed_splits = 0);
 
 // Prefill MQA FlashAttention for 1 slot of T tokens starting at pos0.
-void launch_m5_mqa_prefill(const float* q_in, const void* kv_k_slot, const void* kv_v_slot,
-                           const __half* kv_k_scale_slot, const __half* kv_v_scale_slot,
+void launch_m5_mqa_prefill(const float* q_in, const M5KvPoolView& kv_view, int slot,
                            const int32_t* sparse_idx, int topk,
                            int T, int pos0, int Q_l, KvMode kv_mode,
                            float* attn_out, cudaStream_t s);
+
+// Backwards-compatible flat-VRAM convenience wrappers (used by synthetic kcheck subtests).
+inline void launch_m5_kv_append(const float* k_in, const float* v_in, const float* k_idx_in,
+                                void* kv_k_pool, void* kv_v_pool, void* idx_k_pool,
+                                __half* kv_k_scale_pool, __half* kv_v_scale_pool,
+                                const int32_t* slot_ids, const int32_t* pos_ids,
+                                int R, int max_ctx, int n_kv_layers, int kv_l,
+                                KvMode kv_mode, cudaStream_t s) {
+  const M5KvPoolView vw =
+      M5KvPoolView::make_flat(kv_k_pool, kv_v_pool, kv_k_scale_pool, kv_v_scale_pool, idx_k_pool,
+                              n_kv_layers, kv_l, max_ctx);
+  launch_m5_kv_append(k_in, v_in, k_idx_in, vw, slot_ids, pos_ids, R, kv_mode, s);
+}
+
+inline void launch_m5_dsa_topk(const float* q_idx, const float* w_idx, const void* idx_k_pool,
+                               const int32_t* slot_ids, const int32_t* pos_ids,
+                               int R, int max_ctx, int n_kv_layers, int kv_l,
+                               int idx_H, int idx_D, int topk, bool idx_is_f32,
+                               float* scores_scratch, int32_t* idx_out, cudaStream_t s,
+                               bool det_mode = false, bool single_slot_prefill = false, int max_kv_len = 0) {
+  const M5KvPoolView vw =
+      M5KvPoolView::make_flat(nullptr, nullptr, nullptr, nullptr, const_cast<void*>(idx_k_pool),
+                              n_kv_layers, kv_l, max_ctx);
+  launch_m5_dsa_topk(q_idx, w_idx, vw, slot_ids, pos_ids, R, idx_H, idx_D, topk, idx_is_f32,
+                     scores_scratch, idx_out, s, det_mode, single_slot_prefill, max_kv_len);
+}
+
+inline void launch_m5_mqa_decode(const float* q_in, const void* kv_k_pool, const void* kv_v_pool,
+                                 const __half* kv_k_scale_pool, const __half* kv_v_scale_pool,
+                                 const int32_t* slot_ids, const int32_t* pos_ids,
+                                 const int32_t* sparse_idx, int topk,
+                                 int R, int Q_l, int max_ctx, int n_kv_layers, int kv_l,
+                                 int max_kv_len, KvMode kv_mode,
+                                 float* split_scratch, float* attn_out, cudaStream_t s,
+                                 int fixed_splits = 0) {
+  const M5KvPoolView vw = M5KvPoolView::make_flat(
+      const_cast<void*>(kv_k_pool), const_cast<void*>(kv_v_pool),
+      const_cast<__half*>(kv_k_scale_pool), const_cast<__half*>(kv_v_scale_pool),
+      nullptr, n_kv_layers, kv_l, max_ctx);
+  launch_m5_mqa_decode(q_in, vw, slot_ids, pos_ids, sparse_idx, topk, R, Q_l, max_kv_len, kv_mode,
+                       split_scratch, attn_out, s, fixed_splits);
+}
+
+inline void launch_m5_mqa_prefill(const float* q_in, const void* kv_k_slot, const void* kv_v_slot,
+                                  const __half* kv_k_scale_slot, const __half* kv_v_scale_slot,
+                                  const int32_t* sparse_idx, int topk,
+                                  int T, int pos0, int Q_l, KvMode kv_mode,
+                                  float* attn_out, cudaStream_t s) {
+  const M5KvPoolView vw = M5KvPoolView::make_flat(
+      const_cast<void*>(kv_k_slot), const_cast<void*>(kv_v_slot),
+      const_cast<__half*>(kv_k_scale_slot), const_cast<__half*>(kv_v_scale_slot),
+      nullptr, 1, 0, pos0 + T);
+  launch_m5_mqa_prefill(q_in, vw, 0, sparse_idx, topk, T, pos0, Q_l, kv_mode, attn_out, s);
+}
 
 // ---- MoE Routing, VTQ Grouped Projection Wrappers, and Combine ----
 void launch_m5_router_topk(const float* router_logits, const float* exp_bias,

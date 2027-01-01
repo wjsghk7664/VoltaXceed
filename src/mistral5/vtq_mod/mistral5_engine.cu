@@ -2746,6 +2746,316 @@ int run_m5_synthetic_kcheck(int device) {
     }
   }
 
+  // Subtest 14 (Issue #84): Paged Hybrid VRAM + Zero-Copy Mapped Pinned RAM KV Pool vs Flat VRAM Reference!
+  // Exercises kv_append + dense mqa_prefill + prefill dsa_topk + sparse mqa_prefill + decode dsa_topk + sparse mqa_decode
+  // across KvMode::F16 (idx_k in VRAM & idx_k in Hybrid VRAM+RAM) and KvMode::Int8 (idx_k in Hybrid VRAM+RAM)
+  // with logical pages interleaved 50/50 across VRAM and mapped pinned host RAM!
+  {
+    int can_map_host = 0;
+    (void)cudaDeviceGetAttribute(&can_map_host, cudaDevAttrCanMapHostMemory, device);
+    if (!can_map_host) {
+      std::printf("  [skip] PagedHybridKV: device %d lacks cudaDevAttrCanMapHostMemory\n", device);
+    } else {
+      auto run_hybrid_kv_case = [&](const char* cname, KvMode mode, bool idx_in_vram) {
+        constexpr int kSlots = 2;
+        constexpr int kSlot = 1;
+        constexpr int kKvLayers = 2;
+        constexpr int kKvL = 1;
+        constexpr int kPages = 36;
+        constexpr int kMaxCtx = kPages * kern::kM5KvPage;  // 2304 > kTopK (2048)
+        constexpr int kVramAllocPg = 19;  // usable 0..17, sink = 18
+        constexpr int kRamAllocPg = 20;   // usable 19..38
+        constexpr int kIdxH = 4;
+        constexpr int kIdxD = 128;
+        constexpr int kTopK = 2048;
+        constexpr int kQl = 8;
+        constexpr int kDenseT = 128;    // [0..127]
+        constexpr int kMidT = 2000;     // [128..2127]
+        constexpr int kSparseT = 96;    // [2128..2223]
+        constexpr int kDecR = 2;        // [2224..2225]
+        const int32_t idx_vram_pg = idx_in_vram ? (kVramAllocPg + kRamAllocPg) : kVramAllocPg;
+
+        const size_t k_rb = static_cast<size_t>(kv_k_span_bytes(mode, 256ULL));
+        const size_t v_rb = static_cast<size_t>(kv_v_span_bytes(mode, 256ULL));
+        const size_t ks_rb = static_cast<size_t>(kv_k_scale_span_bytes(mode, 256ULL));
+        const size_t vs_rb = static_cast<size_t>(kv_v_scale_span_bytes(mode, 256ULL));
+        const size_t ix_rb = static_cast<size_t>(kIdxD) * sizeof(__half);
+
+        // Flat VRAM reference buffers
+        void *fk = nullptr, *fv = nullptr, *fix = nullptr;
+        __half *fks = nullptr, *fvs = nullptr;
+        // Paged VRAM buffers
+        void *pk_v = nullptr, *pv_v = nullptr, *pix_v = nullptr;
+        __half *pks_v = nullptr, *pvs_v = nullptr;
+        // Paged mapped pinned RAM host + device-alias buffers
+        void *hk_r = nullptr, *hv_r = nullptr, *hix_r = nullptr;
+        void *dk_r = nullptr, *dv_r = nullptr, *dix_r = nullptr;
+        void *hks_r = nullptr, *hvs_r = nullptr, *dks_r = nullptr, *dvs_r = nullptr;
+        int32_t* d_bt = nullptr;
+        // Shared input/output buffers
+        float *d_kin = nullptr, *d_vin = nullptr, *d_ixin = nullptr;
+        float *d_qd = nullptr, *d_qs = nullptr, *d_qdec = nullptr;
+        float *d_qis = nullptr, *d_wis = nullptr, *d_qidec = nullptr, *d_widec = nullptr;
+        float *d_scores = nullptr, *d_split = nullptr;
+        int32_t *d_sids = nullptr, *d_pids = nullptr;
+        int32_t *d_tk_ref = nullptr, *d_tk_pg = nullptr;
+        float *d_out_ref = nullptr, *d_out_pg = nullptr;
+
+        auto free_all = [&]() {
+          auto fd = [](auto*& p) { if (p) { (void)cudaFree(p); p = nullptr; } };
+          auto fh = [](void*& p) { if (p) { (void)cudaFreeHost(p); p = nullptr; } };
+          fd(fk); fd(fv); fd(fks); fd(fvs); fd(fix);
+          fd(pk_v); fd(pv_v); fd(pks_v); fd(pvs_v); fd(pix_v);
+          fh(hk_r); fh(hv_r); fh(hks_r); fh(hvs_r); fh(hix_r);
+          dk_r = dv_r = dks_r = dvs_r = dix_r = nullptr;
+          fd(d_bt);
+          fd(d_kin); fd(d_vin); fd(d_ixin);
+          fd(d_qd); fd(d_qs); fd(d_qdec);
+          fd(d_qis); fd(d_wis); fd(d_qidec); fd(d_widec);
+          fd(d_scores); fd(d_split);
+          fd(d_sids); fd(d_pids); fd(d_tk_ref); fd(d_tk_pg);
+          fd(d_out_ref); fd(d_out_pg);
+        };
+
+        auto alloc_map = [](void*& hp, void*& dp, size_t bytes) -> bool {
+          if (bytes == 0) return true;
+          if (cudaHostAlloc(&hp, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) return false;
+          return cudaHostGetDevicePointer(&dp, hp, 0) == cudaSuccess;
+        };
+
+        const size_t flat_toks = static_cast<size_t>(kSlots) * kKvLayers * kMaxCtx;
+        const size_t pv_toks = static_cast<size_t>(kVramAllocPg) * kKvLayers * kern::kM5KvPage;
+        const size_t pix_toks = static_cast<size_t>(idx_vram_pg) * kKvLayers * kern::kM5KvPage;
+        const size_t pr_toks = static_cast<size_t>(kRamAllocPg) * kKvLayers * kern::kM5KvPage;
+        const size_t max_out_n = static_cast<size_t>(std::max({kDenseT, kSparseT, kDecR})) * kQl * 256ULL;
+
+        bool ok =
+            cudaMalloc(&fk, flat_toks * k_rb) == cudaSuccess &&
+            cudaMalloc(&fv, flat_toks * v_rb) == cudaSuccess &&
+            (ks_rb == 0 || cudaMalloc(&fks, flat_toks * ks_rb) == cudaSuccess) &&
+            (vs_rb == 0 || cudaMalloc(&fvs, flat_toks * vs_rb) == cudaSuccess) &&
+            cudaMalloc(&fix, flat_toks * ix_rb) == cudaSuccess &&
+            cudaMalloc(&pk_v, pv_toks * k_rb) == cudaSuccess &&
+            cudaMalloc(&pv_v, pv_toks * v_rb) == cudaSuccess &&
+            (ks_rb == 0 || cudaMalloc(&pks_v, pv_toks * ks_rb) == cudaSuccess) &&
+            (vs_rb == 0 || cudaMalloc(&pvs_v, pv_toks * vs_rb) == cudaSuccess) &&
+            cudaMalloc(&pix_v, pix_toks * ix_rb) == cudaSuccess &&
+            alloc_map(hk_r, dk_r, pr_toks * k_rb) &&
+            alloc_map(hv_r, dv_r, pr_toks * v_rb) &&
+            (ks_rb == 0 || alloc_map(hks_r, dks_r, pr_toks * ks_rb)) &&
+            (vs_rb == 0 || alloc_map(hvs_r, dvs_r, pr_toks * vs_rb)) &&
+            (idx_in_vram || alloc_map(hix_r, dix_r, pr_toks * ix_rb)) &&
+            cudaMalloc(&d_bt, static_cast<size_t>(kSlots * kPages) * sizeof(int32_t)) == cudaSuccess &&
+            cudaMalloc(&d_kin, static_cast<size_t>(kMaxCtx) * 256ULL * sizeof(float)) == cudaSuccess &&
+            cudaMalloc(&d_vin, static_cast<size_t>(kMaxCtx) * 256ULL * sizeof(float)) == cudaSuccess &&
+            cudaMalloc(&d_ixin, static_cast<size_t>(kMaxCtx) * kIdxD * sizeof(float)) == cudaSuccess &&
+            cudaMalloc(&d_qd, static_cast<size_t>(kDenseT) * kQl * 256ULL * sizeof(float)) == cudaSuccess &&
+            cudaMalloc(&d_qs, static_cast<size_t>(kSparseT) * kQl * 256ULL * sizeof(float)) == cudaSuccess &&
+            cudaMalloc(&d_qdec, static_cast<size_t>(kDecR) * kQl * 256ULL * sizeof(float)) == cudaSuccess &&
+            cudaMalloc(&d_qis, static_cast<size_t>(kSparseT) * kIdxH * kIdxD * sizeof(float)) == cudaSuccess &&
+            cudaMalloc(&d_wis, static_cast<size_t>(kSparseT) * kIdxH * sizeof(float)) == cudaSuccess &&
+            cudaMalloc(&d_qidec, static_cast<size_t>(kDecR) * kIdxH * kIdxD * sizeof(float)) == cudaSuccess &&
+            cudaMalloc(&d_widec, static_cast<size_t>(kDecR) * kIdxH * sizeof(float)) == cudaSuccess &&
+            cudaMalloc(&d_scores, static_cast<size_t>(kSparseT) * kMaxCtx * sizeof(float)) == cudaSuccess &&
+            cudaMalloc(&d_split, static_cast<size_t>(kDecR) * 16ULL * kQl * 258ULL * sizeof(float)) == cudaSuccess &&
+            cudaMalloc(&d_sids, static_cast<size_t>(kMaxCtx) * sizeof(int32_t)) == cudaSuccess &&
+            cudaMalloc(&d_pids, static_cast<size_t>(kMaxCtx) * sizeof(int32_t)) == cudaSuccess &&
+            cudaMalloc(&d_tk_ref, static_cast<size_t>(kSparseT) * kTopK * sizeof(int32_t)) == cudaSuccess &&
+            cudaMalloc(&d_tk_pg, static_cast<size_t>(kSparseT) * kTopK * sizeof(int32_t)) == cudaSuccess &&
+            cudaMalloc(&d_out_ref, max_out_n * sizeof(float)) == cudaSuccess &&
+            cudaMalloc(&d_out_pg, max_out_n * sizeof(float)) == cudaSuccess;
+
+        double max_err = 0.0;
+        int bad = 0;
+        if (ok) {
+          // Interleave even logical pages in VRAM [0..17] and odd logical pages in mapped RAM [19..36] on slot 1!
+          std::vector<int32_t> h_bt(static_cast<size_t>(kSlots * kPages), kVramAllocPg - 1);
+          for (int lp = 0; lp < kPages; ++lp) {
+            h_bt[static_cast<size_t>(kSlot * kPages + lp)] =
+                ((lp & 1) == 0) ? (lp >> 1) : (kVramAllocPg + (lp >> 1));
+          }
+          std::vector<float> h_kin(static_cast<size_t>(kMaxCtx) * 256ULL);
+          std::vector<float> h_vin(static_cast<size_t>(kMaxCtx) * 256ULL);
+          std::vector<float> h_ixin(static_cast<size_t>(kMaxCtx) * kIdxD);
+          std::vector<float> h_qd(static_cast<size_t>(kDenseT) * kQl * 256ULL);
+          std::vector<float> h_qs(static_cast<size_t>(kSparseT) * kQl * 256ULL);
+          std::vector<float> h_qdec(static_cast<size_t>(kDecR) * kQl * 256ULL);
+          std::vector<float> h_qis(static_cast<size_t>(kSparseT) * kIdxH * kIdxD);
+          std::vector<float> h_wis(static_cast<size_t>(kSparseT) * kIdxH);
+          std::vector<float> h_qidec(static_cast<size_t>(kDecR) * kIdxH * kIdxD);
+          std::vector<float> h_widec(static_cast<size_t>(kDecR) * kIdxH);
+          for (float& v : h_kin) v = dist_x(rng);
+          for (float& v : h_vin) v = dist_x(rng);
+          for (float& v : h_ixin) v = dist_x(rng);
+          for (float& v : h_qd) v = dist_x(rng) * 0.5f;
+          for (float& v : h_qs) v = dist_x(rng) * 0.5f;
+          for (float& v : h_qdec) v = dist_x(rng) * 0.5f;
+          for (float& v : h_qis) v = dist_x(rng);
+          for (float& v : h_wis) v = std::abs(dist_x(rng)) + 0.1f;
+          for (float& v : h_qidec) v = dist_x(rng);
+          for (float& v : h_widec) v = std::abs(dist_x(rng)) + 0.1f;
+
+          std::vector<int32_t> h_sids(static_cast<size_t>(kMaxCtx), kSlot);
+          std::vector<int32_t> h_pids(static_cast<size_t>(kMaxCtx));
+          for (int i = 0; i < kMaxCtx; ++i) h_pids[static_cast<size_t>(i)] = i;
+
+          ok = cudaMemcpy(d_bt, h_bt.data(), h_bt.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess &&
+               cudaMemcpy(d_kin, h_kin.data(), h_kin.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+               cudaMemcpy(d_vin, h_vin.data(), h_vin.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+               cudaMemcpy(d_ixin, h_ixin.data(), h_ixin.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+               cudaMemcpy(d_qd, h_qd.data(), h_qd.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+               cudaMemcpy(d_qs, h_qs.data(), h_qs.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+               cudaMemcpy(d_qdec, h_qdec.data(), h_qdec.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+               cudaMemcpy(d_qis, h_qis.data(), h_qis.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+               cudaMemcpy(d_wis, h_wis.data(), h_wis.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+               cudaMemcpy(d_qidec, h_qidec.data(), h_qidec.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+               cudaMemcpy(d_widec, h_widec.data(), h_widec.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+               cudaMemcpy(d_sids, h_sids.data(), h_sids.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess &&
+               cudaMemcpy(d_pids, h_pids.data(), h_pids.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess;
+
+          const kern::M5KvPoolView flat_v =
+              kern::M5KvPoolView::make_flat(fk, fv, fks, fvs, fix, kKvLayers, kKvL, kMaxCtx);
+          kern::M5KvPoolView paged_v{};
+          paged_v.k_vram = pk_v;
+          paged_v.v_vram = pv_v;
+          paged_v.ks_vram = pks_v;
+          paged_v.vs_vram = pvs_v;
+          paged_v.idx_vram = pix_v;
+          paged_v.k_ram = dk_r;
+          paged_v.v_ram = dv_r;
+          paged_v.ks_ram = static_cast<__half*>(dks_r);
+          paged_v.vs_ram = static_cast<__half*>(dvs_r);
+          paged_v.idx_ram = idx_in_vram ? nullptr : dix_r;
+          paged_v.block_table = d_bt;
+          paged_v.n_vram_pages = kVramAllocPg;
+          paged_v.n_ram_pages = kRamAllocPg;
+          paged_v.n_idx_vram_pages = idx_vram_pg;
+          paged_v.max_pages = kPages;
+          paged_v.n_kv_layers = kKvLayers;
+          paged_v.kv_l = kKvL;
+          paged_v.max_ctx = kMaxCtx;
+
+          auto compare_f32 = [&](size_t n_el) {
+            std::vector<float> a(n_el), b(n_el);
+            if (cudaMemcpy(a.data(), d_out_ref, n_el * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                cudaMemcpy(b.data(), d_out_pg, n_el * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+              ok = false;
+              return;
+            }
+            for (size_t i = 0; i < n_el; ++i) {
+              if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+                ++bad;
+              } else {
+                const double e = std::abs(static_cast<double>(a[i]) - static_cast<double>(b[i]));
+                if (e > max_err) max_err = e;
+              }
+            }
+          };
+
+          auto compare_topk = [&](int rows) {
+            const size_t n_el = static_cast<size_t>(rows) * kTopK;
+            std::vector<int32_t> a(n_el), b(n_el);
+            if (cudaMemcpy(a.data(), d_tk_ref, n_el * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                cudaMemcpy(b.data(), d_tk_pg, n_el * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
+              ok = false;
+              return;
+            }
+            for (int r_i = 0; r_i < rows; ++r_i) {
+              auto a0 = a.begin() + static_cast<ptrdiff_t>(r_i) * kTopK;
+              auto b0 = b.begin() + static_cast<ptrdiff_t>(r_i) * kTopK;
+              std::sort(a0, a0 + kTopK);
+              std::sort(b0, b0 + kTopK);
+              for (int k = 0; k < kTopK; ++k) {
+                if (a0[k] != b0[k]) {
+                  ++bad;
+                  break;
+                }
+              }
+            }
+          };
+
+          if (ok) {
+            // 1. Append dense chunk [0..127] and verify dense MQA prefill
+            kern::launch_m5_kv_append(d_kin, d_vin, d_ixin, flat_v, d_sids, d_pids, kDenseT, mode, nullptr);
+            kern::launch_m5_kv_append(d_kin, d_vin, d_ixin, paged_v, d_sids, d_pids, kDenseT, mode, nullptr);
+            kern::launch_m5_mqa_prefill(d_qd, flat_v, kSlot, nullptr, kTopK, kDenseT, 0, kQl, mode, d_out_ref, nullptr);
+            kern::launch_m5_mqa_prefill(d_qd, paged_v, kSlot, nullptr, kTopK, kDenseT, 0, kQl, mode, d_out_pg, nullptr);
+            ok = (cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess);
+            if (ok) compare_f32(static_cast<size_t>(kDenseT) * kQl * 256ULL);
+          }
+          if (ok) {
+            // 2. Append middle chunk [128..2127] and sparse prefill chunk [2128..2223]
+            kern::launch_m5_kv_append(d_kin + static_cast<size_t>(kDenseT) * 256ULL,
+                                      d_vin + static_cast<size_t>(kDenseT) * 256ULL,
+                                      d_ixin + static_cast<size_t>(kDenseT) * kIdxD,
+                                      flat_v, d_sids + kDenseT, d_pids + kDenseT, kMidT, mode, nullptr);
+            kern::launch_m5_kv_append(d_kin + static_cast<size_t>(kDenseT) * 256ULL,
+                                      d_vin + static_cast<size_t>(kDenseT) * 256ULL,
+                                      d_ixin + static_cast<size_t>(kDenseT) * kIdxD,
+                                      paged_v, d_sids + kDenseT, d_pids + kDenseT, kMidT, mode, nullptr);
+            const int sp_pos0 = kDenseT + kMidT;  // 2128
+            kern::launch_m5_kv_append(d_kin + static_cast<size_t>(sp_pos0) * 256ULL,
+                                      d_vin + static_cast<size_t>(sp_pos0) * 256ULL,
+                                      d_ixin + static_cast<size_t>(sp_pos0) * kIdxD,
+                                      flat_v, d_sids + sp_pos0, d_pids + sp_pos0, kSparseT, mode, nullptr);
+            kern::launch_m5_kv_append(d_kin + static_cast<size_t>(sp_pos0) * 256ULL,
+                                      d_vin + static_cast<size_t>(sp_pos0) * 256ULL,
+                                      d_ixin + static_cast<size_t>(sp_pos0) * kIdxD,
+                                      paged_v, d_sids + sp_pos0, d_pids + sp_pos0, kSparseT, mode, nullptr);
+            // 3. Prefill DSA top-k + sparse MQA prefill
+            kern::launch_m5_dsa_topk(d_qis, d_wis, flat_v, d_sids + sp_pos0, d_pids + sp_pos0, kSparseT,
+                                     kIdxH, kIdxD, kTopK, false, d_scores, d_tk_ref, nullptr,
+                                     /*det=*/false, /*is_prefill_single=*/true, sp_pos0 + kSparseT);
+            kern::launch_m5_dsa_topk(d_qis, d_wis, paged_v, d_sids + sp_pos0, d_pids + sp_pos0, kSparseT,
+                                     kIdxH, kIdxD, kTopK, false, d_scores, d_tk_pg, nullptr,
+                                     /*det=*/false, /*is_prefill_single=*/true, sp_pos0 + kSparseT);
+            kern::launch_m5_mqa_prefill(d_qs, flat_v, kSlot, d_tk_ref, kTopK, kSparseT, sp_pos0, kQl, mode,
+                                        d_out_ref, nullptr);
+            kern::launch_m5_mqa_prefill(d_qs, paged_v, kSlot, d_tk_pg, kTopK, kSparseT, sp_pos0, kQl, mode,
+                                        d_out_pg, nullptr);
+            ok = (cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess);
+            if (ok) {
+              compare_topk(kSparseT);
+              compare_f32(static_cast<size_t>(kSparseT) * kQl * 256ULL);
+            }
+          }
+          if (ok) {
+            // 4. Decode append + decode DSA top-k + split-KV sparse MQA decode
+            const int dec_pos0 = kDenseT + kMidT + kSparseT;  // 2224
+            kern::launch_m5_kv_append(d_kin + static_cast<size_t>(dec_pos0) * 256ULL,
+                                      d_vin + static_cast<size_t>(dec_pos0) * 256ULL,
+                                      d_ixin + static_cast<size_t>(dec_pos0) * kIdxD,
+                                      flat_v, d_sids + dec_pos0, d_pids + dec_pos0, kDecR, mode, nullptr);
+            kern::launch_m5_kv_append(d_kin + static_cast<size_t>(dec_pos0) * 256ULL,
+                                      d_vin + static_cast<size_t>(dec_pos0) * 256ULL,
+                                      d_ixin + static_cast<size_t>(dec_pos0) * kIdxD,
+                                      paged_v, d_sids + dec_pos0, d_pids + dec_pos0, kDecR, mode, nullptr);
+            kern::launch_m5_dsa_topk(d_qidec, d_widec, flat_v, d_sids + dec_pos0, d_pids + dec_pos0, kDecR,
+                                     kIdxH, kIdxD, kTopK, false, d_scores, d_tk_ref, nullptr,
+                                     /*det=*/true, /*is_prefill_single=*/false, dec_pos0 + kDecR);
+            kern::launch_m5_dsa_topk(d_qidec, d_widec, paged_v, d_sids + dec_pos0, d_pids + dec_pos0, kDecR,
+                                     kIdxH, kIdxD, kTopK, false, d_scores, d_tk_pg, nullptr,
+                                     /*det=*/true, /*is_prefill_single=*/false, dec_pos0 + kDecR);
+            kern::launch_m5_mqa_decode(d_qdec, flat_v, d_sids + dec_pos0, d_pids + dec_pos0, d_tk_ref, kTopK,
+                                       kDecR, kQl, dec_pos0 + kDecR, mode, d_split, d_out_ref, nullptr, 4);
+            kern::launch_m5_mqa_decode(d_qdec, paged_v, d_sids + dec_pos0, d_pids + dec_pos0, d_tk_pg, kTopK,
+                                       kDecR, kQl, dec_pos0 + kDecR, mode, d_split, d_out_pg, nullptr, 4);
+            ok = (cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess);
+            if (ok) {
+              compare_topk(kDecR);
+              compare_f32(static_cast<size_t>(kDecR) * kQl * 256ULL);
+            }
+          }
+        }
+        report(ok && bad == 0 && max_err < 1e-5, cname, max_err, bad);
+        free_all();
+      };
+      run_hybrid_kv_case("PagedHybridKV F16  (VRAM+RAM, idx=VRAM)", KvMode::F16, true);
+      run_hybrid_kv_case("PagedHybridKV F16  (VRAM+RAM, idx=Hybrid)", KvMode::F16, false);
+      run_hybrid_kv_case("PagedHybridKV Int8 (VRAM+RAM, idx=Hybrid)", KvMode::Int8, false);
+    }
+  }
+
   cleanup();
   return fails;
 }

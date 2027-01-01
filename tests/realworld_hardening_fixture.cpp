@@ -19,10 +19,16 @@
 
 #include "core/ggml_types.h"
 #include "core/json.h"
+#include "core/sha256.h"
+#include "gguf/gguf.h"
 #include "kern/registry.h"
 #include "kern/type_bitset.h"
+#include "mistral5/vtq_mod/mistral5_engine.h"
+#include "mistral5/vtq_mod/mistral5_pp_plan.h"
+#include "model/qwen4exp.h"
 #include "offload/cpu_lane.h"
 #include "offload/moe_stage.h"
+#include "plan/vram_plan_cli.h"
 #include "serve/tokenizer.h"
 
 #if defined(CX_ENABLE_DS41)
@@ -33,7 +39,9 @@
 #endif
 
 #if defined(CX_ENABLE_DENSE_MODELS)
+#include "cli/axd_cli.h"
 #include "engine/paged_kv.h"
+#include "fitq/fitq_dense_model.h"
 #include "plan/dense_planner.h"
 #include "server/openai_server.h"
 #include "tokenizer/tokenizer.h"
@@ -1085,6 +1093,302 @@ void test_dense_utf8_logprob_parity_and_parallel_split() {
 }
 #endif
 
+// 10) v1.2.2 (#83): Gemma 4 MoE FITQ 1.0 container routing (never misrouted to Dense) & metadata/vision binding
+void test_v122_gemma4_fitq1_moe_routing_and_binding() {
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / "vx_v122_g4_fitq_test";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  fs::create_directories(dir, ec);
+
+  auto write_signed_fitq1 = [](const fs::path& path,
+                               const std::string& meta_model_json,
+                               const std::string& names_json,
+                               const std::string& tensors_json,
+                               const std::string& tsha_json,
+                               const std::vector<uint8_t>& payload) {
+    const std::string wsha_in = "{\"tensor_sha256\":" + tsha_json + ",\"tensors\":" + tensors_json + "}";
+    const std::string wsha = vx::core::sha256_hex(wsha_in.data(), wsha_in.size());
+    const std::string zeros64(64, '0');
+    auto build_hdr = [&](const std::string& sig_val) {
+      return "{\"format\":\"FITQ\",\"meta\":{\"activation_route\":\"a8\",\"model\":" + meta_model_json + ","
+             "\"names\":" + names_json + ","
+             "\"signature\":\"" + sig_val + "\",\"snapshot\":\"1.0\",\"source_files\":{},"
+             "\"tensor_sha256\":" + tsha_json + ",\"weights_sha256\":\"" + wsha +
+             "\"},\"tensors\":" + tensors_json + ",\"version\":1}";
+    };
+    const std::string hdr_zero = build_hdr(zeros64);
+    const std::string sig = vx::core::sha256_hex(hdr_zero.data(), hdr_zero.size());
+    std::string hdr = build_hdr(sig);
+    const size_t pad = (64 - ((16 + hdr.size()) % 64)) % 64;
+    hdr.append(pad, ' ');
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write("FITQ", 4);
+    const uint32_t ver = 1;
+    const uint64_t hlen = hdr.size();
+    out.write(reinterpret_cast<const char*>(&ver), 4);
+    out.write(reinterpret_cast<const char*>(&hlen), 8);
+    out.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+    out.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+  };
+
+  // Build synthetic Gemma 4 MoE FITQ 1.0 mirroring karwin7664/gemma-4-26B-A4B-it-uncensored-FITQ-4.5bpw
+  // Sorted (tensor_name, part_name) 64B-aligned layout:
+  //   1. lm_head.weight (plain8 [32,16], rot_in=1, rot_out=1): s_row [0,64), u8 [64,576)
+  //   2. model.language_model.embed_tokens.weight (int8row [32,16]): scale [576,640), u8 [640,1152)
+  //   3. model.language_model.layers.0.experts.0.down (plain8 [16,16], role=experts): s_row [1152,1184), u8 [1216,1472)
+  //   4. model.language_model.layers.0.experts.0.gate_up (plain8 [32,16], role=experts): s_row [1472,1536), u8 [1536,2048)
+  //   5. model.vision_tower.patch.weight (exact F32 [16], role=vision): data [2048,2112)
+  const fs::path moe_path = dir / "gemma4_moe_v122.fitq";
+  {
+    std::vector<uint8_t> payload(2112, 0u);
+    const uint16_t one_f16 = 0x3C00u;
+    for (size_t i = 0; i < 32; ++i) std::memcpy(payload.data() + i * 2, &one_f16, 2);
+    for (size_t i = 0; i < 32; ++i) std::memcpy(payload.data() + 576 + i * 2, &one_f16, 2);
+    for (size_t i = 0; i < 16; ++i) std::memcpy(payload.data() + 1152 + i * 2, &one_f16, 2);
+    for (size_t i = 0; i < 32; ++i) std::memcpy(payload.data() + 1472 + i * 2, &one_f16, 2);
+
+    auto h2 = [&](uint64_t o1, uint64_t n1, uint64_t o2, uint64_t n2) {
+      std::vector<uint8_t> tmp(static_cast<size_t>(n1 + n2));
+      std::memcpy(tmp.data(), payload.data() + o1, static_cast<size_t>(n1));
+      std::memcpy(tmp.data() + n1, payload.data() + o2, static_cast<size_t>(n2));
+      return vx::core::sha256_hex(tmp.data(), tmp.size());
+    };
+    const std::string h_head = h2(0, 64, 64, 512);
+    const std::string h_emb = h2(576, 64, 640, 512);
+    const std::string h_dn = h2(1152, 32, 1216, 256);
+    const std::string h_gu = h2(1472, 64, 1536, 512);
+    const std::string h_vis = vx::core::sha256_hex(payload.data() + 2048, 64);
+
+    const std::string meta_model =
+        "{\"config\":{\"model_type\":\"gemma4\",\"text_config\":{"
+        "\"enable_moe_block\":true,\"global_head_dim\":16,\"head_dim\":16,\"hidden_size\":16,"
+        "\"intermediate_size\":16,\"layer_types\":[\"sliding_attention\",\"full_attention\"],"
+        "\"model_type\":\"gemma4_text\",\"moe_intermediate_size\":16,\"num_attention_heads\":2,"
+        "\"num_experts\":8,\"num_global_key_value_heads\":1,\"num_hidden_layers\":2,"
+        "\"num_key_value_heads\":1,\"tie_word_embeddings\":true,\"top_k_experts\":2,\"vocab_size\":32}}}";
+    const std::string names =
+        "{\"embedding\":\"model.language_model.embed_tokens.weight\",\"experts\":\"experts\","
+        "\"head\":\"lm_head.weight\",\"layers\":\"model.language_model.layers.\"}";
+    const std::string tensors =
+        "{"
+        "\"lm_head.weight\":{\"kind\":\"plain8\",\"layer\":-1,\"parts\":{\"s_row\":[0,64],\"u8\":[64,512]},\"role\":\"head\",\"rot_in\":1,\"rot_out\":1,\"shape\":[32,16],\"sign_in\":null},"
+        "\"model.language_model.embed_tokens.weight\":{\"kind\":\"int8row\",\"layer\":-1,\"parts\":{\"scale\":[576,64],\"u8\":[640,512]},\"role\":\"embedding\",\"shape\":[32,16]},"
+        "\"model.language_model.layers.0.experts.0.down\":{\"kind\":\"plain8\",\"layer\":0,\"parts\":{\"s_row\":[1152,32],\"u8\":[1216,256]},\"role\":\"experts\",\"rot_in\":1,\"rot_out\":1,\"shape\":[16,16],\"sign_in\":null},"
+        "\"model.language_model.layers.0.experts.0.gate_up\":{\"kind\":\"plain8\",\"layer\":0,\"parts\":{\"s_row\":[1472,64],\"u8\":[1536,512]},\"role\":\"experts\",\"rot_in\":1,\"rot_out\":1,\"shape\":[32,16],\"sign_in\":null},"
+        "\"model.vision_tower.patch.weight\":{\"dtype\":\"F32\",\"kind\":\"exact\",\"layer\":-1,\"parts\":{\"data\":[2048,64]},\"role\":\"vision\",\"shape\":[16]}"
+        "}";
+    const std::string tsha =
+        "{"
+        "\"lm_head.weight\":\"" + h_head + "\","
+        "\"model.language_model.embed_tokens.weight\":\"" + h_emb + "\","
+        "\"model.language_model.layers.0.experts.0.down\":\"" + h_dn + "\","
+        "\"model.language_model.layers.0.experts.0.gate_up\":\"" + h_gu + "\","
+        "\"model.vision_tower.patch.weight\":\"" + h_vis + "\""
+        "}";
+    write_signed_fitq1(moe_path, meta_model, names, tensors, tsha, payload);
+  }
+
+  // Minimal complete 1-layer Dense FITQ 1.0 container (verifies genuine dense .fitq binds cleanly end-to-end)
+  const fs::path dense_path = dir / "llama_dense_v122.fitq";
+  {
+    struct ExactSpec {
+      const char* name;
+      const char* role;
+      int layer;
+      const char* shape;
+      size_t bytes;
+    };
+    const ExactSpec specs[] = {
+        {"lm_head.weight", "head", -1, "[32,16]", 2048},
+        {"model.embed_tokens.weight", "embedding", -1, "[32,16]", 2048},
+        {"model.layers.0.input_layernorm.weight", "norm", 0, "[16]", 64},
+        {"model.layers.0.mlp.down_proj.weight", "mlp", 0, "[16,16]", 1024},
+        {"model.layers.0.mlp.gate_proj.weight", "mlp", 0, "[16,16]", 1024},
+        {"model.layers.0.mlp.up_proj.weight", "mlp", 0, "[16,16]", 1024},
+        {"model.layers.0.post_attention_layernorm.weight", "norm", 0, "[16]", 64},
+        {"model.layers.0.self_attn.k_proj.weight", "attn", 0, "[16,16]", 1024},
+        {"model.layers.0.self_attn.o_proj.weight", "attn", 0, "[16,16]", 1024},
+        {"model.layers.0.self_attn.q_proj.weight", "attn", 0, "[16,16]", 1024},
+        {"model.layers.0.self_attn.v_proj.weight", "attn", 0, "[16,16]", 1024},
+        {"model.norm.weight", "norm", -1, "[16]", 64},
+    };
+    size_t total_b = 0;
+    for (const auto& s : specs) total_b += s.bytes;
+    std::vector<uint8_t> payload(total_b, 0u);
+    std::string tensors = "{";
+    std::string tsha = "{";
+    size_t off = 0;
+    for (size_t i = 0; i < sizeof(specs) / sizeof(specs[0]); ++i) {
+      const auto& s = specs[i];
+      if (i > 0) {
+        tensors += ",";
+        tsha += ",";
+      }
+      const std::string h = vx::core::sha256_hex(payload.data() + off, s.bytes);
+      tensors += "\"" + std::string(s.name) + "\":{\"dtype\":\"F32\",\"kind\":\"exact\",\"layer\":" +
+                 std::to_string(s.layer) + ",\"parts\":{\"data\":[" + std::to_string(off) + "," +
+                 std::to_string(s.bytes) + "]},\"role\":\"" + s.role + "\",\"shape\":" + s.shape + "}";
+      tsha += "\"" + std::string(s.name) + "\":\"" + h + "\"";
+      off += s.bytes;
+    }
+    tensors += "}";
+    tsha += "}";
+    const std::string meta_model =
+        "{\"head_dim\":16,\"hidden_size\":16,\"intermediate_size\":16,\"model_type\":\"llama\","
+        "\"num_attention_heads\":1,\"num_hidden_layers\":1,\"num_key_value_heads\":1,\"vocab_size\":32}";
+    const std::string names =
+        "{\"embedding\":\"model.embed_tokens.weight\",\"experts\":\"experts\",\"head\":\"lm_head.weight\",\"layers\":\"model.layers.\"}";
+    write_signed_fitq1(dense_path, meta_model, names, tensors, tsha, payload);
+  }
+
+#if defined(CX_ENABLE_DENSE_MODELS)
+  check(!axd::cli::is_dense_model_path(moe_path),
+        "#83: is_dense_model_path must return false for Gemma 4 MoE .fitq");
+  check(axd::cli::is_dense_model_path(dense_path),
+        "#83: is_dense_model_path must return true for genuine Dense .fitq");
+  std::string moe_err;
+  try {
+    (void)axd::fitq::bind_dense_fitq(moe_path);
+  } catch (const std::exception& e) {
+    moe_err = e.what();
+  }
+  check(moe_err.find("MoE") != std::string::npos,
+        "#83: bind_dense_fitq must reject Gemma 4 MoE .fitq with MoE diagnostic");
+  const auto dense_w = axd::fitq::bind_dense_fitq(dense_path);
+  check(dense_w.spec.n_layer == 1 && dense_w.spec.n_embd == 16 && dense_w.spec.n_vocab == 32 &&
+            dense_w.layers.size() == 1,
+        "#83: genuine Dense .fitq binds cleanly through bind_dense_fitq without false MoE rejection");
+#endif
+
+  const auto mf = vx::gguf::ModelFiles::open(moe_path);
+  const auto* arch_kv = mf.kv("general.architecture");
+  check(mf.is_fitq() && arch_kv != nullptr && arch_kv->as_string() == "gemma4",
+        "#83: ModelFiles::open unwraps nested meta.model.config.text_config -> general.architecture=gemma4");
+  const auto mb = vx::model::bind_gemma4(mf);
+  check(mb.hp.is_gemma4() && mb.hp.n_expert == 8 && mb.hp.n_expert_used == 2 &&
+            mb.hp.n_layer == 2 && mb.hp.n_embd == 16 && mb.hp.n_vocab == 32,
+        "#83: bind_gemma4_fitq extracts MoE hyperparameters cleanly from nested config.text_config");
+  check(!mb.hp.tied_embeddings,
+        "#83: bind_gemma4_fitq clears tied_embeddings when untied lm_head.weight is present");
+  check(mb.unknown.empty(),
+        "#83: bind_gemma4_fitq has zero unknown tensors");
+  // Verify P1-4: SWA layer 0 requires self_attn.v_proj.weight while global layer 1 (attention_k_eq_v=true) does not.
+  const bool l0_v_missing = std::find(mb.missing.begin(), mb.missing.end(),
+                                      "model.language_model.layers.0.self_attn.v_proj.weight") != mb.missing.end();
+  const bool l1_v_missing = std::find(mb.missing.begin(), mb.missing.end(),
+                                      "model.language_model.layers.1.self_attn.v_proj.weight") != mb.missing.end();
+  check(l0_v_missing && !l1_v_missing,
+        "#83: bind_gemma4_fitq requires v_proj on SWA layer 0 and permits omitting v_proj on global k_eq_v layer 1");
+  uint64_t sum_all = 0;
+  for (const auto* t : mf.tensors()) sum_all += t->nbytes;
+  check(mb.bytes.routed_expert == (32u + 256u + 64u + 512u) &&
+            mb.bytes.token_embd == (512u + 64u) &&
+            mb.bytes.dense == (64u + 512u) &&
+            mb.bytes.total == sum_all,
+        "#83: bind_gemma4_fitq byte accounting matches shard sum (vision ignored from dense, included in total)");
+
+  fs::remove_all(dir, ec);
+  std::puts("[PASS] 10/11 v1.2.2 (#83) Gemma 4 MoE FITQ 1.0 routing, Int8Row/untied head & vision accounting");
+}
+
+// 11) v1.2.2 (#84): Mistral5 vtq_mod --kv-ram CLI policy & Paged/Hybrid KV VRAM planner savings
+void test_v122_mistral5_vtq_hybrid_kv_invariants() {
+  // Verify resolve_cli_kv_ram precedence & strict parsing
+  {
+    std::map<std::string, std::string> o_auto{{"kv-ram", "auto"}};
+    std::map<std::string, std::string> o_off{{"kv-ram", "0"}};
+    std::map<std::string, std::string> o_off2{{"kv-ram", "off"}};
+    std::map<std::string, std::string> o_on{{"kv-ram", "1"}};
+    std::map<std::string, std::string> o_on2{{"kv-ram", "true"}};
+    std::map<std::string, std::string> o_bad{{"kv-ram", "bogus"}};
+    check(vx::plan::resolve_cli_kv_ram(o_auto) == vx::KvRamPolicy::Auto,
+          "#84: --kv-ram=auto resolves to KvRamPolicy::Auto");
+    check(vx::plan::resolve_cli_kv_ram(o_off) == vx::KvRamPolicy::ForceOff &&
+              vx::plan::resolve_cli_kv_ram(o_off2) == vx::KvRamPolicy::ForceOff,
+          "#84: --kv-ram=0/off resolves to KvRamPolicy::ForceOff");
+    check(vx::plan::resolve_cli_kv_ram(o_on) == vx::KvRamPolicy::ForceOn &&
+              vx::plan::resolve_cli_kv_ram(o_on2) == vx::KvRamPolicy::ForceOn,
+          "#84: --kv-ram=1/true resolves to KvRamPolicy::ForceOn");
+    check(vx::resolve_effective_kv_ram_policy(vx::KvRamPolicy::Unset, true) == vx::KvRamPolicy::ForceOn &&
+              vx::resolve_effective_kv_ram_policy(vx::KvRamPolicy::ForceOff, true) == vx::KvRamPolicy::ForceOff,
+          "#84: resolve_effective_kv_ram_policy honors legacy kv_ram=true and explicit ForceOff precedence");
+    bool bad_threw = false;
+    try {
+      (void)vx::plan::resolve_cli_kv_ram(o_bad);
+    } catch (const std::exception&) {
+      bad_threw = true;
+    }
+    check(bad_threw, "#84: invalid --kv-ram value throws cleanly");
+  }
+
+  // Verify Mistral5Config defaults for paged/hybrid KV fields
+  {
+    vx::mistral5::vtq_mod::Mistral5Config cfg{};
+    check(cfg.kv_ram_policy == vx::KvRamPolicy::Unset &&
+              !cfg.kv_pool_pages_set && !cfg.kv_ram_pages_set && cfg.kv_vram_mb == 0,
+          "#84: Mistral5Config paged/hybrid KV defaults are unset/zero");
+  }
+
+  // Verify PP stage KV VRAM accounting on simulated 2x 16 GiB V100 @ 256K (--kv i8, 95B-class weights)
+  {
+    using namespace vx::mistral5;
+    std::vector<M5PpLayerDesc> layers(40);
+    for (int i = 0; i < 40; ++i) {
+      layers[static_cast<size_t>(i)].layer_idx = i;
+      const bool is_mqa = ((i % 5) == 4);
+      layers[static_cast<size_t>(i)].is_gdp = !is_mqa;
+      layers[static_cast<size_t>(i)].is_moe = (i >= 4 && !is_mqa);
+      layers[static_cast<size_t>(i)].is_dense = (i < 4);
+      layers[static_cast<size_t>(i)].sharded_dense_bytes = 60ULL << 20;
+      layers[static_cast<size_t>(i)].replicated_dense_bytes = 30ULL << 20;
+      layers[static_cast<size_t>(i)].exp_bytes = layers[static_cast<size_t>(i)].is_moe ? (1350ULL << 20) : 0ULL;
+    }
+    M5PpStageSpec st0{};
+    st0.node_id = 0;
+    st0.gpu_ids = {0};
+    st0.min_gpu_total_bytes = 16ULL << 30;
+    st0.min_gpu_free_bytes = 15ULL << 30;
+    M5PpStageSpec st1 = st0;
+    st1.gpu_ids = {1};
+
+    M5PpPlanParams p{};
+    p.n_embd = 3072;
+    p.d_lat = 768;
+    p.n_expert = 256;
+    p.k_top = 8;
+    p.max_exp_ff = 1536;
+    p.h_gdp = 16;
+    p.h_q = 16;
+    p.dense_ff = 8192;
+    p.shared_ff = 1536;
+    p.n_vocab = 131072;
+    p.n_slots = 2;
+    p.max_context = 262144;
+    p.mb_rows = 512;
+    p.kv_bytes_per_mqa_tok = 528ULL + 256ULL;  // i8 K+V+scales + fp16 idx_k
+
+    const std::vector<int> cuts{20};
+    p.kv_ram_policy = static_cast<uint8_t>(vx::KvRamPolicy::ForceOff);
+    const auto r_off = plan_m5_pp_layer_cuts({st0, st1}, layers, p, cuts);
+    p.kv_ram_policy = static_cast<uint8_t>(vx::KvRamPolicy::Auto);
+    const auto r_auto = plan_m5_pp_layer_cuts({st0, st1}, layers, p, cuts);
+    p.kv_ram_policy = static_cast<uint8_t>(vx::KvRamPolicy::ForceOn);
+    const auto r_on = plan_m5_pp_layer_cuts({st0, st1}, layers, p, cuts);
+
+    check(r_off.stages.size() == 2 && r_auto.stages.size() == 2 && r_on.stages.size() == 2,
+          "#84: PP planner returns 2 stages for ForceOff/Auto/ForceOn");
+    const uint64_t kv_off_sum = r_off.stages[0].est_kv_state_bytes + r_off.stages[1].est_kv_state_bytes;
+    const uint64_t kv_auto_sum = r_auto.stages[0].est_kv_state_bytes + r_auto.stages[1].est_kv_state_bytes;
+    const uint64_t kv_on_sum = r_on.stages[0].est_kv_state_bytes + r_on.stages[1].est_kv_state_bytes;
+    check(kv_off_sum > (3000ULL << 20) && kv_auto_sum < kv_off_sum && (kv_off_sum - kv_auto_sum) > (1500ULL << 20),
+          "#84: PP planner Auto Hybrid KV saves >1.5 GiB of 256K KV VRAM across 2x 16 GiB GPUs");
+    check(kv_on_sum <= kv_auto_sum && kv_on_sum < (400ULL << 20),
+          "#84: PP planner ForceOn (--kv-ram=1) stays within lean hot VRAM ring");
+  }
+  std::puts("[PASS] 11/11 v1.2.2 (#84) Mistral5 vtq_mod --kv-ram CLI policy & Hybrid KV PP VRAM accounting");
+}
+
 }  // namespace
 
 int main() {
@@ -1105,6 +1409,8 @@ int main() {
 #if defined(CX_ENABLE_DENSE_MODELS)
   test_dense_utf8_logprob_parity_and_parallel_split();
 #endif
+  test_v122_gemma4_fitq1_moe_routing_and_binding();
+  test_v122_mistral5_vtq_hybrid_kv_invariants();
 
   if (g_fails > 0) {
     std::fprintf(stderr, "vx-realworld-hardening-fixture: %d/%d checks FAILED\n", g_fails, g_checks);

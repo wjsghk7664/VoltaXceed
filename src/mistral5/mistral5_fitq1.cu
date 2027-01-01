@@ -3368,7 +3368,7 @@ __global__ void __launch_bounds__(128) m5_fitq1_moe_inv_rot_kernel(
     const int32_t* __restrict__ d_counts) {
   const int ng = d_counts ? d_counts[0] : ng_max;
   const int n_cells = d_counts ? d_counts[1] : cells_max;
-  const int nblk128 = M >> 7;
+  const int nblk128 = (M + 127) >> 7;
   const int wid = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
   if (wid >= n_cells * nblk128 || ng <= 0) return;
 
@@ -3391,14 +3391,18 @@ __global__ void __launch_bounds__(128) m5_fitq1_moe_inv_rot_kernel(
   const int rot_out = static_cast<int>(descs[g].rot_out);
   const uint32_t* out_signs = descs[g].out_signs;
   const int col0 = blk * 128 + lane * 4;
+  const bool in_bounds = (col0 < M);
 
-  const float4 v = *reinterpret_cast<const float4*>(y_in + static_cast<int64_t>(cell) * M + col0);
-  float v0 = v.x, v1 = v.y, v2 = v.z, v3 = v.w;
+  float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+  if (in_bounds) {
+    const float4 v = *reinterpret_cast<const float4*>(y_in + static_cast<int64_t>(cell) * M + col0);
+    v0 = v.x; v1 = v.y; v2 = v.z; v3 = v.w;
+  }
 
   if (rot_out == 128) {
     warp_fwht128_in_reg(v0, v1, v2, v3, lane);
   } else if (rot_out > 1) {
-    // Sub-128 power-of-2 block inside the 128-element warp span
+    // Sub-128 power-of-2 block inside the 128-element warp span (lanes stay convergent across shuffle masks).
     if (rot_out >= 2) {
       const float a0 = v0 + v1, b0 = v0 - v1;
       const float a1 = v2 + v3, b1 = v2 - v3;
@@ -3424,6 +3428,8 @@ __global__ void __launch_bounds__(128) m5_fitq1_moe_inv_rot_kernel(
     const float inv_s = __fdiv_rn(1.0f, sqrtf(static_cast<float>(rot_out)));
     v0 *= inv_s; v1 *= inv_s; v2 *= inv_s; v3 *= inv_s;
   }
+
+  if (!in_bounds) return;
 
   if (rot_out > 1 && out_signs) {
     const uint32_t sw = __ldg(out_signs + (col0 >> 5));
@@ -10293,7 +10299,7 @@ void launch_m5_fitq1_moe_up(int ng_max, int cells_max, int K, int M,
         ng_max, K, M, h_out, d_counts);
   }
   if (!skip_inv_rot) {
-    const int n_warps = cells_max * (M >> 7);
+    const int n_warps = cells_max * ((M + 127) >> 7);
     const int rgrid = (n_warps + 3) >> 2;
     m5_fitq1_moe_inv_rot_kernel<false, false><<<static_cast<unsigned>(rgrid), 128, 0, s>>>(
         h_out, d_up_descs, d_starts, d_cell_row, nullptr, ng_max, cells_max, M, h_out, d_counts);
@@ -10408,7 +10414,7 @@ void launch_m5_fitq1_moe_down(int ng_max, int cells_max, int K, int M,
     if (fused_reduced_out) *fused_reduced_out = true;
     return;
   }
-  const int n_warps = cells_max * (M >> 7);
+  const int n_warps = cells_max * ((M + 127) >> 7);
   const int rgrid = (n_warps + 3) >> 2;
   if (atomic_out) {
     m5_fitq1_moe_inv_rot_kernel<true, true><<<static_cast<unsigned>(rgrid), 128, 0, s>>>(

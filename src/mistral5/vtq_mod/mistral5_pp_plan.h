@@ -43,6 +43,8 @@ enum M5PpFlags : uint32_t {
   kM5PpFlagWantMtp = 1u << 9,         // Primary requests tail worker to load mistral5_mtp drafter
   kM5PpFlagAdaptiveMtp = 1u << 10,    // Forward adaptive MTP depth policy to tail worker
   kM5PpFlagRemoteHead = 1u << 11,     // Worker owns HEAD stages (L0..L_cut-1) while primary owns TAIL (NVLink + lm_head + MTP)
+  kM5PpFlagKvRamForceOn = 1u << 12,   // Forward --kv-ram=1 (KvRamPolicy::ForceOn) to remote PP worker
+  kM5PpFlagKvRamForceOff = 1u << 13,  // Forward --kv-ram=0 (KvRamPolicy::ForceOff) to remote PP worker
 };
 
 // ---- Packed 8-byte-aligned Wire Protocol Messages (carried over M5RemoteAuxLink RoCEv2/TCP) ----
@@ -503,6 +505,7 @@ struct M5PpPlanParams {
   bool det_mode = false;
   bool has_remote_peer = false;
   bool is_vtq_nm = false;
+  uint8_t kv_ram_policy = 1u;  // 0=Unset, 1=Auto, 2=ForceOn, 3=ForceOff (matches vx::KvRamPolicy)
 };
 
 struct M5PpPlanResult {
@@ -796,10 +799,13 @@ inline uint64_t estimate_m5_pp_stage_scratch_bytes(const M5PpStageSpec& st, bool
     b += static_cast<uint64_t>(br) * static_cast<uint64_t>(p.d_lat) * 2ULL;  // d_z_rot_f16
   }
 
-  // Lazy DSA + WY + cuBLAS scratch
+  // Lazy DSA (capped at 64 MiB dynamically, min 32 rows) + WY + cuBLAS scratch
   if (has_mqa && p.max_context > p.idx_topk) {
-    b += static_cast<uint64_t>(br + 32) * static_cast<uint64_t>(p.max_context) * 4ULL;
-    b += static_cast<uint64_t>(br + 32) * static_cast<uint64_t>(p.idx_topk) * 4ULL;
+    const uint64_t row_b = std::max<uint64_t>(1ULL, static_cast<uint64_t>(p.max_context) * 4ULL);
+    const uint64_t cap_rows = std::max<uint64_t>(32ULL, (64ULL << 20) / row_b);
+    const uint64_t dsa_rows = std::min<uint64_t>(static_cast<uint64_t>(br), cap_rows);
+    b += dsa_rows * row_b;
+    b += static_cast<uint64_t>(br) * static_cast<uint64_t>(p.idx_topk) * 4ULL;
   }
   if (has_gdp) {
     const uint64_t n_chunks = static_cast<uint64_t>((br + 15) / 16);
@@ -924,10 +930,34 @@ inline M5PpPlanResult plan_m5_pp_layer_cuts(
     const uint64_t gdp_b = static_cast<uint64_t>(params.n_slots) * static_cast<uint64_t>(n_g) *
                            static_cast<uint64_t>(H_l) * gdp_bytes_per_head;
     const int eff_mqa = n_m + ((is_final && params.mtp_bytes > 0ULL) ? 1 : 0);
-    const uint64_t kv_b = static_cast<uint64_t>(params.n_slots) * static_cast<uint64_t>(eff_mqa) *
-                          static_cast<uint64_t>(params.max_context) * params.kv_bytes_per_mqa_tok;
-    c.kv_state_b = gdp_b + kv_b;
+    const uint64_t full_kv_b = static_cast<uint64_t>(params.n_slots) * static_cast<uint64_t>(eff_mqa) *
+                               static_cast<uint64_t>(params.max_context) * params.kv_bytes_per_mqa_tok;
     c.scratch_b = estimate_m5_pp_stage_scratch_bytes(st, is_final, n_g > 0, n_m > 0, params, s == 0, n_df > 0, n_g);
+    uint64_t kv_vram_b = full_kv_b;
+    if (eff_mqa > 0 && full_kv_b > 0ULL && params.kv_ram_policy != 3u) {  // !ForceOff
+      const uint64_t page_b = static_cast<uint64_t>(eff_mqa) * static_cast<uint64_t>(64) * params.kv_bytes_per_mqa_tok;
+      const uint64_t min_hot_b = std::min<uint64_t>(full_kv_b, static_cast<uint64_t>(65) * page_b);  // 64 hot + 1 sink page (4K tokens)
+      if (params.kv_ram_policy == 2u) {  // ForceOn (--kv-ram=1): lean <= 2% VRAM hot ring
+        const uint64_t cap2 = static_cast<uint64_t>(0.02 * static_cast<double>(st.min_gpu_total_bytes));
+        const uint64_t lean_b = std::min<uint64_t>(
+            full_kv_b, std::min<uint64_t>(static_cast<uint64_t>(129) * page_b, std::max<uint64_t>(min_hot_b, cap2)));
+        kv_vram_b = (st.min_gpu_free_bytes > c.weights_b + gdp_b + c.scratch_b + lean_b) ? lean_b : 0ULL;
+      } else {  // Auto / Unset: spill cold KV pages to RAM when full static KV would overflow or steal >6% VRAM
+        const uint64_t cap6 = static_cast<uint64_t>(0.06 * static_cast<double>(st.min_gpu_total_bytes));
+        const uint64_t full_tot = c.weights_b + gdp_b + full_kv_b + c.scratch_b;
+        const uint64_t avail_for_kv =
+            (st.min_gpu_free_bytes > c.weights_b + gdp_b + c.scratch_b + params.vram_margin_bytes)
+                ? (st.min_gpu_free_bytes - c.weights_b - gdp_b - c.scratch_b - params.vram_margin_bytes)
+                : 0ULL;
+        if (st.min_gpu_free_bytes > 0ULL &&
+            (full_tot + params.vram_margin_bytes > st.min_gpu_free_bytes) &&
+            full_kv_b > cap6) {
+          const uint64_t hot_cap = std::max(min_hot_b, std::min(cap6, avail_for_kv));
+          kv_vram_b = std::min(full_kv_b, hot_cap);
+        }
+      }
+    }
+    c.kv_state_b = gdp_b + kv_vram_b;
     c.total_vram_b = c.weights_b + c.kv_state_b + c.scratch_b;
 
     // Empirically calibrated Volta V100 MB=512 prefill latency model (ms) from live 9x V100 Flash-422B profiling:

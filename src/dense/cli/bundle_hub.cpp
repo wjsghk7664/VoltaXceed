@@ -21,6 +21,7 @@
 #include "core/version.h"
 #include "fitq/fitq2_file.h"
 #include "fitq/fitq_dense_model.h"
+#include "fitq/fitq_file.h"
 #include "gguf/gguf.h"
 #include "platform/platform.h"
 #include "server/openai_server.h"
@@ -652,8 +653,107 @@ std::vector<ScannedEntry> scan_entries_from_paths(const std::vector<fs::path>& p
     e.is_split = false;
     if (low.ends_with(".fitq")) {
       e.is_fitq = true;
-      e.role = GgufRole::MainModel;
+      e.role = GgufRole::Unknown;
       e.quant_hint = infer_quant_hint_from_name(low);
+      // Inspect FITQ 1.0 metadata + records and reject MoE checkpoints from Dense main-model discovery.
+      auto json_has_moe = [](const std::string& js) -> bool {
+        if (js.empty()) return false;
+        auto skip_cv = [&](size_t pos) -> size_t {
+          while (pos < js.size() && std::isspace(static_cast<unsigned char>(js[pos]))) ++pos;
+          if (pos >= js.size() || js[pos] != ':') return std::string::npos;
+          ++pos;
+          while (pos < js.size() && std::isspace(static_cast<unsigned char>(js[pos]))) ++pos;
+          return (pos < js.size()) ? pos : std::string::npos;
+        };
+        for (const char* bk : {"\"moe\"", "\"enable_moe_block\""}) {
+          const size_t klen = std::strlen(bk);
+          size_t pos = 0;
+          while ((pos = js.find(bk, pos)) != std::string::npos) {
+            const size_t vp = skip_cv(pos + klen);
+            if (vp != std::string::npos) {
+              if (js.compare(vp, 4, "true") == 0) return true;
+              if (std::isdigit(static_cast<unsigned char>(js[vp])) &&
+                  std::strtol(js.c_str() + vp, nullptr, 10) != 0) {
+                return true;
+              }
+            }
+            pos += klen;
+          }
+        }
+        for (const char* ek : {"\"num_local_experts\"", "\"num_experts\"", "\"n_routed_experts\""}) {
+          const size_t klen = std::strlen(ek);
+          size_t pos = 0;
+          while ((pos = js.find(ek, pos)) != std::string::npos) {
+            const size_t vp = skip_cv(pos + klen);
+            if (vp != std::string::npos && std::isdigit(static_cast<unsigned char>(js[vp]))) {
+              if (std::strtol(js.c_str() + vp, nullptr, 10) > 1) return true;
+            }
+            pos += klen;
+          }
+        }
+        return false;
+      };
+      try {
+        const auto ff = vx::fitq::FitqFile::open(p);
+        std::string cfg_json;
+        {
+          const fs::path cfg_p = ff.folder() / "config.json";
+          std::ifstream fin(cfg_p, std::ios::binary);
+          if (fin) {
+            std::ostringstream ss;
+            ss << fin.rdbuf();
+            cfg_json = ss.str();
+          }
+        }
+        bool is_moe = json_has_moe(ff.meta_model_json()) || json_has_moe(cfg_json);
+        if (!is_moe) {
+          std::string mt = to_lower_ascii(ff.model_type());
+          if (mt.find("moe") != std::string::npos || mt.find("deepseek") != std::string::npos ||
+              mt.find("qwen4") != std::string::npos || mt.find("nemochonk") != std::string::npos ||
+              mt.find("mistral5") != std::string::npos || mt.find("hy_v4") != std::string::npos ||
+              mt.find("hy4") != std::string::npos) {
+            is_moe = true;
+          }
+        }
+        if (!is_moe) {
+          const std::string& exp_key = ff.names().experts;
+          for (const auto& rec : ff.records()) {
+            const bool matches_named_experts =
+                !exp_key.empty() &&
+                (rec.name.find("." + exp_key + ".") != std::string::npos ||
+                 rec.name.find("." + exp_key + "_") != std::string::npos ||
+                 rec.name.rfind(exp_key + ".", 0) == 0);
+            if (rec.role == "experts" || matches_named_experts ||
+                rec.name.find(".experts.") != std::string::npos ||
+                rec.name.find("experts.") != std::string::npos ||
+                rec.name.find(".router.") != std::string::npos ||
+                rec.name.find("ffn_gate_exps") != std::string::npos ||
+                rec.name.find("ffn_up_exps") != std::string::npos ||
+                rec.name.find("ffn_down_exps") != std::string::npos ||
+                rec.name.find("ffn_gate_up_exps") != std::string::npos ||
+                rec.name.find("block_sparse_moe") != std::string::npos ||
+                rec.name.find(".moe.") != std::string::npos) {
+              is_moe = true;
+              break;
+            }
+          }
+        }
+        if (!is_moe) {
+          e.role = GgufRole::MainModel;
+          if (!ff.model_type().empty()) e.arch = ff.model_type();
+        }
+      } catch (const std::exception&) {
+        // Fallback for synthetic/placeholder .fitq test stubs (matching classify_gguf_role),
+        // unless a sibling config.json explicitly marks this directory as MoE.
+        bool cfg_moe = false;
+        std::ifstream fin(p.parent_path() / "config.json", std::ios::binary);
+        if (fin) {
+          std::ostringstream ss;
+          ss << fin.rdbuf();
+          cfg_moe = json_has_moe(ss.str());
+        }
+        e.role = cfg_moe ? GgufRole::Unknown : GgufRole::MainModel;
+      }
     } else if (low.ends_with(".vxd")) {
       e.role = GgufRole::DFlashDrafter;
       e.quant_hint = "VXD";

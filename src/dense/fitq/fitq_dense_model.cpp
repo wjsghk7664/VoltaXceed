@@ -1295,6 +1295,12 @@ Fitq1DenseWeights bind_dense_fitq(const std::filesystem::path& path,
 
   // Load companion config.json (preferred) or fall back to meta.model JSON inside container header.
   nlohmann::json root_cfg;
+  nlohmann::json raw_mm;
+  if (!ff.meta_model_json().empty()) {
+    try {
+      raw_mm = nlohmann::json::parse(ff.meta_model_json());
+    } catch (...) {}
+  }
   const std::filesystem::path cfg_path = ff.folder() / "config.json";
   std::set<std::string> verified_srcs;
   if (std::filesystem::exists(cfg_path)) {
@@ -1302,11 +1308,8 @@ Fitq1DenseWeights bind_dense_fitq(const std::filesystem::path& path,
     std::ifstream in(cfg_path, std::ios::binary);
     if (!in) vx::fail("bind_dense_fitq: failed to open '{}'", vx::platform::path_to_utf8(cfg_path));
     in >> root_cfg;
-  } else if (!ff.meta_model_json().empty()) {
-    root_cfg = nlohmann::json::parse(ff.meta_model_json());
-    if (root_cfg.contains("config") && root_cfg["config"].is_object()) {
-      root_cfg = root_cfg["config"];
-    }
+  } else if (raw_mm.is_object() && !raw_mm.empty()) {
+    root_cfg = (raw_mm.contains("config") && raw_mm["config"].is_object()) ? raw_mm["config"] : raw_mm;
   } else {
     vx::fail("bind_dense_fitq: missing companion config.json and meta.model config for '{}'",
              vx::platform::path_to_utf8(path));
@@ -1315,6 +1318,66 @@ Fitq1DenseWeights bind_dense_fitq(const std::filesystem::path& path,
   const nlohmann::json& tc = (root_cfg.contains("text_config") && root_cfg["text_config"].is_object())
                                  ? root_cfg["text_config"]
                                  : root_cfg;
+
+  // Reject MoE models cleanly so CUDAXceed routes them to the MoE engine (matching bind_dense_fitq2).
+  auto json_obj_is_moe = [](const nlohmann::json& j) -> bool {
+    if (!j.is_object()) return false;
+    for (const char* bk : {"moe", "enable_moe_block"}) {
+      auto it = j.find(bk);
+      if (it != j.end()) {
+        if (it->is_boolean() && it->get<bool>()) return true;
+        if (it->is_number_integer() && it->get<int64_t>() != 0) return true;
+      }
+    }
+    for (const char* ek : {"num_local_experts", "num_experts", "n_routed_experts"}) {
+      auto it = j.find(ek);
+      if (it != j.end() && it->is_number_integer() && it->get<int64_t>() > 1) return true;
+    }
+    return false;
+  };
+  const bool meta_is_moe =
+      json_obj_is_moe(tc) || json_obj_is_moe(root_cfg) || json_obj_is_moe(raw_mm) ||
+      (raw_mm.is_object() && raw_mm.contains("text_config") && json_obj_is_moe(raw_mm["text_config"])) ||
+      (raw_mm.is_object() && raw_mm.contains("config") &&
+       (json_obj_is_moe(raw_mm["config"]) ||
+        (raw_mm["config"].is_object() && raw_mm["config"].contains("text_config") &&
+         json_obj_is_moe(raw_mm["config"]["text_config"]))));
+  if (meta_is_moe) {
+    vx::fail("bind_dense_fitq: '{}' has multiple routed experts (MoE model)", vx::platform::path_to_utf8(path));
+  }
+  {
+    std::string mt = tc.value("model_type", root_cfg.value("model_type", ff.model_type()));
+    for (char& ch : mt) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (mt.find("moe") != std::string::npos || mt.find("qwen4") != std::string::npos ||
+        mt.find("deepseek_v4") != std::string::npos || mt.find("nemochonk") != std::string::npos ||
+        mt.find("mistral5") != std::string::npos || mt.find("hy_v4") != std::string::npos ||
+        mt.find("hy4") != std::string::npos) {
+      vx::fail("bind_dense_fitq: '{}' has MoE model_type '{}'", vx::platform::path_to_utf8(path), mt);
+    }
+  }
+  const std::string& exp_key = ff.names().experts;
+  for (const auto& rec : ff.records()) {
+    if (rec.role == "experts") {
+      vx::fail("bind_dense_fitq: '{}' contains MoE tensor '{}'", vx::platform::path_to_utf8(path), rec.name);
+    }
+    const bool matches_named_experts =
+        !exp_key.empty() &&
+        (rec.name.find("." + exp_key + ".") != std::string::npos ||
+         rec.name.find("." + exp_key + "_") != std::string::npos ||
+         rec.name.rfind(exp_key + ".", 0) == 0);
+    if (matches_named_experts ||
+        rec.name.find(".experts.") != std::string::npos ||
+        rec.name.find("experts.") != std::string::npos ||
+        rec.name.find(".router.") != std::string::npos ||
+        rec.name.find("ffn_gate_exps") != std::string::npos ||
+        rec.name.find("ffn_up_exps") != std::string::npos ||
+        rec.name.find("ffn_down_exps") != std::string::npos ||
+        rec.name.find("ffn_gate_up_exps") != std::string::npos ||
+        rec.name.find(".moe.") != std::string::npos ||
+        rec.name.find("block_sparse_moe") != std::string::npos) {
+      vx::fail("bind_dense_fitq: '{}' contains MoE tensor '{}'", vx::platform::path_to_utf8(path), rec.name);
+    }
+  }
 
   const std::filesystem::path tok_path = ff.folder() / "tokenizer.json";
   if (std::filesystem::exists(tok_path)) {

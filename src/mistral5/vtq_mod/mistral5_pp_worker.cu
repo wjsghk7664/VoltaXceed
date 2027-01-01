@@ -541,6 +541,16 @@ bool run_m5_pp_worker(const M5PpWorkerConfig& cfg, std::string* err) {
             ecfg.max_rows = std::clamp(areq.max_rows, 1, 65536);
             ecfg.prefill_chunk = std::clamp(areq.mb_rows, 64, 4096);
             ecfg.kv_mode = static_cast<KvMode>(areq.kv_mode);
+            if ((areq.flags & kM5PpFlagKvRamForceOn) != 0u) {
+              ecfg.kv_ram_policy = KvRamPolicy::ForceOn;
+              ecfg.kv_ram = true;
+            } else if ((areq.flags & kM5PpFlagKvRamForceOff) != 0u) {
+              ecfg.kv_ram_policy = KvRamPolicy::ForceOff;
+              ecfg.kv_ram = false;
+            } else {
+              ecfg.kv_ram_policy = KvRamPolicy::Auto;
+              ecfg.kv_ram = false;
+            }
             ecfg.exact_mode = ((areq.flags & kM5PpFlagExact) != 0u);
             ecfg.reproducible = ((areq.flags & kM5PpFlagDet) != 0u);
             ecfg.load_threads = cfg.load_threads > 0 ? cfg.load_threads : areq.load_threads;
