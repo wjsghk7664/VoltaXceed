@@ -83,6 +83,9 @@ struct StageSpec {
   // S1's Config carries the owner into on_load before graph capture; the attachment never owns an Engine.
   std::shared_ptr<spec::StageAttachment> spec_stage;
   double expert_ram_gb = -1;      // explicit per-stage expert pool cap; negative inherits the base/S3 option
+  uint64_t kv_ram_bytes = 0;      // planned per-rank KvTier::Ram host allocation bytes
+  int kv_vram_pages = 0;          // > 0: planned per-rank VRAM KV page cap (preserves TP+EP expert VRAM residency)
+  int kv_ram_pages = 0;           // > 0: planned per-rank lockstep KvTier::Ram page count
   uint64_t card_vram = 0;         // effective per-stage card VRAM budget (0 = physical g.vram_total)
   bool sim_vram_applied = false;  // true when card_vram was capped by VX_SIM_STAGE_VRAM_GB / VX_SIM_VRAM_GB
 };

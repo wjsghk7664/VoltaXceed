@@ -6877,24 +6877,10 @@ uint64_t SpecEngine::prefix_compat_hash() const {
     if (E.cfg.card.cc_major == 7 && E.cfg.card.cc_minor == 0 &&
         E.cfg.sel.mode == kern::Mode::Default && !E.cfg.sel.require_batch_invariance &&
         !E.cfg.sel.verify && vx::kern::hc3::env_on()) {
-      if (kern::hc3::volta_vtq_hc3_allowed(E.cfg.card, E.cfg.sel)) {
-        mix_u64(0x5654514843330001ULL);
-      } else {
-        const char* ev = std::getenv("VX_VOLTA_VTQ_HC3");
-        bool canon_on = true;
-        if (ev && *ev) {
-          const std::string_view sv(ev);
-          if (sv == "auto" || sv == "AUTO" || sv == "Auto" || sv == "1" || sv == "on" || sv == "ON" ||
-              sv == "true" || sv == "TRUE") {
-            canon_on = true;
-          } else if (sv == "0" || sv == "off" || sv == "OFF" || sv == "false" || sv == "FALSE") {
-            canon_on = false;
-          } else {
-            canon_on = std::atoi(ev) != 0;
-          }
-        }
-        if (canon_on) mix_u64(0x5654514843330002ULL);
-      }
+      const auto& policy = kern::hc3::volta_vtq_policy();
+      const auto tag = kern::hc3::vtq_prefix_tag(
+          policy, kern::hc3::volta_vtq_hc3_allowed(E.cfg.card, E.cfg.sel, policy.qp));
+      if (tag != 0) mix_u64(tag);
     }
 #endif
     const bool eff_pf_hilo = gpu::pf_resolve_hilo(E.cfg.sel, E.cfg.card.cc_major, E.cfg.card.cc_minor, /*throw_on_invalid=*/false);

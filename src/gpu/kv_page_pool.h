@@ -631,4 +631,13 @@ inline AutoRamKvRebalance rebalance_auto_ram_kv(int64_t max_pages, int64_t usabl
                                auto_capped_single_vram, true, actual_ram_pages);
 }
 
+// Returns true when an explicit VRAM-capped KvTier::Ram overflow pool (e.g., pinned --ctx in vx serve)
+// failed to allocate the full required overflow RAM pages and cannot rebalance back into VRAM.
+inline bool kv_ram_overflow_shortfall(bool kv_ram_overflow, bool planned_ram_pages,
+                                      bool explicit_vram_pool_cap, int64_t required_ram_pages,
+                                      int64_t actual_ram_pages) noexcept {
+  return kv_ram_overflow && !planned_ram_pages && explicit_vram_pool_cap &&
+         required_ram_pages > 0 && actual_ram_pages < required_ram_pages;
+}
+
 }  // namespace vx::gpu

@@ -58,6 +58,7 @@
 #include "model/qwen4exp.h"
 #include "plan/vram_plan_cli.h"
 #include "platform/platform.h"
+#include "tier/ple_budget.h"
 #include "probe/probe.h"
 #include "serve/selection_opts.h"
 #include "serve/tokenizer.h"
@@ -752,6 +753,23 @@ gpu::Config run_config(const Opt& o, size_t slots, size_t ctx_default) {
       c.kv_mode = km;
     }
     c.kv_ram_policy = plan::resolve_cli_kv_ram(o);
+    if (has(o, "kv-ram-gb")) {
+      const std::string kr_raw = get(o, "kv-ram-gb", "auto");
+      if (kr_raw != "auto" && kr_raw != "AUTO") {
+        c.kv_ram_gb = parse_strict_double(kr_raw, "--kv-ram-gb");
+        if (c.kv_ram_gb < 0.0 || c.kv_ram_gb > 1e6)
+          fail("--kv-ram-gb {}: expected in [0, 1000000] or 'auto'", c.kv_ram_gb);
+        if (c.kv_ram_gb == 0.0) {
+          if (has(o, "kv-ram") && c.kv_ram_policy == KvRamPolicy::ForceOn)
+            fail("conflicting --kv-ram=1 and --kv-ram-gb 0");
+          c.kv_ram_policy = KvRamPolicy::ForceOff;
+        } else {
+          if (has(o, "kv-ram") && c.kv_ram_policy == KvRamPolicy::ForceOff)
+            fail("conflicting --kv-ram=0 and --kv-ram-gb {}", c.kv_ram_gb);
+          c.kv_ram_policy = KvRamPolicy::ForceOn;
+        }
+      }
+    }
     if (c.kv_ram_policy == KvRamPolicy::ForceOn) c.kv_ram_overflow = true;
     const std::string dis = get(o, "disable", "");
     if (has(o, "disable") && dis != "none") c.sel.disable = kern::split_selection_csv(dis, "--disable");
@@ -787,8 +805,28 @@ gpu::Config run_config(const Opt& o, size_t slots, size_t ctx_default) {
       if (c.ple_cache_gb < 0.0 || c.ple_cache_gb > 1e6)
         fail("--ple-cache-gb {}: expected in [0, 1000000] or 'auto'", c.ple_cache_gb);
     }
-    c.ple_io_threads = parse_strict_int(get(o, "ple-io-threads", "16"), "--ple-io-threads");
-    if (c.ple_io_threads < 1) fail("--ple-io-threads {}: expected >= 1", c.ple_io_threads);
+    if (has(o, "ple-ram-gb")) {
+      const std::string pr_raw = get(o, "ple-ram-gb", "auto");
+      if (pr_raw == "auto" || pr_raw == "AUTO") {
+        c.ple_ram_gb = -1.0;
+        c.ple_ram_explicit = false;
+      } else {
+        c.ple_ram_gb = parse_strict_double(pr_raw, "--ple-ram-gb");
+        if (c.ple_ram_gb < 0.0 || c.ple_ram_gb > 1e6)
+          fail("--ple-ram-gb {}: expected in [0, 1000000] or 'auto'", c.ple_ram_gb);
+        c.ple_ram_explicit = true;
+      }
+    }
+    if (has(o, "ple-pin-heads")) {
+      c.ple_pin_heads = get(o, "ple-pin-heads", "auto");
+      c.ple_pin_heads_explicit = true;
+      (void)tier::parse_ple_pin_heads(c.ple_pin_heads, -1, "--ple-pin-heads");
+    }
+    c.ple_qd_explicit = has(o, "ple-io-threads") || has(o, "ple-qd");
+    c.ple_io_threads = parse_strict_int(
+        has(o, "ple-io-threads") ? get(o, "ple-io-threads", "32") : get(o, "ple-qd", "32"),
+        has(o, "ple-io-threads") ? "--ple-io-threads" : "--ple-qd");
+    if (c.ple_io_threads < 1) fail("--ple-qd {}: expected >= 1", c.ple_io_threads);
     c.drop_file_cache = has(o, "drop-file-cache");
     c.allow_hdd = has(o, "allow-hdd") && get(o, "allow-hdd", "1") != "0";
     c.sel.verify = has(o, "verify") && get(o, "verify", "1") != "0";

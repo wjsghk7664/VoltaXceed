@@ -58,6 +58,8 @@
 #include "quant/nvfp4.h"
 #include "spec/adaptive_relax.h"
 #include "spec/tree.h"
+#include "plan/vram_plan_cli.h"
+#include "tier/ple_budget.h"
 #include "spec/gold_verify_input.h"
 
 #include <ctime>
@@ -428,7 +430,44 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
     if (c.ple_cache_gb < 0.0 || c.ple_cache_gb > 1e6)
       fail("--ple-cache-gb {}: expected value in [0, 1e6] or 'auto'", c.ple_cache_gb);
   }
-  c.ple_io_threads = parse_strict_int(get(o, "ple-qd", "16"), "--ple-qd");  // PLE SSD queue depth (PleTier takes at least 16)
+  if (has(o, "ple-ram-gb")) {
+    const std::string pr_raw = get(o, "ple-ram-gb", "auto");
+    if (pr_raw == "auto" || pr_raw == "AUTO") {
+      c.ple_ram_gb = -1.0;
+      c.ple_ram_explicit = false;
+    } else {
+      c.ple_ram_gb = parse_strict_double(pr_raw, "--ple-ram-gb");
+      if (c.ple_ram_gb < 0.0 || c.ple_ram_gb > 1e6)
+        fail("--ple-ram-gb {}: expected value in [0, 1e6] or 'auto'", c.ple_ram_gb);
+      c.ple_ram_explicit = true;
+    }
+  }
+  if (has(o, "ple-pin-heads")) {
+    c.ple_pin_heads = get(o, "ple-pin-heads", "auto");
+    c.ple_pin_heads_explicit = true;
+    (void)tier::parse_ple_pin_heads(c.ple_pin_heads, -1, "--ple-pin-heads");
+  }
+  c.kv_ram_policy = plan::resolve_cli_kv_ram(o);
+  if (has(o, "kv-ram-gb")) {
+    const std::string kr_raw = get(o, "kv-ram-gb", "auto");
+    if (kr_raw != "auto" && kr_raw != "AUTO") {
+      c.kv_ram_gb = parse_strict_double(kr_raw, "--kv-ram-gb");
+      if (c.kv_ram_gb < 0.0 || c.kv_ram_gb > 1e6)
+        fail("--kv-ram-gb {}: expected value in [0, 1e6] or 'auto'", c.kv_ram_gb);
+      if (c.kv_ram_gb == 0.0) {
+        if (has(o, "kv-ram") && c.kv_ram_policy == KvRamPolicy::ForceOn)
+          fail("conflicting --kv-ram=1 and --kv-ram-gb 0");
+        c.kv_ram_policy = KvRamPolicy::ForceOff;
+      } else {
+        if (has(o, "kv-ram") && c.kv_ram_policy == KvRamPolicy::ForceOff)
+          fail("conflicting --kv-ram=0 and --kv-ram-gb {}", c.kv_ram_gb);
+        c.kv_ram_policy = KvRamPolicy::ForceOn;
+      }
+    }
+  }
+  if (c.kv_ram_policy == KvRamPolicy::ForceOn) c.kv_ram_overflow = true;
+  c.ple_qd_explicit = has(o, "ple-qd");
+  c.ple_io_threads = parse_strict_int(get(o, "ple-qd", "32"), "--ple-qd");  // PLE SSD queue depth (default 32, minimum 16)
   if (c.ple_io_threads < 1 || c.ple_io_threads > 4096) fail("--ple-qd {}: expected value in [1, 4096]", c.ple_io_threads);
   c.allow_hdd = has(o, "allow-hdd") && get(o, "allow-hdd", "1") != "0";
   c.popularity = get(o, "popularity");

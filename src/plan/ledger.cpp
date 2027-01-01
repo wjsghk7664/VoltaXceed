@@ -780,8 +780,8 @@ Evaluation evaluate(const Inputs& in, const Candidate& c) {
   e.ssd_ple = in.ple_table - std::min(in.ple_table, c.ple_vram + c.ple_ram);
   e.ssd_kv = c.kv_ssd;
   e.ssd_state = c.state_ssd;
-  e.execution_supported = c.ple_vram == 0 && kv_out == 0 && state_out == 0;
-  if (!e.execution_supported) e.notes.push_back("planning-only tier shares: VRAM PLE or RAM/SSD KV/state need a certified execution path");
+  e.execution_supported = c.ple_vram == 0 && c.kv_ssd == 0 && state_out == 0;
+  if (!e.execution_supported) e.notes.push_back("planning-only tier shares: VRAM PLE or SSD KV / RAM+SSD state need a certified execution path");
   e.regime = (e.ssd_expert || e.ssd_ple || e.ssd_kv || e.ssd_state) ? "VRS" :
              ((c.expert_ram || c.ple_ram || c.kv_ram || c.state_ram) ? "VR" : "V");
   const double f = in.routed_expert ? static_cast<double>(c.expert_vram) / static_cast<double>(in.routed_expert) : 1.0;

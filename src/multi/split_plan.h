@@ -83,7 +83,13 @@ struct PlanIn {
   uint64_t ple_bytes = 0;             // PLE projections (the stage with the PLE layer)
   int ple_layer = -1;
   uint64_t kv_per_qsa_layer = 0;      // KV + indexer of one QSA layer for all request slots at the planned context
+  uint64_t kv_ix_per_qsa_layer = 0;   // pooled indexer keys portion of kv_per_qsa_layer (remains in VRAM even with KvTier::Ram)
   uint64_t indexer_ring_per_qsa_layer = 0, ple_history_bytes = 0;
+  int kv_page_tokens = 64;            // tokens per paged KV block (for VRAM/RAM page split accounting)
+  KvRamPolicy kv_ram_policy = KvRamPolicy::Unset;  // Unset = legacy all-VRAM test default; Auto/ForceOn/ForceOff from CLI/env
+  double kv_ram_gb = -1.0;            // < 0 = auto, 0 = off, > 0 = explicit total host RAM budget in GB for KvTier::Ram
+  bool allow_tp_kv_ram_auto = false;  // true when real host RAM is known and Auto may spill excess TP+EP KV to KvTier::Ram
+  uint64_t host_ram_avail_bytes = 0;  // probed/configured host RAM available for TP+EP KvTier::Ram feasibility checks
   uint64_t per_card_workspace = 0;  // explicit caller reservation, separate from the original fixed assumption
   std::vector<double> expert_vram_caps_gb;  // one per input card; <0 = original automatic budget
   std::vector<double> expert_ram_caps_gb;   // same input-card indices; explicit caps are not a total-process RAM bound
@@ -152,6 +158,9 @@ struct StagePlan {
   // state (KV of its QSA layers + GDN state of its GDN layers, all slots at the planned context), expert cache = the rest
   uint64_t fixed = 0, dense = 0, state = 0, expert_vram = 0, expert_total = 0;
   uint64_t tree = 0, mtp = 0, workspace = 0;  // disjoint additional capacity before expert cache sizing
+  uint64_t kv_ram_bytes = 0;                  // per-rank pinned host RAM bytes planned for KvTier::Ram overflow
+  int kv_vram_pages = 0;                      // > 0: per-rank VRAM KV page cap when TP+EP decouples KV into KvTier::Ram
+  int kv_ram_pages = 0;                       // > 0: per-rank lockstep KvTier::Ram page count
   double expert_share = 0.0;                  // fraction of layer experts owned in TpEp/Peer (0 = Pipeline)
   bool is_peer_tier = false;                  // true for secondary expert-only peer GPUs in ParallelMode::Peer
 };

@@ -136,7 +136,7 @@ const std::set<std::string> kMainValueOpts = {
     "stage-cpus", "stage-load-cpus", "stage-expert-vram-gb", "stage-expert-ram-gb", "stage-load-gap",
     "stage-stop-gap", "stage-link", "choice-out", "device", "expert-vram-gb", "expert-ram-gb",
     "vram-margin-gb", "popularity", "pull-ctas", "load-threads", "load-cpus", "ple-cache-gb",
-    "ple-io-threads", "stop-ids", "max-active", "registry-json", "kl-dump", "tokens-out", "dump-kv",
+    "ple-ram-gb", "ple-pin-heads", "ple-qd", "ple-io-threads", "kv-ram-gb", "stop-ids", "max-active", "registry-json", "kl-dump", "tokens-out", "dump-kv",
     "stages", "split", "parallel", "gpu-mode", "gpu-share", "draft", "draft-depth", "draft-conf", "drafter", "dfly", "engram", "dflash", "draft-vocab", "mtp-resident", "arm", "reps", "prefill-ws-mb", "route-tau", "pf-far-topk", "pf-far-near",
     "temp", "temperature", "top-p", "seed", "prompt", "prompt-file",
     "lang-guard", "lang-profile",

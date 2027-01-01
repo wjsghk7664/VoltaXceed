@@ -1787,6 +1787,7 @@ int main() try {
         vx::serve::ApiConfig ac_no_share = ac_api;
         ac_no_share.reuse = false;
         ac_no_share.share_system_prompt = false;
+        ac_no_share.temperature = 0.0f;  // deterministic argmax so decode-fault check never randomly samples EOS on token 1
         vx::serve::Api fapi(fsched, tok, &tmpl, trie, ac_no_share);
 
         // 8. Special-token injection inside untrusted user message text, tool schemas, and tool_call arguments

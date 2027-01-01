@@ -253,7 +253,7 @@ struct Engine::Impl {
   uint8_t* d_ple_tab = nullptr;
   size_t ple_vram_bytes = 0;
   size_t ple_id_stride = 0;
-  std::unique_ptr<tier::PleTier> ple_reader;  /* S5: PleReader's gather() + read-ahead */  // PLE rows by direct I/O + row cache (null = from the map)
+  std::shared_ptr<tier::PleTier> ple_reader;  /* S5: PleReader's gather() + read-ahead (shared across TP+EP ranks) */
   const gguf::TensorInfo* ple_tensor = nullptr;
   double ple_us = 0;                           // host time gathering PLE rows, summed over windows
   uint64_t ple_windows = 0;
@@ -1669,9 +1669,11 @@ struct Engine::Impl {
     prefer_note = kern::prefer_non_s1_families(reg, cfg.card, cfg.sel, buckets, kGemvRows);
   }
 
-  // PLE table by direct I/O through a row cache of Config::ple_cache_gb; checked against the mapped file
-  // on 64 rows spread over the table (the only reads of the map's PLE pages)
-  void open_ple_reader(const std::string& mode_label = "direct(explicit)", double avail_gb = -1.0) {
+  // PLE table by direct I/O with optional flat pinned head partitions + compact CLOCK row cache;
+  // checked against the mapped file on 64 rows spread over the table (covering both pinned and unpinned ranges).
+  void open_ple_reader(const std::string& mode_label = "direct(explicit)", double avail_gb = -1.0,
+                       std::vector<tier::PinnedRange> pinned_ranges = {}, uint64_t cache_budget_bytes = 0,
+                       bool use_budget_accounting = false) {
     const auto& sh = mf.shards().at(static_cast<size_t>(ple_tensor->shard));
     const char* allow_hdd = std::getenv("VX_ALLOW_HDD");
     const bool hdd_ok = cfg.allow_hdd || (allow_hdd && *allow_hdd && std::atoi(allow_hdd) != 0);
@@ -1682,9 +1684,12 @@ struct Engine::Impl {
            st_info.device.empty() ? "hdd" : st_info.device, sh.path.string());
     }
     const uint64_t n_rows = ple_tensor->nbytes / static_cast<uint64_t>(ple_row_bytes);
-    ple_reader = std::make_unique<tier::PleTier>(sh.path, ple_tensor->abs_offset, static_cast<uint64_t>(ple_row_bytes), n_rows,
-                                                  static_cast<uint64_t>(cfg.ple_cache_gb * 1e9),
-                                                  s7_opt_env() ? std::max(64, cfg.ple_io_threads) : cfg.ple_io_threads);
+    const uint64_t eff_cache_bytes = use_budget_accounting ? cache_budget_bytes
+                                                           : static_cast<uint64_t>(cfg.ple_cache_gb * 1e9);
+    const int req_qd = (s7_opt_env() && !cfg.ple_qd_explicit) ? std::max(64, cfg.ple_io_threads) : cfg.ple_io_threads;
+    ple_reader = std::make_shared<tier::PleTier>(sh.path, ple_tensor->abs_offset, static_cast<uint64_t>(ple_row_bytes),
+                                                 n_rows, eff_cache_bytes, req_qd, std::move(pinned_ranges),
+                                                 use_budget_accounting);
     std::vector<int64_t> ids;
     for (int k = 0; k < 64; ++k) ids.push_back(static_cast<int64_t>((n_rows - 1) * static_cast<uint64_t>(k) / 63));
     std::vector<uint8_t> got(ids.size() * static_cast<size_t>(ple_row_bytes));
@@ -1696,15 +1701,37 @@ struct Engine::Impl {
       same += std::memcmp(dst[k], ple_tab + static_cast<uint64_t>(ids[k]) * ple_row_bytes, static_cast<size_t>(ple_row_bytes)) == 0;
     if (same != static_cast<int>(ids.size())) fail("gpu: PLE direct reads differ from the mapped file ({} of {} rows equal)", same, ids.size());
     const double eff_avail_gb = (avail_gb >= 0.0) ? avail_gb : (static_cast<double>(platform::ram_probe().avail) / 1e9);
-    ple_note = std::format(
-        "PLE mode={} mlock=off table={:.2f} GB row_cache={:.0f} MB ({} rows) avail_ram={:.1f} GB (SSD qd={}, self-check {}/{})",
-        mode_label, static_cast<double>(ple_tensor->nbytes) / 1e9, ple_reader->cache_bytes() / 1e6,
-        ple_reader->cache_rows(), eff_avail_gb, std::max(16, cfg.ple_io_threads), same, ids.size());
+    if (ple_reader->pinned_bytes() > 0) {
+      ple_note = std::format(
+          "PLE mode={} mlock=off table={:.2f} GB pinned_heads={}/{} ({:.2f} GB) row_cache={:.0f} MB ({} rows) "
+          "total_ram={:.2f} GB avail_ram={:.1f} GB (SSD qd={}, self-check {}/{})",
+          mode_label, static_cast<double>(ple_tensor->nbytes) / 1e9, ple_reader->pinned_heads(), ple_rows,
+          static_cast<double>(ple_reader->pinned_bytes()) / 1e9, static_cast<double>(ple_reader->cache_bytes()) / 1e6,
+          ple_reader->cache_rows(), static_cast<double>(ple_reader->total_ram_bytes()) / 1e9, eff_avail_gb,
+          ple_reader->queue_depth(), same, ids.size());
+    } else {
+      ple_note = std::format(
+          "PLE mode={} mlock=off table={:.2f} GB row_cache={:.0f} MB ({} rows) total_ram={:.2f} GB avail_ram={:.1f} GB (SSD qd={}, self-check {}/{})",
+          mode_label, static_cast<double>(ple_tensor->nbytes) / 1e9, static_cast<double>(ple_reader->cache_bytes()) / 1e6,
+          ple_reader->cache_rows(), static_cast<double>(ple_reader->total_ram_bytes()) / 1e9, eff_avail_gb,
+          ple_reader->queue_depth(), same, ids.size());
+    }
     std::fprintf(stderr, "gpu: %s\n", ple_note.c_str());
   }
   std::string io_report() const {
     if (!ple_reader) return ple_layer >= 0 ? "PLE rows from the mapped file (page cache)" : "";
-    const auto& s = ple_reader->stats();
+    const auto s = ple_reader->stats();
+    if (ple_reader->pinned_bytes() > 0) {
+      return std::format(
+          "PLE rows: {} windows, {} rows, total hits {:.1f} % (pinned {:.1f} % / {} rows, 0 SSD), {} direct reads, "
+          "{:.1f} us per window gathering ({:.1f} us of reads per read call); direct bytes {}, prefetched rows {}, "
+          "prefetch hits {}, waited rows {}, cold rows {}",
+          ple_windows, s.rows, s.rows ? 100.0 * static_cast<double>(s.hits) / static_cast<double>(s.rows) : 0.0,
+          s.rows ? 100.0 * static_cast<double>(s.pinned_hits) / static_cast<double>(s.rows) : 0.0, s.pinned_hits,
+          s.reads, ple_windows ? ple_us / static_cast<double>(ple_windows) : 0.0,
+          s.calls ? s.read_us / static_cast<double>(s.calls) : 0.0,
+          s.bytes_read, s.prefetched, s.prefetch_hits, s.waited, s.cold);
+    }
     return std::format("PLE rows: {} windows, {} rows, cache hits {:.1f} %, {} direct reads, {:.1f} us per window gathering ({:.1f} us of "
                        "reads per read call); direct bytes {}, prefetched rows {}, prefetch hits {}, waited rows {}, cold rows {}",
                        ple_windows, s.rows, s.rows ? 100.0 * static_cast<double>(s.hits) / static_cast<double>(s.rows) : 0.0, s.reads,
@@ -2496,12 +2523,63 @@ struct Engine::Impl {
     placement_planned = true;
   }
 
+  uint64_t explicit_ple_ram_reserve_bytes() const {
+    if (cfg.shared_ple_reader || ple_layer < 0 || !ple_tensor || ple_tensor->nbytes == 0) return 0ULL;
+    double eff_gb = cfg.ple_ram_gb;
+    bool is_explicit = cfg.ple_ram_explicit;
+    if (!is_explicit) {
+      if (const char* env_pr = std::getenv("VX_PLE_RAM_GB"); env_pr && *env_pr) {
+        if (auto parsed = tier::parse_optional_gb_or_auto(env_pr, "VX_PLE_RAM_GB")) {
+          eff_gb = *parsed;
+          is_explicit = true;
+        }
+      }
+    }
+    if (is_explicit && eff_gb > 0.0) {
+      return std::min<uint64_t>(ple_tensor->nbytes, static_cast<uint64_t>(eff_gb * 1e9));
+    }
+    std::string eff_pins = cfg.ple_pin_heads;
+    bool pins_explicit = cfg.ple_pin_heads_explicit;
+    if (!pins_explicit) {
+      if (const char* env_ph = std::getenv("VX_PLE_PIN_HEADS"); env_ph && *env_ph) {
+        eff_pins = env_ph;
+        pins_explicit = true;
+      }
+    }
+    if (pins_explicit && ple_row_bytes > 0) {
+      const auto spec = tier::parse_ple_pin_heads(eff_pins, ple_rows);
+      if (spec.policy == tier::PlePinPolicy::Explicit) {
+        uint64_t need_pin = 0;
+        for (int h : spec.explicit_heads) {
+          if (h >= 0 && static_cast<size_t>(h) < ple_sizes.size()) {
+            need_pin += static_cast<uint64_t>(std::max<int64_t>(0, ple_sizes[static_cast<size_t>(h)])) *
+                        static_cast<uint64_t>(ple_row_bytes);
+          }
+        }
+        return std::min<uint64_t>(ple_tensor->nbytes, need_pin);
+      }
+    }
+    return 0ULL;
+  }
+
   void resolve_ple_residency() {
     if (!cfg.drop_file_cache && first_stage) {
       const auto* te_t = tensor("token_embd");
       mf.shards().at(static_cast<size_t>(te_t->shard)).map.advise_willneed(te_t->abs_offset, te_t->nbytes);
     }
     if (ple_layer < 0 || !ple_tensor) return;
+    // TP+EP peer rank: reuse rank 0's shared PleTier (1x host RAM + 1x SSD IOPS instead of Kx).
+    if (cfg.shared_ple_reader) {
+      ple_reader = cfg.shared_ple_reader;
+      cfg.ple_direct = true;
+      ple_note = std::format(
+          "PLE mode=shared(rank0) table={:.2f} GB pinned_heads={}/{} ({:.2f} GB) row_cache={:.0f} MB total_ram={:.2f} GB (SSD qd={})",
+          static_cast<double>(ple_tensor->nbytes) / 1e9, ple_reader->pinned_heads(), ple_rows,
+          static_cast<double>(ple_reader->pinned_bytes()) / 1e9, static_cast<double>(ple_reader->cache_bytes()) / 1e6,
+          static_cast<double>(ple_reader->total_ram_bytes()) / 1e9, ple_reader->queue_depth());
+      std::fprintf(stderr, "gpu: %s\n", ple_note.c_str());
+      return;
+    }
     if (const char* env_ple = std::getenv("VX_PLE_DIRECT"); env_ple && *env_ple) {
       if (env_ple[0] == '0') {
         cfg.ple_direct = false;
@@ -2509,6 +2587,24 @@ struct Engine::Impl {
       } else if (env_ple[0] == '1') {
         cfg.ple_direct = true;
         cfg.ple_direct_mode = 1;
+      }
+    }
+    double eff_ple_ram_gb = cfg.ple_ram_gb;
+    bool eff_ple_ram_explicit = cfg.ple_ram_explicit;
+    if (!eff_ple_ram_explicit) {
+      if (const char* env_pr = std::getenv("VX_PLE_RAM_GB"); env_pr && *env_pr) {
+        if (auto parsed = tier::parse_optional_gb_or_auto(env_pr, "VX_PLE_RAM_GB")) {
+          eff_ple_ram_gb = *parsed;
+          eff_ple_ram_explicit = true;
+        }
+      }
+    }
+    std::string eff_pin_heads = cfg.ple_pin_heads;
+    bool eff_pin_heads_explicit = cfg.ple_pin_heads_explicit;
+    if (!eff_pin_heads_explicit) {
+      if (const char* env_ph = std::getenv("VX_PLE_PIN_HEADS"); env_ph && *env_ph) {
+        eff_pin_heads = env_ph;
+        eff_pin_heads_explicit = true;
       }
     }
     bool want_ple_lock = false;
@@ -2523,21 +2619,31 @@ struct Engine::Impl {
       else if (lv == "0" || lv == "false" || lv == "off" || lv == "no") want_ple_lock = false;
     }
     const platform::RamProbe rp = platform::ram_probe();
-    const double avail_gb = static_cast<double>(rp.avail) / 1e9;
+    const uint64_t eff_avail_b =
+        rp.avail > cfg.kv_ram_peer_reserve_bytes ? (rp.avail - cfg.kv_ram_peer_reserve_bytes) : 0ULL;
+    const double avail_gb = static_cast<double>(eff_avail_b) / 1e9;
     const double margin_gb = platform::ram_margin_gb(avail_gb);
     const uint64_t margin_b = static_cast<uint64_t>(margin_gb * 1e9);
     const double ple_table_gb = static_cast<double>(ple_tensor->nbytes) / 1e9;
 
     std::string ple_mode_label;
     bool auto_fell_back_direct = false;
+    bool partial_ram_requested = false;
     std::string fallback_reason;
     if (cfg.drop_file_cache || cfg.ple_direct_mode == 1) {
       cfg.ple_direct = true;
-      ple_mode_label = cfg.drop_file_cache ? "direct(explicit: --drop-file-cache)" : "direct(explicit)";
+      partial_ram_requested = eff_ple_ram_explicit || eff_pin_heads_explicit;
+      ple_mode_label = cfg.drop_file_cache
+                           ? (partial_ram_requested ? "partial-ram(direct: --drop-file-cache)" : "direct(explicit: --drop-file-cache)")
+                           : (partial_ram_requested ? "partial-ram(direct+explicit)" : "direct(explicit)");
     } else if (!cfg.ple_direct || cfg.ple_direct_mode == 0) {
       cfg.ple_direct = false;
       ple_mode_label = "mapped(explicit)";
-    } else if (!s3_tier_ssd && !s3_ram_capped && rp.avail >= margin_b + ple_tensor->nbytes) {
+    } else if (eff_ple_ram_explicit && eff_ple_ram_gb < ple_table_gb) {
+      cfg.ple_direct = true;
+      partial_ram_requested = true;
+      ple_mode_label = "partial-ram(explicit)";
+    } else if (!s3_tier_ssd && !s3_ram_capped && eff_avail_b >= margin_b + ple_tensor->nbytes) {
       cfg.ple_direct = false;
       ple_mode_label = "mapped(auto)";
     } else {
@@ -2549,43 +2655,96 @@ struct Engine::Impl {
       };
       if (s3_tier_ssd) append_reason("S5 SSD tier active");
       if (s3_ram_capped) append_reason("expert RAM pool capped");
-      if (rp.avail < margin_b + ple_tensor->nbytes) {
+      if (eff_avail_b < margin_b + ple_tensor->nbytes) {
         append_reason(std::format("avail RAM {:.1f} GB < PLE table {:.2f} GB + margin {:.1f} GB",
                                   avail_gb, ple_table_gb, margin_gb));
       }
       if (fallback_reason.empty()) fallback_reason = "RAM headroom constraint";
-      ple_mode_label = std::format("direct(auto-fallback: {})", fallback_reason);
+      ple_mode_label = std::format("partial-ram(auto: {})", fallback_reason);
     }
 
     if (cfg.ple_direct) {
       const double headroom_gb = std::max(0.0, avail_gb - margin_gb);
-      if (!cfg.ple_cache_explicit) {
-        if (!s3_tier_ssd && !s3_ram_capped && headroom_gb > 2.0) {
-          cfg.ple_cache_gb = std::clamp(headroom_gb * 0.5, std::max(0.5, cfg.ple_cache_gb), std::min(ple_table_gb, 24.0));
-        } else if (headroom_gb > 1.0) {
-          // VoltaXceed#73: even under RAM-capped/SSD-tiered expert offload, size the hot-row PLE cache
-          // from actual remaining host RAM headroom (measured after expert placement) rather than stranding at 0.5 GB.
-          cfg.ple_cache_gb = std::clamp(headroom_gb * 0.65, std::max(0.5, cfg.ple_cache_gb), std::min(ple_table_gb, 24.0));
+      const uint64_t n_rows = ple_tensor->nbytes / static_cast<uint64_t>(ple_row_bytes);
+      const bool use_partial_budget =
+          eff_ple_ram_explicit || eff_pin_heads_explicit || !cfg.ple_cache_explicit;
+      std::vector<tier::PinnedRange> pinned_ranges;
+      uint64_t cache_budget_bytes = 0;
+      bool use_budget_accounting = false;
+
+      if (use_partial_budget) {
+        auto auto_ple_budget_gb = [&]() -> double {
+          const double hi = std::min(ple_table_gb, std::max(24.0, cfg.ple_cache_explicit ? cfg.ple_cache_gb : 0.0));
+          const double lo = std::min(hi, std::max(0.5, cfg.ple_cache_gb));
+          return std::clamp(headroom_gb * 0.65, lo, hi);
+        };
+        bool explicit_ple_head_pin = false;
+        double budget_gb = 0.0;
+        if (eff_ple_ram_explicit) {
+          budget_gb = std::min(eff_ple_ram_gb, ple_table_gb);
+        } else if (eff_pin_heads_explicit) {
+          const auto spec = tier::parse_ple_pin_heads(eff_pin_heads, ple_rows);
+          if (spec.policy == tier::PlePinPolicy::None) {
+            if (cfg.ple_cache_explicit) {
+              budget_gb = std::min(ple_table_gb, cfg.ple_cache_gb);
+            } else {
+              budget_gb = headroom_gb > 1.0 ? auto_ple_budget_gb() : std::min(ple_table_gb, std::max(0.5, cfg.ple_cache_gb));
+            }
+          } else if (spec.policy == tier::PlePinPolicy::Explicit) {
+            explicit_ple_head_pin = true;
+            uint64_t need_pin = 0;
+            for (int h : spec.explicit_heads) {
+              if (h >= 0 && static_cast<size_t>(h) < ple_sizes.size()) {
+                need_pin += static_cast<uint64_t>(std::max<int64_t>(0, ple_sizes[static_cast<size_t>(h)])) *
+                            static_cast<uint64_t>(ple_row_bytes);
+              }
+            }
+            const double cache_g = cfg.ple_cache_explicit ? cfg.ple_cache_gb : std::min(2.0, std::max(0.5, headroom_gb * 0.15));
+            budget_gb = std::min(ple_table_gb, static_cast<double>(need_pin) / 1e9 + cache_g);
+          } else {
+            budget_gb = headroom_gb > 1.0 ? auto_ple_budget_gb() : std::min(ple_table_gb, std::max(0.5, cfg.ple_cache_gb));
+          }
+        } else {
+          // VoltaXceed#73 auto low-RAM partial residency: partition remaining host RAM headroom into
+          // zero-overhead flat pinned trigram heads + compact flat-hashed CLOCK row cache for unpinned heads.
+          budget_gb = headroom_gb > 1.0 ? auto_ple_budget_gb() : std::min(ple_table_gb, std::max(0.5, cfg.ple_cache_gb));
         }
+        const uint64_t total_budget_b = static_cast<uint64_t>(std::max(0.0, budget_gb) * 1e9);
+        const int64_t explicit_cache_b = cfg.ple_cache_explicit ? static_cast<int64_t>(cfg.ple_cache_gb * 1e9) : -1;
+        const auto pplan = tier::plan_ple_partial_budget(
+            total_budget_b, static_cast<uint64_t>(ple_row_bytes), n_rows, ple_off, ple_sizes,
+            ple_heads_per, eff_pin_heads, explicit_cache_b);
+        if ((eff_ple_ram_explicit || explicit_ple_head_pin) && rp.avail > 0 && pplan.total_ram_bytes > eff_avail_b) {
+          fail("gpu: explicit {} ({:.2f} GB) exceeds remaining available host RAM ({:.2f} GB); "
+               "lower --ple-ram-gb, pin fewer heads via --ple-pin-heads, or lower --expert-ram-gb",
+               eff_ple_ram_explicit ? "--ple-ram-gb" : "--ple-pin-heads",
+               static_cast<double>(pplan.total_ram_bytes) / 1e9, avail_gb);
+        }
+        pinned_ranges = pplan.pinned_ranges;
+        cache_budget_bytes = pplan.cache_budget_bytes;
+        use_budget_accounting = true;
+        cfg.ple_cache_gb = static_cast<double>(cache_budget_bytes) / 1e9;
       }
+
       if (auto_fell_back_direct) {
         std::fprintf(stderr,
-                     "gpu: warning: PLE auto residency fell back to direct I/O (%s); "
-                     "table=%.2f GB, row_cache=%.0f MB, avail_ram=%.1f GB%s\n",
-                     fallback_reason.c_str(), ple_table_gb, cfg.ple_cache_gb * 1e3, avail_gb,
+                     "gpu: warning: PLE auto residency fell back to partial/direct I/O (%s); "
+                     "table=%.2f GB, pinned_heads=%zu/%d, row_cache=%.0f MB, avail_ram=%.1f GB%s\n",
+                     fallback_reason.c_str(), ple_table_gb, pinned_ranges.size(), ple_rows,
+                     cfg.ple_cache_gb * 1e3, avail_gb,
                      want_ple_lock ? " (--ple-lock skipped in direct mode; pass --ple-map --ple-lock to force)" : "");
       } else if (want_ple_lock) {
         std::fprintf(stderr,
                      "gpu: warning: --ple-lock ignored because PLE is configured as %s; pass --ple-map --ple-lock to lock in RAM\n",
                      ple_mode_label.c_str());
       }
-      if (headroom_gb < 2.0 && ple_table_gb > 4.0 && cfg.ple_cache_gb < 2.0) {
+      if (headroom_gb < 2.0 && ple_table_gb > 4.0 && cfg.ple_cache_gb < 2.0 && pinned_ranges.empty()) {
         std::fprintf(stderr,
                      "gpu: warning: low remaining host RAM (%.1f GB free, PLE table %.1f GB); direct PLE row cache "
-                     "limited to %.2f GB — reduce --expert-ram-gb or pass --ple-cache-gb <GB|auto> to raise hot-row hit rate\n",
+                     "limited to %.2f GB — reduce --expert-ram-gb or pass --ple-ram-gb <GB|auto> to pin hot heads\n",
                      avail_gb, ple_table_gb, cfg.ple_cache_gb);
       }
-      open_ple_reader(ple_mode_label, avail_gb);
+      open_ple_reader(ple_mode_label, avail_gb, std::move(pinned_ranges), cache_budget_bytes, use_budget_accounting);
       return;
     }
     // Lossless VRAM residency for PLE table on high-VRAM GPUs (e.g., 80GB A100/H100):
@@ -2739,8 +2898,7 @@ struct Engine::Impl {
     const int R = cfg.max_requests;
     P.n_gdn = n_gdn;
     P.n_qsa = n_qsa;
-    const char* env_pkv = std::getenv("VX_PAGED_KV");
-    const bool paged_on = (!env_pkv || !*env_pkv || std::atoi(env_pkv) != 0) && n_qsa > 0;
+    const bool paged_on = tier::env_paged_kv_enabled() && n_qsa > 0;
     const bool qjl_on = kv_qjl_env_enabled();
     const size_t kv_elems_per_page = static_cast<size_t>(n_qsa) * D.page * D.kv_heads * D.hd;
     const size_t kv_only_page_bytes = static_cast<size_t>(kv_k_span_bytes(P.kv_mode, kv_elems_per_page) +
@@ -2757,13 +2915,31 @@ struct Engine::Impl {
     int64_t ram_pages = 0;
     bool upfront_single = false;
     const KvRamPolicy kv_ram_pol = resolve_effective_kv_ram_policy(cfg.kv_ram_policy);
-    const bool kv_ram_env_on = (kv_ram_pol != KvRamPolicy::ForceOff);
-    const bool kv_ram_force_on = (kv_ram_pol == KvRamPolicy::ForceOn);
-    int64_t env_ram_pages = 0;
-    if (kv_ram_env_on) {
-      if (const char* erp = std::getenv("VX_KV_RAM_PAGES"); erp && *erp) env_ram_pages = std::max<int64_t>(0, std::atoll(erp));
+    bool kv_ram_env_on = (kv_ram_pol != KvRamPolicy::ForceOff);
+    bool kv_ram_force_on = (kv_ram_pol == KvRamPolicy::ForceOn);
+    double eff_kv_ram_gb = cfg.kv_ram_gb;
+    if (eff_kv_ram_gb < 0.0 && kv_ram_env_on) {
+      if (const char* ekg = std::getenv("VX_KV_RAM_GB"); ekg && *ekg) {
+        if (auto parsed = tier::parse_optional_gb_or_auto(ekg, "VX_KV_RAM_GB")) eff_kv_ram_gb = *parsed;
+      }
+    }
+    if (eff_kv_ram_gb == 0.0) {
+      kv_ram_env_on = false;
+      kv_ram_force_on = false;
+    } else if (eff_kv_ram_gb > 0.0 && kv_ram_env_on) {
+      kv_ram_force_on = true;
+    }
+    int64_t env_ram_pages = (kv_ram_env_on && cfg.kv_ram_pages > 0) ? static_cast<int64_t>(cfg.kv_ram_pages) : 0;
+    const bool planned_ram_pages = (env_ram_pages > 0);
+    if (kv_ram_env_on && !planned_ram_pages) {
+      if (const char* erp = std::getenv("VX_KV_RAM_PAGES"); erp && *erp) {
+        const int64_t v = std::max<int64_t>(0, std::atoll(erp));
+        if (v > 0) env_ram_pages = v;
+      }
     }
     int64_t vram_cap_required_total = 0;
+    bool explicit_vram_pool_cap = false;
+    int64_t overflow_required_ram = 0;
     if (paged_on) {
       int env_pool_pages = cfg.kv_pool_pages;
       if (env_pool_pages <= 0) {
@@ -2774,6 +2950,7 @@ struct Engine::Impl {
         if (const char* eb = std::getenv("VX_KV_BUDGET_MB"); eb && *eb && std::atof(eb) > 0.0)
           env_budget_b = static_cast<uint64_t>(std::atof(eb) * 1048576.0);
       }
+      explicit_vram_pool_cap = (env_pool_pages > 0 || env_budget_b > 0);
       if (env_pool_pages > 0) {
         usable_pages = std::max<int64_t>(R, env_pool_pages);
         total_pages = usable_pages + 1;
@@ -2832,6 +3009,12 @@ struct Engine::Impl {
       // when serve/backend pinned long-ctx overflow (cfg.kv_ram_overflow), or when auto-sizing capped VRAM < D.max_pages.
       // Never override an explicit caller cap (cfg.kv_pool_pages / VX_KV_POOL_PAGES / VX_KV_BUDGET_MB) unless opted in.
       const bool auto_ram_allowed = (env_pool_pages <= 0 && env_budget_b == 0) || cfg.kv_ram_overflow || kv_ram_force_on;
+      if (cfg.kv_ram_overflow && !planned_ram_pages && explicit_vram_pool_cap && usable_pages < D.max_pages) {
+        const int64_t target_tot =
+            (R == 1) ? D.max_pages
+                     : std::min<int64_t>(full_static, D.max_pages + static_cast<int64_t>(R - 1) * 64);
+        overflow_required_ram = std::max<int64_t>(0, target_tot - usable_pages);
+      }
       if (kv_ram_env_on && kv_only_page_bytes > 0) {
         int64_t want_ram = 0;
         if (env_ram_pages > 0) {
@@ -2856,11 +3039,29 @@ struct Engine::Impl {
           }
           if (can_map) {
             const uint64_t host_avail = platform::ram_probe().avail;
-            const uint64_t reserve = std::max<uint64_t>(3ULL << 30, host_avail / 4ULL);
-            const uint64_t kv_host_budget =
-                (host_avail > reserve) ? static_cast<uint64_t>(0.35 * static_cast<double>(host_avail - reserve)) : 0ULL;
+            const int ep_div = std::max(1, cfg.ep_world);
+            uint64_t kv_host_budget = 0;
+            if (eff_kv_ram_gb > 0.0) {
+              const uint64_t req_per_rank =
+                  static_cast<uint64_t>((eff_kv_ram_gb * 1e9) / static_cast<double>(ep_div));
+              const uint64_t os_floor = 1ULL << 30;
+              const uint64_t max_safe = host_avail > os_floor ? (host_avail - os_floor) : 0ULL;
+              kv_host_budget = std::min(req_per_rank, max_safe);
+            } else if (planned_ram_pages) {
+              // Lockstep TP+EP split already verified total host RAM across all ranks in split_plan.
+              const uint64_t need_b = static_cast<uint64_t>(want_ram) * kv_only_page_bytes;
+              const uint64_t os_floor = 512ULL << 20;
+              kv_host_budget = (host_avail > os_floor && host_avail - os_floor >= need_b) ? need_b
+                                                                                          : (host_avail > os_floor ? host_avail - os_floor : 0ULL);
+            } else {
+              const uint64_t reserve = std::max<uint64_t>(3ULL << 30, host_avail / 4ULL);
+              const uint64_t total_auto =
+                  (host_avail > reserve) ? static_cast<uint64_t>(0.35 * static_cast<double>(host_avail - reserve)) : 0ULL;
+              kv_host_budget = total_auto / static_cast<uint64_t>(ep_div);
+            }
             int64_t max_by_ram = (kv_host_budget > 0) ? static_cast<int64_t>(kv_host_budget / kv_only_page_bytes) : 0;
-            if (env_ram_pages > 0 && max_by_ram == 0 && host_avail > static_cast<uint64_t>(want_ram) * kv_only_page_bytes) {
+            if (env_ram_pages > 0 && !planned_ram_pages && eff_kv_ram_gb < 0.0 && max_by_ram == 0 &&
+                host_avail > static_cast<uint64_t>(want_ram) * kv_only_page_bytes) {
               max_by_ram = want_ram;
             }
             int64_t max_by_pooled = want_ram;
@@ -2869,7 +3070,16 @@ struct Engine::Impl {
                   0, static_cast<int64_t>((0.12 * static_cast<double>(cfg.card.vram)) / static_cast<double>(pooled_page_bytes)));
             }
             ram_pages = std::min<int64_t>({want_ram, max_by_ram, max_by_pooled});
+            if (planned_ram_pages && ram_pages < want_ram) {
+              fail("gpu: [KV-RAM] planned {} pinned host KV-RAM pages ({:.1f} MB/rank) exceeds available host RAM "
+                   "budget ({:.1f} MB, {} pages); lower --slots/--ctx or raise --kv-ram-gb",
+                   want_ram, static_cast<double>(want_ram) * static_cast<double>(kv_only_page_bytes) / 1048576.0,
+                   static_cast<double>(kv_host_budget) / 1048576.0, ram_pages);
+            }
             if (ram_pages > 0 && total_pages <= usable_pages) total_pages = usable_pages + 1;
+          } else if (planned_ram_pages) {
+            fail("gpu: [KV-RAM] device {} does not support mapped host memory required by planned {} KV-RAM pages",
+                 cfg.device, want_ram);
           }
         }
       }
@@ -2930,9 +3140,25 @@ struct Engine::Impl {
         ram_alloc_bytes = rkb + rvb + rksb + rvsb + rqjlb;
       } else {
         free_ram_partial();
+        if (planned_ram_pages) {
+          fail("gpu: [KV-RAM] cudaHostAlloc failed for planned {} pinned mapped KV-RAM pages ({:.1f} MB/rank); "
+               "refusing to start with truncated context capacity",
+               ram_pages, static_cast<double>(rkb + rvb + rksb + rvsb + rqjlb) / 1048576.0);
+        }
         std::fprintf(stderr, "gpu: [KV-RAM] pinned mapped host allocation for %lld RAM pages failed; continuing VRAM-only\n",
                      static_cast<long long>(ram_pages));
       }
+    }
+    if (kv_ram_overflow_shortfall(cfg.kv_ram_overflow, planned_ram_pages, explicit_vram_pool_cap,
+                                  overflow_required_ram, P.n_ram_pages)) {
+      fail("gpu: [KV-RAM] pinned --ctx {} requires {} overflow KV-RAM pages ({:.1f} MB) beyond {} VRAM KV pages, "
+           "but only {} RAM pages ({:.1f} MB) were allocated (max {} tokens < {}); "
+           "raise --kv-ram-gb, lower --ctx/--slots, or use --kv i8/q4",
+           cfg.max_context, overflow_required_ram,
+           static_cast<double>(overflow_required_ram) * static_cast<double>(kv_only_page_bytes) / 1048576.0,
+           usable_pages, P.n_ram_pages,
+           static_cast<double>(P.n_ram_pages) * static_cast<double>(kv_only_page_bytes) / 1048576.0,
+           (usable_pages + P.n_ram_pages) * D.page, cfg.max_context);
     }
     if (vram_cap_required_total > 0) {
       const AutoRamKvRebalance reb = rebalance_ram_kv_pool(
@@ -6843,11 +7069,11 @@ struct Engine::Impl {
       // A destructor cannot report recoverable failure or free memory whose
       // users may still be running: retain allocations rather than crashing the process.
       std::fprintf(stderr, "gpu: close completion not proven during destruction (%s); retaining allocations\n", e.what());
-      (void)ple_reader.release();
+      if (ple_reader) (void)new (std::nothrow) std::shared_ptr<tier::PleTier>(std::move(ple_reader));
       return;
     } catch (...) {
       std::fprintf(stderr, "gpu: close completion not proven during destruction (unknown error); retaining allocations\n");
-      (void)ple_reader.release();
+      if (ple_reader) (void)new (std::nothrow) std::shared_ptr<tier::PleTier>(std::move(ple_reader));
       return;
     }
     const bool dev_ok = (cudaSetDevice(cfg.device) == cudaSuccess);

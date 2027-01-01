@@ -35,6 +35,7 @@
 
 namespace vx::spec { struct StageAttachment; }
 namespace vx::offload { class DisjointPeerCache; }
+namespace vx::tier { class PleTier; }
 
 namespace vx::gpu {
 
@@ -77,7 +78,13 @@ struct Config {
   std::optional<bool> ple_lock;  // opt-in mlock() of mapped PLE table pages in RAM (--ple-lock overrides VX_PLE_LOCK)
   bool ple_cache_explicit = false;
   double ple_cache_gb = 0.5;
-  int ple_io_threads = 16;  // legacy option name; PleTier uses this as SSD queue depth (minimum 16)
+  double ple_ram_gb = -1.0;      // < 0 = auto, >= 0 = explicit total PLE RAM budget in GB (pinned heads + CLOCK cache)
+  bool ple_ram_explicit = false;
+  std::string ple_pin_heads = "auto";  // auto | trigram | bigram | none | comma-separated head indices
+  bool ple_pin_heads_explicit = false;
+  int ple_io_threads = 32;  // legacy option name; PleTier uses this as SSD queue depth (default 32, minimum 16)
+  bool ple_qd_explicit = false;
+  std::shared_ptr<tier::PleTier> shared_ple_reader;  // optional shared PleTier across TP+EP ranks (1x RAM + 1x SSD IOPS)
   bool allow_hdd = false;   // CLI --allow-hdd override for rotational disk guard on live direct PLE / S5 tier I/O
   bool drop_file_cache = false;  // after load also drop the model files' page cache (affects every process: run alone)
   std::vector<std::string> lora_specs;  // v0.5.0 M6-B: --lora <path.gguf>[:scale] runtime LoRA adapters
@@ -104,6 +111,9 @@ struct Config {
   bool card_integrated = false;
   // Dynamic Paged KV pool overrides (VX_PAGED_KV=1 default): <= 0 / 0 = auto dynamic sizing.
   int kv_pool_pages = 0;
+  int kv_ram_pages = 0;          // explicit per-rank KvTier::Ram page count (e.g. lockstep TP+EP split; 0 = auto)
+  double kv_ram_gb = -1.0;       // < 0 = auto, 0 = off, > 0 = explicit total host RAM budget in GB for KvTier::Ram
+  uint64_t kv_ram_peer_reserve_bytes = 0;  // peer ranks' upcoming KvTier::Ram bytes deducted before rank 0 auto-sizes PLE
   uint64_t kv_budget_bytes = 0;
   bool kv_ram_overflow = false;  // allow automatic active KvTier::Ram overflow even when kv_pool_pages caps VRAM pages
   KvRamPolicy kv_ram_policy = KvRamPolicy::Unset;  // --kv-ram / VX_KV_RAM policy (ForceOff/Auto/ForceOn override VX_KV_RAM)
@@ -464,6 +474,8 @@ class Engine {
 
   std::string load_report() const;
   std::string io_report() const;                // host I/O since load: PLE rows (cache hits, direct reads, time)
+  std::shared_ptr<tier::PleTier> shared_ple_reader() const;  // active PleTier (shared across TP+EP ranks)
+  void set_shared_ple_reader(std::shared_ptr<tier::PleTier> reader);  // attach before finalize_load() on prepared pipelines
   std::vector<std::string> active_lossy_levers() const;  // actual runtime-active lossy levers on this engine instance
   std::vector<LayerTime> layer_times() const;   // mean over the timed steps so far
   std::vector<Counters> counters() const;       // misses per layer since load / reset_counters

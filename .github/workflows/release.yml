@@ -1,4 +1,4 @@
-# Auto-generated from CUDAXceed v1.2.2 SSOT via scripts/export_fork.py (voltaxceed)
+# Auto-generated from CUDAXceed v1.2.3 SSOT via scripts/export_fork.py (voltaxceed)
 name: Release (VoltaXceed)
 
 on:

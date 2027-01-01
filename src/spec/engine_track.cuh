@@ -298,10 +298,18 @@ using namespace vx::kern;
   void ple_prefetch_all(const int64_t* ids, int n) {
     if (n <= 0) return;
     if (vx_s7_opt_on() && controller_stages.size() > 1) {
+      std::vector<tier::PleTier*> seen_readers;
       for (auto* stage : controller_stages) {
         if (!stage || !stage->E || stage->E->ple_layer < 0 || stage->E->d_ple_tab != nullptr) continue;
-        if (stage->E->ple_reader) stage->E->ple_reader->prefetch(ids, n);
-        else if (stage->E->ple_tab) prefetch_host_ple_rows(stage->E, ids, n);
+        if (stage->E->ple_reader) {
+          tier::PleTier* pr = stage->E->ple_reader.get();
+          if (std::find(seen_readers.begin(), seen_readers.end(), pr) == seen_readers.end()) {
+            seen_readers.push_back(pr);
+            pr->prefetch(ids, n);
+          }
+        } else if (stage->E->ple_tab) {
+          prefetch_host_ple_rows(stage->E, ids, n);
+        }
       }
       return;
     }

@@ -60,7 +60,8 @@ State* state_of(Engine::Impl& e) {
 }
 
 template <class R>
-constexpr bool kPleTier = std::is_same_v<R, std::unique_ptr<tier::PleTier>>;
+constexpr bool kPleTier =
+    std::is_same_v<R, std::unique_ptr<tier::PleTier>> || std::is_same_v<R, std::shared_ptr<tier::PleTier>>;
 
 void on_load(Engine::Impl& e) {
   auto owned = std::make_unique<State>();
@@ -145,6 +146,7 @@ void end_window(Engine::Impl& e, const WindowIn& w, StepOut& out) {
   if (state && state->qsa_host && w.kind == WindowKind::Decode) qsa_records(e, w);
   if constexpr (kPleTier<decltype(e.ple_reader)>) {
     if (!state || !state->ple_ahead || !e.ple_reader || e.ple_layer < 0 || out.next.size() != w.rows.size()) return;
+    if (e.cfg.ep_rank > 0 && e.cfg.shared_ple_reader != nullptr) return;  // rank 0 already prefetches into shared PleTier
     // the last committed row of each request names its next token (greedy: out.next; a sampled one comes from S2's
     // verify record and is read ahead there)
     const bool accepted_path_commit = (w.kind == WindowKind::Tree && e.cfg.spec_stage != nullptr);

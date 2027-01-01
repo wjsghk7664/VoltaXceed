@@ -178,12 +178,13 @@ std::vector<int> parse_devices(const Opt& o) {
   return out.empty() ? std::vector<int>{0} : out;
 }
 
-Hy4EngineConfig parse_hy4_config(const Opt& o, std::string* resolved_mode_label = nullptr) {
+Hy4EngineConfig parse_hy4_config(const Opt& o, std::string* resolved_mode_label = nullptr,
+                                int default_chunk = 0) {
   Hy4EngineConfig cfg;
   cfg.devices = parse_devices(o);
   cfg.max_context = opt_int(o, "ctx", opt_int(o, "context", opt_int(o, "max-context", 8192)));
   cfg.max_slots = opt_int(o, "slots", opt_int(o, "max-slots", opt_int(o, "max-requests", 2)));
-  cfg.prefill_chunk = opt_int(o, "prefill-chunk", opt_int(o, "chunk", 0));  // 0 = auto-size up to 4096 from free VRAM!
+  cfg.prefill_chunk = prefill_chunk_option(o, default_chunk);
   cfg.cpu_moe_threads = opt_int(o, "cpu-threads", 0);
   cfg.vram_margin_gb = opt_dbl(o, "vram-margin-gb", 0.6);
   cfg.expert_vram_gb = opt_dbl(o, "expert-vram-gb", -1.0);
@@ -875,10 +876,7 @@ int run_cli_run(const gguf::ModelFiles& mf,
 int run_cli_prefill(const gguf::ModelFiles& mf,
                     const model::ModelBinding& mb,
                     const std::map<std::string, std::string>& opt) {
-  Hy4EngineConfig cfg = parse_hy4_config(opt);
-  if (!opt_has(opt, "prefill-chunk")) {
-    cfg.prefill_chunk = 1024;
-  }
+  Hy4EngineConfig cfg = parse_hy4_config(opt, nullptr, 1024);
   const int pf_len = opt_int(opt, "len", opt_int(opt, "prompt-len", opt_int(opt, "tokens", 4096)));
   const int reps = std::max(1, opt_int(opt, "reps", 3));
   cfg.max_context = std::max(cfg.max_context, pf_len + 64);

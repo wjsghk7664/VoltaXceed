@@ -543,12 +543,14 @@ ModelBinding bind_qwen4exp(const gguf::ModelFiles& mf) {
   mb.kinds.resize(hp.n_layer, LayerKind::GDN);
   mb.ffn_kinds.assign(static_cast<size_t>(hp.n_layer), FfnKind::MoE);
   const std::set<int> ple(hp.ple_layers.begin(), hp.ple_layers.end());
+  const bool has_nonzero_cr = std::any_of(hp.compress_ratios.begin(), hp.compress_ratios.end(),
+                                          [](int r) { return r != 0; });
   for (int l = 0; l < hp.n_layer; ++l) {
     const bool qsa = roles[l].count("attn_q") > 0;
     const bool gdn = roles[l].count("attn_qkv") > 0 || roles[l].count("attn_qkv_gate") > 0;
     if (qsa == gdn) mb.notes.push_back(std::format("layer {}: cannot tell GDN from QSA from its tensors", l));
     mb.kinds[l] = qsa ? LayerKind::QSA : LayerKind::GDN;
-    if (l < static_cast<int>(hp.compress_ratios.size())) {
+    if (has_nonzero_cr && l < static_cast<int>(hp.compress_ratios.size())) {
       const bool meta_qsa = hp.compress_ratios[l] != 0;
       if (meta_qsa != qsa) mb.notes.push_back(std::format("layer {}: metadata says {}, tensors say {}", l, meta_qsa ? "QSA" : "GDN", qsa ? "QSA" : "GDN"));
     }

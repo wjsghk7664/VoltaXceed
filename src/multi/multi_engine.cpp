@@ -38,6 +38,7 @@
 #include "platform/ram_probe.h"
 #include "probe/probe.h"
 #include "spec/stage_attachment.h"
+#include "tier/ple_budget.h"
 
 #define VX_S7CK(x)                                                                                                      \
   do {                                                                                                                  \
@@ -420,6 +421,9 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
     if (is_tp_rank_k) {
       exp_b = (exp_b + gw_k - 1) / gw_k;
       state_b = (state_b + gw_k - 1) / gw_k;
+      if (cfg_.stages[k].kv_ram_bytes > 0) {
+        state_b = state_b > cfg_.stages[k].kv_ram_bytes ? (state_b - cfg_.stages[k].kv_ram_bytes) : 0;
+      }
     }
     const uint64_t mtp_b = cfg_.stages[k].spec_stage
                                ? cfg_.stages[k].spec_stage->ledger.total_device_bytes
@@ -461,7 +465,23 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
       fail("s7: invalid s3:ram_margin_gb={} (finite value in [0, 1e6] GB required)", sv);
   }
   const double margin_s7_gb = raw_margin_s7_gb;
-  const uint64_t fixed_host_b = mb.bytes.token_embd + 1500000000ULL;
+  uint64_t explicit_ple_ram_b = 0;
+  if (mb.bytes.ple_table > 0) {
+    double ple_gb = cfg_.base.ple_ram_gb;
+    bool ple_exp = cfg_.base.ple_ram_explicit;
+    if (!ple_exp) {
+      if (const char* env_pr = std::getenv("VX_PLE_RAM_GB"); env_pr && *env_pr) {
+        if (auto parsed = tier::parse_optional_gb_or_auto(env_pr, "VX_PLE_RAM_GB")) {
+          ple_gb = *parsed;
+          ple_exp = true;
+        }
+      }
+    }
+    if (ple_exp && ple_gb > 0.0) {
+      explicit_ple_ram_b = std::min<uint64_t>(mb.bytes.ple_table, static_cast<uint64_t>(ple_gb * 1e9));
+    }
+  }
+  const uint64_t fixed_host_b = mb.bytes.token_embd + 1500000000ULL + explicit_ple_ram_b;
   const uint64_t usable_host_b =
       avail_s7_gb > margin_s7_gb ? static_cast<uint64_t>((avail_s7_gb - margin_s7_gb) * 1e9) : 0;
   if (n > 1 && cfg_.base.expert_ram_gb < 0 && !s3o.count("ram_gb")) {
@@ -484,6 +504,28 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
   }
   std::map<int, int> dev_stage_counts;
   for (const auto& st : cfg_.stages) ++dev_stage_counts[st.device];
+  int total_qsa_layers = 0;
+  for (const auto knd : mb.kinds) {
+    if (knd == model::LayerKind::QSA) ++total_qsa_layers;
+  }
+  std::vector<int> group_qsa_layers(groups_.size(), 0);
+  for (size_t gi = 0; gi < groups_.size(); ++gi) {
+    const StageGroup& grp = groups_[gi];
+    int gq = 0;
+    for (int l = grp.layer_begin; l < grp.layer_end && l < static_cast<int>(mb.kinds.size()); ++l) {
+      if (mb.kinds[static_cast<size_t>(l)] == model::LayerKind::QSA) ++gq;
+    }
+    group_qsa_layers[gi] = gq;
+  }
+  double total_kv_ram_gb = cfg_.base.kv_ram_gb;
+  if (total_kv_ram_gb < 0.0 && cfg_.base.kv_ram_policy != KvRamPolicy::ForceOff) {
+    if (const char* ekg = std::getenv("VX_KV_RAM_GB"); ekg && *ekg) {
+      if (auto parsed = tier::parse_optional_gb_or_auto(ekg, "VX_KV_RAM_GB")) total_kv_ram_gb = *parsed;
+    }
+  }
+  // S3 owns the effective policy/grade decision. Every multi-stage PP/mixed load prepares actual records first;
+  // pure TP+EP (single or chained groups with no S3 stages) loads each rank's disjoint [ep_lo, ep_hi) slice directly.
+  const bool prepare_pipeline = (n > 1 && !all_tp_ep);
   std::vector<gpu::Config> stage_configs;
   stage_configs.reserve(cfg_.stages.size());
   for (int k = 0; k < n; ++k) {
@@ -497,9 +539,30 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
     sc.shared_device = sc.shared_device || (dev_stage_counts[s.device] >= 2);
     sc.layer_begin = s.layer_begin;
     sc.layer_end = s.layer_end;
+    if (groups_.size() > 1 && total_kv_ram_gb > 0.0 && total_qsa_layers > 0) {
+      // Partition explicit process-wide --kv-ram-gb across PP/Hybrid groups by QSA layer share;
+      // Engine::alloc_state() then divides each group's share by its ep_world so total <= --kv-ram-gb.
+      sc.kv_ram_gb = total_kv_ram_gb *
+                     (static_cast<double>(group_qsa_layers[gi]) / static_cast<double>(total_qsa_layers));
+    }
     if (is_tp_rank) {
       sc.ep_rank = static_cast<int>(static_cast<size_t>(k) - grp.stage_begin);
       sc.ep_world = static_cast<int>(grp.world());
+      if (s.kv_vram_pages > 0) sc.kv_pool_pages = s.kv_vram_pages;
+      if (s.kv_ram_pages > 0) {
+        sc.kv_ram_pages = s.kv_ram_pages;
+        sc.kv_ram_overflow = true;
+      }
+      if (!prepare_pipeline && static_cast<size_t>(k) == grp.stage_begin) {
+        // Direct-load TP+EP constructs ranks sequentially; reserve KV RAM only for ranks pk > k
+        // that have not yet run alloc_state() when rank k resolves PLE residency.
+        // In prepare_pipeline (Hybrid), all stages finish alloc_state() before finalize_load() resolves PLE.
+        uint64_t peer_kv_ram_b = 0;
+        for (size_t pk = static_cast<size_t>(k) + 1; pk < cfg_.stages.size(); ++pk) {
+          peer_kv_ram_b += cfg_.stages[pk].kv_ram_bytes;
+        }
+        sc.kv_ram_peer_reserve_bytes = peer_kv_ram_b;
+      }
       if (std::find(sc.tracks_off.begin(), sc.tracks_off.end(), "s3") == sc.tracks_off.end())
         sc.tracks_off.push_back("s3");
     } else if (hybrid_mode) {
@@ -664,9 +727,6 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
     }
     stage_configs.push_back(std::move(sc));
   }
-  // S3 owns the effective policy/grade decision. Every multi-stage PP/mixed load prepares actual records first;
-  // pure TP+EP (single or chained groups with no S3 stages) loads each rank's disjoint [ep_lo, ep_hi) slice directly.
-  const bool prepare_pipeline = (n > 1 && !all_tp_ep);
   bool requires_parent = false, has_identity = false;
   std::vector<offload::loss::StagePlanRecord> stage_plans;
   if (prepare_pipeline) stage_plans.reserve(cfg_.stages.size());
@@ -677,7 +737,14 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
       sleep_s(cfg_.load_gap_s);
     }
     const StageSpec& s = cfg_.stages[k];
-    const gpu::Config& sc = stage_configs[static_cast<size_t>(k)];
+    gpu::Config& sc = stage_configs[static_cast<size_t>(k)];
+    const StageGroup& grp_k = groups_[group_of_stage[static_cast<size_t>(k)]];
+    if (!prepare_pipeline && grp_k.is_tp_ep() && static_cast<size_t>(k) > grp_k.stage_begin &&
+        grp_k.stage_begin < st_.size() && st_[grp_k.stage_begin]) {
+      if (auto shared_ple = st_[grp_k.stage_begin]->shared_ple_reader()) {
+        sc.shared_ple_reader = std::move(shared_ple);
+      }
+    }
     const double ts = now_s();
     st_.push_back(prepare_pipeline ? gpu::Engine::prepare(mf, mb, sc) : std::make_unique<gpu::Engine>(mf, mb, sc));
     if (prepare_pipeline) {
@@ -751,6 +818,13 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
         sleep_s(cfg_.load_gap_s);
       }
       const double ts = now_s();
+      const StageGroup& grp_k = groups_[group_of_stage[static_cast<size_t>(k)]];
+      if (grp_k.is_tp_ep() && static_cast<size_t>(k) > grp_k.stage_begin &&
+          grp_k.stage_begin < st_.size() && st_[grp_k.stage_begin]) {
+        if (auto shared_ple = st_[grp_k.stage_begin]->shared_ple_reader()) {
+          st_[static_cast<size_t>(k)]->set_shared_ple_reader(std::move(shared_ple));
+        }
+      }
       if (parent) st_[static_cast<size_t>(k)]->finalize_load(*parent);
       else st_[static_cast<size_t>(k)]->finalize_load();
       std::printf("s7: stage %d sealed/loaded in %.1f s\n", k, now_s() - ts);

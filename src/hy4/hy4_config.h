@@ -9,13 +9,24 @@
 //   Volta (sm_70), Turing (sm_75), Ampere (sm_80/86), Ada (sm_89), Blackwell (sm_120a).
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
+#include <map>
 #include <string>
 #include <vector>
 
 #include "core/kv_mode.h"
 
 namespace vx::hy4 {
+
+// The standalone benchmark historically defaults to 1024. Serving uses auto (0).
+inline int prefill_chunk_option(const std::map<std::string, std::string>& opts, int fallback) {
+  for (const char* key : {"prefill-chunk", "chunk"}) {
+    const auto it = opts.find(key);
+    if (it != opts.end() && !it->second.empty()) return std::atoi(it->second.c_str());
+  }
+  return fallback;
+}
 
 struct Hy4Constants {
   static constexpr int kNumLayers = 42;

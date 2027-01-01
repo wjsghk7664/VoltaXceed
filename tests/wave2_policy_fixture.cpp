@@ -720,6 +720,32 @@ int main() {
               !hc3::parse_volta_vtq_hc3_env("0") && !hc3::parse_volta_vtq_hc3_env("10") &&
               hc3::parse_volta_vtq_hc3_env("1"),
           "VX_VOLTA_VTQ_HC3 strict '1' parser contract");
+    const auto automatic = hc3::resolve_volta_vtq_policy(nullptr, nullptr, "");
+    const auto disabled = hc3::resolve_volta_vtq_policy("0", "1", "2");
+    const auto canonical = hc3::resolve_volta_vtq_policy("on", "0", "1");
+    const auto def = hc3::resolve_volta_vtq_policy("1", nullptr, nullptr);
+    check(automatic.canonical && !automatic.qp && automatic.direct_gu == 2 && automatic.direct_dn == 2,
+          "VTQ unset policy and Direct defaults");
+    check(hc3::vtq_prefix_tag(disabled, true) == 0 && !disabled.qp, "Explicit disable");
+    check(!canonical.qp && hc3::vtq_prefix_tag(canonical, true) == hc3::vtq_prefix_tag(automatic, false),
+          "Canonical-only prefixes ignore unused Direct modes");
+    check(hc3::vtq_prefix_tag(def, false) == hc3::vtq_prefix_tag(automatic, false),
+          "Blocked QP ignores Direct modes");
+    check(hc3::parse_vtq_direct_mode("3") == 0 && hc3::parse_vtq_direct_mode("bad") == 0,
+          "Invalid Direct modes fall back to the legacy kernels");
+    uint64_t tags[9]{};
+    int count = 0;
+    for (const char* gu : {"0", "1", "2"}) {
+      for (const char* dn : {"0", "1", "2"}) {
+        const auto p = hc3::resolve_volta_vtq_policy("1", gu, dn);
+        const auto tag = hc3::vtq_prefix_tag(p, true);
+        check(tag && tag != 0x5654514843330001ULL && tag != hc3::vtq_prefix_tag(automatic, false),
+              "Each QP prefix excludes old unversioned and canonical-only entries");
+        for (int j = 0; j < count; ++j) check(tag != tags[j], "Distinct GU and DN pairs");
+        tags[count++] = tag;
+      }
+    }
+    check(tags[8] == hc3::vtq_prefix_tag(def, true), "Implicit and explicit Direct defaults agree");
     CardKey sm70{};
     sm70.cc_major = 7;
     sm70.cc_minor = 0;

@@ -3910,6 +3910,31 @@ int main(int argc, char** argv) {
           }
           check(threw_bad_ratio, "PASS 35.2: bind_qwen4exp must reject mixed non-zero body compress_ratios");
         }
+        // VoltaXceed#73: all-zero compress_ratios must stay silent (tensors are authoritative), while non-zero mismatches still warn.
+        {
+          ScopedTempFile tmp_q4_zero_cr("qwen4_zero_cr");
+          auto z_kvs = kvs;
+          for (auto& kv : z_kvs) {
+            if (kv.key == "qwen4exp.attention.compress_ratios") kv.ints = {0, 0, 0};
+          }
+          build_fixture(tmp_q4_zero_cr.path, true, false, z_kvs);
+          const auto mf_z = vx::gguf::ModelFiles::open(tmp_q4_zero_cr.path);
+          const auto mb_z = vx::model::bind_qwen4exp(mf_z);
+          check(mb_z.kinds.size() == 2 && mb_z.kinds[0] == vx::model::LayerKind::GDN &&
+                    mb_z.kinds[1] == vx::model::LayerKind::QSA && mb_z.notes.empty(),
+                "PASS 35.2 (#73): all-zero compress_ratios must silence false-positive GDN/QSA metadata notes");
+
+          ScopedTempFile tmp_q4_mis_cr("qwen4_mis_cr");
+          auto m_kvs = kvs;
+          for (auto& kv : m_kvs) {
+            if (kv.key == "qwen4exp.attention.compress_ratios") kv.ints = {4, 0, 0};
+          }
+          build_fixture(tmp_q4_mis_cr.path, true, false, m_kvs);
+          const auto mf_m = vx::gguf::ModelFiles::open(tmp_q4_mis_cr.path);
+          const auto mb_m = vx::model::bind_qwen4exp(mf_m);
+          check(mb_m.notes.size() == 2,
+                "PASS 35.2 (#73): non-zero compress_ratios mismatch must still emit layer kind notes");
+        }
 
         const auto mf = vx::gguf::ModelFiles::open(tmp_q4.path);
         const auto mb = vx::model::bind_qwen4exp(mf);

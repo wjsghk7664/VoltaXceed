@@ -286,6 +286,15 @@ int main() {
   try {
     test_execution_tiers();
     test_engram_hash_and_dequant();
+    using vx::hy4::prefill_chunk_option;
+    expect(prefill_chunk_option({}, 1024) == 1024, "prefill default");
+    expect(prefill_chunk_option({}, 0) == 0, "serve auto");
+    expect(prefill_chunk_option({{"chunk", "32"}}, 1024) == 32, "honor --chunk in prefill");
+    expect(prefill_chunk_option({{"chunk", "32"}, {"prefill-chunk", "64"}}, 1024) == 64,
+           "prefill-chunk has precedence");
+    expect(prefill_chunk_option({{"chunk", "0"}}, 1024) == 0, "chunk requests auto");
+    expect(prefill_chunk_option({{"prefill-chunk", "0"}, {"chunk", "32"}}, 1024) == 0,
+           "explicit auto takes precedence over chunk");
     test_hy4_tokenizer_and_think_tracker();
     test_cpu_moe_clamped_swiglu();
   } catch (const std::exception& e) {

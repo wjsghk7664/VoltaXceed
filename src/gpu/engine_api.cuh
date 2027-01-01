@@ -81,6 +81,8 @@ int Engine::device() const { return impl_->cfg.device; }
 Engine::Impl& Engine::impl() { return *impl_; }
 std::string Engine::load_report() const { return impl_->report(); }
 std::string Engine::io_report() const { return impl_->io_report(); }
+std::shared_ptr<tier::PleTier> Engine::shared_ple_reader() const { return impl_->ple_reader; }
+void Engine::set_shared_ple_reader(std::shared_ptr<tier::PleTier> reader) { impl_->cfg.shared_ple_reader = std::move(reader); }
 std::vector<std::string> Engine::active_lossy_levers() const { return impl_->active_lossy; }
 std::vector<LayerTime> Engine::layer_times() const {
   std::vector<LayerTime> v = impl_->t_sum;

@@ -1227,6 +1227,10 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
       usable_gb = std::max(usable_gb, std::min(0.62 * static_cast<double>(mi.total) / 1e9, commit_room_gb));
     }
 #endif
+    const uint64_t ple_res_b = e.explicit_ple_ram_reserve_bytes();
+    if (ple_res_b > 0) {
+      usable_gb = std::max(0.0, usable_gb - static_cast<double>(ple_res_b) / 1e9);
+    }
     const uint64_t usable_b = usable_gb > 0 ? static_cast<uint64_t>(usable_gb * 1e9) : 0;
     const bool fits_vram_and_ram = tier_opt != "1" && (vram_cap >= total || usable_b >= total - vram_cap);
     const std::string from = rp.cg_limit ? std::format("cgroup {} limit {:.2f} GB, in use {:.2f} GB of which page cache {:.2f} GB; "

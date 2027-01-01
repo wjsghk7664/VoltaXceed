@@ -709,7 +709,7 @@ def resolve_token(base_url: str, no_hf_token: bool, explicit_token: Optional[str
 def http_open(url: str, token: Optional[str], allow_mirror_token: bool,
               start_byte: Optional[int] = None, retries: int = 6):
     validate_url(url, "request URL")
-    headers = {"User-Agent": "cudaxceed-pull/1.2.2"}
+    headers = {"User-Agent": "cudaxceed-pull/1.2.3"}
     if token and (is_official_hf_origin(url) or allow_mirror_token):
         headers["Authorization"] = f"Bearer {token}"
     if start_byte is not None and start_byte > 0:

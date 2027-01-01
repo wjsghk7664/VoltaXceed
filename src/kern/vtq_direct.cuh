@@ -4,15 +4,14 @@
 // and R = 1..256 multi-request batches (1/2-entry dp4a, 3..8-entry 1-tile HMMA, and 9..16-entry 2-tile HMMA).
 #include <type_traits>
 
+#include "kern/volta_vtq_policy.h"
 #include "kern/vtq_kernels.cuh"
 
 namespace vx::kern::vtq_k {
 
 inline int direct_mode(bool down) {
-  static const int gu = [] { const char* v = std::getenv("VX_VTQ_DIRECT_GU"); return (v && *v) ? std::atoi(v) : 2; }();
-  static const int dn = [] { const char* v = std::getenv("VX_VTQ_DIRECT_DN"); return (v && *v) ? std::atoi(v) : 2; }();
-  const int m = down ? dn : gu;
-  return (m == 1 || m == 2) ? m : 0;
+  const auto& policy = vx::kern::hc3::volta_vtq_policy();
+  return down ? policy.direct_dn : policy.direct_gu;
 }
 
 __device__ __forceinline__ uint32_t direct_lookup(uint32_t book, uint32_t sel, uint32_t i0, uint32_t i1,

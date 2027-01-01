@@ -1744,16 +1744,7 @@ inline bool bw_fp4_hc3_active() {
 }
 inline bool volta_vtq_hc3_active() {
 #if defined(CX_ARCH_PACK_VOLTA)
-  static const int env_v = [] {
-    const char* e = std::getenv("VX_VOLTA_VTQ_HC3");
-    if (!e || !*e) return -1;  // unset/auto -> enabled by default on Volta sm_70 canonical VTQ HC3
-    const std::string_view sv(e);
-    if (sv == "auto" || sv == "AUTO" || sv == "Auto") return -1;
-    if (sv == "0" || sv == "off" || sv == "OFF" || sv == "false" || sv == "FALSE") return 0;
-    if (sv == "1" || sv == "on" || sv == "ON" || sv == "true" || sv == "TRUE") return 1;
-    return std::atoi(e) != 0 ? 1 : 0;
-  }();
-  if (env_v == 0) return false;
+  if (!volta_vtq_policy().canonical) return false;
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
   static std::atomic<int> s_is_v70[64] = {};  // 0 = unknown, 1 = sm_70, -1 = other

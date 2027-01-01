@@ -10,6 +10,7 @@
 #include <cstring>
 
 #include "kern/registry.h"
+#include "kern/volta_vtq_policy.h"
 #include "quant/fitq.h"
 #include "quant/vtq.h"
 
@@ -233,15 +234,8 @@ inline HostFitqAct128 skinny_moe_swiglu_fitq_act128_ref(const float gate[128], c
   return dst;
 }
 
-// Parse VX_VOLTA_VTQ_HC3 ("1" enables opt-in Volta sm_70 INT8-activation HC3 on quadpair VTQ weights; default "0" off).
-inline bool parse_volta_vtq_hc3_env(const char* raw) noexcept {
-  return raw != nullptr && std::strcmp(raw, "1") == 0;
-}
-
-// Process-cached VX_VOLTA_VTQ_HC3 query shared across engine decode, speculative verify, and prefix-cache hashing.
 inline bool volta_vtq_hc3_env_on() noexcept {
-  static const bool on = parse_volta_vtq_hc3_env(std::getenv("VX_VOLTA_VTQ_HC3"));
-  return on;
+  return volta_vtq_policy().qp;
 }
 
 // Check whether card & runtime selection permit opt-in Volta sm_70 INT8-activation VTQ HC3 execution.

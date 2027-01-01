@@ -1,7 +1,7 @@
 # HopperXceed fork profile (NVIDIA Hopper sm_90a: H100 SXM5 / H100 PCIe / H100 NVL / H200 / GH200 · MoE + Dense)
 set(CX_BRAND_NAME "HopperXceed")
 set(CX_BRAND_SLUG "hopperxceed")
-set(CX_FORK_VERSION "1.2.2")
+set(CX_FORK_VERSION "1.2.3")
 set(CX_ARCH_PACKS "hopper;ampere;portable" CACHE STRING "Active architecture packs")
 set(CX_MODEL_SCOPE "all" CACHE STRING "Model scope")
 if(NOT DEFINED CX_CUDA_ARCH AND NOT DEFINED VX_CUDA_ARCH AND NOT DEFINED VX_CUDA_ARCHS AND NOT CX_NATIVE_ARCH AND NOT VX_NATIVE_ARCH)

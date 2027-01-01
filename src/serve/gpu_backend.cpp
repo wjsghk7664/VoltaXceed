@@ -54,6 +54,7 @@
 #include "probe/probe.h"
 #include "serve/backend.h"
 #include "serve/cli.h"
+#include "tier/ple_budget.h"
 #if defined(CX_ENABLE_DS41)
 #include "serve/ds41_backend.h"
 #endif
@@ -347,6 +348,23 @@ class GpuBackend final : public Backend {
         fail("--ple-cache-gb {}: expected in [0, 1000000] or 'auto'", c.ple_cache_gb);
       c.ple_cache_explicit = eff_opts.count("ple-cache-gb") > 0;
     }
+    if (eff_opts.count("ple-ram-gb")) {
+      const std::string pr_raw = get(eff_opts, "ple-ram-gb", "auto");
+      if (pr_raw == "auto" || pr_raw == "AUTO") {
+        c.ple_ram_gb = -1.0;
+        c.ple_ram_explicit = false;
+      } else {
+        c.ple_ram_gb = parse_strict_double(pr_raw, "--ple-ram-gb");
+        if (c.ple_ram_gb < 0.0 || c.ple_ram_gb > 1e6)
+          fail("--ple-ram-gb {}: expected in [0, 1000000] or 'auto'", c.ple_ram_gb);
+        c.ple_ram_explicit = true;
+      }
+    }
+    if (eff_opts.count("ple-pin-heads")) {
+      c.ple_pin_heads = get(eff_opts, "ple-pin-heads", "auto");
+      c.ple_pin_heads_explicit = true;
+      (void)tier::parse_ple_pin_heads(c.ple_pin_heads, -1, "--ple-pin-heads");
+    }
     if (eff_opts.count("ple-map") && get(eff_opts, "ple-map", "0") != "0") {
       c.ple_direct = false;
       c.ple_direct_mode = 0;
@@ -359,7 +377,8 @@ class GpuBackend final : public Backend {
     if (eff_opts.count("ple-lock")) {
       c.ple_lock = get(eff_opts, "ple-lock", "1") != "0";
     }
-    c.ple_io_threads = parse_strict_int(get(eff_opts, "ple-qd", "16"), "--ple-qd");
+    c.ple_qd_explicit = eff_opts.count("ple-qd") > 0;
+    c.ple_io_threads = parse_strict_int(get(eff_opts, "ple-qd", "32"), "--ple-qd");
     if (c.ple_io_threads < 1) fail("--ple-qd {}: expected >= 1", c.ple_io_threads);
     c.allow_hdd = get(eff_opts, "allow-hdd", "0") != "0";
     c.popularity = get(eff_opts, "popularity", "");
@@ -403,6 +422,23 @@ class GpuBackend final : public Backend {
       if (!has_kv_opt && dis_fp16) c.kv_mode = KvMode::F32;
     }
     c.kv_ram_policy = plan::resolve_cli_kv_ram(eff_opts);
+    if (eff_opts.count("kv-ram-gb")) {
+      const std::string kr_raw = get(eff_opts, "kv-ram-gb", "auto");
+      if (kr_raw != "auto" && kr_raw != "AUTO") {
+        c.kv_ram_gb = parse_strict_double(kr_raw, "--kv-ram-gb");
+        if (c.kv_ram_gb < 0.0 || c.kv_ram_gb > 1e6)
+          fail("--kv-ram-gb {}: expected in [0, 1000000] or 'auto'", c.kv_ram_gb);
+        if (c.kv_ram_gb == 0.0) {
+          if (eff_opts.count("kv-ram") && c.kv_ram_policy == KvRamPolicy::ForceOn)
+            fail("conflicting --kv-ram=1 and --kv-ram-gb 0");
+          c.kv_ram_policy = KvRamPolicy::ForceOff;
+        } else {
+          if (eff_opts.count("kv-ram") && c.kv_ram_policy == KvRamPolicy::ForceOff)
+            fail("conflicting --kv-ram=0 and --kv-ram-gb {}", c.kv_ram_gb);
+          c.kv_ram_policy = KvRamPolicy::ForceOn;
+        }
+      }
+    }
     if (c.kv_ram_policy == KvRamPolicy::ForceOn) c.kv_ram_overflow = true;
     const std::string track_off = get(eff_opts, "track-off", "none");
     if (track_off != "none" && !track_off.empty()) c.tracks_off = split(track_off, ',');
@@ -1808,15 +1844,20 @@ class GpuBackend final : public Backend {
           const double gib_dr =
               static_cast<double>(mtp_est_b + std::max(fit_d2_curve.fixed_b, fit_d2_curve.min_total_b)) / 1073741824.0;
           if (pin_ctx && kv_ram_ok && fit.vram_ctx_shortfall && fit.vram_ctx >= 1024) {
-            const int vram_pool_pg = std::max<int>(16, (fit.slots * fit.vram_ctx + 63) / 64);
-            c.kv_pool_pages = (c.kv_pool_pages > 0) ? std::min(c.kv_pool_pages, vram_pool_pg) : vram_pool_pg;
+            if (!planned_tp_ep) {
+              const int vram_pool_pg = std::max<int>(16, (fit.slots * fit.vram_ctx + 63) / 64);
+              c.kv_pool_pages = (c.kv_pool_pages > 0) ? std::min(c.kv_pool_pages, vram_pool_pg) : vram_pool_pg;
+            }
             c.kv_ram_overflow = true;
             std::fprintf(stderr,
                          "[vx serve] note: keeping pinned --ctx %d via active KvTier::Ram overflow "
-                         "(VRAM KV capped to %d pages = %dx%d tokens | usable=%.2f GiB, weights=%.2f GiB, "
+                         "(%s | usable=%.2f GiB, weights=%.2f GiB, "
                          "KV cache=%.2f GiB, workspace=%.2f GiB, drafter=%.2f GiB). "
-                         "Tip: try --kv i8 or --kv q4, smaller --ctx (or --ctx auto), or lower --slots.\n",
-                         c.max_context, c.kv_pool_pages, fit.slots, fit.vram_ctx,
+                         "Tip: try --kv-ram-gb <GB>, --kv i8 or --kv q4, smaller --ctx (or --ctx auto), or lower --slots.\n",
+                         c.max_context,
+                         planned_tp_ep
+                             ? "TP+EP per-rank VRAM/RAM KV split deferred to split_plan to preserve 100% expert residency"
+                             : std::format("VRAM KV capped to {} pages = {}x{} tokens", c.kv_pool_pages, fit.slots, fit.vram_ctx).c_str(),
                          gib_u, gib_w, gib_kv_req, gib_ws, gib_dr);
             slots = fit.slots;
             c.max_requests = slots;
